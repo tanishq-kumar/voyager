@@ -13,7 +13,7 @@ Teaches:
     - Idempotent cleanup via OGM `detach_delete` queries
 
 Prerequisites:
-    - Engine: Neo4j running on bolt://127.0.0.1:7687 via your Compose runner:
+    - Engine: Neo4j running on bolt://$VOYAGER_HOST:7687 (default 127.0.0.1) via your Compose runner:
       `docker compose -f containers/compose.yaml up -d neo4j`
       (or `podman compose -f containers/compose.yaml up -d neo4j`)
     - Extras: `neo4j` extra (`pip install "voyager-ogm[neo4j]"`)
@@ -24,6 +24,7 @@ Run with:
 
 from __future__ import annotations
 
+import os
 import socket
 import sys
 
@@ -43,7 +44,7 @@ from voyager_ogm import (
 )
 
 
-def is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+def is_port_open(host: str, port: int, timeout: float = 2.0) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
@@ -98,8 +99,9 @@ def main() -> None:
     # ---------------------------------------------------------------------------
     # 2. Connect to Live Neo4j (Port 7687)
     # ---------------------------------------------------------------------------
-    uri = "bolt://127.0.0.1:7687"
-    if not is_port_open("127.0.0.1", 7687):
+    host = os.environ.get("VOYAGER_HOST", "127.0.0.1")
+    uri = f"bolt://{host}:7687"
+    if not is_port_open(host, 7687):
         print(
             f"Neo4j engine is not reachable on {uri} (start with `docker compose -f containers/compose.yaml up -d neo4j` or `podman compose ...`)."
         )
@@ -108,11 +110,11 @@ def main() -> None:
     try:
         from neo4j import GraphDatabase
 
-        driver = GraphDatabase.driver("bolt://127.0.0.1:7687", auth=("neo4j", "voyagerpass123"))
+        driver = GraphDatabase.driver(uri, auth=("neo4j", "voyagerpass123"))
         bridge = create_bridge(driver)
         if not bridge.ping():
             raise ConnectionError(f"Failed to ping {uri}")
-        print("Connected to Live Neo4j instance on port 7687!")
+        print(f"Connected to Live Neo4j instance on {host}:7687!")
     except Exception as err:
         print(f"Neo4j engine is not reachable on {uri}: {err}")
         sys.exit(0)

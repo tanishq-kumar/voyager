@@ -11,7 +11,8 @@ Teaches:
     - MockBridge execution and live engine profiling when Neo4j is available
 
 Prerequisites:
-    - Engine: None for offline AST profiling; optional live Neo4j on bolt://127.0.0.1:7687
+    - Engine: None for offline AST profiling; optional live Neo4j on
+      bolt://$VOYAGER_HOST:7687 (default 127.0.0.1)
     - Extras: None (or `neo4j` for optional live profiling)
 
 Run with:
@@ -20,6 +21,8 @@ Run with:
 
 from __future__ import annotations
 
+import os
+import socket
 import sys
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -51,6 +54,15 @@ class User(Node):
 @relationship("FRIENDS_WITH")
 class FriendsWith(Relationship):
     since: int = 2024
+
+
+def is_port_open(host: str, port: int, timeout: float = 2.0) -> bool:
+    """Quickly probes whether a network socket is reachable."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def main():
@@ -159,19 +171,20 @@ def main():
     assert last_stmt.startswith("PROFILE ")
 
     # -------------------------------------------------------------------------
-    # 6. Live Engine Execution (Neo4j on localhost:7687)
+    # 6. Live Engine Execution (Neo4j on VOYAGER_HOST:7687)
     # -------------------------------------------------------------------------
     print("\n--- 5. Live Engine Execution (Neo4j) ---")
-    uri = "bolt://neo4j:voyagerpass123@127.0.0.1:7687"
+    host = os.environ.get("VOYAGER_HOST", "127.0.0.1")
+    uri = f"bolt://neo4j:voyagerpass123@{host}:7687"
     try:
-        bridge = create_bridge(uri, fallback="mock")
-        if not bridge.ping():
+        bridge = create_bridge(uri, fallback="mock") if is_port_open(host, 7687) else None
+        if bridge is None or not bridge.ping():
             print(
                 f"[SKIP] Neo4j engine is not reachable on {uri} (start with `docker compose -f containers/compose.yaml up -d neo4j` or `podman compose ...`)."
             )
         else:
             live_session = Session(bridge=bridge, dialect="cypher")
-            print("Connected to live Neo4j database on localhost:7687!")
+            print(f"Connected to live Neo4j database on {host}:7687!")
 
             # 1. Clean up test nodes using OGM QueryBuilder
             u_clean = User("u_clean")
