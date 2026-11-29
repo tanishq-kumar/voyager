@@ -18,6 +18,7 @@ pub struct CypherEmitter {
     node_params: HashMap<NodeHandle, String>,
     age_label_predicates: bool,
     age_aggregates: bool,
+    falkordb: bool,
 }
 
 impl CypherEmitter {
@@ -31,6 +32,7 @@ impl CypherEmitter {
             node_params: HashMap::new(),
             age_label_predicates: false,
             age_aggregates: false,
+            falkordb: false,
         }
     }
 
@@ -52,6 +54,17 @@ impl CypherEmitter {
     /// Enables Apache AGE aggregate null parity (emits `coalesce(sum(...), 0)` for SUM).
     pub fn with_age_aggregates(mut self) -> Self {
         self.age_aggregates = true;
+        self
+    }
+
+    /// Restricts emission to the Cypher subset FalkorDB accepts.
+    ///
+    /// FalkorDB implements openCypher 9 but not the Cypher 5 existential
+    /// subquery block (`EXISTS { MATCH ... }`), so those constructs fail at
+    /// compile time with a clear [`Error::UnsupportedFeature`] instead of
+    /// producing a statement the server rejects.
+    pub fn for_falkordb(mut self) -> Self {
+        self.falkordb = true;
         self
     }
 
@@ -375,6 +388,17 @@ impl CypherEmitter {
                 }
             },
             AstNode::FunctionCall { name, arguments } => {
+                // Cypher has no `power()` function; exponentiation is the infix `^`
+                // operator, which openCypher engines (Neo4j, Memgraph, FalkorDB) and
+                // Apache AGE all implement.
+                if name.eq_ignore_ascii_case("power") && arguments.len() == 2 {
+                    self.buffer.push('(');
+                    self.emit_expression(arena, arguments[0], true)?;
+                    self.buffer.push_str(" ^ ");
+                    self.emit_expression(arena, arguments[1], true)?;
+                    self.buffer.push(')');
+                    return Ok(());
+                }
                 let cypher_func = match name.to_ascii_lowercase().as_str() {
                     "cardinality" => "size",
                     "char_length" | "character_length" => "size",
@@ -456,6 +480,15 @@ impl CypherEmitter {
                 Ok(())
             }
             AstNode::ExistsSubquery { subquery } => {
+                if self.falkordb {
+                    return Err(Error::UnsupportedFeature {
+                        dialect: "falkordb".to_string(),
+                        feature: "EXISTS { MATCH ... } existential subqueries (FalkorDB only \
+                                  supports openCypher 9 pattern predicates such as \
+                                  `WHERE (a)-[:REL]->(b)`)"
+                            .to_string(),
+                    });
+                }
                 self.buffer.push_str("EXISTS { ");
                 self.emit_subquery_body(arena, *subquery)?;
                 self.buffer.push_str(" }");
@@ -515,6 +548,7 @@ impl CypherEmitter {
                 let mut nested_emitter = CypherEmitter::new().without_execution_mode();
                 nested_emitter.age_label_predicates = self.age_label_predicates;
                 nested_emitter.age_aggregates = self.age_aggregates;
+                nested_emitter.falkordb = self.falkordb;
                 nested_emitter.param_counter = self.param_counter;
                 let compiled = nested_emitter.visit_query(arena, handle)?;
                 self.buffer.push_str(&compiled.statement);

@@ -2829,8 +2829,14 @@ impl PyQueryBuilder {
         }
 
         let compiled = match dialect.to_lowercase().as_str() {
-            "cypher" | "opencypher" | "neo4j" | "memgraph" | "falkordb" | "falkor" => {
+            "cypher" | "opencypher" | "neo4j" | "memgraph" => {
                 let mut emitter = CypherEmitter::new();
+                emitter
+                    .visit_query(&arena, root)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+            }
+            "falkordb" | "falkor" => {
+                let mut emitter = CypherEmitter::new().for_falkordb();
                 emitter
                     .visit_query(&arena, root)
                     .map_err(|e| PyValueError::new_err(e.to_string()))?

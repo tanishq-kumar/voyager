@@ -60,7 +60,7 @@ fn test_compile_bulk_merge_cypher_and_gql() {
     let gql_query = compile_bulk_merge("Person", "id", &props, "batch", "row", "iso_gql").unwrap();
     assert_eq!(
         gql_query.statement,
-        "UNWIND $batch AS row UPSERT (_person_0:Person {id: row.id}) SET _person_0.name = row.name, _person_0.age = row.age, _person_0.updated_at = row.updated_at, _person_0.name = row.name, _person_0.age = row.age, _person_0.updated_at = row.updated_at"
+        "UNWIND $batch AS row UPSERT (_person_0:Person {id: row.id}) SET _person_0.name = row.name, _person_0.age = row.age, _person_0.updated_at = row.updated_at"
     );
 }
 
