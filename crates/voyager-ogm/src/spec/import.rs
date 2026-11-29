@@ -3706,6 +3706,10 @@ fn build_query_internal(
 
     reject_unknown_keys(spec, path, ROOT_SPEC_KEYS, "top-level query spec")?;
 
+    // Query Spec documents are unordered JSON maps whose keys represent fixed
+    // AST slots; let the spec consumer populate builder slots in key order.
+    builder.ignore_clause_order();
+
     let mut produced_clause = false;
     let mut mutation_count = 0usize;
     let mut with_clause_count = 0usize;
@@ -4573,7 +4577,7 @@ fn cypher_path_mode_warnings(dialect: &str, path_mode: Option<&str>) -> Vec<Stri
     let mut warnings = Vec::new();
     if matches!(
         dialect.trim().to_ascii_lowercase().as_str(),
-        "cypher" | "opencypher" | "neo4j" | "memgraph"
+        "cypher" | "opencypher" | "neo4j" | "memgraph" | "falkordb" | "falkor"
     ) && let Some(mode) = path_mode
         && !mode.is_empty()
         && !mode.eq_ignore_ascii_case("none")
@@ -4658,8 +4662,14 @@ pub fn compile(
     }
 
     let compiled = match dialect.to_lowercase().as_str() {
-        "cypher" | "opencypher" | "neo4j" | "memgraph" | "falkordb" | "falkor" => {
+        "cypher" | "opencypher" | "neo4j" | "memgraph" => {
             let mut emitter = CypherEmitter::new();
+            emitter
+                .visit_query(&arena, root)
+                .map_err(|error| map_compile_error(error).with_warnings(warnings.clone()))?
+        }
+        "falkordb" | "falkor" => {
+            let mut emitter = CypherEmitter::new().for_falkordb();
             emitter
                 .visit_query(&arena, root)
                 .map_err(|error| map_compile_error(error).with_warnings(warnings.clone()))?
@@ -4975,6 +4985,26 @@ mod tests {
             "projections": [["field", "p", "name", null]]
         });
         let result = compile_cypher(&spec).unwrap();
+        assert_eq!(result.compiled.statement, "MATCH (p:Person) RETURN p.name");
+        assert_eq!(result.warnings.len(), 1);
+        assert!(
+            result.warnings[0].contains("does not support explicit path search modes"),
+            "{:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn falkordb_path_mode_warning_is_returned() {
+        let spec = json!({
+            "spec_version": 1,
+            "matches": [{
+                "path_mode": "trail",
+                "paths": [[["node", "p", ["Person"]]]]
+            }],
+            "projections": [["field", "p", "name", null]]
+        });
+        let result = compile_dialect(&spec, "falkordb").unwrap();
         assert_eq!(result.compiled.statement, "MATCH (p:Person) RETURN p.name");
         assert_eq!(result.warnings.len(), 1);
         assert!(

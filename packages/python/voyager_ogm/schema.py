@@ -64,6 +64,22 @@ SchemaRegistry = NativeSchemaRegistry
 
 _ENTERPRISE_ONLY_MARKER = "requires neo4j enterprise edition"
 
+# DDL dialect families and aliases. Keep in sync with the shared alias table in
+# `DdlDialect::parse_str` (crates/voyager-ogm/src/schema.rs), which also backs
+# query compilation and the native index/constraint DDL emitters.
+_CYPHER_DIALECTS = frozenset({"cypher", "opencypher", "neo4j"})
+_MEMGRAPH_DIALECTS = frozenset({"memgraph"})
+_GQL_DIALECTS = frozenset({"gql", "iso_gql"})
+_PGQ_DIALECTS = frozenset({"sql", "sql_pgq", "pgq", "postgres", "postgresql"})
+_DUCKDB_DIALECTS = frozenset({"duckdb", "duckpgq", "duck_pgq"})
+_AGE_DIALECTS = frozenset({"age", "apache_age", "postgres_age"})
+_FALKORDB_DIALECTS = frozenset({"falkordb", "falkor"})
+_DDL_DIALECT_CHOICES = (
+    "cypher, memgraph, gql, sql_pgq, duckdb, falkordb, or age "
+    "(including their documented aliases such as duck_pgq, postgres_age, "
+    "opencypher, pgq, and apache_age)"
+)
+
 _NODE_CONSTRAINT_DETAIL_RE = re.compile(
     r"FOR\s+\(\w*:(?P<label>[^)\s]+)\)\s+REQUIRE\s+\w+\.(?P<property>\w+)\s+(?P<requirement>.+)$",
     re.IGNORECASE,
@@ -448,6 +464,31 @@ def _resolve_model_specs(
     return resolved
 
 
+def _pgq_ddl_dialect_for_session(session: Any, dialect: str | None) -> str:
+    """Resolves the SQL/PGQ DDL dialect used by `create_property_graph`.
+
+    An explicit ``dialect`` wins. Otherwise a DuckDB bridge or a session whose
+    dialect is ``duckdb``/``duckpgq`` selects the DuckPGQ DDL, and every other
+    session keeps the PostgreSQL SQL/PGQ DDL that this method has always emitted.
+    """
+    if dialect is not None:
+        normalized = dialect.strip().lower()
+        if normalized in _DUCKDB_DIALECTS:
+            return "duckdb"
+        if normalized in _PGQ_DIALECTS or not normalized:
+            return "postgres"
+        return dialect
+    session_dialect = (
+        str(getattr(session, "dialect", "") or getattr(session, "_dialect", "")).strip().lower()
+    )
+    if session_dialect in _DUCKDB_DIALECTS:
+        return "duckdb"
+    bridge = getattr(session, "_bridge", None)
+    if bridge is not None and type(bridge).__name__ in ("DuckDbBridge", "AsyncDuckDbBridge"):
+        return "duckdb"
+    return "postgres"
+
+
 class SchemaManager:
     """Manages schema constraints, indexes, graph types, and DDL migrations."""
 
@@ -509,12 +550,38 @@ class SchemaManager:
             include_type_constraints: Whether to emit drop statements for Property Type constraints.
             dialect: Target dialect ('cypher', 'memgraph', etc.). Defaults to 'cypher'.
 
+        Raises:
+            ValueError: If the dialect is unknown.
+            NotImplementedError: If the dialect has no per-model DROP DDL emitter.
+
         Returns:
             List of executable DROP statement strings.
         """
-        dialect_norm = dialect.lower()
-        if dialect_norm == "memgraph":
+        dialect_norm = dialect.strip().lower()
+        if dialect_norm in _MEMGRAPH_DIALECTS:
             return cls.generate_memgraph_drop_ddl(model)
+        if dialect_norm in _PGQ_DIALECTS | _DUCKDB_DIALECTS:
+            raise NotImplementedError(
+                "SchemaManager.generate_drop_ddl() does not generate per-model SQL/PGQ DROP DDL. "
+                "Use SchemaManager.generate_pgq_drop_ddl(graph_name) or "
+                "SchemaManager.drop_property_graph(session, graph_name) instead."
+            )
+        if dialect_norm in _GQL_DIALECTS:
+            raise NotImplementedError(
+                "SchemaManager.generate_drop_ddl() does not generate per-model ISO GQL DROP DDL. "
+                "Use SchemaManager.generate_gql_drop_graph_type_ddl(graph_type_name) instead."
+            )
+        if dialect_norm in _AGE_DIALECTS | _FALKORDB_DIALECTS:
+            raise NotImplementedError(
+                f"SchemaManager.generate_drop_ddl() does not generate openCypher DROP DDL "
+                f"for {dialect.upper()}. Use SchemaManager.generate_drop_index_ddl() or "
+                f"SchemaManager.generate_drop_constraint_ddl() with the same dialect."
+            )
+        if dialect_norm not in _CYPHER_DIALECTS:
+            raise VoyagerError(
+                f"Unsupported DDL dialect: '{dialect}'. Choose from {_DDL_DIALECT_CHOICES}.",
+                code="UNSUPPORTED_DIALECT",
+            )
         if isinstance(model, str):
             registry = SchemaRegistry.global_registry()
             return registry.generate_cypher_drop_ddl(
@@ -567,10 +634,10 @@ class SchemaManager:
     @classmethod
     def _validate_cypher_dialect(cls, session: Session, op_name: str) -> None:
         """Validates that the session dialect supports openCypher constraint/drop DDL."""
-        dialect = getattr(session, "dialect", "cypher").lower()
+        dialect = getattr(session, "dialect", "cypher").strip().lower()
         is_drop = "drop" in op_name.lower()
         verb = "DROP CONSTRAINT" if is_drop else "CREATE CONSTRAINT"
-        if dialect in ("sql_pgq", "pgq", "duckpgq", "duckdb", "postgres", "postgresql"):
+        if dialect in _PGQ_DIALECTS | _DUCKDB_DIALECTS:
             action = (
                 "drop_property_graph(session, graph_name)"
                 if is_drop
@@ -586,7 +653,7 @@ class SchemaManager:
                 f"For {dialect.upper()} (SQL:2023 PGQ), use SchemaManager.{action} "
                 f"or SchemaManager.{gen_action}."
             )
-        if dialect in ("falkordb", "falkor"):
+        if dialect in _FALKORDB_DIALECTS:
             cmd = "GRAPH.CONSTRAINT DROP" if is_drop else "GRAPH.CONSTRAINT CREATE"
             raise NotImplementedError(
                 f"FalkorDB does not support openCypher '{verb}' queries"
@@ -594,7 +661,7 @@ class SchemaManager:
                 f"{'Drop constraints' if is_drop else 'Constraints in FalkorDB must be created'} "
                 f"via native Redis commands ('{cmd}')."
             )
-        if dialect in ("age", "apache_age"):
+        if dialect in _AGE_DIALECTS:
             raise NotImplementedError(
                 f"Apache AGE does not support Cypher '{verb}' queries. "
                 f"Constraints in Apache AGE must be {'dropped' if is_drop else 'defined'} "
@@ -618,18 +685,22 @@ class SchemaManager:
 
         Args:
             model: Target Node or Relationship model class, schema dict, or model name.
-            dialect: Target dialect ('cypher', 'gql', 'pgq'). Defaults to 'cypher'.
+            dialect: Target dialect ('cypher', 'gql', 'pgq', 'duckdb', etc.). Defaults to 'cypher'.
             include_type_constraints: Whether to include Property Type constraints.
+
+        Raises:
+            ValueError: If the dialect is unknown.
+            NotImplementedError: If the dialect has no full-schema DDL emitter.
 
         Returns:
             List of executable DDL statement strings.
         """
-        dialect_norm = dialect.lower()
-        if dialect_norm in ("cypher", "opencypher", "neo4j"):
+        dialect_norm = dialect.strip().lower()
+        if dialect_norm in _CYPHER_DIALECTS:
             return cls.generate_cypher_ddl(model, include_type_constraints=include_type_constraints)
-        if dialect_norm == "memgraph":
+        if dialect_norm in _MEMGRAPH_DIALECTS:
             return cls.generate_memgraph_ddl(model)
-        if dialect_norm in ("gql", "iso_gql"):
+        if dialect_norm in _GQL_DIALECTS:
             if isinstance(model, str):
                 reg = SchemaRegistry.global_registry()
                 if reg.has_node(model):
@@ -640,13 +711,23 @@ class SchemaManager:
                     return [stmt] if stmt else []
                 return []
             return [cls.generate_alter_graph_type_ddl(model)]
-        if dialect_norm in ("pgq", "sql_pgq", "duckpgq", "postgres", "postgresql", "duckdb"):
+        if dialect_norm in _PGQ_DIALECTS | _DUCKDB_DIALECTS:
+            pgq_dialect = "duckdb" if dialect_norm in _DUCKDB_DIALECTS else "postgres"
             if isinstance(model, str):
                 reg = SchemaRegistry.global_registry()
-                return [reg.generate_pgq_ddl(model, [model])]
+                return [reg.generate_pgq_ddl(model, [model], dialect=pgq_dialect)]
             graph_name = getattr(model, "__name__", "voyager_graph")
-            return [cls.generate_pgq_ddl(graph_name, model)]
-        return cls.generate_cypher_ddl(model, include_type_constraints=include_type_constraints)
+            return [cls.generate_pgq_ddl(graph_name, model, dialect=pgq_dialect)]
+        if dialect_norm in _AGE_DIALECTS | _FALKORDB_DIALECTS:
+            raise NotImplementedError(
+                f"SchemaManager.generate_ddl() does not generate full-schema DDL for "
+                f"{dialect.upper()}. Use SchemaManager.generate_index_ddl() or "
+                f"SchemaManager.generate_constraint_ddl() with the same dialect."
+            )
+        raise VoyagerError(
+            f"Unsupported DDL dialect: '{dialect}'. Choose from {_DDL_DIALECT_CHOICES}.",
+            code="UNSUPPORTED_DIALECT",
+        )
 
     @classmethod
     def generate_index_ddl(
@@ -1190,18 +1271,30 @@ class SchemaManager:
         session: Session,
         graph_name: str,
         *models: type[Node] | type[Relationship],
+        dialect: str | None = None,
     ) -> str:
         """Applies SQL:2023 PGQ `CREATE PROPERTY GRAPH` DDL to the active session.
+
+        The DDL dialect follows the session: an embedded DuckDB bridge or a
+        `duckdb` / `duckpgq` session emits the DuckPGQ form (which omits the
+        PostgreSQL `KEY` and `PROPERTIES` clauses), and every other session emits
+        the PostgreSQL form. Pass ``dialect="duckdb"`` or ``dialect="postgres"``
+        to choose explicitly.
 
         Args:
             session: Active database session (DuckPGQ, or PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)).
             graph_name: Identifier name for the property graph.
             *models: Model classes to register.
+            dialect: Optional SQL/PGQ DDL dialect override (`"duckdb"` or
+                `"postgres"`). Defaults to the session's dialect, preserving the
+                previous PostgreSQL behaviour when no DuckDB session is detected.
 
         Returns:
             The executed DDL statement.
         """
-        ddl = cls.generate_pgq_ddl(graph_name, *models)
+        ddl = cls.generate_pgq_ddl(
+            graph_name, *models, dialect=_pgq_ddl_dialect_for_session(session, dialect)
+        )
         session.execute(ddl)
         return ddl
 

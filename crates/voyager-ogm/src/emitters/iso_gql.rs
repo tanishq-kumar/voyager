@@ -840,11 +840,14 @@ impl IsoGqlEmitter {
             self.buffer.push_str("UPSERT ");
             self.emit_path(arena, *path)?;
 
-            let all_sets: Vec<&NodeHandle> =
-                on_create_set.iter().chain(on_match_set.iter()).collect();
+            let all_sets: &[NodeHandle] = if on_create_set.is_empty() {
+                on_match_set
+            } else {
+                on_create_set
+            };
             if !all_sets.is_empty() {
                 self.buffer.push_str(" SET ");
-                for (i, &&item) in all_sets.iter().enumerate() {
+                for (i, &item) in all_sets.iter().enumerate() {
                     if i > 0 {
                         self.buffer.push_str(", ");
                     }

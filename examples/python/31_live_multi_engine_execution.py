@@ -21,6 +21,7 @@ Run with:
 
 from __future__ import annotations
 
+import os
 import socket
 
 from voyager_ogm import (
@@ -47,7 +48,7 @@ class DependsOn(Relationship):
     protocol: str = Field(default="gRPC")
 
 
-def is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+def is_port_open(host: str, port: int, timeout: float = 2.0) -> bool:
     """Quickly probes whether a network socket is reachable."""
     try:
         with socket.create_connection((host, port), timeout=timeout):
@@ -58,6 +59,7 @@ def is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
 
 def main() -> None:
     print("=== Voyager OGM: Live Multi-Engine Database Execution ===\n")
+    host = os.environ.get("VOYAGER_HOST", "127.0.0.1")
 
     svc1 = Service(alias="s1", name="auth-service", language="Rust", latency_ms=4.2)
     svc2 = Service(alias="s2", name="payment-service", language="Go", latency_ms=12.5)
@@ -95,9 +97,9 @@ def main() -> None:
     # 1. Memgraph (Bolt on port 7688)
     # -------------------------------------------------------------------------
     print("--- [1] Memgraph (Bolt on port 7688) ---")
-    if is_port_open("127.0.0.1", 7688):
+    if is_port_open(host, 7688):
         try:
-            bridge_mg = create_bridge("bolt://127.0.0.1:7688")
+            bridge_mg = create_bridge(f"bolt://{host}:7688")
             session_mg = Session(bridge=bridge_mg, dialect="cypher")
             session_mg.execute(q_clean)
             session_mg.execute(q_seed)
@@ -112,7 +114,7 @@ def main() -> None:
             print(f"[SKIP] Memgraph connected but failed: {err}")
     else:
         print(
-            "[SKIP] Memgraph is not reachable on bolt://127.0.0.1:7688 (start with `docker compose -f containers/compose.yaml up -d memgraph` or `podman compose ...`)."
+            f"[SKIP] Memgraph is not reachable on bolt://{host}:7688 (start with `docker compose -f containers/compose.yaml up -d memgraph` or `podman compose ...`)."
         )
     print()
 
@@ -120,9 +122,9 @@ def main() -> None:
     # 2. FalkorDB (Redis RESP on port 6379)
     # -------------------------------------------------------------------------
     print("--- [2] FalkorDB (port 6379) ---")
-    if is_port_open("127.0.0.1", 6379):
+    if is_port_open(host, 6379):
         try:
-            bridge_falkor = create_bridge("falkordb://127.0.0.1:6379")
+            bridge_falkor = create_bridge(f"falkordb://{host}:6379")
             session_falkor = Session(bridge=bridge_falkor, dialect="falkordb")
             session_falkor.execute(q_clean)
             session_falkor.execute(q_seed)
@@ -137,7 +139,7 @@ def main() -> None:
             print(f"[SKIP] FalkorDB connected but failed: {err}")
     else:
         print(
-            "[SKIP] FalkorDB is not reachable on falkordb://127.0.0.1:6379 (start with `docker compose -f containers/compose.yaml up -d falkordb` or `podman compose ...`)."
+            f"[SKIP] FalkorDB is not reachable on falkordb://{host}:6379 (start with `docker compose -f containers/compose.yaml up -d falkordb` or `podman compose ...`)."
         )
     print()
 
@@ -145,7 +147,7 @@ def main() -> None:
     # 3. Apache AGE (PostgreSQL on port 5455)
     # -------------------------------------------------------------------------
     print("--- [3] Apache AGE (PostgreSQL port 5455) ---")
-    age_uri = "postgresql://postgres:voyagerpass123@127.0.0.1:5455/voyager_graph"
+    age_uri = f"postgresql://postgres:voyagerpass123@{host}:5455/voyager_graph"
     age_uri_with_graph = f"{age_uri}?graph=uri_graph"
     # Precedence (highest to lowest):
     #   Session(graph_name=...) > bridge graph_name / ?graph= or ?graph_name= URI parameter
@@ -154,7 +156,7 @@ def main() -> None:
     # connecting so this section still runs offline. The live bridges below use both forms.
     print(f"Bridge URI form with ?graph=: {age_uri_with_graph}")
     print(f"Default Apache AGE graph: {Session(dialect='age').graph_name}")
-    if is_port_open("127.0.0.1", 5455):
+    if is_port_open(host, 5455):
         try:
             uri_bridge = create_bridge(age_uri_with_graph)
             print(f"Bridge graph_name from URI ?graph=: {uri_bridge.graph_name}")
@@ -166,20 +168,34 @@ def main() -> None:
             )
             print(f"Session graph_name overrides the bridge: {session_age.graph_name}")
 
-            session_age.execute(q_clean)
-            session_age.execute(q_seed)
-            res_age = session_age.execute(q)
-            print(f"Apache AGE live execution returned {len(res_age)} rows:")
-            for row in res_age.mappings().all():
-                print(f"  {row['source']} -> {row['target']} via {row['protocol']}")
-            session_age.execute(q_clean)
-            session_age.close()
+            # A fresh AGE server has no demo graph, so create it for this run and
+            # remove only the graph this run created.
+            age_graph_created = False
+            try:
+                session_age.execute("SELECT ag_catalog.create_graph('microservices_graph')")
+                age_graph_created = True
+            except Exception as err:
+                if "already exists" not in str(err).lower():
+                    raise
+
+            try:
+                session_age.execute(q_clean)
+                session_age.execute(q_seed)
+                res_age = session_age.execute(q)
+                print(f"Apache AGE live execution returned {len(res_age)} rows:")
+                for row in res_age.mappings().all():
+                    print(f"  {row['source']} -> {row['target']} via {row['protocol']}")
+                session_age.execute(q_clean)
+            finally:
+                if age_graph_created:
+                    session_age.execute("SELECT ag_catalog.drop_graph('microservices_graph', true)")
+                session_age.close()
             engines_tested += 1
         except Exception as err:
             print(f"[SKIP] Apache AGE connected but failed: {err}")
     else:
         print(
-            "[SKIP] Apache AGE is not reachable on postgresql://127.0.0.1:5455 (start with `docker compose -f containers/compose.yaml up -d apache-age` or `podman compose ...`)."
+            f"[SKIP] Apache AGE is not reachable on postgresql://{host}:5455 (start with `docker compose -f containers/compose.yaml up -d apache-age` or `podman compose ...`)."
         )
     print()
 

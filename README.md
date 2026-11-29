@@ -361,10 +361,10 @@ query = (
     .where(
         fn.to_lower(p.name).startswith("al"),
         p.salary * 1.15 + p.bonus > 100_000,
-        fn.size(p.tags) > 2,
+        fn.cardinality(p.tags) > 2,
     )
     .return_(
-        full_name=p.first_name + " " + p.last_name,
+        full_name=p.first_name.concat(" ").concat(p.last_name),
         display_name=fn.coalesce(p.nickname, p.first_name),
     )
 )

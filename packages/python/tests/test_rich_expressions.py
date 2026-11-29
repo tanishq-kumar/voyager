@@ -319,7 +319,7 @@ def test_scalar_mathematical_functions() -> None:
     assert "round(p.salary, $p0) AS round_val" in compiled.statement
     assert "sign(p.salary) AS sign_val" in compiled.statement
     assert "sqrt(p.age) AS sqrt_val" in compiled.statement
-    assert "power(p.age, $p1) AS power_val" in compiled.statement
+    assert "(p.age ^ $p1) AS power_val" in compiled.statement
     assert "pi() AS pi_val" in compiled.statement
     assert "rand() AS rand_val" in compiled.statement
 

@@ -15,7 +15,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") -[w IS \"WORKS_AT\"]-> (c IS \"Company\") COLUMNS (c.name AS \"company\", count(p) AS \"total\", avg(p.age) AS \"avg_age\", min(p.age) AS \"min_age\", max(p.age) AS \"max_age\"))",
+      "statement": "SELECT \"company\", COUNT(*) AS \"total\", AVG(\"age\") AS \"avg_age\", MIN(\"age\") AS \"min_age\", MAX(\"age\") AS \"max_age\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") -[w IS \"WORKS_AT\"]-> (c IS \"Company\") COLUMNS (c.name AS \"company\", p.age AS \"age\")) GROUP BY \"company\"",
       "status": "ok"
     }
   },

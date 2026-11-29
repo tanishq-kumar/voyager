@@ -211,6 +211,8 @@ pub struct QueryBuilder {
     skip: Option<PaginationValue>,
     build_error: Option<String>,
     last_merged_variable: Option<String>,
+    ignore_clause_order: bool,
+    has_return: bool,
 }
 
 impl QueryBuilder {
@@ -223,6 +225,81 @@ impl QueryBuilder {
             last_merged_variable: None,
             ..Default::default()
         }
+    }
+
+    /// Disables fluent clause-order checks for callers that populate the builder
+    /// from an unordered Query Spec document.
+    #[cfg(feature = "serde")]
+    pub(crate) fn ignore_clause_order(&mut self) {
+        self.ignore_clause_order = true;
+    }
+
+    /// Returns and clears any deferred builder error recorded by `&mut Self` methods.
+    pub fn take_build_error(&mut self) -> Option<String> {
+        self.build_error.take()
+    }
+
+    fn record_build_error(&mut self, msg: String) {
+        if self.build_error.is_none() {
+            self.build_error = Some(msg);
+        }
+    }
+
+    fn has_with_clause(&self) -> bool {
+        self.clause_mode == Some(ClauseMode::With) || !self.with_clauses.is_empty()
+    }
+
+    // Multi-stage query pipelines (MATCH/clauses after WITH, mutations between WITH
+    // stages) are tracked in GitHub issue #154 for v0.6.0. Until then, reject any
+    // clause that would be silently re-ordered across a WITH boundary.
+    fn reject_clause_after_with(&mut self, clause: &str, restructure_subject: &str) -> bool {
+        if !self.ignore_clause_order && self.has_with_clause() {
+            self.record_build_error(format!(
+                "{clause} after WITH is not supported: the query builder emits clauses in a fixed order \
+                 (LOAD CSV, UNWIND, MATCH, LET/FILTER, WITH, mutations, RETURN), so {clause} after WITH \
+                 would move before WITH and change the query's meaning. Multi-stage queries are not \
+                 supported yet; put {restructure_subject} before .with_(), or run two separate queries."
+            ));
+            return true;
+        }
+        false
+    }
+
+    fn check_clause_after_with(&mut self, clause: &str, restructure_subject: &str) -> Result<()> {
+        if self.reject_clause_after_with(clause, restructure_subject) {
+            let msg = self.build_error.take().unwrap_or_default();
+            return Err(Error::InvalidClause(msg));
+        }
+        Ok(())
+    }
+
+    fn reject_with_after_later_clause(&mut self) -> bool {
+        if self.ignore_clause_order {
+            return false;
+        }
+        // Issue #154: WITH emits before mutations and RETURN, so adding WITH after
+        // either would silently move WITH earlier or discard RETURN projections.
+        if self.has_mutations() {
+            self.record_build_error(
+                "WITH after a mutation is not supported: the query builder emits clauses in a fixed order \
+                 (LOAD CSV, UNWIND, MATCH, LET/FILTER, WITH, mutations, RETURN), so WITH after a mutation \
+                 would move before it and change the query's meaning. Multi-stage queries are not \
+                 supported yet; put .with_() before mutations, or run two separate queries."
+                    .to_string(),
+            );
+            return true;
+        }
+        if self.has_return {
+            self.record_build_error(
+                "WITH after RETURN is not supported: the query builder emits clauses in a fixed order \
+                 (LOAD CSV, UNWIND, MATCH, LET/FILTER, WITH, mutations, RETURN), so WITH after RETURN \
+                 would move before it and discard or reorder the projection. Multi-stage queries are not \
+                 supported yet; put .with_() before .return_(), or run two separate queries."
+                    .to_string(),
+            );
+            return true;
+        }
+        false
     }
 
     /// Sets or combines execution mode with Explain (dry run plan without query execution).
@@ -486,6 +563,9 @@ impl QueryBuilder {
 
     /// Adds an UNWIND batch expansion clause: `UNWIND <expr> AS <alias>`.
     pub fn unwind(&mut self, expr: NodeHandle, alias: impl Into<String>) -> &mut Self {
+        if self.reject_clause_after_with("UNWIND", "UNWIND clauses") {
+            return self;
+        }
         self.flush_current_path();
         let unwind = self.arena.alloc(AstNode::UnwindClause {
             expression: expr,
@@ -501,6 +581,9 @@ impl QueryBuilder {
         param_name: impl Into<String>,
         alias: impl Into<String>,
     ) -> &mut Self {
+        if self.reject_clause_after_with("UNWIND", "UNWIND clauses") {
+            return self;
+        }
         self.flush_current_path();
         let expr = self.param(param_name);
         let unwind = self.arena.alloc(AstNode::UnwindClause {
@@ -518,6 +601,9 @@ impl QueryBuilder {
         with_headers: bool,
         alias: impl Into<String>,
     ) -> &mut Self {
+        if self.reject_clause_after_with("LOAD CSV", "LOAD CSV") {
+            return self;
+        }
         self.flush_current_path();
         let url_expr = self.literal(url.into());
         let clause = self.arena.alloc(AstNode::LoadCsvClause {
@@ -618,6 +704,9 @@ impl QueryBuilder {
 
     /// Starts a new mandatory `MATCH` block.
     pub fn r#match(&mut self) -> &mut Self {
+        if self.reject_clause_after_with("MATCH", "all MATCH clauses") {
+            return self;
+        }
         self.flush_current_path();
         self.clause_mode = Some(ClauseMode::Match);
         self.is_optional_match = false;
@@ -627,6 +716,9 @@ impl QueryBuilder {
 
     /// Starts a new `OPTIONAL MATCH` block.
     pub fn optional_match(&mut self) -> &mut Self {
+        if self.reject_clause_after_with("OPTIONAL MATCH", "all MATCH and OPTIONAL MATCH clauses") {
+            return self;
+        }
         self.flush_current_path();
         self.clause_mode = Some(ClauseMode::OptionalMatch);
         self.is_optional_match = true;
@@ -859,6 +951,7 @@ impl QueryBuilder {
     /// edge still runs from `target` to `source`. Undirected is created outgoing
     /// from `source` to `target`, matching [`Self::create_relationship`].
     pub fn connect_relationship(&mut self, spec: &RelationshipConnectSpec) -> Result<&mut Self> {
+        self.check_clause_after_with("MATCH", "all MATCH clauses")?;
         self.r#match();
         self.node_with_props(
             Some(spec.source.variable.clone()),
@@ -891,6 +984,7 @@ impl QueryBuilder {
         &mut self,
         spec: &RelationshipDisconnectSpec,
     ) -> Result<&mut Self> {
+        self.check_clause_after_with("MATCH", "all MATCH clauses")?;
         self.r#match();
         self.node_with_props(
             Some(spec.source.variable.clone()),
@@ -919,6 +1013,7 @@ impl QueryBuilder {
     /// `DELETE rel`. The batch parameter is supplied at execution time as a list
     /// of target key values.
     pub fn relationship_batch(&mut self, spec: &RelationshipBatchSpec) -> Result<&mut Self> {
+        self.check_clause_after_with("UNWIND", "UNWIND and MATCH clauses")?;
         let batch_expr = self.param(spec.batch_param.clone());
         self.unwind(batch_expr, spec.row_alias.clone());
         if let Some(rel_variable) = &spec.rel_variable {
@@ -1944,6 +2039,9 @@ impl QueryBuilder {
 
     /// Starts a new intermediate `WITH` projection block: `WITH p.name, p.age [WHERE ...]`.
     pub fn r#with(&mut self) -> &mut Self {
+        if self.reject_with_after_later_clause() {
+            return self;
+        }
         self.flush_current_path();
         self.clause_mode = Some(ClauseMode::With);
         self.last_merged_variable = None;
@@ -1965,6 +2063,9 @@ impl QueryBuilder {
         limit: Option<u64>,
         where_clause: Option<NodeHandle>,
     ) -> &mut Self {
+        if self.reject_with_after_later_clause() {
+            return self;
+        }
         self.flush_current_path();
         let with_handle = self.arena.alloc(AstNode::WithClause {
             distinct,
@@ -1986,6 +2087,7 @@ impl QueryBuilder {
     #[inline(always)]
     pub fn r#return(&mut self) -> &mut Self {
         self.flush_current_path();
+        self.has_return = true;
         self
     }
 
@@ -2193,6 +2295,9 @@ impl QueryBuilder {
 
     /// Adds a `LET variable = expression` linear statement (ISO GQL standard).
     pub fn let_(&mut self, variable: impl Into<String>, expression: NodeHandle) -> &mut Self {
+        if self.reject_clause_after_with("LET", "LET clauses") {
+            return self;
+        }
         self.flush_current_path();
         let let_h = self.arena.alloc(AstNode::LetClause {
             variable: variable.into(),
@@ -2204,6 +2309,9 @@ impl QueryBuilder {
 
     /// Adds a `FILTER predicate` standalone linear record filter statement (ISO GQL standard).
     pub fn filter_(&mut self, predicate: NodeHandle) -> &mut Self {
+        if self.reject_clause_after_with("FILTER", "FILTER clauses") {
+            return self;
+        }
         self.flush_current_path();
         let filter_h = self.arena.alloc(AstNode::FilterClause { predicate });
         self.linear_clauses.push(filter_h);
@@ -2537,6 +2645,9 @@ impl QueryBuilder {
         other: &mut QueryBuilder,
         seen_vars: &mut HashSet<String>,
     ) {
+        if self.reject_clause_after_with("MATCH", "all MATCH clauses") {
+            return;
+        }
         other.flush_current_path();
 
         if self.clause_mode.is_none() {

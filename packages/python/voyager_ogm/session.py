@@ -15,6 +15,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVar
+from urllib.parse import parse_qs, urlsplit
 
 from voyager_ogm.bridge import (
     AsyncDatabaseBridge,
@@ -25,6 +26,7 @@ from voyager_ogm.bridge import (
     DuckDbBridge,
     MockBridge,
     _infer_record_columns,
+    _strip_uri_namespace_prefix,
     create_bridge,
     validate_graph_name,
     validate_pagination_parameters,
@@ -58,6 +60,57 @@ from voyager_ogm.unit_of_work import UnitOfWork
 
 logger = logging.getLogger("voyager_ogm.session")
 _T_Session = TypeVar("_T_Session")
+
+
+def _default_dialect_for_uri(uri: str) -> str | None:
+    """Returns the default query dialect implied by a connection URI scheme, if any.
+
+    ``redis://`` and its TLS/alias variants are FalkorDB schemes in Voyager, matching
+    ``create_bridge``, so they default to the ``falkordb`` dialect. An explicit
+    ``dialect=`` argument always overrides this.
+    """
+    stripped = _strip_uri_namespace_prefix(uri)
+    if "://" not in stripped:
+        return None
+    scheme = stripped.split("://", 1)[0].lower()
+    if scheme in ("age", "age+s", "age+ssc"):
+        return "age"
+    if scheme in (
+        "postgresql",
+        "postgres",
+        "postgresql+s",
+        "postgres+s",
+        "postgresql+ssc",
+        "postgres+ssc",
+    ):
+        return "sql_pgq"
+    if scheme == "duckdb":
+        return "duckpgq"
+    if scheme in (
+        "falkordb",
+        "falkordbs",
+        "falkor",
+        "redis",
+        "rediss",
+        "valkey",
+        "valkeys",
+    ):
+        return "falkordb"
+    return None
+
+
+def _graph_name_from_uri(uri: str) -> str | None:
+    """Extracts ``?graph=`` or ``?graph_name=`` from a connection URI, if present."""
+    stripped = _strip_uri_namespace_prefix(uri)
+    if "://" not in stripped:
+        return None
+    parsed = urlsplit(stripped)
+    if not parsed.query:
+        return None
+    qs = parse_qs(parsed.query)
+    return qs.get("graph", qs.get("graph_name", [None]))[0]
+
+
 _EMPTY_TRANSACTIONS: Mapping[int, Any] = MappingProxyType({})
 _ACTIVE_TRANSACTIONS: contextvars.ContextVar[Mapping[int, Any]] = contextvars.ContextVar(
     "voyager_active_transactions", default=_EMPTY_TRANSACTIONS
@@ -737,7 +790,12 @@ class _SessionBase:
         install_duckpgq: bool = False,
     ) -> None:
         cfg = get_config()
-        self._dialect = dialect or cfg.default_dialect
+        uri_dialect = (
+            _default_dialect_for_uri(bridge)
+            if dialect is None and isinstance(bridge, str)
+            else None
+        )
+        self._dialect = dialect or uri_dialect or cfg.default_dialect
         self._install_duckpgq = install_duckpgq
         self._enable_identity_map = (
             cfg.enable_identity_map if enable_identity_map is None else enable_identity_map
@@ -865,19 +923,26 @@ class _SessionBase:
             or isinstance(bridge, (MockBridge, AsyncMockBridge))
         )
 
+        if dialect is None:
+            bridge_dialect = getattr(self._bridge, "dialect", None)
+            if isinstance(bridge_dialect, str) and bridge_dialect:
+                self._dialect = bridge_dialect
+            elif isinstance(self._bridge, (DuckDbBridge, AsyncDuckDbBridge)):
+                self._dialect = "duckpgq"
+
         # Single source of truth for graph name:
         # 1. Explicit graph_name parameter passed to Session / AsyncSession.
-        # 2. Configured graph_name on the underlying bridge (if any).
+        # 2. Configured graph_name on the underlying bridge (if any), or URI selector.
         # 3. Default "age_graph" if the dialect is Apache AGE ("age", "apache_age", "postgres_age").
         # 4. Otherwise None.
+        uri_graph = _graph_name_from_uri(bridge) if isinstance(bridge, str) else None
         resolved_graph = (
             graph_name if graph_name is not None else getattr(self._bridge, "graph_name", None)
         )
+        if resolved_graph is None:
+            resolved_graph = uri_graph
         if resolved_graph is None and self._dialect in ("age", "apache_age", "postgres_age"):
             resolved_graph = "age_graph"
-
-        if dialect is None and isinstance(self._bridge, (DuckDbBridge, AsyncDuckDbBridge)):
-            self._dialect = "duckpgq"
 
         if (self._dialect or "").lower() in ("duckpgq", "duck_pgq") and isinstance(
             self._bridge, (DuckDbBridge, AsyncDuckDbBridge)

@@ -13,7 +13,8 @@ Teaches:
 
 Prerequisites:
     - Engine: None (offline / in-memory using MockBridge)
-    - Live transaction section: Neo4j on 127.0.0.1:7687 (skipped when unreachable)
+    - Live transaction section: Neo4j on VOYAGER_HOST:7687, or NEO4J_HOST when set
+      (default 127.0.0.1; skipped when unreachable)
     - Extras: `neo4j` for the live section
 
 Run with:
@@ -36,7 +37,7 @@ class Customer(Node):
     tier: str = Field(default="Standard")
 
 
-def _port_open(host: str, port: int, timeout: float = 0.5) -> bool:
+def _port_open(host: str, port: int, timeout: float = 2.0) -> bool:
     """Returns True when a TCP port accepts connections."""
     try:
         with socket.create_connection((host, port), timeout=timeout):
@@ -50,10 +51,10 @@ def run_live_transaction() -> None:
 
     Skips silently when Neo4j is unreachable or the neo4j package is missing.
     """
-    host = os.getenv("NEO4J_HOST", "127.0.0.1")
+    host = os.getenv("NEO4J_HOST") or os.environ.get("VOYAGER_HOST", "127.0.0.1")
     port = int(os.getenv("NEO4J_PORT", "7687"))
     if not _port_open(host, port):
-        print("--- [7] Real Database Transaction (skipped: no Neo4j on port 7687) ---\n")
+        print(f"--- [7] Real Database Transaction (skipped: no Neo4j on {host}:{port}) ---\n")
         return
     try:
         from neo4j import GraphDatabase

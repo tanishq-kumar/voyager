@@ -840,10 +840,7 @@ fn test_gql_accepts_identical_merge_sets() {
 
     let mut gql = IsoGqlEmitter::new();
     let res = gql.visit_query(&arena, root).unwrap();
-    assert_eq!(
-        res.statement,
-        "UPSERT (p:Person) SET p.name = $p0, p.name = $p0"
-    );
+    assert_eq!(res.statement, "UPSERT (p:Person) SET p.name = $p0");
     assert_eq!(
         res.parameters.get("p0"),
         Some(&LiteralValue::String("Ada".into()))

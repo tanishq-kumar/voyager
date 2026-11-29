@@ -111,6 +111,7 @@ class FalkorDBBridge:
             graph_name: Name of the graph to use when a FalkorDB client is provided.
                 Ignored when a Graph instance is passed; its own name is used.
         """
+        self.dialect = "falkordb"
         self._graph_name = graph_name
         if hasattr(connection, "select_graph"):
             self.client = connection
@@ -309,6 +310,11 @@ class AsyncFalkorDBBridge:
             graph_name: Target graph key name if a FalkorDB instance is provided.
         """
         self.sync_bridge = FalkorDBBridge(connection, graph_name=graph_name)
+
+    @property
+    def dialect(self) -> str:
+        """Default query dialect for a FalkorDB session."""
+        return self.sync_bridge.dialect
 
     @property
     def graph_name(self) -> str:

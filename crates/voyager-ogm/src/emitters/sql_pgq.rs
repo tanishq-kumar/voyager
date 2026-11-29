@@ -68,6 +68,63 @@ fn whole_entity_aggregate_feature(func: AggregationFunc, var: &str) -> String {
     )
 }
 
+/// Maps an aggregate function spelled in function form (`fn.sum(x)`) to the
+/// aggregation the SQL/PGQ emitter pushes outside `GRAPH_TABLE`.
+///
+/// Function-form aggregates reach the AST as a plain [`AstNode::FunctionCall`]
+/// with no [`crate::ast::ProjectionItem::aggregation`], so without this mapping
+/// they would be rendered inside `COLUMNS (...)` and produce invalid SQL with
+/// no `GROUP BY`. The method form (`x.sum()`) already carries the aggregation.
+fn aggregate_func_from_function_name(name: &str) -> Option<AggregationFunc> {
+    if name.eq_ignore_ascii_case("count") {
+        Some(AggregationFunc::Count)
+    } else if name.eq_ignore_ascii_case("count_distinct")
+        || name.eq_ignore_ascii_case("countdistinct")
+    {
+        Some(AggregationFunc::CountDistinct)
+    } else if name.eq_ignore_ascii_case("sum") {
+        Some(AggregationFunc::Sum)
+    } else if name.eq_ignore_ascii_case("avg") {
+        Some(AggregationFunc::Avg)
+    } else if name.eq_ignore_ascii_case("min") {
+        Some(AggregationFunc::Min)
+    } else if name.eq_ignore_ascii_case("max") {
+        Some(AggregationFunc::Max)
+    } else if name.eq_ignore_ascii_case("collect") {
+        Some(AggregationFunc::Collect)
+    } else {
+        None
+    }
+}
+
+/// Rewrites one function-form aggregate projection into the equivalent
+/// [`AggregationFunc`] projection so it uses the same outer `SELECT ... GROUP BY`
+/// path as `field.sum()`.
+fn normalize_function_form_aggregate(
+    arena: &QueryAstArena,
+    proj: &ProjectionItem,
+) -> Result<ProjectionItem> {
+    if proj.aggregation.is_some() {
+        return Ok(proj.clone());
+    }
+    let Ok(AstNode::FunctionCall { name, arguments }) = arena.get(proj.expression) else {
+        return Ok(proj.clone());
+    };
+    let Some(func) = aggregate_func_from_function_name(name) else {
+        return Ok(proj.clone());
+    };
+    let [argument] = arguments.as_slice() else {
+        return Err(Error::EmissionError(format!(
+            "Function-form aggregate '{name}(...)' in a SQL/PGQ RETURN projection must take exactly one argument; write it as its own projection, for example 'fn.{name}(field).alias(...)' or the equivalent method form 'field.sum()' on one field, instead of nesting it in another expression"
+        )));
+    };
+    Ok(ProjectionItem {
+        expression: *argument,
+        alias: proj.alias.clone(),
+        aggregation: Some(func),
+    })
+}
+
 /// Target dialect flavor for SQL:PGQ query emission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SqlPgqFlavor {
@@ -125,6 +182,10 @@ impl SqlPgqEmitter {
     /// Returns the target SQL:PGQ flavor.
     pub fn flavor(&self) -> SqlPgqFlavor {
         self.flavor
+    }
+
+    fn is_duckpgq(&self) -> bool {
+        matches!(self.flavor, SqlPgqFlavor::DuckPgq)
     }
 
     fn empty_array_literal(&self) -> &'static str {
@@ -197,6 +258,7 @@ impl SqlPgqEmitter {
             if let Some(expr) = label_expression {
                 Self::validate_edge_label_expression(expr)?;
             }
+            Self::validate_edge_quantifier(*min_hops, *max_hops)?;
 
             if let Some(var) = variable {
                 self.buffer.push_str(var);
@@ -426,7 +488,43 @@ impl SqlPgqEmitter {
                 }
             },
             AstNode::FunctionCall { name, arguments } => {
-                let sql_func = match name.to_ascii_lowercase().as_str() {
+                if aggregate_func_from_function_name(name).is_some() {
+                    return Err(Error::UnsupportedFeature {
+                        dialect: "sql_pgq".to_string(),
+                        feature: format!(
+                            "Aggregate function '{name}(...)' nested inside another SQL/PGQ expression - an aggregate must be its own RETURN projection so it can be evaluated outside GRAPH_TABLE; write it as 'fn.{name}(field).alias(...)' or the equivalent method form 'field.sum()'"
+                        ),
+                    });
+                }
+                let lower = name.to_ascii_lowercase();
+                match lower.as_str() {
+                    "labels" | "type" | "keys" | "properties" | "elementid" | "element_id"
+                    | "id" | "nodes" | "relationships" | "startnode" | "start_node"
+                    | "endnode" | "end_node" => {
+                        return Err(Error::UnsupportedFeature {
+                            dialect: "sql_pgq".to_string(),
+                            feature: format!(
+                                "Graph introspection function '{name}(...)' - SQL:2023 PGQ GRAPH_TABLE operates on relational vertex and edge tables and does not expose Cypher node, relationship, or path metadata functions"
+                            ),
+                        });
+                    }
+                    "substring" => return self.emit_substring(arena, arguments),
+                    "tostring" | "to_string" | "tointeger" | "to_integer" | "tofloat"
+                    | "to_float" | "toboolean" | "to_boolean" => {
+                        return self.emit_type_cast(arena, &lower, name, arguments);
+                    }
+                    "round" if arguments.is_empty() || arguments.len() > 2 => {
+                        return Err(Error::EmissionError(format!(
+                            "Function '{name}' expects 1 or 2 arguments, got {}",
+                            arguments.len()
+                        )));
+                    }
+                    "round" if !self.is_duckpgq() && arguments.len() == 2 => {
+                        return self.emit_pg_round(arena, arguments);
+                    }
+                    _ => {}
+                }
+                let sql_func = match lower.as_str() {
                     "tolower" | "lower" => "LOWER",
                     "toupper" | "upper" => "UPPER",
                     "size" | "length" | "char_length" | "character_length" => "LENGTH",
@@ -436,8 +534,13 @@ impl SqlPgqEmitter {
                     "trim" => "TRIM",
                     "ltrim" => "LTRIM",
                     "rtrim" => "RTRIM",
-                    "split" => "STRING_SPLIT",
-                    "substring" => "SUBSTRING",
+                    "split" => {
+                        if self.is_duckpgq() {
+                            "STRING_SPLIT"
+                        } else {
+                            "STRING_TO_ARRAY"
+                        }
+                    }
                     "replace" => "REPLACE",
                     "reverse" => "REVERSE",
                     "left" => "LEFT",
@@ -528,6 +631,73 @@ impl SqlPgqEmitter {
                 ast_node_kind(other)
             ))),
         }
+    }
+
+    fn emit_substring(&mut self, arena: &QueryAstArena, arguments: &[NodeHandle]) -> Result<()> {
+        if arguments.len() != 2 && arguments.len() != 3 {
+            return Err(Error::EmissionError(format!(
+                "Function 'substring' expects 2 or 3 arguments, got {}",
+                arguments.len()
+            )));
+        }
+        // OGM substring uses 0-based start; SQL SUBSTRING is 1-based and
+        // PostgreSQL requires INTEGER (int4) offsets rather than BIGINT/SMALLINT.
+        self.buffer.push_str("SUBSTRING(");
+        self.emit_expression(arena, arguments[0], false)?;
+        self.buffer.push_str(", CAST((");
+        self.emit_expression(arena, arguments[1], false)?;
+        self.buffer.push_str(") + 1 AS INTEGER)");
+        if let Some(&len_arg) = arguments.get(2) {
+            self.buffer.push_str(", CAST(");
+            self.emit_expression(arena, len_arg, false)?;
+            self.buffer.push_str(" AS INTEGER)");
+        }
+        self.buffer.push(')');
+        Ok(())
+    }
+
+    fn emit_type_cast(
+        &mut self,
+        arena: &QueryAstArena,
+        lower_name: &str,
+        raw_name: &str,
+        arguments: &[NodeHandle],
+    ) -> Result<()> {
+        let [arg] = arguments else {
+            return Err(Error::EmissionError(format!(
+                "Function '{raw_name}' expects 1 argument, got {}",
+                arguments.len()
+            )));
+        };
+        let target_type = match lower_name {
+            "tostring" | "to_string" => "TEXT",
+            "tointeger" | "to_integer" => "BIGINT",
+            "tofloat" | "to_float" => "DOUBLE PRECISION",
+            "toboolean" | "to_boolean" => "BOOLEAN",
+            _ => unreachable!(),
+        };
+        self.buffer.push_str("CAST(");
+        self.emit_expression(arena, *arg, false)?;
+        self.buffer.push_str(" AS ");
+        self.buffer.push_str(target_type);
+        self.buffer.push(')');
+        Ok(())
+    }
+
+    fn emit_pg_round(&mut self, arena: &QueryAstArena, arguments: &[NodeHandle]) -> Result<()> {
+        let [value, precision] = arguments else {
+            return Err(Error::EmissionError(format!(
+                "Function 'round' expects 1 or 2 arguments, got {}",
+                arguments.len()
+            )));
+        };
+        // PostgreSQL 2-arg ROUND only accepts (NUMERIC, INTEGER).
+        self.buffer.push_str("ROUND(CAST(");
+        self.emit_expression(arena, *value, false)?;
+        self.buffer.push_str(" AS NUMERIC), CAST(");
+        self.emit_expression(arena, *precision, false)?;
+        self.buffer.push_str(" AS INTEGER))");
+        Ok(())
     }
 
     fn render_expression_to_string(
@@ -902,13 +1072,31 @@ impl SqlPgqEmitter {
         Ok(())
     }
 
+    fn validate_edge_quantifier(min_hops: Option<u32>, max_hops: Option<u32>) -> Result<()> {
+        if min_hops.is_some() && max_hops.is_none() {
+            let min = min_hops.unwrap_or(1);
+            return Err(Error::UnsupportedFeature {
+                dialect: "sql_pgq".to_string(),
+                feature: format!(
+                    "Unbounded variable-length path quantifier ('{{{min},}}') - SQL/PGQ and DuckPGQ require an explicit upper bound on variable-length paths; give an upper bound such as hops({min}, max_hops)"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     fn validate_edge_pattern(&self, arena: &QueryAstArena, edge_handle: NodeHandle) -> Result<()> {
         if let AstNode::EdgePattern {
-            label_expression: Some(expr),
+            label_expression,
+            min_hops,
+            max_hops,
             ..
         } = arena.get(edge_handle)?
         {
-            Self::validate_edge_label_expression(expr)?;
+            if let Some(expr) = label_expression {
+                Self::validate_edge_label_expression(expr)?;
+            }
+            Self::validate_edge_quantifier(*min_hops, *max_hops)?;
         }
         Ok(())
     }
@@ -1139,6 +1327,14 @@ impl AstVisitor for SqlPgqEmitter {
                         .to_string(),
                 ));
             }
+
+            // Treat `fn.sum(x)` / `fn.count(x)` / ... exactly like `x.sum()`:
+            // SQL/PGQ cannot put aggregates inside the `COLUMNS` clause, so the
+            // aggregate has to become an outer SELECT over a projected value.
+            projections_list = projections_list
+                .iter()
+                .map(|proj| normalize_function_form_aggregate(arena, proj))
+                .collect::<Result<Vec<_>>>()?;
 
             for proj in &projections_list {
                 if let Some(func) = proj.aggregation {
@@ -2296,6 +2492,169 @@ mod tests {
         );
     }
 
+    fn compile_function_aggregate(name: &str, alias: &str) -> String {
+        let mut builder = QueryBuilder::new();
+        let amount = builder.prop("p", "amount");
+        let aggregate = builder.function(name, vec![amount]);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(aggregate, Some(alias));
+        let (arena, root) = builder.build();
+        SqlPgqEmitter::new("g")
+            .visit_query(&arena, root)
+            .unwrap()
+            .statement
+    }
+
+    #[test]
+    fn sql_pgq_function_form_sum_matches_method_form() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_property_aggregate("p", "amount", AggregationFunc::Sum, Some("revenue"));
+        let (arena, root) = builder.build();
+        let method_form = SqlPgqEmitter::new("g")
+            .visit_query(&arena, root)
+            .unwrap()
+            .statement;
+
+        assert_eq!(compile_function_aggregate("sum", "revenue"), method_form);
+        assert_eq!(
+            method_form,
+            "SELECT COALESCE(SUM(\"amount\"), 0) AS \"revenue\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.amount AS \"amount\"))"
+        );
+    }
+
+    #[test]
+    fn sql_pgq_function_form_aggregates_use_the_outer_select() {
+        let cases = [
+            ("count", "cnt", "COUNT(\"amount\")"),
+            ("avg", "avg_amount", "AVG(\"amount\")"),
+            ("min", "min_amount", "MIN(\"amount\")"),
+            ("max", "max_amount", "MAX(\"amount\")"),
+        ];
+        for (name, alias, call) in cases {
+            let statement = compile_function_aggregate(name, alias);
+            assert_eq!(
+                statement,
+                format!(
+                    "SELECT {call} AS \"{alias}\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.amount AS \"amount\"))"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn sql_pgq_function_form_collect_uses_array_agg() {
+        assert_eq!(
+            compile_function_aggregate("collect", "amounts"),
+            "SELECT COALESCE(ARRAY_AGG(\"amount\") FILTER (WHERE \"amount\" IS NOT NULL), '{}') AS \"amounts\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.amount AS \"amount\"))"
+        );
+    }
+
+    #[test]
+    fn sql_pgq_function_form_mixed_grouped_and_aggregate_columns() {
+        let mut builder = QueryBuilder::new();
+        let amount = builder.prop("p", "amount");
+        let total = builder.function("sum", vec![amount]);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .field("p", "country", Some("country"))
+            .select_expr(total, Some("total"));
+        let (arena, root) = builder.build();
+        let compiled = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
+        assert_eq!(
+            compiled.statement,
+            "SELECT \"country\", COALESCE(SUM(\"amount\"), 0) AS \"total\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.country AS \"country\", p.amount AS \"amount\")) GROUP BY \"country\""
+        );
+    }
+
+    #[test]
+    fn sql_pgq_function_form_aggregate_can_order_by_its_projected_alias() {
+        let mut builder = QueryBuilder::new();
+        let amount = builder.prop("p", "amount");
+        let total = builder.function("sum", vec![amount]);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .field("p", "country", Some("country"))
+            .select_expr(total, Some("total"))
+            .order_by(total, false);
+        let (arena, root) = builder.build();
+        let compiled = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
+        assert_eq!(
+            compiled.statement,
+            "SELECT \"country\", COALESCE(SUM(\"amount\"), 0) AS \"total\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.country AS \"country\", p.amount AS \"amount\")) GROUP BY \"country\" ORDER BY \"total\" DESC NULLS FIRST"
+        );
+    }
+
+    #[test]
+    fn sql_pgq_function_form_aggregate_over_a_whole_element_is_rejected() {
+        let mut builder = QueryBuilder::new();
+        let entity = builder.ident("p");
+        let aggregate = builder.function("sum", vec![entity]);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(aggregate, Some("total"));
+        let (arena, root) = builder.build();
+        let err = SqlPgqEmitter::new("g")
+            .visit_query(&arena, root)
+            .unwrap_err();
+        match err {
+            Error::UnsupportedFeature { dialect, feature } => {
+                assert_eq!(dialect, "sql_pgq");
+                assert!(feature.contains("SUM(p)"), "{feature}");
+                assert!(feature.contains("project a property instead"), "{feature}");
+            }
+            other => panic!("Expected UnsupportedFeature, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sql_pgq_nested_function_form_aggregate_is_rejected() {
+        let mut builder = QueryBuilder::new();
+        let amount = builder.prop("p", "amount");
+        let aggregate = builder.function("sum", vec![amount]);
+        let one = builder.literal(1_i64);
+        let nested = builder.binary_expr(aggregate, BinaryOp::Add, one);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(nested, Some("total"));
+        let (arena, root) = builder.build();
+        let err = SqlPgqEmitter::new("g")
+            .visit_query(&arena, root)
+            .unwrap_err();
+        match err {
+            Error::UnsupportedFeature { dialect, feature } => {
+                assert_eq!(dialect, "sql_pgq");
+                assert!(feature.contains("sum(...)"), "{feature}");
+                assert!(feature.contains("own RETURN projection"), "{feature}");
+            }
+            other => panic!("Expected UnsupportedFeature, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sql_pgq_function_form_aggregate_requires_one_argument() {
+        let mut builder = QueryBuilder::new();
+        let aggregate = builder.function("sum", Vec::new());
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(aggregate, Some("total"));
+        let (arena, root) = builder.build();
+        let err = SqlPgqEmitter::new("g")
+            .visit_query(&arena, root)
+            .unwrap_err();
+        match err {
+            Error::EmissionError(message) => {
+                assert!(
+                    message.contains("must take exactly one argument"),
+                    "{message}"
+                );
+            }
+            other => panic!("Expected EmissionError, got {other:?}"),
+        }
+    }
+
     #[test]
     fn sql_pgq_emitter_two_unaliased_same_name_properties() {
         let mut builder = QueryBuilder::new();
@@ -2529,5 +2888,209 @@ mod tests {
             compiled.statement,
             "SELECT COALESCE(SUM(\"age\"), 0) AS \"TotalAge\" FROM GRAPH_TABLE (test_graph MATCH (p IS \"Person\") COLUMNS (p.age AS \"age\"))"
         );
+    }
+
+    #[test]
+    fn sql_pgq_and_duckpgq_substring_adjusts_zero_based_start() {
+        let mut builder = QueryBuilder::new();
+        let name = builder.prop("p", "name");
+        let lit_start = builder.literal(0);
+        let lit_len = builder.literal(3);
+        let two_arg_start = builder.literal(1);
+        let param_start = builder.param("start");
+        let param_len = builder.param("len");
+        let age = builder.prop("p", "age");
+        let offset = builder.literal(24);
+        let expr_start = builder.binary_expr(age, BinaryOp::Sub, offset);
+        let expr_len = builder.literal(2);
+
+        let sub_lit3 = builder.function("substring", vec![name, lit_start, lit_len]);
+        let sub_lit2 = builder.function("substring", vec![name, two_arg_start]);
+        let sub_param = builder.function("substring", vec![name, param_start, param_len]);
+        let sub_expr = builder.function("substring", vec![name, expr_start, expr_len]);
+
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(sub_lit3, Some("s3"))
+            .select_expr(sub_lit2, Some("s2"))
+            .select_expr(sub_param, Some("sp"))
+            .select_expr(sub_expr, Some("se"));
+
+        let (arena, root) = builder.build();
+        for emitter in [
+            SqlPgqEmitter::new("g"),
+            SqlPgqEmitter::new("g").for_duckpgq(),
+        ] {
+            let mut em = emitter;
+            let compiled = em.visit_query(&arena, root).unwrap();
+            assert_eq!(
+                compiled.statement,
+                "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (SUBSTRING(p.name, CAST(($p0) + 1 AS INTEGER), CAST($p1 AS INTEGER)) AS \"s3\", SUBSTRING(p.name, CAST(($p2) + 1 AS INTEGER)) AS \"s2\", SUBSTRING(p.name, CAST(($start) + 1 AS INTEGER), CAST($len AS INTEGER)) AS \"sp\", SUBSTRING(p.name, CAST((p.age - $p3) + 1 AS INTEGER), CAST($p4 AS INTEGER)) AS \"se\"))"
+            );
+        }
+    }
+
+    #[test]
+    fn sql_pgq_split_branches_between_postgres_and_duckpgq() {
+        let mut builder = QueryBuilder::new();
+        let name = builder.prop("p", "name");
+        let delim = builder.literal("i");
+        let split_call = builder.function("split", vec![name, delim]);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(split_call, Some("parts"));
+        let (arena, root) = builder.build();
+
+        let pg = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
+        assert_eq!(
+            pg.statement,
+            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (STRING_TO_ARRAY(p.name, $p0) AS \"parts\"))"
+        );
+
+        let duck = SqlPgqEmitter::new("g")
+            .for_duckpgq()
+            .visit_query(&arena, root)
+            .unwrap();
+        assert_eq!(
+            duck.statement,
+            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (STRING_SPLIT(p.name, $p0) AS \"parts\"))"
+        );
+    }
+
+    #[test]
+    fn sql_pgq_and_duckpgq_type_casts_emit_sql_cast() {
+        let mut builder = QueryBuilder::new();
+        let age = builder.prop("p", "age");
+        let age_str = builder.prop("p", "age_str");
+        let bool_lit = builder.literal("true");
+        let to_s = builder.function("toString", vec![age]);
+        let to_i = builder.function("toInteger", vec![age_str]);
+        let to_f = builder.function("toFloat", vec![age]);
+        let to_b = builder.function("toBoolean", vec![bool_lit]);
+
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(to_s, Some("s"))
+            .select_expr(to_i, Some("i"))
+            .select_expr(to_f, Some("f"))
+            .select_expr(to_b, Some("b"));
+        let (arena, root) = builder.build();
+
+        for mut emitter in [
+            SqlPgqEmitter::new("g"),
+            SqlPgqEmitter::new("g").for_duckpgq(),
+        ] {
+            let compiled = emitter.visit_query(&arena, root).unwrap();
+            assert_eq!(
+                compiled.statement,
+                "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (CAST(p.age AS TEXT) AS \"s\", CAST(p.age_str AS BIGINT) AS \"i\", CAST(p.age AS DOUBLE PRECISION) AS \"f\", CAST($p0 AS BOOLEAN) AS \"b\"))"
+            );
+        }
+    }
+
+    #[test]
+    fn sql_pgq_and_duckpgq_reject_graph_introspection_functions() {
+        let funcs = [
+            "labels",
+            "type",
+            "keys",
+            "properties",
+            "elementId",
+            "id",
+            "nodes",
+            "relationships",
+            "startNode",
+            "endNode",
+        ];
+        for func_name in funcs {
+            let mut builder = QueryBuilder::new();
+            let p_ident = builder.ident("p");
+            let call = builder.function(func_name, vec![p_ident]);
+            builder
+                .match_node(Some("p"), vec!["Person"])
+                .select_expr(call, Some("v"));
+            let (arena, root) = builder.build();
+
+            for emitter in [
+                SqlPgqEmitter::new("g"),
+                SqlPgqEmitter::new("g").for_duckpgq(),
+            ] {
+                let mut em = emitter;
+                let err = em.visit_query(&arena, root).unwrap_err();
+                match err {
+                    Error::UnsupportedFeature { dialect, feature } => {
+                        assert_eq!(dialect, "sql_pgq");
+                        assert!(
+                            feature.contains(func_name),
+                            "Expected '{func_name}' in feature message: {feature}"
+                        );
+                    }
+                    other => panic!("Expected UnsupportedFeature for {func_name}, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sql_pgq_two_arg_round_casts_for_postgres_and_keeps_duckpgq() {
+        let mut builder = QueryBuilder::new();
+        let score = builder.prop("p", "score");
+        let prec = builder.literal(1);
+        let r2 = builder.function("round", vec![score, prec]);
+        let r1 = builder.function("round", vec![score]);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(r2, Some("r2"))
+            .select_expr(r1, Some("r1"));
+        let (arena, root) = builder.build();
+
+        let pg = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
+        assert_eq!(
+            pg.statement,
+            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (ROUND(CAST(p.score AS NUMERIC), CAST($p0 AS INTEGER)) AS \"r2\", ROUND(p.score) AS \"r1\"))"
+        );
+
+        let duck = SqlPgqEmitter::new("g")
+            .for_duckpgq()
+            .visit_query(&arena, root)
+            .unwrap();
+        assert_eq!(
+            duck.statement,
+            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (ROUND(p.score, $p0) AS \"r2\", ROUND(p.score) AS \"r1\"))"
+        );
+    }
+
+    #[test]
+    fn sql_pgq_and_duckpgq_reject_unbounded_quantifiers() {
+        for min_hops in [0u32, 1u32, 2u32] {
+            let mut builder = QueryBuilder::new();
+            builder
+                .r#match()
+                .node(Some("a"), vec!["Person"])
+                .to(vec!["KNOWS"], Some("k"))
+                .hops_opt(Some(min_hops), None)
+                .node(Some("b"), vec!["Person"])
+                .r#return()
+                .field("a", "name", Some("a_name"))
+                .field("b", "name", Some("b_name"));
+            let (arena, root) = builder.build();
+
+            for mut emitter in [
+                SqlPgqEmitter::new("g"),
+                SqlPgqEmitter::new("g").for_duckpgq(),
+            ] {
+                let err = emitter.visit_query(&arena, root).unwrap_err();
+                match err {
+                    Error::UnsupportedFeature { dialect, feature } => {
+                        assert_eq!(dialect, "sql_pgq");
+                        assert!(
+                            feature.contains("upper bound"),
+                            "Expected upper bound hint in feature message: {feature}"
+                        );
+                    }
+                    other => panic!("Expected UnsupportedFeature, got {other:?}"),
+                }
+            }
+        }
     }
 }

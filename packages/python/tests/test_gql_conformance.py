@@ -336,8 +336,8 @@ def test_gql_accepts_identical_merge_sets():
         .on_match_set(Person("p").name == "Ada")
     )
     compiled = q.compile(dialect="iso_gql")
-    assert compiled.statement == "UPSERT (p:Person) SET p.name = $p0, p.name = $p1"
-    assert compiled.parameters == {"p0": "Ada", "p1": "Ada"}
+    assert compiled.statement == "UPSERT (p:Person) SET p.name = $p0"
+    assert compiled.parameters == {"p0": "Ada"}
 
 
 def test_gql_rejects_distinct_merge_sets():

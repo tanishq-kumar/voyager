@@ -42,6 +42,7 @@ from voyager_ogm.bridges.base import (
     BufferedBridgeStream,
     BulkExecutionResult,
     SyncBridgeStreamAsAsync,
+    validate_graph_name,
     validate_pagination_parameters,
 )
 from voyager_ogm.codecs import (
@@ -440,18 +441,40 @@ class DuckDbArrowStream:
 class DuckDbBridge:
     """Synchronous DuckDB driver bridge with zero-copy Polars / Arrow output."""
 
-    def __init__(self, connection: Any, *, install_duckpgq: bool = False) -> None:
+    def __init__(
+        self,
+        connection: Any,
+        graph_name: str | None = None,
+        *,
+        install_duckpgq: bool = False,
+    ) -> None:
         """Initializes DuckDbBridge.
 
         Args:
             connection: DuckDB connection object.
+            graph_name: Optional DuckPGQ property graph name to target.
             install_duckpgq: Install the DuckPGQ extension when it is not already
                 available before loading it. Off by default because installing
                 downloads the extension from the DuckDB extension repository.
         """
+        if graph_name is not None:
+            validate_graph_name(graph_name)
         self.con = connection
+        self._graph_name = graph_name
         self._install_duckpgq = install_duckpgq
         self._duckpgq_loaded = False
+        self.dialect = "duckpgq"
+
+    @property
+    def graph_name(self) -> str | None:
+        """Configured DuckPGQ property graph name, or None."""
+        return self._graph_name
+
+    @graph_name.setter
+    def graph_name(self, value: str | None) -> None:
+        if value is not None:
+            validate_graph_name(value)
+        self._graph_name = value
 
     @staticmethod
     def _arrow_table(rel: Any) -> Any | None:
@@ -1229,16 +1252,41 @@ class DuckDbBridgeTransaction:
 class AsyncDuckDbBridge:
     """Asynchronous DuckDB driver bridge using asyncio worker threads."""
 
-    def __init__(self, connection: Any, *, install_duckpgq: bool = False) -> None:
+    def __init__(
+        self,
+        connection: Any,
+        graph_name: str | None = None,
+        *,
+        install_duckpgq: bool = False,
+    ) -> None:
         """Initializes AsyncDuckDbBridge.
 
         Args:
             connection: DuckDB connection object.
+            graph_name: Optional DuckPGQ property graph name to target.
             install_duckpgq: Install the DuckPGQ extension when it is not already
                 available before loading it. Off by default because installing
                 downloads the extension from the DuckDB extension repository.
         """
-        self.sync_bridge = DuckDbBridge(connection, install_duckpgq=install_duckpgq)
+        if graph_name is not None:
+            validate_graph_name(graph_name)
+        self.sync_bridge = DuckDbBridge(
+            connection, graph_name=graph_name, install_duckpgq=install_duckpgq
+        )
+
+    @property
+    def graph_name(self) -> str | None:
+        """Configured DuckPGQ property graph name, or None."""
+        return self.sync_bridge.graph_name
+
+    @graph_name.setter
+    def graph_name(self, value: str | None) -> None:
+        self.sync_bridge.graph_name = value
+
+    @property
+    def dialect(self) -> str:
+        """Default query dialect for this bridge."""
+        return self.sync_bridge.dialect
 
     def set_install_duckpgq(self, install: bool) -> None:
         """Sets the DuckPGQ install opt-in; see `DuckDbBridge.set_install_duckpgq`."""
