@@ -181,7 +181,10 @@ def test_pgq_scalar_function_mappings():
     compiled = q.compile("sql_pgq", graph_name="g")
     assert 'LOWER(p.name) AS "lower_name"' in compiled.statement
     assert 'UPPER(p.city) AS "upper_city"' in compiled.statement
-    assert 'STRING_SPLIT(p.city, $p0) AS "split_city"' in compiled.statement
+    assert 'STRING_TO_ARRAY(p.city, $p0) AS "split_city"' in compiled.statement
+
+    compiled_duck = q.compile("duckpgq", graph_name="g")
+    assert 'STRING_SPLIT(p.city, $p0) AS "split_city"' in compiled_duck.statement
 
 
 def test_pgq_undirected_and_incoming_traversal():

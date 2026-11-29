@@ -57,12 +57,10 @@
       "parameters": {}
     },
     "sql_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") -[r IS \"KNOWS\"]->{2,} (f IS \"Person\") COLUMNS (p.name))",
-      "parameters": {}
+      "error": "UNSUPPORTED_FEATURE"
     },
     "duck_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") -[r IS \"KNOWS\"]->{2,} (f IS \"Person\") COLUMNS (p.name))",
-      "parameters": {}
+      "error": "UNSUPPORTED_FEATURE"
     }
   }
 }
