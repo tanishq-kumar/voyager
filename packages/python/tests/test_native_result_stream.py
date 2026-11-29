@@ -527,11 +527,18 @@ def test_asyncio_task_cancel_mid_await_recovers_and_replaces_connection() -> Non
             c1 = await stream.next_chunk()
             assert c1 is not None and c1.num_rows == 10
 
+            awaiting = asyncio.Event()
+
             async def pull_next() -> Any:
-                return await stream.next_chunk()
+                pending = stream.next_chunk()
+                awaiting.set()
+                return await pending
 
             task = asyncio.create_task(pull_next())
-            # Wait until stub server receives PULL #2 and enters stall
+            # Prefetch sends PULL #2 while chunk 1 is read, so the stub may already be
+            # stalled before the task runs. Wait for both: the task suspended on
+            # next_chunk() and the server stalled, so the cancel hits a live await.
+            await awaiting.wait()
             await asyncio.to_thread(stub.pull_stalled.wait, 2.0)
             assert stub.pull_stalled.is_set()
 
@@ -676,10 +683,15 @@ def test_in_transaction_stream_fail_fast_commit_rollback_and_cancel() -> None:
             as2 = await atx2.stream("ROWS 50", fetch_size=10)
             _ = await as2.next_chunk()
 
+            tx_awaiting = asyncio.Event()
+
             async def pull_tx_next() -> Any:
-                return await as2.next_chunk()
+                pending = as2.next_chunk()
+                tx_awaiting.set()
+                return await pending
 
             task = asyncio.create_task(pull_tx_next())
+            await tx_awaiting.wait()
             await asyncio.to_thread(stub.pull_stalled.wait, 2.0)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
