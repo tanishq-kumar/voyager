@@ -164,6 +164,11 @@ def test_create_property_graph_accepts_explicit_duckdb_dialect() -> None:
     assert 'LABEL "ZzAggCustomer"' in ddl
 
 
+def _unordered(rows: list[dict[str, Any]]) -> list[tuple[tuple[str, Any], ...]]:
+    """Rows as a sorted list, because the aggregate queries have no ORDER BY."""
+    return sorted(tuple(sorted(row.items())) for row in rows)
+
+
 @pytest.mark.skipif(
     not _duckpgq_available(),
     reason="duckpgq extension is not installed locally; run INSTALL duckpgq FROM community;",
@@ -188,7 +193,7 @@ def test_duckdb_property_graph_and_function_form_aggregate_match_method_form() -
 
         function_rows = session.execute(function_statement).all()
         method_rows = session.execute(method_statement).all()
-        assert function_rows == method_rows
+        assert _unordered(function_rows) == _unordered(method_rows)
         assert sorted(function_rows, key=lambda row: row["product"]) == [
             {"product": "Book", "revenue": 20.0},
             {"product": "Pen", "revenue": 3.0},
@@ -235,7 +240,7 @@ def test_duckpgq_function_form_aggregate_all_functions() -> None:
 
         function_rows = session.execute(build(True).compile("sql_pgq", graph_name=GRAPH_NAME)).all()
         method_rows = session.execute(build(False).compile("sql_pgq", graph_name=GRAPH_NAME)).all()
-        assert function_rows == method_rows
+        assert _unordered(function_rows) == _unordered(method_rows)
         assert len(function_rows) == 1
         row = function_rows[0]
         assert row["rows"] == 3
