@@ -700,11 +700,13 @@ pub(crate) fn escape_sql_ident(ident: &str) -> String {
 }
 
 /// Parses and validates a dialect string for SQL table DDL generation.
+///
+/// Dialect aliases are shared with [`DdlDialect::parse_str`], so table DDL
+/// accepts the same spellings as query compilation (`duck_pgq`, `postgres_age`,
+/// etc.). Only the relational SQL families are valid for table DDL.
 pub fn parse_table_ddl_dialect(dialect: &str) -> Result<DdlDialect> {
-    let norm = dialect.trim().to_ascii_lowercase();
-    match norm.as_str() {
-        "sql" | "postgres" | "postgresql" | "sql_pgq" | "pgq" => Ok(DdlDialect::Sql),
-        "duckdb" | "duckpgq" => Ok(DdlDialect::DuckDb),
+    match DdlDialect::parse_str(dialect) {
+        Some(family @ (DdlDialect::Sql | DdlDialect::DuckDb)) => Ok(family),
         _ => Err(Error::UnsupportedDialect {
             dialect: dialect.to_string(),
             feature: "relational table DDL generation (supported: 'postgres', 'duckdb')"
@@ -1339,45 +1341,38 @@ impl DdlOp {
 pub use crate::schema::DdlDialect;
 
 /// Checks dialect compatibility for a given DDL operation, returning the dialect family.
+///
+/// The alias table lives in [`DdlDialect::parse_str`] and is shared with query
+/// compilation and table DDL, so every spelling the query side accepts reaches
+/// the same DDL family here. Unknown dialects are rejected instead of silently
+/// falling back to openCypher DDL.
 pub fn ensure_ddl_supported(dialect: &str, op: DdlOp) -> Result<DdlDialect> {
-    let norm = dialect.to_ascii_lowercase();
-    if norm == "memgraph" {
-        return Ok(DdlDialect::Memgraph);
-    }
-    if norm == "duckdb" || norm == "duckpgq" {
-        return Ok(DdlDialect::DuckDb);
-    }
-    if norm == "age" || norm == "apache_age" {
-        if matches!(op, DdlOp::CreateIndex | DdlOp::DropIndex) {
-            return Ok(DdlDialect::Age);
-        }
+    let Some(family) = DdlDialect::parse_str(dialect) else {
         return Err(Error::UnsupportedDialect {
-            dialect: "Apache AGE".to_string(),
-            feature: format!(
-                "Cypher '{}' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. CREATE INDEX ON \"<graph>\".\"<Label>\" USING gin (properties)).",
-                op.name()
-            ),
+            dialect: format!("'{dialect}'"),
+            feature: "DDL generation. Supported DDL dialects: cypher/opencypher/neo4j, memgraph, sql/postgres/postgresql/sql_pgq/pgq, falkordb/falkor, age/apache_age/postgres_age, and duckdb/duckpgq/duck_pgq".to_string(),
         });
-    }
-
-    if norm == "falkordb" || norm == "falkor" {
-        if matches!(op, DdlOp::CreateConstraint | DdlOp::DropConstraint) {
-            return Err(Error::UnsupportedDialect {
+    };
+    match family {
+        DdlDialect::Age if matches!(op, DdlOp::CreateConstraint | DdlOp::DropConstraint) => {
+            Err(Error::UnsupportedDialect {
+                dialect: "Apache AGE".to_string(),
+                feature: format!(
+                    "Cypher '{}' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. CREATE INDEX ON \"<graph>\".\"<Label>\" USING gin (properties)).",
+                    op.name()
+                ),
+            })
+        }
+        DdlDialect::FalkorDb
+            if matches!(op, DdlOp::CreateConstraint | DdlOp::DropConstraint) =>
+        {
+            Err(Error::UnsupportedDialect {
                 dialect: "FalkorDB".to_string(),
                 feature: "openCypher constraint queries in GRAPH.QUERY. Constraints in FalkorDB must be managed via native Redis commands ('GRAPH.CONSTRAINT CREATE/DROP <graph_name> UNIQUE NODE <label> PROPERTIES 1 <prop>').".to_string(),
-            });
+            })
         }
-        return Ok(DdlDialect::FalkorDb);
+        other => Ok(other),
     }
-
-    if matches!(
-        norm.as_str(),
-        "sql" | "postgres" | "postgresql" | "sql_pgq" | "pgq"
-    ) {
-        return Ok(DdlDialect::Sql);
-    }
-
-    Ok(DdlDialect::Cypher)
 }
 
 /// Predicate identifying whether a field requires a pure index (excluding unique/primary_key).

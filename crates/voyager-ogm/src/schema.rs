@@ -179,9 +179,9 @@ impl DdlDialect {
             "cypher" | "opencypher" | "neo4j" => Some(Self::Cypher),
             "sql" | "postgres" | "postgresql" | "sql_pgq" | "pgq" => Some(Self::Sql),
             "falkordb" | "falkor" => Some(Self::FalkorDb),
-            "age" | "apache_age" => Some(Self::Age),
+            "age" | "apache_age" | "postgres_age" => Some(Self::Age),
             "memgraph" => Some(Self::Memgraph),
-            "duckdb" | "duckpgq" => Some(Self::DuckDb),
+            "duckdb" | "duckpgq" | "duck_pgq" => Some(Self::DuckDb),
             _ => None,
         }
     }
