@@ -4577,7 +4577,7 @@ fn cypher_path_mode_warnings(dialect: &str, path_mode: Option<&str>) -> Vec<Stri
     let mut warnings = Vec::new();
     if matches!(
         dialect.trim().to_ascii_lowercase().as_str(),
-        "cypher" | "opencypher" | "neo4j" | "memgraph"
+        "cypher" | "opencypher" | "neo4j" | "memgraph" | "falkordb" | "falkor"
     ) && let Some(mode) = path_mode
         && !mode.is_empty()
         && !mode.eq_ignore_ascii_case("none")
@@ -4985,6 +4985,26 @@ mod tests {
             "projections": [["field", "p", "name", null]]
         });
         let result = compile_cypher(&spec).unwrap();
+        assert_eq!(result.compiled.statement, "MATCH (p:Person) RETURN p.name");
+        assert_eq!(result.warnings.len(), 1);
+        assert!(
+            result.warnings[0].contains("does not support explicit path search modes"),
+            "{:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn falkordb_path_mode_warning_is_returned() {
+        let spec = json!({
+            "spec_version": 1,
+            "matches": [{
+                "path_mode": "trail",
+                "paths": [[["node", "p", ["Person"]]]]
+            }],
+            "projections": [["field", "p", "name", null]]
+        });
+        let result = compile_dialect(&spec, "falkordb").unwrap();
         assert_eq!(result.compiled.statement, "MATCH (p:Person) RETURN p.name");
         assert_eq!(result.warnings.len(), 1);
         assert!(

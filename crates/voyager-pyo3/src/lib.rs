@@ -1914,7 +1914,7 @@ fn check_warn_cypher_path_mode(
 ) -> PyResult<()> {
     if matches!(
         dialect.trim().to_ascii_lowercase().as_str(),
-        "cypher" | "opencypher" | "neo4j" | "memgraph"
+        "cypher" | "opencypher" | "neo4j" | "memgraph" | "falkordb" | "falkor"
     ) && let Some(mode) = path_mode
         && !mode.is_empty()
         && !mode.eq_ignore_ascii_case("none")

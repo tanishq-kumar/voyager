@@ -63,7 +63,12 @@ _T_Session = TypeVar("_T_Session")
 
 
 def _default_dialect_for_uri(uri: str) -> str | None:
-    """Returns the default query dialect implied by a connection URI scheme, if any."""
+    """Returns the default query dialect implied by a connection URI scheme, if any.
+
+    ``redis://`` and its TLS/alias variants are FalkorDB schemes in Voyager, matching
+    ``create_bridge``, so they default to the ``falkordb`` dialect. An explicit
+    ``dialect=`` argument always overrides this.
+    """
     stripped = _strip_uri_namespace_prefix(uri)
     if "://" not in stripped:
         return None
@@ -81,6 +86,16 @@ def _default_dialect_for_uri(uri: str) -> str | None:
         return "sql_pgq"
     if scheme == "duckdb":
         return "duckpgq"
+    if scheme in (
+        "falkordb",
+        "falkordbs",
+        "falkor",
+        "redis",
+        "rediss",
+        "valkey",
+        "valkeys",
+    ):
+        return "falkordb"
     return None
 
 
