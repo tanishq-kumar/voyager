@@ -448,6 +448,31 @@ def _resolve_model_specs(
     return resolved
 
 
+def _pgq_ddl_dialect_for_session(session: Any, dialect: str | None) -> str:
+    """Resolves the SQL/PGQ DDL dialect used by `create_property_graph`.
+
+    An explicit ``dialect`` wins. Otherwise a DuckDB bridge or a session whose
+    dialect is ``duckdb``/``duckpgq`` selects the DuckPGQ DDL, and every other
+    session keeps the PostgreSQL SQL/PGQ DDL that this method has always emitted.
+    """
+    if dialect is not None:
+        normalized = dialect.strip().lower()
+        if normalized in ("duckdb", "duckpgq", "duck_pgq"):
+            return "duckdb"
+        if normalized in ("postgres", "postgresql", "pgq", "sql_pgq", ""):
+            return "postgres"
+        return dialect
+    session_dialect = (
+        str(getattr(session, "dialect", "") or getattr(session, "_dialect", "")).strip().lower()
+    )
+    if session_dialect in ("duckdb", "duckpgq", "duck_pgq"):
+        return "duckdb"
+    bridge = getattr(session, "_bridge", None)
+    if bridge is not None and type(bridge).__name__ in ("DuckDbBridge", "AsyncDuckDbBridge"):
+        return "duckdb"
+    return "postgres"
+
+
 class SchemaManager:
     """Manages schema constraints, indexes, graph types, and DDL migrations."""
 
@@ -1190,18 +1215,30 @@ class SchemaManager:
         session: Session,
         graph_name: str,
         *models: type[Node] | type[Relationship],
+        dialect: str | None = None,
     ) -> str:
         """Applies SQL:2023 PGQ `CREATE PROPERTY GRAPH` DDL to the active session.
+
+        The DDL dialect follows the session: an embedded DuckDB bridge or a
+        `duckdb` / `duckpgq` session emits the DuckPGQ form (which omits the
+        PostgreSQL `KEY` and `PROPERTIES` clauses), and every other session emits
+        the PostgreSQL form. Pass ``dialect="duckdb"`` or ``dialect="postgres"``
+        to choose explicitly.
 
         Args:
             session: Active database session (DuckPGQ, or PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)).
             graph_name: Identifier name for the property graph.
             *models: Model classes to register.
+            dialect: Optional SQL/PGQ DDL dialect override (`"duckdb"` or
+                `"postgres"`). Defaults to the session's dialect, preserving the
+                previous PostgreSQL behaviour when no DuckDB session is detected.
 
         Returns:
             The executed DDL statement.
         """
-        ddl = cls.generate_pgq_ddl(graph_name, *models)
+        ddl = cls.generate_pgq_ddl(
+            graph_name, *models, dialect=_pgq_ddl_dialect_for_session(session, dialect)
+        )
         session.execute(ddl)
         return ddl
 

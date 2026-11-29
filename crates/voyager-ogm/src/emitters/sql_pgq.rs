@@ -68,6 +68,63 @@ fn whole_entity_aggregate_feature(func: AggregationFunc, var: &str) -> String {
     )
 }
 
+/// Maps an aggregate function spelled in function form (`fn.sum(x)`) to the
+/// aggregation the SQL/PGQ emitter pushes outside `GRAPH_TABLE`.
+///
+/// Function-form aggregates reach the AST as a plain [`AstNode::FunctionCall`]
+/// with no [`crate::ast::ProjectionItem::aggregation`], so without this mapping
+/// they would be rendered inside `COLUMNS (...)` and produce invalid SQL with
+/// no `GROUP BY`. The method form (`x.sum()`) already carries the aggregation.
+fn aggregate_func_from_function_name(name: &str) -> Option<AggregationFunc> {
+    if name.eq_ignore_ascii_case("count") {
+        Some(AggregationFunc::Count)
+    } else if name.eq_ignore_ascii_case("count_distinct")
+        || name.eq_ignore_ascii_case("countdistinct")
+    {
+        Some(AggregationFunc::CountDistinct)
+    } else if name.eq_ignore_ascii_case("sum") {
+        Some(AggregationFunc::Sum)
+    } else if name.eq_ignore_ascii_case("avg") {
+        Some(AggregationFunc::Avg)
+    } else if name.eq_ignore_ascii_case("min") {
+        Some(AggregationFunc::Min)
+    } else if name.eq_ignore_ascii_case("max") {
+        Some(AggregationFunc::Max)
+    } else if name.eq_ignore_ascii_case("collect") {
+        Some(AggregationFunc::Collect)
+    } else {
+        None
+    }
+}
+
+/// Rewrites one function-form aggregate projection into the equivalent
+/// [`AggregationFunc`] projection so it uses the same outer `SELECT ... GROUP BY`
+/// path as `field.sum()`.
+fn normalize_function_form_aggregate(
+    arena: &QueryAstArena,
+    proj: &ProjectionItem,
+) -> Result<ProjectionItem> {
+    if proj.aggregation.is_some() {
+        return Ok(proj.clone());
+    }
+    let Ok(AstNode::FunctionCall { name, arguments }) = arena.get(proj.expression) else {
+        return Ok(proj.clone());
+    };
+    let Some(func) = aggregate_func_from_function_name(name) else {
+        return Ok(proj.clone());
+    };
+    let [argument] = arguments.as_slice() else {
+        return Err(Error::EmissionError(format!(
+            "Function-form aggregate '{name}(...)' in a SQL/PGQ RETURN projection must take exactly one argument; write it as its own projection, for example 'fn.{name}(field).alias(...)' or the equivalent method form 'field.sum()' on one field, instead of nesting it in another expression"
+        )));
+    };
+    Ok(ProjectionItem {
+        expression: *argument,
+        alias: proj.alias.clone(),
+        aggregation: Some(func),
+    })
+}
+
 /// Target dialect flavor for SQL:PGQ query emission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SqlPgqFlavor {
@@ -426,6 +483,14 @@ impl SqlPgqEmitter {
                 }
             },
             AstNode::FunctionCall { name, arguments } => {
+                if aggregate_func_from_function_name(name).is_some() {
+                    return Err(Error::UnsupportedFeature {
+                        dialect: "sql_pgq".to_string(),
+                        feature: format!(
+                            "Aggregate function '{name}(...)' nested inside another SQL/PGQ expression - an aggregate must be its own RETURN projection so it can be evaluated outside GRAPH_TABLE; write it as 'fn.{name}(field).alias(...)' or the equivalent method form 'field.sum()'"
+                        ),
+                    });
+                }
                 let sql_func = match name.to_ascii_lowercase().as_str() {
                     "tolower" | "lower" => "LOWER",
                     "toupper" | "upper" => "UPPER",
@@ -1139,6 +1204,14 @@ impl AstVisitor for SqlPgqEmitter {
                         .to_string(),
                 ));
             }
+
+            // Treat `fn.sum(x)` / `fn.count(x)` / ... exactly like `x.sum()`:
+            // SQL/PGQ cannot put aggregates inside the `COLUMNS` clause, so the
+            // aggregate has to become an outer SELECT over a projected value.
+            projections_list = projections_list
+                .iter()
+                .map(|proj| normalize_function_form_aggregate(arena, proj))
+                .collect::<Result<Vec<_>>>()?;
 
             for proj in &projections_list {
                 if let Some(func) = proj.aggregation {
@@ -2294,6 +2367,169 @@ mod tests {
             compiled.statement,
             "SELECT COALESCE(SUM(\"age\"), 0) AS \"total_age\", COALESCE(ARRAY_AGG(\"age\") FILTER (WHERE \"age\" IS NOT NULL), []) AS \"ages\" FROM GRAPH_TABLE (g MATCH (n IS \"Person\") WHERE $p0 COLUMNS (n.age AS \"age\"))"
         );
+    }
+
+    fn compile_function_aggregate(name: &str, alias: &str) -> String {
+        let mut builder = QueryBuilder::new();
+        let amount = builder.prop("p", "amount");
+        let aggregate = builder.function(name, vec![amount]);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(aggregate, Some(alias));
+        let (arena, root) = builder.build();
+        SqlPgqEmitter::new("g")
+            .visit_query(&arena, root)
+            .unwrap()
+            .statement
+    }
+
+    #[test]
+    fn sql_pgq_function_form_sum_matches_method_form() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_property_aggregate("p", "amount", AggregationFunc::Sum, Some("revenue"));
+        let (arena, root) = builder.build();
+        let method_form = SqlPgqEmitter::new("g")
+            .visit_query(&arena, root)
+            .unwrap()
+            .statement;
+
+        assert_eq!(compile_function_aggregate("sum", "revenue"), method_form);
+        assert_eq!(
+            method_form,
+            "SELECT COALESCE(SUM(\"amount\"), 0) AS \"revenue\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.amount AS \"amount\"))"
+        );
+    }
+
+    #[test]
+    fn sql_pgq_function_form_aggregates_use_the_outer_select() {
+        let cases = [
+            ("count", "cnt", "COUNT(\"amount\")"),
+            ("avg", "avg_amount", "AVG(\"amount\")"),
+            ("min", "min_amount", "MIN(\"amount\")"),
+            ("max", "max_amount", "MAX(\"amount\")"),
+        ];
+        for (name, alias, call) in cases {
+            let statement = compile_function_aggregate(name, alias);
+            assert_eq!(
+                statement,
+                format!(
+                    "SELECT {call} AS \"{alias}\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.amount AS \"amount\"))"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn sql_pgq_function_form_collect_uses_array_agg() {
+        assert_eq!(
+            compile_function_aggregate("collect", "amounts"),
+            "SELECT COALESCE(ARRAY_AGG(\"amount\") FILTER (WHERE \"amount\" IS NOT NULL), '{}') AS \"amounts\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.amount AS \"amount\"))"
+        );
+    }
+
+    #[test]
+    fn sql_pgq_function_form_mixed_grouped_and_aggregate_columns() {
+        let mut builder = QueryBuilder::new();
+        let amount = builder.prop("p", "amount");
+        let total = builder.function("sum", vec![amount]);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .field("p", "country", Some("country"))
+            .select_expr(total, Some("total"));
+        let (arena, root) = builder.build();
+        let compiled = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
+        assert_eq!(
+            compiled.statement,
+            "SELECT \"country\", COALESCE(SUM(\"amount\"), 0) AS \"total\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.country AS \"country\", p.amount AS \"amount\")) GROUP BY \"country\""
+        );
+    }
+
+    #[test]
+    fn sql_pgq_function_form_aggregate_can_order_by_its_projected_alias() {
+        let mut builder = QueryBuilder::new();
+        let amount = builder.prop("p", "amount");
+        let total = builder.function("sum", vec![amount]);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .field("p", "country", Some("country"))
+            .select_expr(total, Some("total"))
+            .order_by(total, false);
+        let (arena, root) = builder.build();
+        let compiled = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
+        assert_eq!(
+            compiled.statement,
+            "SELECT \"country\", COALESCE(SUM(\"amount\"), 0) AS \"total\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.country AS \"country\", p.amount AS \"amount\")) GROUP BY \"country\" ORDER BY \"total\" DESC NULLS FIRST"
+        );
+    }
+
+    #[test]
+    fn sql_pgq_function_form_aggregate_over_a_whole_element_is_rejected() {
+        let mut builder = QueryBuilder::new();
+        let entity = builder.ident("p");
+        let aggregate = builder.function("sum", vec![entity]);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(aggregate, Some("total"));
+        let (arena, root) = builder.build();
+        let err = SqlPgqEmitter::new("g")
+            .visit_query(&arena, root)
+            .unwrap_err();
+        match err {
+            Error::UnsupportedFeature { dialect, feature } => {
+                assert_eq!(dialect, "sql_pgq");
+                assert!(feature.contains("SUM(p)"), "{feature}");
+                assert!(feature.contains("project a property instead"), "{feature}");
+            }
+            other => panic!("Expected UnsupportedFeature, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sql_pgq_nested_function_form_aggregate_is_rejected() {
+        let mut builder = QueryBuilder::new();
+        let amount = builder.prop("p", "amount");
+        let aggregate = builder.function("sum", vec![amount]);
+        let one = builder.literal(1_i64);
+        let nested = builder.binary_expr(aggregate, BinaryOp::Add, one);
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(nested, Some("total"));
+        let (arena, root) = builder.build();
+        let err = SqlPgqEmitter::new("g")
+            .visit_query(&arena, root)
+            .unwrap_err();
+        match err {
+            Error::UnsupportedFeature { dialect, feature } => {
+                assert_eq!(dialect, "sql_pgq");
+                assert!(feature.contains("sum(...)"), "{feature}");
+                assert!(feature.contains("own RETURN projection"), "{feature}");
+            }
+            other => panic!("Expected UnsupportedFeature, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sql_pgq_function_form_aggregate_requires_one_argument() {
+        let mut builder = QueryBuilder::new();
+        let aggregate = builder.function("sum", Vec::new());
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .select_expr(aggregate, Some("total"));
+        let (arena, root) = builder.build();
+        let err = SqlPgqEmitter::new("g")
+            .visit_query(&arena, root)
+            .unwrap_err();
+        match err {
+            Error::EmissionError(message) => {
+                assert!(
+                    message.contains("must take exactly one argument"),
+                    "{message}"
+                );
+            }
+            other => panic!("Expected EmissionError, got {other:?}"),
+        }
     }
 
     #[test]
