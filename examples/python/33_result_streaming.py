@@ -3,8 +3,9 @@
 Teaches:
     - Modelling a shop (`Customer` -[:PURCHASED {amount, purchased_at}]-> `Product`)
       with `Node` / `Relationship` classes and `Field`s
-    - Building the traversal and its revenue aggregate with `Query`, then compiling
-      the same models for openCypher, Apache AGE, and SQL/PGQ (DuckPGQ)
+    - Building the traversal and its revenue aggregate with `Query`, compiling the
+      same models for openCypher, Apache AGE, and SQL/PGQ (DuckPGQ), and creating
+      the DuckPGQ property graph from the model-generated node and edge tables
     - Streaming in bounded `fetch_size` batches with `Session.stream()` /
       `AsyncSession.stream()` / `Transaction.stream()`
     - `ResultStream` / `AsyncResultStream`: `dicts`, `arrow`, and `polars` batches,
@@ -28,16 +29,20 @@ Why stream instead of `execute()`:
     memory still grows with the result size. Neo4j, Memgraph, PostgreSQL/AGE, and
     DuckDB pull incrementally, so memory stays flat.
 
-    Embedded DuckDB only runs SQL: DuckPGQ can execute one compiled `Query`, but
-    its stream path opens a child cursor without the DuckPGQ grammar, so the
-    offline sections below stream a join over the node and edge tables generated
-    from the same models. The live section runs the `Query` itself.
+    Embedded DuckDB streams the compiled query too: the offline sections build a
+    DuckPGQ property graph over the node and edge tables generated from the same
+    models, then stream the compiled SQL/PGQ `GRAPH_TABLE` statement. DuckPGQ is
+    a community extension; when it cannot be loaded, the example prints one note
+    and streams the equivalent SQL join so every section still runs. The live
+    section runs the `Query` itself on Neo4j or Apache AGE.
 
 Prerequisites:
     - Engine: None (embedded DuckDB, runs offline)
     - Live section (optional): Neo4j on 7687 and/or Apache AGE on 5455,
       database `voyager_graph`, host from `VOYAGER_HOST` (default `localhost`)
     - Extras: `duckdb`, `neo4j`, `psycopg` for the live section
+    - DuckPGQ (optional): `INSTALL duckpgq FROM community;` once, which needs
+      network; without it the offline sections use the SQL join fallback
 
 Run with:
     `uv run python examples/python/33_result_streaming.py`
@@ -47,6 +52,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import math
 import os
 import socket
 import tempfile
@@ -55,6 +61,7 @@ import tracemalloc
 import uuid
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -67,7 +74,6 @@ from voyager_ogm import (
     SchemaManager,
     Session,
     create_bridge,
-    fn,
     node,
     relationship,
 )
@@ -82,9 +88,16 @@ LIVE_CUSTOMERS = 200
 LIVE_PRODUCTS = 20
 LIVE_FETCH_SIZE = 500
 
-# The offline SQL mirror of (Customer)-[:PURCHASED]->(Product). The tables are
-# generated from the models below, so the join follows the same node and edge
-# keys the graph query uses.
+ASYNC_EDGES = 5_000
+ASYNC_CUSTOMERS = 200
+ASYNC_PRODUCTS = 20
+
+GRAPH_NAME = "shop_graph"
+
+# The SQL join fallback for (Customer)-[:PURCHASED]->(Product). It is only used
+# when DuckPGQ cannot be loaded; otherwise the sections stream the compiled
+# SQL/PGQ `GRAPH_TABLE` statement over the property graph built below. The join
+# follows the same node and edge keys generated from the models.
 PURCHASE_SCAN_SQL = (
     "SELECT c.id AS customer_id, c.name AS customer, "
     "p.id AS product_id, p.name AS product, e.amount, e.purchased_at "
@@ -96,6 +109,7 @@ PURCHASE_SCAN_SQL = (
 REVENUE_SQL = (
     "SELECT p.name AS product, e.amount FROM purchased AS e JOIN product AS p ON p.id = e.dst_id"
 )
+AMOUNT_SQL = "SELECT amount FROM purchased"
 
 
 # Step 1: Define the shop graph entities.
@@ -151,13 +165,46 @@ def revenue_query() -> Query:
     customer = Customer(alias="c")
     product = Product(alias="p")
     purchase = Purchased(alias="e")
+    # `purchase.amount.sum()` is an AggregationExpr, so the SQL/PGQ emitter can
+    # push the SUM into the `GRAPH_TABLE` query and add the required GROUP BY.
     return (
         Query.match(customer)
         .to(purchase)
         .node(product)
-        .return_(product=product.name, revenue=fn.sum(purchase.amount))
-        .order_by_desc(fn.sum(purchase.amount))
+        .return_(product=product.name, revenue=purchase.amount.sum())
     )
+
+
+def amounts_query() -> Query:
+    """Builds the minimal purchase projection the Polars section vectorizes."""
+    customer = Customer(alias="c")
+    product = Product(alias="p")
+    purchase = Purchased(alias="e")
+    return Query.match(customer).to(purchase).node(product).return_(amount=purchase.amount)
+
+
+def _try_enable_duckpgq(bridge: Any) -> bool:
+    """Loads DuckPGQ, trying one INSTALL, and returns False instead of raising.
+
+    DuckPGQ is a community extension. `ensure_duckpgq(install=True)` first tries
+    `LOAD duckpgq;` and only runs `INSTALL duckpgq FROM community;` (which needs
+    network) when the extension is missing. A machine without it still runs the
+    offline sections through the SQL join fallback.
+    """
+    if os.environ.get("VOYAGER_EXAMPLE_NO_DUCKPGQ") == "1":
+        return False
+    try:
+        bridge.ensure_duckpgq(install=True)
+        return True
+    except Exception:
+        return False
+
+
+def _stream_statement(query: Query, fallback_sql: str, *, duckpgq: bool) -> str:
+    """Returns the compiled SQL/PGQ statement, or its SQL join fallback."""
+    if duckpgq:
+        return query.compile("sql_pgq", graph_name=GRAPH_NAME).statement
+    return fallback_sql
 
 
 def _port_open(host: str, port: int, timeout: float = 2.0) -> bool:
@@ -197,11 +244,11 @@ def _format_heap(mib: float) -> str:
     return f"{mib:.1f} MiB"
 
 
-def _export_with_stream(session: Session, path: Path) -> tuple[int, int]:
+def _export_with_stream(session: Session, statement: str, path: Path) -> tuple[int, int]:
     """Writes the purchase scan to Parquet one `fetch_size` Arrow batch at a time."""
     rows = 0
     batches = 0
-    with session.stream(PURCHASE_SCAN_SQL, fetch_size=BATCH_SIZE, as_format="arrow") as stream:
+    with session.stream(statement, fetch_size=BATCH_SIZE, as_format="arrow") as stream:
         reader = stream.to_arrow_reader()
         with pq.ParquetWriter(path, reader.schema) as writer:
             for batch in reader:
@@ -213,9 +260,9 @@ def _export_with_stream(session: Session, path: Path) -> tuple[int, int]:
     return rows, batches
 
 
-def _export_with_execute(session: Session, path: Path) -> int:
+def _export_with_execute(session: Session, statement: str, path: Path) -> int:
     """Writes the same scan to Parquet after `execute()` materialized every row."""
-    rows = session.execute(PURCHASE_SCAN_SQL).all()
+    rows = session.execute(statement).all()
     writer: pq.ParquetWriter | None = None
     try:
         for start in range(0, len(rows), BATCH_SIZE):
@@ -229,33 +276,65 @@ def _export_with_execute(session: Session, path: Path) -> int:
     return len(rows)
 
 
-def _print_model_preview() -> None:
-    """Prints one model compiled for each graph target beside the SQL mirror."""
+def _revenue_from_statement(session: Session, statement: str) -> tuple[dict[str, float], int]:
+    """Streams a per-row or pre-aggregated revenue statement into a product dict."""
+    revenue: dict[str, float] = {}
+    rows_seen = 0
+    with session.stream(statement, fetch_size=2_000) as stream:
+        for row in stream.iter_rows():
+            rows_seen += 1
+            if "revenue" in row:
+                revenue[row["product"]] = revenue.get(row["product"], 0.0) + float(row["revenue"])
+            else:
+                revenue[row["product"]] = revenue.get(row["product"], 0.0) + row["amount"]
+    return revenue, rows_seen
+
+
+def _revenue_matches(left: dict[str, float], right: dict[str, float]) -> bool:
+    """Compares two revenue aggregates with a small floating-point tolerance."""
+    if set(left) != set(right):
+        return False
+    return all(math.isclose(left[name], right[name], rel_tol=1e-9, abs_tol=1e-9) for name in left)
+
+
+def _print_model_preview(duckpgq: bool) -> None:
+    """Prints one model compiled for each graph target beside the DuckDB stream target."""
     print("--- [1] The shop graph: one model, three query targets ---")
     print("  openCypher (Neo4j / Memgraph / FalkorDB):")
     print(f"    {purchases_query().compile('cypher').statement}")
     print("  Apache AGE (PostgreSQL 5455):")
-    print(f"    {purchases_query().compile('age', graph_name='shop_graph').statement}")
-    print("  SQL/PGQ (DuckPGQ on DuckDB, execute-only):")
-    print(f"    {purchases_query().compile('sql_pgq', graph_name='shop_graph').statement}")
+    print(f"    {purchases_query().compile('age', graph_name=GRAPH_NAME).statement}")
+    label = "streamed" if duckpgq else "DuckPGQ unavailable, SQL join fallback"
+    print(f"  SQL/PGQ (DuckPGQ on DuckDB, {label}):")
+    print(f"    {_stream_statement(purchases_query(), PURCHASE_SCAN_SQL, duckpgq=duckpgq)}")
     print("  Revenue aggregate (openCypher):")
     print(f"    {revenue_query().compile('cypher').statement}")
-    print("  Offline DuckDB streams the same traversal as a join:")
-    print(f"    {PURCHASE_SCAN_SQL}\n")
+    print("  Revenue aggregate (SQL/PGQ):")
+    print(f"    {_stream_statement(revenue_query(), REVENUE_SQL, duckpgq=duckpgq)}\n")
 
 
-def _offline_duckdb(tmp_dir: Path) -> None:
-    """Runs every offline section against embedded DuckDB."""
-    # Embedded DuckDB only runs SQL: DuckPGQ can execute one compiled Query, but
-    # its stream path opens a child cursor without the DuckPGQ grammar, so the
-    # sections below stream a join over the node/edge tables the models generate.
+def _offline_duckdb(tmp_dir: Path) -> bool:
+    """Runs every offline section against embedded DuckDB.
+
+    Returns:
+        Whether DuckPGQ loaded, so the async section can use the same target.
+    """
+    bridge = create_bridge("duckdb://:memory:")
     session = Session(
-        bridge=create_bridge("duckdb://:memory:"),
+        bridge=bridge,
         dialect="duckpgq",
-        graph_name="shop_graph",
+        graph_name=GRAPH_NAME,
     )
     try:
-        _print_model_preview()
+        duckpgq = _try_enable_duckpgq(bridge)
+        if not duckpgq:
+            print(
+                "  note: DuckPGQ is unavailable (or disabled with "
+                "VOYAGER_EXAMPLE_NO_DUCKPGQ=1); streaming the equivalent SQL join. "
+                "Install it once with `INSTALL duckpgq FROM community;` to stream "
+                "the compiled SQL/PGQ statement."
+            )
+        _print_model_preview(duckpgq)
 
         # ----------------------------------------------------------------
         # 2. Seed the node and edge tables from the model table DDL.
@@ -285,13 +364,26 @@ def _offline_duckdb(tmp_dir: Path) -> None:
         ).all()[0]
         print(
             f"  seeded rows: {seeded['customers']:,} customers, "
-            f"{seeded['products']:,} products, {seeded['purchases']:,} purchases\n"
+            f"{seeded['products']:,} products, {seeded['purchases']:,} purchases"
         )
+        if duckpgq:
+            pgq_ddl = SchemaManager.generate_pgq_ddl(
+                GRAPH_NAME, Customer, Product, Purchased, dialect="duckdb"
+            )
+            session.execute(pgq_ddl)
+            print("  property graph created from the model tables:")
+            for line in pgq_ddl.splitlines():
+                print(f"    {line}")
+            print()
+        else:
+            print("  property graph skipped: DuckPGQ is unavailable\n")
 
         # ----------------------------------------------------------------
         # 3. Parquet export: streaming vs execute(), same output shape.
         # ----------------------------------------------------------------
+        scan_statement = _stream_statement(purchases_query(), PURCHASE_SCAN_SQL, duckpgq=duckpgq)
         print("--- [3] Parquet export: bounded stream vs execute() ---")
+        print(f"  streamed statement: {scan_statement}")
         stream_path = tmp_dir / "purchases_stream.parquet"
         execute_path = tmp_dir / "purchases_execute.parquet"
 
@@ -300,11 +392,11 @@ def _offline_duckdb(tmp_dir: Path) -> None:
 
         def run_stream_export() -> None:
             nonlocal stream_rows, stream_batches
-            stream_rows, stream_batches = _export_with_stream(session, stream_path)
+            stream_rows, stream_batches = _export_with_stream(session, scan_statement, stream_path)
 
         def run_execute_export() -> None:
             nonlocal execute_rows
-            execute_rows = _export_with_execute(session, execute_path)
+            execute_rows = _export_with_execute(session, scan_statement, execute_path)
 
         stream_peak = _measure_peak_mib(run_stream_export)
         execute_peak = _measure_peak_mib(run_execute_export)
@@ -333,7 +425,8 @@ def _offline_duckdb(tmp_dir: Path) -> None:
         # 4. First N rows with an early break: the context manager closes.
         # ----------------------------------------------------------------
         print("--- [4] First rows with an early break ---")
-        with session.stream(PURCHASE_SCAN_SQL, fetch_size=5) as stream:
+        print(f"  streamed statement: {scan_statement}")
+        with session.stream(scan_statement, fetch_size=5) as stream:
             print(
                 f"  columns available before the first batch: {stream.columns}\n"
                 f"  server streaming: {stream.is_server_streaming}"
@@ -356,17 +449,29 @@ def _offline_duckdb(tmp_dir: Path) -> None:
         # 5. iter_rows(): row-by-row processing with a running aggregate.
         # ----------------------------------------------------------------
         print("--- [5] iter_rows(): revenue per product over 200,000 purchases ---")
-        revenue: dict[str, float] = {}
-        rows_seen = 0
-        with session.stream(REVENUE_SQL, fetch_size=2_000) as stream:
-            for row in stream.iter_rows():
-                rows_seen += 1
-                revenue[row["product"]] = revenue.get(row["product"], 0.0) + row["amount"]
+        # Keep one row-level join scan as the baseline for the compiled aggregate.
+        join_revenue, join_rows = _revenue_from_statement(session, REVENUE_SQL)
+        revenue_statement = _stream_statement(revenue_query(), REVENUE_SQL, duckpgq=duckpgq)
+        revenue = join_revenue
+        if duckpgq:
+            revenue, revenue_rows = _revenue_from_statement(session, revenue_statement)
+            matches = _revenue_matches(join_revenue, revenue)
+            print(
+                f"  join baseline: {join_rows:,} rows, {len(join_revenue):,} products, "
+                f"total revenue: {sum(join_revenue.values()):,.2f}"
+            )
+            print(
+                f"  SQL/PGQ aggregate: {revenue_rows:,} rows, {len(revenue):,} products, "
+                f"total revenue: {sum(revenue.values()):,.2f}"
+            )
+            print(f"  matches the join baseline: {'yes' if matches else 'NO'}")
+        else:
+            print(
+                f"  rows: {join_rows:,}, distinct products: {len(revenue):,}, "
+                f"total revenue: {sum(revenue.values()):,.2f}"
+            )
+        print(f"  streamed statement: {revenue_statement}")
         top_products = sorted(revenue.items(), key=lambda item: item[1], reverse=True)[:3]
-        print(
-            f"  rows: {rows_seen:,}, distinct products: {len(revenue):,}, "
-            f"total revenue: {sum(revenue.values()):,.2f}"
-        )
         for name, total in top_products:
             print(f"  {name}: {total:,.2f}")
         print(f"  same aggregate as a graph query: {revenue_query().compile('cypher').statement}\n")
@@ -375,10 +480,12 @@ def _offline_duckdb(tmp_dir: Path) -> None:
         # 6. Polars batches: vectorized work per batch without copying rows.
         # ----------------------------------------------------------------
         print("--- [6] Polars batches (as_format='polars') ---")
+        amount_statement = _stream_statement(amounts_query(), AMOUNT_SQL, duckpgq=duckpgq)
+        print(f"  streamed statement: {amount_statement}")
         polars_batches, polars_total = 0, 0.0
         first_shape: tuple[int, int] = (0, 0)
         with session.stream(
-            "SELECT amount FROM purchased",
+            amount_statement,
             fetch_size=25_000,
             as_format="polars",
         ) as stream:
@@ -396,15 +503,14 @@ def _offline_duckdb(tmp_dir: Path) -> None:
         # 7. A stream inside a transaction: fail-fast, then success.
         # ----------------------------------------------------------------
         print("--- [7] Stream inside a transaction ---")
+        print(f"  streamed statement: {scan_statement}")
         with session.transaction() as tx:
             tx.execute(
                 "CREATE OR REPLACE TABLE recent_purchases AS "
                 "SELECT src_id, dst_id, amount, purchased_at FROM purchased "
                 "ORDER BY purchased_at DESC LIMIT 5000"
             )
-            with tx.stream(
-                "SELECT src_id, dst_id, amount FROM recent_purchases", fetch_size=1_000
-            ) as stream:
+            with tx.stream(scan_statement, fetch_size=1_000) as stream:
                 first_batch = next(iter(stream))
                 print(f"  first in-transaction batch: {len(first_batch):,} rows")
                 try:
@@ -415,26 +521,48 @@ def _offline_duckdb(tmp_dir: Path) -> None:
             print(f"  tx.execute() after close -> {tx_rows:,} rows\n")
     finally:
         session.close()
+    return duckpgq
 
 
-async def _async_section() -> None:
-    """Streams DuckDB purchase rows with AsyncSession and `async for`."""
+async def _async_section(duckpgq: bool) -> None:
+    """Streams the compiled SQL/PGQ purchase query with AsyncSession and `async for`."""
     print("--- [8] AsyncSession.stream() with async for ---")
+    bridge = create_bridge("duckdb://:memory:", is_async=True)
     session = AsyncSession(
-        bridge=create_bridge("duckdb://:memory:", is_async=True),
+        bridge=bridge,
         dialect="duckpgq",
+        graph_name=GRAPH_NAME,
     )
+    ready = duckpgq and _try_enable_duckpgq(bridge)
     try:
+        for statement in SchemaManager.generate_table_ddl(
+            Customer, Product, Purchased, dialect="duckdb"
+        ):
+            await session.execute(statement)
         await session.execute(
-            "CREATE TABLE async_purchases AS "
-            "SELECT i AS purchase_id, CAST(((i % 97) + 1) * 0.5 AS DOUBLE) AS amount "
-            "FROM range(1, 5001) AS t(i)"
+            "INSERT INTO customer "
+            f"SELECT i, 'customer_' || i FROM range(1, {ASYNC_CUSTOMERS + 1}) AS t(i)"
         )
+        await session.execute(
+            "INSERT INTO product "
+            f"SELECT i, 'product_' || i FROM range(1, {ASYNC_PRODUCTS + 1}) AS t(i)"
+        )
+        await session.execute(
+            "INSERT INTO purchased (src_id, dst_id, amount, purchased_at) "
+            f"SELECT 1 + (i % {ASYNC_CUSTOMERS}), 1 + (i % {ASYNC_PRODUCTS}), "
+            f"CAST(((i % 97) + 1) * 0.5 AS DOUBLE), i "
+            f"FROM range(1, {ASYNC_EDGES + 1}) AS t(i)"
+        )
+        if ready:
+            await session.execute(
+                SchemaManager.generate_pgq_ddl(
+                    GRAPH_NAME, Customer, Product, Purchased, dialect="duckdb"
+                )
+            )
+        statement = _stream_statement(purchases_query(), PURCHASE_SCAN_SQL, duckpgq=ready)
+        print(f"  streamed statement: {statement}")
         batches, rows, amount_total = 0, 0, 0.0
-        async with session.stream(
-            "SELECT purchase_id, amount FROM async_purchases ORDER BY purchase_id",
-            fetch_size=500,
-        ) as stream:
+        async with session.stream(statement, fetch_size=500) as stream:
             async for batch in stream:
                 batches += 1
                 rows += len(batch)
@@ -602,9 +730,9 @@ def main() -> None:
     print("=" * 72)
 
     with tempfile.TemporaryDirectory(prefix="voyager_stream_") as tmp:
-        _offline_duckdb(Path(tmp))
+        duckpgq = _offline_duckdb(Path(tmp))
 
-    asyncio.run(_async_section())
+    asyncio.run(_async_section(duckpgq))
     _live_section()
 
     print("=" * 72)
