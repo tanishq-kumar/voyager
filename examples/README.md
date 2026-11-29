@@ -170,4 +170,4 @@ just examples-live
 
 | # | File | What It Teaches | Prerequisites | Run Command |
 | :-: | :--- | :--- | :--- | :--- |
-| 33 | [`33_result_streaming.py`](python/33_result_streaming.py) | Bounded `Session.stream()` / `AsyncSession.stream()` / `Transaction.stream()` batches, `iter_rows()`, `to_arrow_reader()`, Polars batches, flat-memory Parquet export vs `execute()`, transaction fail-fast, and optional live Neo4j/PostgreSQL 19 streaming. | None (embedded DuckDB); Neo4j/PG19 optional for the live section | `uv run python examples/python/33_result_streaming.py` |
+| 33 | [`33_result_streaming.py`](python/33_result_streaming.py) | Bounded `Session.stream()` / `AsyncSession.stream()` / `Transaction.stream()` batches over a modelled shop graph (`Customer`-[:`PURCHASED`]->`Product`), the same `Query` compiled for openCypher, Apache AGE and SQL/PGQ beside the DuckDB SQL mirror, `iter_rows()`, `to_arrow_reader()`, Polars batches, flat-memory Parquet export vs `execute()`, transaction fail-fast, and optional live Neo4j/Apache AGE streaming. | None (embedded DuckDB); Neo4j/AGE optional for the live section | `uv run python examples/python/33_result_streaming.py` |
