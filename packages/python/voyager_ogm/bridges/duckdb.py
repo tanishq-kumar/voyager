@@ -27,6 +27,7 @@ from voyager_ogm.bridges._duckdb_arrow import (
     _duckdb_description_has_timetz,
     _duckdb_description_has_union_json,
     _duckdb_list_child_dtype,
+    _duckdb_quote_identifier,
     _duckdb_relation_description,
     _duckdb_rows_to_arrow,
     _duckdb_timetz_projection,
@@ -58,6 +59,18 @@ _DUCKPGQ_STATEMENT_PATTERN = re.compile(r"\bGRAPH_TABLE\b|\bPROPERTY\s+GRAPH\b",
 
 #: Cypher bulk plans that DuckDB cannot parse; ingest them as relational rows instead.
 _CYPHER_BULK_STATEMENT_PATTERN = re.compile(r"^\s*UNWIND\b", re.IGNORECASE)
+
+#: Relationship path in a bulk plan whose edge table the fallback must populate.
+_BULK_RELATIONSHIP_PATTERN = re.compile(
+    r"-\s*\[\s*[A-Za-z0-9_]*\s*:\s*([A-Za-z0-9_]+)\s*\]\s*(?:->|<-)", re.IGNORECASE
+)
+
+#: Endpoint value keys carried by a bulk relationship batch.
+_BULK_FROM_PATTERN = re.compile(r"row\.from_([A-Za-z0-9_]+)", re.IGNORECASE)
+_BULK_TO_PATTERN = re.compile(r"row\.to_([A-Za-z0-9_]+)", re.IGNORECASE)
+
+#: Bound parameters: a mapping of names, or a sequence for DB-API positional ``?``.
+DuckDbParameters = Mapping[str, Any] | Sequence[Any]
 
 #: Statement shapes whose DuckDB relation API is required rather than the eager DB-API path.
 #: ``DML ... RETURNING`` must run through ``con.sql()`` so the returned rows get the same
@@ -288,10 +301,19 @@ def _adapt_duckdb_value(val: Any, *, json_target: bool = False) -> Any:
     return val
 
 
-def _adapt_duckdb_parameters(statement: str, params: dict[str, Any]) -> dict[str, Any]:
-    """Adapts statement parameters, serialising values whose target column is JSON."""
+def _adapt_duckdb_parameters(
+    statement: str, params: DuckDbParameters
+) -> dict[str, Any] | list[Any]:
+    """Adapts statement parameters, serialising values whose target column is JSON.
+
+    A mapping binds named ``$param`` placeholders; a list or tuple binds DB-API
+    positional ``?`` placeholders. Both forms are passed through unchanged
+    shape-wise, with each value adapted for DuckDB.
+    """
     if not params:
-        return params
+        return {} if isinstance(params, Mapping) else []
+    if not isinstance(params, Mapping):
+        return [_adapt_duckdb_value(value) for value in params]
     json_keys = _duckdb_json_parameter_keys(statement)
     return {
         key: _adapt_duckdb_value(value, json_target=key in json_keys)
@@ -462,11 +484,12 @@ class DuckDbBridge:
         """
         self._install_duckpgq = install
 
-    def _enable_duckpgq_grammar(self) -> None:
-        """Opts this connection into DuckPGQ's SQL/PGQ grammar on DuckDB 2.0+."""
+    def _enable_duckpgq_grammar(self, connection: Any | None = None) -> None:
+        """Opts ``connection`` (default: the main connection) into DuckPGQ's SQL/PGQ grammar."""
+        con = self.con if connection is None else connection
         extensions: list[str] = []
         try:
-            row = self.con.execute("SELECT current_setting('active_grammar_extensions')").fetchone()
+            row = con.execute("SELECT current_setting('active_grammar_extensions')").fetchone()
         except Exception:
             row = None
         current = row[0] if row else None
@@ -476,7 +499,7 @@ class DuckDbBridge:
                 return
         extensions.append("duckpgq")
         encoded = ", ".join(_encode_duckdb_literal(ext) for ext in extensions)
-        self.con.execute(f"SET active_grammar_extensions = [{encoded}];")
+        con.execute(f"SET active_grammar_extensions = [{encoded}];")
 
     def ensure_duckpgq(self, install: bool | None = None) -> None:
         """Loads DuckPGQ and its grammar on this connection once.
@@ -522,10 +545,29 @@ class DuckDbBridge:
         if not self._duckpgq_loaded and _DUCKPGQ_STATEMENT_PATTERN.search(statement):
             self.ensure_duckpgq()
 
+    def _ensure_duckpgq_on_connection(self, connection: Any, statement: str) -> None:
+        """Enables DuckPGQ grammar on a child cursor that will run ``statement``.
+
+        DuckDB loads an extension database-wide but keeps
+        ``active_grammar_extensions`` per connection, so a child cursor opened
+        for streaming needs its own ``LOAD duckpgq`` and ``SET`` before it can
+        parse a ``GRAPH_TABLE`` statement.
+        """
+        if not _DUCKPGQ_STATEMENT_PATTERN.search(statement):
+            return
+        self.ensure_duckpgq()
+        if connection is self.con:
+            return
+        connection.execute("LOAD duckpgq;")
+        self._enable_duckpgq_grammar(connection)
+
     def _format_pgq_statement(
-        self, statement: str, parameters: dict[str, Any]
-    ) -> tuple[str, dict[str, Any]]:
+        self, statement: str, parameters: DuckDbParameters
+    ) -> tuple[str, DuckDbParameters]:
         """Interpolates parameters for DuckPGQ GRAPH_TABLE queries where native parameter binding is unsupported."""
+        if not isinstance(parameters, Mapping):
+            # Positional DB-API parameters have no named placeholder to rewrite.
+            return statement, parameters
         validate_pagination_parameters(statement, parameters)
         if "GRAPH_TABLE" in statement and parameters:
             # DuckPGQ's GRAPH_TABLE grammar has no ANY/ALL keyword, so the
@@ -569,7 +611,7 @@ class DuckDbBridge:
         return statement, parameters
 
     def _execute_sql_relation(
-        self, stmt: str, params: dict[str, Any]
+        self, stmt: str, params: dict[str, Any] | list[Any]
     ) -> tuple[Any, Sequence[Any]] | None:
         """Runs ``stmt`` once via ``con.sql`` when supported, returning ``(relation, description)``."""
         sql_fn = getattr(self.con, "sql", None)
@@ -581,7 +623,7 @@ class DuckDbBridge:
             return None, ()
         return relation, _duckdb_relation_description(relation)
 
-    def _execute_dbapi(self, stmt: str, params: dict[str, Any]) -> Any:
+    def _execute_dbapi(self, stmt: str, params: dict[str, Any] | list[Any]) -> Any:
         """Runs ``stmt`` exactly once through the eager DB-API ``execute()`` path."""
         _duckdb_complete_pending(self.con)
         return self.con.execute(stmt, params)
@@ -594,7 +636,7 @@ class DuckDbBridge:
         return self._arrow_table(relation)
 
     def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self, statement: str, parameters: DuckDbParameters | None = None
     ) -> list[dict[str, Any]]:
         """Executes query on DuckDB.
 
@@ -664,7 +706,7 @@ class DuckDbBridge:
         self,
         connection: Any,
         stmt: str,
-        params: dict[str, Any],
+        params: dict[str, Any] | list[Any],
         fetch_size: int,
         *,
         cursor: Any = None,
@@ -690,7 +732,7 @@ class DuckDbBridge:
     def stream(
         self,
         statement: str,
-        parameters: dict[str, Any] | None = None,
+        parameters: DuckDbParameters | None = None,
         fetch_size: int = 1_000,
     ) -> Any:
         """Opens a DuckDB Arrow record batch stream over an isolated child cursor.
@@ -714,12 +756,13 @@ class DuckDbBridge:
         fetch_size = max(1, int(fetch_size))
         stream_con = self.con.cursor()
         try:
+            self._ensure_duckpgq_on_connection(stream_con, stmt)
             return self._open_arrow_stream(stream_con, stmt, params, fetch_size, cursor=stream_con)
         except BaseException:
             stream_con.close()
             raise
 
-    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+    def execute_to_arrow(self, statement: str, parameters: DuckDbParameters | None = None) -> Any:
         """Executes a query and returns an Arrow table with Voyager's export types.
 
         ``UUID`` columns use ``fixed_size_binary(16)`` (``arrow.uuid`` storage),
@@ -762,7 +805,7 @@ class DuckDbBridge:
         return _duckdb_arrow_table_to_canonical(arrow_table, description)
 
     def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self, statement: str, parameters: DuckDbParameters | None = None
     ) -> pl.DataFrame:
         """Executes query and streams to Polars DataFrame from the Arrow result.
 
@@ -878,9 +921,12 @@ class DuckDbBridge:
         """Fallback for relational graph tables in DuckDB when raw Cypher UNWIND is executed."""
         if not batch_data:
             return
-        import re
-
         import pyarrow as pa
+
+        relationship = _BULK_RELATIONSHIP_PATTERN.search(statement)
+        if relationship is not None:
+            self._fallback_bulk_ingest_relationships(statement, relationship.group(1), batch_data)
+            return
 
         match = re.search(r":([A-Za-z0-9_]+)", statement)
         table_name = match.group(1) if match else "entities"
@@ -900,6 +946,63 @@ class DuckDbBridge:
 
             self.con.execute(
                 f"INSERT OR REPLACE INTO {table_name} BY NAME SELECT * FROM _voyager_temp_batch"
+            )
+        finally:
+            self.con.unregister("_voyager_temp_batch")
+
+    def _fallback_bulk_ingest_relationships(
+        self, statement: str, rel_type: str, batch_data: list[dict[str, Any]]
+    ) -> None:
+        """Inserts a relationship bulk batch into the generated SQL/PGQ edge table.
+
+        ``SchemaManager.generate_table_ddl(..., dialect="duckdb")`` emits the
+        edge table as ``<type_name>`` with a surrogate ``id``, endpoint columns
+        ``src_<primary key>`` / ``dst_<primary key>``, and the relationship
+        properties. The openCypher bulk plan carries the endpoints as
+        ``from_<key>`` / ``to_<key>``, so rename them and insert the columns the
+        edge table actually has. A missing edge table is created from the batch.
+        """
+        import pyarrow as pa
+
+        from_match = _BULK_FROM_PATTERN.search(statement)
+        to_match = _BULK_TO_PATTERN.search(statement)
+        from_key = from_match.group(1) if from_match else "id"
+        to_key = to_match.group(1) if to_match else "id"
+        src_column = f"src_{from_key}"
+        dst_column = f"dst_{to_key}"
+
+        rows: list[dict[str, Any]] = []
+        for record in batch_data:
+            row = dict(record)
+            if f"from_{from_key}" in row:
+                row[src_column] = row.pop(f"from_{from_key}")
+            if f"to_{to_key}" in row:
+                row[dst_column] = row.pop(f"to_{to_key}")
+            rows.append(row)
+
+        table_name = rel_type.lower()
+        table = _duckdb_quote_identifier(table_name)
+        tbl = pa.Table.from_pylist(rows)
+        self.con.register("_voyager_temp_batch", tbl)
+        try:
+            tables = [r[0] for r in self.con.execute("SHOW TABLES").fetchall()]
+            if table_name not in tables:
+                self.con.execute(f"CREATE TABLE {table} AS SELECT * FROM _voyager_temp_batch")
+                return
+
+            table_columns = {
+                str(row[0]) for row in self.con.execute(f"DESCRIBE {table}").fetchall()
+            }
+            insert_columns = [column for column in tbl.column_names if column in table_columns]
+            missing = [column for column in (src_column, dst_column) if column not in table_columns]
+            if missing:
+                raise RuntimeError(
+                    f"DuckDB edge table {table} has no endpoint column(s) {missing}; "
+                    'expected the layout from generate_table_ddl(..., dialect="duckdb")'
+                )
+            quoted = ", ".join(_duckdb_quote_identifier(column) for column in insert_columns)
+            self.con.execute(
+                f"INSERT INTO {table} ({quoted}) SELECT {quoted} FROM _voyager_temp_batch"
             )
         finally:
             self.con.unregister("_voyager_temp_batch")
@@ -998,7 +1101,7 @@ class DuckDbBridgeTransaction:
     def stream(
         self,
         statement: str,
-        parameters: dict[str, Any] | None = None,
+        parameters: DuckDbParameters | None = None,
         fetch_size: int = 1_000,
     ) -> Any:
         """Opens a DuckDB Arrow stream on this transaction's own connection.
@@ -1030,7 +1133,7 @@ class DuckDbBridgeTransaction:
         return stream
 
     def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self, statement: str, parameters: DuckDbParameters | None = None
     ) -> list[dict[str, Any]]:
         """Executes a statement inside the transaction through the DuckPGQ bridge."""
         self._ensure_executable()
@@ -1042,7 +1145,7 @@ class DuckDbBridgeTransaction:
             raise
 
     def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self, statement: str, parameters: DuckDbParameters | None = None
     ) -> pl.DataFrame:
         """Executes a statement through the DuckPGQ bridge and returns Polars."""
         self._ensure_executable()
@@ -1053,7 +1156,7 @@ class DuckDbBridgeTransaction:
             self._mark_failed()
             raise
 
-    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+    def execute_to_arrow(self, statement: str, parameters: DuckDbParameters | None = None) -> Any:
         """Executes a statement through the DuckPGQ bridge and returns Arrow."""
         self._ensure_executable()
         self._ensure_no_open_stream()
@@ -1146,7 +1249,7 @@ class AsyncDuckDbBridge:
         self.sync_bridge.ensure_duckpgq(install)
 
     async def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self, statement: str, parameters: DuckDbParameters | None = None
     ) -> list[dict[str, Any]]:
         """Asynchronously executes query.
 
@@ -1162,7 +1265,7 @@ class AsyncDuckDbBridge:
     async def stream(
         self,
         statement: str,
-        parameters: dict[str, Any] | None = None,
+        parameters: DuckDbParameters | None = None,
         fetch_size: int = 1_000,
     ) -> SyncBridgeStreamAsAsync:
         """Opens a DuckDB Arrow record batch stream off the event loop.
@@ -1179,7 +1282,7 @@ class AsyncDuckDbBridge:
         return SyncBridgeStreamAsAsync(stream, offload=True)
 
     async def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self, statement: str, parameters: DuckDbParameters | None = None
     ) -> pl.DataFrame:
         """Asynchronously streams query results to Polars DataFrame.
 
@@ -1193,7 +1296,7 @@ class AsyncDuckDbBridge:
         return await asyncio.to_thread(self.sync_bridge.execute_to_polars, statement, parameters)
 
     async def execute_to_arrow(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self, statement: str, parameters: DuckDbParameters | None = None
     ) -> Any:
         """Asynchronously streams query results to an Arrow table."""
         return await asyncio.to_thread(self.sync_bridge.execute_to_arrow, statement, parameters)
@@ -1253,7 +1356,7 @@ class AsyncDuckDbBridgeTransaction:
     async def stream(
         self,
         statement: str,
-        parameters: dict[str, Any] | None = None,
+        parameters: DuckDbParameters | None = None,
         fetch_size: int = 1_000,
     ) -> SyncBridgeStreamAsAsync:
         """Opens an Arrow stream on the transaction's own connection.
@@ -1274,7 +1377,7 @@ class AsyncDuckDbBridgeTransaction:
         return SyncBridgeStreamAsAsync(stream, offload=True)
 
     async def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self, statement: str, parameters: DuckDbParameters | None = None
     ) -> list[dict[str, Any]]:
         """Executes a statement inside the transaction."""
         try:
@@ -1284,7 +1387,7 @@ class AsyncDuckDbBridgeTransaction:
             raise
 
     async def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self, statement: str, parameters: DuckDbParameters | None = None
     ) -> pl.DataFrame:
         """Executes a statement and returns a Polars DataFrame."""
         try:
@@ -1294,7 +1397,7 @@ class AsyncDuckDbBridgeTransaction:
             raise
 
     async def execute_to_arrow(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self, statement: str, parameters: DuckDbParameters | None = None
     ) -> Any:
         """Executes a statement and returns an Arrow table."""
         try:
