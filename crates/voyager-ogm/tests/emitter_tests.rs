@@ -470,3 +470,251 @@ fn test_empty_with_is_safely_ignored() {
 
     assert_eq!(compiled.statement, "MATCH (p:Person) RETURN p.name");
 }
+
+#[test]
+fn test_clauses_reordered_across_with_are_rejected_with_actionable_error() {
+    use voyager_ogm::builder::{
+        RelationshipBatchSpec, RelationshipConnectSpec, RelationshipDisconnectSpec,
+        RelationshipEndpoint,
+    };
+
+    // 1. MATCH after WITH (BH-09)
+    let mut b = QueryBuilder::new();
+    b.r#match()
+        .node(Some("p1"), vec!["Person"])
+        .where_eq("p1", "name", "Alice")
+        .r#with()
+        .field("p1", "", None::<&str>)
+        .r#match()
+        .node_var("p1")
+        .to(vec!["KNOWS"], Some("k"))
+        .node(Some("p2"), vec!["Person"])
+        .r#return()
+        .field("p1", "name", Some("a"))
+        .field("p2", "name", Some("b"));
+    let err = b.try_build().unwrap_err();
+    match err {
+        voyager_ogm::Error::InvalidClause(msg) => {
+            assert!(msg.contains("MATCH after WITH is not supported"), "{msg}");
+            assert!(msg.contains("fixed order"), "{msg}");
+            assert!(
+                msg.contains("Multi-stage queries are not supported yet"),
+                "{msg}"
+            );
+            assert!(msg.contains("before .with_()"), "{msg}");
+            assert!(!msg.contains("not in scope"), "{msg}");
+            assert!(!msg.contains('#'), "{msg}");
+        }
+        other => panic!("expected InvalidClause, got {other:?}"),
+    }
+
+    // 2. OPTIONAL MATCH after WITH
+    let mut b = QueryBuilder::new();
+    b.r#match()
+        .node(Some("p1"), vec!["Person"])
+        .r#with()
+        .field("p1", "", None::<&str>)
+        .optional_match()
+        .node_var("p1")
+        .to(vec!["KNOWS"], Some("k"))
+        .node(Some("p2"), vec!["Person"]);
+    let msg = b.try_build().unwrap_err().to_string();
+    assert!(
+        msg.contains("OPTIONAL MATCH after WITH is not supported"),
+        "{msg}"
+    );
+
+    // 3. UNWIND (both unwind and unwind_param) after WITH
+    let mut b = QueryBuilder::new();
+    b.r#match().node(Some("p1"), vec!["Person"]);
+    let list = b.list_literal(vec![]);
+    b.r#with()
+        .field("p1", "", None::<&str>)
+        .unwind(list, "item");
+    let msg = b.try_build().unwrap_err().to_string();
+    assert!(msg.contains("UNWIND after WITH is not supported"), "{msg}");
+
+    let mut b = QueryBuilder::new();
+    b.r#match()
+        .node(Some("p1"), vec!["Person"])
+        .r#with()
+        .field("p1", "", None::<&str>)
+        .unwind_param("batch", "item");
+    let msg = b.try_build().unwrap_err().to_string();
+    assert!(msg.contains("UNWIND after WITH is not supported"), "{msg}");
+
+    // 4. LOAD CSV after WITH
+    let mut b = QueryBuilder::new();
+    b.r#match()
+        .node(Some("p1"), vec!["Person"])
+        .r#with()
+        .field("p1", "", None::<&str>)
+        .load_csv("file:///a.csv", true, "row");
+    let msg = b.try_build().unwrap_err().to_string();
+    assert!(
+        msg.contains("LOAD CSV after WITH is not supported"),
+        "{msg}"
+    );
+
+    // 5. LET and FILTER after WITH
+    let mut b = QueryBuilder::new();
+    b.r#match().node(Some("p1"), vec!["Person"]);
+    let lit = b.literal(1i64);
+    b.r#with().field("p1", "", None::<&str>).let_("x", lit);
+    let msg = b.try_build().unwrap_err().to_string();
+    assert!(msg.contains("LET after WITH is not supported"), "{msg}");
+
+    let mut b = QueryBuilder::new();
+    b.r#match().node(Some("p1"), vec!["Person"]);
+    let cond = b.literal(true);
+    b.r#with().field("p1", "", None::<&str>).filter_(cond);
+    let msg = b.try_build().unwrap_err().to_string();
+    assert!(msg.contains("FILTER after WITH is not supported"), "{msg}");
+
+    // 6. WITH after mutations (CREATE, MERGE, SET, DELETE, DETACH DELETE, REMOVE) and RETURN
+    let mut b = QueryBuilder::new();
+    b.create()
+        .node(Some("p1"), vec!["Person"])
+        .r#with()
+        .field("p1", "", None::<&str>);
+    let msg = b.try_build().unwrap_err().to_string();
+    assert!(
+        msg.contains("WITH after a mutation is not supported"),
+        "{msg}"
+    );
+
+    let mut b = QueryBuilder::new();
+    b.r#match()
+        .node(Some("p1"), vec!["Person"])
+        .r#with()
+        .field("p1", "", None::<&str>)
+        .set_property("p1", "name", "Bob")
+        .r#with()
+        .field("p1", "", None::<&str>);
+    let msg = b.try_build().unwrap_err().to_string();
+    assert!(
+        msg.contains("WITH after a mutation is not supported"),
+        "{msg}"
+    );
+
+    let mut b = QueryBuilder::new();
+    b.r#match()
+        .node(Some("p1"), vec!["Person"])
+        .delete(vec!["p1"])
+        .with_clause(false, vec![], vec![], None, None, None);
+    let msg = b.try_build().unwrap_err().to_string();
+    assert!(
+        msg.contains("WITH after a mutation is not supported"),
+        "{msg}"
+    );
+
+    let mut b = QueryBuilder::new();
+    b.r#match()
+        .node(Some("p1"), vec!["Person"])
+        .r#return()
+        .field("p1", "name", None::<&str>)
+        .r#with()
+        .field("p1", "", None::<&str>);
+    let msg = b.try_build().unwrap_err().to_string();
+    assert!(msg.contains("WITH after RETURN is not supported"), "{msg}");
+
+    // 7. Relationship helpers that emit MATCH/UNWIND after WITH
+    let ep_a = RelationshipEndpoint::new("a", vec!["Person"], "name", "Alice");
+    let ep_b = RelationshipEndpoint::new("b", vec!["Person"], "name", "Bob");
+
+    let mut b = QueryBuilder::new();
+    b.r#match()
+        .node(Some("p"), vec!["Person"])
+        .r#with()
+        .field("p", "", None::<&str>);
+    let err = b
+        .connect_relationship(&RelationshipConnectSpec {
+            source: ep_a.clone(),
+            target: ep_b.clone(),
+            rel_type: "KNOWS".into(),
+            direction: Direction::Outgoing,
+            properties: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("MATCH after WITH is not supported")
+    );
+
+    let mut b = QueryBuilder::new();
+    b.r#match()
+        .node(Some("p"), vec!["Person"])
+        .r#with()
+        .field("p", "", None::<&str>);
+    let err = b
+        .disconnect_relationship(&RelationshipDisconnectSpec {
+            source: ep_a.clone(),
+            target: ep_b.clone(),
+            rel_type: "KNOWS".into(),
+            direction: Direction::Outgoing,
+            rel_variable: "r".into(),
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("MATCH after WITH is not supported")
+    );
+
+    let mut b = QueryBuilder::new();
+    b.r#match()
+        .node(Some("p"), vec!["Person"])
+        .r#with()
+        .field("p", "", None::<&str>);
+    let err = b
+        .relationship_batch(&RelationshipBatchSpec {
+            source: ep_a,
+            target: ep_b,
+            rel_type: "KNOWS".into(),
+            direction: Direction::Outgoing,
+            rel_variable: None,
+            properties: vec![],
+            batch_param: "targets".into(),
+            row_alias: "row".into(),
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("UNWIND after WITH is not supported")
+    );
+}
+
+#[test]
+fn test_valid_with_and_mutation_after_with_still_build() {
+    // Mutation after WITH is in emission order and remains valid.
+    let mut b = QueryBuilder::new();
+    b.r#match()
+        .node(Some("p"), vec!["Person"])
+        .r#with()
+        .field("p", "", None::<&str>)
+        .set_property("p", "age", 30i64)
+        .r#return()
+        .field("p", "name", None::<&str>);
+    let (arena, root) = b.try_build().expect("valid WITH + SET + RETURN");
+    let compiled = CypherEmitter::new().visit_query(&arena, root).unwrap();
+    assert_eq!(
+        compiled.statement,
+        "MATCH (p:Person) WITH p SET p.age = $p0 RETURN p.name"
+    );
+
+    // Chained WITH clauses remain valid.
+    let mut b2 = QueryBuilder::new();
+    b2.r#match()
+        .node(Some("p"), vec!["Person"])
+        .r#with()
+        .field("p", "name", Some("n"))
+        .r#with()
+        .field("n", "", None::<&str>)
+        .r#return()
+        .field("n", "", None::<&str>);
+    let (arena2, root2) = b2.try_build().expect("chained WITH clauses");
+    let compiled2 = CypherEmitter::new().visit_query(&arena2, root2).unwrap();
+    assert_eq!(
+        compiled2.statement,
+        "MATCH (p:Person) WITH p.name AS n WITH n RETURN n"
+    );
+}

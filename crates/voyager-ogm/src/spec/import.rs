@@ -3706,6 +3706,10 @@ fn build_query_internal(
 
     reject_unknown_keys(spec, path, ROOT_SPEC_KEYS, "top-level query spec")?;
 
+    // Query Spec documents are unordered JSON maps whose keys represent fixed
+    // AST slots; let the spec consumer populate builder slots in key order.
+    builder.ignore_clause_order();
+
     let mut produced_clause = false;
     let mut mutation_count = 0usize;
     let mut with_clause_count = 0usize;

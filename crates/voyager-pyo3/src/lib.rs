@@ -2071,6 +2071,15 @@ pub struct PyQueryBuilder {
     inner: QueryBuilder,
 }
 
+impl PyQueryBuilder {
+    fn take_builder_error(&mut self) -> PyResult<()> {
+        if let Some(msg) = self.inner.take_build_error() {
+            return Err(make_voyager_err(voyager_ogm::ErrorCode::InvalidClause, msg));
+        }
+        Ok(())
+    }
+}
+
 #[pymethods]
 impl PyQueryBuilder {
     #[new]
@@ -2080,12 +2089,14 @@ impl PyQueryBuilder {
         }
     }
 
-    fn r#match(&mut self) {
+    fn r#match(&mut self) -> PyResult<()> {
         self.inner.r#match();
+        self.take_builder_error()
     }
 
-    fn optional_match(&mut self) {
+    fn optional_match(&mut self) -> PyResult<()> {
         self.inner.optional_match();
+        self.take_builder_error()
     }
 
     fn pattern(&mut self) {
@@ -2147,6 +2158,7 @@ impl PyQueryBuilder {
             seen_vars.unwrap_or_default().into_iter().collect();
         self.inner
             .import_match_patterns(&mut other_ref.inner, &mut vars_set);
+        self.take_builder_error()?;
         Ok(vars_set.into_iter().collect())
     }
 
@@ -2408,13 +2420,15 @@ impl PyQueryBuilder {
             .where_property(var, prop, BinaryOp::EndsWith, LiteralValue::String(val));
     }
 
-    fn r#with(&mut self) {
+    fn r#with(&mut self) -> PyResult<()> {
         self.inner.r#with();
+        self.take_builder_error()
     }
 
     #[pyo3(name = "with_")]
-    fn with_py(&mut self) {
+    fn with_py(&mut self) -> PyResult<()> {
         self.inner.r#with();
+        self.take_builder_error()
     }
 
     fn r#return(&mut self) {
@@ -2497,7 +2511,7 @@ impl PyQueryBuilder {
                 direction,
                 rel_variable: relationship_spec_optional_string(spec, "rel_variable")?,
             });
-        Ok(())
+        self.take_builder_error()
     }
 
     fn connect_relationship(&mut self, spec: &Bound<'_, PyDict>) -> PyResult<()> {
@@ -2512,7 +2526,7 @@ impl PyQueryBuilder {
                 direction,
                 properties: relationship_spec_properties(spec)?,
             })
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
         Ok(())
     }
 
@@ -2528,7 +2542,7 @@ impl PyQueryBuilder {
                 direction,
                 rel_variable: relationship_spec_string(spec, "rel_variable")?,
             })
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
         Ok(())
     }
 
@@ -2549,7 +2563,7 @@ impl PyQueryBuilder {
                 row_alias: relationship_spec_optional_string(spec, "row_alias")?
                     .unwrap_or_else(|| "target_key".to_string()),
             })
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
         Ok(())
     }
 
@@ -2608,13 +2622,15 @@ impl PyQueryBuilder {
         self.inner.detach_delete(targets);
     }
 
-    fn unwind(&mut self, param_name: String, alias: String) {
+    fn unwind(&mut self, param_name: String, alias: String) -> PyResult<()> {
         self.inner.unwind_param(param_name, alias);
+        self.take_builder_error()
     }
 
     #[pyo3(signature = (url, with_headers=true, alias="row".to_string()))]
-    fn load_csv(&mut self, url: String, with_headers: bool, alias: String) {
+    fn load_csv(&mut self, url: String, with_headers: bool, alias: String) -> PyResult<()> {
         self.inner.load_csv(url, with_headers, alias);
+        self.take_builder_error()
     }
 
     fn remove_property(&mut self, var: String, prop: String) {
@@ -2723,13 +2739,13 @@ impl PyQueryBuilder {
     fn let_(&mut self, variable: String, expr: &Bound<'_, PyAny>) -> PyResult<()> {
         let h = py_to_node_handle(&mut self.inner, expr)?;
         self.inner.let_(variable, h);
-        Ok(())
+        self.take_builder_error()
     }
 
     fn filter_(&mut self, predicate: &Bound<'_, PyAny>) -> PyResult<()> {
         let h = py_to_node_handle(&mut self.inner, predicate)?;
         self.inner.filter_(h);
-        Ok(())
+        self.take_builder_error()
     }
 
     fn linear_filter(&mut self, predicate: &Bound<'_, PyAny>) -> PyResult<()> {

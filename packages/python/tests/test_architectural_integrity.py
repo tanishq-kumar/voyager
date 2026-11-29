@@ -167,16 +167,16 @@ def test_fluent_chaining_lifecycle_integrity():
     q.match(p).edge(Knows).node(p2)
     assert_architectural_integrity(q)
 
-    # 10. WITH clause
-    q.with_(p_name=p.name, p2_age=p2.age)
-    assert_architectural_integrity(q)
-
-    # 11. LET linear statement
+    # 10. LET linear statement
     q.let_("senior", p2.age >= 65)
     assert_architectural_integrity(q)
 
-    # 12. Linear filter
+    # 11. Linear filter
     q.linear_filter(p2.age >= 65)
+    assert_architectural_integrity(q)
+
+    # 12. WITH clause
+    q.with_(p_name=p.name, p2_age=p2.age)
     assert_architectural_integrity(q)
 
     # 13. RETURN clause
