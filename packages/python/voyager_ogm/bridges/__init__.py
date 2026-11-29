@@ -256,7 +256,10 @@ def create_bridge(
             if not reg_is_async and matcher(driver_or_connection):
                 sync_inst = bridge_cls(driver_or_connection)
                 if isinstance(sync_inst, DuckDbBridge):
-                    return AsyncDuckDbBridge(driver_or_connection)
+                    return AsyncDuckDbBridge(
+                        driver_or_connection,
+                        graph_name=graph_name if graph_name is not None else sync_inst.graph_name,
+                    )
                 elif isinstance(sync_inst, FalkorDBBridge):
                     return AsyncFalkorDBBridge(
                         driver_or_connection,
@@ -265,10 +268,11 @@ def create_bridge(
                 elif isinstance(sync_inst, RelateBridge):
                     return AsyncRelateBridge(driver_or_connection)
                 elif isinstance(sync_inst, PostgresBridge):
-                    async_inst = AsyncPostgresBridge(driver_or_connection)
-                    if graph_name is not None:
-                        async_inst.graph_name = graph_name
-                    return async_inst
+                    return AsyncPostgresBridge(
+                        driver_or_connection,
+                        graph_name=graph_name if graph_name is not None else sync_inst.graph_name,
+                        dialect=sync_inst.dialect,
+                    )
 
     # If a database connection URI string was provided, attempt to auto-instantiate the official driver
     if isinstance(driver_or_connection, str):
@@ -320,11 +324,15 @@ def create_bridge(
             from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 
             parsed_bolt = urlsplit(driver_or_connection)
+            bolt_scheme = parsed_bolt.scheme.lower()
+            if bolt_scheme.startswith("memgraph"):
+                # neo4j driver rejects memgraph* schemes; Memgraph speaks direct Bolt.
+                bolt_scheme = bolt_scheme.replace("memgraph", "bolt", 1)
             netloc = parsed_bolt.netloc
             hostport = netloc.rsplit("@", 1)[-1]
             bolt_clean_uri = urlunsplit(
                 (
-                    parsed_bolt.scheme,
+                    bolt_scheme,
                     hostport,
                     parsed_bolt.path,
                     "",
@@ -384,10 +392,21 @@ def create_bridge(
                     "Install the optional extra with: "
                     "pip install \"voyager-ogm[duckdb]\", or pass fallback='mock' for offline testing."
                 ) from e
-            path = driver_or_connection.replace("duckdb://", "") or ":memory:"
+            from urllib.parse import parse_qs, urlsplit
+
+            parsed_duck = urlsplit(driver_or_connection)
+            qs = parse_qs(parsed_duck.query)
+            uri_graph = qs.get("graph", qs.get("graph_name", [None]))[0]
+            resolved_graph = graph_name if graph_name is not None else uri_graph
+            if resolved_graph is not None:
+                validate_graph_name(resolved_graph)
+
+            path = f"{parsed_duck.netloc}{parsed_duck.path}" or ":memory:"
             duck_conn = duckdb.connect(path)
-            duck_bridge = DuckDbBridge(duck_conn)
-            return AsyncDuckDbBridge(duck_conn) if is_async else duck_bridge
+            duck_bridge = DuckDbBridge(duck_conn, graph_name=resolved_graph)
+            return (
+                AsyncDuckDbBridge(duck_conn, graph_name=resolved_graph) if is_async else duck_bridge
+            )
         elif scheme in (
             "postgresql",
             "postgres",
@@ -456,11 +475,14 @@ def create_bridge(
                 pg_kwargs["user"] = auth[0]
                 pg_kwargs["password"] = auth[1]
 
+            pg_dialect = "age" if is_age_scheme else "sql_pgq"
             pg_conn = psycopg.connect(clean_pg_uri, **pg_kwargs)
             setup_postgres_age(pg_conn, force=is_age_scheme)
-            pg_bridge = PostgresBridge(pg_conn, graph_name=resolved_graph)
+            pg_bridge = PostgresBridge(pg_conn, graph_name=resolved_graph, dialect=pg_dialect)
             return (
-                AsyncPostgresBridge(pg_conn, graph_name=resolved_graph) if is_async else pg_bridge
+                AsyncPostgresBridge(pg_conn, graph_name=resolved_graph, dialect=pg_dialect)
+                if is_async
+                else pg_bridge
             )
         elif scheme in (
             "falkordb",

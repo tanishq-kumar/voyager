@@ -263,15 +263,98 @@ def _normalize_pg_fallback_value(val: Any) -> Any:
     return val
 
 
+_DOLLAR_QUOTE_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def _escape_age_cypher_percent(statement: str) -> str:
+    """Escapes ``%`` inside AGE Cypher dollar-quoted bodies and literals for psycopg.
+
+    psycopg treats any unescaped ``%`` in a parameterized statement as a format
+    placeholder, so a Cypher modulo operator (``p.age % $p0``) or ``%`` inside a
+    Cypher string literal would crash unless doubled to ``%%``, while the outer
+    ``cypher(..., %s)`` parameter placeholder outside ``$$ ... $$`` must stay
+    ``%s``.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(statement)
+    while i < n:
+        ch = statement[i]
+        if ch in ("'", '"'):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                if statement[i] == quote:
+                    if i + 1 < n and statement[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(statement[start:i].replace("%", "%%"))
+        elif ch == "-" and statement.startswith("--", i):
+            end = statement.find("\n", i + 2)
+            if end == -1:
+                out.append(statement[i:].replace("%", "%%"))
+                break
+            out.append(statement[i : end + 1].replace("%", "%%"))
+            i = end + 1
+        elif ch == "/" and statement.startswith("/*", i):
+            end = statement.find("*/", i + 2)
+            if end == -1:
+                out.append(statement[i:].replace("%", "%%"))
+                break
+            out.append(statement[i : end + 2].replace("%", "%%"))
+            i = end + 2
+        elif ch == "$":
+            m = _DOLLAR_QUOTE_RE.match(statement, i)
+            if m is not None:
+                tag = m.group(0)
+                body_start = m.end()
+                body_end = statement.find(tag, body_start)
+                if body_end == -1:
+                    out.append(tag)
+                    out.append(statement[body_start:].replace("%", "%%"))
+                    break
+                out.append(tag)
+                out.append(statement[body_start:body_end].replace("%", "%%"))
+                out.append(tag)
+                i = body_end + len(tag)
+            else:
+                out.append(ch)
+                i += 1
+        elif ch == "%":
+            if statement.startswith("%s", i):
+                out.append("%s")
+                i += 2
+            else:
+                out.append("%%")
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 class PostgresBridge:
     """Synchronous PostgreSQL driver bridge (psycopg 3 / psycopg2) with zero-copy Polars output."""
 
-    def __init__(self, connection: Any, graph_name: str | None = None) -> None:
+    def __init__(
+        self,
+        connection: Any,
+        graph_name: str | None = None,
+        *,
+        dialect: str | None = None,
+    ) -> None:
         """Initializes PostgresBridge.
 
         Args:
             connection: PostgreSQL connection instance (e.g. psycopg.Connection).
             graph_name: Optional Apache AGE graph name to target.
+            dialect: Optional default query dialect (e.g. ``"age"`` or ``"sql_pgq"``).
+                When omitted, defaults to ``"age"`` if AGE initialization succeeded on
+                ``connection`` and ``"sql_pgq"`` otherwise.
         """
         if graph_name is not None:
             validate_graph_name(graph_name)
@@ -279,11 +362,11 @@ class PostgresBridge:
         self._conn = connection
         self.graph_name = graph_name
         setup_postgres_age(self.conn, force=False)
-        self._agtype_oid = (
-            _postgres_agtype_oid(self.conn)
-            if getattr(self.conn, "_voyager_age_initialized", False) is True
-            else None
+        is_age_initialized = getattr(self.conn, "_voyager_age_initialized", False) is True
+        self.dialect: str = (
+            dialect if dialect is not None else ("age" if is_age_initialized else "sql_pgq")
         )
+        self._agtype_oid = _postgres_agtype_oid(self.conn) if is_age_initialized else None
 
     def _decode_row(
         self, cursor: Any, row: Sequence[Any], *, convert_timedelta: bool = False
@@ -326,7 +409,8 @@ class PostgresBridge:
                 setup_postgres_age(self.conn, force=True)
             import json
 
-            return statement, (json.dumps(strip_json_markers(parameters)),)
+            escaped_stmt = _escape_age_cypher_percent(statement)
+            return escaped_stmt, (json.dumps(strip_json_markers(parameters)),)
 
         ordered_params: list[Any] = []
         regex = re.compile(r"\$([a-zA-Z0-9_]+)\b")
@@ -803,18 +887,30 @@ class PostgresBridgeTransaction:
 class AsyncPostgresBridge:
     """Asynchronous PostgreSQL driver bridge using asyncio worker threads."""
 
-    def __init__(self, connection: Any, graph_name: str | None = None) -> None:
+    def __init__(
+        self,
+        connection: Any,
+        graph_name: str | None = None,
+        *,
+        dialect: str | None = None,
+    ) -> None:
         """Initializes AsyncPostgresBridge.
 
         Args:
             connection: PostgreSQL connection instance.
             graph_name: Optional Apache AGE graph name to target.
+            dialect: Optional default query dialect (e.g. ``"age"`` or ``"sql_pgq"``).
         """
         if graph_name is not None:
             validate_graph_name(graph_name)
-        self.sync_bridge = PostgresBridge(connection, graph_name=graph_name)
+        self.sync_bridge = PostgresBridge(connection, graph_name=graph_name, dialect=dialect)
         self.conn = connection
         self._conn = connection
+
+    @property
+    def dialect(self) -> str:
+        """Default query dialect recorded for this bridge."""
+        return self.sync_bridge.dialect
 
     @property
     def graph_name(self) -> str | None:
