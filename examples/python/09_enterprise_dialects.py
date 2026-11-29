@@ -7,7 +7,8 @@ Teaches:
         * `"sql_pgq"`: SQL:2023 Property Graph Queries (`GRAPH_TABLE`) (DuckDB/DuckPGQ; PostgreSQL SQL/PGQ experimental on 19 Beta 1-3 / 20 dev)
         * `"iso_gql"`: ISO/IEC 39075:2024 Graph Query Language (ISO GQL standard)
         * `"age"`: Apache AGE Cypher-in-SQL extension for PostgreSQL
-    - How multi-labels compile differently: `:Person:Engineer` (Cypher) vs `IS Person IS Engineer` (PGQ) vs `Person&Engineer` (GQL)
+    - How multi-labels compile differently: `:Person:Engineer` (Cypher) vs `Person&Engineer` (GQL),
+      and why SQL:2023 PGQ needs a single-label model (`IS "Engineer"`)
     - Specifying graph schema names for SQL:2023 PGQ (`graph_name="infra_graph"`)
 
 Prerequisites:
@@ -25,6 +26,16 @@ from voyager_ogm import Query, node, relationship
 
 @node(label=["Person", "Engineer"])
 class Engineer:
+    name: str
+    experience_years: int
+
+
+# SQL:2023 PGQ GRAPH_TABLE element patterns select one label (or a disjunction
+# of labels), not the conjunction expressed by Cypher's `:Person:Engineer`.
+# The compiler rejects multi-label node patterns for `sql_pgq`, so the same
+# entity is declared with a single label for that target.
+@node(label="Engineer")
+class SingleLabelEngineer:
     name: str
     experience_years: int
 
@@ -49,7 +60,8 @@ def main() -> None:
     svc = Microservice("svc")
     maint = Maintains("rel")
 
-    # Build graph query once in Python
+    # Build the multi-label graph query once in Python. It compiles for dialects
+    # whose node patterns can require more than one label.
     query = (
         Query.match(eng)
         .to(maint)
@@ -70,8 +82,25 @@ def main() -> None:
     print(f"    {cypher.statement}")
     print(f"    Parameters: {cypher.parameters}\n")
 
-    # 2. Compile to SQL:2023 PGQ (DuckDB/DuckPGQ; PostgreSQL SQL/PGQ experimental on 19 Beta 1-3 / 20 dev)
-    pgq = query.compile("sql_pgq", graph_name="infra_graph")
+    # 2. Compile to SQL:2023 PGQ (DuckDB/DuckPGQ; PostgreSQL SQL/PGQ experimental on 19 Beta 1-3 / 20 dev).
+    # The same traversal is rebuilt from the single-label model; using `query`
+    # here raises UnsupportedFeature because `:Person:Engineer` is a label
+    # conjunction that a GRAPH_TABLE node pattern cannot express.
+    pgq_eng = SingleLabelEngineer("eng")
+    pgq_query = (
+        Query.match(pgq_eng)
+        .to(maint)
+        .hops(1, 2)
+        .node(svc)
+        .where(
+            pgq_eng.experience_years >= 5,
+            svc.language == "Rust",
+        )
+        .return_(pgq_eng.name, svc.name, on_call=maint.on_call)
+        .order_by(pgq_eng.name)
+        .limit(20)
+    )
+    pgq = pgq_query.compile("sql_pgq", graph_name="infra_graph")
     print("[2] SQL:2023 PGQ GRAPH_TABLE (DuckDB/DuckPGQ; PostgreSQL SQL/PGQ experimental):")
     print(f"    {pgq.statement}")
     print(f"    Parameters: {pgq.parameters}\n")
