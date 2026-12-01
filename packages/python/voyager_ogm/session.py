@@ -1311,9 +1311,11 @@ class _SessionBase:
         dialect = (self._dialect or "").lower()
         if cls_name in ("Neo4jBoltBridge", "AsyncNeo4jBoltBridge"):
             bridge_engine = getattr(bridge, "engine", None)
-            if isinstance(bridge_engine, str) and bridge_engine in ("neo4j", "memgraph"):
-                return bridge_engine
-            return "memgraph" if dialect == "memgraph" else "neo4j"
+            if dialect == "memgraph" or (
+                isinstance(bridge_engine, str) and bridge_engine.lower() == "memgraph"
+            ):
+                return "memgraph"
+            return "neo4j"
         if cls_name in ("PostgresBridge", "AsyncPostgresBridge"):
             return "age" if dialect in ("age", "apache_age", "postgres_age") else "postgres"
         if cls_name in ("FalkorDBBridge", "AsyncFalkorDBBridge"):

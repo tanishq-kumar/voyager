@@ -761,6 +761,7 @@ def _scan_python_ast_calls(
 
         if callee_name in emit_warning_names:
             code_node: ast.AST | None = node.args[0] if node.args else None
+            has_kwargs_unpack = any(kw.arg is None for kw in node.keywords)
             if code_node is None:
                 for kw in node.keywords:
                     if kw.arg == "code":
@@ -789,13 +790,19 @@ def _scan_python_ast_calls(
                 scan_errors.append(
                     f"{rel}:{node.lineno}: emit_warning() 'code' must be a symbolic string literal"
                 )
+            elif has_kwargs_unpack:
+                scan_errors.append(
+                    f"{rel}:{node.lineno}: {callee_name}() cannot verify dynamic code argument in **kwargs"
+                )
         elif callee_name in error_ctor_names:
             canonical = error_ctor_aliases.get(callee_name, callee_name)
             code_kw: ast.AST | None = None
+            has_kwargs_unpack = False
             for kw in node.keywords:
                 if kw.arg == "code":
                     code_kw = kw.value
-                    break
+                elif kw.arg is None:
+                    has_kwargs_unpack = True
             is_errors_wrap = (
                 is_errors_module
                 and enclosing_fn == "wrap_driver_error"
@@ -840,6 +847,10 @@ def _scan_python_ast_calls(
                         f"{rel}:{node.lineno}: {callee_name}() 'code' must be a symbolic string "
                         "literal or resolvable string constant"
                     )
+            elif has_kwargs_unpack:
+                scan_errors.append(
+                    f"{rel}:{node.lineno}: {callee_name}() cannot verify dynamic code argument in **kwargs"
+                )
             elif canonical == "SchemaValidationError":
                 raised_errors.append((rel, node.lineno, "SCHEMA_VALIDATION_ERROR"))
             elif canonical == "FieldConstraintError":

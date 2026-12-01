@@ -337,8 +337,15 @@ where
 fn to_py_schema_err(err: voyager_ogm::Error) -> PyErr {
     Python::attach(|py| match err.code() {
         voyager_ogm::ErrorCode::UnsupportedDialect | voyager_ogm::ErrorCode::UnsupportedFeature => {
-            let py_err = PyNotImplementedError::new_err(err.to_string());
-            let _ = py_err.value(py).setattr("code", err.code().as_str());
+            let msg = err.to_string();
+            let py_err = PyNotImplementedError::new_err(msg.clone());
+            let val = py_err.value(py);
+            let _ = val.setattr("code", err.code().as_str());
+            let ctx = PyDict::new(py);
+            if err.code() == voyager_ogm::ErrorCode::UnsupportedDialect {
+                let _ = ctx.set_item("reason", unsupported_dialect_reason(&msg));
+            }
+            let _ = val.setattr("context", ctx);
             py_err
         }
         _ => make_voyager_err(err.code(), err.to_string()),

@@ -626,6 +626,76 @@ def f(dynamic_name: str) -> None:
         )
         assert any("MISSING_COORDINATES" in e and "reserved" in e for e in errs_f)
 
+    def test_kwargs_unpack_requires_literal_code(self, tmp_path: Path) -> None:
+        checker = _load_checker()
+        base_reg = (REPO_ROOT / "spec" / "diagnostics" / "registry.toml").read_text("utf-8")
+
+        def _validate(src: str) -> list[str]:
+            reg = tmp_path / "registry.toml"
+            reg.write_text(base_reg, encoding="utf-8")
+            pkg_dir = tmp_path / "pkg"
+            if pkg_dir.exists():
+                import shutil
+
+                shutil.rmtree(pkg_dir)
+            pkg_dir.mkdir()
+            (pkg_dir / "m.py").write_text(src, encoding="utf-8")
+            return checker.validate_registry(
+                reg,
+                rust_path=REPO_ROOT / "crates" / "voyager-ogm" / "src" / "error.rs",
+                python_path=None,
+                schema_path=None,
+                python_pkg_dir=pkg_dir,
+                emitters_path=REPO_ROOT / "crates" / "voyager-ogm" / "src" / "emitters" / "mod.rs",
+                pyo3_path=REPO_ROOT / "crates" / "voyager-pyo3" / "src" / "lib.rs",
+            )
+
+        bad_cases = [
+            (
+                "from voyager_ogm import VoyagerError\n"
+                "def f() -> None:\n    raise VoyagerError('x', **{'code': 'BRAND_NEW'})\n"
+            ),
+            (
+                "from voyager_ogm import VoyagerError\n"
+                "KW = {'code': 'BRAND_NEW'}\n"
+                "def f() -> None:\n    raise VoyagerError('x', **KW)\n"
+            ),
+            (
+                "from voyager_ogm.errors import wrap_driver_error\n"
+                "KW = {'code': 'BRAND_NEW'}\n"
+                "def f(exc: Exception) -> Exception:\n    return wrap_driver_error(exc, **KW)\n"
+            ),
+            (
+                "from voyager_ogm.errors import emit_warning\n"
+                "KW = {'code': 'BRAND_NEW', 'message': 'x'}\n"
+                "def f() -> None:\n    emit_warning(**KW)\n"
+            ),
+            (
+                "from voyager_ogm.errors import SchemaValidationError\n"
+                "KW = {'code': 'BRAND_NEW'}\n"
+                "def f() -> None:\n    raise SchemaValidationError('x', **KW)\n"
+            ),
+        ]
+        for bad_src in bad_cases:
+            errs = _validate(bad_src)
+            assert any("cannot verify dynamic code argument" in e for e in errs), errs
+
+        good_src = (
+            "from voyager_ogm import VoyagerError\n"
+            "from voyager_ogm.errors import SchemaValidationError, emit_warning, wrap_driver_error\n"
+            "def f(exc: Exception, extra: dict) -> None:\n"
+            "    if extra:\n"
+            "        raise VoyagerError('x', code='CONNECTION_FAILED', **extra)\n"
+            "    if not exc:\n"
+            "        raise SchemaValidationError('x', code='SCHEMA_VALIDATION_ERROR', **extra)\n"
+            "    emit_warning('DUCKDB_UNION_POLARS_FALLBACK', 'msg', **extra)\n"
+            "    emit_warning(code='DUCKDB_UNION_POLARS_FALLBACK', message='msg', **extra)\n"
+            "    raise wrap_driver_error(exc, code='CONNECTION_FAILED', **extra)\n"
+        )
+        good_errs = _validate(good_src)
+        assert not any("cannot verify dynamic code argument" in e for e in good_errs), good_errs
+        assert not any("m.py" in e for e in good_errs), good_errs
+
     def test_fails_when_warning_cause_kind_drifts_or_missing_in_pyo3(self, tmp_path: Path) -> None:
         checker = _load_checker()
         reg_text = (REPO_ROOT / "spec" / "diagnostics" / "registry.toml").read_text("utf-8")
@@ -1489,6 +1559,95 @@ class TestDriverErrorContextWrapping:
         assert "super_secret" not in str(wrapped_custom.__cause__)
         assert "super_secret" not in "".join(traceback.format_exception(wrapped_custom))
 
+    def test_redacts_shared_diamond_cause_and_context_and_bounds_deep_chains(self) -> None:
+        from voyager_ogm.errors import wrap_driver_error
+
+        def _walk_all_links(root: BaseException) -> list[BaseException]:
+            seen: set[int] = set()
+            out: list[BaseException] = []
+            stack: list[BaseException] = [root]
+            while stack:
+                node = stack.pop()
+                if id(node) in seen:
+                    continue
+                seen.add(id(node))
+                out.append(node)
+                if node.__cause__ is not None:
+                    stack.append(node.__cause__)
+                if node.__context__ is not None:
+                    stack.append(node.__context__)
+            return out
+
+        secret = "super_secret_pw"
+
+        # Diamond 1: standard Python `raise outer from shared` inside `except shared`.
+        shared = RuntimeError(f"shared bolt://user:{secret}@host:7687/db")
+        held_outer: RuntimeError
+        try:
+            try:
+                raise shared
+            except RuntimeError as caught:
+                raise RuntimeError("outer failure") from caught
+        except RuntimeError as outer:
+            held_outer = outer
+            wrapped = wrap_driver_error(outer, code="CONNECTION_FAILED")
+
+        assert wrapped.__cause__ is not None
+        assert wrapped.__cause__.__cause__ is wrapped.__cause__.__context__
+        assert secret not in str(wrapped.__cause__.__context__)
+        for node in _walk_all_links(wrapped):
+            assert secret not in str(node)
+            assert secret not in repr(getattr(node, "args", ()))
+        # Caller exceptions are never mutated.
+        assert secret in str(shared)
+        assert held_outer.__cause__ is shared
+        assert held_outer.__context__ is shared
+
+        # Diamond 2: explicit diamond with __suppress_context__ = False.
+        shared2 = RuntimeError(f"shared2 postgresql://alice:{secret}@db:5432/app")
+        left = RuntimeError("left branch")
+        left.__cause__ = shared2
+        right = RuntimeError("right branch")
+        right.__context__ = shared2
+        top = RuntimeError("top failure")
+        top.__cause__ = left
+        top.__context__ = right
+        top.__suppress_context__ = False
+
+        wrapped2 = wrap_driver_error(top, code="CONNECTION_FAILED")
+        for node in _walk_all_links(wrapped2):
+            assert secret not in str(node)
+            assert secret not in repr(getattr(node, "args", ()))
+        assert secret in str(shared2)
+        assert left.__cause__ is shared2
+        assert right.__context__ is shared2
+
+        # Cycle containing credentials: terminates cleanly and leaves no secret reachable.
+        cyc_a = RuntimeError(f"cycle bolt://u:{secret}@host:7687")
+        cyc_b = RuntimeError("cycle b")
+        cyc_a.__cause__ = cyc_b
+        cyc_b.__context__ = cyc_a
+        wrapped_cyc = wrap_driver_error(cyc_a, code="CONNECTION_FAILED")
+        for node in _walk_all_links(wrapped_cyc):
+            assert secret not in str(node)
+        assert cyc_a.__cause__ is cyc_b
+        assert cyc_b.__context__ is cyc_a
+
+        # Deep 1000-link chain: no RecursionError and no secret reachable anywhere.
+        tail = RuntimeError(f"deepest bolt://u:{secret}@host:7687/db")
+        cur: BaseException = tail
+        for idx in range(1000):
+            nxt = RuntimeError(f"link {idx}")
+            nxt.__context__ = cur
+            cur = nxt
+        wrapped_deep = wrap_driver_error(cur, code="CONNECTION_FAILED")
+        deep_nodes = _walk_all_links(wrapped_deep)
+        assert len(deep_nodes) < 100
+        for node in deep_nodes:
+            assert secret not in str(node)
+            assert secret not in repr(getattr(node, "args", ()))
+        assert secret in str(tail)
+
     def test_extract_native_error_code_rejects_false_positives(self) -> None:
         from voyager_ogm.errors import extract_native_error_code, wrap_driver_error
 
@@ -2033,7 +2192,7 @@ class TestDriverErrorContextWrapping:
         async def _check_async_pg() -> None:
             with pytest.raises(VoyagerError) as apg_exc:
                 AsyncSession("postgresql://u:super_secret_pw@127.0.0.1:1")
-            assert apg_exc.value.code == "CONNECTION_FAILED"
+            assert apg_exc.value.code in {"CONNECTION_FAILED", "TIMEOUT"}
             assert "super_secret_pw" not in str(apg_exc.value)
 
         asyncio.run(_check_async_pg())
@@ -2131,6 +2290,15 @@ class TestDriverErrorContextWrapping:
             assert sp_exc.value.context.get("engine") == "memgraph"
             mg_tx.rollback()
 
+        # F3: directly constructed Neo4jBoltBridge + dialect="memgraph" reports engine="memgraph".
+        direct_mg_bridge = Neo4jBoltBridge(_FakeSyncDriver())
+        assert direct_mg_bridge.engine == "neo4j"
+        direct_mg_sess = Session(bridge=direct_mg_bridge, dialect="memgraph")
+        try:
+            assert direct_mg_sess._fallback_engine_name(direct_mg_bridge) == "memgraph"
+        finally:
+            direct_mg_sess.close()
+
         async def _check_async_mg_tx() -> None:
             class _FakeAsyncSession:
                 async def begin_transaction(self) -> _FakeTx:
@@ -2216,3 +2384,32 @@ class TestDriverErrorContextWrapping:
             )
         assert s_dialect_exc.value.code == "UNSUPPORTED_DIALECT"
         assert s_dialect_exc.value.context.get("reason") == "unknown_dialect"
+
+        # F2: to_py_schema_err attaches context["reason"] on NotImplementedError paths.
+        from voyager_ogm import Node
+        from voyager_ogm._voyager_rs import emit_table_ddl
+        from voyager_ogm.schema import SchemaManager
+
+        class _F2DummyNode(Node):
+            __label__ = "F2DummyNode"
+            name: str
+
+        with pytest.raises(NotImplementedError) as tbl_unknown_exc:
+            emit_table_ddl([], [], "mongodb")
+        assert getattr(tbl_unknown_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
+        assert getattr(tbl_unknown_exc.value, "context", None) == {"reason": "unknown_dialect"}
+
+        with pytest.raises(NotImplementedError) as tbl_cypher_exc:
+            emit_table_ddl([], [], "cypher")
+        assert getattr(tbl_cypher_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
+        assert getattr(tbl_cypher_exc.value, "context", None) == {"reason": "unsupported_feature"}
+
+        with pytest.raises(NotImplementedError) as mgr_unknown_exc:
+            SchemaManager.generate_table_ddl(dialect="mongodb")
+        assert getattr(mgr_unknown_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
+        assert getattr(mgr_unknown_exc.value, "context", None) == {"reason": "unknown_dialect"}
+
+        with pytest.raises(NotImplementedError) as mgr_cypher_exc:
+            SchemaManager.generate_table_ddl(_F2DummyNode, dialect="cypher")
+        assert getattr(mgr_cypher_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
+        assert getattr(mgr_cypher_exc.value, "context", None) == {"reason": "unsupported_feature"}

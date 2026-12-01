@@ -450,33 +450,17 @@ def _redact_uri_credentials(text: str) -> str:
     return _URI_USERINFO_RE.sub(r"\1://\2:***@", text)
 
 
-def _redact_exception(exc: BaseException, *, _seen: set[int] | None = None) -> BaseException:
-    """Returns a redacted stand-in exception if ``exc`` (or its chain) exposes URI userinfo."""
-    seen = set() if _seen is None else _seen
-    if id(exc) in seen:
-        return exc
-    seen.add(id(exc))
+_MAX_REDACT_CHAIN_DEPTH = 32
 
-    raw_str = str(exc)
-    redacted_str = _redact_uri_credentials(raw_str)
-    raw_args = getattr(exc, "args", ())
-    redacted_args = tuple(
-        _redact_uri_credentials(arg) if isinstance(arg, str) else arg for arg in raw_args
-    )
-    raw_cause = exc.__cause__
-    raw_context = exc.__context__
-    redacted_cause = _redact_exception(raw_cause, _seen=seen) if raw_cause is not None else None
-    redacted_context = (
-        _redact_exception(raw_context, _seen=seen) if raw_context is not None else None
-    )
-    if (
-        redacted_str == raw_str
-        and redacted_args == raw_args
-        and redacted_cause is raw_cause
-        and redacted_context is raw_context
-    ):
-        return exc
 
+def _build_redacted_standin(
+    exc: BaseException,
+    redacted_str: str,
+    redacted_args: tuple[Any, ...],
+    redacted_cause: BaseException | None,
+    redacted_context: BaseException | None,
+) -> BaseException:
+    """Builds a fresh redacted stand-in exception without mutating ``exc``."""
     candidate: BaseException | None = None
     if redacted_args:
         try:
@@ -495,6 +479,92 @@ def _redact_exception(exc: BaseException, *, _seen: set[int] | None = None) -> B
     out.__context__ = redacted_context
     out.__suppress_context__ = exc.__suppress_context__
     return out
+
+
+def _redact_leaf(exc: BaseException) -> BaseException:
+    """Redacts a single exception node and drops any deeper cause/context chain."""
+    raw_str = str(exc)
+    redacted_str = _redact_uri_credentials(raw_str)
+    raw_args = getattr(exc, "args", ())
+    redacted_args = tuple(
+        _redact_uri_credentials(arg) if isinstance(arg, str) else arg for arg in raw_args
+    )
+    if (
+        redacted_str == raw_str
+        and redacted_args == raw_args
+        and exc.__cause__ is None
+        and exc.__context__ is None
+    ):
+        return exc
+    return _build_redacted_standin(exc, redacted_str, redacted_args, None, None)
+
+
+def _redact_exception(exc: BaseException) -> BaseException:
+    """Returns a redacted stand-in exception if ``exc`` (or its chain) exposes URI userinfo."""
+    memo: dict[int, BaseException] = {}
+    in_progress: set[int] = set()
+    truncated_leaves: dict[int, BaseException] = {}
+    stack: list[tuple[BaseException, int, bool]] = [(exc, 0, False)]
+
+    def _resolve_child(ref: BaseException | None) -> BaseException | None:
+        if ref is None:
+            return None
+        ref_id = id(ref)
+        if ref_id in memo:
+            return memo[ref_id]
+        if ref_id not in truncated_leaves:
+            truncated_leaves[ref_id] = _redact_leaf(ref)
+        return truncated_leaves[ref_id]
+
+    while stack:
+        node, depth, children_done = stack.pop()
+        node_id = id(node)
+        if not children_done:
+            if node_id in memo or node_id in in_progress:
+                continue
+            if depth >= _MAX_REDACT_CHAIN_DEPTH:
+                if node.__cause__ is None and node.__context__ is None:
+                    memo[node_id] = _redact_leaf(node)
+                continue
+            in_progress.add(node_id)
+            stack.append((node, depth, True))
+            raw_context = node.__context__
+            if raw_context is not None:
+                ctx_id = id(raw_context)
+                if ctx_id not in memo and ctx_id not in in_progress:
+                    stack.append((raw_context, depth + 1, False))
+            raw_cause = node.__cause__
+            if raw_cause is not None:
+                cause_id = id(raw_cause)
+                if cause_id not in memo and cause_id not in in_progress:
+                    stack.append((raw_cause, depth + 1, False))
+        else:
+            in_progress.discard(node_id)
+            if node_id in memo:
+                continue
+            raw_cause = node.__cause__
+            raw_context = node.__context__
+            redacted_cause = _resolve_child(raw_cause)
+            redacted_context = _resolve_child(raw_context)
+            raw_str = str(node)
+            redacted_str = _redact_uri_credentials(raw_str)
+            raw_args = getattr(node, "args", ())
+            redacted_args = tuple(
+                _redact_uri_credentials(arg) if isinstance(arg, str) else arg for arg in raw_args
+            )
+            if (
+                redacted_str == raw_str
+                and redacted_args == raw_args
+                and redacted_cause is raw_cause
+                and redacted_context is raw_context
+            ):
+                memo[node_id] = node
+            else:
+                memo[node_id] = _build_redacted_standin(
+                    node, redacted_str, redacted_args, redacted_cause, redacted_context
+                )
+
+    return memo.get(id(exc)) or _redact_leaf(exc)
 
 
 def extract_native_error_code(exc: BaseException) -> str | None:
