@@ -629,6 +629,10 @@ def _validate_savepoint_name(name: str) -> str:
 _SAFE_GRAPH_NAME_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
 
+class _VoyagerInputValueError(ValueError):
+    """Internal marker subclass for Voyager-originated input validation ValueErrors."""
+
+
 def validate_graph_name(graph_name: str) -> str:
     """Validates that a graph name is a safe SQL/AGE identifier.
 
@@ -647,7 +651,7 @@ def validate_graph_name(graph_name: str) -> str:
         ValueError: If graph_name is not a valid identifier.
     """
     if not isinstance(graph_name, str) or not _SAFE_GRAPH_NAME_REGEX.match(graph_name):
-        raise ValueError(
+        raise _VoyagerInputValueError(
             f"Invalid graph name {graph_name!r}. Graph names must be valid alphanumeric/underscore "
             "identifiers (1-63 characters, starting with an ASCII letter or underscore)."
         )
@@ -661,14 +665,18 @@ _SENSITIVE_QUERY_PARAM_RE = re.compile(
 
 
 def mask_uri_password(uri: str) -> str:
-    """Masks password credentials in a database URI for safe error messages and logging.
+    """Masks password credentials in a database URI or libpq DSN for safe error messages and logging.
 
-    Replaces userinfo passwords and sensitive query/fragment parameters with '***' while
-    retaining username, host, port, path, and non-sensitive query parameters. For non-string
-    or non-URI inputs, returns the input converted to string.
+    Replaces userinfo passwords, sensitive query/fragment parameters, and libpq key/value
+    ``password=...`` parameters with '***' while retaining username, host, port, path, and
+    non-sensitive parameters. For non-string inputs or plain text, returns the string unchanged.
     """
-    if not isinstance(uri, str) or "://" not in uri:
+    if not isinstance(uri, str):
         return str(uri)
+    if "://" not in uri:
+        from voyager_ogm.errors import _redact_libpq_dsn
+
+        return _redact_libpq_dsn(uri)
     result = uri
     try:
         scheme, rest = uri.split("://", 1)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -1304,22 +1305,46 @@ class TestVoyagerWarningsAndSilencing:
             "Fix: Use execute_to_arrow() to keep native unions."
         )
 
-    def test_format_diagnostic_punctuation_and_empty_message(self) -> None:
-        assert format_diagnostic("X_CODE", "") == "[X_CODE]"
-        assert format_diagnostic("X_CODE", "   ") == "[X_CODE]"
-        assert format_diagnostic("X_CODE", "", fix="Retry") == "[X_CODE] Fix: Retry."
-        assert format_diagnostic("X_CODE", "why did this fail?") == "[X_CODE] why did this fail?"
-        assert format_diagnostic("X_CODE", "watch out!") == "[X_CODE] watch out!"
-        assert format_diagnostic("X_CODE", "call `execute()`") == "[X_CODE] call `execute()`."
-        assert format_diagnostic("X_CODE", "see 'foo'") == "[X_CODE] see 'foo'."
-        assert format_diagnostic("X_CODE", "boom...") == "[X_CODE] boom..."
-        assert format_diagnostic("X_CODE", "boom.") == "[X_CODE] boom."
-        assert format_diagnostic("X_CODE", "why?.") == "[X_CODE] why?"
-        assert format_diagnostic("X_CODE", 'he said "done."') == '[X_CODE] he said "done."'
-        assert (
-            format_diagnostic("X_CODE", "Point requires 'y'", fix="Provide y")
-            == "[X_CODE] Point requires 'y'. Fix: Provide y."
-        )
+    @pytest.mark.parametrize(
+        ("code", "message", "fix", "expected"),
+        [
+            ("X_CODE", "", None, "[X_CODE]"),
+            ("X_CODE", "   ", None, "[X_CODE]"),
+            ("X_CODE", "", "Retry", "[X_CODE] Fix: Retry."),
+            ("X_CODE", "why did this fail?", None, "[X_CODE] why did this fail?"),
+            ("X_CODE", "watch out!", None, "[X_CODE] watch out!"),
+            ("X_CODE", "call `execute()`", None, "[X_CODE] call `execute()`."),
+            ("X_CODE", "see 'foo'", None, "[X_CODE] see 'foo'."),
+            ("X_CODE", "boom...", None, "[X_CODE] boom..."),
+            ("X_CODE", "boom.", None, "[X_CODE] boom."),
+            ("X_CODE", "why?.", None, "[X_CODE] why?"),
+            ("X_CODE", 'he said "done."', None, '[X_CODE] he said "done."'),
+            (
+                "X_CODE",
+                "Point requires 'y'",
+                "Provide y",
+                "[X_CODE] Point requires 'y'. Fix: Provide y.",
+            ),
+        ],
+        ids=[
+            "empty-message",
+            "whitespace-message",
+            "empty-message-with-fix",
+            "question-mark-preserved",
+            "exclamation-preserved",
+            "backtick-period-added",
+            "single-quote-period-added",
+            "ellipsis-preserved",
+            "trailing-period-preserved",
+            "question-then-period-trimmed",
+            "quoted-period-preserved",
+            "message-and-fix",
+        ],
+    )
+    def test_format_diagnostic_punctuation_and_empty_message(
+        self, code: str, message: str, fix: str | None, expected: str
+    ) -> None:
+        assert format_diagnostic(code, message, fix=fix) == expected
 
     def test_format_diagnostic_multiline_body_separates_cause_and_fix(self) -> None:
         msg = format_diagnostic(
@@ -1917,6 +1942,71 @@ class TestDriverErrorContextWrapping:
             == "falkordb://127.0.0.1:6379?password=***&db=0"
         )
 
+    def test_libpq_dsn_redaction_scoped_to_connection_errors_and_mask_uri_password(self) -> None:
+        import traceback
+        from unittest import mock
+
+        from voyager_ogm import Session
+        from voyager_ogm.bridges.base import mask_uri_password
+        from voyager_ogm.errors import wrap_driver_error
+
+        # mask_uri_password redacts libpq key/value DSNs (unquoted and quoted)
+        assert (
+            mask_uri_password("host=db.local port=5432 user=alice password=super_secret dbname=app")
+            == "host=db.local port=5432 user=alice password=*** dbname=app"
+        )
+        assert (
+            mask_uri_password("user='alice' password='my secret pw' host=db.local sslmode=require")
+            == "user='alice' password=*** host=db.local sslmode=require"
+        )
+
+        # Cypher/SQL query text containing "password = $x" is untouched everywhere
+        cypher_query = "MATCH (u:User) WHERE u.password = $x RETURN u"
+        sql_query = "SELECT * FROM users WHERE password = $x"
+        assert mask_uri_password(cypher_query) == cypher_query
+        assert mask_uri_password(sql_query) == sql_query
+
+        # Driver connection error redacts libpq key/value DSN
+        conn_exc = wrap_driver_error(
+            RuntimeError(
+                "could not connect: host=db.local user=alice password=dsn_secret dbname=v"
+            ),
+            code="CONNECTION_FAILED",
+            engine="postgres",
+        )
+        assert "dsn_secret" not in str(conn_exc)
+        assert "dsn_secret" not in str(conn_exc.__cause__)
+        assert "password=***" in str(conn_exc)
+        assert "dsn_secret" not in "".join(traceback.format_exception(conn_exc))
+
+        # Constructor wrap redacts libpq key/value DSN
+        with mock.patch(
+            "voyager_ogm.session.create_bridge",
+            side_effect=RuntimeError("bad dsn: host=db.local user=alice password=ctor_secret"),
+        ):
+            with pytest.raises(VoyagerError) as ctor_exc:
+                Session("postgresql://u:pw@127.0.0.1:5432/app", backend="bridge")
+        assert "ctor_secret" not in str(ctor_exc.value)
+        assert "ctor_secret" not in str(ctor_exc.value.__cause__)
+        assert "password=***" in str(ctor_exc.value)
+
+        # Query execution errors never redact generic query text
+        exec_cypher = wrap_driver_error(
+            RuntimeError(f"Syntax error in: {cypher_query}"),
+            code="EXECUTION_ERROR",
+        )
+        assert cypher_query in str(exec_cypher)
+        exec_sql = wrap_driver_error(
+            RuntimeError(f"Syntax error in: {sql_query}"),
+            code="EXECUTION_ERROR",
+        )
+        assert sql_query in str(exec_sql)
+        exec_kv_query = wrap_driver_error(
+            RuntimeError("Query failed: host=a user=b password=literal_in_query"),
+            code="EXECUTION_ERROR",
+        )
+        assert "password=literal_in_query" in str(exec_kv_query)
+
     def test_point_missing_coordinates_raises_coded_voyager_error(self) -> None:
         from voyager_ogm import Point
 
@@ -1965,16 +2055,174 @@ class TestDriverErrorContextWrapping:
         assert duck_exc.value.code == "UNSUPPORTED_FEATURE"
         assert "Dialect 'duck_pgq' does not support feature" in str(duck_exc.value)
 
+    def test_query_compile_routes_emitter_errors_through_voyager_error(self) -> None:
+        from voyager_ogm import Node, Query
+
+        class _PersonCompile(Node):
+            name: str
+
+        p = _PersonCompile(alias="p")
+        with pytest.raises(VoyagerError) as exc_info:
+            Query().match(p).let_("x", 1).return_(p.name).compile("duck_pgq")
+        err = exc_info.value
+        assert isinstance(err, ValueError)
+        assert err.code == "UNSUPPORTED_FEATURE"
+        assert err.cause_kind == "engine"
+        assert "Dialect 'duck_pgq' does not support feature" in str(err)
+
+    def test_native_session_init_preserves_code_and_runtime_error_compat(self) -> None:
+        import traceback
+        from unittest import mock
+
+        from voyager_ogm import Session
+        from voyager_ogm.errors import VoyagerRuntimeError
+
+        secret = "native_init_secret_pw"
+        with pytest.raises(RuntimeError) as exc_info:
+            Session(f"mysql://u:{secret}@127.0.0.1:3306/db", backend="native")
+        err = exc_info.value
+        assert isinstance(err, VoyagerRuntimeError)
+        assert isinstance(err, VoyagerError)
+        assert isinstance(err, RuntimeError)
+        assert err.code == "INVALID_URI"
+        assert err.cause_kind == "user"
+        assert err.context.get("backend") == "native"
+        assert secret not in str(err)
+        assert secret not in str(err.__cause__)
+        assert secret not in "".join(traceback.format_exception(err))
+
+        # Also check non-VoyagerError native init exceptions with URI credentials
+        raw_err = RuntimeError(f"connection refused on bolt://u:{secret}@127.0.0.1:7687")
+        with mock.patch("voyager_ogm._voyager_rs.NativeClient", side_effect=raw_err):
+            with pytest.raises(RuntimeError) as mock_exc:
+                Session("bolt://127.0.0.1:7687", backend="native")
+        m_err = mock_exc.value
+        assert isinstance(m_err, VoyagerError)
+        assert m_err.code == "CONNECTION_FAILED"
+        assert m_err.cause_kind == "transient"
+        assert secret not in str(m_err)
+        assert secret not in str(m_err.__cause__)
+        assert secret not in "".join(traceback.format_exception(m_err))
+
+    def test_remote_create_bridge_driver_value_error_gets_invalid_uri_while_voyager_validation_stays_plain(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        from voyager_ogm import Session
+        from voyager_ogm.bridge import validate_graph_name
+
+        # Driver-originated ValueError from FalkorDB.from_url / urlsplit gets coded INVALID_URI
+        with pytest.raises(VoyagerError) as falkor_exc:
+            Session("falkordb://u:secret_pw@127.0.0.1:notaport", backend="bridge")
+        assert isinstance(falkor_exc.value, ValueError)
+        assert falkor_exc.value.code == "INVALID_URI"
+        assert falkor_exc.value.cause_kind == "user"
+        assert "secret_pw" not in str(falkor_exc.value)
+
+        with pytest.raises(VoyagerError) as bolt_exc:
+            Session("bolt://u:secret_pw@[::1", backend="bridge")
+        assert bolt_exc.value.code == "INVALID_URI"
+        assert bolt_exc.value.cause_kind == "user"
+        assert "secret_pw" not in str(bolt_exc.value)
+
+        # Injected ValueError from a remote driver constructor also maps to INVALID_URI
+        with mock.patch(
+            "voyager_ogm.session.create_bridge",
+            side_effect=ValueError("invalid uri bolt://u:secret_pw@127.0.0.1:bad"),
+        ):
+            with pytest.raises(VoyagerError) as inj_exc:
+                Session("bolt://u:secret_pw@127.0.0.1:7687", backend="bridge")
+        assert inj_exc.value.code == "INVALID_URI"
+        assert inj_exc.value.cause_kind == "user"
+        assert "secret_pw" not in str(inj_exc.value)
+        assert "secret_pw" not in str(inj_exc.value.__cause__)
+
+        # Voyager input validation stays uncoded plain ValueError (not VoyagerError)
+        with pytest.raises(ValueError, match="Invalid graph name") as gn_exc:
+            Session("bolt://127.0.0.1:7687", backend="bridge", graph_name="bad-name!")
+        assert not isinstance(gn_exc.value, VoyagerError)
+
+        with pytest.raises(ValueError, match="Invalid graph name") as direct_gn_exc:
+            validate_graph_name("bad-name!")
+        assert not isinstance(direct_gn_exc.value, VoyagerError)
+
+        with pytest.raises(ValueError, match="No bridge available for URI") as scheme_exc:
+            Session("mysql://u:secret_pw@127.0.0.1:3306/db", backend="bridge")
+        assert not isinstance(scheme_exc.value, VoyagerError)
+
+        with pytest.raises(ValueError, match="Invalid connection URI") as no_scheme_exc:
+            Session("not-a-uri", backend="bridge")
+        assert not isinstance(no_scheme_exc.value, VoyagerError)
+
     def test_session_auto_fallback_wraps_driver_error_and_omits_traceback_at_warning(
-        self, caplog: pytest.LogCaptureFixture
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import asyncio
         import logging
+        from typing import Any
 
+        import neo4j.exceptions
         from voyager_ogm import AsyncSession, Session
+        from voyager_ogm.bridge import AsyncDatabaseBridge, DatabaseBridge
+
+        class _FailingNativeClient:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            def execute_sync(self, *_args: Any, **_kwargs: Any) -> Any:
+                raise VoyagerError(
+                    "native connect failed bolt://user:super_secret@127.0.0.1:7687",
+                    code="CONNECTION_FAILED",
+                )
+
+            async def execute(self, *_args: Any, **_kwargs: Any) -> Any:
+                raise VoyagerError(
+                    "native connect failed bolt://user:super_secret@127.0.0.1:7687",
+                    code="CONNECTION_FAILED",
+                )
+
+            def close(self) -> None:
+                return None
+
+        class _FailingSyncBridge(DatabaseBridge):
+            def execute(
+                self, statement: str, parameters: dict[str, Any] | None = None
+            ) -> list[dict[str, Any]]:
+                raise neo4j.exceptions.ServiceUnavailable(
+                    "Couldn't connect to bolt://user:super_secret@127.0.0.1:7687"
+                )
+
+            def begin_transaction(self) -> Any:
+                raise NotImplementedError
+
+            def close(self) -> None:
+                return None
+
+        class _FailingAsyncBridge(AsyncDatabaseBridge):
+            async def execute(
+                self, statement: str, parameters: dict[str, Any] | None = None
+            ) -> list[dict[str, Any]]:
+                raise neo4j.exceptions.ServiceUnavailable(
+                    "Couldn't connect to bolt://user:super_secret@127.0.0.1:7687"
+                )
+
+            async def begin_transaction(self) -> Any:
+                raise NotImplementedError
+
+            async def close(self) -> None:
+                return None
+
+        monkeypatch.setattr("voyager_ogm._voyager_rs.NativeClient", _FailingNativeClient)
+        monkeypatch.setattr(
+            "voyager_ogm.session.create_bridge",
+            lambda _uri, is_async=False, **_kw: (
+                _FailingAsyncBridge() if is_async else _FailingSyncBridge()
+            ),
+        )
 
         with caplog.at_level(logging.WARNING, logger="voyager_ogm.session"):
-            session = Session("bolt://user:super_secret@127.0.0.1:1")
+            session = Session("bolt://user:super_secret@127.0.0.1:7687")
             try:
                 with pytest.raises(VoyagerError) as exc_info:
                     session.execute("RETURN 1")
@@ -1982,7 +2230,7 @@ class TestDriverErrorContextWrapping:
                 session.close()
 
         err = exc_info.value
-        assert err.code in {"CONNECTION_FAILED", "TIMEOUT"}
+        assert err.code == "CONNECTION_FAILED"
         assert err.cause_kind == "transient"
         assert err.context.get("engine") == "neo4j"
         assert err.context.get("backend") == "bridge"
@@ -1994,11 +2242,11 @@ class TestDriverErrorContextWrapping:
         assert all(r.exc_info is None for r in warning_records)
 
         async def _check_async_fallback() -> None:
-            async_session = AsyncSession("bolt://user:super_secret@127.0.0.1:1")
+            async_session = AsyncSession("bolt://user:super_secret@127.0.0.1:7687")
             try:
                 with pytest.raises(VoyagerError) as async_exc:
                     await async_session.execute("RETURN 1")
-                assert async_exc.value.code in {"CONNECTION_FAILED", "TIMEOUT"}
+                assert async_exc.value.code == "CONNECTION_FAILED"
                 assert async_exc.value.context.get("engine") == "neo4j"
                 assert async_exc.value.context.get("backend") == "bridge"
                 assert async_exc.value.__cause__ is not None
@@ -2042,98 +2290,188 @@ class TestDriverErrorContextWrapping:
 
         asyncio.run(_check_async())
 
-    def test_fallback_classifier_table_and_type_value_error_propagation(self) -> None:
-        from typing import Any
-
-        import neo4j.exceptions
-        import psycopg
-        import psycopg.errors
-        import redis.exceptions
-        from voyager_ogm import MockBridge, Session, VoyagerTransactionError
-        from voyager_ogm.session import _classify_fallback_bridge_error
-
-        class AuthError(Exception):
-            pass
-
-        pool_timeout_cls = type("PoolTimeout", (Exception,), {})
-
-        class SSLError(Exception):
-            pass
-
-        cases: list[tuple[Exception, str]] = [
-            (AuthError("bad creds"), "AUTHENTICATION_FAILED"),
-            (redis.exceptions.AuthenticationError("WRONGPASS"), "AUTHENTICATION_FAILED"),
-            (pool_timeout_cls("pool exhausted"), "POOL_EXHAUSTED"),
-            (TimeoutError("timed out"), "TIMEOUT"),
+    @pytest.mark.parametrize(
+        ("exc_factory", "expected_code"),
+        [
+            (lambda: type("AuthError", (Exception,), {})("bad creds"), "AUTHENTICATION_FAILED"),
             (
-                psycopg.errors.QueryCanceled("canceling statement due to statement timeout"),
+                lambda: __import__(
+                    "redis.exceptions", fromlist=["AuthenticationError"]
+                ).AuthenticationError("WRONGPASS"),
+                "AUTHENTICATION_FAILED",
+            ),
+            (
+                lambda: type("PoolTimeout", (Exception,), {})("pool exhausted"),
+                "POOL_EXHAUSTED",
+            ),
+            (lambda: TimeoutError("timed out"), "TIMEOUT"),
+            (
+                lambda: __import__("psycopg.errors", fromlist=["QueryCanceled"]).QueryCanceled(
+                    "canceling statement due to statement timeout"
+                ),
                 "TIMEOUT",
             ),
-            (psycopg.errors.ConnectionTimeout("timeout expired"), "TIMEOUT"),
-            (SSLError("tls handshake failed"), "TLS_ERROR"),
-            (psycopg.errors.DeadlockDetected("deadlock detected"), "EXECUTION_ERROR"),
-            (psycopg.errors.SerializationFailure("could not serialize access"), "EXECUTION_ERROR"),
             (
-                psycopg.errors.InFailedSqlTransaction("current transaction is aborted"),
+                lambda: __import__(
+                    "psycopg.errors", fromlist=["ConnectionTimeout"]
+                ).ConnectionTimeout("timeout expired"),
+                "TIMEOUT",
+            ),
+            (lambda: type("SSLError", (Exception,), {})("tls handshake failed"), "TLS_ERROR"),
+            (
+                lambda: __import__(
+                    "psycopg.errors", fromlist=["DeadlockDetected"]
+                ).DeadlockDetected("deadlock detected"),
+                "EXECUTION_ERROR",
+            ),
+            (
+                lambda: __import__(
+                    "psycopg.errors", fromlist=["SerializationFailure"]
+                ).SerializationFailure("could not serialize access"),
+                "EXECUTION_ERROR",
+            ),
+            (
+                lambda: __import__(
+                    "psycopg.errors", fromlist=["InFailedSqlTransaction"]
+                ).InFailedSqlTransaction("current transaction is aborted"),
                 "TRANSACTION_ERROR",
             ),
-            (RuntimeError("transaction is aborted; roll back"), "TRANSACTION_ERROR"),
-            (ValueError("Cannot commit inactive transaction"), "TRANSACTION_ERROR"),
-            (VoyagerTransactionError("Transaction is not active"), "TRANSACTION_ERROR"),
-            (neo4j.exceptions.CypherSyntaxError("Invalid input"), "INVALID_CLAUSE"),
+            (lambda: RuntimeError("transaction is aborted; roll back"), "TRANSACTION_ERROR"),
+            (lambda: ValueError("Cannot commit inactive transaction"), "TRANSACTION_ERROR"),
             (
-                neo4j.exceptions.ClientError("Neo.ClientError.Statement.SemanticError: bad"),
+                lambda: __import__(
+                    "voyager_ogm", fromlist=["VoyagerTransactionError"]
+                ).VoyagerTransactionError("Transaction is not active"),
+                "TRANSACTION_ERROR",
+            ),
+            (
+                lambda: __import__(
+                    "neo4j.exceptions", fromlist=["CypherSyntaxError"]
+                ).CypherSyntaxError("Invalid input"),
+                "INVALID_CLAUSE",
+            ),
+            (
+                lambda: __import__("neo4j.exceptions", fromlist=["ClientError"]).ClientError(
+                    "Neo.ClientError.Statement.SemanticError: bad"
+                ),
                 "INVALID_SPEC",
             ),
             (
-                psycopg.errors.UndefinedTable('relation "person" does not exist'),
+                lambda: __import__("psycopg.errors", fromlist=["UndefinedTable"]).UndefinedTable(
+                    'relation "person" does not exist'
+                ),
                 "UNKNOWN_NODE_LABEL",
             ),
             (
-                psycopg.errors.InvalidPassword('password authentication failed for user "alice"'),
+                lambda: __import__("psycopg.errors", fromlist=["InvalidPassword"]).InvalidPassword(
+                    'password authentication failed for user "alice"'
+                ),
                 "AUTHENTICATION_FAILED",
             ),
             (
-                psycopg.errors.InvalidAuthorizationSpecification('role "alice" does not exist'),
+                lambda: __import__(
+                    "psycopg.errors", fromlist=["InvalidAuthorizationSpecification"]
+                ).InvalidAuthorizationSpecification('role "alice" does not exist'),
                 "AUTHENTICATION_FAILED",
             ),
             (
-                psycopg.errors.InvalidCatalogName('database "vog" does not exist'),
+                lambda: __import__(
+                    "psycopg.errors", fromlist=["InvalidCatalogName"]
+                ).InvalidCatalogName('database "vog" does not exist'),
                 "CONNECTION_FAILED",
             ),
             (
-                psycopg.OperationalError(
+                lambda: __import__("psycopg", fromlist=["OperationalError"]).OperationalError(
                     'connection to server at "h", port 5432 failed: FATAL: role "alice" does not exist'
                 ),
                 "CONNECTION_FAILED",
             ),
             (
-                psycopg.OperationalError(
+                lambda: __import__("psycopg", fromlist=["OperationalError"]).OperationalError(
                     'connection to server at "h", port 5432 failed: FATAL: database "vog" does not exist'
                 ),
                 "CONNECTION_FAILED",
             ),
             (
-                neo4j.exceptions.ServiceUnavailable(
-                    "Cannot resolve host 'db.internal' does not exist"
+                lambda: __import__(
+                    "neo4j.exceptions", fromlist=["ServiceUnavailable"]
+                ).ServiceUnavailable("Cannot resolve host 'db.internal' does not exist"),
+                "CONNECTION_FAILED",
+            ),
+            (
+                lambda: __import__(
+                    "neo4j.exceptions", fromlist=["ServiceUnavailable"]
+                ).ServiceUnavailable("Couldn't connect"),
+                "CONNECTION_FAILED",
+            ),
+            (
+                lambda: __import__("neo4j.exceptions", fromlist=["SessionExpired"]).SessionExpired(
+                    "defunct connection"
                 ),
                 "CONNECTION_FAILED",
             ),
-            (neo4j.exceptions.ServiceUnavailable("Couldn't connect"), "CONNECTION_FAILED"),
-            (neo4j.exceptions.SessionExpired("defunct connection"), "CONNECTION_FAILED"),
-            (redis.exceptions.ConnectionError("Error 111 connecting"), "CONNECTION_FAILED"),
             (
-                psycopg.OperationalError('connection to server at "127.0.0.1", port 1 failed'),
+                lambda: __import__(
+                    "redis.exceptions", fromlist=["ConnectionError"]
+                ).ConnectionError("Error 111 connecting"),
                 "CONNECTION_FAILED",
             ),
-            (psycopg.OperationalError("unexpected server state"), "EXECUTION_ERROR"),
-        ]
-        for exc, expected_code in cases:
-            assert _classify_fallback_bridge_error(exc) == expected_code, (
-                f"{type(exc).__name__}: {exc}"
-            )
+            (
+                lambda: __import__("psycopg", fromlist=["OperationalError"]).OperationalError(
+                    'connection to server at "127.0.0.1", port 1 failed'
+                ),
+                "CONNECTION_FAILED",
+            ),
+            (
+                lambda: __import__("psycopg", fromlist=["OperationalError"]).OperationalError(
+                    "unexpected server state"
+                ),
+                "EXECUTION_ERROR",
+            ),
+        ],
+        ids=[
+            "auth-error-class",
+            "redis-wrongpass",
+            "pool-timeout-class",
+            "stdlib-timeout",
+            "pg-query-canceled",
+            "pg-connection-timeout",
+            "ssl-error-class",
+            "pg-deadlock-detected",
+            "pg-serialization-failure",
+            "pg-in-failed-tx",
+            "runtime-tx-aborted",
+            "value-inactive-tx",
+            "voyager-tx-error",
+            "neo4j-cypher-syntax",
+            "neo4j-semantic-error",
+            "pg-undefined-table",
+            "pg-invalid-password",
+            "pg-invalid-authz",
+            "pg-invalid-catalog",
+            "pg-op-fatal-role",
+            "pg-op-fatal-db",
+            "neo4j-resolve-host",
+            "neo4j-couldnt-connect",
+            "neo4j-session-expired",
+            "redis-connection-error",
+            "pg-op-connection-refused",
+            "pg-op-unexpected-state",
+        ],
+    )
+    def test_fallback_classifier_maps_driver_exceptions(
+        self, exc_factory: Callable[[], Exception], expected_code: str
+    ) -> None:
+        from voyager_ogm.session import _classify_fallback_bridge_error
 
-        # TypeError and parameter ValueError from a fallback bridge must propagate unchanged.
+        exc = exc_factory()
+        assert _classify_fallback_bridge_error(exc) == expected_code, f"{type(exc).__name__}: {exc}"
+
+    def test_fallback_bridge_propagates_type_and_value_errors(self) -> None:
+        from typing import Any
+
+        from voyager_ogm import MockBridge, Session
+
         class _BadParamBridge(MockBridge):
             def execute(
                 self, statement: str, parameters: dict[str, Any] | None = None
@@ -2142,7 +2480,7 @@ class TestDriverErrorContextWrapping:
                     raise TypeError("parameters must be a dict")
                 raise ValueError("parameter cannot be NaN")
 
-        sess = Session("bolt://127.0.0.1:1")
+        sess = Session("mock://")
         sess._bridge = _BadParamBridge()
         sess._circuit_router.trip()
         try:
@@ -2297,12 +2635,18 @@ class TestDriverErrorContextWrapping:
                 tx.execute("RETURN 1")
             assert err_exec.value.code == "TRANSACTION_ERROR"
 
-    def test_bulk_unknown_dialect_memgraph_engine_cause_kind_and_constructor_wrap(self) -> None:
+    def test_bulk_unknown_dialect_memgraph_engine_cause_kind_and_constructor_wrap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         import asyncio
         import tomllib
+        from typing import Any
 
+        import neo4j.exceptions
+        import psycopg
         from voyager_ogm import AsyncSession, Session
         from voyager_ogm._voyager_rs import NativeCircuitRouter, compile_bulk_create
+        from voyager_ogm.bridge import DatabaseBridge
 
         # R9: bulk.rs uses canonical dialect list & message
         with pytest.raises(VoyagerError) as bulk_exc:
@@ -2313,15 +2657,46 @@ class TestDriverErrorContextWrapping:
         for canonical in ("cypher", "falkordb", "age", "iso_gql", "sql_pgq", "duck_pgq"):
             assert canonical in bulk_msg
 
-        # R10: memgraph:// fallback reports engine='memgraph'
-        mg_sess = Session("memgraph://u:secret@127.0.0.1:1")
-        try:
-            with pytest.raises(VoyagerError) as mg_exc:
-                mg_sess.execute("RETURN 1")
-            assert mg_exc.value.context.get("engine") == "memgraph"
-            assert mg_exc.value.context.get("backend") == "bridge"
-        finally:
-            mg_sess.close()
+        # R10: memgraph:// fallback reports engine='memgraph' with deterministic bridge failure
+        class _FailingNativeMemgraph:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            def execute_sync(self, *_args: Any, **_kwargs: Any) -> Any:
+                raise VoyagerError("connect failed", code="CONNECTION_FAILED")
+
+            def close(self) -> None:
+                return None
+
+        class _FailingMemgraphBridge(DatabaseBridge):
+            dialect = "memgraph"
+
+            def execute(
+                self, statement: str, parameters: dict[str, Any] | None = None
+            ) -> list[dict[str, Any]]:
+                raise neo4j.exceptions.ServiceUnavailable("Couldn't connect")
+
+            def begin_transaction(self) -> Any:
+                raise NotImplementedError
+
+            def close(self) -> None:
+                return None
+
+        with monkeypatch.context() as mp:
+            mp.setattr("voyager_ogm._voyager_rs.NativeClient", _FailingNativeMemgraph)
+            mp.setattr(
+                "voyager_ogm.session.create_bridge",
+                lambda *_a, **_kw: _FailingMemgraphBridge(),
+            )
+            mg_sess = Session("memgraph://u:secret@127.0.0.1:7687")
+            try:
+                with pytest.raises(VoyagerError) as mg_exc:
+                    mg_sess.execute("RETURN 1")
+                assert mg_exc.value.code == "CONNECTION_FAILED"
+                assert mg_exc.value.context.get("engine") == "memgraph"
+                assert mg_exc.value.context.get("backend") == "bridge"
+            finally:
+                mg_sess.close()
 
         # R11: VoyagerError.cause_kind covers every DIAGNOSTIC_CODES entry
         data = tomllib.loads(
@@ -2348,24 +2723,28 @@ class TestDriverErrorContextWrapping:
         assert "UNKNOWN_NODE_LABEL" not in CONFORMANCE_CODES
 
         # R13: constructor-time create_bridge failure wraps in VoyagerError with redaction
-        with pytest.raises(VoyagerError) as pg_exc:
-            Session("postgresql://u:super_secret_pw@127.0.0.1:1")
-        # Port 1 is refused on Linux/macOS but times out on Windows runners.
-        assert pg_exc.value.code in {"CONNECTION_FAILED", "TIMEOUT"}
-        assert pg_exc.value.cause_kind == "transient"
-        assert pg_exc.value.context.get("engine") == "postgres"
-        assert pg_exc.value.context.get("backend") == "bridge"
-        assert pg_exc.value.__cause__ is not None
-        assert "super_secret_pw" not in str(pg_exc.value)
-        assert "super_secret_pw" not in str(pg_exc.value.__cause__)
+        pg_err = psycopg.OperationalError(
+            "connection refused for postgresql://u:super_secret_pw@127.0.0.1:5432"
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr("psycopg.connect", lambda *_a, **_kw: (_ for _ in ()).throw(pg_err))
+            with pytest.raises(VoyagerError) as pg_exc:
+                Session("postgresql://u:super_secret_pw@127.0.0.1:5432")
+            assert pg_exc.value.code == "CONNECTION_FAILED"
+            assert pg_exc.value.cause_kind == "transient"
+            assert pg_exc.value.context.get("engine") == "postgres"
+            assert pg_exc.value.context.get("backend") == "bridge"
+            assert pg_exc.value.__cause__ is not None
+            assert "super_secret_pw" not in str(pg_exc.value)
+            assert "super_secret_pw" not in str(pg_exc.value.__cause__)
 
-        async def _check_async_pg() -> None:
-            with pytest.raises(VoyagerError) as apg_exc:
-                AsyncSession("postgresql://u:super_secret_pw@127.0.0.1:1")
-            assert apg_exc.value.code in {"CONNECTION_FAILED", "TIMEOUT"}
-            assert "super_secret_pw" not in str(apg_exc.value)
+            async def _check_async_pg() -> None:
+                with pytest.raises(VoyagerError) as apg_exc:
+                    AsyncSession("postgresql://u:super_secret_pw@127.0.0.1:5432")
+                assert apg_exc.value.code == "CONNECTION_FAILED"
+                assert "super_secret_pw" not in str(apg_exc.value)
 
-        asyncio.run(_check_async_pg())
+            asyncio.run(_check_async_pg())
 
     def test_stop_iteration_passthrough_memgraph_tx_engine_ctor_bridge_and_context_redaction(
         self,
@@ -2392,7 +2771,7 @@ class TestDriverErrorContextWrapping:
             ) -> list[dict[str, Any]]:
                 raise StopIteration("eof")
 
-        sess = Session("bolt://127.0.0.1:1")
+        sess = Session("mock://")
         sess._bridge = _StopBridge()
         sess._circuit_router.trip()
         try:
@@ -2412,7 +2791,7 @@ class TestDriverErrorContextWrapping:
                 async def close(self) -> None:
                     return None
 
-            asess = AsyncSession("bolt://127.0.0.1:1")
+            asess = AsyncSession("mock://")
             asess._bridge = _AsyncStopBridge()
             asess._circuit_router.trip()
             try:
@@ -2497,12 +2876,14 @@ class TestDriverErrorContextWrapping:
         asyncio.run(_check_async_mg_tx())
 
         # N9: backend="bridge" constructor wrapping + __context__ secret redaction.
+        import psycopg
+
         secret = "super_secret_pw"
         raw_ctor = RuntimeError(f"failed to open bolt://user:{secret}@host:7687/db")
         for backend in ("auto", "bridge"):
             with mock.patch("voyager_ogm.session.create_bridge", side_effect=raw_ctor):
                 with pytest.raises(VoyagerError) as ctor_exc:
-                    Session("bolt://user:whatever@127.0.0.1:1", backend=backend)
+                    Session("bolt://user:whatever@127.0.0.1:7687", backend=backend)
             out = ctor_exc.value
             assert secret not in str(out)
             assert secret not in str(out.__cause__)
@@ -2510,9 +2891,13 @@ class TestDriverErrorContextWrapping:
             tb_text = "".join(traceback.format_exception(type(out), out, out.__traceback__))
             assert secret not in tb_text
 
-        with pytest.raises(VoyagerError) as bridge_pg_exc:
-            Session("postgresql://u:super_secret_pw@127.0.0.1:1", backend="bridge")
-        assert bridge_pg_exc.value.code in {"CONNECTION_FAILED", "TIMEOUT"}
+        pg_ctor_err = psycopg.OperationalError(
+            f"connection refused for postgresql://u:{secret}@127.0.0.1:5432"
+        )
+        with mock.patch("psycopg.connect", side_effect=pg_ctor_err):
+            with pytest.raises(VoyagerError) as bridge_pg_exc:
+                Session(f"postgresql://u:{secret}@127.0.0.1:5432", backend="bridge")
+        assert bridge_pg_exc.value.code == "CONNECTION_FAILED"
         assert bridge_pg_exc.value.context.get("engine") == "postgres"
         assert bridge_pg_exc.value.context.get("backend") == "bridge"
         assert secret not in str(bridge_pg_exc.value)
@@ -2555,7 +2940,36 @@ class TestDriverErrorContextWrapping:
         assert s_dialect_exc.value.code == "UNSUPPORTED_DIALECT"
         assert s_dialect_exc.value.context.get("reason") == "unknown_dialect"
 
-        # F2: to_py_schema_err attaches context["reason"] on NotImplementedError paths.
+    @pytest.mark.parametrize(
+        ("surface", "dialect", "expected_reason"),
+        [
+            ("emit_table_ddl", "mongodb", "unknown_dialect"),
+            ("emit_table_ddl", "cypher", "unsupported_feature"),
+            ("emit_table_ddl", "gql", "unsupported_feature"),
+            ("emit_table_ddl", "iso_gql", "unsupported_feature"),
+            ("generate_table_ddl", "mongodb", "unknown_dialect"),
+            ("generate_table_ddl", "cypher", "unsupported_feature"),
+            ("generate_table_ddl", "gql", "unsupported_feature"),
+            ("generate_table_ddl", "iso_gql", "unsupported_feature"),
+            ("generate_index_ddl", "gql", "unsupported_feature"),
+            ("generate_index_ddl", "iso_gql", "unsupported_feature"),
+        ],
+        ids=[
+            "emit_table_ddl-mongodb",
+            "emit_table_ddl-cypher",
+            "emit_table_ddl-gql",
+            "emit_table_ddl-iso_gql",
+            "generate_table_ddl-mongodb",
+            "generate_table_ddl-cypher",
+            "generate_table_ddl-gql",
+            "generate_table_ddl-iso_gql",
+            "generate_index_ddl-gql",
+            "generate_index_ddl-iso_gql",
+        ],
+    )
+    def test_ddl_unsupported_dialect_context_reason(
+        self, surface: str, dialect: str, expected_reason: str
+    ) -> None:
         from voyager_ogm import Node
         from voyager_ogm._voyager_rs import emit_table_ddl
         from voyager_ogm.schema import SchemaManager
@@ -2564,38 +2978,17 @@ class TestDriverErrorContextWrapping:
             __label__ = "F2DummyNode"
             name: str
 
-        with pytest.raises(NotImplementedError) as tbl_unknown_exc:
-            emit_table_ddl([], [], "mongodb")
-        assert getattr(tbl_unknown_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
-        assert getattr(tbl_unknown_exc.value, "context", None) == {"reason": "unknown_dialect"}
-
-        with pytest.raises(NotImplementedError) as tbl_cypher_exc:
-            emit_table_ddl([], [], "cypher")
-        assert getattr(tbl_cypher_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
-        assert getattr(tbl_cypher_exc.value, "context", None) == {"reason": "unsupported_feature"}
-
-        for known_query_dialect in ("gql", "iso_gql"):
-            with pytest.raises(NotImplementedError) as tbl_gql_exc:
-                emit_table_ddl([], [], known_query_dialect)
-            assert getattr(tbl_gql_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
-            assert getattr(tbl_gql_exc.value, "context", None) == {"reason": "unsupported_feature"}
-
-            with pytest.raises(NotImplementedError) as mgr_gql_exc:
-                SchemaManager.generate_table_ddl(_F2DummyNode, dialect=known_query_dialect)
-            assert getattr(mgr_gql_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
-            assert getattr(mgr_gql_exc.value, "context", None) == {"reason": "unsupported_feature"}
-
-            with pytest.raises(NotImplementedError) as idx_gql_exc:
-                SchemaManager.generate_index_ddl(_F2DummyNode, dialect=known_query_dialect)
-            assert getattr(idx_gql_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
-            assert getattr(idx_gql_exc.value, "context", None) == {"reason": "unsupported_feature"}
-
-        with pytest.raises(NotImplementedError) as mgr_unknown_exc:
-            SchemaManager.generate_table_ddl(dialect="mongodb")
-        assert getattr(mgr_unknown_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
-        assert getattr(mgr_unknown_exc.value, "context", None) == {"reason": "unknown_dialect"}
-
-        with pytest.raises(NotImplementedError) as mgr_cypher_exc:
-            SchemaManager.generate_table_ddl(_F2DummyNode, dialect="cypher")
-        assert getattr(mgr_cypher_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
-        assert getattr(mgr_cypher_exc.value, "context", None) == {"reason": "unsupported_feature"}
+        with pytest.raises(NotImplementedError) as exc_info:
+            if surface == "emit_table_ddl":
+                emit_table_ddl([], [], dialect)
+            elif surface == "generate_table_ddl":
+                if dialect == "mongodb":
+                    SchemaManager.generate_table_ddl(dialect=dialect)
+                else:
+                    SchemaManager.generate_table_ddl(_F2DummyNode, dialect=dialect)
+            elif surface == "generate_index_ddl":
+                SchemaManager.generate_index_ddl(_F2DummyNode, dialect=dialect)
+            else:
+                raise AssertionError(f"Unknown surface {surface}")
+        assert getattr(exc_info.value, "code", None) == "UNSUPPORTED_DIALECT"
+        assert getattr(exc_info.value, "context", None) == {"reason": expected_reason}

@@ -15,6 +15,7 @@ from typing import Any, Literal, overload
 from voyager_ogm.bridges.base import (
     AsyncDatabaseBridge,
     DatabaseBridge,
+    _VoyagerInputValueError,
     mask_uri_password,
     validate_graph_name,
 )
@@ -209,7 +210,7 @@ def create_bridge(
                 if is_async
                 else MockBridge(graph_name=graph_name)
             )
-        raise ValueError(
+        raise _VoyagerInputValueError(
             "No database driver, connection, or URI provided. "
             "Provide a valid driver instance, connection URI, or pass fallback='mock' (or use a 'mock://' URI) for offline testing."
         )
@@ -295,7 +296,7 @@ def create_bridge(
         if "://" not in driver_or_connection:
             if fallback == "mock":
                 return AsyncMockBridge() if is_async else MockBridge()
-            raise ValueError(
+            raise _VoyagerInputValueError(
                 f"Invalid connection URI: '{mask_uri_password(driver_or_connection)}'. Expected a valid URI scheme (e.g. 'bolt://', 'duckdb://', 'postgresql://', 'falkordb://', or 'mock://')."
             )
 
@@ -576,7 +577,7 @@ def create_bridge(
         else:
             if fallback == "mock":
                 return AsyncMockBridge() if is_async else MockBridge()
-            raise ValueError(
+            raise _VoyagerInputValueError(
                 f"No bridge available for URI '{mask_uri_password(driver_or_connection)}' (unrecognized scheme: '{scheme}'). "
                 f"Tried adapters: bolt, duckdb, postgres, falkordb, relate. "
                 f"Install required driver or check the URI, or pass fallback='mock' (or use a 'mock://' URI) for offline testing."

@@ -83,6 +83,10 @@ CONFORMANCE_CODES: frozenset[str] = frozenset(
 DIAGNOSTIC_CODES: frozenset[str] = ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES
 
 
+class VoyagerRuntimeError(VoyagerError, RuntimeError):
+    """Voyager OGM runtime error carrying a structured error code."""
+
+
 class SchemaValidationError(VoyagerError):
     """Raised when a graph entity or query topology fails schema validation."""
 
@@ -466,6 +470,80 @@ def _redact_uri_credentials(text: str) -> str:
     return _URI_SPAN_RE.sub(_redact_uri_query_match, redacted)
 
 
+_CONNECTION_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "INVALID_URI",
+        "CONNECTION_FAILED",
+        "AUTHENTICATION_FAILED",
+        "TLS_ERROR",
+        "TIMEOUT",
+        "POOL_EXHAUSTED",
+    }
+)
+_LIBPQ_PEER_KEYS: frozenset[str] = frozenset(
+    {
+        "host",
+        "hostaddr",
+        "port",
+        "dbname",
+        "user",
+        "sslmode",
+        "service",
+        "connect_timeout",
+        "passfile",
+    }
+)
+_LIBPQ_KEY_PATTERN = (
+    r"(?:host|hostaddr|port|dbname|user|password|passfile|channel_binding|"
+    r"connect_timeout|client_encoding|options|application_name|"
+    r"fallback_application_name|keepalives|keepalives_idle|keepalives_interval|"
+    r"keepalives_count|tcp_user_timeout|replication|gssencmode|sslmode|"
+    r"requiressl|sslcompression|sslcert|sslkey|sslrootcert|sslcrl|sslcrldir|"
+    r"sslsni|requirepeer|ssl_min_protocol_version|ssl_max_protocol_version|"
+    r"krbsrvname|gsslib|gssdelegation|service|target_session_attrs|load_balance_hosts)"
+)
+_LIBPQ_VAL_PATTERN = r"(?:'(?:\\.|[^'])*'|[^\s\"']+)"
+_LIBPQ_PAIR_PATTERN = rf"(?<![A-Za-z0-9_.]){_LIBPQ_KEY_PATTERN}={_LIBPQ_VAL_PATTERN}"
+_LIBPQ_DSN_SPAN_RE = re.compile(
+    rf"{_LIBPQ_PAIR_PATTERN}(?:\s+{_LIBPQ_PAIR_PATTERN})+",
+    re.IGNORECASE,
+)
+_LIBPQ_PAIR_TOKEN_RE = re.compile(
+    rf"({_LIBPQ_KEY_PATTERN})=({_LIBPQ_VAL_PATTERN})",
+    re.IGNORECASE,
+)
+
+
+def _redact_libpq_dsn_span(match: re.Match[str]) -> str:
+    """Redacts ``password=...`` inside a matched multi-keyword libpq DSN span."""
+    span = match.group(0)
+    tokens = list(_LIBPQ_PAIR_TOKEN_RE.finditer(span))
+    keys = {tok.group(1).lower() for tok in tokens}
+    if "password" not in keys or not (keys & _LIBPQ_PEER_KEYS):
+        return span
+    parts: list[str] = []
+    pos = 0
+    for tok in tokens:
+        parts.append(span[pos : tok.start()])
+        if tok.group(1).lower() == "password":
+            parts.append(f"{tok.group(1)}=***")
+        else:
+            parts.append(tok.group(0))
+        pos = tok.end()
+    parts.append(span[pos:])
+    return "".join(parts)
+
+
+def _redact_libpq_dsn(text: str) -> str:
+    """Redacts ``password=...`` in space-separated libpq key/value connection strings."""
+    return _LIBPQ_DSN_SPAN_RE.sub(_redact_libpq_dsn_span, text)
+
+
+def _redact_connection_credentials(text: str) -> str:
+    """Redacts both known-scheme URIs and libpq key/value DSN passwords."""
+    return _redact_libpq_dsn(_redact_uri_credentials(text))
+
+
 _MAX_REDACT_CHAIN_DEPTH = 32
 
 
@@ -484,6 +562,7 @@ def _build_redacted_standin(
     redacted_args: tuple[Any, ...],
     redacted_cause: BaseException | None,
     redacted_context: BaseException | None,
+    redact_fn: Callable[[str], str] = _redact_uri_credentials,
 ) -> BaseException:
     """Builds a fresh redacted stand-in exception without mutating ``exc``."""
     candidate: BaseException | None = None
@@ -494,7 +573,7 @@ def _build_redacted_standin(
             candidate = None
     if candidate is not None:
         cand_str, cand_ok = _safe_exc_str(candidate)
-        if cand_ok and cand_str == redacted_str and _redact_uri_credentials(cand_str) == cand_str:
+        if cand_ok and cand_str == redacted_str and redact_fn(cand_str) == cand_str:
             out: BaseException = candidate
         else:
             out = Exception(f"{type(exc).__name__}: {redacted_str}")
@@ -515,6 +594,7 @@ def _build_redacted_group_standin(
     redacted_children: tuple[BaseException, ...],
     redacted_cause: BaseException | None,
     redacted_context: BaseException | None,
+    redact_fn: Callable[[str], str] = _redact_uri_credentials,
 ) -> BaseException:
     """Builds a fresh redacted ``BaseExceptionGroup`` stand-in without mutating ``exc``."""
     children_list = list(redacted_children)
@@ -528,7 +608,7 @@ def _build_redacted_group_standin(
             candidate = None
     if candidate is not None:
         cand_str, cand_ok = _safe_exc_str(candidate)
-        if cand_ok and cand_str == redacted_str and _redact_uri_credentials(cand_str) == cand_str:
+        if cand_ok and cand_str == redacted_str and redact_fn(cand_str) == cand_str:
             candidate.__cause__ = redacted_cause
             candidate.__context__ = redacted_context
             candidate.__suppress_context__ = exc.__suppress_context__
@@ -555,19 +635,20 @@ def _build_redacted_group_standin(
     return out
 
 
-def _redact_leaf(exc: BaseException) -> BaseException:
+def _redact_leaf(
+    exc: BaseException,
+    redact_fn: Callable[[str], str] = _redact_uri_credentials,
+) -> BaseException:
     """Redacts a single exception node and drops any deeper cause/context/group links."""
     raw_str, str_ok = _safe_exc_str(exc)
-    redacted_str = _redact_uri_credentials(raw_str)
+    redacted_str = redact_fn(raw_str)
     if isinstance(exc, BaseExceptionGroup):
         fallback = redacted_str if not str_ok else f"{type(exc).__name__}: {redacted_str}"
         out = Exception(fallback)
         out.__suppress_context__ = exc.__suppress_context__
         return out
     raw_args = getattr(exc, "args", ())
-    redacted_args = tuple(
-        _redact_uri_credentials(arg) if isinstance(arg, str) else arg for arg in raw_args
-    )
+    redacted_args = tuple(redact_fn(arg) if isinstance(arg, str) else arg for arg in raw_args)
     if (
         redacted_str == raw_str
         and redacted_args == raw_args
@@ -575,7 +656,9 @@ def _redact_leaf(exc: BaseException) -> BaseException:
         and exc.__context__ is None
     ):
         return exc
-    return _build_redacted_standin(exc, redacted_str, str_ok, redacted_args, None, None)
+    return _build_redacted_standin(
+        exc, redacted_str, str_ok, redacted_args, None, None, redact_fn=redact_fn
+    )
 
 
 def _count_truncated_links(
@@ -613,31 +696,36 @@ def _redact_truncated_leaf(
     exc: BaseException,
     memo: dict[int, BaseException],
     in_progress: set[int],
+    redact_fn: Callable[[str], str] = _redact_uri_credentials,
 ) -> BaseException:
     """Redacts a node at the chain-depth cap and attaches a truncation marker leaf."""
     remaining = _count_truncated_links(exc, memo, in_progress)
     if remaining == 0:
         if isinstance(exc, BaseExceptionGroup):
-            return _redact_leaf(exc)
+            return _redact_leaf(exc, redact_fn=redact_fn)
         raw_cause = exc.__cause__
         raw_context = exc.__context__
         redacted_cause = memo.get(id(raw_cause)) if raw_cause is not None else None
         redacted_context = memo.get(id(raw_context)) if raw_context is not None else None
         if redacted_cause is None and redacted_context is None:
-            return _redact_leaf(exc)
+            return _redact_leaf(exc, redact_fn=redact_fn)
         raw_str, str_ok = _safe_exc_str(exc)
-        redacted_str = _redact_uri_credentials(raw_str)
+        redacted_str = redact_fn(raw_str)
         raw_args = getattr(exc, "args", ())
-        redacted_args = tuple(
-            _redact_uri_credentials(arg) if isinstance(arg, str) else arg for arg in raw_args
-        )
+        redacted_args = tuple(redact_fn(arg) if isinstance(arg, str) else arg for arg in raw_args)
         return _build_redacted_standin(
-            exc, redacted_str, str_ok, redacted_args, redacted_cause, redacted_context
+            exc,
+            redacted_str,
+            str_ok,
+            redacted_args,
+            redacted_cause,
+            redacted_context,
+            redact_fn=redact_fn,
         )
 
     trunc_leaf = RuntimeError(f"... {remaining} further links truncated")
     raw_str, str_ok = _safe_exc_str(exc)
-    redacted_str = _redact_uri_credentials(raw_str)
+    redacted_str = redact_fn(raw_str)
 
     def _resolve_truncated_ref(ref: BaseException | None) -> BaseException | None:
         if ref is None:
@@ -654,14 +742,14 @@ def _redact_truncated_leaf(
 
     if isinstance(exc, BaseExceptionGroup):
         raw_msg = getattr(exc, "message", "")
-        redacted_msg = _redact_uri_credentials(raw_msg) if isinstance(raw_msg, str) else ""
+        redacted_msg = redact_fn(raw_msg) if isinstance(raw_msg, str) else ""
         has_group_children = any(
             id(sub) not in memo and id(sub) not in in_progress for sub in exc.exceptions
         )
         redacted_children = tuple(
             memo[id(sub)]
             if id(sub) in memo
-            else (trunc_leaf if has_group_children else _redact_leaf(sub))
+            else (trunc_leaf if has_group_children else _redact_leaf(sub, redact_fn=redact_fn))
             for sub in exc.exceptions
         )
         # Collapse duplicate trunc_leaf placeholders when multiple group children were cut.
@@ -684,24 +772,30 @@ def _redact_truncated_leaf(
             redacted_children,
             redacted_cause,
             redacted_context,
+            redact_fn=redact_fn,
         )
 
     raw_args = getattr(exc, "args", ())
-    redacted_args = tuple(
-        _redact_uri_credentials(arg) if isinstance(arg, str) else arg for arg in raw_args
-    )
+    redacted_args = tuple(redact_fn(arg) if isinstance(arg, str) else arg for arg in raw_args)
     return _build_redacted_standin(
-        exc, redacted_str, str_ok, redacted_args, redacted_cause, redacted_context
+        exc,
+        redacted_str,
+        str_ok,
+        redacted_args,
+        redacted_cause,
+        redacted_context,
+        redact_fn=redact_fn,
     )
 
 
-def _redact_exception(exc: BaseException) -> BaseException:
-    """Returns a redacted stand-in exception if ``exc`` (or its chain/group) exposes URI userinfo.
+def _redact_exception(exc: BaseException, *, redact_dsn: bool = False) -> BaseException:
+    """Returns a redacted stand-in exception if ``exc`` (or its chain/group) exposes credentials.
 
     Walks ``__cause__``, ``__context__``, and ``BaseExceptionGroup.exceptions`` iteratively
     up to ``_MAX_REDACT_CHAIN_DEPTH`` (32) links. Nodes beyond that cap are replaced with a
     redacted leaf and a final ``RuntimeError("... N further links truncated")`` leaf at the cut.
     """
+    redact_fn = _redact_connection_credentials if redact_dsn else _redact_uri_credentials
     memo: dict[int, BaseException] = {}
     in_progress: set[int] = set()
     truncated_leaves: dict[int, BaseException] = {}
@@ -716,9 +810,11 @@ def _redact_exception(exc: BaseException) -> BaseException:
         if ref_id in truncated_leaves:
             return truncated_leaves[ref_id]
         if ref_id in in_progress:
-            truncated_leaves[ref_id] = _redact_leaf(ref)
+            truncated_leaves[ref_id] = _redact_leaf(ref, redact_fn=redact_fn)
         else:
-            truncated_leaves[ref_id] = _redact_truncated_leaf(ref, memo, in_progress)
+            truncated_leaves[ref_id] = _redact_truncated_leaf(
+                ref, memo, in_progress, redact_fn=redact_fn
+            )
         return truncated_leaves[ref_id]
 
     while stack:
@@ -733,7 +829,7 @@ def _redact_exception(exc: BaseException) -> BaseException:
                     and node.__context__ is None
                     and not isinstance(node, BaseExceptionGroup)
                 ):
-                    memo[node_id] = _redact_leaf(node)
+                    memo[node_id] = _redact_leaf(node, redact_fn=redact_fn)
                 continue
             in_progress.add(node_id)
             stack.append((node, depth, True))
@@ -761,7 +857,7 @@ def _redact_exception(exc: BaseException) -> BaseException:
             redacted_cause = _resolve_child(raw_cause)
             redacted_context = _resolve_child(raw_context)
             raw_str, str_ok = _safe_exc_str(node)
-            redacted_str = _redact_uri_credentials(raw_str)
+            redacted_str = redact_fn(raw_str)
             if isinstance(node, BaseExceptionGroup):
                 raw_children = node.exceptions
                 redacted_children = tuple(
@@ -770,11 +866,10 @@ def _redact_exception(exc: BaseException) -> BaseException:
                     if (resolved := _resolve_child(sub)) is not None
                 )
                 raw_msg = getattr(node, "message", "")
-                redacted_msg = _redact_uri_credentials(raw_msg) if isinstance(raw_msg, str) else ""
+                redacted_msg = redact_fn(raw_msg) if isinstance(raw_msg, str) else ""
                 raw_args = getattr(node, "args", ())
                 redacted_args = tuple(
-                    _redact_uri_credentials(arg) if isinstance(arg, str) else arg
-                    for arg in raw_args
+                    redact_fn(arg) if isinstance(arg, str) else arg for arg in raw_args
                 )
                 children_unchanged = len(redacted_children) == len(raw_children) and all(
                     red is orig for red, orig in zip(redacted_children, raw_children, strict=True)
@@ -797,11 +892,12 @@ def _redact_exception(exc: BaseException) -> BaseException:
                         redacted_children,
                         redacted_cause,
                         redacted_context,
+                        redact_fn=redact_fn,
                     )
                 continue
             raw_args = getattr(node, "args", ())
             redacted_args = tuple(
-                _redact_uri_credentials(arg) if isinstance(arg, str) else arg for arg in raw_args
+                redact_fn(arg) if isinstance(arg, str) else arg for arg in raw_args
             )
             if (
                 redacted_str == raw_str
@@ -812,11 +908,17 @@ def _redact_exception(exc: BaseException) -> BaseException:
                 memo[node_id] = node
             else:
                 memo[node_id] = _build_redacted_standin(
-                    node, redacted_str, str_ok, redacted_args, redacted_cause, redacted_context
+                    node,
+                    redacted_str,
+                    str_ok,
+                    redacted_args,
+                    redacted_cause,
+                    redacted_context,
+                    redact_fn=redact_fn,
                 )
 
     memoized = memo.get(id(exc))
-    return memoized if memoized is not None else _redact_leaf(exc)
+    return memoized if memoized is not None else _redact_leaf(exc, redact_fn=redact_fn)
 
 
 def extract_native_error_code(exc: BaseException) -> str | None:
@@ -872,15 +974,17 @@ def wrap_driver_error(
     backend: str | None = None,
     dialect: str | None = None,
     extra_context: dict[str, Any] | None = None,
+    redact_dsn: bool | None = None,
 ) -> VoyagerError:
     """Wraps a driver exception in a `VoyagerError` with `__cause__` and structured `.context`.
 
     Automatically extracts `native_code` (SQLSTATE or Neo4j status code) from ``exc`` when
-    present. When ``exc`` contains URI credentials, ``__cause__`` is replaced with a redacted
-    stand-in and ``__suppress_context__`` is set so tracebacks do not leak secrets. Callers
-    inside an ``except`` block should raise the returned error outside the ``except`` block
-    with ``raise err from err.__cause__`` (not ``from exc``) so Python does not attach the
-    raw exception to ``err.__context__``.
+    present. When ``exc`` contains URI credentials (or libpq key/value DSN passwords on
+    connection/constructor errors), ``__cause__`` is replaced with a redacted stand-in and
+    ``__suppress_context__`` is set so tracebacks do not leak secrets. Callers inside an
+    ``except`` block should raise the returned error outside the ``except`` block with
+    ``raise err from err.__cause__`` (not ``from exc``) so Python does not attach the raw
+    exception to ``err.__context__``.
     """
     ctx: dict[str, Any] = {}
     if engine is not None:
@@ -895,14 +999,16 @@ def wrap_driver_error(
     if extra_context:
         ctx.update(extra_context)
 
+    use_dsn_redaction = (code in _CONNECTION_ERROR_CODES) if redact_dsn is None else redact_dsn
+    redact_fn = _redact_connection_credentials if use_dsn_redaction else _redact_uri_credentials
     if message is not None:
         summary = message
     else:
         raw_summary, _ = _safe_exc_str(exc)
-        summary = _redact_uri_credentials(raw_summary)
+        summary = redact_fn(raw_summary)
     formatted = format_diagnostic(code, summary, cause=cause, fix=fix) if code else summary
     err = VoyagerError(formatted, code=code, context=ctx, docs_url=None)
-    cause_exc = _redact_exception(exc)
+    cause_exc = _redact_exception(exc, redact_dsn=use_dsn_redaction)
     err.__cause__ = cause_exc
     if cause_exc is not exc:
         err.__suppress_context__ = True
@@ -933,6 +1039,7 @@ __all__ = [
     "VoyagerDriverWarning",
     "VoyagerError",
     "VoyagerQueryWarning",
+    "VoyagerRuntimeError",
     "VoyagerSchemaWarning",
     "VoyagerTransactionError",
     "VoyagerTxWarning",

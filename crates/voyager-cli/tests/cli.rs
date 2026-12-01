@@ -248,6 +248,18 @@ fn validate_reads_stdin_and_rejects_malformed_json() {
 }
 
 #[test]
+fn validate_unbound_projection_variable_exits_one() {
+    let document = vector("invalid", "projection-unknown-variable.json");
+    let spec = serde_json::to_vec(&document["spec"]).expect("serialize spec");
+    let output = run_with_stdin(&["validate", "-"], &spec);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let errors = stderr(&output);
+    assert!(errors.contains("/projections/0/1:"), "{errors}");
+    assert!(errors.contains("(INVALID_SPEC)"), "{errors}");
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
 fn missing_input_file_exits_four() {
     let output = run(&[
         "compile",
@@ -295,7 +307,16 @@ fn doctor_without_uri_reports_only_build_facts() {
 
 #[test]
 fn doctor_connection_failure_exits_three() {
-    let output = run(&["doctor", "--uri", "bolt://127.0.0.1:1"]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        }
+    });
+    let uri = format!("bolt://127.0.0.1:{port}");
+    let output = run(&["doctor", "--uri", &uri]);
+    let _ = server.join();
     assert_eq!(output.status.code(), Some(3));
     assert!(stderr(&output).contains("doctor:"), "{}", stderr(&output));
 }
@@ -450,7 +471,11 @@ fn compile_duck_pgq_unsupported_feature_reports_duck_pgq_dialect() {
 
 #[test]
 fn introspect_postgres_without_a_username_exits_three() {
-    let output = run(&["introspect", "--uri", "postgresql://127.0.0.1:1/db?graph=g"]);
+    let output = run(&[
+        "introspect",
+        "--uri",
+        "postgresql://127.0.0.1:5432/db?graph=g",
+    ]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("introspect: PostgreSQL requires a username"),
@@ -461,7 +486,7 @@ fn introspect_postgres_without_a_username_exits_three() {
     let json_output = run(&[
         "introspect",
         "--uri",
-        "postgresql://127.0.0.1:1/db?graph=g",
+        "postgresql://127.0.0.1:5432/db?graph=g",
         "--format",
         "json",
     ]);

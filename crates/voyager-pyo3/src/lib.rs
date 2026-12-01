@@ -3021,63 +3021,50 @@ impl PyQueryBuilder {
     ) -> PyResult<Bound<'py, PyDict>> {
         check_warn_cypher_path_mode(py, dialect, self.inner.get_path_mode().as_deref())?;
 
-        let (mut arena, root) = self.inner.clone().try_build().map_err(|e| match e.code() {
-            voyager_ogm::ErrorCode::InvalidClause => {
-                make_voyager_err(voyager_ogm::ErrorCode::InvalidClause, e.to_string())
-            }
-            _ => PyValueError::new_err(e.to_string()),
-        })?;
+        let (mut arena, root) = self
+            .inner
+            .clone()
+            .try_build()
+            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
 
         if optimize {
             let opt_level = OptimizationLevel::from_str_opt(optimization_level);
             let optimizer = AstOptimizer::new(opt_level);
             optimizer
                 .optimize(&mut arena, root)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
         }
 
         let compiled = match dialect.to_lowercase().as_str() {
             "cypher" | "opencypher" | "neo4j" | "memgraph" => {
                 let mut emitter = CypherEmitter::new();
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                emitter.visit_query(&arena, root)
             }
             "falkordb" | "falkor" => {
                 let mut emitter = CypherEmitter::new().for_falkordb();
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                emitter.visit_query(&arena, root)
             }
             "sql_pgq" | "pgq" | "sql" => {
                 let name = graph_name.unwrap_or_else(|| "graph_table".into());
                 let mut emitter = SqlPgqEmitter::new(name);
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                emitter.visit_query(&arena, root)
             }
             "duckpgq" | "duck_pgq" => {
                 let name = graph_name.unwrap_or_else(|| "graph_table".into());
                 let mut emitter = SqlPgqEmitter::new(name)
                     .for_duckpgq()
                     .with_dialect_name(dialect.to_lowercase());
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                emitter.visit_query(&arena, root)
             }
             "iso_gql" | "gql" => {
                 let mut emitter = IsoGqlEmitter::new();
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                emitter.visit_query(&arena, root)
             }
             "age" | "apache_age" | "postgres_age" => {
                 let name = graph_name
                     .unwrap_or_else(|| voyager_ogm::emitters::age::DEFAULT_AGE_GRAPH.into());
                 let mut emitter = AgeEmitter::new(name);
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                emitter.visit_query(&arena, root)
             }
             other => {
                 return Err(make_voyager_err(
@@ -3085,7 +3072,8 @@ impl PyQueryBuilder {
                     voyager_ogm::unsupported_query_dialect_message(other),
                 ));
             }
-        };
+        }
+        .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
 
         compiled_query_to_py_dict(py, &compiled)
     }

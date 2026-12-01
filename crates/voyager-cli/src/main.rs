@@ -508,14 +508,19 @@ fn run_compile(
     }
 }
 
-fn validate_spec_value(spec: &Value, missing_version_and_envelope: bool) -> Result<(), Failure> {
-    let builder = build_query(spec)
-        .map_err(|error| Failure::invalid_with_hint(&error, missing_version_and_envelope))?;
+fn validate_builder(builder: voyager_ogm::builder::QueryBuilder) -> Result<(), Failure> {
     builder.try_build().map_err(|error| {
         Failure::new(EXIT_INVALID_SPEC, format!("<root>: {error}"))
             .with_text_message(format!("<root>: {error} ({})", error.code()))
+            .with_error_code(error.code())
     })?;
     Ok(())
+}
+
+fn validate_spec_value(spec: &Value, missing_version_and_envelope: bool) -> Result<(), Failure> {
+    let builder = build_query(spec)
+        .map_err(|error| Failure::invalid_with_hint(&error, missing_version_and_envelope))?;
+    validate_builder(builder)
 }
 
 fn vector_dialect_api_name(key: &str) -> Result<&'static str, Failure> {
@@ -1012,9 +1017,9 @@ async fn probe_bolt(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     config.database = parsed.database.clone();
     config.tls = parsed.tls;
 
-    let mut connection = BoltConnection::connect(&config)
-        .await
-        .map_err(|error| Failure::check(format!("doctor: {error}")))?;
+    let mut connection = BoltConnection::connect(&config).await.map_err(|error| {
+        Failure::check(format!("doctor: {error}")).with_error_code(error.code())
+    })?;
     let protocol_version = connection.version();
     let tls = tls_label(connection.is_tls());
     let server_version = connection.server_agent().map(str::to_string);
@@ -1037,9 +1042,9 @@ async fn probe_bolt(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
 async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     use voyager_drivers::{AsyncConnection, PostgresConnection};
 
-    let mut connection = PostgresConnection::connect(parsed)
-        .await
-        .map_err(|error| Failure::check(format!("doctor: {error}")))?;
+    let mut connection = PostgresConnection::connect(parsed).await.map_err(|error| {
+        Failure::check(format!("doctor: {error}")).with_error_code(error.code())
+    })?;
     let server_version = connection
         .server_parameters()
         .get("server_version")
@@ -1085,9 +1090,9 @@ async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
 async fn probe_redis(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     use voyager_drivers::{AsyncConnection, RedisConnection};
 
-    let mut connection = RedisConnection::connect(parsed)
-        .await
-        .map_err(|error| Failure::check(format!("doctor: {error}")))?;
+    let mut connection = RedisConnection::connect(parsed).await.map_err(|error| {
+        Failure::check(format!("doctor: {error}")).with_error_code(error.code())
+    })?;
     let resp_label = if connection.is_resp3() {
         "Redis/RESP3"
     } else {
@@ -1135,10 +1140,9 @@ async fn measure_ping(
     connection: &mut impl voyager_drivers::AsyncConnection,
 ) -> Result<Duration, Failure> {
     let started = std::time::Instant::now();
-    connection
-        .ping()
-        .await
-        .map_err(|error| Failure::check(format!("doctor: ping failed: {error}")))?;
+    connection.ping().await.map_err(|error| {
+        Failure::check(format!("doctor: ping failed: {error}")).with_error_code(error.code())
+    })?;
     Ok(started.elapsed())
 }
 
@@ -1408,6 +1412,177 @@ mod tests {
                 password: String::new(),
                 realm: None,
             }
+        );
+    }
+
+    #[test]
+    fn validate_spec_value_preserves_error_code_on_try_build_and_import_errors() {
+        let invalid_import = json!({
+            "spec_version": 1,
+            "bogus": true,
+            "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+            "projections": [["field", "p", "name", null]]
+        });
+        let failure = validate_spec_value(&invalid_import, false).expect_err("invalid spec");
+        assert_eq!(failure.code, EXIT_INVALID_SPEC);
+        assert_eq!(failure.error_code, voyager_ogm::ErrorCode::InvalidSpec);
+
+        // try_build() failure (InvalidClause) preserves error.code() instead of defaulting to InvalidSpec.
+        let mut builder = voyager_ogm::builder::QueryBuilder::new();
+        builder.match_node(Some("p"), vec!["Person".to_string()]);
+        let name_prop = builder.prop("p", "name");
+        builder.with_clause(
+            false,
+            vec![voyager_ogm::ast::ProjectionItem {
+                expression: name_prop,
+                alias: None,
+                aggregation: None,
+            }],
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let p_ident = builder.ident("p");
+        builder.select_expr(p_ident, None::<String>);
+        let clause_failure = validate_builder(builder).expect_err("try_build failure");
+        assert_eq!(clause_failure.code, EXIT_INVALID_SPEC);
+        assert_eq!(
+            clause_failure.error_code,
+            voyager_ogm::ErrorCode::InvalidClause
+        );
+    }
+
+    #[cfg(any(feature = "bolt", feature = "postgres", feature = "redis"))]
+    #[tokio::test]
+    async fn doctor_measure_ping_preserves_driver_error_code() {
+        use voyager_drivers::{AsyncConnection, NetError, QueryResult};
+
+        struct FailingPingConn;
+
+        impl AsyncConnection for FailingPingConn {
+            fn execute<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 mut self,
+                _query: &'life1 str,
+                _params: &'life2 HashMap<String, voyager_drivers::ParamValue>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = voyager_drivers::Result<QueryResult>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { unreachable!("not called by measure_ping") })
+            }
+
+            fn ping<'life0, 'async_trait>(
+                &'life0 mut self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = voyager_drivers::Result<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(NetError::Timeout("simulated ping timeout".to_string())) })
+            }
+
+            fn reset<'life0, 'async_trait>(
+                &'life0 mut self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = voyager_drivers::Result<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn is_valid(&self) -> bool {
+                true
+            }
+
+            fn is_in_transaction(&self) -> bool {
+                false
+            }
+
+            fn close<'life0, 'async_trait>(
+                &'life0 mut self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = voyager_drivers::Result<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let mut conn = FailingPingConn;
+        let failure = measure_ping(&mut conn)
+            .await
+            .expect_err("measure_ping should propagate timeout code");
+        assert_eq!(failure.code, EXIT_CHECK);
+        assert_eq!(failure.error_code, voyager_ogm::ErrorCode::Timeout);
+        assert!(
+            failure.message.contains("doctor: ping failed:"),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[cfg(feature = "bolt")]
+    #[tokio::test]
+    async fn doctor_probe_bolt_preserves_protocol_error_code_offline() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            }
+        });
+
+        let parsed = ParsedUri::parse(&format!("bolt://127.0.0.1:{}", addr.port())).expect("uri");
+        let Err(failure) = probe_bolt(&parsed).await else {
+            panic!("bad bolt handshake must fail");
+        };
+        let _ = server.await;
+        assert_eq!(failure.code, EXIT_CHECK);
+        assert_ne!(
+            failure.error_code,
+            voyager_ogm::ErrorCode::ConnectionFailed,
+            "should preserve non-default driver error code, got {:?}",
+            failure.error_code
+        );
+        assert!(
+            failure.message.starts_with("doctor: "),
+            "{}",
+            failure.message
         );
     }
 }

@@ -32,13 +32,17 @@ from voyager_ogm.bridge import (
     validate_graph_name,
     validate_pagination_parameters,
 )
+from voyager_ogm.bridges.base import _VoyagerInputValueError
 from voyager_ogm.config import get_config
 from voyager_ogm.entities import serialize_records_for_arrow
 from voyager_ogm.errors import (
+    _CONNECTION_ERROR_CODES,
     VoyagerError,
     VoyagerQueryWarning,
+    VoyagerRuntimeError,
     VoyagerTxWarning,
     _mark_coroutine_function,
+    _redact_connection_credentials,
     _redact_exception,
     _redact_uri_credentials,
     _safe_exc_str,
@@ -774,9 +778,11 @@ class ExecutionResult(list[dict[str, Any]]):
 Result = ExecutionResult
 
 
-def _safe_redacted_exc_message(exc: BaseException) -> str:
-    """Returns a URI-redacted message for ``exc`` without failing on broken ``__str__``."""
+def _safe_redacted_exc_message(exc: BaseException, *, redact_dsn: bool = False) -> str:
+    """Returns a credential-redacted message for ``exc`` without failing on broken ``__str__``."""
     raw, _ = _safe_exc_str(exc)
+    if redact_dsn:
+        return _redact_connection_credentials(raw)
     return _redact_uri_credentials(raw)
 
 
@@ -1056,10 +1062,29 @@ class _SessionBase:
                     )
                 except Exception as e:
                     if self._requested_backend == "native":
-                        native_init_err = RuntimeError(
-                            f"Failed to initialize native backend: {_safe_redacted_exc_message(e)}"
+                        code = (
+                            e.code
+                            if isinstance(e, VoyagerError) and isinstance(e.code, str)
+                            else _classify_fallback_bridge_error(e)
                         )
-                        cause_exc = _redact_exception(e)
+                        ctx = (
+                            dict(e.context)
+                            if isinstance(e, VoyagerError) and isinstance(e.context, dict)
+                            else {}
+                        )
+                        ctx.setdefault("backend", "native")
+                        native_init_err = VoyagerRuntimeError(
+                            f"Failed to initialize native backend: {_safe_redacted_exc_message(e, redact_dsn=True)}",
+                            code=code,
+                            context=ctx,
+                            docs_url=(
+                                getattr(e, "docs_url", None)
+                                if isinstance(e, VoyagerError)
+                                else None
+                            ),
+                            path=getattr(e, "path", None) if isinstance(e, VoyagerError) else None,
+                        )
+                        cause_exc = _redact_exception(e, redact_dsn=True)
                         native_init_err.__cause__ = cause_exc
                         if cause_exc is not e:
                             native_init_err.__suppress_context__ = True
@@ -1302,11 +1327,12 @@ class _SessionBase:
         self, exc: Exception, *, operation: str = "execution"
     ) -> RuntimeError:
         """Builds a redacted ``RuntimeError`` when native execution fails without a real driver."""
+        redact_dsn = getattr(exc, "code", None) in _CONNECTION_ERROR_CODES
         err = RuntimeError(
-            f"Native backend {operation} failed: {_safe_redacted_exc_message(exc)}. "
+            f"Native backend {operation} failed: {_safe_redacted_exc_message(exc, redact_dsn=redact_dsn)}. "
             "No official database driver available for fallback."
         )
-        cause_exc = _redact_exception(exc)
+        cause_exc = _redact_exception(exc, redact_dsn=redact_dsn)
         err.__cause__ = cause_exc
         if cause_exc is not exc:
             err.__suppress_context__ = True
@@ -1364,16 +1390,32 @@ class _SessionBase:
         """Builds a coded `VoyagerError` for a remote constructor failure, or ``None``."""
         if isinstance(
             exc,
-            (VoyagerError, ImportError, ValueError, TypeError, StopIteration, StopAsyncIteration),
+            (
+                VoyagerError,
+                ImportError,
+                _VoyagerInputValueError,
+                TypeError,
+                StopIteration,
+                StopAsyncIteration,
+            ),
         ):
             return None
         if self._uri_scheme in _EMBEDDED_URI_SCHEMES:
             return None
+        if isinstance(exc, ValueError):
+            return wrap_driver_error(
+                exc,
+                code="INVALID_URI",
+                engine=self._engine_name_for_uri(),
+                backend="bridge",
+                redact_dsn=True,
+            )
         return wrap_driver_error(
             exc,
             code=_classify_fallback_bridge_error(exc),
             engine=self._engine_name_for_uri(),
             backend="bridge",
+            redact_dsn=True,
         )
 
     def _create_wrapped_bridge(
