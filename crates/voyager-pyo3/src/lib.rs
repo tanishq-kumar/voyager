@@ -22,6 +22,39 @@ pyo3::create_exception!(
     pyo3::exceptions::PyValueError
 );
 
+/// Returns `true` if `token` has the 4-segment Neo4j diagnostic status shape
+/// `Neo.(ClientError|TransientError|DatabaseError).<Category>.<Title>`.
+fn is_valid_neo4j_status_code(token: &str) -> bool {
+    let mut parts = token.split('.');
+    let Some("Neo") = parts.next() else {
+        return false;
+    };
+    let Some(classification) = parts.next() else {
+        return false;
+    };
+    if !matches!(
+        classification,
+        "ClientError" | "TransientError" | "DatabaseError"
+    ) {
+        return false;
+    }
+    let Some(category) = parts.next() else {
+        return false;
+    };
+    let Some(title) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && !category.is_empty()
+        && !title.is_empty()
+        && category
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && title
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// Extracts a database-native diagnostic code (PostgreSQL 5-character SQLSTATE
 /// or Neo4j status code such as `Neo.ClientError.Statement.SyntaxError`) from an
 /// error message without capturing surrounding query text or credentials.
@@ -47,13 +80,20 @@ fn extract_native_code(msg: &str) -> Option<&str> {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
             .unwrap_or(candidate.len());
         let token = candidate[..end].trim_end_matches('.');
-        if token.split('.').count() >= 3 && token.split('.').all(|seg| !seg.is_empty()) {
+        if is_valid_neo4j_status_code(token) {
             return Some(token);
         }
         search = &search[idx + 4..];
     }
 
     None
+}
+
+fn should_extract_native_code(err: &voyager_drivers::NetError) -> bool {
+    matches!(
+        err,
+        voyager_drivers::NetError::ExecutionError(_) | voyager_drivers::NetError::ProtocolError(_)
+    )
 }
 
 fn make_voyager_err_with_context(
@@ -4169,7 +4209,7 @@ impl PyNativeClient {
     fn protocol_version_sync(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let client = self.client.clone();
         py.detach(|| get_tokio_runtime().block_on(async move { client.protocol_version().await }))
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .map_err(net_err_to_py)
     }
 
     /// Synchronously executes a query releasing the Python GIL during network I/O.
@@ -4190,7 +4230,7 @@ impl PyNativeClient {
                 get_tokio_runtime()
                     .block_on(async move { client.execute_rows(&query, &params_map).await })
             })
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(net_err_to_py)?;
 
         query_result_to_py(query_result)
     }
@@ -4213,7 +4253,7 @@ impl PyNativeClient {
                 get_tokio_runtime()
                     .block_on(async move { client.execute_arrow(&query, &params_map).await })
             })
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(net_err_to_py)?;
 
         query_result_to_py_arrow(query_result)
     }
@@ -4232,7 +4272,7 @@ impl PyNativeClient {
             let query_result = client
                 .execute_rows(&query, &params_map)
                 .await
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                .map_err(net_err_to_py)?;
 
             query_result_to_py(query_result)
         })
@@ -4252,7 +4292,7 @@ impl PyNativeClient {
             let query_result = client
                 .execute_arrow(&query, &params_map)
                 .await
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                .map_err(net_err_to_py)?;
 
             query_result_to_py_arrow(query_result)
         })
@@ -4331,18 +4371,14 @@ impl PyNativeClient {
         let client = self.client.clone();
         py.detach(|| get_tokio_runtime().block_on(async move { client.ping().await }))
             .map(|_| true)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .map_err(net_err_to_py)
     }
 
     /// Asynchronously checks database connectivity.
     fn ping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
-            client
-                .ping()
-                .await
-                .map(|_| true)
-                .map_err(|e| PyValueError::new_err(e.to_string()))
+            client.ping().await.map(|_| true).map_err(net_err_to_py)
         })
     }
 
@@ -4353,7 +4389,7 @@ impl PyNativeClient {
             .detach(|| {
                 get_tokio_runtime().block_on(async move { client.begin_transaction().await })
             })
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(net_err_to_py)?;
         Ok(PyNativeTransaction::from_handle(tx))
     }
 
@@ -4361,10 +4397,7 @@ impl PyNativeClient {
     fn begin_transaction<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
-            let tx = client
-                .begin_transaction()
-                .await
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let tx = client.begin_transaction().await.map_err(net_err_to_py)?;
             Ok(PyNativeTransaction::from_handle(tx))
         })
     }
@@ -4391,8 +4424,13 @@ fn net_err_to_py(err: voyager_drivers::NetError) -> PyErr {
         voyager_drivers::NetError::TransactionError(_) => PyRuntimeError::new_err(err.to_string()),
         other => {
             let code = other.code();
+            let extract_native = should_extract_native_code(&other);
             let msg = other.to_string();
-            let native_code = extract_native_code(&msg).map(str::to_string);
+            let native_code = if extract_native {
+                extract_native_code(&msg).map(str::to_string)
+            } else {
+                None
+            };
             make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
         }
     }
@@ -8038,11 +8076,16 @@ fn introspect_schema_json(py: Python<'_>, uri: &str, sample_size: usize) -> PyRe
         })
         .map_err(|error| {
             let code = error.code();
+            let extract_native = should_extract_native_code(&error);
             let msg = voyager_drivers::introspect::describe_error(&error);
             let raw = error.to_string();
-            let native_code = extract_native_code(&raw)
-                .or_else(|| extract_native_code(&msg))
-                .map(str::to_string);
+            let native_code = if extract_native {
+                extract_native_code(&raw)
+                    .or_else(|| extract_native_code(&msg))
+                    .map(str::to_string)
+            } else {
+                None
+            };
             make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
         })?;
     serde_json::to_string(&schema.to_json_value())
@@ -8227,7 +8270,26 @@ mod tests {
             Some("Neo.DatabaseError.General.UnknownError")
         );
         assert_eq!(
+            extract_native_code("Neo.TransientError.Transaction.DeadlockDetected"),
+            Some("Neo.TransientError.Transaction.DeadlockDetected")
+        );
+        assert_eq!(
             extract_native_code("Connection refused (bolt://user:secret@host:7687)"),
+            None
+        );
+        assert_eq!(
+            extract_native_code(
+                "Invalid connection URI: Malformed URI 'bolt://Neo.A.B:***@[::1': invalid IPv6 address"
+            ),
+            None
+        );
+        assert_eq!(extract_native_code("Neo.ClientError.Statement"), None);
+        assert_eq!(
+            extract_native_code("Neo.ClientError.Statement.SyntaxError.Extra"),
+            None
+        );
+        assert_eq!(
+            extract_native_code("Neo.OtherError.Statement.SyntaxError"),
             None
         );
     }

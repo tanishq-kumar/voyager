@@ -472,7 +472,7 @@ def arrow_table_to_polars(table: Any) -> pl.DataFrame:
                 cause="Polars cannot import Arrow union types",
                 fix="Use execute_to_arrow() or execute() to preserve native UNION values, "
                 "or call voyager_ogm.silence_warning('DUCKDB_UNION_POLARS_FALLBACK')",
-                stacklevel=3,
+                stacklevel=None,
             )
             column = column_without_unions(column)
             field_type = column.type

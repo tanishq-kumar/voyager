@@ -410,6 +410,71 @@ fn introspect_postgres_without_a_username_exits_three() {
     );
 }
 
+#[test]
+fn introspect_bad_uri_scheme_json_emits_invalid_uri_user_cause() {
+    let output = run(&[
+        "introspect",
+        "--uri",
+        "mysql://127.0.0.1:3306/db",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "INVALID_URI");
+    assert_eq!(payload["severity"], "error");
+    assert_eq!(payload["cause_kind"], "user");
+    assert_eq!(payload["context"]["command"], "introspect");
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn introspect_missing_password_env_json_emits_user_cause() {
+    let output = run(&[
+        "introspect",
+        "--uri",
+        "bolt://127.0.0.1:7687",
+        "--password-env",
+        "VOYAGER_TEST_MISSING_PASSWORD_ENV",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "INVALID_URI");
+    assert_eq!(payload["severity"], "error");
+    assert_eq!(payload["cause_kind"], "user");
+    assert_eq!(payload["context"]["command"], "introspect");
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn introspect_password_without_username_json_emits_user_cause() {
+    let output = Command::new(bin())
+        .env("VOYAGER_TEST_PRESENT_PASSWORD", "secret")
+        .args([
+            "introspect",
+            "--uri",
+            "bolt://127.0.0.1:7687",
+            "--password-env",
+            "VOYAGER_TEST_PRESENT_PASSWORD",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run voyager binary");
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "INVALID_URI");
+    assert_eq!(payload["severity"], "error");
+    assert_eq!(payload["cause_kind"], "user");
+    assert_eq!(payload["context"]["command"], "introspect");
+    assert!(stdout(&output).is_empty());
+}
+
 /// The release archives install `voy` as a symlink to `voyager`; the program
 /// must behave the same when started under that name.
 #[cfg(unix)]

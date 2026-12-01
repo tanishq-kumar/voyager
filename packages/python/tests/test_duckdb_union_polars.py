@@ -27,8 +27,17 @@ def test_duckdb_polars_union_column_becomes_tagged_struct(duckdb_session: Sessio
     """A top-level UNION is a struct per member plus ``tag``, with a warning naming the column."""
     statement = "SELECT union_value(num := 2)::UNION(num INT, str VARCHAR) AS u"
 
-    with pytest.warns(UserWarning, match="UNION column 'u'"):
+    with pytest.warns(UserWarning, match="UNION column 'u'") as recorded:
         frame = duckdb_session.execute_to_polars(statement)
+
+    assert len(recorded) == 1
+    assert recorded[0].filename == __file__
+
+    with warnings.catch_warnings(record=True) as direct_caught:
+        warnings.simplefilter("always")
+        duckdb_session.bridge.execute_to_polars(statement)
+    assert len(direct_caught) == 1
+    assert direct_caught[0].filename == __file__
 
     assert [(field.name, field.dtype) for field in frame.schema["u"].fields] == [
         ("num", pl.Int32),

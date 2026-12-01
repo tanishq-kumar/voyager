@@ -613,13 +613,18 @@ fn connection_uri(
     username: Option<String>,
     password_env: Option<String>,
 ) -> Result<ParsedUri, Failure> {
-    let mut parsed =
-        ParsedUri::parse(uri).map_err(|error| Failure::check(format!("{command}: {error}")))?;
+    let mut parsed = ParsedUri::parse(uri).map_err(|error| {
+        Failure::check(format!("{command}: {error}"))
+            .with_error_code(error.code())
+            .with_context("command", Value::String(command.to_string()))
+    })?;
     let password = match password_env {
         Some(variable) => Some(env::var(&variable).map_err(|_| {
             Failure::check(format!(
                 "{command}: environment variable '{variable}' is not set (--password-env)"
             ))
+            .with_error_code(voyager_ogm::ErrorCode::InvalidUri)
+            .with_context("command", Value::String(command.to_string()))
         })?),
         None => None,
     };
@@ -864,13 +869,17 @@ fn apply_credentials(
         if !current_password.is_empty() {
             return Err(Failure::check(format!(
                 "{command}: a password needs a username; put the username in the URI or pass --username"
-            )));
+            ))
+            .with_error_code(voyager_ogm::ErrorCode::InvalidUri)
+            .with_context("command", Value::String(command.to_string())));
         }
         return match parsed.protocol {
             // PostgreSQL has no anonymous login: the startup message must name a role.
             DatabaseProtocol::Postgres => Err(Failure::check(format!(
                 "{command}: PostgreSQL requires a username; put it in the URI (for example postgresql://user@host:5432/database) or pass --username"
-            ))),
+            ))
+            .with_error_code(voyager_ogm::ErrorCode::InvalidUri)
+            .with_context("command", Value::String(command.to_string()))),
             // Bolt sends the `none` authentication scheme and Redis skips AUTH, which is
             // what servers without authentication expect.
             _ => {

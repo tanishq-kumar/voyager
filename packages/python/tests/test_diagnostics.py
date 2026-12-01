@@ -70,7 +70,7 @@ example = "pass"
 """,
             encoding="utf-8",
         )
-        errors = checker.validate_registry(reg, rust_path=None, python_path=None)
+        errors = checker.validate_registry(reg, rust_path=None, python_path=None, schema_path=None)
         assert any("fix" in err for err in errors)
 
     def test_fails_when_code_missing_from_registry(self, tmp_path: Path) -> None:
@@ -109,7 +109,9 @@ impl ErrorCode {
 """,
             encoding="utf-8",
         )
-        errors = checker.validate_registry(reg, rust_path=rust_rs, python_path=None)
+        errors = checker.validate_registry(
+            reg, rust_path=rust_rs, python_path=None, schema_path=None
+        )
         assert any("MISSING_FROM_REGISTRY" in err for err in errors)
 
     def test_fails_when_python_code_missing_or_extra(self, tmp_path: Path) -> None:
@@ -139,7 +141,9 @@ example = "pass"
             'ERROR_CODES = frozenset({"UNREGISTERED_CODE"})\nWARNING_CODES = frozenset()\n',
             encoding="utf-8",
         )
-        errors = checker.validate_registry(reg, rust_path=None, python_path=py_err)
+        errors = checker.validate_registry(
+            reg, rust_path=None, python_path=py_err, schema_path=None
+        )
         assert any("SAMPLE_ERROR" in err for err in errors)
         assert any("UNREGISTERED_CODE" in err for err in errors)
 
@@ -176,9 +180,80 @@ example = "pass"
 """,
             encoding="utf-8",
         )
-        errors = checker.validate_registry(reg, rust_path=None, python_path=None)
+        errors = checker.validate_registry(reg, rust_path=None, python_path=None, schema_path=None)
         assert any("numeric ID" in err for err in errors)
         assert any("retired code name" in err for err in errors)
+
+    def test_fails_when_schema_code_missing_or_severity_drifts(self, tmp_path: Path) -> None:
+        checker = _load_checker()
+        reg = tmp_path / "registry.toml"
+        reg.write_text(
+            """
+[meta]
+version = 1
+retired = []
+
+[[diagnostic]]
+code = "DRIFTED_CODE"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+summary = "Summary."
+why = "Why."
+fix = "Fix."
+engines = ["all"]
+example = "pass"
+""",
+            encoding="utf-8",
+        )
+        schema_rs = tmp_path / "schema.rs"
+        schema_rs.write_text(
+            """
+report.add(ConformanceDiagnostic {
+    severity: DiagnosticSeverity::Warning,
+    code: "DRIFTED_CODE".to_string(),
+    message: "msg".to_string(),
+    entity_id: None,
+    suggestion: None,
+});
+report.add(ConformanceDiagnostic {
+    severity: DiagnosticSeverity::Warning,
+    code: "UNREGISTERED_SCHEMA_CODE".to_string(),
+    message: "msg".to_string(),
+    entity_id: None,
+    suggestion: None,
+});
+""",
+            encoding="utf-8",
+        )
+        errors = checker.validate_registry(
+            reg, rust_path=None, python_path=None, schema_path=schema_rs
+        )
+        assert any("UNREGISTERED_SCHEMA_CODE" in err for err in errors)
+        assert any("DRIFTED_CODE" in err and "severity" in err for err in errors)
+
+    def test_registry_examples_parse_and_avoid_known_wrong_apis(self) -> None:
+        import ast
+        import tomllib
+
+        data = tomllib.loads(
+            (REPO_ROOT / "spec" / "diagnostics" / "registry.toml").read_text("utf-8")
+        )
+        forbidden = (
+            "registry.register(",
+            "SchemaManager(session)",
+            "sync_models",
+            "raise_for_errors",
+            "auth=(",
+            "params=",
+        )
+        for entry in data["diagnostic"]:
+            code = entry["code"]
+            ast.parse(entry["example"], filename=f"registry.toml:{code}")
+            for field in ("example", "why", "fix"):
+                text = entry[field]
+                for bad in forbidden:
+                    assert bad not in text, f"{code}.{field} contains invalid API snippet {bad!r}"
 
 
 class TestStructuredErrorAttributes:
@@ -284,6 +359,18 @@ class TestVoyagerWarningsAndSilencing:
             "Fix: Use execute_to_arrow() to keep native unions."
         )
 
+    def test_format_diagnostic_punctuation_and_empty_message(self) -> None:
+        assert format_diagnostic("X_CODE", "") == "[X_CODE]"
+        assert format_diagnostic("X_CODE", "   ") == "[X_CODE]"
+        assert format_diagnostic("X_CODE", "", fix="Retry") == "[X_CODE] Fix: Retry."
+        assert format_diagnostic("X_CODE", "why did this fail?") == "[X_CODE] why did this fail?"
+        assert format_diagnostic("X_CODE", "watch out!") == "[X_CODE] watch out!"
+        assert format_diagnostic("X_CODE", "call `execute()`") == "[X_CODE] call `execute()`"
+        assert format_diagnostic("X_CODE", "see 'foo'") == "[X_CODE] see 'foo'"
+        assert format_diagnostic("X_CODE", "boom...") == "[X_CODE] boom..."
+        assert format_diagnostic("X_CODE", "boom.") == "[X_CODE] boom."
+        assert format_diagnostic("X_CODE", "why?.") == "[X_CODE] why?"
+
     def test_silence_warning_suppresses_only_targeted_code(self) -> None:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -318,6 +405,12 @@ class TestVoyagerWarningsAndSilencing:
             silence_warning("")
         with pytest.raises(ValueError):
             silence_warning("   ")
+
+    def test_silence_warning_rejects_unknown_code_with_suggestion(self) -> None:
+        with pytest.raises(ValueError, match="Unknown warning code"):
+            silence_warning("NOT_A_REAL_CODE")
+        with pytest.raises(ValueError, match="DUCKDB_UNION_POLARS_FALLBACK"):
+            silence_warning("DUCKDB_UNION_POLARS_FALLBAC")
 
     def test_no_raw_user_warning_calls_in_package(self) -> None:
         import ast
@@ -385,7 +478,8 @@ class TestDuckDbMultistatementParamsError:
             assert err.docs_url is None
             assert err.context["engine"] == "duckdb"
             assert err.context["backend"] == "bridge"
-            assert isinstance(err.context.get("native_code"), str)
+            assert "native_code" not in err.context
+            assert err.context.get("native_error_type") == "NotImplementedException"
             assert err.__cause__ is not None
             assert (
                 "prepared parameters are only supported for the last statement"
@@ -459,6 +553,29 @@ class TestDriverErrorContextWrapping:
         wrapped_secret = wrap_driver_error(secret_err, code="CONNECTION_FAILED")
         assert "native_code" not in wrapped_secret.context
         assert "super_secret" not in str(wrapped_secret.context)
+        assert "super_secret" not in str(wrapped_secret)
+        assert "bolt://user:***@host:7687" in str(wrapped_secret)
+        assert str(wrapped_secret).startswith("[CONNECTION_FAILED] ")
+
+    def test_extract_native_error_code_rejects_false_positives(self) -> None:
+        from voyager_ogm.errors import extract_native_error_code, wrap_driver_error
+
+        class FakeDriverError(Exception):
+            def __init__(self, msg: str, code: str) -> None:
+                super().__init__(msg)
+                self.code = code
+
+        assert extract_native_error_code(FakeDriverError("err", "E1234")) is None
+        assert extract_native_error_code(FakeDriverError("err", "EXECUTION_ERROR")) is None
+        assert extract_native_error_code(VoyagerError("boom", code="EXECUTION_ERROR")) is None
+        assert extract_native_error_code(RuntimeError("Neo.A.B")) is None
+
+        wrapped_voyager = wrap_driver_error(
+            VoyagerError("boom", code="EXECUTION_ERROR"),
+            code="SCHEMA_ERROR",
+            engine="neo4j",
+        )
+        assert "native_code" not in wrapped_voyager.context
 
     def test_native_pyo3_net_error_preserves_code_and_context(self) -> None:
         from voyager_ogm import NativeClient
@@ -471,3 +588,52 @@ class TestDriverErrorContextWrapping:
         assert err.severity == "error"
         assert err.context.get("backend") == "native"
         assert "s3cr3t" not in str(err.context)
+        assert "s3cr3t" not in str(err)
+
+        # Username shaped like Neo.A.B must not be misclassified as native_code.
+        with pytest.raises(VoyagerError) as neo_user_exc:
+            NativeClient("bolt://Neo.A.B:pw@[::1")
+        assert neo_user_exc.value.code == "INVALID_URI"
+        assert "native_code" not in neo_user_exc.value.context
+        assert "pw" not in str(neo_user_exc.value)
+
+    def test_native_client_methods_raise_coded_voyager_error_without_secrets(self) -> None:
+        import asyncio
+
+        from voyager_ogm import NativeClient
+
+        client = NativeClient("bolt://u:secret@127.0.0.1:1")
+
+        for call in (
+            lambda: client.execute_sync("RETURN 1"),
+            lambda: client.execute_arrow_sync("RETURN 1"),
+            lambda: client.ping_sync(),
+            lambda: client.begin_transaction_sync(),
+            lambda: client.protocol_version_sync(),
+        ):
+            with pytest.raises(VoyagerError) as exc_info:
+                call()
+            err = exc_info.value
+            assert isinstance(err, ValueError)
+            assert err.code == "CONNECTION_FAILED"
+            assert err.context.get("backend") == "native"
+            assert "secret" not in str(err)
+            assert "secret" not in str(err.context)
+
+        async def _check_async() -> None:
+            for coro in (
+                client.execute("RETURN 1"),
+                client.execute_arrow("RETURN 1"),
+                client.ping(),
+                client.begin_transaction(),
+            ):
+                with pytest.raises(VoyagerError) as exc_info:
+                    await coro
+                err = exc_info.value
+                assert isinstance(err, ValueError)
+                assert err.code == "CONNECTION_FAILED"
+                assert err.context.get("backend") == "native"
+                assert "secret" not in str(err)
+                assert "secret" not in str(err.context)
+
+        asyncio.run(_check_async())

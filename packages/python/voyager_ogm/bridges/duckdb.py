@@ -73,7 +73,7 @@ def _maybe_translate_duckdb_error(exc: Exception) -> None:
             fix="Split the query into separate execute() calls, or move all bound parameters to the last statement",
             engine="duckdb",
             backend="bridge",
-            extra_context={"native_code": type(exc).__name__},
+            extra_context={"native_error_type": type(exc).__name__},
         ) from exc
 
 

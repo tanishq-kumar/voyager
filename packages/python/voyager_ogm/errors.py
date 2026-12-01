@@ -6,6 +6,8 @@ All symbolic diagnostic codes declared here are verified in CI against
 
 from __future__ import annotations
 
+import difflib
+import inspect
 import re
 import warnings
 from typing import Any
@@ -20,7 +22,6 @@ ERROR_CODES: frozenset[str] = frozenset(
         "UNKNOWN_NODE_LABEL",
         "UNKNOWN_RELATIONSHIP_TYPE",
         "PROPERTY_TYPE_MISMATCH",
-        "UNDECLARED_PROPERTY",
         "INCOMPATIBLE_ENDPOINTS",
         "UNSUPPORTED_TOPOLOGY_VERSION",
         "INVALID_CLAUSE",
@@ -54,6 +55,8 @@ ERROR_CODES: frozenset[str] = frozenset(
 #: All registered Voyager OGM warning codes (synced 1:1 with `spec/diagnostics/registry.toml`).
 WARNING_CODES: frozenset[str] = frozenset(
     {
+        "UNDECLARED_PROPERTY",
+        "UNDIRECTED_TRAVERSAL",
         "DUCKDB_UNION_POLARS_FALLBACK",
         "UNRESOLVED_TYPE_ANNOTATION",
         "UNIT_OF_WORK_IDENTITY_MAP_DISABLED",
@@ -159,6 +162,22 @@ WARNING_CLASSES_BY_AREA: dict[str, type[VoyagerWarning]] = {
 }
 
 
+def _format_sentence(text: str, *, multiline_verbatim: bool = False) -> str:
+    """Normalizes sentence punctuation without eating ellipses or ending `?`/`!`/quotes."""
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    if multiline_verbatim and "\n" in stripped:
+        return stripped
+    if stripped.endswith("."):
+        stripped = stripped[:-1]
+    if not stripped:
+        return ""
+    if stripped.endswith(("?", "!", "`", "'", '"')):
+        return stripped
+    return f"{stripped}."
+
+
 def format_diagnostic(
     code: str,
     message: str,
@@ -171,14 +190,31 @@ def format_diagnostic(
 
     Order: `[CODE] <what happened>. Cause: <why>. Fix: <how to fix it>. (<docs_url>)`
     """
-    parts = [f"[{code}] {message.rstrip('.')}."]
-    if cause:
-        parts.append(f"Cause: {cause.rstrip('.')}.")
-    if fix:
-        parts.append(f"Fix: {fix.rstrip('.')}.")
+    body = _format_sentence(message, multiline_verbatim=True)
+    parts = [f"[{code}] {body}" if body else f"[{code}]"]
+    if cause and cause.strip():
+        parts.append(f"Cause: {_format_sentence(cause)}")
+    if fix and fix.strip():
+        parts.append(f"Fix: {_format_sentence(fix)}")
     if docs_url:
         parts.append(f"Docs: {docs_url}")
     return " ".join(parts)
+
+
+def _external_stacklevel() -> int:
+    """Returns the `warnings.warn` stacklevel pointing to the first frame outside `voyager_ogm`."""
+    frame = inspect.currentframe()
+    try:
+        level = 0
+        while frame is not None:
+            mod_name = frame.f_globals.get("__name__", "")
+            if level >= 2 and mod_name != "voyager_ogm" and not mod_name.startswith("voyager_ogm."):
+                return level
+            frame = frame.f_back
+            level += 1
+        return 2
+    finally:
+        del frame
 
 
 def emit_warning(
@@ -190,13 +226,18 @@ def emit_warning(
     cause: str | None = None,
     fix: str | None = None,
     docs_url: str | None = None,
-    stacklevel: int = 2,
+    stacklevel: int | None = 2,
 ) -> None:
-    """Emits a coded Voyager warning formatted with a `[CODE]` prefix."""
+    """Emits a coded Voyager warning formatted with a `[CODE]` prefix.
+
+    Pass ``stacklevel=None`` to automatically point at the first call-stack frame
+    outside ``voyager_ogm``.
+    """
     if category is None:
         category = WARNING_CLASSES_BY_AREA.get(area or "", VoyagerWarning)
+    resolved_stacklevel = _external_stacklevel() if stacklevel is None else stacklevel
     formatted = format_diagnostic(code, message, cause=cause, fix=fix, docs_url=docs_url)
-    warnings.warn(formatted, category, stacklevel=stacklevel)
+    warnings.warn(formatted, category, stacklevel=resolved_stacklevel)
 
 
 def silence_warning(code: str) -> None:
@@ -207,10 +248,20 @@ def silence_warning(code: str) -> None:
             `"DUCKDB_UNION_POLARS_FALLBACK"`).
 
     Raises:
-        ValueError: If `code` is empty or not a valid symbolic code string.
+        ValueError: If `code` is empty or not a known code in `WARNING_CODES`.
     """
     if not isinstance(code, str) or not code.strip():
         raise ValueError("silence_warning(code) requires a non-empty warning code string.")
+    if code not in WARNING_CODES:
+        known_codes = sorted(WARNING_CODES)
+        matches = difflib.get_close_matches(code, known_codes, n=1, cutoff=0.6)
+        known_list = ", ".join(known_codes)
+        if matches:
+            raise ValueError(
+                f"Unknown warning code {code!r}. Did you mean {matches[0]!r}? "
+                f"Known warning codes: {known_list}."
+            )
+        raise ValueError(f"Unknown warning code {code!r}. Known warning codes: {known_list}.")
     warnings.filterwarnings(
         "ignore",
         message=rf"^\[{re.escape(code)}\]\s",
@@ -219,7 +270,15 @@ def silence_warning(code: str) -> None:
 
 
 _SQLSTATE_RE = re.compile(r"\(SQLSTATE\s+([0-9A-Z]{5})\)")
-_NEO4J_CODE_RE = re.compile(r"\b(Neo\.[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)\b")
+_NEO4J_CODE_RE = re.compile(
+    r"\b(Neo\.(?:ClientError|TransientError|DatabaseError)\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+)\b"
+)
+_URI_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s:/?#\"'<>]*):([^\s/?#\"'<>]*)@")
+
+
+def _redact_uri_credentials(text: str) -> str:
+    """Redacts URI userinfo passwords (`scheme://user:***@`) in error text."""
+    return _URI_USERINFO_RE.sub(r"\1\2:***@", text)
 
 
 def extract_native_error_code(exc: BaseException) -> str | None:
@@ -230,18 +289,29 @@ def extract_native_error_code(exc: BaseException) -> str | None:
     """
     for attr in ("sqlstate", "pgcode"):
         val = getattr(exc, attr, None)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped and stripped not in DIAGNOSTIC_CODES:
+                return stripped
 
     diag = getattr(exc, "diag", None)
     if diag is not None:
         diag_state = getattr(diag, "sqlstate", None)
-        if isinstance(diag_state, str) and diag_state.strip():
-            return diag_state.strip()
+        if isinstance(diag_state, str):
+            stripped = diag_state.strip()
+            if stripped and stripped not in DIAGNOSTIC_CODES:
+                return stripped
 
-    code_attr = getattr(exc, "code", None)
-    if isinstance(code_attr, str) and code_attr.strip():
-        return code_attr.strip()
+    if not isinstance(exc, VoyagerError):
+        code_attr = getattr(exc, "code", None)
+        if isinstance(code_attr, str):
+            stripped = code_attr.strip()
+            if (
+                stripped
+                and stripped not in DIAGNOSTIC_CODES
+                and _NEO4J_CODE_RE.fullmatch(stripped) is not None
+            ):
+                return stripped
 
     text = str(exc)
     pg_match = _SQLSTATE_RE.search(text)
@@ -283,12 +353,8 @@ def wrap_driver_error(
     if extra_context:
         ctx.update(extra_context)
 
-    summary = message if message is not None else str(exc)
-    formatted = (
-        format_diagnostic(code, summary, cause=cause, fix=fix)
-        if (cause is not None or fix is not None)
-        else summary
-    )
+    summary = message if message is not None else _redact_uri_credentials(str(exc))
+    formatted = format_diagnostic(code, summary, cause=cause, fix=fix) if code else summary
     err = VoyagerError(formatted, code=code, context=ctx, docs_url=None)
     err.__cause__ = exc
     return err

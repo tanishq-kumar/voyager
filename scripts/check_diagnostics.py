@@ -24,6 +24,7 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REGISTRY = REPO_ROOT / "spec" / "diagnostics" / "registry.toml"
 DEFAULT_RUST_ERRORS = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "error.rs"
+DEFAULT_RUST_SCHEMA = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "schema.rs"
 DEFAULT_PYTHON_ERRORS = REPO_ROOT / "packages" / "python" / "voyager_ogm" / "errors.py"
 
 VALID_SEVERITIES = frozenset({"error", "warning"})
@@ -34,6 +35,11 @@ REQUIRED_STR_FIELDS = ("code", "severity", "area", "cause_kind", "summary", "why
 CODE_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 NUMERIC_ID_PATTERN = re.compile(r"^(?:VOY|E|W)\d{3,}(?:_|$)")
 RUST_AS_STR_PATTERN = re.compile(r'Self::[A-Za-z0-9_]+\s*=>\s*"([A-Z][A-Z0-9_]*)"')
+RUST_SCHEMA_CODE_PATTERN = re.compile(r'code:\s*"([A-Z][A-Z0-9_]*)"\.to_string\(\)')
+RUST_SCHEMA_DIAG_PATTERN = re.compile(
+    r'ConformanceDiagnostic\s*\{\s*severity:\s*DiagnosticSeverity::(Error|Warning)\s*,\s*code:\s*"([A-Z][A-Z0-9_]*)"\.to_string\(\)',
+    re.DOTALL,
+)
 
 
 def extract_rust_error_codes(rust_path: Path) -> set[str]:
@@ -106,10 +112,23 @@ def extract_python_diagnostic_codes(python_path: Path) -> tuple[set[str], set[st
     return error_codes, warning_codes
 
 
+def extract_rust_schema_diagnostics(schema_path: Path) -> tuple[set[str], dict[str, set[str]]]:
+    """Extracts string diagnostic codes and severities from `crates/voyager-ogm/src/schema.rs`."""
+    text = schema_path.read_text(encoding="utf-8")
+    codes = set(RUST_SCHEMA_CODE_PATTERN.findall(text))
+    if not codes:
+        raise ValueError(f"No ConformanceDiagnostic codes found in {schema_path}")
+    severities: dict[str, set[str]] = {}
+    for raw_sev, code in RUST_SCHEMA_DIAG_PATTERN.findall(text):
+        severities.setdefault(code, set()).add(raw_sev.lower())
+    return codes, severities
+
+
 def validate_registry(
     registry_path: Path = DEFAULT_REGISTRY,
     rust_path: Path | None = DEFAULT_RUST_ERRORS,
     python_path: Path | None = DEFAULT_PYTHON_ERRORS,
+    schema_path: Path | None = DEFAULT_RUST_SCHEMA,
 ) -> list[str]:
     """Validates the diagnostics registry and returns a list of error messages."""
     errors: list[str] = []
@@ -144,6 +163,7 @@ def validate_registry(
         return errors
 
     seen_codes: set[str] = set()
+    registry_severities: dict[str, str] = {}
     rust_registry_errors: set[str] = set()
     all_registry_errors: set[str] = set()
     all_registry_warnings: set[str] = set()
@@ -206,12 +226,16 @@ def validate_registry(
             errors.append(f"{label}: optional 'rust' field must be a boolean")
 
         if isinstance(code, str) and code:
+            if isinstance(severity, str) and severity in VALID_SEVERITIES:
+                registry_severities[code] = severity
             if severity == "error":
                 all_registry_errors.add(code)
                 if rust_flag is not False:
                     rust_registry_errors.add(code)
             elif severity == "warning":
                 all_registry_warnings.add(code)
+                if rust_flag is True:
+                    rust_registry_errors.add(code)
 
     if rust_path is not None:
         try:
@@ -264,6 +288,29 @@ def validate_registry(
                     + ", ".join(extra_py_warnings)
                 )
 
+    if schema_path is not None:
+        try:
+            schema_codes, schema_severities = extract_rust_schema_diagnostics(schema_path)
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+        else:
+            missing_schema_codes = sorted(schema_codes - seen_codes)
+            if missing_schema_codes:
+                errors.append(
+                    "Rust schema.rs diagnostic codes missing from registry.toml: "
+                    + ", ".join(missing_schema_codes)
+                )
+            for code, emitted_sevs in sorted(schema_severities.items()):
+                registered_sev = registry_severities.get(code)
+                if registered_sev is None:
+                    continue
+                for emitted in sorted(emitted_sevs):
+                    if emitted != registered_sev:
+                        errors.append(
+                            f"{code}: schema.rs emits severity {emitted!r}, "
+                            f"but registry.toml declares {registered_sev!r}"
+                        )
+
     return errors
 
 
@@ -272,9 +319,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
     parser.add_argument("--rust", type=Path, default=DEFAULT_RUST_ERRORS)
     parser.add_argument("--python", type=Path, default=DEFAULT_PYTHON_ERRORS)
+    parser.add_argument("--schema", type=Path, default=DEFAULT_RUST_SCHEMA)
     args = parser.parse_args(argv)
 
-    errors = validate_registry(args.registry, args.rust, args.python)
+    errors = validate_registry(args.registry, args.rust, args.python, args.schema)
     if errors:
         for err in errors:
             print(f"[diagnostics-check] ERROR: {err}", file=sys.stderr)

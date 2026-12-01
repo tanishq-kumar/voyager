@@ -28,7 +28,8 @@ why = "Either an unrecognised dialect name was passed, or the chosen dialect has
 fix = "Use a supported dialect name (cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq) or switch to a dialect that supports the operation."
 engines = ["all"]
 example = """
-query.compile(dialect="cypher")
+# Pass a supported dialect name instead of an unknown dialect (e.g. "mongodb"):
+compiled = query.compile(dialect="cypher")
 """
 
 [[diagnostic]]
@@ -55,7 +56,7 @@ why = "Schema validation checked the label against the active SchemaRegistry and
 fix = "Register the node model with SchemaRegistry before validating, or fix the typo in the label name."
 engines = ["all"]
 example = """
-registry.register(Person)
+Person.register_schema(SchemaRegistry.global_registry())
 """
 
 [[diagnostic]]
@@ -68,7 +69,7 @@ why = "Schema validation checked the relationship type against the active Schema
 fix = "Register the relationship model with SchemaRegistry before validating, or fix the typo in the relationship type."
 engines = ["all"]
 example = """
-registry.register(Knows)
+Knows.register_schema(SchemaRegistry.global_registry())
 """
 
 [[diagnostic]]
@@ -87,11 +88,12 @@ Person(name="Ada", age=36)
 
 [[diagnostic]]
 code = "UNDECLARED_PROPERTY"
-severity = "error"
+severity = "warning"
 area = "schema"
 cause_kind = "user"
+rust = true
 summary = "A query or mutation references a property that is not declared in the schema."
-why = "Strict schema validation rejected a property name that is absent from the registered node or relationship model."
+why = "Schema conformance checking warned about a property name that is absent from the registered node or relationship model."
 fix = "Declare the property on the model class or correct the property name in the query."
 engines = ["all"]
 example = """
@@ -110,8 +112,8 @@ why = "A traversal or relationship creation connects node labels that do not mat
 fix = "Verify the traversal direction and node labels against the relationship's declared source and target models."
 engines = ["all"]
 example = """
-# Direction must match Knows(source=Person, target=Person):
-Query().match(p).to(Knows, f)
+# Direction must match Knows(source_node=Person, target_node=Person):
+Query.match(p).to(Knows).node(f)
 """
 
 [[diagnostic]]
@@ -124,7 +126,7 @@ why = "The serialized topology JSON specifies a schema version that this version
 fix = "Regenerate the topology document with a compatible Voyager OGM version or upgrade Voyager OGM."
 engines = ["all"]
 example = """
-topology = extract_topology_from_query(query)
+topology = extract_topology_from_query("MATCH (p:Person) RETURN p")
 """
 
 [[diagnostic]]
@@ -151,7 +153,7 @@ why = "A required field is missing, a field has the wrong type, or the spec_vers
 fix = "Fix the JSON document at the reported JSON Pointer according to `spec/query_spec.v1.schema.json`."
 engines = ["all"]
 example = """
-compile_query_from_spec({"spec_version": 1, "clauses": [...]}, dialect="cypher")
+compile_query_from_spec({"spec_version": 1, "projections": []}, dialect="cypher")
 """
 
 [[diagnostic]]
@@ -178,7 +180,7 @@ fix = "Provide the missing field or parameter named in the error message."
 engines = ["all"]
 example = """
 # Supply all parameters referenced by the query:
-session.execute(query, params={"name": "Ada"})
+session.execute(query, parameters={"name": "Ada"})
 """
 
 [[diagnostic]]
@@ -248,7 +250,7 @@ why = "The target host/port was unreachable, refused the connection, or failed D
 fix = "Verify the database is running, the URI host and port are correct, and firewall/network rules permit the connection."
 engines = ["neo4j", "memgraph", "falkordb", "age", "postgres"]
 example = """
-Session("bolt://127.0.0.1:7687", auth=("neo4j", "password"))
+Session("bolt://neo4j:password@127.0.0.1:7687")
 """
 
 [[diagnostic]]
@@ -398,8 +400,7 @@ why = "A schema registry operation failed, or the target database rejected one o
 fix = "Inspect the error message (and `.skipped` on Neo4j Community constraint errors) and adjust the schema definitions or target edition."
 engines = ["all"]
 example = """
-manager = SchemaManager(session)
-manager.sync_models([Person])
+SchemaManager.apply_schema(session, Person)
 """
 
 [[diagnostic]]
@@ -444,7 +445,7 @@ fix = "Inspect the validation message for the offending label, relationship, or 
 engines = ["all"]
 example = """
 report = validate_query(query, registry)
-report.raise_for_errors()
+report.raise_if_invalid()
 """
 
 [[diagnostic]]
@@ -524,15 +525,29 @@ with session.unit_of_work() as uow:
 """
 
 [[diagnostic]]
+code = "UNDIRECTED_TRAVERSAL"
+severity = "warning"
+area = "schema"
+cause_kind = "user"
+summary = "A directed relationship type was traversed without specifying a direction."
+why = "The relationship model is declared as directed, but the query pattern omitted `->` or `<-`."
+fix = "Specify an explicit traversal direction (`->` or `<-`) matching the relationship definition."
+engines = ["all"]
+example = """
+# Specify explicit direction (-> or <-) for directed relationships:
+Query.match(p).to(Knows).node(f).return_(p.name, f.name)
+"""
+
+[[diagnostic]]
 code = "RUNTIME_PARAM_KEY_COLLISION"
 severity = "warning"
 area = "query"
 cause_kind = "user"
 summary = "Runtime parameter keys collided with compiled query parameters and overrode them."
-why = "Both the compiled query and the `params={...}` argument to `execute()` defined the same parameter key."
+why = "Both the compiled query and the `parameters={...}` argument to `execute()` defined the same parameter key."
 fix = "Use distinct parameter names for runtime parameters so they do not shadow compiler-generated parameter bindings."
 engines = ["all"]
 example = """
-# Avoid reusing compiled parameter keys such as `p0` in runtime `params`.
-session.execute(query, params={"user_name": "Ada"})
+# Avoid reusing compiled parameter keys such as `p0` in runtime `parameters`.
+session.execute(query, parameters={"user_name": "Ada"})
 """
