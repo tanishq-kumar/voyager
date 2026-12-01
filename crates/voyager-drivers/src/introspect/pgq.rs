@@ -460,12 +460,7 @@ pub(crate) async fn introspect_pgq(
     uri: &ParsedUri,
     options: &IntrospectOptions,
 ) -> Result<GraphSchema> {
-    // `PostgresConnection` loads Apache AGE when the URI names a graph; the
-    // property graph name is read from `uri` below, so connect without it.
-    let mut plain = uri.clone();
-    plain.params.remove("graph");
-    plain.params.remove("graph_name");
-    let mut connection = PostgresConnection::connect(&plain).await?;
+    let mut connection = PostgresConnection::connect(uri).await?;
     let result = read(&mut connection, uri, options).await;
     let _ = connection.close().await;
     result

@@ -259,6 +259,14 @@ def test_session_uri_paths_default_dialect_and_graph(
     assert s_native_pg.graph_name == "pgq_native_g"
     assert captured[-1][1] is False
 
+    s_native_pg_uri_graph = cls(
+        "postgresql://postgres:pw@127.0.0.1:5456/voyager_graph?graph=pgq_uri_g",
+        backend="native",
+    )
+    assert s_native_pg_uri_graph.dialect == "sql_pgq"
+    assert s_native_pg_uri_graph.graph_name == "pgq_uri_g"
+    assert captured[-1][1] is False
+
 
 def test_raw_postgres_connection_bridge_dialect_detection() -> None:
     """Direct PostgresBridge(conn) picks 'age' when AGE extension is present, else 'sql_pgq'."""

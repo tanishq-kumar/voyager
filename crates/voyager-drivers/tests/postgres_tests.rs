@@ -2399,3 +2399,162 @@ async fn test_pg_stream_prefetch_early_close_and_drop() {
     client.close().await;
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_postgres_connection_graph_param_skips_age_init() {
+    use bytes::BufMut;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use voyager_drivers::ParsedUri;
+    use voyager_drivers::engine::AsyncConnection;
+    use voyager_drivers::postgres::PostgresConnection;
+
+    fn frame(msg_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(msg_type);
+        out.extend_from_slice(&((4 + payload.len()) as i32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn oid_row_desc() -> Vec<u8> {
+        let mut payload = BytesMut::new();
+        payload.put_i16(1);
+        payload.put_slice(b"oid\0");
+        payload.put_i32(0);
+        payload.put_i16(0);
+        payload.put_i32(26);
+        payload.put_i16(-1);
+        payload.put_i32(-1);
+        payload.put_i16(0);
+        payload.to_vec()
+    }
+
+    fn oid_data_row() -> Vec<u8> {
+        let mut payload = BytesMut::new();
+        payload.put_i16(1);
+        payload.put_i32(5);
+        payload.put_slice(b"16400");
+        payload.to_vec()
+    }
+
+    async fn run_connect_case(uri_str: &str, explicit_age: bool) -> (Vec<u8>, Vec<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.set_nodelay(true);
+
+            let mut startup = [0u8; 512];
+            let startup_len = stream.read(&mut startup).await.unwrap();
+            let startup_bytes = startup[..startup_len].to_vec();
+
+            let mut auth_ok = BytesMut::new();
+            auth_ok.put_i32(0);
+            let mut hello = frame(b'R', &auth_ok);
+            hello.extend_from_slice(&frame(b'K', &[0; 8]));
+            hello.extend_from_slice(&frame(b'Z', b"I"));
+            stream.write_all(&hello).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut queries = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let mut offset = 0;
+                while offset + 5 <= n {
+                    let tag = buf[offset];
+                    let len = i32::from_be_bytes(buf[offset + 1..offset + 5].try_into().unwrap())
+                        as usize;
+                    let end = offset + 1 + len;
+                    if end > n {
+                        break;
+                    }
+                    if tag == b'X' {
+                        return (startup_bytes, queries);
+                    }
+                    if tag == b'Q' {
+                        let sql = String::from_utf8_lossy(&buf[offset + 5..end - 1]).to_string();
+                        let mut resp = Vec::new();
+                        if sql.contains("pg_type") {
+                            resp.extend_from_slice(&frame(b'T', &oid_row_desc()));
+                            resp.extend_from_slice(&frame(b'D', &oid_data_row()));
+                            resp.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+                        } else {
+                            resp.extend_from_slice(&frame(b'C', b"OK\0"));
+                        }
+                        resp.extend_from_slice(&frame(b'Z', b"I"));
+                        queries.push(sql);
+                        stream.write_all(&resp).await.unwrap();
+                        stream.flush().await.unwrap();
+                    }
+                    offset = end;
+                }
+            }
+            (startup_bytes, queries)
+        });
+
+        let formatted = uri_str.replace("{addr}", &addr.to_string());
+        let parsed = ParsedUri::parse(&formatted).unwrap();
+        let mut conn = if explicit_age {
+            PostgresConnection::connect_with_age(&parsed, true)
+                .await
+                .unwrap()
+        } else {
+            PostgresConnection::connect(&parsed).await.unwrap()
+        };
+        conn.close().await.unwrap();
+        server.await.unwrap()
+    }
+
+    // 1. ?graph= and ?graph_name= on postgresql:// must NOT send LOAD 'age' or a graph startup parameter.
+    for uri in [
+        "postgresql://postgres@{addr}/voyager_graph?graph=demo_streaming&sslmode=disable",
+        "postgresql://postgres@{addr}/voyager_graph?graph_name=demo_streaming&sslmode=disable",
+        "postgresql://postgres@{addr}/voyager_graph?sslmode=disable",
+    ] {
+        let (startup, queries) = run_connect_case(uri, false).await;
+        assert!(
+            contains_bytes(&startup, b"database\0voyager_graph\0"),
+            "missing database startup param for {uri}"
+        );
+        assert!(
+            !contains_bytes(&startup, b"\0graph\0"),
+            "unexpected graph startup param for {uri}"
+        );
+        assert!(
+            !contains_bytes(&startup, b"\0graph_name\0"),
+            "unexpected graph_name startup param for {uri}"
+        );
+        assert!(
+            queries.is_empty(),
+            "unexpected AGE setup queries for {uri}: {queries:?}"
+        );
+    }
+
+    // 2. age://, ?dialect=age, ?age=1, and explicit age=true still run LOAD 'age'.
+    for (uri, explicit_age) in [
+        ("age://postgres@{addr}/voyager_graph?sslmode=disable", false),
+        (
+            "postgresql://postgres@{addr}/voyager_graph?dialect=age&sslmode=disable",
+            false,
+        ),
+        (
+            "postgresql://postgres@{addr}/voyager_graph?age=1&sslmode=disable",
+            false,
+        ),
+        (
+            "postgresql://postgres@{addr}/voyager_graph?sslmode=disable",
+            true,
+        ),
+    ] {
+        let (_, queries) = run_connect_case(uri, explicit_age).await;
+        assert!(
+            queries.iter().any(|q| q.contains("LOAD 'age'")),
+            "expected LOAD 'age' for {uri} (explicit_age={explicit_age}), got {queries:?}"
+        );
+    }
+}

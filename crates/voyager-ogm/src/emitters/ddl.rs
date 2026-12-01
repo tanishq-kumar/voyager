@@ -67,6 +67,40 @@ pub fn field_type_to_gql(ft: &FieldType) -> &'static str {
     }
 }
 
+/// Maps a `FieldType::List` inner element type to its PostgreSQL column type
+/// (`<TYPE>[]` for scalars and supported custom types, `JSONB` for nested lists/maps).
+/// Returns `None` only when `inner` is an unsupported `FieldType::Custom` for PostgreSQL.
+fn postgres_list_type(inner: &FieldType) -> Option<&'static str> {
+    match inner {
+        FieldType::String | FieldType::Any => Some("TEXT[]"),
+        FieldType::Int64 => Some("BIGINT[]"),
+        FieldType::Float64 => Some("DOUBLE PRECISION[]"),
+        FieldType::Boolean => Some("BOOLEAN[]"),
+        FieldType::Date => Some("DATE[]"),
+        FieldType::DateTime => Some("TIMESTAMP WITH TIME ZONE[]"),
+        FieldType::Duration => Some("INTERVAL[]"),
+        FieldType::Map | FieldType::List(_) => Some("JSONB"),
+        FieldType::Custom(custom) => match FieldType::parse_str(custom) {
+            FieldType::Custom(upper) => match upper.as_str() {
+                "INT8" => Some("BIGINT[]"),
+                "SMALLINT" | "INT2" | "INT4" => Some("INTEGER[]"),
+                "FLOAT8" => Some("DOUBLE PRECISION[]"),
+                "FLOAT4" => Some("REAL[]"),
+                "TIMESTAMPTZ" => Some("TIMESTAMP WITH TIME ZONE[]"),
+                "TIME" | "TIMETZ" => Some("TIME WITHOUT TIME ZONE[]"),
+                "DECIMAL" | "NUMERIC" => Some("NUMERIC[]"),
+                "BYTES" | "BYTEA" | "BLOB" => Some("BYTEA[]"),
+                "JSON" | "JSONB" => Some("JSONB[]"),
+                "POINT" => Some("POINT[]"),
+                _ => None,
+            },
+            FieldType::Map => Some("JSONB[]"),
+            FieldType::List(_) => Some("TEXT[][]"),
+            parsed => postgres_list_type(&parsed),
+        },
+    }
+}
+
 /// Maps a canonical `FieldType` to standard SQL / SQL:2023 PGQ data types.
 pub fn field_type_to_pgq(ft: &FieldType) -> &'static str {
     match ft {
@@ -77,10 +111,10 @@ pub fn field_type_to_pgq(ft: &FieldType) -> &'static str {
         FieldType::DateTime => "TIMESTAMP WITH TIME ZONE",
         FieldType::Date => "DATE",
         FieldType::Duration => "INTERVAL",
-        FieldType::List(_) => "ARRAY",
+        FieldType::List(inner) => postgres_list_type(inner).unwrap_or("TEXT[]"),
         FieldType::Map => "JSON",
         FieldType::Any => "VARCHAR",
-        FieldType::Custom(s) => match s.to_ascii_uppercase().as_str() {
+        FieldType::Custom(s) => match s.trim().to_ascii_uppercase().as_str() {
             "STRING" | "STR" | "TEXT" | "VARCHAR" => "VARCHAR",
             "INTEGER" | "INT" | "INT64" | "BIGINT" => "BIGINT",
             "FLOAT" | "FLOAT64" | "DOUBLE" => "DOUBLE PRECISION",
@@ -88,7 +122,7 @@ pub fn field_type_to_pgq(ft: &FieldType) -> &'static str {
             "DATETIME" | "TIMESTAMP" => "TIMESTAMP WITH TIME ZONE",
             "DATE" => "DATE",
             "DURATION" | "INTERVAL" => "INTERVAL",
-            "LIST" | "ARRAY" => "ARRAY",
+            "LIST" | "ARRAY" => "TEXT[]",
             "MAP" | "JSON" | "JSONB" => "JSON",
             _ => "VARCHAR",
         },
@@ -748,33 +782,34 @@ pub fn field_type_to_sql(ft: &FieldType, dialect: DdlDialect, field_name: &str) 
             DdlDialect::DuckDb => "VARCHAR".to_string(),
             _ => "TEXT".to_string(),
         }),
-        FieldType::List(inner) => match inner.as_ref() {
-            FieldType::String => Ok(match dialect {
-                DdlDialect::DuckDb => "VARCHAR[]".to_string(),
-                _ => "TEXT[]".to_string(),
-            }),
-            FieldType::Int64 => Ok("BIGINT[]".to_string()),
-            FieldType::Float64 => Ok("DOUBLE PRECISION[]".to_string()),
-            FieldType::Boolean => Ok("BOOLEAN[]".to_string()),
-            FieldType::Date => Ok("DATE[]".to_string()),
-            FieldType::DateTime => Ok(match dialect {
-                DdlDialect::DuckDb => "TIMESTAMPTZ[]".to_string(),
-                _ => "TIMESTAMP WITH TIME ZONE[]".to_string(),
-            }),
-            FieldType::Any => Ok(match dialect {
-                DdlDialect::DuckDb => "VARCHAR[]".to_string(),
-                _ => "TEXT[]".to_string(),
-            }),
-            FieldType::Map | FieldType::List(_) => Ok(match dialect {
-                DdlDialect::DuckDb => "JSON".to_string(),
-                _ => "JSONB".to_string(),
-            }),
-            FieldType::Custom(custom) => {
+        FieldType::List(inner) => match (dialect, inner.as_ref()) {
+            (DdlDialect::DuckDb, FieldType::String | FieldType::Any) => Ok("VARCHAR[]".to_string()),
+            (DdlDialect::DuckDb, FieldType::Int64) => Ok("BIGINT[]".to_string()),
+            (DdlDialect::DuckDb, FieldType::Float64) => Ok("DOUBLE PRECISION[]".to_string()),
+            (DdlDialect::DuckDb, FieldType::Boolean) => Ok("BOOLEAN[]".to_string()),
+            (DdlDialect::DuckDb, FieldType::Date) => Ok("DATE[]".to_string()),
+            (DdlDialect::DuckDb, FieldType::DateTime) => Ok("TIMESTAMPTZ[]".to_string()),
+            (DdlDialect::DuckDb, FieldType::Duration) => Ok("INTERVAL[]".to_string()),
+            (DdlDialect::DuckDb, FieldType::Map | FieldType::List(_)) => Ok("JSON".to_string()),
+            (DdlDialect::DuckDb, FieldType::Custom(custom)) => {
                 let inner_sql =
                     field_type_to_sql(&FieldType::parse_str(custom), dialect, field_name)?;
                 Ok(format!("{inner_sql}[]"))
             }
-            FieldType::Duration => Ok("INTERVAL[]".to_string()),
+            (_, inner_ft) => match postgres_list_type(inner_ft) {
+                Some(pg_type) => Ok(pg_type.to_string()),
+                None => match inner_ft {
+                    FieldType::Custom(custom) => {
+                        let inner_sql =
+                            field_type_to_sql(&FieldType::parse_str(custom), dialect, field_name)?;
+                        Ok(format!("{inner_sql}[]"))
+                    }
+                    _ => Err(Error::UnsupportedFeature {
+                        dialect: dialect_name.to_string(),
+                        feature: format!("column '{field_name}' of list type"),
+                    }),
+                },
+            },
         },
         FieldType::Custom(s) => {
             let upper = s.trim().to_ascii_uppercase();
