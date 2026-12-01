@@ -234,11 +234,51 @@ report.add(ConformanceDiagnostic {
 
     def test_registry_examples_parse_and_avoid_known_wrong_apis(self) -> None:
         import ast
+        import builtins
         import tomllib
+        from typing import Any
+
+        from voyager_ogm import (
+            Field,
+            Node,
+            Point,
+            Query,
+            Relationship,
+            SchemaManager,
+            SchemaRegistry,
+            Session,
+            extract_topology_from_query,
+            validate_query,
+        )
+        from voyager_ogm.query import CompiledQuery, ConformanceReport
+        from voyager_ogm.session import ExecutionResult
+        from voyager_ogm.stream import ResultStream
+        from voyager_ogm.transaction import Transaction
+        from voyager_ogm.unit_of_work import UnitOfWork
+
+        # Examples that require a live database or provisioned graph schema to execute;
+        # every other example runs offline in an isolated sandbox namespace.
+        live_db_examples: dict[str, str] = {
+            "INVALID_URI": "Constructs Session('postgresql://...') which eagerly dials a live PostgreSQL server",
+            "MISSING_FIELD": "Executes a graph Query against a provisioned live database",
+            "POOL_EXHAUSTED": "Streams a graph Query against a provisioned live database",
+            "CLOSED": "Executes a graph Query inside Session(uri) against a provisioned live database",
+            "ARROW_ERROR": "Executes a graph Query to Arrow against a provisioned live database",
+            "TRANSACTION_ERROR": "Executes a graph Query inside session.transaction() against a provisioned live database",
+            "RUNTIME_PARAM_KEY_COLLISION": "Executes a graph Query with parameters against a provisioned live database",
+        }
+        expected_error_examples: dict[str, str] = {
+            "INVALID_SPEC": "INVALID_SPEC",
+        }
 
         data = tomllib.loads(
             (REPO_ROOT / "spec" / "diagnostics" / "registry.toml").read_text("utf-8")
         )
+        entries = data["diagnostic"]
+        all_codes = {entry["code"] for entry in entries}
+        assert set(live_db_examples) <= all_codes
+        assert set(expected_error_examples) <= all_codes
+
         forbidden = (
             "registry.register(",
             "SchemaManager(session)",
@@ -247,13 +287,178 @@ report.add(ConformanceDiagnostic {
             "auth=(",
             "params=",
         )
-        for entry in data["diagnostic"]:
+
+        exported_symbols: dict[str, Any] = {
+            name: getattr(voyager_ogm, name)
+            for name in getattr(voyager_ogm, "__all__", [])
+            if hasattr(voyager_ogm, name)
+        }
+        exported_symbols["voyager_ogm"] = voyager_ogm
+        builtin_names = set(dir(builtins))
+        query_builder_methods = {"match", "to", "node", "hops", "where", "return_"}
+        call_return_types: dict[Any, Any] = {
+            Session: Session,
+            Query: Query,
+            validate_query: ConformanceReport,
+            SchemaRegistry.global_registry: SchemaRegistry,
+            Session.execute: ExecutionResult,
+            Session.stream: ResultStream,
+            Session.transaction: Transaction,
+            Session.unit_of_work: UnitOfWork,
+            Query.compile: CompiledQuery,
+        }
+
+        def resolve_expr(
+            expr: ast.AST,
+            env_types: dict[str, Any],
+            local_names: set[str],
+            code: str,
+        ) -> Any:
+            if isinstance(expr, ast.Name):
+                if expr.id in env_types:
+                    return env_types[expr.id]
+                if expr.id in builtin_names or expr.id in local_names:
+                    return None
+                return None
+            if isinstance(expr, ast.Attribute):
+                target = resolve_expr(expr.value, env_types, local_names, code)
+                if target is None:
+                    return None
+                assert hasattr(target, expr.attr), (
+                    f"{code}: attribute {expr.attr!r} does not exist on {target!r}"
+                )
+                return getattr(target, expr.attr)
+            if isinstance(expr, ast.Call):
+                callee = resolve_expr(expr.func, env_types, local_names, code)
+                if callee is None:
+                    return None
+                if (
+                    isinstance(expr.func, ast.Attribute)
+                    and expr.func.attr in query_builder_methods
+                    and resolve_expr(expr.func.value, env_types, local_names, code) is Query
+                ):
+                    return Query
+                return call_return_types.get(callee)
+            return None
+
+        def check_example_calls(tree: ast.Module, code: str) -> None:
+            env_types: dict[str, Any] = dict(exported_symbols)
+            env_types.update(
+                {
+                    "session": Session,
+                    "query": Query,
+                    "q": Query,
+                    "registry": SchemaRegistry,
+                    "Person": Node,
+                    "Knows": Relationship,
+                    "p": Node,
+                    "f": Node,
+                }
+            )
+            local_names: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    local_names.add(node.name)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        local_names.add(alias.asname or alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        local_names.add(alias.asname or alias.name)
+                elif isinstance(node, ast.Assign):
+                    val_type = resolve_expr(node.value, env_types, local_names, code)
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            local_names.add(target.id)
+                            if val_type is not None:
+                                env_types[target.id] = val_type
+                elif isinstance(node, ast.With):
+                    for item in node.items:
+                        ctx_type = resolve_expr(item.context_expr, env_types, local_names, code)
+                        if isinstance(item.optional_vars, ast.Name):
+                            local_names.add(item.optional_vars.id)
+                            if ctx_type is not None:
+                                env_types[item.optional_vars.id] = ctx_type
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Name):
+                        name = node.func.id
+                        if name not in builtin_names and name not in local_names:
+                            assert name in env_types, (
+                                f"{code}: calls unknown symbol {name!r} "
+                                "(not exported by voyager_ogm)"
+                            )
+                    else:
+                        resolve_expr(node.func, env_types, local_names, code)
+
+        for entry in entries:
             code = entry["code"]
-            ast.parse(entry["example"], filename=f"registry.toml:{code}")
+            src = entry["example"]
+            tree = ast.parse(src, filename=f"registry.toml:{code}")
             for field in ("example", "why", "fix"):
                 text = entry[field]
                 for bad in forbidden:
                     assert bad not in text, f"{code}.{field} contains invalid API snippet {bad!r}"
+            check_example_calls(tree, code)
+
+            if code in live_db_examples:
+                assert live_db_examples[code]
+                continue
+
+            class Person(Node):
+                name: str
+                age: int
+
+            class Knows(Relationship):
+                since: int = 0
+
+            p = Person("p", name="Ada", age=36)
+            f = Person("f", name="Bob", age=40)
+            query = Query.match(p).where(p.age > 0).return_(p.name)
+            q = Query.match(p)
+            isolated_reg = SchemaRegistry()
+            Person.register_schema(isolated_reg)
+            Knows.register_schema(isolated_reg)
+            sess = Session("duckdb://:memory:")
+            ns: dict[str, Any] = {
+                "voyager_ogm": voyager_ogm,
+                "Node": Node,
+                "Relationship": Relationship,
+                "Field": Field,
+                "Query": Query,
+                "SchemaManager": SchemaManager,
+                "SchemaRegistry": SchemaRegistry,
+                "Session": Session,
+                "Point": Point,
+                "validate_query": validate_query,
+                "compile_query_from_spec": compile_query_from_spec,
+                "extract_topology_from_query": extract_topology_from_query,
+                "VoyagerError": VoyagerError,
+                "Person": Person,
+                "Knows": Knows,
+                "p": p,
+                "f": f,
+                "query": query,
+                "q": q,
+                "session": sess,
+                "uri": "duckdb://:memory:",
+                "registry": isolated_reg,
+            }
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    compiled = compile(src, f"registry.toml:{code}", "exec")
+                    if code in expected_error_examples:
+                        with pytest.raises(VoyagerError) as exc_info:
+                            exec(compiled, ns)
+                        assert exc_info.value.code == expected_error_examples[code]
+                    else:
+                        exec(compiled, ns)
+            finally:
+                sess.close()
+                new_sess = ns.get("session")
+                if isinstance(new_sess, Session) and new_sess is not sess:
+                    new_sess.close()
 
 
 class TestStructuredErrorAttributes:
@@ -549,13 +754,46 @@ class TestDriverErrorContextWrapping:
         msg_only = RuntimeError("ERROR: syntax error (SQLSTATE 42601)")
         assert extract_native_error_code(msg_only) == "42601"
 
+        import traceback
+
         secret_err = RuntimeError("Connection failed for bolt://user:super_secret@host:7687")
         wrapped_secret = wrap_driver_error(secret_err, code="CONNECTION_FAILED")
         assert "native_code" not in wrapped_secret.context
         assert "super_secret" not in str(wrapped_secret.context)
         assert "super_secret" not in str(wrapped_secret)
+        assert "super_secret" not in str(wrapped_secret.__cause__)
         assert "bolt://user:***@host:7687" in str(wrapped_secret)
+        assert "bolt://user:***@host:7687" in str(wrapped_secret.__cause__)
+        assert wrapped_secret.__cause__ is not secret_err
+        assert wrapped_secret.__suppress_context__ is True
         assert str(wrapped_secret).startswith("[CONNECTION_FAILED] ")
+        try:
+            try:
+                raise secret_err
+            except RuntimeError as exc:
+                err = wrap_driver_error(exc, code="CONNECTION_FAILED")
+                raise err from err.__cause__
+        except VoyagerError as raised_err:
+            tb_text = "".join(traceback.format_exception(raised_err))
+            assert "super_secret" not in tb_text
+            assert "bolt://user:***@host:7687" in tb_text
+
+        class CustomDriverError(Exception):
+            def __init__(self, uri: str, code: int) -> None:
+                super().__init__(uri)
+                self.uri = uri
+                self.code = code
+
+            def __str__(self) -> str:
+                return f"driver failed for {self.uri} (status={self.code})"
+
+        custom_secret = CustomDriverError("postgresql://alice:super_secret@db:5432/app", 500)
+        wrapped_custom = wrap_driver_error(custom_secret, code="CONNECTION_FAILED")
+        assert wrapped_custom.__cause__ is not custom_secret
+        assert wrapped_custom.__suppress_context__ is True
+        assert "CustomDriverError" in str(wrapped_custom.__cause__)
+        assert "super_secret" not in str(wrapped_custom.__cause__)
+        assert "super_secret" not in "".join(traceback.format_exception(wrapped_custom))
 
     def test_extract_native_error_code_rejects_false_positives(self) -> None:
         from voyager_ogm.errors import extract_native_error_code, wrap_driver_error

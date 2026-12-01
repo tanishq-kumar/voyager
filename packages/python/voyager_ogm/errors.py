@@ -40,6 +40,7 @@ ERROR_CODES: frozenset[str] = frozenset(
         "TLS_ERROR",
         "CLOSED",
         "INVALID_URI",
+        "MISSING_CREDENTIALS",
         "EXECUTION_ERROR",
         "ARROW_ERROR",
         "TRANSACTION_ERROR",
@@ -281,6 +282,32 @@ def _redact_uri_credentials(text: str) -> str:
     return _URI_USERINFO_RE.sub(r"\1\2:***@", text)
 
 
+def _redact_exception(exc: BaseException) -> BaseException:
+    """Returns a redacted stand-in exception if ``exc`` exposes URI userinfo."""
+    raw_str = str(exc)
+    redacted_str = _redact_uri_credentials(raw_str)
+    raw_args = getattr(exc, "args", ())
+    redacted_args = tuple(
+        _redact_uri_credentials(arg) if isinstance(arg, str) else arg for arg in raw_args
+    )
+    if redacted_str == raw_str and redacted_args == raw_args:
+        return exc
+
+    candidate: BaseException | None = None
+    if redacted_args:
+        try:
+            candidate = type(exc)(*redacted_args)
+        except Exception:
+            candidate = None
+    if (
+        candidate is not None
+        and str(candidate) == redacted_str
+        and _redact_uri_credentials(str(candidate)) == str(candidate)
+    ):
+        return candidate
+    return Exception(f"{type(exc).__name__}: {redacted_str}")
+
+
 def extract_native_error_code(exc: BaseException) -> str | None:
     """Extracts a database-native error code (SQLSTATE or Neo4j status) from a driver exception.
 
@@ -338,7 +365,9 @@ def wrap_driver_error(
     """Wraps a driver exception in a `VoyagerError` with `__cause__` and structured `.context`.
 
     Automatically extracts `native_code` (SQLSTATE or Neo4j status code) from ``exc`` when
-    present. Callers should raise the returned error with ``raise wrap_driver_error(...) from exc``.
+    present. When ``exc`` contains URI credentials, ``__cause__`` is replaced with a redacted
+    stand-in and ``__suppress_context__`` is set so tracebacks do not leak secrets. Callers
+    should raise the returned error with ``raise err from err.__cause__`` (not ``from exc``).
     """
     ctx: dict[str, Any] = {}
     if engine is not None:
@@ -356,7 +385,10 @@ def wrap_driver_error(
     summary = message if message is not None else _redact_uri_credentials(str(exc))
     formatted = format_diagnostic(code, summary, cause=cause, fix=fix) if code else summary
     err = VoyagerError(formatted, code=code, context=ctx, docs_url=None)
-    err.__cause__ = exc
+    cause_exc = _redact_exception(exc)
+    err.__cause__ = cause_exc
+    if cause_exc is not exc:
+        err.__suppress_context__ = True
     return err
 
 

@@ -623,7 +623,7 @@ fn connection_uri(
             Failure::check(format!(
                 "{command}: environment variable '{variable}' is not set (--password-env)"
             ))
-            .with_error_code(voyager_ogm::ErrorCode::InvalidUri)
+            .with_error_code(voyager_ogm::ErrorCode::MissingCredentials)
             .with_context("command", Value::String(command.to_string()))
         })?),
         None => None,
@@ -870,7 +870,7 @@ fn apply_credentials(
             return Err(Failure::check(format!(
                 "{command}: a password needs a username; put the username in the URI or pass --username"
             ))
-            .with_error_code(voyager_ogm::ErrorCode::InvalidUri)
+            .with_error_code(voyager_ogm::ErrorCode::MissingCredentials)
             .with_context("command", Value::String(command.to_string())));
         }
         return match parsed.protocol {
@@ -878,7 +878,7 @@ fn apply_credentials(
             DatabaseProtocol::Postgres => Err(Failure::check(format!(
                 "{command}: PostgreSQL requires a username; put it in the URI (for example postgresql://user@host:5432/database) or pass --username"
             ))
-            .with_error_code(voyager_ogm::ErrorCode::InvalidUri)
+            .with_error_code(voyager_ogm::ErrorCode::MissingCredentials)
             .with_context("command", Value::String(command.to_string()))),
             // Bolt sends the `none` authentication scheme and Redis skips AUTH, which is
             // what servers without authentication expect.

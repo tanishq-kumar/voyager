@@ -408,6 +408,27 @@ fn introspect_postgres_without_a_username_exits_three() {
         "{}",
         stderr(&output)
     );
+
+    let json_output = run(&[
+        "introspect",
+        "--uri",
+        "postgresql://127.0.0.1:1/db?graph=g",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        json_output.status.code(),
+        Some(3),
+        "{}",
+        stderr(&json_output)
+    );
+    let payload: Value =
+        serde_json::from_slice(&json_output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "MISSING_CREDENTIALS");
+    assert_eq!(payload["severity"], "error");
+    assert_eq!(payload["cause_kind"], "user");
+    assert_eq!(payload["context"]["command"], "introspect");
+    assert!(stdout(&json_output).is_empty());
 }
 
 #[test]
@@ -443,7 +464,7 @@ fn introspect_missing_password_env_json_emits_user_cause() {
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let payload: Value =
         serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
-    assert_eq!(payload["code"], "INVALID_URI");
+    assert_eq!(payload["code"], "MISSING_CREDENTIALS");
     assert_eq!(payload["severity"], "error");
     assert_eq!(payload["cause_kind"], "user");
     assert_eq!(payload["context"]["command"], "introspect");
@@ -468,7 +489,7 @@ fn introspect_password_without_username_json_emits_user_cause() {
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let payload: Value =
         serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
-    assert_eq!(payload["code"], "INVALID_URI");
+    assert_eq!(payload["code"], "MISSING_CREDENTIALS");
     assert_eq!(payload["severity"], "error");
     assert_eq!(payload["cause_kind"], "user");
     assert_eq!(payload["context"]["command"], "introspect");

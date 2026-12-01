@@ -350,6 +350,20 @@ Session("postgresql://postgres:postgres@127.0.0.1:5432/voyager")
 """
 
 [[diagnostic]]
+code = "MISSING_CREDENTIALS"
+severity = "error"
+area = "driver"
+cause_kind = "user"
+summary = "Required connection credentials or environment variable could not be resolved."
+why = "A `--password-env` environment variable was unset, a password was supplied without a username, or a PostgreSQL URI omitted a required role/username."
+fix = "Export the named `--password-env` variable, include a username in the URI or pass `--username`, and supply both username and password when authenticating."
+engines = ["all"]
+example = """
+# Supply a username (and password when required) via URI or CLI flags:
+Session("bolt://neo4j:password@127.0.0.1:7687")
+"""
+
+[[diagnostic]]
 code = "EXECUTION_ERROR"
 severity = "error"
 area = "driver"
@@ -444,7 +458,7 @@ why = "The entity instance or query conformance check violated the declared mode
 fix = "Inspect the validation message for the offending label, relationship, or property and update the entity or query."
 engines = ["all"]
 example = """
-report = validate_query(query, registry)
+report = validate_query("MATCH (p:Person) RETURN p.name", registry)
 report.raise_if_invalid()
 """
 

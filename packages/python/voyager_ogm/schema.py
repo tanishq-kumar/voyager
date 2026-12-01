@@ -176,7 +176,7 @@ def _raise_enterprise_constraint_error(skipped: list[str], first_err: BaseExcept
         engine="neo4j",
     )
     error.skipped = list(skipped)
-    raise error from first_err
+    raise error from error.__cause__
 
 
 def canonical_vector_index_name(label: str, prop: str, dialect: str = "cypher") -> str:

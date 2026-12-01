@@ -92,8 +92,23 @@ fn extract_native_code(msg: &str) -> Option<&str> {
 fn should_extract_native_code(err: &voyager_drivers::NetError) -> bool {
     matches!(
         err,
-        voyager_drivers::NetError::ExecutionError(_) | voyager_drivers::NetError::ProtocolError(_)
+        voyager_drivers::NetError::ExecutionError(_)
+            | voyager_drivers::NetError::ProtocolError(_)
+            | voyager_drivers::NetError::AuthenticationFailed(_)
     )
+}
+
+fn native_code_for_net_error(
+    err: &voyager_drivers::NetError,
+    fallback_msg: Option<&str>,
+) -> Option<String> {
+    if !should_extract_native_code(err) {
+        return None;
+    }
+    let raw = err.to_string();
+    extract_native_code(&raw)
+        .or_else(|| fallback_msg.and_then(extract_native_code))
+        .map(str::to_string)
 }
 
 fn make_voyager_err_with_context(
@@ -4424,13 +4439,8 @@ fn net_err_to_py(err: voyager_drivers::NetError) -> PyErr {
         voyager_drivers::NetError::TransactionError(_) => PyRuntimeError::new_err(err.to_string()),
         other => {
             let code = other.code();
-            let extract_native = should_extract_native_code(&other);
+            let native_code = native_code_for_net_error(&other, None);
             let msg = other.to_string();
-            let native_code = if extract_native {
-                extract_native_code(&msg).map(str::to_string)
-            } else {
-                None
-            };
             make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
         }
     }
@@ -8076,16 +8086,8 @@ fn introspect_schema_json(py: Python<'_>, uri: &str, sample_size: usize) -> PyRe
         })
         .map_err(|error| {
             let code = error.code();
-            let extract_native = should_extract_native_code(&error);
             let msg = voyager_drivers::introspect::describe_error(&error);
-            let raw = error.to_string();
-            let native_code = if extract_native {
-                extract_native_code(&raw)
-                    .or_else(|| extract_native_code(&msg))
-                    .map(str::to_string)
-            } else {
-                None
-            };
+            let native_code = native_code_for_net_error(&error, Some(&msg));
             make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
         })?;
     serde_json::to_string(&schema.to_json_value())
@@ -8292,5 +8294,36 @@ mod tests {
             extract_native_code("Neo.OtherError.Statement.SyntaxError"),
             None
         );
+    }
+
+    #[test]
+    fn net_error_native_code_allows_auth_and_excludes_invalid_uri() {
+        let neo_auth = voyager_drivers::NetError::AuthenticationFailed(
+            "Neo.ClientError.Security.Unauthorized: The client is unauthorized due to authentication failure."
+                .to_string(),
+        );
+        assert_eq!(
+            native_code_for_net_error(&neo_auth, None).as_deref(),
+            Some("Neo.ClientError.Security.Unauthorized")
+        );
+
+        let pg_auth = voyager_drivers::NetError::AuthenticationFailed(
+            "password authentication failed for user \"alice\" (SQLSTATE 28P01)".to_string(),
+        );
+        assert_eq!(
+            native_code_for_net_error(&pg_auth, None).as_deref(),
+            Some("28P01")
+        );
+
+        let bad_uri = voyager_drivers::NetError::InvalidUri(
+            "Malformed URI 'bolt://Neo.ClientError.Security.Unauthorized:***@[::1'".to_string(),
+        );
+        assert_eq!(native_code_for_net_error(&bad_uri, None), None);
+
+        let conn_failed = voyager_drivers::NetError::ConnectionFailed(
+            "Connection refused for bolt://Neo.ClientError.Security.Unauthorized:***@127.0.0.1:7687"
+                .to_string(),
+        );
+        assert_eq!(native_code_for_net_error(&conn_failed, None), None);
     }
 }

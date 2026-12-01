@@ -65,7 +65,7 @@ _DUCKDB_MULTISTATEMENT_PARAMS_MARKER = (
 def _maybe_translate_duckdb_error(exc: Exception) -> None:
     """Translates known DuckDB engine limitations into documented `VoyagerError` diagnostics."""
     if _DUCKDB_MULTISTATEMENT_PARAMS_MARKER in str(exc).lower():
-        raise wrap_driver_error(
+        err = wrap_driver_error(
             exc,
             code="DUCKDB_MULTISTATEMENT_PARAMS",
             message="DuckDB cannot bind parameters outside the last statement of a multi-statement query",
@@ -74,7 +74,8 @@ def _maybe_translate_duckdb_error(exc: Exception) -> None:
             engine="duckdb",
             backend="bridge",
             extra_context={"native_error_type": type(exc).__name__},
-        ) from exc
+        )
+        raise err from err.__cause__
 
 
 #: Statements that need the DuckPGQ extension loaded on the DuckDB connection.

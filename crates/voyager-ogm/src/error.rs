@@ -299,6 +299,18 @@ pub enum ErrorCode {
     /// Example: "postgresql://postgres:postgres@127.0.0.1:5432/voyager"
     /// ```
     InvalidUri,
+    /// Required connection credentials or environment variable could not be resolved.
+    ///
+    /// - **Cause (`user`):** A `--password-env` environment variable was unset, a password was
+    ///   supplied without a username, or a PostgreSQL URI omitted a required role/username.
+    /// - **Engines:** All.
+    /// - **Fix:** Export the named `--password-env` variable, include a username in the URI or
+    ///   pass `--username`, and provide both username and password when authenticating.
+    ///
+    /// ```text
+    /// voyager introspect --uri postgresql://user@127.0.0.1:5432/db --password-env VOYAGER_PASSWORD
+    /// ```
+    MissingCredentials,
     /// The database engine reported an error while executing the statement.
     ///
     /// - **Cause (`engine`):** The server rejected the query or command due to a syntax error,
@@ -400,6 +412,7 @@ impl ErrorCode {
             Self::TlsError => "TLS_ERROR",
             Self::Closed => "CLOSED",
             Self::InvalidUri => "INVALID_URI",
+            Self::MissingCredentials => "MISSING_CREDENTIALS",
             Self::ExecutionError => "EXECUTION_ERROR",
             Self::ArrowError => "ARROW_ERROR",
             Self::TransactionError => "TRANSACTION_ERROR",
@@ -435,6 +448,7 @@ impl ErrorCode {
                 | Self::ClaimedSizeExceedsBuffer
                 | Self::MissingCoordinates
                 | Self::InvalidUri
+                | Self::MissingCredentials
                 | Self::SchemaError
         )
     }
@@ -476,6 +490,7 @@ impl ErrorCode {
             | Self::MissingCoordinates
             | Self::AuthenticationFailed
             | Self::InvalidUri
+            | Self::MissingCredentials
             | Self::TransactionError
             | Self::SchemaError => "user",
         }
