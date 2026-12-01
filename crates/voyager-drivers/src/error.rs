@@ -9,7 +9,7 @@ pub type Result<T> = std::result::Result<T, NetError>;
 #[derive(Debug, Error)]
 pub enum NetError {
     /// Failed to establish a physical socket connection to the target database host.
-    #[error("Failed to connect to database host: {0}")]
+    #[error("{0}")]
     ConnectionFailed(String),
 
     /// Database rejected the authentication credentials.

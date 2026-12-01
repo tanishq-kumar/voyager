@@ -14,6 +14,7 @@ from voyager_ogm._voyager_rs import (
     NativeQueryResult,
     NativeSchemaRegistry,
     VoyagerError,
+    VoyagerTransactionError,
     compile_query_from_spec,
     extract_topology_from_query,
     generate_synthetic_stream,
@@ -42,6 +43,19 @@ from voyager_ogm.bridge import (
 )
 from voyager_ogm.config import VoyagerConfig, configure, get_config, reset_config
 from voyager_ogm.entities import GraphNode, GraphPath, GraphRelationship, json_default
+from voyager_ogm.errors import (
+    CONFORMANCE_CODES,
+    DIAGNOSTIC_CODES,
+    ERROR_CODES,
+    WARNING_CODES,
+    VoyagerDriverWarning,
+    VoyagerQueryWarning,
+    VoyagerSchemaWarning,
+    VoyagerTxWarning,
+    VoyagerValueWarning,
+    VoyagerWarning,
+    silence_warning,
+)
 from voyager_ogm.expressions import (
     AliasedExpr,
     BinaryExpr,
@@ -306,6 +320,19 @@ __all__ = [
     "TransactionSavepoint",
     "UnitOfWork",
     "VoyagerConfig",
+    "VoyagerDriverWarning",
+    "VoyagerError",
+    "VoyagerQueryWarning",
+    "VoyagerSchemaWarning",
+    "VoyagerTransactionError",
+    "VoyagerTxWarning",
+    "VoyagerValueWarning",
+    "VoyagerWarning",
+    "CONFORMANCE_CODES",
+    "DIAGNOSTIC_CODES",
+    "ERROR_CODES",
+    "WARNING_CODES",
+    "silence_warning",
     "adapt_tantivy_query",
     "canonical_fulltext_index_name",
     "canonical_vector_index_name",
@@ -366,7 +393,6 @@ __all__ = [
     "version",
     "view_graph",
     "visualize_query",
-    "VoyagerError",
 ]
 
 if _HAS_SQLALCHEMY:

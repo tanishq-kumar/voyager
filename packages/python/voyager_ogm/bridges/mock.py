@@ -19,6 +19,7 @@ from voyager_ogm.bridges.base import (
     validate_pagination_parameters,
 )
 from voyager_ogm.codecs import records_to_polars
+from voyager_ogm.errors import _transaction_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import unwrap_spatial_param
 
@@ -55,7 +56,7 @@ class MockTransaction:
     def _ensure_no_open_stream(self) -> None:
         """Fails fast when a stream is open on this mock transaction."""
         if self._open_stream:
-            raise RuntimeError(
+            raise _transaction_error(
                 "an active stream is open on this transaction; close or exhaust it first"
             )
 
@@ -80,7 +81,7 @@ class MockTransaction:
             A buffered stream over the mock rows.
         """
         if not self.is_active:
-            raise ValueError("Cannot execute query on inactive transaction")
+            raise _transaction_error("Cannot execute query on inactive transaction")
         self._ensure_no_open_stream()
         records = self._bridge.execute(statement, parameters)
         self._open_stream = True
@@ -96,7 +97,7 @@ class MockTransaction:
     ) -> list[dict[str, Any]]:
         """Executes a statement through the mock bridge."""
         if not self.is_active:
-            raise ValueError("Cannot execute query on inactive transaction")
+            raise _transaction_error("Cannot execute query on inactive transaction")
         self._ensure_no_open_stream()
         return self._bridge.execute(statement, parameters)
 
@@ -105,7 +106,7 @@ class MockTransaction:
     ) -> pl.DataFrame:
         """Executes a statement through the mock bridge and returns a DataFrame."""
         if not self.is_active:
-            raise ValueError("Cannot execute query on inactive transaction")
+            raise _transaction_error("Cannot execute query on inactive transaction")
         self._ensure_no_open_stream()
         return self._bridge.execute_to_polars(statement, parameters)
 
@@ -116,7 +117,7 @@ class MockTransaction:
     ) -> BulkExecutionResult:
         """Executes a bulk plan through the mock bridge."""
         if not self.is_active:
-            raise ValueError("Cannot execute bulk plan on inactive transaction")
+            raise _transaction_error("Cannot execute bulk plan on inactive transaction")
         self._ensure_no_open_stream()
         return self._bridge.execute_bulk(plan_or_statement, batches)
 
@@ -124,40 +125,40 @@ class MockTransaction:
         """Marks the mock transaction committed."""
         self._ensure_no_open_stream()
         if not self.is_active:
-            raise ValueError("Cannot commit inactive transaction")
+            raise _transaction_error("Cannot commit inactive transaction")
         self._state = "COMMITTED"
         self._savepoints.clear()
 
     def rollback(self) -> None:
         """Marks the mock transaction rolled back."""
         if not self.is_active:
-            raise ValueError("Cannot rollback inactive transaction")
+            raise _transaction_error("Cannot rollback inactive transaction")
         self._state = "ROLLED_BACK"
         self._savepoints.clear()
 
     def savepoint(self, name: str) -> None:
         """Creates an in-memory savepoint and records the query log length."""
         if not self.is_active:
-            raise ValueError("Cannot create savepoint on inactive transaction")
+            raise _transaction_error("Cannot create savepoint on inactive transaction")
         _validate_savepoint_name(name)
         if name in self._savepoints:
-            raise ValueError(f"Savepoint {name!r} already exists")
+            raise _transaction_error(f"Savepoint {name!r} already exists")
         self._savepoints[name] = len(self._bridge.executed_queries)
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Rolls the mock query log back to a savepoint."""
         if not self.is_active:
-            raise ValueError("Cannot rollback savepoint on inactive transaction")
+            raise _transaction_error("Cannot rollback savepoint on inactive transaction")
         if name not in self._savepoints:
-            raise ValueError(f"Savepoint {name!r} does not exist")
+            raise _transaction_error(f"Savepoint {name!r} does not exist")
         del self._bridge.executed_queries[self._savepoints[name] :]
 
     def release_savepoint(self, name: str) -> None:
         """Releases an in-memory savepoint."""
         if not self.is_active:
-            raise ValueError("Cannot release savepoint on inactive transaction")
+            raise _transaction_error("Cannot release savepoint on inactive transaction")
         if name not in self._savepoints:
-            raise ValueError(f"Savepoint {name!r} does not exist")
+            raise _transaction_error(f"Savepoint {name!r} does not exist")
         self._savepoints.pop(name, None)
 
 

@@ -10,7 +10,7 @@ import re
 import time
 import uuid
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from decimal import Decimal
 from typing import Any
 
@@ -52,8 +52,38 @@ from voyager_ogm.codecs import (
     records_to_polars,
 )
 from voyager_ogm.entities import json_default
+from voyager_ogm.errors import (
+    _mark_coroutine_function,
+    _transaction_error,
+    capture_caller_location,
+    defer_warnings_for_async,
+    flush_deferred_warnings,
+    wrap_driver_error,
+)
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json
+
+#: DuckDB error text emitted when parameters appear outside the last statement.
+_DUCKDB_MULTISTATEMENT_PARAMS_MARKER = (
+    "prepared parameters are only supported for the last statement"
+)
+
+
+def _translate_duckdb_error(exc: Exception) -> Any | None:
+    """Translates known DuckDB engine limitations into documented `VoyagerError` diagnostics."""
+    if _DUCKDB_MULTISTATEMENT_PARAMS_MARKER in str(exc).lower():
+        return wrap_driver_error(
+            exc,
+            code="DUCKDB_MULTISTATEMENT_PARAMS",
+            message="DuckDB cannot bind parameters outside the last statement of a multi-statement query",
+            cause="DuckDB only supports prepared parameters in the final statement of a multi-statement query string",
+            fix="Split the query into separate execute() calls, or move all bound parameters to the last statement",
+            engine="duckdb",
+            backend="bridge",
+            extra_context={"native_error_type": type(exc).__name__},
+        )
+    return None
+
 
 #: Statements that need the DuckPGQ extension loaded on the DuckDB connection.
 _DUCKPGQ_STATEMENT_PATTERN = re.compile(r"\bGRAPH_TABLE\b|\bPROPERTY\s+GRAPH\b", re.IGNORECASE)
@@ -641,7 +671,15 @@ class DuckDbBridge:
         if not callable(sql_fn):
             return None
         _duckdb_complete_pending(self.con)
-        relation = sql_fn(stmt, params=params or None)
+        translated_err: Any | None = None
+        try:
+            relation = sql_fn(stmt, params=params or None)
+        except Exception as exc:
+            translated_err = _translate_duckdb_error(exc)
+            if translated_err is None:
+                raise
+        if translated_err is not None:
+            raise translated_err from translated_err.__cause__
         if relation is None:
             return None, ()
         return relation, _duckdb_relation_description(relation)
@@ -649,7 +687,14 @@ class DuckDbBridge:
     def _execute_dbapi(self, stmt: str, params: dict[str, Any] | list[Any]) -> Any:
         """Runs ``stmt`` exactly once through the eager DB-API ``execute()`` path."""
         _duckdb_complete_pending(self.con)
-        return self.con.execute(stmt, params)
+        translated_err: Any | None = None
+        try:
+            return self.con.execute(stmt, params)
+        except Exception as exc:
+            translated_err = _translate_duckdb_error(exc)
+            if translated_err is None:
+                raise
+        raise translated_err from translated_err.__cause__
 
     def _relation_arrow_table(self, relation: Any, description: Sequence[Any]) -> Any | None:
         """Materializes ``relation`` as Arrow once, projecting any ``TIMETZ`` values to text."""
@@ -736,7 +781,15 @@ class DuckDbBridge:
         on_close: Callable[[], None] | None = None,
     ) -> Any:
         """Opens ``relation.to_arrow_reader(batch_size)`` on ``connection``."""
-        relation = connection.sql(stmt, params=params or None)
+        translated_err: Any | None = None
+        try:
+            relation = connection.sql(stmt, params=params or None)
+        except Exception as exc:
+            translated_err = _translate_duckdb_error(exc)
+            if translated_err is None:
+                raise
+        if translated_err is not None:
+            raise translated_err from translated_err.__cause__
         if relation is None:
             if cursor is not None:
                 cursor.close()
@@ -816,7 +869,7 @@ class DuckDbBridge:
                 return _duckdb_rows_to_arrow(description, relation.fetchall())
             return _duckdb_arrow_table_to_canonical(arrow_table, description)
 
-        rel = self.con.execute(stmt, params)
+        rel = self._execute_dbapi(stmt, params)
         if not rel.description:
             return pa.Table.from_pylist([])
         description = tuple(rel.description)
@@ -872,7 +925,7 @@ class DuckDbBridge:
                 )
             return arrow_table_to_polars(_duckdb_arrow_table_to_canonical(arrow_table, description))
 
-        rel = self.con.execute(stmt, params)
+        rel = self._execute_dbapi(stmt, params)
         if not rel.description:
             return pl.DataFrame()
         description = tuple(rel.description)
@@ -1075,9 +1128,10 @@ class DuckDbBridgeTransaction:
         try:
             bridge.con.execute("BEGIN")
         except Exception as exc:
-            raise RuntimeError(
+            raise _transaction_error(
                 "cannot begin a DuckDB transaction: the connection may already be inside "
-                f"a transaction (DuckDB has no nested transactions): {exc}"
+                f"a transaction (DuckDB has no nested transactions): {exc}",
+                engine="duckdb",
             ) from exc
         self._state = "ACTIVE"
         self._open_stream = False
@@ -1105,15 +1159,21 @@ class DuckDbBridgeTransaction:
     def _ensure_executable(self) -> None:
         """Rejects further statements once the transaction has failed."""
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back before executing more statements")
+            raise _transaction_error(
+                "transaction is aborted; roll back before executing more statements",
+                engine="duckdb",
+            )
         if not self.is_active:
-            raise ValueError("Cannot execute query on inactive transaction")
+            raise _transaction_error(
+                "Cannot execute query on inactive transaction", engine="duckdb"
+            )
 
     def _ensure_no_open_stream(self) -> None:
         """Fails fast when a stream is open on this transaction's connection."""
         if self._open_stream:
-            raise RuntimeError(
-                "an active stream is open on this transaction; close or exhaust it first"
+            raise _transaction_error(
+                "an active stream is open on this transaction; close or exhaust it first",
+                engine="duckdb",
             )
 
     def _clear_open_stream(self) -> None:
@@ -1207,9 +1267,12 @@ class DuckDbBridgeTransaction:
         """Commits the transaction."""
         self._ensure_no_open_stream()
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back instead of committing")
+            raise _transaction_error(
+                "transaction is aborted; roll back instead of committing",
+                engine="duckdb",
+            )
         if not self.is_active:
-            raise ValueError("Cannot commit inactive transaction")
+            raise _transaction_error("Cannot commit inactive transaction", engine="duckdb")
         try:
             self._bridge.con.execute("COMMIT")
             self._state = "COMMITTED"
@@ -1220,7 +1283,7 @@ class DuckDbBridgeTransaction:
     def rollback(self) -> None:
         """Rolls the transaction back, closing any open stream first."""
         if self._state not in ("ACTIVE", "FAILED"):
-            raise ValueError("Cannot rollback inactive transaction")
+            raise _transaction_error("Cannot rollback inactive transaction", engine="duckdb")
         stream = self._active_stream
         self._active_stream = None
         if stream is not None:
@@ -1238,15 +1301,15 @@ class DuckDbBridgeTransaction:
 
     def savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise RuntimeError(self._savepoint_error_message)
+        raise _transaction_error(self._savepoint_error_message, engine="duckdb")
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise RuntimeError(self._savepoint_error_message)
+        raise _transaction_error(self._savepoint_error_message, engine="duckdb")
 
     def release_savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise RuntimeError(self._savepoint_error_message)
+        raise _transaction_error(self._savepoint_error_message, engine="duckdb")
 
 
 class AsyncDuckDbBridge:
@@ -1329,9 +1392,10 @@ class AsyncDuckDbBridge:
         stream = await asyncio.to_thread(self.sync_bridge.stream, statement, parameters, fetch_size)
         return SyncBridgeStreamAsAsync(stream, offload=True)
 
-    async def execute_to_polars(
+    @_mark_coroutine_function
+    def execute_to_polars(
         self, statement: str, parameters: DuckDbParameters | None = None
-    ) -> pl.DataFrame:
+    ) -> Coroutine[Any, Any, pl.DataFrame]:
         """Asynchronously streams query results to Polars DataFrame.
 
         Args:
@@ -1341,7 +1405,19 @@ class AsyncDuckDbBridge:
         Returns:
             Polars DataFrame.
         """
-        return await asyncio.to_thread(self.sync_bridge.execute_to_polars, statement, parameters)
+        caller = capture_caller_location()
+
+        async def _run() -> pl.DataFrame:
+            pending_warnings: list[tuple[Any, ...]] = []
+            try:
+                with defer_warnings_for_async() as pending_warnings:
+                    return await asyncio.to_thread(
+                        self.sync_bridge.execute_to_polars, statement, parameters
+                    )
+            finally:
+                flush_deferred_warnings(pending_warnings, caller=caller)
+
+        return _run()
 
     async def execute_to_arrow(
         self, statement: str, parameters: DuckDbParameters | None = None
@@ -1434,15 +1510,27 @@ class AsyncDuckDbBridgeTransaction:
             self._sync._mark_failed()
             raise
 
-    async def execute_to_polars(
+    @_mark_coroutine_function
+    def execute_to_polars(
         self, statement: str, parameters: DuckDbParameters | None = None
-    ) -> pl.DataFrame:
+    ) -> Coroutine[Any, Any, pl.DataFrame]:
         """Executes a statement and returns a Polars DataFrame."""
-        try:
-            return await asyncio.to_thread(self._sync.execute_to_polars, statement, parameters)
-        except asyncio.CancelledError:
-            self._sync._mark_failed()
-            raise
+        caller = capture_caller_location()
+
+        async def _run() -> pl.DataFrame:
+            pending_warnings: list[tuple[Any, ...]] = []
+            try:
+                with defer_warnings_for_async() as pending_warnings:
+                    return await asyncio.to_thread(
+                        self._sync.execute_to_polars, statement, parameters
+                    )
+            except asyncio.CancelledError:
+                self._sync._mark_failed()
+                raise
+            finally:
+                flush_deferred_warnings(pending_warnings, caller=caller)
+
+        return _run()
 
     async def execute_to_arrow(
         self, statement: str, parameters: DuckDbParameters | None = None
@@ -1484,15 +1572,15 @@ class AsyncDuckDbBridgeTransaction:
 
     async def savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise RuntimeError(self._sync._savepoint_error_message)
+        raise _transaction_error(self._sync._savepoint_error_message, engine="duckdb")
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise RuntimeError(self._sync._savepoint_error_message)
+        raise _transaction_error(self._sync._savepoint_error_message, engine="duckdb")
 
     async def release_savepoint(self, name: str) -> None:
         """Raises because DuckDB does not support savepoints."""
-        raise RuntimeError(self._sync._savepoint_error_message)
+        raise _transaction_error(self._sync._savepoint_error_message, engine="duckdb")
 
 
 def _duckdb_hashable_map_key(decoded_key: Any, raw_key: Any) -> Any:

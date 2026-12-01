@@ -192,6 +192,9 @@ enum Dialect {
     /// openCypher (Neo4j, Memgraph, FalkorDB)
     #[value(name = "cypher")]
     Cypher,
+    /// FalkorDB Cypher (Redis / RESP)
+    #[value(name = "falkordb")]
+    FalkorDb,
     /// Apache AGE (PostgreSQL extension)
     #[value(name = "age")]
     Age,
@@ -210,10 +213,11 @@ impl Dialect {
     fn api_name(self) -> &'static str {
         match self {
             Self::Cypher => "cypher",
+            Self::FalkorDb => "falkordb",
             Self::Age => "age",
             Self::IsoGql => "iso_gql",
             Self::SqlPgq => "sql_pgq",
-            Self::DuckPgq => "duckpgq",
+            Self::DuckPgq => "duck_pgq",
         }
     }
 }
@@ -229,17 +233,94 @@ enum OutputFormat {
 }
 
 #[derive(Debug)]
-struct Failure {
+struct FailureInner {
     code: u8,
+    error_code: voyager_ogm::ErrorCode,
     message: String,
+    text_message: Option<String>,
+    context: Map<String, Value>,
+}
+
+#[derive(Debug)]
+struct Failure(Box<FailureInner>);
+
+impl std::ops::Deref for Failure {
+    type Target = FailureInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Failure {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+fn strip_spec_error_prefix<'a>(message: &'a str, path: Option<&str>) -> &'a str {
+    if let Some(pointer) = path.filter(|pointer| !pointer.is_empty()) {
+        let prefix = format!("Invalid query spec at '{pointer}': ");
+        if let Some(rest) = message.strip_prefix(&prefix) {
+            return rest;
+        }
+    } else if let Some(rest) = message.strip_prefix("Invalid query spec at the document root: ") {
+        return rest;
+    }
+    message
 }
 
 impl Failure {
     fn new(code: u8, message: impl Into<String>) -> Self {
-        Self {
+        let error_code = match code {
+            EXIT_INVALID_SPEC => voyager_ogm::ErrorCode::InvalidSpec,
+            EXIT_IO => voyager_ogm::ErrorCode::IoError,
+            EXIT_UNSUPPORTED => voyager_ogm::ErrorCode::UnsupportedFeature,
+            _ => voyager_ogm::ErrorCode::ConnectionFailed,
+        };
+        Self(Box::new(FailureInner {
             code,
+            error_code,
             message: message.into(),
-        }
+            text_message: None,
+            context: Map::new(),
+        }))
+    }
+
+    fn with_error_code(mut self, error_code: voyager_ogm::ErrorCode) -> Self {
+        self.0.error_code = error_code;
+        self
+    }
+
+    fn with_text_message(mut self, text_message: impl Into<String>) -> Self {
+        self.0.text_message = Some(text_message.into());
+        self
+    }
+
+    fn with_context(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.0.context.insert(key.into(), value);
+        self
+    }
+
+    fn text(&self) -> &str {
+        self.text_message.as_deref().unwrap_or(&self.message)
+    }
+
+    fn to_json_value(&self) -> Value {
+        let mut document = Map::new();
+        document.insert(
+            "code".to_string(),
+            Value::String(self.error_code.as_str().to_string()),
+        );
+        document.insert("severity".to_string(), Value::String("error".to_string()));
+        document.insert("message".to_string(), Value::String(self.message.clone()));
+        document.insert(
+            "cause_kind".to_string(),
+            Value::String(self.error_code.cause_kind().to_string()),
+        );
+        document.insert("context".to_string(), Value::Object(self.context.clone()));
+        document.insert("docs_url".to_string(), Value::Null);
+        Value::Object(document)
     }
 
     fn invalid(error: &voyager_ogm::spec::SpecError) -> Self {
@@ -247,10 +328,14 @@ impl Failure {
             .path()
             .filter(|pointer| !pointer.is_empty())
             .unwrap_or("<root>");
-        Self::new(
-            EXIT_INVALID_SPEC,
-            format!("{path}: {} ({})", error.message(), error.code()),
-        )
+        let detail = strip_spec_error_prefix(error.message(), error.path());
+        let mut failure = Self::new(EXIT_INVALID_SPEC, format!("{path}: {detail}"))
+            .with_text_message(format!("{path}: {detail} ({})", error.code()))
+            .with_error_code(error.code());
+        if let Some(pointer) = error.path().filter(|pointer| !pointer.is_empty()) {
+            failure = failure.with_context("path", Value::String(pointer.to_string()));
+        }
+        failure
     }
 
     fn invalid_with_hint(
@@ -259,9 +344,11 @@ impl Failure {
     ) -> Self {
         let mut failure = Self::invalid(error);
         if missing_version_and_envelope {
-            failure.message.push_str(
-                "\nhint: pass a bare Query Spec with \"spec_version\": 1, or a spec vector envelope {\"spec\": {\"spec_version\": 1, ...}}",
-            );
+            let hint = "\nhint: pass a bare Query Spec with \"spec_version\": 1, or a spec vector envelope {\"spec\": {\"spec_version\": 1, ...}}";
+            failure.message.push_str(hint);
+            if let Some(text) = failure.text_message.as_mut() {
+                text.push_str(hint);
+            }
         }
         failure
     }
@@ -279,14 +366,27 @@ impl Failure {
     }
 }
 
+impl Cli {
+    fn output_format(&self) -> OutputFormat {
+        match self.command {
+            Commands::Compile { format, .. } | Commands::Introspect { format, .. } => format,
+            Commands::Doctor { .. } | Commands::Validate { .. } => OutputFormat::Text,
+        }
+    }
+}
+
 #[tokio::main]
 pub(crate) async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let output_format = cli.output_format();
 
     match run(cli).await {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
         Err(failure) => {
-            eprintln!("{}", failure.message);
+            match output_format {
+                OutputFormat::Text => eprintln!("{}", failure.text()),
+                OutputFormat::Json => eprintln!("{}", render_json(&failure.to_json_value())),
+            }
             ExitCode::from(failure.code)
         }
     }
@@ -400,33 +500,37 @@ fn run_compile(
         }
         Err(error) => {
             print_warnings(error.warnings());
-            Err(Failure::invalid_with_hint(
-                &error,
-                parsed.missing_version_and_envelope,
-            ))
+            Err(
+                Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
+                    .with_context("dialect", Value::String(dialect.api_name().to_string())),
+            )
         }
     }
+}
+
+fn validate_builder(builder: voyager_ogm::builder::QueryBuilder) -> Result<(), Failure> {
+    builder.try_build().map_err(|error| {
+        Failure::new(EXIT_INVALID_SPEC, format!("<root>: {error}"))
+            .with_text_message(format!("<root>: {error} ({})", error.code()))
+            .with_error_code(error.code())
+    })?;
+    Ok(())
 }
 
 fn validate_spec_value(spec: &Value, missing_version_and_envelope: bool) -> Result<(), Failure> {
     let builder = build_query(spec)
         .map_err(|error| Failure::invalid_with_hint(&error, missing_version_and_envelope))?;
-    builder.try_build().map_err(|error| {
-        Failure::new(
-            EXIT_INVALID_SPEC,
-            format!("<root>: {error} ({})", error.code()),
-        )
-    })?;
-    Ok(())
+    validate_builder(builder)
 }
 
 fn vector_dialect_api_name(key: &str) -> Result<&'static str, Failure> {
     match key {
         "cypher" => Ok("cypher"),
+        "falkordb" => Ok("falkordb"),
         "age" => Ok("age"),
         "iso_gql" => Ok("iso_gql"),
         "sql_pgq" => Ok("sql_pgq"),
-        "duck_pgq" => Ok("duckpgq"),
+        "duck_pgq" => Ok("duck_pgq"),
         other => Err(Failure::invalid_message(format!(
             "<root>: unknown dialect '{other}' in vector 'expected' (INVALID_SPEC)"
         ))),
@@ -558,13 +662,18 @@ fn connection_uri(
     username: Option<String>,
     password_env: Option<String>,
 ) -> Result<ParsedUri, Failure> {
-    let mut parsed =
-        ParsedUri::parse(uri).map_err(|error| Failure::check(format!("{command}: {error}")))?;
+    let mut parsed = ParsedUri::parse(uri).map_err(|error| {
+        Failure::check(format!("{command}: {error}"))
+            .with_error_code(error.code())
+            .with_context("command", Value::String(command.to_string()))
+    })?;
     let password = match password_env {
         Some(variable) => Some(env::var(&variable).map_err(|_| {
             Failure::check(format!(
                 "{command}: environment variable '{variable}' is not set (--password-env)"
             ))
+            .with_error_code(voyager_ogm::ErrorCode::MissingCredentials)
+            .with_context("command", Value::String(command.to_string()))
         })?),
         None => None,
     };
@@ -601,6 +710,8 @@ async fn run_introspect(
                     voyager_drivers::introspect::describe_error(&error)
                 ),
             )
+            .with_error_code(error.code())
+            .with_context("command", Value::String("introspect".to_string()))
         })?;
     match format {
         OutputFormat::Json => println!(
@@ -756,7 +867,10 @@ fn print_build_facts() {
             "not built (enable the `tls` Cargo feature)"
         }
     );
-    println!("supported dialects: cypher, age, iso_gql, sql_pgq, duck_pgq");
+    println!(
+        "supported dialects: {}",
+        voyager_ogm::SUPPORTED_QUERY_DIALECTS.join(", ")
+    );
     println!(
         "query spec: v{} revision {}",
         voyager_ogm::spec::SPEC_VERSION,
@@ -807,13 +921,17 @@ fn apply_credentials(
         if !current_password.is_empty() {
             return Err(Failure::check(format!(
                 "{command}: a password needs a username; put the username in the URI or pass --username"
-            )));
+            ))
+            .with_error_code(voyager_ogm::ErrorCode::MissingCredentials)
+            .with_context("command", Value::String(command.to_string())));
         }
         return match parsed.protocol {
             // PostgreSQL has no anonymous login: the startup message must name a role.
             DatabaseProtocol::Postgres => Err(Failure::check(format!(
                 "{command}: PostgreSQL requires a username; put it in the URI (for example postgresql://user@host:5432/database) or pass --username"
-            ))),
+            ))
+            .with_error_code(voyager_ogm::ErrorCode::MissingCredentials)
+            .with_context("command", Value::String(command.to_string()))),
             // Bolt sends the `none` authentication scheme and Redis skips AUTH, which is
             // what servers without authentication expect.
             _ => {
@@ -899,9 +1017,9 @@ async fn probe_bolt(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     config.database = parsed.database.clone();
     config.tls = parsed.tls;
 
-    let mut connection = BoltConnection::connect(&config)
-        .await
-        .map_err(|error| Failure::check(format!("doctor: {error}")))?;
+    let mut connection = BoltConnection::connect(&config).await.map_err(|error| {
+        Failure::check(format!("doctor: {error}")).with_error_code(error.code())
+    })?;
     let protocol_version = connection.version();
     let tls = tls_label(connection.is_tls());
     let server_version = connection.server_agent().map(str::to_string);
@@ -929,9 +1047,9 @@ fn postgres_probe_dialect(parsed: &ParsedUri) -> &'static str {
 async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     use voyager_drivers::{AsyncConnection, PostgresConnection};
 
-    let mut connection = PostgresConnection::connect(parsed)
-        .await
-        .map_err(|error| Failure::check(format!("doctor: {error}")))?;
+    let mut connection = PostgresConnection::connect(parsed).await.map_err(|error| {
+        Failure::check(format!("doctor: {error}")).with_error_code(error.code())
+    })?;
     let server_version = connection
         .server_parameters()
         .get("server_version")
@@ -973,9 +1091,9 @@ async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
 async fn probe_redis(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     use voyager_drivers::{AsyncConnection, RedisConnection};
 
-    let mut connection = RedisConnection::connect(parsed)
-        .await
-        .map_err(|error| Failure::check(format!("doctor: {error}")))?;
+    let mut connection = RedisConnection::connect(parsed).await.map_err(|error| {
+        Failure::check(format!("doctor: {error}")).with_error_code(error.code())
+    })?;
     let resp_label = if connection.is_resp3() {
         "Redis/RESP3"
     } else {
@@ -1023,10 +1141,9 @@ async fn measure_ping(
     connection: &mut impl voyager_drivers::AsyncConnection,
 ) -> Result<Duration, Failure> {
     let started = std::time::Instant::now();
-    connection
-        .ping()
-        .await
-        .map_err(|error| Failure::check(format!("doctor: ping failed: {error}")))?;
+    connection.ping().await.map_err(|error| {
+        Failure::check(format!("doctor: ping failed: {error}")).with_error_code(error.code())
+    })?;
     Ok(started.elapsed())
 }
 
@@ -1058,13 +1175,17 @@ fn format_latency(latency: Duration) -> String {
 fn read_input(input: &str) -> Result<String, Failure> {
     if input == "-" {
         let mut text = String::new();
-        io::stdin()
-            .read_to_string(&mut text)
-            .map_err(|error| Failure::io(format!("error: cannot read stdin: {error}")))?;
+        io::stdin().read_to_string(&mut text).map_err(|error| {
+            Failure::io(format!("cannot read stdin: {error}"))
+                .with_text_message(format!("error: cannot read stdin: {error}"))
+        })?;
         Ok(text)
     } else {
-        fs::read_to_string(input)
-            .map_err(|error| Failure::io(format!("error: cannot read '{input}': {error}")))
+        fs::read_to_string(input).map_err(|error| {
+            Failure::io(format!("cannot read '{input}': {error}"))
+                .with_text_message(format!("error: cannot read '{input}': {error}"))
+                .with_error_code(voyager_ogm::ErrorCode::InvalidPath)
+        })
     }
 }
 
@@ -1077,7 +1198,8 @@ struct ParsedSpecInput {
 
 fn parse_spec_input(text: &str) -> Result<ParsedSpecInput, Failure> {
     let value: Value = serde_json::from_str(text).map_err(|error| {
-        Failure::invalid_message(format!("<root>: invalid JSON: {error} (INVALID_SPEC)"))
+        Failure::invalid_message(format!("<root>: invalid JSON: {error}"))
+            .with_text_message(format!("<root>: invalid JSON: {error} (INVALID_SPEC)"))
     })?;
     if let Value::Object(map) = &value {
         if map.contains_key("spec_version") {
@@ -1333,5 +1455,203 @@ mod tests {
             let parsed = ParsedUri::parse(uri).expect("parse URI");
             assert_eq!(postgres_probe_dialect(&parsed), expected_dialect, "{uri}");
         }
+    }
+
+    #[test]
+    fn validate_spec_value_preserves_error_code_on_try_build_and_import_errors() {
+        let invalid_import = json!({
+            "spec_version": 1,
+            "bogus": true,
+            "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+            "projections": [["field", "p", "name", null]]
+        });
+        let failure = validate_spec_value(&invalid_import, false).expect_err("invalid spec");
+        assert_eq!(failure.code, EXIT_INVALID_SPEC);
+        assert_eq!(failure.error_code, voyager_ogm::ErrorCode::InvalidSpec);
+
+        // try_build() failure (InvalidClause) preserves error.code() instead of defaulting to InvalidSpec.
+        let mut builder = voyager_ogm::builder::QueryBuilder::new();
+        builder.match_node(Some("p"), vec!["Person".to_string()]);
+        let name_prop = builder.prop("p", "name");
+        builder.with_clause(
+            false,
+            vec![voyager_ogm::ast::ProjectionItem {
+                expression: name_prop,
+                alias: None,
+                aggregation: None,
+            }],
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let p_ident = builder.ident("p");
+        builder.select_expr(p_ident, None::<String>);
+        let clause_failure = validate_builder(builder).expect_err("try_build failure");
+        assert_eq!(clause_failure.code, EXIT_INVALID_SPEC);
+        assert_eq!(
+            clause_failure.error_code,
+            voyager_ogm::ErrorCode::InvalidClause
+        );
+    }
+
+    #[cfg(any(feature = "bolt", feature = "postgres", feature = "redis"))]
+    #[tokio::test]
+    async fn doctor_measure_ping_preserves_driver_error_code() {
+        use voyager_drivers::{AsyncConnection, NetError, QueryResult};
+
+        struct FailingPingConn;
+
+        impl AsyncConnection for FailingPingConn {
+            fn execute<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 mut self,
+                _query: &'life1 str,
+                _params: &'life2 HashMap<String, voyager_drivers::ParamValue>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = voyager_drivers::Result<QueryResult>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { unreachable!("not called by measure_ping") })
+            }
+
+            fn ping<'life0, 'async_trait>(
+                &'life0 mut self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = voyager_drivers::Result<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Err(NetError::Timeout("simulated ping timeout".to_string())) })
+            }
+
+            fn reset<'life0, 'async_trait>(
+                &'life0 mut self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = voyager_drivers::Result<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn is_valid(&self) -> bool {
+                true
+            }
+
+            fn is_in_transaction(&self) -> bool {
+                false
+            }
+
+            fn close<'life0, 'async_trait>(
+                &'life0 mut self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = voyager_drivers::Result<()>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let mut conn = FailingPingConn;
+        let failure = measure_ping(&mut conn)
+            .await
+            .expect_err("measure_ping should propagate timeout code");
+        assert_eq!(failure.code, EXIT_CHECK);
+        assert_eq!(failure.error_code, voyager_ogm::ErrorCode::Timeout);
+        assert!(
+            failure.message.contains("doctor: ping failed:"),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[cfg(feature = "bolt")]
+    #[tokio::test]
+    async fn doctor_probe_bolt_preserves_protocol_error_code_offline() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Must stay well above the client's connect budget so the client's own
+        // timeout always fires first; otherwise a slow CI runner could see the
+        // fake server time out and report ConnectionFailed instead.
+        let server_timeout =
+            voyager_drivers::ConnectionConfig::default().connect_timeout + Duration::from_secs(20);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = tokio::time::timeout(server_timeout, listener.accept())
+                .await
+                .expect("fake bolt server timed out waiting for client connection")
+                .expect("accept client connection");
+            // Drain the 20-byte Bolt handshake before responding so Windows
+            // does not tear down the connection with a TCP RST.
+            let mut handshake = [0u8; 20];
+            tokio::time::timeout(server_timeout, socket.read_exact(&mut handshake))
+                .await
+                .expect("fake bolt server timed out reading 20-byte Bolt preamble")
+                .expect("read 20-byte Bolt preamble");
+            socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .await
+                .expect("write HTTP 400 response");
+            socket.flush().await.expect("flush HTTP 400 response");
+            let _ = tokio::time::timeout(server_timeout, done_rx)
+                .await
+                .expect("fake bolt server timed out waiting for client completion");
+        });
+
+        let parsed = ParsedUri::parse(&format!("bolt://127.0.0.1:{}", addr.port())).expect("uri");
+        let Err(failure) = probe_bolt(&parsed).await else {
+            let _ = done_tx.send(());
+            let _ = server.await;
+            panic!("bad bolt handshake must fail");
+        };
+        let _ = done_tx.send(());
+        server.await.expect("fake bolt server failed");
+        assert_eq!(failure.code, EXIT_CHECK);
+        assert_ne!(
+            failure.error_code,
+            voyager_ogm::ErrorCode::ConnectionFailed,
+            "should preserve non-default driver error code, got {:?}",
+            failure.error_code
+        );
+        assert!(
+            failure.message.starts_with("doctor: "),
+            "{}",
+            failure.message
+        );
     }
 }

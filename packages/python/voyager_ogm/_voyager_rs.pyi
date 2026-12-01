@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 QUERY_SPEC_VERSION: int
 QUERY_SPEC_REVISION: int
@@ -555,6 +555,8 @@ class NativeCircuitRouter:
     @staticmethod
     def is_semantic_error(error_msg: str) -> bool: ...
     @staticmethod
+    def semantic_error_code(error_msg: str) -> str | None: ...
+    @staticmethod
     def classify_error(error_msg: str) -> str: ...
 
 def generate_synthetic_stream(count: int) -> ArrowStream: ...
@@ -809,6 +811,24 @@ class VoyagerError(ValueError):
     """Voyager OGM exception carrying a structured error code."""
 
     code: str | None
+    severity: Literal["error"]
+    context: dict[str, Any]
+    docs_url: str | None
     path: str | None
     skipped: list[str]
-    def __init__(self, message: str, code: str | None = None) -> None: ...
+    @property
+    def cause_kind(self) -> Literal["user", "engine", "voyager", "transient"] | None: ...
+    def __init__(
+        self,
+        message: str = ...,
+        *args: Any,
+        code: str | None = None,
+        context: dict[str, Any] | None = None,
+        docs_url: str | None = None,
+        path: str | None = None,
+        skipped: list[str] | None = None,
+        **kwargs: Any,
+    ) -> None: ...
+
+class VoyagerTransactionError(VoyagerError, RuntimeError):
+    """Voyager OGM transaction lifecycle or fail-fast error."""

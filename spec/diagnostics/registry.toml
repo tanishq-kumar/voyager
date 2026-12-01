@@ -1,0 +1,622 @@
+# Voyager OGM Diagnostics Registry
+#
+# Single source of truth for all error and warning codes across Rust, Python,
+# and the Voyager CLI. Verified in CI by `just diagnostics-check`
+# (`scripts/check_diagnostics.py`).
+#
+# Rules:
+# - Codes are symbolic SCREAMING_SNAKE_CASE only (no numeric IDs).
+# - Cross-engine/core codes stay flat; engine-specific codes use an engine prefix.
+# - Never rename or remove an active code without deprecating it; never reuse
+#   a code listed in `meta.retired`.
+# - `raised_as` must be one of "exception", "report", "warning", or "reserved".
+
+[meta]
+version = 1
+retired = []
+
+# ============================================================================
+# Core & Query Compilation Errors (Rust ErrorCode)
+# ============================================================================
+
+[[diagnostic]]
+code = "UNSUPPORTED_DIALECT"
+severity = "error"
+area = "query"
+cause_kind = "engine"
+raised_as = "exception"
+summary = "The target dialect is unknown or does not support the requested operation."
+why = "Either an unrecognised dialect name was passed (context[\"reason\"] = \"unknown_dialect\"), or the chosen dialect has no emitter for the requested statement or DDL (context[\"reason\"] = \"unsupported_feature\"). Both share cause_kind = \"engine\" under this single error code."
+fix = "Use a supported dialect name (cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq) or switch to a dialect that supports the operation."
+engines = ["all"]
+example = """
+# Pass a supported dialect name instead of an unknown dialect (e.g. "mongodb"):
+compiled = query.compile(dialect="cypher")
+"""
+
+[[diagnostic]]
+code = "UNSUPPORTED_FEATURE"
+severity = "error"
+area = "query"
+cause_kind = "engine"
+raised_as = "exception"
+summary = "The target dialect does not support a query construct or function used in this query."
+why = "The AST contains a feature (such as an EXISTS subquery on FalkorDB or a Cypher graph-introspection function on SQL/PGQ) that cannot be represented in the target dialect."
+fix = "Rewrite the query using portable constructs supported by the target dialect, or compile for a dialect that implements the feature."
+engines = ["all"]
+example = """
+# Replace unbounded hops on SQL/PGQ with an explicit upper bound:
+q.to(Knows).hops(1, 3)
+"""
+
+[[diagnostic]]
+code = "UNKNOWN_NODE_LABEL"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A node label referenced by the query or operation is not registered in the schema."
+why = "Schema validation checked the label against the active SchemaRegistry (reported in ConformanceReport) or a database driver reported a missing label/relation/entity."
+fix = "Register the node model with SchemaRegistry before validating, or fix the typo in the label name."
+engines = ["all"]
+example = """
+Person.register_schema(SchemaRegistry.global_registry())
+"""
+
+[[diagnostic]]
+code = "UNKNOWN_RELATIONSHIP_TYPE"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "report"
+summary = "A relationship type referenced by the query or operation is not registered in the schema."
+why = "Schema validation checked the relationship type against the active SchemaRegistry and found no matching edge definition."
+fix = "Register the relationship model with SchemaRegistry before validating, or fix the typo in the relationship type."
+engines = ["all"]
+example = """
+Knows.register_schema(SchemaRegistry.global_registry())
+"""
+
+[[diagnostic]]
+code = "PROPERTY_TYPE_MISMATCH"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A property value or expression does not match the declared schema type."
+why = "The value supplied for a node or relationship property is incompatible with the declared field type (reported in ConformanceReport), or a database driver reported a type/constraint violation."
+fix = "Convert the value to the expected Python/schema type or update the model field annotation."
+engines = ["all"]
+example = """
+# Ensure `age: int` receives an integer rather than a string:
+Person(name="Ada", age=36)
+"""
+
+[[diagnostic]]
+code = "UNDECLARED_PROPERTY"
+severity = "warning"
+area = "schema"
+cause_kind = "user"
+raised_as = "report"
+rust = true
+summary = "A query or mutation references a property that is not declared in the schema."
+why = "Schema conformance checking warned about a property name that is absent from the registered node or relationship model."
+fix = "Declare the property on the model class or correct the property name in the query."
+engines = ["all"]
+example = """
+class Person(Node):
+    name: str
+    email: str | None = None
+"""
+
+[[diagnostic]]
+code = "INCOMPATIBLE_ENDPOINTS"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+summary = "Source or target node labels are incompatible with the relationship's schema definition."
+why = "A traversal or relationship creation connects node labels that do not match the relationship's declared endpoints (reported in ConformanceReport), or a database driver reported a foreign-key endpoint violation."
+fix = "Verify the traversal direction and node labels against the relationship's declared source and target models."
+engines = ["all"]
+example = """
+# Direction must match Knows(source_node=Person, target_node=Person):
+Query.match(p).to(Knows).node(f)
+"""
+
+[[diagnostic]]
+code = "UNSUPPORTED_TOPOLOGY_VERSION"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "report"
+summary = "The graph topology schema document uses an unsupported format version."
+why = "The serialized topology JSON specifies a schema version that this version of Voyager OGM cannot parse."
+fix = "Regenerate the topology document with a compatible Voyager OGM version or upgrade Voyager OGM."
+engines = ["all"]
+example = """
+topology = extract_topology_from_query("MATCH (p:Person) RETURN p")
+"""
+
+[[diagnostic]]
+code = "INVALID_CLAUSE"
+severity = "error"
+area = "query"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A query clause has invalid syntax, ordering, or variable scoping."
+why = "The fluent builder or AST validator detected an invalid clause sequence (such as adding MATCH after WITH), an unbound variable, or an invalid identifier."
+fix = "Check clause ordering and ensure every referenced variable is bound in scope before it is used."
+engines = ["all"]
+example = """
+# Bind variables in MATCH before projecting with RETURN:
+Query().match(p).return_(p.name)
+"""
+
+[[diagnostic]]
+code = "INVALID_SPEC"
+severity = "error"
+area = "spec"
+cause_kind = "user"
+raised_as = "exception"
+summary = "The Query Spec v1 JSON document failed structural or semantic validation."
+why = "A required field is missing, a field has the wrong type, or the spec_version / spec_revision is unsupported. Inspect the error's `.path` JSON Pointer for the exact location."
+fix = "Fix the JSON document at the reported JSON Pointer according to `spec/query_spec.v1.schema.json`."
+engines = ["all"]
+example = """
+compile_query_from_spec({"spec_version": 1, "projections": []}, dialect="cypher")
+"""
+
+[[diagnostic]]
+code = "INVALID_NODE_HANDLE"
+severity = "error"
+area = "query"
+cause_kind = "voyager"
+raised_as = "exception"
+summary = "An internal AST node handle index is out of bounds in the arena."
+why = "A handle did not correspond to an allocated node in the current QueryAstArena, indicating a bug or mismatched arena."
+fix = "Avoid mixing handles across separate QueryBuilder instances; if encountered via public APIs, report a Voyager OGM bug."
+engines = ["all"]
+example = """
+# Build all expressions and clauses against the same Query instance.
+"""
+
+[[diagnostic]]
+code = "MISSING_FIELD"
+severity = "error"
+area = "query"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A required AST field, clause operand, or query parameter is missing."
+why = "A query or mutation omitted a mandatory argument required to compile or execute the statement."
+fix = "Provide the missing field or parameter named in the error message."
+engines = ["all"]
+example = """
+# Supply all parameters referenced by the query:
+session.execute(query, parameters={"name": "Ada"})
+"""
+
+[[diagnostic]]
+code = "AST_INVARIANT_VIOLATION"
+severity = "error"
+area = "query"
+cause_kind = "voyager"
+raised_as = "exception"
+summary = "An internal AST structural invariant was violated during query construction or transformation."
+why = "The AST arena reached a state that should be unreachable through valid builder operations."
+fix = "Report the minimal reproducing query as a Voyager OGM issue."
+engines = ["all"]
+example = """
+# Simplify the failing Query call chain and include `query.to_spec()` in a bug report.
+"""
+
+[[diagnostic]]
+code = "EMISSION_ERROR"
+severity = "error"
+area = "query"
+cause_kind = "voyager"
+raised_as = "exception"
+summary = "Query emission failed while translating the AST into the target dialect."
+why = "The dialect emitter encountered an expression or clause combination it could not render into valid target syntax."
+fix = "Check the error detail for the offending construct; rewrite the expression or report a Voyager OGM emitter bug."
+engines = ["all"]
+example = """
+compiled = query.compile(dialect="cypher")
+"""
+
+[[diagnostic]]
+code = "CLAIMED_SIZE_EXCEEDS_BUFFER"
+severity = "error"
+area = "driver"
+cause_kind = "engine"
+raised_as = "exception"
+summary = "A decoded wire element claimed a length larger than the available frame buffer."
+why = "The server sent a truncated or malformed wire frame, triggering Voyager's allocation-bomb guard."
+fix = "Verify server health, protocol compatibility, and network integrity; do not bypass frame-size limits."
+engines = ["neo4j", "memgraph"]
+example = """
+# Inspect server logs for truncated Bolt wire frames.
+"""
+
+[[diagnostic]]
+code = "MISSING_COORDINATES"
+severity = "error"
+area = "value"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A spatial Point is missing required coordinate components."
+why = "Constructing or decoding a Point requires either Cartesian `(x, y)` or geographic `(longitude, latitude)` coordinates."
+fix = "Provide both x and y (or longitude and latitude) as finite numbers when creating a Point."
+engines = ["all"]
+example = """
+from voyager_ogm import Point
+p = Point(x=1.0, y=2.0, srid=7203)
+"""
+
+# ============================================================================
+# Native Driver, Transport & Runtime Errors (Rust ErrorCode)
+# ============================================================================
+
+[[diagnostic]]
+code = "CONNECTION_FAILED"
+severity = "error"
+area = "driver"
+cause_kind = "transient"
+raised_as = "exception"
+summary = "Failed to establish a network connection to the database host."
+why = "The target host/port was unreachable, refused the connection, or failed DNS resolution."
+fix = "Verify the database is running, the URI host and port are correct, and firewall/network rules permit the connection."
+engines = ["neo4j", "memgraph", "falkordb", "age", "postgres", "redis", "valkey"]
+example = """
+Session("bolt://neo4j:password@127.0.0.1:7687")
+"""
+
+[[diagnostic]]
+code = "AUTHENTICATION_FAILED"
+severity = "error"
+area = "driver"
+cause_kind = "user"
+raised_as = "exception"
+summary = "The database rejected the supplied authentication credentials."
+why = "The username, password, bearer token, or auth realm was invalid or lacked login privileges."
+fix = "Verify the credentials in the URI or environment variables and confirm the account is enabled on the database."
+engines = ["neo4j", "memgraph", "falkordb", "age", "postgres", "redis", "valkey"]
+example = """
+# Pass valid credentials or omit auth on servers with authentication disabled:
+Session("bolt://neo4j:secret@127.0.0.1:7687")
+"""
+
+[[diagnostic]]
+code = "POOL_EXHAUSTED"
+severity = "error"
+area = "driver"
+cause_kind = "transient"
+raised_as = "exception"
+summary = "The connection pool had no idle connections available before the acquire timeout elapsed."
+why = "All pooled connections are currently in use by active queries, transactions, or unclosed result streams."
+fix = "Close active streams/transactions promptly (use `with` / `async with`), or increase `pool_size` / acquire timeout."
+engines = ["neo4j", "memgraph", "falkordb", "age", "postgres", "redis", "valkey"]
+example = """
+with session.stream(query) as stream:
+    for row in stream.iter_rows():
+        ...
+"""
+
+[[diagnostic]]
+code = "TIMEOUT"
+severity = "error"
+area = "driver"
+cause_kind = "transient"
+raised_as = "exception"
+summary = "A network socket or database operation timed out."
+why = "The server did not respond within the configured connect, read, or query timeout."
+fix = "Check database load and query execution plans, or raise the configured timeout for long-running queries."
+engines = ["neo4j", "memgraph", "falkordb", "age", "postgres", "redis", "valkey"]
+example = """
+# Inspect slow queries with EXPLAIN/PROFILE before raising timeouts.
+"""
+
+[[diagnostic]]
+code = "PROTOCOL_ERROR"
+severity = "error"
+area = "driver"
+cause_kind = "engine"
+raised_as = "exception"
+summary = "A wire protocol framing, handshake, or serialization error occurred."
+why = "The database returned an unexpected wire message or incompatible protocol version (Bolt, PostgreSQL, or RESP)."
+fix = "Confirm the URI scheme matches the server protocol and that the server version is supported."
+engines = ["neo4j", "memgraph", "falkordb", "age", "postgres", "redis", "valkey"]
+example = """
+# Use bolt:// for Neo4j/Memgraph, postgresql:// for PG/AGE, and falkordb:// for FalkorDB.
+"""
+
+[[diagnostic]]
+code = "TLS_ERROR"
+severity = "error"
+area = "driver"
+cause_kind = "user"
+raised_as = "exception"
+summary = "TLS negotiation or certificate verification failed."
+why = "The server does not support TLS on that port, the local CA/client certificate configuration is invalid, the server presented an untrusted/expired certificate, or the URI TLS scheme does not match."
+fix = "Use a matching scheme (`+s` for CA-verified TLS, `+ssc` for self-signed certificates, or plain scheme for local non-TLS) and configure valid CA/client certificate paths."
+engines = ["neo4j", "memgraph", "falkordb", "age", "postgres", "redis", "valkey"]
+example = """
+# For self-signed local TLS certificates:
+Session("bolt+ssc://127.0.0.1:7687")
+"""
+
+[[diagnostic]]
+code = "CLOSED"
+severity = "error"
+area = "driver"
+cause_kind = "transient"
+raised_as = "exception"
+summary = "The database connection, stream, or pool was closed during an operation."
+why = "The client closed the session/pool or the server terminated the TCP connection mid-operation."
+fix = "Ensure operations do not run after `session.close()`, and retry transient server-side disconnects."
+engines = ["neo4j", "memgraph", "falkordb", "age", "postgres", "redis", "valkey"]
+example = """
+with Session(uri) as session:
+    rows = session.execute(query).all()
+"""
+
+[[diagnostic]]
+code = "INVALID_URI"
+severity = "error"
+area = "driver"
+cause_kind = "user"
+raised_as = "exception"
+summary = "The database connection URI is malformed or uses an unrecognised scheme."
+why = "The URI failed parsing, omitted a required host, or contained invalid query parameters."
+fix = "Provide a valid URI such as `bolt://host:7687`, `postgresql://user:pass@host:5432/db`, `falkordb://host:6379/graph`, or `duckdb://:memory:`."
+engines = ["all"]
+example = """
+Session("postgresql://postgres:postgres@127.0.0.1:5432/voyager")
+"""
+
+[[diagnostic]]
+code = "MISSING_CREDENTIALS"
+severity = "error"
+area = "driver"
+cause_kind = "user"
+raised_as = "exception"
+summary = "Required connection credentials or environment variable could not be resolved."
+why = "A `--password-env` environment variable was unset, a password was supplied without a username, or a PostgreSQL URI omitted a required role/username."
+fix = "Export the named `--password-env` variable, include a username in the URI or pass `--username`, and supply both username and password when authenticating."
+engines = ["all"]
+example = """
+# Supply a username (and password when required) via URI or CLI flags:
+Session("bolt://neo4j:password@127.0.0.1:7687")
+"""
+
+[[diagnostic]]
+code = "EXECUTION_ERROR"
+severity = "error"
+area = "driver"
+cause_kind = "engine"
+raised_as = "exception"
+summary = "The database engine reported an error while executing the statement."
+why = "The server rejected the query or command due to a syntax error, runtime error, or engine constraint."
+fix = "Read the database error message and inspect the compiled statement and parameters."
+engines = ["all"]
+example = """
+compiled = query.compile(dialect="cypher")
+print(compiled.statement, compiled.parameters)
+"""
+
+[[diagnostic]]
+code = "ARROW_ERROR"
+severity = "error"
+area = "value"
+cause_kind = "voyager"
+raised_as = "exception"
+summary = "An Apache Arrow conversion, schema reconciliation, or IPC operation failed."
+why = "Building or exporting a RecordBatch failed due to incompatible column types, schema drift across chunks, or Arrow IPC errors."
+fix = "Ensure streamed result chunks have consistent column types, or report a Voyager OGM Arrow conversion bug."
+engines = ["all"]
+example = """
+table = session.execute_to_arrow(query)
+"""
+
+[[diagnostic]]
+code = "TRANSACTION_ERROR"
+severity = "error"
+area = "tx"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A transaction lifecycle, savepoint, commit, or rollback operation failed."
+why = "An operation was attempted on an already committed, rolled-back, or failed transaction, or while a transaction stream was still open."
+fix = "Use `with session.transaction() as tx:` and close any open transaction streams before running another statement or committing."
+engines = ["all"]
+example = """
+with session.transaction() as tx:
+    tx.execute(query)
+"""
+
+[[diagnostic]]
+code = "SCHEMA_ERROR"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A schema validation, DDL execution, or constraint operation failed."
+why = "A schema registry operation failed, or the target database rejected one or more DDL constraints (such as Enterprise-only constraints on Neo4j Community)."
+fix = "Inspect the error message (and `.skipped` on Neo4j Community constraint errors) and adjust the schema definitions or target edition."
+engines = ["all"]
+example = """
+SchemaManager.apply_schema(session, Person)
+"""
+
+[[diagnostic]]
+code = "IO_ERROR"
+severity = "error"
+area = "driver"
+cause_kind = "transient"
+raised_as = "exception"
+summary = "An underlying operating system or network socket I/O error occurred."
+why = "Reading from or writing to a network socket or stream failed at the OS level."
+fix = "Check network connectivity, server health, and stream state before retrying."
+engines = ["all"]
+example = """
+# Retry transient socket or stream I/O errors after verifying host reachability.
+"""
+
+[[diagnostic]]
+code = "INVALID_PATH"
+severity = "error"
+area = "cli"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A local input file path does not exist or cannot be read."
+why = "The specified file path is missing, points to a directory, or lacks read permissions."
+fix = "Verify the file path exists, is a readable regular file, or pass `-` to read from stdin."
+engines = ["all"]
+example = """
+# Pass an existing Query Spec JSON file or `-` for stdin:
+# voyager compile spec.json --dialect cypher
+"""
+
+[[diagnostic]]
+code = "INTERNAL_ERROR"
+severity = "error"
+area = "driver"
+cause_kind = "voyager"
+raised_as = "reserved"
+summary = "An unexpected internal runtime error occurred in Voyager OGM."
+why = "Reserved for internal invariant or runtime failures outside normal user or database error paths."
+fix = "Report the full traceback and minimal reproduction as a Voyager OGM issue."
+engines = ["all"]
+example = """
+# Capture the traceback and `voyager_ogm.version()` for bug reports.
+"""
+
+# ============================================================================
+# Python Schema & Bridge Exception Codes
+# ============================================================================
+
+[[diagnostic]]
+code = "SCHEMA_VALIDATION_ERROR"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+rust = false
+summary = "A graph entity or query topology failed Python schema validation."
+why = "The entity instance or query conformance check violated the declared model schema."
+fix = "Inspect the validation message for the offending label, relationship, or property and update the entity or query."
+engines = ["all"]
+example = """
+report = validate_query("MATCH (p:Person) RETURN p.name", registry)
+report.raise_if_invalid()
+"""
+
+[[diagnostic]]
+code = "FIELD_CONSTRAINT_ERROR"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+rust = false
+summary = "A model field value violated a declared Field(...) constraint."
+why = "The assigned value failed a constraint check (`pattern`, `ge`, `gt`, `le`, `lt`, `min_length`, `max_length`, or `choices`)."
+fix = "Supply a value that satisfies the constraint declared on the model field."
+engines = ["all"]
+example = """
+class Person(Node):
+    age: int = Field(ge=0)
+"""
+
+[[diagnostic]]
+code = "DUCKDB_MULTISTATEMENT_PARAMS"
+severity = "error"
+area = "bridge"
+cause_kind = "engine"
+raised_as = "exception"
+rust = false
+summary = "DuckDB cannot bind parameters outside the last statement of a multi-statement query."
+why = "DuckDB only supports prepared parameters in the final statement of a multi-statement query string."
+fix = "Split the query into separate execute() calls, or move all bound parameters to the last statement."
+engines = ["duckdb"]
+example = """
+session.execute("CREATE TABLE t AS SELECT $v AS x", {"v": 1})
+rows = session.execute("SELECT * FROM t").all()
+"""
+
+# ============================================================================
+# Warnings
+# ============================================================================
+
+[[diagnostic]]
+code = "DUCKDB_UNION_POLARS_FALLBACK"
+severity = "warning"
+area = "value"
+cause_kind = "engine"
+raised_as = "warning"
+summary = "An Arrow UNION column was converted to a tagged struct because Polars cannot import Arrow union types."
+why = "DuckDB UNION columns export natively to Arrow, but Polars has no union data type and panics on import, so Voyager converts them to a struct with a `tag` field."
+fix = "Use `execute_to_arrow()` or `execute()` to preserve native UNION values, or silence this warning with `voyager_ogm.silence_warning('DUCKDB_UNION_POLARS_FALLBACK')`."
+engines = ["duckdb"]
+example = """
+import voyager_ogm
+voyager_ogm.silence_warning("DUCKDB_UNION_POLARS_FALLBACK")
+"""
+
+[[diagnostic]]
+code = "UNRESOLVED_TYPE_ANNOTATION"
+severity = "warning"
+area = "schema"
+cause_kind = "user"
+raised_as = "warning"
+summary = "A stringified model field type annotation could not be resolved and fell back to `Any`."
+why = "Under `from __future__ import annotations`, a forward reference or local type was not visible in the model's module globals or locals."
+fix = "Import or define the referenced type at module scope so Voyager can resolve the field type for schema validation and DDL."
+engines = ["all"]
+example = """
+# Move referenced types out of `if TYPE_CHECKING:` or define them at module level.
+"""
+
+[[diagnostic]]
+code = "UNIT_OF_WORK_IDENTITY_MAP_DISABLED"
+severity = "warning"
+area = "tx"
+cause_kind = "user"
+raised_as = "warning"
+summary = "`session.unit_of_work()` has no effect because the session identity map is disabled."
+why = "UnitOfWork tracks and rolls back entities stored in the session's identity map, which is off by default."
+fix = "Create the session with `enable_identity_map=True` before calling `session.unit_of_work()`."
+engines = ["all"]
+example = """
+session = Session(uri, enable_identity_map=True)
+with session.unit_of_work() as uow:
+    ...
+"""
+
+[[diagnostic]]
+code = "UNDIRECTED_TRAVERSAL"
+severity = "warning"
+area = "schema"
+cause_kind = "user"
+raised_as = "report"
+summary = "A directed relationship type was traversed without specifying a direction."
+why = "The relationship model is declared as directed, but the query pattern omitted `->` or `<-`."
+fix = "Specify an explicit traversal direction (`->` or `<-`) matching the relationship definition."
+engines = ["all"]
+example = """
+# Specify explicit direction (-> or <-) for directed relationships:
+Query.match(p).to(Knows).node(f).return_(p.name, f.name)
+"""
+
+[[diagnostic]]
+code = "RUNTIME_PARAM_KEY_COLLISION"
+severity = "warning"
+area = "query"
+cause_kind = "user"
+raised_as = "warning"
+summary = "Runtime parameter keys collided with compiled query parameters and overrode them."
+why = "Both the compiled query and the `parameters={...}` argument to `execute()` defined the same parameter key."
+fix = "Use distinct parameter names for runtime parameters so they do not shadow compiler-generated parameter bindings."
+engines = ["all"]
+example = """
+# Avoid reusing compiled parameter keys such as `p0` in runtime `parameters`.
+session.execute(query, parameters={"user_name": "Ada"})
+"""

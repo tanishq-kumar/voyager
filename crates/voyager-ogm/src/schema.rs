@@ -1113,6 +1113,32 @@ pub struct SchemaRegistry {
     next_order: AtomicU64,
 }
 
+/// Formats a [`LiteralValue`] in plain English for conformance diagnostics (no `Debug` output).
+fn format_literal_for_diagnostic(val: &LiteralValue) -> String {
+    match val {
+        LiteralValue::Null => "null".to_string(),
+        LiteralValue::Bool(b) => format!("boolean {b}"),
+        LiteralValue::Int64(i) => format!("integer {i}"),
+        LiteralValue::Float64(f) => format!("float {f}"),
+        LiteralValue::String(s) => format!(
+            "the string \"{}\"",
+            s.replace('\\', "\\\\").replace('"', "\\\"")
+        ),
+        LiteralValue::ParameterRef(p) => format!("parameter {p}"),
+        LiteralValue::List(_) => format!("list {val}"),
+        LiteralValue::Map(_) => format!("map {val}"),
+    }
+}
+
+/// Formats a list of labels in plain English for conformance diagnostics (no `Debug` brackets).
+fn format_label_list(labels: &[String], empty: &str) -> String {
+    if labels.is_empty() {
+        empty.to_string()
+    } else {
+        labels.join(", ")
+    }
+}
+
 impl SchemaRegistry {
     /// Constructs a new, empty schema registry.
     pub fn new() -> Self {
@@ -2203,10 +2229,10 @@ impl SchemaRegistry {
                                     severity: DiagnosticSeverity::Error,
                                     code: "PROPERTY_TYPE_MISMATCH".to_string(),
                                     message: format!(
-                                        "Property '{}.{prop_name}' expects type {}, but received value {:?}",
+                                        "Property '{}.{prop_name}' expects type {}, but received {}",
                                         ns.primary_label(),
                                         field_desc.field_type,
-                                        lit_val
+                                        format_literal_for_diagnostic(lit_val)
                                     ),
                                     entity_id: Some(node.id.clone()),
                                     suggestion: None,
@@ -2227,8 +2253,8 @@ impl SchemaRegistry {
                             severity: DiagnosticSeverity::Warning,
                             code: "UNDECLARED_PROPERTY".to_string(),
                             message: format!(
-                                "Property '{prop_name}' is not declared on node entity with label(s) {:?}",
-                                node.labels
+                                "Property '{prop_name}' is not declared on node entity with label(s) {}",
+                                format_label_list(&node.labels, "(none)")
                             ),
                             entity_id: Some(node.id.clone()),
                             suggestion,
@@ -2268,8 +2294,11 @@ impl SchemaRegistry {
                             severity: DiagnosticSeverity::Error,
                             code: "INCOMPATIBLE_ENDPOINTS".to_string(),
                             message: format!(
-                                "Relationship '{rel_type}' cannot connect source label(s) {:?} to target label(s) {:?}. Allowed source(s): {:?}, target(s): {:?}",
-                                src_labels, tgt_labels, rs.source_labels, rs.target_labels
+                                "Relationship '{rel_type}' cannot connect source label(s) {} to target label(s) {}. Allowed source(s): {}, target(s): {}",
+                                format_label_list(src_labels, "(none)"),
+                                format_label_list(tgt_labels, "(none)"),
+                                format_label_list(&rs.source_labels, "(any)"),
+                                format_label_list(&rs.target_labels, "(any)")
                             ),
                             entity_id: Some(edge.id.clone()),
                             suggestion: None,
@@ -2297,8 +2326,9 @@ impl SchemaRegistry {
                                     severity: DiagnosticSeverity::Error,
                                     code: "PROPERTY_TYPE_MISMATCH".to_string(),
                                     message: format!(
-                                        "Relationship property '{rel_type}.{prop_name}' expects type {}, but received {:?}",
-                                        field_desc.field_type, lit_val
+                                        "Relationship property '{rel_type}.{prop_name}' expects type {}, but received {}",
+                                        field_desc.field_type,
+                                        format_literal_for_diagnostic(lit_val)
                                     ),
                                     entity_id: Some(edge.id.clone()),
                                     suggestion: None,

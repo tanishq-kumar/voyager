@@ -15,6 +15,7 @@ from typing import Any, Literal, overload
 from voyager_ogm.bridges.base import (
     AsyncDatabaseBridge,
     DatabaseBridge,
+    _VoyagerInputValueError,
     mask_uri_password,
     validate_graph_name,
 )
@@ -209,7 +210,7 @@ def create_bridge(
                 if is_async
                 else MockBridge(graph_name=graph_name)
             )
-        raise ValueError(
+        raise _VoyagerInputValueError(
             "No database driver, connection, or URI provided. "
             "Provide a valid driver instance, connection URI, or pass fallback='mock' (or use a 'mock://' URI) for offline testing."
         )
@@ -295,7 +296,7 @@ def create_bridge(
         if "://" not in driver_or_connection:
             if fallback == "mock":
                 return AsyncMockBridge() if is_async else MockBridge()
-            raise ValueError(
+            raise _VoyagerInputValueError(
                 f"Invalid connection URI: '{mask_uri_password(driver_or_connection)}'. Expected a valid URI scheme (e.g. 'bolt://', 'duckdb://', 'postgresql://', 'falkordb://', or 'mock://')."
             )
 
@@ -325,6 +326,7 @@ def create_bridge(
 
             parsed_bolt = urlsplit(driver_or_connection)
             bolt_scheme = parsed_bolt.scheme.lower()
+            bolt_engine = "memgraph" if bolt_scheme.startswith("memgraph") else "neo4j"
             if bolt_scheme.startswith("memgraph"):
                 # neo4j driver rejects memgraph* schemes; Memgraph speaks direct Bolt.
                 bolt_scheme = bolt_scheme.replace("memgraph", "bolt", 1)
@@ -369,10 +371,10 @@ def create_bridge(
 
             if is_async and hasattr(neo4j, "AsyncGraphDatabase"):
                 async_drv = neo4j.AsyncGraphDatabase.driver(bolt_clean_uri, **bolt_kwargs)
-                return AsyncNeo4jBoltBridge(async_drv)
+                return AsyncNeo4jBoltBridge(async_drv, engine=bolt_engine)
             elif hasattr(neo4j, "GraphDatabase"):
                 sync_drv = neo4j.GraphDatabase.driver(bolt_clean_uri, **bolt_kwargs)
-                return Neo4jBoltBridge(sync_drv)
+                return Neo4jBoltBridge(sync_drv, engine=bolt_engine)
             else:
                 if fallback == "mock":
                     return AsyncMockBridge() if is_async else MockBridge()
@@ -575,7 +577,7 @@ def create_bridge(
         else:
             if fallback == "mock":
                 return AsyncMockBridge() if is_async else MockBridge()
-            raise ValueError(
+            raise _VoyagerInputValueError(
                 f"No bridge available for URI '{mask_uri_password(driver_or_connection)}' (unrecognized scheme: '{scheme}'). "
                 f"Tried adapters: bolt, duckdb, postgres, falkordb, relate. "
                 f"Install required driver or check the URI, or pass fallback='mock' (or use a 'mock://' URI) for offline testing."
