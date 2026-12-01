@@ -1558,7 +1558,11 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        const SERVER_TIMEOUT: Duration = Duration::from_secs(5);
+        // Must stay well above the client's connect budget so the client's own
+        // timeout always fires first; otherwise a slow CI runner could see the
+        // fake server time out and report ConnectionFailed instead.
+        let server_timeout =
+            voyager_drivers::ConnectionConfig::default().connect_timeout + Duration::from_secs(20);
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -1566,14 +1570,14 @@ mod tests {
         let addr = listener.local_addr().expect("local addr");
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = tokio::time::timeout(SERVER_TIMEOUT, listener.accept())
+            let (mut socket, _) = tokio::time::timeout(server_timeout, listener.accept())
                 .await
                 .expect("fake bolt server timed out waiting for client connection")
                 .expect("accept client connection");
             // Drain the 20-byte Bolt handshake before responding so Windows
             // does not tear down the connection with a TCP RST.
             let mut handshake = [0u8; 20];
-            tokio::time::timeout(SERVER_TIMEOUT, socket.read_exact(&mut handshake))
+            tokio::time::timeout(server_timeout, socket.read_exact(&mut handshake))
                 .await
                 .expect("fake bolt server timed out reading 20-byte Bolt preamble")
                 .expect("read 20-byte Bolt preamble");
@@ -1582,7 +1586,7 @@ mod tests {
                 .await
                 .expect("write HTTP 400 response");
             socket.flush().await.expect("flush HTTP 400 response");
-            let _ = tokio::time::timeout(SERVER_TIMEOUT, done_rx)
+            let _ = tokio::time::timeout(server_timeout, done_rx)
                 .await
                 .expect("fake bolt server timed out waiting for client completion");
         });

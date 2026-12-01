@@ -312,10 +312,37 @@ fn doctor_connection_failure_exits_three() {
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let server = std::thread::spawn(move || {
         use std::io::Read;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
-        let timeout = Duration::from_secs(5);
-        let (mut stream, _) = listener.accept().expect("accept client connection");
+        // Must stay well above the client's connect budget so the client's own
+        // timeout always fires first; otherwise a slow CI runner could see the
+        // fake server time out and report ConnectionFailed instead.
+        let timeout =
+            voyager_drivers::ConnectionConfig::default().connect_timeout + Duration::from_secs(20);
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let deadline = Instant::now() + timeout;
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        panic!("fake bolt server timed out waiting for client connection");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("accept client connection: {err}"),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .expect("set accepted stream blocking");
         stream
             .set_read_timeout(Some(timeout))
             .expect("set server read timeout");
