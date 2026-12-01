@@ -249,9 +249,10 @@ impl ParsedUri {
 
         // Override the target database if ?database= is present. For Redis/FalkorDB,
         // ?graph= selects the graph database and therefore also sets `database`.
-        // For PostgreSQL/AGE, ?graph= / ?graph_name= name an Apache AGE graph inside
-        // the connected catalog; they must not replace the database sent in the
-        // startup message. They stay available in `params` for AGE initialization.
+        // For PostgreSQL/AGE, ?graph= / ?graph_name= name a graph inside the connected
+        // catalog (either a SQL/PGQ property graph or an Apache AGE graph); they must
+        // not replace the database sent in the startup message. They stay available in
+        // `params` for introspection and graph selection.
         if let Some(db_param) = params.get("database")
             && !db_param.is_empty()
         {
@@ -295,6 +296,25 @@ impl ParsedUri {
             }
             None => self.host.clone(),
         }
+    }
+
+    /// Whether this PostgreSQL URI explicitly targets Apache AGE: an `age://`, `age+s://`,
+    /// or `age+ssc://` scheme (optionally behind a `voyager:`-style prefix), `?age`, or
+    /// `?dialect=age`.
+    ///
+    /// PostgreSQL URIs carrying `?graph=` or `?graph_name=` without an explicit AGE
+    /// indicator return `false` so SQL/PGQ property-graph URIs do not trigger `LOAD 'age'`.
+    pub fn uses_age(&self) -> bool {
+        if self.protocol != DatabaseProtocol::Postgres {
+            return false;
+        }
+        let scheme = self.raw.trim().split("://").next().unwrap_or_default();
+        let scheme = scheme.rsplit(':').next().unwrap_or(scheme);
+        scheme.eq_ignore_ascii_case("age")
+            || scheme.eq_ignore_ascii_case("age+s")
+            || scheme.eq_ignore_ascii_case("age+ssc")
+            || self.params.contains_key("age")
+            || self.params.get("dialect").map(String::as_str) == Some("age")
     }
 }
 

@@ -687,7 +687,7 @@ pub async fn introspect(uri: &ParsedUri, options: &IntrospectOptions) -> Result<
             }
         }
         DatabaseProtocol::Postgres => {
-            if uses_age(uri) {
+            if uri.uses_age() {
                 return Err(unsupported(
                     "Apache AGE",
                     "AGE stores properties as untyped agtype and reports indexes only as \
@@ -717,13 +717,7 @@ pub async fn introspect(uri: &ParsedUri, options: &IntrospectOptions) -> Result<
 /// Whether a PostgreSQL URI explicitly targets Apache AGE: an `age://` scheme
 /// (optionally behind a `voyager:` style prefix), `?age` or `?dialect=age`.
 pub fn uses_age(uri: &ParsedUri) -> bool {
-    let scheme = uri.raw.trim().split("://").next().unwrap_or_default();
-    let scheme = scheme.rsplit(':').next().unwrap_or(scheme);
-    scheme.eq_ignore_ascii_case("age")
-        || scheme.eq_ignore_ascii_case("age+s")
-        || scheme.eq_ignore_ascii_case("age+ssc")
-        || uri.params.contains_key("age")
-        || uri.params.get("dialect").map(String::as_str) == Some("age")
+    uri.uses_age()
 }
 
 #[cfg(test)]
@@ -738,8 +732,15 @@ mod tests {
             ("age+ssc://postgres@localhost:5455/db", true),
             ("voyager:age://postgres@localhost:5455/db", true),
             ("voyager:age+s://postgres@localhost:5455/db", true),
+            ("postgresql://postgres@localhost:5456/db?age", true),
+            ("postgresql://postgres@localhost:5456/db?age=1", true),
             ("postgresql://postgres@localhost:5456/db?dialect=age", true),
             ("postgresql://postgres@localhost:5456/db?graph=g", false),
+            (
+                "postgresql://postgres@localhost:5456/db?graph_name=g",
+                false,
+            ),
+            ("postgresql://postgres@localhost:5456/db", false),
         ] {
             let parsed = ParsedUri::parse(raw).expect("parse");
             assert_eq!(uses_age(&parsed), expected, "{raw}");

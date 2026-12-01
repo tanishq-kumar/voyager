@@ -524,13 +524,7 @@ impl PostgresConnection {
         conn.handshake().await?;
 
         // If the caller, target protocol or parameters indicate Apache AGE, initialize AGE extension
-        if age
-            || uri.raw.starts_with("age:")
-            || uri.params.contains_key("graph")
-            || uri.params.contains_key("graph_name")
-            || uri.params.contains_key("age")
-            || uri.params.get("dialect").map(|s| s.as_str()) == Some("age")
-        {
+        if age || uri.uses_age() {
             conn.init_age().await?;
         }
 

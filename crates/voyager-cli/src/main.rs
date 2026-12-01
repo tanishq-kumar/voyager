@@ -921,6 +921,11 @@ async fn probe_bolt(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
 }
 
 #[cfg(feature = "postgres")]
+fn postgres_probe_dialect(parsed: &ParsedUri) -> &'static str {
+    if parsed.uses_age() { "age" } else { "sql_pgq" }
+}
+
+#[cfg(feature = "postgres")]
 async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     use voyager_drivers::{AsyncConnection, PostgresConnection};
 
@@ -934,12 +939,8 @@ async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     let tls = tls_label(connection.is_tls());
     let latency = measure_ping(&mut connection).await?;
 
-    let uses_age = parsed.raw.starts_with("age:")
-        || voyager_drivers::introspect::uses_age(parsed)
-        || parsed.params.contains_key("graph")
-        || parsed.params.contains_key("graph_name")
-        || parsed.params.contains_key("age")
-        || parsed.params.get("dialect").map(String::as_str) == Some("age");
+    let dialect = postgres_probe_dialect(parsed);
+    let uses_age = dialect == "age";
 
     // The connection is healthy either way: a server without SQL/PGQ is reported
     // as a warning, since a plain postgresql:// URI does not say SQL/PGQ is wanted.
@@ -963,7 +964,7 @@ async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
         protocol: format!("PostgreSQL wire{tls}"),
         server_version,
         latency,
-        dialect: if uses_age { "age" } else { "sql_pgq" },
+        dialect,
         warnings,
     })
 }
@@ -1291,5 +1292,46 @@ mod tests {
                 realm: None,
             }
         );
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn doctor_treats_graph_param_uri_as_sql_pgq() {
+        for (uri, expected_dialect) in [
+            (
+                "postgresql://postgres@192.0.2.1:5456/voyager_graph?graph=demo_streaming.demo_streaming",
+                "sql_pgq",
+            ),
+            (
+                "postgresql://postgres@192.0.2.1:5456/voyager_graph?graph_name=demo",
+                "sql_pgq",
+            ),
+            (
+                "postgresql://postgres@192.0.2.1:5456/voyager_graph",
+                "sql_pgq",
+            ),
+            ("age://postgres@192.0.2.1:5455/voyager_graph?graph=g", "age"),
+            (
+                "age+s://postgres@192.0.2.1:5455/voyager_graph?graph=g",
+                "age",
+            ),
+            ("age+ssc://postgres@192.0.2.1:5455/voyager_graph", "age"),
+            ("voyager:age://postgres@192.0.2.1:5455/voyager_graph", "age"),
+            (
+                "postgresql://postgres@192.0.2.1:5455/voyager_graph?age",
+                "age",
+            ),
+            (
+                "postgresql://postgres@192.0.2.1:5455/voyager_graph?age=1",
+                "age",
+            ),
+            (
+                "postgresql://postgres@192.0.2.1:5455/voyager_graph?dialect=age",
+                "age",
+            ),
+        ] {
+            let parsed = ParsedUri::parse(uri).expect("parse URI");
+            assert_eq!(postgres_probe_dialect(&parsed), expected_dialect, "{uri}");
+        }
     }
 }

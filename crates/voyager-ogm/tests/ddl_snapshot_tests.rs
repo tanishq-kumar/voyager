@@ -960,3 +960,122 @@ fn test_duckpgq_property_graph_ddl() {
     assert!(duck_ddl.contains("DESTINATION KEY (\"dst_uid\") REFERENCES \"user\" (\"uid\")"));
     assert!(duck_ddl.contains("LABEL \"FOLLOWS\""));
 }
+
+#[test]
+fn test_field_type_to_pgq_all_variants_and_list_parity() {
+    use voyager_ogm::emitters::ddl::field_type_to_pgq;
+    use voyager_ogm::schema::DdlDialect;
+
+    assert_eq!(field_type_to_pgq(&FieldType::String), "VARCHAR");
+    assert_eq!(field_type_to_pgq(&FieldType::Int64), "BIGINT");
+    assert_eq!(field_type_to_pgq(&FieldType::Float64), "DOUBLE PRECISION");
+    assert_eq!(field_type_to_pgq(&FieldType::Boolean), "BOOLEAN");
+    assert_eq!(
+        field_type_to_pgq(&FieldType::DateTime),
+        "TIMESTAMP WITH TIME ZONE"
+    );
+    assert_eq!(field_type_to_pgq(&FieldType::Date), "DATE");
+    assert_eq!(field_type_to_pgq(&FieldType::Duration), "INTERVAL");
+    assert_eq!(field_type_to_pgq(&FieldType::Map), "JSON");
+    assert_eq!(field_type_to_pgq(&FieldType::Any), "VARCHAR");
+
+    // Custom scalar/map variants and list aliases
+    assert_eq!(
+        field_type_to_pgq(&FieldType::Custom("STRING".to_string())),
+        "VARCHAR"
+    );
+    assert_eq!(
+        field_type_to_pgq(&FieldType::Custom("INT".to_string())),
+        "BIGINT"
+    );
+    assert_eq!(
+        field_type_to_pgq(&FieldType::Custom("FLOAT".to_string())),
+        "DOUBLE PRECISION"
+    );
+    assert_eq!(
+        field_type_to_pgq(&FieldType::Custom("BOOL".to_string())),
+        "BOOLEAN"
+    );
+    assert_eq!(
+        field_type_to_pgq(&FieldType::Custom("TIMESTAMP".to_string())),
+        "TIMESTAMP WITH TIME ZONE"
+    );
+    assert_eq!(
+        field_type_to_pgq(&FieldType::Custom("DATE".to_string())),
+        "DATE"
+    );
+    assert_eq!(
+        field_type_to_pgq(&FieldType::Custom("INTERVAL".to_string())),
+        "INTERVAL"
+    );
+    assert_eq!(
+        field_type_to_pgq(&FieldType::Custom("JSONB".to_string())),
+        "JSON"
+    );
+    assert_eq!(
+        field_type_to_pgq(&FieldType::Custom("UNKNOWN_TYPE".to_string())),
+        "VARCHAR"
+    );
+
+    // Every list variant and LIST/ARRAY custom alias must emit valid PostgreSQL
+    // column DDL (never bare "ARRAY") and agree with field_type_to_sql(DdlDialect::Sql).
+    let list_cases = [
+        (FieldType::List(Box::new(FieldType::String)), "TEXT[]"),
+        (FieldType::List(Box::new(FieldType::Int64)), "BIGINT[]"),
+        (
+            FieldType::List(Box::new(FieldType::Float64)),
+            "DOUBLE PRECISION[]",
+        ),
+        (FieldType::List(Box::new(FieldType::Boolean)), "BOOLEAN[]"),
+        (FieldType::List(Box::new(FieldType::Date)), "DATE[]"),
+        (
+            FieldType::List(Box::new(FieldType::DateTime)),
+            "TIMESTAMP WITH TIME ZONE[]",
+        ),
+        (FieldType::List(Box::new(FieldType::Duration)), "INTERVAL[]"),
+        (FieldType::List(Box::new(FieldType::Any)), "TEXT[]"),
+        (FieldType::List(Box::new(FieldType::Map)), "JSONB"),
+        (
+            FieldType::List(Box::new(FieldType::List(Box::new(FieldType::String)))),
+            "JSONB",
+        ),
+        (
+            FieldType::List(Box::new(FieldType::Custom("DECIMAL".to_string()))),
+            "NUMERIC[]",
+        ),
+        (
+            FieldType::List(Box::new(FieldType::Custom("BYTES".to_string()))),
+            "BYTEA[]",
+        ),
+        (
+            FieldType::List(Box::new(FieldType::Custom("POINT".to_string()))),
+            "POINT[]",
+        ),
+        (
+            FieldType::List(Box::new(FieldType::Custom("JSONB".to_string()))),
+            "JSONB[]",
+        ),
+        (
+            FieldType::List(Box::new(FieldType::Custom("LIST".to_string()))),
+            "TEXT[][]",
+        ),
+        (FieldType::Custom("LIST".to_string()), "TEXT[]"),
+        (FieldType::Custom("ARRAY".to_string()), "TEXT[]"),
+    ];
+
+    for (ft, expected) in &list_cases {
+        let pgq = field_type_to_pgq(ft);
+        assert_ne!(pgq, "ARRAY", "bare ARRAY is invalid PostgreSQL DDL: {ft:?}");
+        assert_eq!(pgq, *expected, "field_type_to_pgq mismatch for {ft:?}");
+        let sql = field_type_to_sql(ft, DdlDialect::Sql, "col")
+            .expect("field_type_to_sql should support list type");
+        assert_eq!(
+            pgq, sql,
+            "field_type_to_pgq and field_type_to_sql disagree on {ft:?}"
+        );
+    }
+
+    // Unsupported inner custom type falls back gracefully in infallible field_type_to_pgq.
+    let unknown_inner_list = FieldType::List(Box::new(FieldType::Custom("MY_CUSTOM".to_string())));
+    assert_eq!(field_type_to_pgq(&unknown_inner_list), "TEXT[]");
+}

@@ -193,3 +193,44 @@ fn test_parse_invalid_uris() {
     assert!(ParsedUri::parse("http://localhost:8080").is_err());
     assert!(ParsedUri::parse("mysql://root@localhost").is_err());
 }
+
+#[cfg(feature = "postgres")]
+#[test]
+fn test_parsed_uri_uses_age_table() {
+    let cases = [
+        ("age://postgres@localhost:5455/voyager_graph", true),
+        ("age+s://postgres@localhost:5455/voyager_graph", true),
+        ("age+ssc://postgres@localhost:5455/voyager_graph", true),
+        ("voyager:age://postgres@localhost:5455/voyager_graph", true),
+        (
+            "voyager+native:age+s://postgres@localhost:5455/voyager_graph",
+            true,
+        ),
+        (
+            "postgresql://postgres@localhost:5456/voyager_graph?age",
+            true,
+        ),
+        (
+            "postgresql://postgres@localhost:5456/voyager_graph?age=1",
+            true,
+        ),
+        (
+            "postgresql://postgres@localhost:5456/voyager_graph?dialect=age",
+            true,
+        ),
+        (
+            "postgresql://postgres@localhost:5456/voyager_graph?graph=g",
+            false,
+        ),
+        (
+            "postgresql://postgres@localhost:5456/voyager_graph?graph_name=g",
+            false,
+        ),
+        ("postgresql://postgres@localhost:5456/voyager_graph", false),
+    ];
+
+    for (raw, expected) in cases {
+        let parsed = ParsedUri::parse(raw).expect("parse URI");
+        assert_eq!(parsed.uses_age(), expected, "{raw}");
+    }
+}
