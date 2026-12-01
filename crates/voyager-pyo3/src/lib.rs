@@ -25,7 +25,12 @@ pyo3::create_exception!(
 fn make_voyager_err(code: voyager_ogm::ErrorCode, msg: impl Into<String>) -> PyErr {
     Python::attach(|py| {
         let py_err = VoyagerError::new_err(msg.into());
-        let _ = py_err.value(py).setattr("code", code.as_str());
+        let val = py_err.value(py);
+        let _ = val.setattr("code", code.as_str());
+        let _ = val.setattr("severity", "error");
+        let _ = val.setattr("context", PyDict::new(py));
+        let _ = val.setattr("docs_url", py.None());
+        let _ = val.setattr("skipped", PyList::empty(py));
         py_err
     })
 }
@@ -47,10 +52,17 @@ fn spec_error_to_py(error: voyager_ogm::spec::SpecError) -> PyErr {
             let _ = emit_user_warning(py, warning);
         }
         let py_err = VoyagerError::new_err(error.message().to_string());
-        let _ = py_err.value(py).setattr("code", error.code().as_str());
+        let val = py_err.value(py);
+        let _ = val.setattr("code", error.code().as_str());
+        let _ = val.setattr("severity", "error");
+        let ctx = PyDict::new(py);
         if let Some(path) = error.path() {
-            let _ = py_err.value(py).setattr("path", path);
+            let _ = val.setattr("path", path);
+            let _ = ctx.set_item("path", path);
         }
+        let _ = val.setattr("context", ctx);
+        let _ = val.setattr("docs_url", py.None());
+        let _ = val.setattr("skipped", PyList::empty(py));
         py_err
     })
 }
@@ -8045,7 +8057,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // statements skipped on Neo4j Community. The class-level default also covers errors raised from Rust,
     // which bypass this Python __init__.
     m.py().run(
-        c"def _init(self, message='', *args, code=None, **kwargs):\n    super(type(self), self).__init__(message, *args, **kwargs)\n    self.code = code\n    self.path = None\n    self.skipped = []\nVoyagerError.__init__ = _init\nVoyagerError.path = None\nVoyagerError.skipped = []\n",
+        c"def _init(self, message='', *args, code=None, context=None, docs_url=None, path=None, skipped=None, **kwargs):\n    super(VoyagerError, self).__init__(message, *args, **kwargs)\n    self.code = code\n    self.severity = 'error'\n    self.context = dict(context) if context is not None else {}\n    self.docs_url = docs_url\n    self.path = path\n    self.skipped = list(skipped) if skipped is not None else []\nVoyagerError.__init__ = _init\nVoyagerError.code = None\nVoyagerError.severity = 'error'\nVoyagerError.context = {}\nVoyagerError.docs_url = None\nVoyagerError.path = None\nVoyagerError.skipped = []\n",
         Some(&m.dict()),
         None,
     )?;

@@ -42,6 +42,18 @@ from voyager_ogm.bridge import (
 )
 from voyager_ogm.config import VoyagerConfig, configure, get_config, reset_config
 from voyager_ogm.entities import GraphNode, GraphPath, GraphRelationship, json_default
+from voyager_ogm.errors import (
+    DIAGNOSTIC_CODES,
+    ERROR_CODES,
+    WARNING_CODES,
+    VoyagerDriverWarning,
+    VoyagerQueryWarning,
+    VoyagerSchemaWarning,
+    VoyagerTxWarning,
+    VoyagerValueWarning,
+    VoyagerWarning,
+    silence_warning,
+)
 from voyager_ogm.expressions import (
     AliasedExpr,
     BinaryExpr,
@@ -306,6 +318,17 @@ __all__ = [
     "TransactionSavepoint",
     "UnitOfWork",
     "VoyagerConfig",
+    "VoyagerDriverWarning",
+    "VoyagerError",
+    "VoyagerQueryWarning",
+    "VoyagerSchemaWarning",
+    "VoyagerTxWarning",
+    "VoyagerValueWarning",
+    "VoyagerWarning",
+    "DIAGNOSTIC_CODES",
+    "ERROR_CODES",
+    "WARNING_CODES",
+    "silence_warning",
     "adapt_tantivy_query",
     "canonical_fulltext_index_name",
     "canonical_vector_index_name",
@@ -366,7 +389,6 @@ __all__ = [
     "version",
     "view_graph",
     "visualize_query",
-    "VoyagerError",
 ]
 
 if _HAS_SQLALCHEMY:

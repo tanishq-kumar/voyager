@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 QUERY_SPEC_VERSION: int
 QUERY_SPEC_REVISION: int
@@ -809,6 +809,19 @@ class VoyagerError(ValueError):
     """Voyager OGM exception carrying a structured error code."""
 
     code: str | None
+    severity: Literal["error"]
+    context: dict[str, Any]
+    docs_url: str | None
     path: str | None
     skipped: list[str]
-    def __init__(self, message: str, code: str | None = None) -> None: ...
+    def __init__(
+        self,
+        message: str = ...,
+        *args: Any,
+        code: str | None = None,
+        context: dict[str, Any] | None = None,
+        docs_url: str | None = None,
+        path: str | None = None,
+        skipped: list[str] | None = None,
+        **kwargs: Any,
+    ) -> None: ...
