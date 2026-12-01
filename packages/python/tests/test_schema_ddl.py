@@ -1026,6 +1026,7 @@ def _assert_enterprise_constraint_error(error: VoyagerError, generated: list[str
     skipped = getattr(error, "skipped", None)
     assert skipped == [s for s in generated if "IS NOT NULL" in s.upper()]
     message = str(error)
+    assert message.startswith("[SCHEMA_ERROR] ")
     assert "Neo4j Enterprise Edition" in message
     assert "remaining constraints were applied" in message
     assert "existence constraint" in message

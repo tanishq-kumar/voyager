@@ -29,6 +29,8 @@ Into an existing virtual environment with uv:
 uv pip install voyager-ogm
 ```
 
+> **Pre-1.0: minor releases may contain breaking changes.** Until 1.0.0, a new minor version (for example 0.4 → 0.5) can change the API, while patch releases (0.4.x) only fix bugs. Pin to a minor version and read the [CHANGELOG](https://github.com/tanishq-kumar/voyager/blob/main/CHANGELOG.md) before upgrading, e.g. `pip install "voyager-ogm>=0.4,<0.5"` or `voyager-ogm~=0.4.0` in `pyproject.toml` / `requirements.txt`.
+
 A base install pulls in only `polars` and `pyarrow` (`tzdata` is added on Windows). Prebuilt wheels are available for **Python 3.11 through 3.14** on:
 
 - **Linux**: `manylinux_2_28` on x86_64 and aarch64

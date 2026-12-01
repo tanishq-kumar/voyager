@@ -248,6 +248,18 @@ fn validate_reads_stdin_and_rejects_malformed_json() {
 }
 
 #[test]
+fn validate_unbound_projection_variable_exits_one() {
+    let document = vector("invalid", "projection-unknown-variable.json");
+    let spec = serde_json::to_vec(&document["spec"]).expect("serialize spec");
+    let output = run_with_stdin(&["validate", "-"], &spec);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let errors = stderr(&output);
+    assert!(errors.contains("/projections/0/1:"), "{errors}");
+    assert!(errors.contains("(INVALID_SPEC)"), "{errors}");
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
 fn missing_input_file_exits_four() {
     let output = run(&[
         "compile",
@@ -286,7 +298,7 @@ fn doctor_without_uri_reports_only_build_facts() {
     assert!(text.contains("voyager-ogm"), "{text}");
     assert!(text.contains("driver protocol features:"), "{text}");
     assert!(
-        text.contains("supported dialects: cypher, age, iso_gql, sql_pgq, duck_pgq"),
+        text.contains("supported dialects: cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq"),
         "{text}"
     );
     assert!(text.contains("query spec: v1 revision 1"), "{text}");
@@ -295,7 +307,66 @@ fn doctor_without_uri_reports_only_build_facts() {
 
 #[test]
 fn doctor_connection_failure_exits_three() {
-    let output = run(&["doctor", "--uri", "bolt://127.0.0.1:1"]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        use std::io::Read;
+        use std::time::{Duration, Instant};
+
+        // Must stay well above the client's connect budget so the client's own
+        // timeout always fires first; otherwise a slow CI runner could see the
+        // fake server time out and report ConnectionFailed instead.
+        let timeout =
+            voyager_drivers::ConnectionConfig::default().connect_timeout + Duration::from_secs(20);
+        listener
+            .set_nonblocking(true)
+            .expect("set listener nonblocking");
+        let deadline = Instant::now() + timeout;
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        panic!("fake bolt server timed out waiting for client connection");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("accept client connection: {err}"),
+            }
+        };
+        stream
+            .set_nonblocking(false)
+            .expect("set accepted stream blocking");
+        stream
+            .set_read_timeout(Some(timeout))
+            .expect("set server read timeout");
+        stream
+            .set_write_timeout(Some(timeout))
+            .expect("set server write timeout");
+        // Drain the 20-byte Bolt handshake before responding so Windows
+        // does not tear down the connection with a TCP RST.
+        let mut handshake = [0u8; 20];
+        stream
+            .read_exact(&mut handshake)
+            .expect("fake bolt server timed out or failed reading 20-byte Bolt preamble");
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .expect("write HTTP 400 response");
+        stream.flush().expect("flush HTTP 400 response");
+        done_rx
+            .recv_timeout(timeout)
+            .expect("fake bolt server timed out waiting for client completion");
+    });
+    let uri = format!("bolt://127.0.0.1:{port}");
+    let output = run(&["doctor", "--uri", &uri]);
+    let _ = done_tx.send(());
+    server.join().expect("fake bolt server failed");
     assert_eq!(output.status.code(), Some(3));
     assert!(stderr(&output).contains("doctor:"), "{}", stderr(&output));
 }
@@ -363,23 +434,190 @@ fn introspect_connection_failure_exits_three() {
         "json",
     ]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["severity"], "error");
     assert!(
-        stderr(&output).starts_with("introspect: "),
-        "{}",
-        stderr(&output)
+        matches!(
+            payload["code"].as_str(),
+            Some("CONNECTION_FAILED" | "TIMEOUT")
+        ),
+        "{payload}"
     );
+    assert_eq!(payload["cause_kind"], "transient");
+    assert!(
+        payload["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("introspect: ")),
+        "{payload}"
+    );
+    assert_eq!(payload["context"]["command"], "introspect");
+    assert!(payload["docs_url"].is_null());
     assert!(stdout(&output).is_empty());
 }
 
 #[test]
+fn compile_json_error_emits_structured_diagnostic() {
+    let document = vector("invalid", "unknown-root-key.json");
+    let spec = serde_json::to_vec(&document["spec"]).expect("serialize spec");
+    let output = run_with_stdin(
+        &["compile", "-", "--dialect", "cypher", "--format", "json"],
+        &spec,
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty());
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "INVALID_SPEC");
+    assert_eq!(payload["severity"], "error");
+    assert_eq!(payload["cause_kind"], "user");
+    assert_eq!(payload["context"]["path"], "/bogus");
+    assert_eq!(payload["context"]["dialect"], "cypher");
+    assert!(payload["docs_url"].is_null());
+    let msg = payload["message"].as_str().expect("message string");
+    assert!(!msg.contains("(INVALID_SPEC)"), "{msg}");
+    assert!(!msg.contains("Invalid query spec at '/bogus'"), "{msg}");
+}
+
+#[test]
+fn compile_json_missing_file_emits_invalid_path_user_cause_and_clean_message() {
+    let missing = repo_root().join("definitely_missing_spec_486.json");
+    let path_str = missing.to_str().expect("utf8 path");
+    let json_out = run(&["compile", path_str, "--format", "json"]);
+    assert_eq!(json_out.status.code(), Some(4), "{}", stderr(&json_out));
+    let payload: Value =
+        serde_json::from_slice(&json_out.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "INVALID_PATH");
+    assert_eq!(payload["cause_kind"], "user");
+    let msg = payload["message"].as_str().expect("message string");
+    assert!(!msg.starts_with("error: "), "{msg}");
+    assert!(msg.starts_with("cannot read "), "{msg}");
+
+    let text_out = run(&["compile", path_str]);
+    assert_eq!(text_out.status.code(), Some(4));
+    assert!(stderr(&text_out).starts_with("error: cannot read "));
+}
+
+#[test]
+fn compile_duck_pgq_unsupported_feature_reports_duck_pgq_dialect() {
+    let document = valid_vector("linear-clauses.json");
+    let spec = serde_json::to_vec(&document["spec"]).expect("serialize spec");
+    let output = run_with_stdin(
+        &["compile", "-", "--dialect", "duck_pgq", "--format", "json"],
+        &spec,
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "UNSUPPORTED_FEATURE");
+    assert_eq!(payload["context"]["dialect"], "duck_pgq");
+    let msg = payload["message"].as_str().expect("message string");
+    assert!(
+        msg.contains("Dialect 'duck_pgq' does not support feature"),
+        "{msg}"
+    );
+    assert!(!msg.contains("(UNSUPPORTED_FEATURE)"), "{msg}");
+}
+
+#[test]
 fn introspect_postgres_without_a_username_exits_three() {
-    let output = run(&["introspect", "--uri", "postgresql://127.0.0.1:1/db?graph=g"]);
+    let output = run(&[
+        "introspect",
+        "--uri",
+        "postgresql://127.0.0.1:5432/db?graph=g",
+    ]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("introspect: PostgreSQL requires a username"),
         "{}",
         stderr(&output)
     );
+
+    let json_output = run(&[
+        "introspect",
+        "--uri",
+        "postgresql://127.0.0.1:5432/db?graph=g",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        json_output.status.code(),
+        Some(3),
+        "{}",
+        stderr(&json_output)
+    );
+    let payload: Value =
+        serde_json::from_slice(&json_output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "MISSING_CREDENTIALS");
+    assert_eq!(payload["severity"], "error");
+    assert_eq!(payload["cause_kind"], "user");
+    assert_eq!(payload["context"]["command"], "introspect");
+    assert!(stdout(&json_output).is_empty());
+}
+
+#[test]
+fn introspect_bad_uri_scheme_json_emits_invalid_uri_user_cause() {
+    let output = run(&[
+        "introspect",
+        "--uri",
+        "mysql://127.0.0.1:3306/db",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "INVALID_URI");
+    assert_eq!(payload["severity"], "error");
+    assert_eq!(payload["cause_kind"], "user");
+    assert_eq!(payload["context"]["command"], "introspect");
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn introspect_missing_password_env_json_emits_user_cause() {
+    let output = run(&[
+        "introspect",
+        "--uri",
+        "bolt://127.0.0.1:7687",
+        "--password-env",
+        "VOYAGER_TEST_MISSING_PASSWORD_ENV",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "MISSING_CREDENTIALS");
+    assert_eq!(payload["severity"], "error");
+    assert_eq!(payload["cause_kind"], "user");
+    assert_eq!(payload["context"]["command"], "introspect");
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn introspect_password_without_username_json_emits_user_cause() {
+    let output = Command::new(bin())
+        .env("VOYAGER_TEST_PRESENT_PASSWORD", "secret")
+        .args([
+            "introspect",
+            "--uri",
+            "bolt://127.0.0.1:7687",
+            "--password-env",
+            "VOYAGER_TEST_PRESENT_PASSWORD",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run voyager binary");
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "MISSING_CREDENTIALS");
+    assert_eq!(payload["severity"], "error");
+    assert_eq!(payload["cause_kind"], "user");
+    assert_eq!(payload["context"]["command"], "introspect");
+    assert!(stdout(&output).is_empty());
 }
 
 /// The release archives install `voy` as a symlink to `voyager`; the program

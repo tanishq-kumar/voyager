@@ -4689,7 +4689,9 @@ pub fn compile(
                 .graph_name
                 .clone()
                 .unwrap_or_else(|| "graph_table".into());
-            let mut emitter = SqlPgqEmitter::new(name).for_duckpgq();
+            let mut emitter = SqlPgqEmitter::new(name)
+                .for_duckpgq()
+                .with_dialect_name(dialect.to_lowercase());
             emitter
                 .visit_query(&arena, root)
                 .map_err(|error| map_compile_error(error).with_warnings(warnings.clone()))?
@@ -4714,9 +4716,7 @@ pub fn compile(
             return Err(SpecError::new(
                 ErrorCode::UnsupportedDialect,
                 None,
-                format!(
-                    "Unsupported query dialect: '{other}'. Choose from 'cypher', 'sql_pgq', 'iso_gql', or 'apache_age'."
-                ),
+                crate::emitters::unsupported_query_dialect_message(other),
             ));
         }
     };

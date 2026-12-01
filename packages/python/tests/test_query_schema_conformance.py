@@ -111,7 +111,8 @@ def test_query_validate_incompatible_endpoints() -> None:
     report = q.validate()
     assert not report.is_valid
     assert any("INCOMPATIBLE_ENDPOINTS" in d.code for d in report.diagnostics)
-    assert any('cannot connect source label(s) ["Company"]' in err for err in report.errors)
+    assert any("cannot connect source label(s) Company" in err for err in report.errors)
+    assert not any('["Company"]' in err for err in report.errors)
 
 
 def test_query_validate_property_type_mismatch() -> None:
@@ -123,7 +124,14 @@ def test_query_validate_property_type_mismatch() -> None:
     report = q.validate()
     assert not report.is_valid
     assert any("PROPERTY_TYPE_MISMATCH" in d.code for d in report.diagnostics)
-    assert any("expects type INTEGER" in err for err in report.errors)
+    assert any(
+        'expects type INTEGER, but received the string "twenty"' in err for err in report.errors
+    )
+
+    undeclared = validate_query("MATCH (p:Person) WHERE p.undeclared_prop = 1 RETURN p")
+    assert any("UNDECLARED_PROPERTY" in d.code for d in undeclared.diagnostics)
+    assert any("label(s) Person" in w for w in undeclared.warnings)
+    assert not any('["Person"]' in w for w in undeclared.warnings)
 
 
 def test_query_validate_undirected_warning() -> None:

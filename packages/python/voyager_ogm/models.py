@@ -17,12 +17,17 @@ import sys
 import threading
 import types
 import typing
-import warnings
 import weakref
 from collections import defaultdict
 from collections.abc import Sequence
 from typing import Any, ClassVar, Generic, TypeVar, cast, dataclass_transform
 
+from voyager_ogm.errors import (
+    FieldConstraintError,
+    SchemaValidationError,  # noqa: F401 - re-exported from voyager_ogm.models
+    VoyagerSchemaWarning,
+    emit_warning,
+)
 from voyager_ogm.expressions import (
     BinaryExpr,
     Expression,
@@ -155,40 +160,6 @@ def reset_alias_counters() -> None:
         '_person_0'
     """
     _alias_state.counters = defaultdict(int)
-
-
-class SchemaValidationError(Exception):
-    """Raised when a graph entity or query topology fails schema validation."""
-
-
-class FieldConstraintError(SchemaValidationError, ValueError):
-    """Raised when a field value violates declared field constraints.
-
-    Attributes:
-        model: Model class or model name.
-        model_name: String name of the model.
-        field: Property name.
-        constraint: Name of the constraint violated ('pattern', 'ge', 'gt', 'le', 'lt', 'min_length', 'max_length', 'choices').
-        value: The offending value.
-    """
-
-    def __init__(
-        self,
-        model: type | str | None,
-        field: str,
-        constraint: str,
-        value: Any,
-        message: str | None = None,
-    ) -> None:
-        self.model = model
-        self.model_name = getattr(model, "__name__", str(model)) if model is not None else ""
-        self.field = field
-        self.constraint = constraint
-        self.value = value
-        if message is None:
-            prefix = f"{self.model_name}.{field}" if self.model_name else field
-            message = f"{prefix}: value {value!r} violates {constraint} constraint"
-        super().__init__(message)
 
 
 def _format_model_prop(model: Any, prop: str) -> str:
@@ -1517,11 +1488,14 @@ def _evaluate_annotation(
         if annotation in _BUILTIN_TYPES:
             return _BUILTIN_TYPES[annotation]
         target = f"{cls.__name__}.{attr_name}" if attr_name else cls.__name__
-        warnings.warn(
+        emit_warning(
+            "UNRESOLVED_TYPE_ANNOTATION",
             f"Could not resolve type annotation {annotation!r} for {target}; "
-            f"falling back to Any ({exc}).",
-            UserWarning,
-            stacklevel=4,
+            f"falling back to Any ({exc})",
+            category=VoyagerSchemaWarning,
+            cause="Forward reference or local type was not visible in module globals/locals",
+            fix="Import or define the referenced type at module scope",
+            stacklevel=5,
         )
         return Any
 

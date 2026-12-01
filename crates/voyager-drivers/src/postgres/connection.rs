@@ -273,7 +273,9 @@ fn append_detail(error: NetError, detail: &str) -> NetError {
         NetError::TlsError(m) => NetError::TlsError(format!("{m} {detail}")),
         NetError::Closed(m) => NetError::Closed(format!("{m} {detail}")),
         NetError::ExecutionError(m) => NetError::ExecutionError(format!("{m} {detail}")),
-        NetError::IoError(e) => NetError::ConnectionFailed(format!("{e} {detail}")),
+        NetError::IoError(e) => NetError::ConnectionFailed(format!(
+            "Failed to connect to PostgreSQL host: {e} {detail}"
+        )),
         other => other,
     }
 }

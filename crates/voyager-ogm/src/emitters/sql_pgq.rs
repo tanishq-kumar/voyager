@@ -147,6 +147,7 @@ pub struct SqlPgqEmitter {
     parameters: HashMap<String, LiteralValue>,
     buffer: String,
     flavor: SqlPgqFlavor,
+    dialect_name: String,
 }
 
 impl Default for SqlPgqEmitter {
@@ -164,18 +165,30 @@ impl SqlPgqEmitter {
             parameters: HashMap::new(),
             buffer: String::with_capacity(256),
             flavor: SqlPgqFlavor::Postgres,
+            dialect_name: "sql_pgq".to_string(),
         }
     }
 
     /// Configures the emitter to target DuckPGQ dialect semantics (e.g. `[]` empty list literals).
     pub fn for_duckpgq(mut self) -> Self {
         self.flavor = SqlPgqFlavor::DuckPgq;
+        self.dialect_name = "duck_pgq".to_string();
         self
     }
 
     /// Sets the target SQL:PGQ flavor.
     pub fn with_flavor(mut self, flavor: SqlPgqFlavor) -> Self {
         self.flavor = flavor;
+        self.dialect_name = match flavor {
+            SqlPgqFlavor::Postgres => "sql_pgq".to_string(),
+            SqlPgqFlavor::DuckPgq => "duck_pgq".to_string(),
+        };
+        self
+    }
+
+    /// Overrides the dialect name reported in [`Error::UnsupportedFeature`] diagnostics.
+    pub fn with_dialect_name(mut self, dialect_name: impl Into<String>) -> Self {
+        self.dialect_name = dialect_name.into();
         self
     }
 
@@ -204,7 +217,7 @@ impl SqlPgqEmitter {
         } = node
         {
             if let Some(expr) = label_expression {
-                Self::validate_node_label_expression(expr)?;
+                self.validate_node_label_expression(expr)?;
             }
             self.buffer.push('(');
             let mut has_prefix = false;
@@ -256,9 +269,9 @@ impl SqlPgqEmitter {
             }
 
             if let Some(expr) = label_expression {
-                Self::validate_edge_label_expression(expr)?;
+                self.validate_edge_label_expression(expr)?;
             }
-            Self::validate_edge_quantifier(*min_hops, *max_hops)?;
+            self.validate_edge_quantifier(*min_hops, *max_hops)?;
 
             if let Some(var) = variable {
                 self.buffer.push_str(var);
@@ -321,7 +334,7 @@ impl SqlPgqEmitter {
             } => {
                 if let Some(var) = path_variable {
                     return Err(Error::UnsupportedFeature {
-                        dialect: "sql_pgq".to_string(),
+                        dialect: self.dialect_name.clone(),
                         feature: format!(
                             "Path variable assignment ('{var} = ...') - SQL:2023 PGQ GRAPH_TABLE does not support path variables"
                         ),
@@ -329,7 +342,7 @@ impl SqlPgqEmitter {
                 }
                 if *path_mode != crate::ast::PathMode::None {
                     return Err(Error::UnsupportedFeature {
-                        dialect: "sql_pgq".to_string(),
+                        dialect: self.dialect_name.clone(),
                         feature: format!(
                             "Path search mode '{}' - SQL:2023 PGQ GRAPH_TABLE does not support traversal search modes",
                             path_mode.as_str()
@@ -389,7 +402,7 @@ impl SqlPgqEmitter {
                 Ok(())
             }
             AstNode::LabelPredicate { .. } => Err(Error::UnsupportedFeature {
-                dialect: "sql_pgq".to_string(),
+                dialect: self.dialect_name.clone(),
                 feature: "Label predicate expressions (label) - SQL:2023 PGQ GRAPH_TABLE only supports a label test inside an element pattern, not in a WHERE clause"
                     .to_string(),
             }),
@@ -448,7 +461,7 @@ impl SqlPgqEmitter {
                     }
                     BinaryOp::RegexMatch => {
                         return Err(Error::UnsupportedFeature {
-                            dialect: "sql_pgq".to_string(),
+                            dialect: self.dialect_name.clone(),
                             feature: "Regular expression match operator ('=~', regex) - SQL:2023 PGQ GRAPH_TABLE does not define a regex match operator"
                                 .to_string(),
                         });
@@ -490,7 +503,7 @@ impl SqlPgqEmitter {
             AstNode::FunctionCall { name, arguments } => {
                 if aggregate_func_from_function_name(name).is_some() {
                     return Err(Error::UnsupportedFeature {
-                        dialect: "sql_pgq".to_string(),
+                        dialect: self.dialect_name.clone(),
                         feature: format!(
                             "Aggregate function '{name}(...)' nested inside another SQL/PGQ expression - an aggregate must be its own RETURN projection so it can be evaluated outside GRAPH_TABLE; write it as 'fn.{name}(field).alias(...)' or the equivalent method form 'field.sum()'"
                         ),
@@ -502,7 +515,7 @@ impl SqlPgqEmitter {
                     | "id" | "nodes" | "relationships" | "startnode" | "start_node"
                     | "endnode" | "end_node" => {
                         return Err(Error::UnsupportedFeature {
-                            dialect: "sql_pgq".to_string(),
+                            dialect: self.dialect_name.clone(),
                             feature: format!(
                                 "Graph introspection function '{name}(...)' - SQL:2023 PGQ GRAPH_TABLE operates on relational vertex and edge tables and does not expose Cypher node, relationship, or path metadata functions"
                             ),
@@ -596,22 +609,22 @@ impl SqlPgqEmitter {
                 Ok(())
             }
             AstNode::ExistsSubquery { .. } => Err(Error::UnsupportedFeature {
-                dialect: "sql_pgq".to_string(),
+                dialect: self.dialect_name.clone(),
                 feature: "EXISTS subquery expressions (exists) - SQL:2023 PGQ GRAPH_TABLE does not support Cypher existential subqueries"
                     .to_string(),
             }),
             AstNode::CountSubquery { .. } => Err(Error::UnsupportedFeature {
-                dialect: "sql_pgq".to_string(),
+                dialect: self.dialect_name.clone(),
                 feature: "COUNT subquery expressions (count) - SQL:2023 PGQ GRAPH_TABLE does not support Cypher count subqueries"
                     .to_string(),
             }),
             AstNode::ListComprehension { .. } => Err(Error::UnsupportedFeature {
-                dialect: "sql_pgq".to_string(),
+                dialect: self.dialect_name.clone(),
                 feature: "List comprehension expressions (list_comp) - SQL:2023 PGQ GRAPH_TABLE does not support Cypher list comprehensions"
                     .to_string(),
             }),
             AstNode::PatternComprehension { .. } => Err(Error::UnsupportedFeature {
-                dialect: "sql_pgq".to_string(),
+                dialect: self.dialect_name.clone(),
                 feature: "Pattern comprehension expressions (pattern_comp) - SQL:2023 PGQ GRAPH_TABLE does not support Cypher pattern comprehensions"
                     .to_string(),
             }),
@@ -1008,7 +1021,7 @@ impl SqlPgqEmitter {
             {
                 if *optional {
                     return Err(Error::UnsupportedFeature {
-                        dialect: "sql_pgq".to_string(),
+                        dialect: self.dialect_name.clone(),
                         feature: "OPTIONAL MATCH clauses (optional) - SQL:2023 PGQ GRAPH_TABLE has no direct outer-join form for Cypher OPTIONAL MATCH"
                             .to_string(),
                     });
@@ -1028,14 +1041,14 @@ impl SqlPgqEmitter {
         Ok(())
     }
 
-    fn validate_node_label_expression(expr: &LabelExpression) -> Result<()> {
+    fn validate_node_label_expression(&self, expr: &LabelExpression) -> Result<()> {
         if expr.is_simple_disjunction() {
             // Single label or plain disjunction: (A) or (A | B | C)
             Ok(())
         } else if let Some(labels) = expr.to_conjunction_labels() {
             if labels.len() > 1 {
                 Err(Error::UnsupportedFeature {
-                    dialect: "sql_pgq".to_string(),
+                    dialect: self.dialect_name.clone(),
                     feature: "Node pattern with multiple labels - SQL:2023 PGQ GRAPH_TABLE does not support multiple labels per node pattern".to_string(),
                 })
             } else {
@@ -1043,19 +1056,19 @@ impl SqlPgqEmitter {
             }
         } else {
             Err(Error::UnsupportedFeature {
-                dialect: "sql_pgq".to_string(),
+                dialect: self.dialect_name.clone(),
                 feature: "Label expression with negation/conjunction/grouping or wildcard - SQL:2023 PGQ GRAPH_TABLE does not support label expressions using negation ('!'), conjunction ('&'), grouping, or wildcard ('%')".to_string(),
             })
         }
     }
 
-    fn validate_edge_label_expression(expr: &LabelExpression) -> Result<()> {
+    fn validate_edge_label_expression(&self, expr: &LabelExpression) -> Result<()> {
         if expr.is_simple_disjunction() {
             // Single type or plain disjunction: -[r IS "KNOWS"]-> or -[r IS "KNOWS" | "HATES"]->
             Ok(())
         } else {
             Err(Error::UnsupportedFeature {
-                dialect: "sql_pgq".to_string(),
+                dialect: self.dialect_name.clone(),
                 feature: "Relationship type expression with negation/conjunction/grouping or wildcard - SQL:2023 PGQ GRAPH_TABLE does not support relationship type expressions using negation ('!'), conjunction ('&'), grouping, or wildcard ('%')".to_string(),
             })
         }
@@ -1067,16 +1080,16 @@ impl SqlPgqEmitter {
             ..
         } = arena.get(node_handle)?
         {
-            Self::validate_node_label_expression(expr)?;
+            self.validate_node_label_expression(expr)?;
         }
         Ok(())
     }
 
-    fn validate_edge_quantifier(min_hops: Option<u32>, max_hops: Option<u32>) -> Result<()> {
+    fn validate_edge_quantifier(&self, min_hops: Option<u32>, max_hops: Option<u32>) -> Result<()> {
         if min_hops.is_some() && max_hops.is_none() {
             let min = min_hops.unwrap_or(1);
             return Err(Error::UnsupportedFeature {
-                dialect: "sql_pgq".to_string(),
+                dialect: self.dialect_name.clone(),
                 feature: format!(
                     "Unbounded variable-length path quantifier ('{{{min},}}') - SQL/PGQ and DuckPGQ require an explicit upper bound on variable-length paths; give an upper bound such as hops({min}, max_hops)"
                 ),
@@ -1094,9 +1107,9 @@ impl SqlPgqEmitter {
         } = arena.get(edge_handle)?
         {
             if let Some(expr) = label_expression {
-                Self::validate_edge_label_expression(expr)?;
+                self.validate_edge_label_expression(expr)?;
             }
-            Self::validate_edge_quantifier(*min_hops, *max_hops)?;
+            self.validate_edge_quantifier(*min_hops, *max_hops)?;
         }
         Ok(())
     }
@@ -1110,7 +1123,7 @@ impl SqlPgqEmitter {
             {
                 if *optional {
                     return Err(Error::UnsupportedFeature {
-                        dialect: "sql_pgq".to_string(),
+                        dialect: self.dialect_name.clone(),
                         feature: "OPTIONAL MATCH clauses (optional) - SQL:2023 PGQ GRAPH_TABLE has no direct outer-join form for Cypher OPTIONAL MATCH"
                             .to_string(),
                     });
@@ -1129,7 +1142,7 @@ impl SqlPgqEmitter {
                         } => {
                             if let Some(var) = path_variable {
                                 return Err(Error::UnsupportedFeature {
-                                    dialect: "sql_pgq".to_string(),
+                                    dialect: self.dialect_name.clone(),
                                     feature: format!(
                                         "Path variable assignment ('{var} = ...') - SQL:2023 PGQ GRAPH_TABLE does not support path variables"
                                     ),
@@ -1137,7 +1150,7 @@ impl SqlPgqEmitter {
                             }
                             if *path_mode != crate::ast::PathMode::None {
                                 return Err(Error::UnsupportedFeature {
-                                    dialect: "sql_pgq".to_string(),
+                                    dialect: self.dialect_name.clone(),
                                     feature: format!(
                                         "Path search mode '{}' - SQL:2023 PGQ GRAPH_TABLE does not support traversal search modes",
                                         path_mode.as_str()
@@ -1256,34 +1269,34 @@ impl AstVisitor for SqlPgqEmitter {
         {
             if !mutations.is_empty() {
                 return Err(Error::UnsupportedFeature {
-                    dialect: "sql_pgq".to_string(),
+                    dialect: self.dialect_name.clone(),
                     feature: "DML mutations (CREATE, MERGE, SET, DELETE) - GRAPH_TABLE is a read-only query operator".to_string(),
                 });
             }
             if load_csv.is_some() {
                 return Err(Error::UnsupportedFeature {
-                    dialect: "sql_pgq".to_string(),
+                    dialect: self.dialect_name.clone(),
                     feature: "LOAD CSV clauses (load_csv) - GRAPH_TABLE is a read-only query operator over a registered property graph"
                         .to_string(),
                 });
             }
             if !unwinds.is_empty() {
                 return Err(Error::UnsupportedFeature {
-                    dialect: "sql_pgq".to_string(),
+                    dialect: self.dialect_name.clone(),
                     feature: "UNWIND clauses - GRAPH_TABLE is a read-only query operator"
                         .to_string(),
                 });
             }
             if !linear_clauses.is_empty() {
                 return Err(Error::UnsupportedFeature {
-                    dialect: "sql_pgq".to_string(),
+                    dialect: self.dialect_name.clone(),
                     feature: "Linear statements (LET, FILTER) - SQL:2023 PGQ GRAPH_TABLE does not support linear statements"
                         .to_string(),
                 });
             }
             if !with_clauses.is_empty() {
                 return Err(Error::UnsupportedFeature {
-                    dialect: "sql_pgq".to_string(),
+                    dialect: self.dialect_name.clone(),
                     feature: "WITH clauses - SQL:PGQ GRAPH_TABLE operator does not support Cypher-style intermediate WITH projection pipelines"
                         .to_string(),
                 });
@@ -1350,13 +1363,13 @@ impl AstVisitor for SqlPgqEmitter {
                             self.is_whole_entity_expression(arena, proj.expression)?
                     {
                         return Err(Error::UnsupportedFeature {
-                            dialect: "sql_pgq".to_string(),
+                            dialect: self.dialect_name.clone(),
                             feature: whole_entity_aggregate_feature(func, &var),
                         });
                     }
                 } else if let Some(var) = self.is_whole_entity_expression(arena, proj.expression)? {
                     return Err(Error::UnsupportedFeature {
-                        dialect: "sql_pgq".to_string(),
+                        dialect: self.dialect_name.clone(),
                         feature: format!(
                             "Whole entity column projection ('{var}') - SQL:2023 PGQ GRAPH_TABLE COLUMNS clause only supports scalar expressions and properties, not whole node or relationship variables"
                         ),
@@ -1390,7 +1403,7 @@ impl AstVisitor for SqlPgqEmitter {
                     } else {
                         if let Some(var) = self.is_whole_entity_expression(arena, *order_expr)? {
                             return Err(Error::UnsupportedFeature {
-                                dialect: "sql_pgq".to_string(),
+                                dialect: self.dialect_name.clone(),
                                 feature: format!(
                                     "Whole entity column projection ('{var}') - SQL:2023 PGQ GRAPH_TABLE COLUMNS clause only supports scalar expressions and properties, not whole node or relationship variables"
                                 ),
@@ -1419,13 +1432,13 @@ impl AstVisitor for SqlPgqEmitter {
             if !hidden_columns.is_empty() {
                 if distinct {
                     return Err(Error::UnsupportedFeature {
-                        dialect: "sql_pgq".to_string(),
+                        dialect: self.dialect_name.clone(),
                         feature: "ORDER BY on non-projected expressions with DISTINCT - SQL/PGQ requires ordering expressions under DISTINCT to be projected columns to preserve DISTINCT semantics".to_string(),
                     });
                 }
                 if has_aggregates {
                     return Err(Error::UnsupportedFeature {
-                        dialect: "sql_pgq".to_string(),
+                        dialect: self.dialect_name.clone(),
                         feature: "ORDER BY on unprojected expressions with aggregation - SQL/PGQ requires ordering expressions in aggregating queries to appear in the projection or GROUP BY".to_string(),
                     });
                 }
@@ -3011,15 +3024,15 @@ mod tests {
                 .select_expr(call, Some("v"));
             let (arena, root) = builder.build();
 
-            for emitter in [
-                SqlPgqEmitter::new("g"),
-                SqlPgqEmitter::new("g").for_duckpgq(),
+            for (emitter, expected_dialect) in [
+                (SqlPgqEmitter::new("g"), "sql_pgq"),
+                (SqlPgqEmitter::new("g").for_duckpgq(), "duck_pgq"),
             ] {
                 let mut em = emitter;
                 let err = em.visit_query(&arena, root).unwrap_err();
                 match err {
                     Error::UnsupportedFeature { dialect, feature } => {
-                        assert_eq!(dialect, "sql_pgq");
+                        assert_eq!(dialect, expected_dialect);
                         assert!(
                             feature.contains(func_name),
                             "Expected '{func_name}' in feature message: {feature}"
@@ -3075,14 +3088,14 @@ mod tests {
                 .field("b", "name", Some("b_name"));
             let (arena, root) = builder.build();
 
-            for mut emitter in [
-                SqlPgqEmitter::new("g"),
-                SqlPgqEmitter::new("g").for_duckpgq(),
+            for (mut emitter, expected_dialect) in [
+                (SqlPgqEmitter::new("g"), "sql_pgq"),
+                (SqlPgqEmitter::new("g").for_duckpgq(), "duck_pgq"),
             ] {
                 let err = emitter.visit_query(&arena, root).unwrap_err();
                 match err {
                     Error::UnsupportedFeature { dialect, feature } => {
-                        assert_eq!(dialect, "sql_pgq");
+                        assert_eq!(dialect, expected_dialect);
                         assert!(
                             feature.contains("upper bound"),
                             "Expected upper bound hint in feature message: {feature}"

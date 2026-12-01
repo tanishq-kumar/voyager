@@ -22,12 +22,187 @@ pyo3::create_exception!(
     pyo3::exceptions::PyValueError
 );
 
-fn make_voyager_err(code: voyager_ogm::ErrorCode, msg: impl Into<String>) -> PyErr {
+/// Returns `true` if `token` has the 4-segment Neo4j diagnostic status shape
+/// `Neo.(ClientError|TransientError|DatabaseError).<Category>.<Title>`.
+fn is_valid_neo4j_status_code(token: &str) -> bool {
+    let mut parts = token.split('.');
+    let Some("Neo") = parts.next() else {
+        return false;
+    };
+    let Some(classification) = parts.next() else {
+        return false;
+    };
+    if !matches!(
+        classification,
+        "ClientError" | "TransientError" | "DatabaseError"
+    ) {
+        return false;
+    }
+    let Some(category) = parts.next() else {
+        return false;
+    };
+    let Some(title) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && !category.is_empty()
+        && !title.is_empty()
+        && category
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && title
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Extracts a database-native diagnostic code (PostgreSQL 5-character SQLSTATE
+/// or Neo4j status code such as `Neo.ClientError.Statement.SyntaxError`) from an
+/// error message without capturing surrounding query text or credentials.
+fn extract_native_code(msg: &str) -> Option<&str> {
+    if let Some(idx) = msg.find("(SQLSTATE ") {
+        let rest = &msg[idx + "(SQLSTATE ".len()..];
+        if rest.len() >= 6 {
+            let code = &rest[..5];
+            if rest.as_bytes()[5] == b')'
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return Some(code);
+            }
+        }
+    }
+
+    let mut search = msg;
+    while let Some(idx) = search.find("Neo.") {
+        let candidate = &search[idx..];
+        let end = candidate
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+            .unwrap_or(candidate.len());
+        let token = candidate[..end].trim_end_matches('.');
+        if is_valid_neo4j_status_code(token) {
+            return Some(token);
+        }
+        search = &search[idx + 4..];
+    }
+
+    None
+}
+
+fn should_extract_native_code(err: &voyager_drivers::NetError) -> bool {
+    matches!(
+        err,
+        voyager_drivers::NetError::ExecutionError(_)
+            | voyager_drivers::NetError::ProtocolError(_)
+            | voyager_drivers::NetError::AuthenticationFailed(_)
+    )
+}
+
+fn native_code_for_net_error(
+    err: &voyager_drivers::NetError,
+    fallback_msg: Option<&str>,
+) -> Option<String> {
+    if !should_extract_native_code(err) {
+        return None;
+    }
+    let raw = err.to_string();
+    extract_native_code(&raw)
+        .or_else(|| fallback_msg.and_then(extract_native_code))
+        .map(str::to_string)
+}
+
+/// Cause classifications for diagnostic codes not defined in `voyager_ogm::ErrorCode`
+/// (Python-only errors, emitted Python warnings, and report-only `UNDIRECTED_TRAVERSAL`).
+const PYTHON_ONLY_CAUSE_KINDS: &[(&str, &str)] = &[
+    ("SCHEMA_VALIDATION_ERROR", "user"),
+    ("FIELD_CONSTRAINT_ERROR", "user"),
+    ("DUCKDB_MULTISTATEMENT_PARAMS", "engine"),
+    ("DUCKDB_UNION_POLARS_FALLBACK", "engine"),
+    ("UNRESOLVED_TYPE_ANNOTATION", "user"),
+    ("UNIT_OF_WORK_IDENTITY_MAP_DISABLED", "user"),
+    ("RUNTIME_PARAM_KEY_COLLISION", "user"),
+    ("UNDIRECTED_TRAVERSAL", "user"),
+];
+
+fn is_known_dialect_name(name: &str) -> bool {
+    let trimmed = name.trim().trim_matches('\'');
+    if voyager_ogm::schema::DdlDialect::parse_str(trimmed).is_some() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    voyager_ogm::SUPPORTED_QUERY_DIALECTS
+        .iter()
+        .chain(voyager_ogm::SUPPORTED_QUERY_DIALECT_ALIASES.iter())
+        .any(|d| *d == lower)
+}
+
+fn unsupported_dialect_reason(msg: &str) -> &'static str {
+    if msg.starts_with("Unsupported query dialect:") {
+        "unknown_dialect"
+    } else if let Some((dialect_part, rest)) = msg.split_once(" does not support ") {
+        if (rest.contains("Supported DDL dialects:")
+            || rest.contains("relational table DDL generation"))
+            && !is_known_dialect_name(dialect_part)
+        {
+            "unknown_dialect"
+        } else {
+            "unsupported_feature"
+        }
+    } else if msg.contains("Supported DDL dialects:") {
+        "unknown_dialect"
+    } else {
+        "unsupported_feature"
+    }
+}
+
+fn make_voyager_err_with_context(
+    code: voyager_ogm::ErrorCode,
+    msg: impl Into<String>,
+    native_code: Option<&str>,
+    backend: Option<&str>,
+) -> PyErr {
+    let msg_str = msg.into();
     Python::attach(|py| {
-        let py_err = VoyagerError::new_err(msg.into());
-        let _ = py_err.value(py).setattr("code", code.as_str());
+        let py_err = if code == voyager_ogm::ErrorCode::TransactionError {
+            py.import("voyager_ogm._voyager_rs")
+                .and_then(|m| m.getattr("VoyagerTransactionError"))
+                .and_then(|cls| cls.call1((msg_str.as_str(),)))
+                .map(PyErr::from_value)
+                .unwrap_or_else(|_| VoyagerError::new_err(msg_str.clone()))
+        } else {
+            VoyagerError::new_err(msg_str.clone())
+        };
+        let val = py_err.value(py);
+        let _ = val.setattr("code", code.as_str());
+        let _ = val.setattr("severity", "error");
+        let ctx = PyDict::new(py);
+        if let Some(backend_name) = backend {
+            let _ = ctx.set_item("backend", backend_name);
+        }
+        if let Some(native) = native_code {
+            let _ = ctx.set_item("native_code", native);
+        }
+        if code == voyager_ogm::ErrorCode::UnsupportedDialect {
+            let _ = ctx.set_item("reason", unsupported_dialect_reason(&msg_str));
+        }
+        let _ = val.setattr("context", ctx);
+        let _ = val.setattr("docs_url", py.None());
+        let _ = val.setattr("skipped", PyList::empty(py));
         py_err
     })
+}
+
+fn make_voyager_err(code: voyager_ogm::ErrorCode, msg: impl Into<String>) -> PyErr {
+    make_voyager_err_with_context(code, msg, None, None)
+}
+
+fn make_native_transaction_err(msg: impl Into<String>) -> PyErr {
+    make_voyager_err_with_context(
+        voyager_ogm::ErrorCode::TransactionError,
+        msg,
+        None,
+        Some("native"),
+    )
 }
 
 /// Emits a Python `UserWarning` with the given message.
@@ -47,10 +222,20 @@ fn spec_error_to_py(error: voyager_ogm::spec::SpecError) -> PyErr {
             let _ = emit_user_warning(py, warning);
         }
         let py_err = VoyagerError::new_err(error.message().to_string());
-        let _ = py_err.value(py).setattr("code", error.code().as_str());
+        let val = py_err.value(py);
+        let _ = val.setattr("code", error.code().as_str());
+        let _ = val.setattr("severity", "error");
+        let ctx = PyDict::new(py);
         if let Some(path) = error.path() {
-            let _ = py_err.value(py).setattr("path", path);
+            let _ = val.setattr("path", path);
+            let _ = ctx.set_item("path", path);
         }
+        if error.code() == voyager_ogm::ErrorCode::UnsupportedDialect {
+            let _ = ctx.set_item("reason", unsupported_dialect_reason(error.message()));
+        }
+        let _ = val.setattr("context", ctx);
+        let _ = val.setattr("docs_url", py.None());
+        let _ = val.setattr("skipped", PyList::empty(py));
         py_err
     })
 }
@@ -167,8 +352,15 @@ where
 fn to_py_schema_err(err: voyager_ogm::Error) -> PyErr {
     Python::attach(|py| match err.code() {
         voyager_ogm::ErrorCode::UnsupportedDialect | voyager_ogm::ErrorCode::UnsupportedFeature => {
-            let py_err = PyNotImplementedError::new_err(err.to_string());
-            let _ = py_err.value(py).setattr("code", err.code().as_str());
+            let msg = err.to_string();
+            let py_err = PyNotImplementedError::new_err(msg.clone());
+            let val = py_err.value(py);
+            let _ = val.setattr("code", err.code().as_str());
+            let ctx = PyDict::new(py);
+            if err.code() == voyager_ogm::ErrorCode::UnsupportedDialect {
+                let _ = ctx.set_item("reason", unsupported_dialect_reason(&msg));
+            }
+            let _ = val.setattr("context", ctx);
             py_err
         }
         _ => make_voyager_err(err.code(), err.to_string()),
@@ -2829,71 +3021,59 @@ impl PyQueryBuilder {
     ) -> PyResult<Bound<'py, PyDict>> {
         check_warn_cypher_path_mode(py, dialect, self.inner.get_path_mode().as_deref())?;
 
-        let (mut arena, root) = self.inner.clone().try_build().map_err(|e| match e.code() {
-            voyager_ogm::ErrorCode::InvalidClause => {
-                make_voyager_err(voyager_ogm::ErrorCode::InvalidClause, e.to_string())
-            }
-            _ => PyValueError::new_err(e.to_string()),
-        })?;
+        let (mut arena, root) = self
+            .inner
+            .clone()
+            .try_build()
+            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
 
         if optimize {
             let opt_level = OptimizationLevel::from_str_opt(optimization_level);
             let optimizer = AstOptimizer::new(opt_level);
             optimizer
                 .optimize(&mut arena, root)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
         }
 
         let compiled = match dialect.to_lowercase().as_str() {
             "cypher" | "opencypher" | "neo4j" | "memgraph" => {
                 let mut emitter = CypherEmitter::new();
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                emitter.visit_query(&arena, root)
             }
             "falkordb" | "falkor" => {
                 let mut emitter = CypherEmitter::new().for_falkordb();
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                emitter.visit_query(&arena, root)
             }
             "sql_pgq" | "pgq" | "sql" => {
                 let name = graph_name.unwrap_or_else(|| "graph_table".into());
                 let mut emitter = SqlPgqEmitter::new(name);
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                emitter.visit_query(&arena, root)
             }
             "duckpgq" | "duck_pgq" => {
                 let name = graph_name.unwrap_or_else(|| "graph_table".into());
-                let mut emitter = SqlPgqEmitter::new(name).for_duckpgq();
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                let mut emitter = SqlPgqEmitter::new(name)
+                    .for_duckpgq()
+                    .with_dialect_name(dialect.to_lowercase());
+                emitter.visit_query(&arena, root)
             }
             "iso_gql" | "gql" => {
                 let mut emitter = IsoGqlEmitter::new();
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                emitter.visit_query(&arena, root)
             }
             "age" | "apache_age" | "postgres_age" => {
                 let name = graph_name
                     .unwrap_or_else(|| voyager_ogm::emitters::age::DEFAULT_AGE_GRAPH.into());
                 let mut emitter = AgeEmitter::new(name);
-                emitter
-                    .visit_query(&arena, root)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?
+                emitter.visit_query(&arena, root)
             }
             other => {
                 return Err(make_voyager_err(
                     voyager_ogm::ErrorCode::UnsupportedDialect,
-                    format!(
-                        "Unsupported query dialect: '{other}'. Choose from 'cypher', 'sql_pgq', 'iso_gql', or 'apache_age'."
-                    ),
+                    voyager_ogm::unsupported_query_dialect_message(other),
                 ));
             }
-        };
+        }
+        .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
 
         compiled_query_to_py_dict(py, &compiled)
     }
@@ -2904,7 +3084,7 @@ impl PyQueryBuilder {
             .inner
             .clone()
             .try_build()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
         let topology = GraphTopology::from_arena(&arena, Some(root));
         topology_to_py_dict(&topology, py)
     }
@@ -2920,7 +3100,7 @@ impl PyQueryBuilder {
             .inner
             .clone()
             .try_build()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
         let topology = GraphTopology::from_arena(&arena, Some(root));
         let reg = match registry {
             Some(r) => r.registry(),
@@ -4087,7 +4267,7 @@ impl PyNativeClient {
                 ..Default::default()
             },
         )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(net_err_to_py)?;
         Ok(Self { client })
     }
 
@@ -4107,7 +4287,7 @@ impl PyNativeClient {
     fn protocol_version_sync(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let client = self.client.clone();
         py.detach(|| get_tokio_runtime().block_on(async move { client.protocol_version().await }))
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .map_err(net_err_to_py)
     }
 
     /// Synchronously executes a query releasing the Python GIL during network I/O.
@@ -4128,7 +4308,7 @@ impl PyNativeClient {
                 get_tokio_runtime()
                     .block_on(async move { client.execute_rows(&query, &params_map).await })
             })
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(net_err_to_py)?;
 
         query_result_to_py(query_result)
     }
@@ -4151,7 +4331,7 @@ impl PyNativeClient {
                 get_tokio_runtime()
                     .block_on(async move { client.execute_arrow(&query, &params_map).await })
             })
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(net_err_to_py)?;
 
         query_result_to_py_arrow(query_result)
     }
@@ -4170,7 +4350,7 @@ impl PyNativeClient {
             let query_result = client
                 .execute_rows(&query, &params_map)
                 .await
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                .map_err(net_err_to_py)?;
 
             query_result_to_py(query_result)
         })
@@ -4190,7 +4370,7 @@ impl PyNativeClient {
             let query_result = client
                 .execute_arrow(&query, &params_map)
                 .await
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                .map_err(net_err_to_py)?;
 
             query_result_to_py_arrow(query_result)
         })
@@ -4269,18 +4449,14 @@ impl PyNativeClient {
         let client = self.client.clone();
         py.detach(|| get_tokio_runtime().block_on(async move { client.ping().await }))
             .map(|_| true)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .map_err(net_err_to_py)
     }
 
     /// Asynchronously checks database connectivity.
     fn ping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
-            client
-                .ping()
-                .await
-                .map(|_| true)
-                .map_err(|e| PyValueError::new_err(e.to_string()))
+            client.ping().await.map(|_| true).map_err(net_err_to_py)
         })
     }
 
@@ -4291,7 +4467,7 @@ impl PyNativeClient {
             .detach(|| {
                 get_tokio_runtime().block_on(async move { client.begin_transaction().await })
             })
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(net_err_to_py)?;
         Ok(PyNativeTransaction::from_handle(tx))
     }
 
@@ -4299,10 +4475,7 @@ impl PyNativeClient {
     fn begin_transaction<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
-            let tx = client
-                .begin_transaction()
-                .await
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let tx = client.begin_transaction().await.map_err(net_err_to_py)?;
             Ok(PyNativeTransaction::from_handle(tx))
         })
     }
@@ -4325,10 +4498,10 @@ impl PyNativeClient {
 }
 
 fn net_err_to_py(err: voyager_drivers::NetError) -> PyErr {
-    match err {
-        voyager_drivers::NetError::TransactionError(_) => PyRuntimeError::new_err(err.to_string()),
-        other => PyValueError::new_err(other.to_string()),
-    }
+    let code = err.code();
+    let native_code = native_code_for_net_error(&err, None);
+    let msg = err.to_string();
+    make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
 }
 
 type NativeTransactionHandle =
@@ -4407,10 +4580,10 @@ impl PyNativeTransaction {
     fn ensure_active(&self) -> PyResult<()> {
         match self.state.load(Ordering::Acquire) {
             TX_STATE_ACTIVE => Ok(()),
-            TX_STATE_FAILED => Err(PyRuntimeError::new_err(
+            TX_STATE_FAILED => Err(make_native_transaction_err(
                 "transaction is aborted; roll back before executing or committing more statements",
             )),
-            _ => Err(PyRuntimeError::new_err(
+            _ => Err(make_native_transaction_err(
                 "Transaction is not active; it was already committed or rolled back",
             )),
         }
@@ -4419,7 +4592,7 @@ impl PyNativeTransaction {
     fn ensure_rollback_allowed(&self) -> PyResult<()> {
         match self.state.load(Ordering::Acquire) {
             TX_STATE_ACTIVE | TX_STATE_FAILED => Ok(()),
-            _ => Err(PyRuntimeError::new_err(
+            _ => Err(make_native_transaction_err(
                 "Transaction is not active; it was already committed or rolled back",
             )),
         }
@@ -4432,7 +4605,7 @@ impl PyNativeTransaction {
 
     fn take(&self) -> PyResult<NativeTransactionHandle> {
         self.inner.lock().take().ok_or_else(|| {
-            PyRuntimeError::new_err("Transaction is not active; no pooled connection is leased")
+            make_native_transaction_err("Transaction is not active; no pooled connection is leased")
         })
     }
 
@@ -4444,7 +4617,7 @@ impl PyNativeTransaction {
         if self.supports_savepoints {
             Ok(())
         } else {
-            Err(PyRuntimeError::new_err(
+            Err(make_native_transaction_err(
                 "Savepoints are not supported by this backend (Bolt/Neo4j/Memgraph has no savepoints)",
             ))
         }
@@ -4547,7 +4720,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.execute_rows(&query, &params_map).await;
@@ -4577,7 +4750,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.execute_arrow(&query, &params_map).await;
@@ -4643,7 +4816,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.open_stream_cursor(&query, &params_map, &options).await;
@@ -4688,7 +4861,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             match tx.commit().await {
@@ -4740,7 +4913,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             match tx.rollback().await {
@@ -4786,7 +4959,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.savepoint(&name).await;
@@ -4829,7 +5002,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.rollback_to_savepoint(&name).await;
@@ -4867,7 +5040,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.release_savepoint(&name).await;
@@ -4960,6 +5133,7 @@ impl Drop for StreamFutureGuard {
 #[derive(Debug)]
 enum StreamOpError {
     Net(voyager_drivers::NetError),
+    Transaction(String),
     Runtime(String),
 }
 
@@ -4967,6 +5141,7 @@ impl StreamOpError {
     fn into_py_err(self) -> PyErr {
         match self {
             Self::Net(err) => net_err_to_py(err),
+            Self::Transaction(msg) => make_native_transaction_err(msg),
             Self::Runtime(msg) => PyRuntimeError::new_err(msg),
         }
     }
@@ -4976,7 +5151,7 @@ impl std::fmt::Display for StreamOpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Net(err) => write!(f, "{err}"),
-            Self::Runtime(msg) => write!(f, "{msg}"),
+            Self::Transaction(msg) | Self::Runtime(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -5030,7 +5205,7 @@ async fn pull_next_chunk_async(
                 None => {
                     if tx_state.load(Ordering::Acquire) != TX_STATE_ACTIVE {
                         state.store(STREAM_STATE_CLOSED, Ordering::Release);
-                        Err(StreamOpError::Runtime(
+                        Err(StreamOpError::Transaction(
                             "Transaction is not active; stream cannot continue".to_string(),
                         ))
                     } else {
@@ -5759,6 +5934,12 @@ impl PyNativeCircuitRouter {
     #[staticmethod]
     fn is_semantic_error(error_msg: &str) -> bool {
         voyager_drivers::is_semantic_error(error_msg)
+    }
+
+    /// Returns the registered diagnostic code for a semantic query error string, if any.
+    #[staticmethod]
+    fn semantic_error_code(error_msg: &str) -> Option<&'static str> {
+        voyager_drivers::circuit::find_semantic_pattern(error_msg).map(|sp| sp.code.as_str())
     }
 
     /// Classifies an error string as "semantic" or "transient".
@@ -7970,10 +8151,10 @@ fn introspect_schema_json(py: Python<'_>, uri: &str, sample_size: usize) -> PyRe
                 .block_on(async move { voyager_drivers::introspect(&parsed, &options).await })
         })
         .map_err(|error| {
-            make_voyager_err(
-                error.code(),
-                voyager_drivers::introspect::describe_error(&error),
-            )
+            let code = error.code();
+            let msg = voyager_drivers::introspect::describe_error(&error);
+            let native_code = native_code_for_net_error(&error, Some(&msg));
+            make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
         })?;
     serde_json::to_string(&schema.to_json_value())
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))
@@ -8044,8 +8225,16 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // `skipped` is initialized to an empty list on every instance; schema helpers replace it with the
     // statements skipped on Neo4j Community. The class-level default also covers errors raised from Rust,
     // which bypass this Python __init__.
+    let cause_kinds = PyDict::new(m.py());
+    for code in voyager_ogm::ErrorCode::ALL {
+        cause_kinds.set_item(code.as_str(), code.cause_kind())?;
+    }
+    for (code, kind) in PYTHON_ONLY_CAUSE_KINDS {
+        cause_kinds.set_item(*code, *kind)?;
+    }
+    m.add("_VOYAGER_CAUSE_KINDS", cause_kinds)?;
     m.py().run(
-        c"def _init(self, message='', *args, code=None, **kwargs):\n    super(type(self), self).__init__(message, *args, **kwargs)\n    self.code = code\n    self.path = None\n    self.skipped = []\nVoyagerError.__init__ = _init\nVoyagerError.path = None\nVoyagerError.skipped = []\n",
+        c"import types as _types\n_cause_kind_map = _types.MappingProxyType(dict(_VOYAGER_CAUSE_KINDS))\ndel _VOYAGER_CAUSE_KINDS\ndel _types\ndef _init(self, message='', *args, code=None, context=None, docs_url=None, path=None, skipped=None, **kwargs):\n    super(VoyagerError, self).__init__(message, *args, **kwargs)\n    self.code = code\n    self.severity = 'error'\n    self.context = dict(context) if context is not None else {}\n    self.docs_url = docs_url\n    self.path = path\n    self.skipped = list(skipped) if skipped is not None else []\ndef _cause_kind(self, _map=_cause_kind_map):\n    if isinstance(self.code, str):\n        return _map.get(self.code)\n    return None\ndel _cause_kind_map\nVoyagerError.__init__ = _init\nVoyagerError.code = None\nVoyagerError.severity = 'error'\nVoyagerError.context = {}\nVoyagerError.docs_url = None\nVoyagerError.path = None\nVoyagerError.skipped = []\nVoyagerError.cause_kind = property(_cause_kind)\nclass VoyagerTransactionError(VoyagerError, RuntimeError):\n    pass\n",
         Some(&m.dict()),
         None,
     )?;
@@ -8140,5 +8329,107 @@ mod tests {
             age_columns: Vec::new(),
         };
         assert!(!result.has_age_columns());
+    }
+
+    #[test]
+    fn extract_native_code_parses_sqlstate_and_neo4j_status() {
+        assert_eq!(
+            extract_native_code("ERROR: relation \"foo\" does not exist (SQLSTATE 42P01)"),
+            Some("42P01")
+        );
+        assert_eq!(
+            extract_native_code("Neo.ClientError.Statement.SyntaxError: Invalid token"),
+            Some("Neo.ClientError.Statement.SyntaxError")
+        );
+        assert_eq!(
+            extract_native_code("Execution error: Neo.DatabaseError.General.UnknownError."),
+            Some("Neo.DatabaseError.General.UnknownError")
+        );
+        assert_eq!(
+            extract_native_code("Neo.TransientError.Transaction.DeadlockDetected"),
+            Some("Neo.TransientError.Transaction.DeadlockDetected")
+        );
+        assert_eq!(
+            extract_native_code("Connection refused (bolt://user:secret@host:7687)"),
+            None
+        );
+        assert_eq!(
+            extract_native_code(
+                "Invalid connection URI: Malformed URI 'bolt://Neo.A.B:***@[::1': invalid IPv6 address"
+            ),
+            None
+        );
+        assert_eq!(extract_native_code("Neo.ClientError.Statement"), None);
+        assert_eq!(
+            extract_native_code("Neo.ClientError.Statement.SyntaxError.Extra"),
+            None
+        );
+        assert_eq!(
+            extract_native_code("Neo.OtherError.Statement.SyntaxError"),
+            None
+        );
+    }
+
+    #[test]
+    fn net_error_native_code_allows_auth_and_excludes_invalid_uri() {
+        let neo_auth = voyager_drivers::NetError::AuthenticationFailed(
+            "Neo.ClientError.Security.Unauthorized: The client is unauthorized due to authentication failure."
+                .to_string(),
+        );
+        assert_eq!(
+            native_code_for_net_error(&neo_auth, None).as_deref(),
+            Some("Neo.ClientError.Security.Unauthorized")
+        );
+
+        let pg_auth = voyager_drivers::NetError::AuthenticationFailed(
+            "password authentication failed for user \"alice\" (SQLSTATE 28P01)".to_string(),
+        );
+        assert_eq!(
+            native_code_for_net_error(&pg_auth, None).as_deref(),
+            Some("28P01")
+        );
+
+        let bad_uri = voyager_drivers::NetError::InvalidUri(
+            "Malformed URI 'bolt://Neo.ClientError.Security.Unauthorized:***@[::1'".to_string(),
+        );
+        assert_eq!(native_code_for_net_error(&bad_uri, None), None);
+
+        let conn_failed = voyager_drivers::NetError::ConnectionFailed(
+            "Connection refused for bolt://Neo.ClientError.Security.Unauthorized:***@127.0.0.1:7687"
+                .to_string(),
+        );
+        assert_eq!(native_code_for_net_error(&conn_failed, None), None);
+    }
+
+    #[test]
+    fn unsupported_dialect_reason_distinguishes_unknown_and_feature() {
+        assert_eq!(
+            unsupported_dialect_reason("Unsupported query dialect: 'mongodb'. Choose from: ..."),
+            "unknown_dialect"
+        );
+        assert_eq!(
+            unsupported_dialect_reason(
+                "'bogus' does not support DDL generation. Supported DDL dialects: ..."
+            ),
+            "unknown_dialect"
+        );
+        assert_eq!(
+            unsupported_dialect_reason(
+                "mongodb does not support relational table DDL generation (supported: 'postgres', 'duckdb')"
+            ),
+            "unknown_dialect"
+        );
+        assert_eq!(
+            unsupported_dialect_reason(
+                "cypher does not support relational table DDL generation (supported: 'postgres', 'duckdb')"
+            ),
+            "unsupported_feature"
+        );
+        assert_eq!(
+            unsupported_dialect_reason(
+                "Apache AGE does not support Cypher 'CREATE CONSTRAINT' queries."
+            ),
+            "unsupported_feature"
+        );
     }
 }

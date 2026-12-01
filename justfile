@@ -174,6 +174,10 @@ fmt-check:
 changelog-check:
     uv run python scripts/check_changelog.py --format
 
+# Validate spec/diagnostics/registry.toml against Rust ErrorCode and Python constants
+diagnostics-check:
+    uv run --no-sync python scripts/check_diagnostics.py
+
 # Lint code across Rust and Python
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
@@ -207,7 +211,7 @@ typecheck:
     uv run --no-sync mypy packages/python/voyager_ogm
 
 # Full Continuous Integration (CI) verification suite
-ci: fmt-check lint deny machete audit test
+ci: fmt-check lint diagnostics-check deny machete audit test
     @echo "[PASS] Full CI verification passed with 0 errors!"
 
 # The branch may be based on main (normal minor/major release) or on release/X.Y (patch release).

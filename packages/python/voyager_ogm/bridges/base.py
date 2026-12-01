@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import operator
 import re
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -570,9 +570,9 @@ class AsyncDatabaseBridge(Protocol):
         """
         ...
 
-    async def execute_to_polars(
+    def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
-    ) -> pl.DataFrame:
+    ) -> Coroutine[Any, Any, pl.DataFrame]:
         """Executes a compiled statement and returns records as a Polars DataFrame.
 
         Args:
@@ -629,6 +629,10 @@ def _validate_savepoint_name(name: str) -> str:
 _SAFE_GRAPH_NAME_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
 
+class _VoyagerInputValueError(ValueError):
+    """Internal marker subclass for Voyager-originated input validation ValueErrors."""
+
+
 def validate_graph_name(graph_name: str) -> str:
     """Validates that a graph name is a safe SQL/AGE identifier.
 
@@ -647,21 +651,33 @@ def validate_graph_name(graph_name: str) -> str:
         ValueError: If graph_name is not a valid identifier.
     """
     if not isinstance(graph_name, str) or not _SAFE_GRAPH_NAME_REGEX.match(graph_name):
-        raise ValueError(
+        raise _VoyagerInputValueError(
             f"Invalid graph name {graph_name!r}. Graph names must be valid alphanumeric/underscore "
             "identifiers (1-63 characters, starting with an ASCII letter or underscore)."
         )
     return graph_name
 
 
-def mask_uri_password(uri: str) -> str:
-    """Masks password credentials in a database URI for safe error messages and logging.
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"([?&#])([^=&#\s\"'<>]*(?:password|token|secret)[^=&#\s\"'<>]*)=([^&#\s\"'<>]+)",
+    re.IGNORECASE,
+)
 
-    Replaces password with '***' while retaining username, host, port, path, and query.
-    For non-string or non-URI inputs, returns the input converted to string.
+
+def mask_uri_password(uri: str) -> str:
+    """Masks password credentials in a database URI or libpq DSN for safe error messages and logging.
+
+    Replaces userinfo passwords, sensitive query/fragment parameters, and libpq key/value
+    ``password=...`` parameters with '***' while retaining username, host, port, path, and
+    non-sensitive parameters. For non-string inputs or plain text, returns the string unchanged.
     """
-    if not isinstance(uri, str) or "://" not in uri:
+    if not isinstance(uri, str):
         return str(uri)
+    if "://" not in uri:
+        from voyager_ogm.errors import _redact_libpq_dsn
+
+        return _redact_libpq_dsn(uri)
+    result = uri
     try:
         scheme, rest = uri.split("://", 1)
         slash_idx = rest.find("/")
@@ -680,7 +696,7 @@ def mask_uri_password(uri: str) -> str:
                 masked_authority = f"{user}:***@{hostport}"
             else:
                 masked_authority = f"{userinfo}@{hostport}"
-            return f"{scheme}://{masked_authority}{rest[limit:]}"
+            result = f"{scheme}://{masked_authority}{rest[limit:]}"
     except Exception:
-        pass
-    return uri
+        result = uri
+    return _SENSITIVE_QUERY_PARAM_RE.sub(r"\1\2=***", result)

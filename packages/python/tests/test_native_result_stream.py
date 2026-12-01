@@ -613,8 +613,14 @@ def test_in_transaction_stream_fail_fast_commit_rollback_and_cancel() -> None:
         s = tx.stream_sync("ROWS 25", fetch_size=10)
         assert tx.has_open_stream is True
 
-        with pytest.raises(RuntimeError, match="active stream"):
+        with pytest.raises(RuntimeError, match="active stream") as tx_exc:
             tx.execute_sync("RETURN 1")
+        from voyager_ogm import VoyagerError
+
+        assert isinstance(tx_exc.value, VoyagerError)
+        assert tx_exc.value.code == "TRANSACTION_ERROR"
+        assert tx_exc.value.cause_kind == "user"
+        assert tx_exc.value.context.get("backend") == "native"
         with pytest.raises(RuntimeError, match="active stream"):
             tx.execute_arrow_sync("RETURN 1")
         with pytest.raises(RuntimeError, match="active stream"):
@@ -779,6 +785,93 @@ def test_arrow_c_stream_locked_schema_widening_and_drift_error() -> None:
         gc.collect()
         assert client._pool_metrics()["active_count"] == 0
         assert client.execute_sync("RETURN 1").to_dicts() == [{"n": 1}]
+    finally:
+        client.close()
+        stub.close()
+
+
+def test_native_transaction_lifecycle_guards_raise_voyager_transaction_error() -> None:
+    from voyager_ogm import VoyagerError, VoyagerTransactionError
+
+    stub = _BoltStreamStub()
+    client = NativeClient(stub.uri, min_idle=0, max_size=1, acquire_timeout=1.0)
+    try:
+        tx = client.begin_transaction_sync()
+        tx.commit_sync()
+        for call in (
+            tx.commit_sync,
+            tx.rollback_sync,
+            lambda: tx.execute_sync("RETURN 1"),
+            lambda: tx.execute_arrow_sync("RETURN 1"),
+            lambda: tx.stream_sync("RETURN 1"),
+        ):
+            with pytest.raises(VoyagerTransactionError) as exc_info:
+                call()
+            err = exc_info.value
+            assert isinstance(err, VoyagerError)
+            assert isinstance(err, RuntimeError)
+            assert isinstance(err, ValueError)
+            assert err.code == "TRANSACTION_ERROR"
+            assert err.cause_kind == "user"
+            assert err.context.get("backend") == "native"
+
+        tx2 = client.begin_transaction_sync()
+        tx2.rollback_sync()
+        with pytest.raises(VoyagerTransactionError) as rb_exc:
+            tx2.execute_sync("RETURN 1")
+        assert rb_exc.value.code == "TRANSACTION_ERROR"
+
+        # N4: stream continuation after rollback raises VoyagerTransactionError
+        tx_stream_rb = client.begin_transaction_sync()
+        stream_rb = tx_stream_rb.stream_sync("ROWS 50", fetch_size=10)
+        assert stream_rb.next_chunk_sync() is not None
+        tx_stream_rb.rollback_sync()
+        with pytest.raises(VoyagerTransactionError) as cont_exc:
+            stream_rb.next_chunk_sync()
+        assert isinstance(cont_exc.value, VoyagerError)
+        assert cont_exc.value.code == "TRANSACTION_ERROR"
+        assert cont_exc.value.cause_kind == "user"
+        assert cont_exc.value.context.get("backend") == "native"
+        stream_rb.close_sync()
+
+        tx3 = client.begin_transaction_sync()
+        with pytest.raises(VoyagerTransactionError) as sp_exc:
+            tx3.savepoint_sync("sp1")
+        assert sp_exc.value.code == "TRANSACTION_ERROR"
+        tx3.rollback_sync()
+
+        async def _check_async() -> None:
+            atx = await client.begin_transaction()
+            await atx.commit()
+            for coro_factory in (
+                atx.commit,
+                atx.rollback,
+                lambda: atx.execute("RETURN 1"),
+                lambda: atx.execute_arrow("RETURN 1"),
+                lambda: atx.stream("RETURN 1"),
+            ):
+                with pytest.raises(VoyagerTransactionError) as a_exc:
+                    await coro_factory()
+                assert a_exc.value.code == "TRANSACTION_ERROR"
+                assert a_exc.value.cause_kind == "user"
+
+            atx2 = await client.begin_transaction()
+            await atx2.rollback()
+            with pytest.raises(VoyagerTransactionError) as a_rb_exc:
+                await atx2.execute("RETURN 1")
+            assert a_rb_exc.value.code == "TRANSACTION_ERROR"
+
+            atx_stream_rb = await client.begin_transaction()
+            astream_rb = await atx_stream_rb.stream("ROWS 50", fetch_size=10)
+            assert await astream_rb.next_chunk() is not None
+            await atx_stream_rb.rollback()
+            with pytest.raises(VoyagerTransactionError) as a_cont_exc:
+                await astream_rb.next_chunk()
+            assert a_cont_exc.value.code == "TRANSACTION_ERROR"
+            assert a_cont_exc.value.cause_kind == "user"
+            await astream_rb.close()
+
+        asyncio.run(_check_async())
     finally:
         client.close()
         stub.close()

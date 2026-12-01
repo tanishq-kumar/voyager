@@ -44,9 +44,7 @@ fn emit_bulk_query(
         }),
         other => Err(Error::UnsupportedDialect {
             dialect: other.to_string(),
-            feature: "bulk ingestion (choose 'cypher', 'iso_gql', 'apache_age', 'sql_pgq', or \
-                      'duckpgq')"
-                .to_string(),
+            feature: crate::emitters::unsupported_query_dialect_message(other),
         }),
     }
 }

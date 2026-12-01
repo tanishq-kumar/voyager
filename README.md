@@ -20,6 +20,12 @@ Pick the package that matches what you are building:
 | Use native Bolt, PostgreSQL, and Redis drivers from Rust | [`voyager-drivers` on crates.io](https://crates.io/crates/voyager-drivers) | `cargo add voyager-drivers` |
 | Compile and validate Query Specs and check connections with the `voyager` CLI | [`voyager-cli` on crates.io](https://crates.io/crates/voyager-cli) | `cargo install voyager-cli` |
 
+> [!IMPORTANT]
+> **Pre-1.0: minor releases may contain breaking changes.** Until 1.0.0, a new minor version (for example 0.4 → 0.5) can change the API, while patch releases (0.4.x) only fix bugs. Pin to a minor version and read the [CHANGELOG](CHANGELOG.md) before upgrading:
+>
+> - Python: `pip install "voyager-ogm>=0.4,<0.5"` (or `voyager-ogm~=0.4.0` in `pyproject.toml` / `requirements.txt`).
+> - Rust: `voyager-ogm = "0.4"` in `Cargo.toml` already stays on 0.4.x; Cargo never upgrades it to 0.5 on its own.
+
 ### Python
 
 [![PyPI](https://img.shields.io/pypi/v/voyager-ogm.svg?label=PyPI)](https://pypi.org/project/voyager-ogm/)

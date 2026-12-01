@@ -544,14 +544,24 @@ fn test_validate_topology_conformance() {
         GraphTopology::from_query_str("MATCH (c:Company)-[:ACTED_IN]->(m:Movie) RETURN c, m");
     let report = registry.validate_topology(&bad_endpoints_topo);
     assert!(!report.is_valid);
-    assert!(report.error_messages()[0].contains("cannot connect source label(s) [\"Company\"]"));
+    assert!(
+        report.error_messages()[0].contains("cannot connect source label(s) Company"),
+        "{}",
+        report.error_messages()[0]
+    );
 
     // 5. Property type mismatch
     let type_mismatch_topo =
         GraphTopology::from_query_str("MATCH (p:Person) WHERE p.age = 'twenty' RETURN p");
     let report = registry.validate_topology(&type_mismatch_topo);
     assert!(!report.is_valid);
-    assert!(report.error_messages()[0].contains("Property 'Person.age' expects type INTEGER"));
+    assert!(
+        report.error_messages()[0].contains(
+            "Property 'Person.age' expects type INTEGER, but received the string \"twenty\""
+        ),
+        "{}",
+        report.error_messages()[0]
+    );
 
     // 6. Undirected traversal warning
     let undirected_topo =
