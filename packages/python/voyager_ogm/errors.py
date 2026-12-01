@@ -6,10 +6,12 @@ All symbolic diagnostic codes declared here are verified in CI against
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import difflib
 import inspect
 import re
+import sys
 import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -254,10 +256,15 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 
 
 def _mark_coroutine_function(fn: _F) -> _F:
-    """Marks a sync wrapper returning a coroutine as a coroutine function on Python 3.12+."""
+    """Marks a sync wrapper returning a coroutine as a coroutine function."""
     marker = getattr(inspect, "markcoroutinefunction", None)
     if callable(marker):
         return marker(fn)
+    if sys.version_info < (3, 12):
+        coroutines_mod = getattr(asyncio, "coroutines", None)
+        coro_marker = getattr(coroutines_mod, "_is_coroutine", None)
+        if coro_marker is not None:
+            fn.__dict__["_is_coroutine"] = coro_marker
     return fn
 
 
@@ -443,15 +450,31 @@ def _redact_uri_credentials(text: str) -> str:
     return _URI_USERINFO_RE.sub(r"\1://\2:***@", text)
 
 
-def _redact_exception(exc: BaseException) -> BaseException:
-    """Returns a redacted stand-in exception if ``exc`` exposes URI userinfo."""
+def _redact_exception(exc: BaseException, *, _seen: set[int] | None = None) -> BaseException:
+    """Returns a redacted stand-in exception if ``exc`` (or its chain) exposes URI userinfo."""
+    seen = set() if _seen is None else _seen
+    if id(exc) in seen:
+        return exc
+    seen.add(id(exc))
+
     raw_str = str(exc)
     redacted_str = _redact_uri_credentials(raw_str)
     raw_args = getattr(exc, "args", ())
     redacted_args = tuple(
         _redact_uri_credentials(arg) if isinstance(arg, str) else arg for arg in raw_args
     )
-    if redacted_str == raw_str and redacted_args == raw_args:
+    raw_cause = exc.__cause__
+    raw_context = exc.__context__
+    redacted_cause = _redact_exception(raw_cause, _seen=seen) if raw_cause is not None else None
+    redacted_context = (
+        _redact_exception(raw_context, _seen=seen) if raw_context is not None else None
+    )
+    if (
+        redacted_str == raw_str
+        and redacted_args == raw_args
+        and redacted_cause is raw_cause
+        and redacted_context is raw_context
+    ):
         return exc
 
     candidate: BaseException | None = None
@@ -465,8 +488,13 @@ def _redact_exception(exc: BaseException) -> BaseException:
         and str(candidate) == redacted_str
         and _redact_uri_credentials(str(candidate)) == str(candidate)
     ):
-        return candidate
-    return Exception(f"{type(exc).__name__}: {redacted_str}")
+        out: BaseException = candidate
+    else:
+        out = Exception(f"{type(exc).__name__}: {redacted_str}")
+    out.__cause__ = redacted_cause
+    out.__context__ = redacted_context
+    out.__suppress_context__ = exc.__suppress_context__
+    return out
 
 
 def extract_native_error_code(exc: BaseException) -> str | None:
@@ -528,7 +556,9 @@ def wrap_driver_error(
     Automatically extracts `native_code` (SQLSTATE or Neo4j status code) from ``exc`` when
     present. When ``exc`` contains URI credentials, ``__cause__`` is replaced with a redacted
     stand-in and ``__suppress_context__`` is set so tracebacks do not leak secrets. Callers
-    should raise the returned error with ``raise err from err.__cause__`` (not ``from exc``).
+    inside an ``except`` block should raise the returned error outside the ``except`` block
+    with ``raise err from err.__cause__`` (not ``from exc``) so Python does not attach the
+    raw exception to ``err.__context__``.
     """
     ctx: dict[str, Any] = {}
     if engine is not None:

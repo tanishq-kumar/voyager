@@ -124,6 +124,22 @@ const PYTHON_ONLY_CAUSE_KINDS: &[(&str, &str)] = &[
     ("UNDIRECTED_TRAVERSAL", "user"),
 ];
 
+fn unsupported_dialect_reason(msg: &str) -> &'static str {
+    if msg.starts_with("Unsupported query dialect:") || msg.contains("Supported DDL dialects:") {
+        "unknown_dialect"
+    } else if let Some((dialect_part, rest)) = msg.split_once(" does not support ") {
+        if rest.contains("relational table DDL generation")
+            && voyager_ogm::schema::DdlDialect::parse_str(dialect_part.trim()).is_none()
+        {
+            "unknown_dialect"
+        } else {
+            "unsupported_feature"
+        }
+    } else {
+        "unsupported_feature"
+    }
+}
+
 fn make_voyager_err_with_context(
     code: voyager_ogm::ErrorCode,
     msg: impl Into<String>,
@@ -150,6 +166,9 @@ fn make_voyager_err_with_context(
         }
         if let Some(native) = native_code {
             let _ = ctx.set_item("native_code", native);
+        }
+        if code == voyager_ogm::ErrorCode::UnsupportedDialect {
+            let _ = ctx.set_item("reason", unsupported_dialect_reason(&msg_str));
         }
         let _ = val.setattr("context", ctx);
         let _ = val.setattr("docs_url", py.None());
@@ -195,6 +214,9 @@ fn spec_error_to_py(error: voyager_ogm::spec::SpecError) -> PyErr {
         if let Some(path) = error.path() {
             let _ = val.setattr("path", path);
             let _ = ctx.set_item("path", path);
+        }
+        if error.code() == voyager_ogm::ErrorCode::UnsupportedDialect {
+            let _ = ctx.set_item("reason", unsupported_dialect_reason(error.message()));
         }
         let _ = val.setattr("context", ctx);
         let _ = val.setattr("docs_url", py.None());
@@ -5101,6 +5123,7 @@ impl Drop for StreamFutureGuard {
 #[derive(Debug)]
 enum StreamOpError {
     Net(voyager_drivers::NetError),
+    Transaction(String),
     Runtime(String),
 }
 
@@ -5108,6 +5131,7 @@ impl StreamOpError {
     fn into_py_err(self) -> PyErr {
         match self {
             Self::Net(err) => net_err_to_py(err),
+            Self::Transaction(msg) => make_native_transaction_err(msg),
             Self::Runtime(msg) => PyRuntimeError::new_err(msg),
         }
     }
@@ -5117,7 +5141,7 @@ impl std::fmt::Display for StreamOpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Net(err) => write!(f, "{err}"),
-            Self::Runtime(msg) => write!(f, "{msg}"),
+            Self::Transaction(msg) | Self::Runtime(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -5171,7 +5195,7 @@ async fn pull_next_chunk_async(
                 None => {
                     if tx_state.load(Ordering::Acquire) != TX_STATE_ACTIVE {
                         state.store(STREAM_STATE_CLOSED, Ordering::Release);
-                        Err(StreamOpError::Runtime(
+                        Err(StreamOpError::Transaction(
                             "Transaction is not active; stream cannot continue".to_string(),
                         ))
                     } else {
@@ -8365,5 +8389,37 @@ mod tests {
                 .to_string(),
         );
         assert_eq!(native_code_for_net_error(&conn_failed, None), None);
+    }
+
+    #[test]
+    fn unsupported_dialect_reason_distinguishes_unknown_and_feature() {
+        assert_eq!(
+            unsupported_dialect_reason("Unsupported query dialect: 'mongodb'. Choose from: ..."),
+            "unknown_dialect"
+        );
+        assert_eq!(
+            unsupported_dialect_reason(
+                "'bogus' does not support DDL generation. Supported DDL dialects: ..."
+            ),
+            "unknown_dialect"
+        );
+        assert_eq!(
+            unsupported_dialect_reason(
+                "mongodb does not support relational table DDL generation (supported: 'postgres', 'duckdb')"
+            ),
+            "unknown_dialect"
+        );
+        assert_eq!(
+            unsupported_dialect_reason(
+                "cypher does not support relational table DDL generation (supported: 'postgres', 'duckdb')"
+            ),
+            "unsupported_feature"
+        );
+        assert_eq!(
+            unsupported_dialect_reason(
+                "Apache AGE does not support Cypher 'CREATE CONSTRAINT' queries."
+            ),
+            "unsupported_feature"
+        );
     }
 }

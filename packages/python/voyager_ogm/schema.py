@@ -588,6 +588,7 @@ class SchemaManager:
             raise VoyagerError(
                 f"Unsupported DDL dialect: '{dialect}'. Choose from {_DDL_DIALECT_CHOICES}.",
                 code="UNSUPPORTED_DIALECT",
+                context={"reason": "unknown_dialect"},
             )
         if isinstance(model, str):
             registry = SchemaRegistry.global_registry()
@@ -734,6 +735,7 @@ class SchemaManager:
         raise VoyagerError(
             f"Unsupported DDL dialect: '{dialect}'. Choose from {_DDL_DIALECT_CHOICES}.",
             code="UNSUPPORTED_DIALECT",
+            context={"reason": "unknown_dialect"},
         )
 
     @classmethod

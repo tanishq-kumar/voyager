@@ -509,6 +509,123 @@ def f(dynamic_name: str) -> None:
         assert any("UNREGISTERED_RAW_WARN" in err for err in errors)
         assert any("raw warnings.warn()" in err for err in errors)
 
+    def test_fails_on_alias_imported_constant_reserved_and_variable_category_bypasses(
+        self, tmp_path: Path
+    ) -> None:
+        checker = _load_checker()
+        base_reg = (REPO_ROOT / "spec" / "diagnostics" / "registry.toml").read_text("utf-8")
+
+        def _validate(pkg: dict[str, str], reg_text: str = base_reg) -> list[str]:
+            reg = tmp_path / "registry.toml"
+            reg.write_text(reg_text, encoding="utf-8")
+            pkg_dir = tmp_path / "pkg"
+            if pkg_dir.exists():
+                import shutil
+
+                shutil.rmtree(pkg_dir)
+            pkg_dir.mkdir()
+            for fname, src in pkg.items():
+                (pkg_dir / fname).write_text(src, encoding="utf-8")
+            return checker.validate_registry(
+                reg,
+                rust_path=REPO_ROOT / "crates" / "voyager-ogm" / "src" / "error.rs",
+                python_path=None,
+                schema_path=None,
+                python_pkg_dir=pkg_dir,
+                emitters_path=REPO_ROOT / "crates" / "voyager-ogm" / "src" / "emitters" / "mod.rs",
+                pyo3_path=REPO_ROOT / "crates" / "voyager-pyo3" / "src" / "lib.rs",
+            )
+
+        # (a) Local alias of emit_warning
+        errs_a = _validate(
+            {
+                "m.py": (
+                    "from voyager_ogm.errors import emit_warning\n"
+                    "ew = emit_warning\n"
+                    "def f() -> None:\n    ew('BRAND_NEW_WARN', 'x')\n"
+                )
+            }
+        )
+        assert any("BRAND_NEW_WARN" in e for e in errs_a)
+
+        # (b) Local alias of VoyagerError
+        errs_b = _validate(
+            {
+                "m.py": (
+                    "from voyager_ogm import VoyagerError\n"
+                    "VE = VoyagerError\n"
+                    "def f() -> None:\n    raise VE('x', code='BRAND_NEW_ERR')\n"
+                )
+            }
+        )
+        assert any("BRAND_NEW_ERR" in e for e in errs_b)
+
+        # (c) Error code imported from a sibling module + unresolvable dynamic name
+        errs_c = _validate(
+            {
+                "m.py": (
+                    "from voyager_ogm import VoyagerError\n"
+                    "from other import CODE\n"
+                    "def f(dyn: str) -> None:\n"
+                    "    if dyn:\n        raise VoyagerError('x', code=CODE)\n"
+                    "    raise VoyagerError('y', code=dyn)\n"
+                ),
+                "other.py": "CODE = 'BRAND_NEW_ERR2'\n",
+            }
+        )
+        assert any("BRAND_NEW_ERR2" in e for e in errs_c)
+        assert any("dyn" in e and "VoyagerError()" in e for e in errs_c)
+
+        # (d) Local alias of warnings.warn
+        errs_d = _validate(
+            {
+                "m.py": (
+                    "import warnings\n"
+                    "from voyager_ogm.errors import VoyagerWarning\n"
+                    "w = warnings.warn\n"
+                    "def f() -> None:\n    w('[BRAND_NEW_WARN_W] x', VoyagerWarning)\n"
+                )
+            }
+        )
+        assert any("raw warnings.warn()" in e for e in errs_d)
+        assert any("BRAND_NEW_WARN_W" in e for e in errs_d)
+
+        # (e) Raw warnings.warn with a variable / unresolved category
+        errs_e = _validate(
+            {
+                "m.py": (
+                    "import warnings\n"
+                    "from voyager_ogm.errors import VoyagerWarning\n"
+                    "def f(unknown_cat: type[Warning]) -> None:\n"
+                    "    cat = VoyagerWarning\n"
+                    "    warnings.warn('[BRAND_NEW_WARN2] x', cat)\n"
+                    "    warnings.warn('plain', unknown_cat)\n"
+                )
+            }
+        )
+        assert any("VoyagerWarning subclass" in e for e in errs_e)
+        assert any("unresolved or non-stdlib warning category" in e for e in errs_e)
+
+        # (f) Reserved code raised via imported constant
+        mut_reg = base_reg.replace(
+            'code = "MISSING_COORDINATES"\nseverity = "error"\narea = "value"\ncause_kind = "user"\nraised_as = "exception"',
+            'code = "MISSING_COORDINATES"\nseverity = "error"\narea = "value"\ncause_kind = "user"\nraised_as = "reserved"',
+            1,
+        )
+        assert mut_reg != base_reg
+        errs_f = _validate(
+            {
+                "m.py": (
+                    "from voyager_ogm import VoyagerError\n"
+                    "from other import CODE\n"
+                    "def f() -> None:\n    raise VoyagerError('x', code=CODE)\n"
+                ),
+                "other.py": "CODE = 'MISSING_COORDINATES'\n",
+            },
+            reg_text=mut_reg,
+        )
+        assert any("MISSING_COORDINATES" in e and "reserved" in e for e in errs_f)
+
     def test_fails_when_warning_cause_kind_drifts_or_missing_in_pyo3(self, tmp_path: Path) -> None:
         checker = _load_checker()
         reg_text = (REPO_ROOT / "spec" / "diagnostics" / "registry.toml").read_text("utf-8")
@@ -1643,6 +1760,36 @@ class TestDriverErrorContextWrapping:
                 psycopg.errors.UndefinedTable('relation "person" does not exist'),
                 "UNKNOWN_NODE_LABEL",
             ),
+            (
+                psycopg.errors.InvalidPassword('password authentication failed for user "alice"'),
+                "AUTHENTICATION_FAILED",
+            ),
+            (
+                psycopg.errors.InvalidAuthorizationSpecification('role "alice" does not exist'),
+                "AUTHENTICATION_FAILED",
+            ),
+            (
+                psycopg.errors.InvalidCatalogName('database "vog" does not exist'),
+                "CONNECTION_FAILED",
+            ),
+            (
+                psycopg.OperationalError(
+                    'connection to server at "h", port 5432 failed: FATAL: role "alice" does not exist'
+                ),
+                "CONNECTION_FAILED",
+            ),
+            (
+                psycopg.OperationalError(
+                    'connection to server at "h", port 5432 failed: FATAL: database "vog" does not exist'
+                ),
+                "CONNECTION_FAILED",
+            ),
+            (
+                neo4j.exceptions.ServiceUnavailable(
+                    "Cannot resolve host 'db.internal' does not exist"
+                ),
+                "CONNECTION_FAILED",
+            ),
             (neo4j.exceptions.ServiceUnavailable("Couldn't connect"), "CONNECTION_FAILED"),
             (neo4j.exceptions.SessionExpired("defunct connection"), "CONNECTION_FAILED"),
             (redis.exceptions.ConnectionError("Error 111 connecting"), "CONNECTION_FAILED"),
@@ -1761,6 +1908,40 @@ class TestDriverErrorContextWrapping:
 
         asyncio.run(_run())
 
+    def test_async_execute_to_polars_coroutine_introspection_and_async_mock(self) -> None:
+        import asyncio
+        import inspect
+        import sys
+        import unittest.mock as mock
+
+        from voyager_ogm import AsyncSession, AsyncTransaction
+        from voyager_ogm.bridges.duckdb import AsyncDuckDbBridge, AsyncDuckDbBridgeTransaction
+
+        targets = (
+            AsyncSession.execute_to_polars,
+            AsyncTransaction.execute_to_polars,
+            AsyncDuckDbBridge.execute_to_polars,
+            AsyncDuckDbBridgeTransaction.execute_to_polars,
+        )
+        for fn in targets:
+            if sys.version_info < (3, 12):
+                assert asyncio.iscoroutinefunction(fn)
+            else:
+                assert inspect.iscoroutinefunction(fn)
+
+        async def _check_mock() -> None:
+            mock_session = mock.AsyncMock(spec=AsyncSession)
+            assert isinstance(mock_session.execute_to_polars, mock.AsyncMock)
+            await mock_session.execute_to_polars("RETURN 1")
+            mock_session.execute_to_polars.assert_awaited_once_with("RETURN 1")
+
+            mock_tx = mock.AsyncMock(spec=AsyncTransaction)
+            assert isinstance(mock_tx.execute_to_polars, mock.AsyncMock)
+            await mock_tx.execute_to_polars("RETURN 1")
+            mock_tx.execute_to_polars.assert_awaited_once_with("RETURN 1")
+
+        asyncio.run(_check_mock())
+
     def test_voyager_transaction_error_exported_stubbed_and_used_in_guards(self) -> None:
         from voyager_ogm import MockBridge, Session, VoyagerTransactionError
         from voyager_ogm.errors import VoyagerTransactionError as ErrorsTxErr
@@ -1840,7 +2021,8 @@ class TestDriverErrorContextWrapping:
         # R13: constructor-time create_bridge failure wraps in VoyagerError with redaction
         with pytest.raises(VoyagerError) as pg_exc:
             Session("postgresql://u:super_secret_pw@127.0.0.1:1")
-        assert pg_exc.value.code == "CONNECTION_FAILED"
+        # Port 1 is refused on Linux/macOS but times out on Windows runners.
+        assert pg_exc.value.code in {"CONNECTION_FAILED", "TIMEOUT"}
         assert pg_exc.value.cause_kind == "transient"
         assert pg_exc.value.context.get("engine") == "postgres"
         assert pg_exc.value.context.get("backend") == "bridge"
@@ -1855,3 +2037,182 @@ class TestDriverErrorContextWrapping:
             assert "super_secret_pw" not in str(apg_exc.value)
 
         asyncio.run(_check_async_pg())
+
+    def test_stop_iteration_passthrough_memgraph_tx_engine_ctor_bridge_and_context_redaction(
+        self,
+    ) -> None:
+        import asyncio
+        import traceback
+        from typing import Any
+        from unittest import mock
+
+        from voyager_ogm import AsyncSession, MockBridge, Session, VoyagerTransactionError
+        from voyager_ogm.bridges import create_bridge
+        from voyager_ogm.bridges.neo4j import (
+            AsyncNeo4jBoltBridge,
+            AsyncNeo4jBoltTransaction,
+            Neo4jBoltBridge,
+            Neo4jBoltTransaction,
+        )
+        from voyager_ogm.errors import wrap_driver_error
+
+        # N3: StopIteration and StopAsyncIteration pass through fallback wrapping untouched.
+        class _StopBridge(MockBridge):
+            def execute(
+                self, statement: str, parameters: dict[str, Any] | None = None
+            ) -> list[dict[str, Any]]:
+                raise StopIteration("eof")
+
+        sess = Session("bolt://127.0.0.1:1")
+        sess._bridge = _StopBridge()
+        sess._circuit_router.trip()
+        try:
+            with pytest.raises(StopIteration) as stop_exc:
+                sess.execute("RETURN 1")
+            assert not isinstance(stop_exc.value, VoyagerError)
+        finally:
+            sess.close()
+
+        async def _check_async_stop() -> None:
+            class _AsyncStopBridge:
+                async def execute(
+                    self, statement: str, parameters: dict[str, Any] | None = None
+                ) -> list[dict[str, Any]]:
+                    raise StopAsyncIteration("async-eof")
+
+                async def close(self) -> None:
+                    return None
+
+            asess = AsyncSession("bolt://127.0.0.1:1")
+            asess._bridge = _AsyncStopBridge()
+            asess._circuit_router.trip()
+            try:
+                with pytest.raises(StopAsyncIteration) as astop_exc:
+                    await asess.execute("RETURN 1")
+                assert not isinstance(astop_exc.value, VoyagerError)
+            finally:
+                await asess.close()
+
+        asyncio.run(_check_async_stop())
+
+        # N7: Memgraph Bolt bridge and its transactions report engine="memgraph".
+        class _FakeTx:
+            def closed(self) -> bool:
+                return False
+
+            def commit(self) -> None:
+                return None
+
+            def rollback(self) -> None:
+                return None
+
+        class _FakeDriverSession:
+            def begin_transaction(self) -> _FakeTx:
+                return _FakeTx()
+
+            def close(self) -> None:
+                return None
+
+        class _FakeSyncDriver:
+            def session(self, **_kwargs: Any) -> _FakeDriverSession:
+                return _FakeDriverSession()
+
+            def close(self) -> None:
+                return None
+
+        with mock.patch("neo4j.GraphDatabase.driver", return_value=_FakeSyncDriver()):
+            mg_bridge = create_bridge("memgraph://u:p@127.0.0.1:7687")
+            assert isinstance(mg_bridge, Neo4jBoltBridge)
+            assert mg_bridge.engine == "memgraph"
+            mg_tx = mg_bridge.begin_transaction()
+            assert isinstance(mg_tx, Neo4jBoltTransaction)
+            with pytest.raises(VoyagerTransactionError) as sp_exc:
+                mg_tx.savepoint("sp")
+            assert sp_exc.value.context.get("engine") == "memgraph"
+            mg_tx.rollback()
+
+        async def _check_async_mg_tx() -> None:
+            class _FakeAsyncSession:
+                async def begin_transaction(self) -> _FakeTx:
+                    return _FakeTx()
+
+                async def close(self) -> None:
+                    return None
+
+            class _FakeAsyncDriver:
+                def session(self, **_kwargs: Any) -> _FakeAsyncSession:
+                    return _FakeAsyncSession()
+
+                async def close(self) -> None:
+                    return None
+
+            with mock.patch("neo4j.AsyncGraphDatabase.driver", return_value=_FakeAsyncDriver()):
+                amg_bridge = create_bridge("memgraph://u:p@127.0.0.1:7687", is_async=True)
+                assert isinstance(amg_bridge, AsyncNeo4jBoltBridge)
+                assert amg_bridge.engine == "memgraph"
+                amg_tx = await amg_bridge.begin_transaction()
+                assert isinstance(amg_tx, AsyncNeo4jBoltTransaction)
+                with pytest.raises(VoyagerTransactionError) as asp_exc:
+                    await amg_tx.savepoint("sp")
+                assert asp_exc.value.context.get("engine") == "memgraph"
+
+        asyncio.run(_check_async_mg_tx())
+
+        # N9: backend="bridge" constructor wrapping + __context__ secret redaction.
+        secret = "super_secret_pw"
+        raw_ctor = RuntimeError(f"failed to open bolt://user:{secret}@host:7687/db")
+        for backend in ("auto", "bridge"):
+            with mock.patch("voyager_ogm.session.create_bridge", side_effect=raw_ctor):
+                with pytest.raises(VoyagerError) as ctor_exc:
+                    Session("bolt://user:whatever@127.0.0.1:1", backend=backend)
+            out = ctor_exc.value
+            assert secret not in str(out)
+            assert secret not in str(out.__cause__)
+            assert secret not in str(out.__context__)
+            tb_text = "".join(traceback.format_exception(type(out), out, out.__traceback__))
+            assert secret not in tb_text
+
+        with pytest.raises(VoyagerError) as bridge_pg_exc:
+            Session("postgresql://u:super_secret_pw@127.0.0.1:1", backend="bridge")
+        assert bridge_pg_exc.value.code in {"CONNECTION_FAILED", "TIMEOUT"}
+        assert bridge_pg_exc.value.context.get("engine") == "postgres"
+        assert bridge_pg_exc.value.context.get("backend") == "bridge"
+        assert secret not in str(bridge_pg_exc.value)
+        assert secret not in str(bridge_pg_exc.value.__cause__)
+        assert secret not in str(bridge_pg_exc.value.__context__)
+
+        inner_secret = RuntimeError(f"inner bolt://u:{secret}@host:7687")
+        outer_plain = RuntimeError("outer failure without credentials")
+        outer_plain.__context__ = inner_secret
+        wrapped_chain = wrap_driver_error(outer_plain, code="CONNECTION_FAILED")
+        assert secret not in str(wrapped_chain.__context__)
+        assert secret not in str(wrapped_chain.__cause__)
+        assert wrapped_chain.__cause__ is not None
+        assert secret not in str(wrapped_chain.__cause__.__context__)
+        assert secret not in "".join(traceback.format_exception(wrapped_chain))
+
+        # N10: UNSUPPORTED_DIALECT includes context["reason"]
+        from voyager_ogm import Query
+        from voyager_ogm._voyager_rs import compile_bulk_create, compile_query_from_spec
+
+        with pytest.raises(VoyagerError) as q_dialect_exc:
+            Query().compile("mongodb")
+        assert q_dialect_exc.value.code == "UNSUPPORTED_DIALECT"
+        assert q_dialect_exc.value.context.get("reason") == "unknown_dialect"
+
+        with pytest.raises(VoyagerError) as b_dialect_exc:
+            compile_bulk_create("Person", ["name"], "batch", "row", "mongodb")
+        assert b_dialect_exc.value.code == "UNSUPPORTED_DIALECT"
+        assert b_dialect_exc.value.context.get("reason") == "unknown_dialect"
+
+        with pytest.raises(VoyagerError) as s_dialect_exc:
+            compile_query_from_spec(
+                {
+                    "spec_version": 1,
+                    "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+                    "projections": [["field", "p", "name", None]],
+                },
+                dialect="mongodb",
+            )
+        assert s_dialect_exc.value.code == "UNSUPPORTED_DIALECT"
+        assert s_dialect_exc.value.context.get("reason") == "unknown_dialect"

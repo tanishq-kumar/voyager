@@ -69,10 +69,10 @@ _DUCKDB_MULTISTATEMENT_PARAMS_MARKER = (
 )
 
 
-def _maybe_translate_duckdb_error(exc: Exception) -> None:
+def _translate_duckdb_error(exc: Exception) -> Any | None:
     """Translates known DuckDB engine limitations into documented `VoyagerError` diagnostics."""
     if _DUCKDB_MULTISTATEMENT_PARAMS_MARKER in str(exc).lower():
-        err = wrap_driver_error(
+        return wrap_driver_error(
             exc,
             code="DUCKDB_MULTISTATEMENT_PARAMS",
             message="DuckDB cannot bind parameters outside the last statement of a multi-statement query",
@@ -82,7 +82,7 @@ def _maybe_translate_duckdb_error(exc: Exception) -> None:
             backend="bridge",
             extra_context={"native_error_type": type(exc).__name__},
         )
-        raise err from err.__cause__
+    return None
 
 
 #: Statements that need the DuckPGQ extension loaded on the DuckDB connection.
@@ -671,11 +671,15 @@ class DuckDbBridge:
         if not callable(sql_fn):
             return None
         _duckdb_complete_pending(self.con)
+        translated_err: Any | None = None
         try:
             relation = sql_fn(stmt, params=params or None)
         except Exception as exc:
-            _maybe_translate_duckdb_error(exc)
-            raise
+            translated_err = _translate_duckdb_error(exc)
+            if translated_err is None:
+                raise
+        if translated_err is not None:
+            raise translated_err from translated_err.__cause__
         if relation is None:
             return None, ()
         return relation, _duckdb_relation_description(relation)
@@ -683,11 +687,14 @@ class DuckDbBridge:
     def _execute_dbapi(self, stmt: str, params: dict[str, Any] | list[Any]) -> Any:
         """Runs ``stmt`` exactly once through the eager DB-API ``execute()`` path."""
         _duckdb_complete_pending(self.con)
+        translated_err: Any | None = None
         try:
             return self.con.execute(stmt, params)
         except Exception as exc:
-            _maybe_translate_duckdb_error(exc)
-            raise
+            translated_err = _translate_duckdb_error(exc)
+            if translated_err is None:
+                raise
+        raise translated_err from translated_err.__cause__
 
     def _relation_arrow_table(self, relation: Any, description: Sequence[Any]) -> Any | None:
         """Materializes ``relation`` as Arrow once, projecting any ``TIMETZ`` values to text."""
@@ -774,11 +781,15 @@ class DuckDbBridge:
         on_close: Callable[[], None] | None = None,
     ) -> Any:
         """Opens ``relation.to_arrow_reader(batch_size)`` on ``connection``."""
+        translated_err: Any | None = None
         try:
             relation = connection.sql(stmt, params=params or None)
         except Exception as exc:
-            _maybe_translate_duckdb_error(exc)
-            raise
+            translated_err = _translate_duckdb_error(exc)
+            if translated_err is None:
+                raise
+        if translated_err is not None:
+            raise translated_err from translated_err.__cause__
         if relation is None:
             if cursor is not None:
                 cursor.close()

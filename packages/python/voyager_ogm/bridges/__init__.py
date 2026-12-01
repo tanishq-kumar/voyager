@@ -325,6 +325,7 @@ def create_bridge(
 
             parsed_bolt = urlsplit(driver_or_connection)
             bolt_scheme = parsed_bolt.scheme.lower()
+            bolt_engine = "memgraph" if bolt_scheme.startswith("memgraph") else "neo4j"
             if bolt_scheme.startswith("memgraph"):
                 # neo4j driver rejects memgraph* schemes; Memgraph speaks direct Bolt.
                 bolt_scheme = bolt_scheme.replace("memgraph", "bolt", 1)
@@ -369,10 +370,10 @@ def create_bridge(
 
             if is_async and hasattr(neo4j, "AsyncGraphDatabase"):
                 async_drv = neo4j.AsyncGraphDatabase.driver(bolt_clean_uri, **bolt_kwargs)
-                return AsyncNeo4jBoltBridge(async_drv)
+                return AsyncNeo4jBoltBridge(async_drv, engine=bolt_engine)
             elif hasattr(neo4j, "GraphDatabase"):
                 sync_drv = neo4j.GraphDatabase.driver(bolt_clean_uri, **bolt_kwargs)
-                return Neo4jBoltBridge(sync_drv)
+                return Neo4jBoltBridge(sync_drv, engine=bolt_engine)
             else:
                 if fallback == "mock":
                     return AsyncMockBridge() if is_async else MockBridge()

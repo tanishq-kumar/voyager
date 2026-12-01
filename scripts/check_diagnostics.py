@@ -447,6 +447,22 @@ _BASE_WARNING_CLASSES = frozenset(
         "VoyagerTxWarning",
     }
 )
+_NON_VOYAGER_STD_WARNINGS = frozenset(
+    {
+        "Warning",
+        "UserWarning",
+        "DeprecationWarning",
+        "PendingDeprecationWarning",
+        "SyntaxWarning",
+        "RuntimeWarning",
+        "FutureWarning",
+        "ImportWarning",
+        "UnicodeWarning",
+        "EncodingWarning",
+        "BytesWarning",
+        "ResourceWarning",
+    }
+)
 _BASE_ERROR_CTORS = frozenset(
     {
         "VoyagerError",
@@ -578,11 +594,96 @@ def _resolve_warning_category(
     return False
 
 
+def _is_known_std_warning_category(cat_node: ast.AST | None) -> bool:
+    """Returns True if `cat_node` directly names a non-Voyager stdlib warning class."""
+    return isinstance(cat_node, ast.Name) and cat_node.id in _NON_VOYAGER_STD_WARNINGS
+
+
+def _module_name_for_file(py_file: Path, root: Path) -> tuple[str, bool]:
+    """Returns `(dotted_module_name, is_pkg_init)` relative to `root`."""
+    if root.is_file():
+        return (py_file.stem, False)
+    rel_parts = list(py_file.relative_to(root).with_suffix("").parts)
+    is_pkg_init = bool(rel_parts and rel_parts[-1] == "__init__")
+    if is_pkg_init:
+        rel_parts.pop()
+    return (".".join(rel_parts), is_pkg_init)
+
+
+def _resolve_import_from_module(
+    current_mod: str, is_pkg_init: bool, module: str | None, level: int
+) -> str:
+    """Resolves a static `from ... import ...` target module name."""
+    if level == 0:
+        return module or ""
+    base_parts = current_mod.split(".") if current_mod else []
+    if not is_pkg_init and base_parts:
+        base_parts = base_parts[:-1]
+    pop_count = max(0, level - 1)
+    if pop_count:
+        base_parts = base_parts[:-pop_count] if pop_count < len(base_parts) else []
+    if module:
+        base_parts.extend(module.split("."))
+    return ".".join(base_parts)
+
+
+def _record_alias_or_const(
+    target_name: str,
+    value_node: ast.AST,
+    *,
+    consts: dict[str, str],
+    emit_warning_names: set[str],
+    error_ctor_names: set[str],
+    error_ctor_aliases: dict[str, str],
+    warning_classes: set[str],
+    warn_names: set[str],
+    warnings_mod_names: set[str],
+    imported_mod_consts: dict[str, dict[str, str]],
+    imported_pkg_mods: set[str],
+) -> None:
+    """Tracks string constant assignments and local/module aliases for diagnostic APIs."""
+    if isinstance(value_node, ast.Constant) and isinstance(value_node.value, str):
+        consts[target_name] = value_node.value
+        return
+    if isinstance(value_node, ast.Name):
+        rhs = value_node.id
+        if rhs in consts:
+            consts[target_name] = consts[rhs]
+        if rhs in emit_warning_names:
+            emit_warning_names.add(target_name)
+        if rhs in error_ctor_names:
+            error_ctor_names.add(target_name)
+            error_ctor_aliases[target_name] = error_ctor_aliases.get(rhs, rhs)
+        if rhs in warning_classes:
+            warning_classes.add(target_name)
+        if rhs in warn_names:
+            warn_names.add(target_name)
+        if rhs in warnings_mod_names:
+            warnings_mod_names.add(target_name)
+        return
+    if isinstance(value_node, ast.Attribute) and isinstance(value_node.value, ast.Name):
+        mod_alias = value_node.value.id
+        attr = value_node.attr
+        if mod_alias in warnings_mod_names and attr in {"warn", "warn_explicit"}:
+            warn_names.add(target_name)
+        if mod_alias in imported_mod_consts and attr in imported_mod_consts[mod_alias]:
+            consts[target_name] = imported_mod_consts[mod_alias][attr]
+        if mod_alias in imported_pkg_mods:
+            if attr == "emit_warning":
+                emit_warning_names.add(target_name)
+            elif attr in _BASE_ERROR_CTORS:
+                error_ctor_names.add(target_name)
+                error_ctor_aliases[target_name] = attr
+            elif attr in _BASE_WARNING_CLASSES:
+                warning_classes.add(target_name)
+
+
 def _scan_python_ast_calls(
     node: ast.AST,
     *,
     rel: str,
     is_errors_module: bool,
+    is_session_module: bool,
     enclosing_fn: str | None,
     module_consts: dict[str, str],
     emit_warning_names: set[str],
@@ -591,6 +692,8 @@ def _scan_python_ast_calls(
     warning_classes: set[str],
     warn_names: set[str],
     warnings_mod_names: set[str],
+    imported_mod_consts: dict[str, dict[str, str]],
+    imported_pkg_mods: set[str],
     emitted_warnings: list[tuple[str, int, str]],
     raised_errors: list[tuple[str, int, str]],
     scan_errors: list[str],
@@ -599,6 +702,47 @@ def _scan_python_ast_calls(
     next_fn = enclosing_fn
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         next_fn = node.name
+        module_consts = dict(module_consts)
+        emit_warning_names = set(emit_warning_names)
+        error_ctor_names = set(error_ctor_names)
+        error_ctor_aliases = dict(error_ctor_aliases)
+        warning_classes = set(warning_classes)
+        warn_names = set(warn_names)
+        warnings_mod_names = set(warnings_mod_names)
+    elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+        if isinstance(node.targets[0], ast.Name) and enclosing_fn is not None:
+            _record_alias_or_const(
+                node.targets[0].id,
+                node.value,
+                consts=module_consts,
+                emit_warning_names=emit_warning_names,
+                error_ctor_names=error_ctor_names,
+                error_ctor_aliases=error_ctor_aliases,
+                warning_classes=warning_classes,
+                warn_names=warn_names,
+                warnings_mod_names=warnings_mod_names,
+                imported_mod_consts=imported_mod_consts,
+                imported_pkg_mods=imported_pkg_mods,
+            )
+    elif (
+        isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.value is not None
+        and enclosing_fn is not None
+    ):
+        _record_alias_or_const(
+            node.target.id,
+            node.value,
+            consts=module_consts,
+            emit_warning_names=emit_warning_names,
+            error_ctor_names=error_ctor_names,
+            error_ctor_aliases=error_ctor_aliases,
+            warning_classes=warning_classes,
+            warn_names=warn_names,
+            warnings_mod_names=warnings_mod_names,
+            imported_mod_consts=imported_mod_consts,
+            imported_pkg_mods=imported_pkg_mods,
+        )
     elif isinstance(node, ast.Call):
         callee_name: str | None = None
         is_warnings_warn = False
@@ -630,8 +774,17 @@ def _scan_python_ast_calls(
                 elif not (is_errors_module and enclosing_fn == "flush_deferred_warnings"):
                     scan_errors.append(
                         f"{rel}:{node.lineno}: emit_warning() 'code' ({code_node.id}) must be a "
-                        "symbolic string literal or module-level string constant"
+                        "symbolic string literal or resolvable string constant"
                     )
+            elif (
+                isinstance(code_node, ast.Attribute)
+                and isinstance(code_node.value, ast.Name)
+                and code_node.value.id in imported_mod_consts
+                and code_node.attr in imported_mod_consts[code_node.value.id]
+            ):
+                emitted_warnings.append(
+                    (rel, node.lineno, imported_mod_consts[code_node.value.id][code_node.attr])
+                )
             elif code_node is not None:
                 scan_errors.append(
                     f"{rel}:{node.lineno}: emit_warning() 'code' must be a symbolic string literal"
@@ -643,15 +796,55 @@ def _scan_python_ast_calls(
                 if kw.arg == "code":
                     code_kw = kw.value
                     break
+            is_errors_wrap = (
+                is_errors_module
+                and enclosing_fn == "wrap_driver_error"
+                and isinstance(code_kw, ast.Name)
+                and code_kw.id == "code"
+            )
+            is_session_wrap = (
+                is_session_module
+                and enclosing_fn
+                in {
+                    "_wrap_constructor_bridge_error",
+                    "_wrap_fallback_bridge_error",
+                    "_prepare_constructor_bridge_error",
+                    "_prepare_fallback_bridge_error",
+                }
+                and isinstance(code_kw, ast.Call)
+                and isinstance(code_kw.func, ast.Name)
+                and code_kw.func.id == "_classify_fallback_bridge_error"
+            )
             if isinstance(code_kw, ast.Constant) and isinstance(code_kw.value, str):
                 raised_errors.append((rel, node.lineno, code_kw.value))
-            elif isinstance(code_kw, ast.Name) and code_kw.id in module_consts:
-                raised_errors.append((rel, node.lineno, module_consts[code_kw.id]))
-            elif canonical == "SchemaValidationError" and code_kw is None:
+            elif isinstance(code_kw, ast.Name):
+                if code_kw.id in module_consts:
+                    raised_errors.append((rel, node.lineno, module_consts[code_kw.id]))
+                elif not is_errors_wrap:
+                    scan_errors.append(
+                        f"{rel}:{node.lineno}: {callee_name}() 'code' ({code_kw.id}) must be a "
+                        "symbolic string literal or resolvable string constant"
+                    )
+            elif (
+                isinstance(code_kw, ast.Attribute)
+                and isinstance(code_kw.value, ast.Name)
+                and code_kw.value.id in imported_mod_consts
+                and code_kw.attr in imported_mod_consts[code_kw.value.id]
+            ):
+                raised_errors.append(
+                    (rel, node.lineno, imported_mod_consts[code_kw.value.id][code_kw.attr])
+                )
+            elif code_kw is not None:
+                if not is_session_wrap:
+                    scan_errors.append(
+                        f"{rel}:{node.lineno}: {callee_name}() 'code' must be a symbolic string "
+                        "literal or resolvable string constant"
+                    )
+            elif canonical == "SchemaValidationError":
                 raised_errors.append((rel, node.lineno, "SCHEMA_VALIDATION_ERROR"))
-            elif canonical == "FieldConstraintError" and code_kw is None:
+            elif canonical == "FieldConstraintError":
                 raised_errors.append((rel, node.lineno, "FIELD_CONSTRAINT_ERROR"))
-            elif canonical == "VoyagerTransactionError" and code_kw is None:
+            elif canonical == "VoyagerTransactionError":
                 raised_errors.append((rel, node.lineno, "TRANSACTION_ERROR"))
         elif is_warnings_warn:
             cat_arg: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
@@ -660,29 +853,37 @@ def _scan_python_ast_calls(
                     if kw.arg == "category":
                         cat_arg = kw.value
                         break
-            if _resolve_warning_category(cat_arg, warning_classes) and not (
-                is_errors_module and enclosing_fn == "emit_warning"
-            ):
-                msg_arg: ast.AST | None = node.args[0] if node.args else None
-                if msg_arg is None:
-                    for kw in node.keywords:
-                        if kw.arg == "message":
-                            msg_arg = kw.value
-                            break
-                if isinstance(msg_arg, ast.Constant) and isinstance(msg_arg.value, str):
-                    m = re.match(r"^\[([A-Z][A-Z0-9_]*)\]", msg_arg.value)
-                    if m is not None:
-                        emitted_warnings.append((rel, node.lineno, m.group(1)))
-                scan_errors.append(
-                    f"{rel}:{node.lineno}: raw warnings.warn()/warn_explicit() with a VoyagerWarning "
-                    "subclass is forbidden; use emit_warning()"
-                )
+            if not (is_errors_module and enclosing_fn == "emit_warning"):
+                is_voyager_cat = _resolve_warning_category(cat_arg, warning_classes)
+                is_unknown_cat = cat_arg is not None and not _is_known_std_warning_category(cat_arg)
+                if is_voyager_cat or is_unknown_cat:
+                    msg_arg: ast.AST | None = node.args[0] if node.args else None
+                    if msg_arg is None:
+                        for kw in node.keywords:
+                            if kw.arg == "message":
+                                msg_arg = kw.value
+                                break
+                    if isinstance(msg_arg, ast.Constant) and isinstance(msg_arg.value, str):
+                        m = re.match(r"^\[([A-Z][A-Z0-9_]*)\]", msg_arg.value)
+                        if m is not None:
+                            emitted_warnings.append((rel, node.lineno, m.group(1)))
+                    if is_voyager_cat:
+                        scan_errors.append(
+                            f"{rel}:{node.lineno}: raw warnings.warn()/warn_explicit() with a "
+                            "VoyagerWarning subclass is forbidden; use emit_warning()"
+                        )
+                    else:
+                        scan_errors.append(
+                            f"{rel}:{node.lineno}: raw warnings.warn()/warn_explicit() with an "
+                            "unresolved or non-stdlib warning category is forbidden; use emit_warning()"
+                        )
 
     for child in ast.iter_child_nodes(node):
         _scan_python_ast_calls(
             child,
             rel=rel,
             is_errors_module=is_errors_module,
+            is_session_module=is_session_module,
             enclosing_fn=next_fn,
             module_consts=module_consts,
             emit_warning_names=emit_warning_names,
@@ -691,6 +892,8 @@ def _scan_python_ast_calls(
             warning_classes=warning_classes,
             warn_names=warn_names,
             warnings_mod_names=warnings_mod_names,
+            imported_mod_consts=imported_mod_consts,
+            imported_pkg_mods=imported_pkg_mods,
             emitted_warnings=emitted_warnings,
             raised_errors=raised_errors,
             scan_errors=scan_errors,
@@ -708,6 +911,9 @@ def extract_python_callsite_codes(
     py_files = (
         [python_pkg_dir] if python_pkg_dir.is_file() else sorted(python_pkg_dir.rglob("*.py"))
     )
+    parsed_files: list[tuple[Path, str, ast.Module, str, bool]] = []
+    module_exports: dict[str, dict[str, str]] = {}
+
     for py_file in py_files:
         try:
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -719,7 +925,34 @@ def extract_python_callsite_codes(
             if py_file.is_relative_to(REPO_ROOT)
             else str(py_file)
         )
+        mod_name, is_pkg_init = _module_name_for_file(py_file, python_pkg_dir)
+        parsed_files.append((py_file, rel, tree, mod_name, is_pkg_init))
 
+        exported_consts: dict[str, str] = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                if isinstance(stmt.targets[0], ast.Name):
+                    if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                        exported_consts[stmt.targets[0].id] = stmt.value.value
+                    elif isinstance(stmt.value, ast.Name) and stmt.value.id in exported_consts:
+                        exported_consts[stmt.targets[0].id] = exported_consts[stmt.value.id]
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.value is not None
+            ):
+                if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    exported_consts[stmt.target.id] = stmt.value.value
+                elif isinstance(stmt.value, ast.Name) and stmt.value.id in exported_consts:
+                    exported_consts[stmt.target.id] = exported_consts[stmt.value.id]
+        if mod_name:
+            module_exports[mod_name] = exported_consts
+            if not python_pkg_dir.is_file():
+                module_exports[f"{python_pkg_dir.name}.{mod_name}"] = exported_consts
+        elif not python_pkg_dir.is_file():
+            module_exports[python_pkg_dir.name] = exported_consts
+
+    for py_file, rel, tree, mod_name, is_pkg_init in parsed_files:
         module_consts: dict[str, str] = {}
         emit_warning_names = {"emit_warning"}
         error_ctor_names = set(_BASE_ERROR_CTORS)
@@ -727,19 +960,11 @@ def extract_python_callsite_codes(
         warning_classes = set(_BASE_WARNING_CLASSES)
         warn_names: set[str] = set()
         warnings_mod_names = {"warnings"}
+        imported_mod_consts: dict[str, dict[str, str]] = {}
+        imported_pkg_mods: set[str] = set()
 
         for stmt in tree.body:
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-                if (
-                    isinstance(stmt.targets[0], ast.Name)
-                    and isinstance(stmt.value, ast.Constant)
-                    and isinstance(stmt.value.value, str)
-                ):
-                    module_consts[stmt.targets[0].id] = stmt.value.value
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
-                    module_consts[stmt.target.id] = stmt.value.value
-            elif isinstance(stmt, ast.ClassDef):
+            if isinstance(stmt, ast.ClassDef):
                 for base in stmt.bases:
                     base_name = (
                         base.id
@@ -750,10 +975,17 @@ def extract_python_callsite_codes(
                         warning_classes.add(stmt.name)
             elif isinstance(stmt, ast.Import):
                 for alias in stmt.names:
+                    local_alias = alias.asname or alias.name.split(".", 1)[0]
                     if alias.name == "warnings":
                         warnings_mod_names.add(alias.asname or alias.name)
+                    if alias.name in module_exports:
+                        imported_mod_consts[local_alias] = module_exports[alias.name]
+                        imported_pkg_mods.add(local_alias)
             elif isinstance(stmt, ast.ImportFrom):
-                mod = stmt.module or ""
+                mod = _resolve_import_from_module(mod_name, is_pkg_init, stmt.module, stmt.level)
+                target_consts = module_exports.get(mod)
+                if target_consts is None and stmt.module:
+                    target_consts = module_exports.get(stmt.module)
                 for alias in stmt.names:
                     local_name = alias.asname or alias.name
                     if alias.name == "emit_warning":
@@ -765,11 +997,49 @@ def extract_python_callsite_codes(
                         warning_classes.add(local_name)
                     elif mod == "warnings" and alias.name in {"warn", "warn_explicit"}:
                         warn_names.add(local_name)
+                    elif target_consts is not None and alias.name in target_consts:
+                        module_consts[local_name] = target_consts[alias.name]
+                    elif mod in module_exports and alias.name in module_exports[mod]:
+                        module_consts[local_name] = module_exports[mod][alias.name]
+            elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                if isinstance(stmt.targets[0], ast.Name):
+                    _record_alias_or_const(
+                        stmt.targets[0].id,
+                        stmt.value,
+                        consts=module_consts,
+                        emit_warning_names=emit_warning_names,
+                        error_ctor_names=error_ctor_names,
+                        error_ctor_aliases=error_ctor_aliases,
+                        warning_classes=warning_classes,
+                        warn_names=warn_names,
+                        warnings_mod_names=warnings_mod_names,
+                        imported_mod_consts=imported_mod_consts,
+                        imported_pkg_mods=imported_pkg_mods,
+                    )
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.value is not None
+            ):
+                _record_alias_or_const(
+                    stmt.target.id,
+                    stmt.value,
+                    consts=module_consts,
+                    emit_warning_names=emit_warning_names,
+                    error_ctor_names=error_ctor_names,
+                    error_ctor_aliases=error_ctor_aliases,
+                    warning_classes=warning_classes,
+                    warn_names=warn_names,
+                    warnings_mod_names=warnings_mod_names,
+                    imported_mod_consts=imported_mod_consts,
+                    imported_pkg_mods=imported_pkg_mods,
+                )
 
         _scan_python_ast_calls(
             tree,
             rel=rel,
             is_errors_module=(py_file.name == "errors.py"),
+            is_session_module=(py_file.name == "session.py"),
             enclosing_fn=None,
             module_consts=module_consts,
             emit_warning_names=emit_warning_names,
@@ -778,6 +1048,8 @@ def extract_python_callsite_codes(
             warning_classes=warning_classes,
             warn_names=warn_names,
             warnings_mod_names=warnings_mod_names,
+            imported_mod_consts=imported_mod_consts,
+            imported_pkg_mods=imported_pkg_mods,
             emitted_warnings=emitted_warnings,
             raised_errors=raised_errors,
             scan_errors=scan_errors,
@@ -1165,31 +1437,38 @@ def validate_registry(
                     f"in registry.toml (got {registry_raised_as.get(code)!r})"
                 )
 
-    if rust_raised_codes is not None and py_raised_codes is not None:
-        all_raised = rust_raised_codes | py_raised_codes
-        for code in sorted(seen_codes):
-            ra = registry_raised_as.get(code)
-            if ra == "exception" and code not in all_raised:
+    all_raised: set[str] | None = None
+    if rust_raised_codes is not None or py_raised_codes is not None:
+        all_raised = (rust_raised_codes or set()) | (py_raised_codes or set())
+    for code in sorted(seen_codes):
+        ra = registry_raised_as.get(code)
+        if (
+            ra == "exception"
+            and rust_raised_codes is not None
+            and py_raised_codes is not None
+            and all_raised is not None
+            and code not in all_raised
+        ):
+            errors.append(
+                f"{code}: registered with raised_as='exception', but no Rust or Python raise site was found"
+            )
+        elif ra == "reserved" and (
+            (all_raised is not None and code in all_raised)
+            or (schema_codes is not None and code in schema_codes)
+            or (py_emitted_warning_codes is not None and code in py_emitted_warning_codes)
+        ):
+            errors.append(
+                f"{code}: registered with raised_as='reserved', but a raise/emit site was found"
+            )
+        elif ra == "report":
+            if schema_codes is not None and code not in schema_codes:
                 errors.append(
-                    f"{code}: registered with raised_as='exception', but no Rust or Python raise site was found"
+                    f"{code}: registered with raised_as='report', but not emitted in schema.rs"
                 )
-            elif ra == "reserved" and (
-                code in all_raised
-                or (schema_codes is not None and code in schema_codes)
-                or (py_emitted_warning_codes is not None and code in py_emitted_warning_codes)
-            ):
+            if all_raised is not None and code in all_raised:
                 errors.append(
-                    f"{code}: registered with raised_as='reserved', but a raise/emit site was found"
+                    f"{code}: registered with raised_as='report', but also raised as an exception"
                 )
-            elif ra == "report":
-                if schema_codes is not None and code not in schema_codes:
-                    errors.append(
-                        f"{code}: registered with raised_as='report', but not emitted in schema.rs"
-                    )
-                if code in all_raised:
-                    errors.append(
-                        f"{code}: registered with raised_as='report', but also raised as an exception"
-                    )
 
     if emitters_path is not None and emitters_path.is_file():
         try:
