@@ -1480,6 +1480,7 @@ class _SessionBase:
             code=_classify_fallback_bridge_error(exc),
             engine=self._fallback_engine_name(bridge),
             backend="bridge",
+            redact_dsn=True,
         )
 
     def _call_wrapped_fallback(self, bridge: Any, fn: Callable[[], Any]) -> Any:

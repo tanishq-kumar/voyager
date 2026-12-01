@@ -1554,8 +1554,11 @@ mod tests {
     #[cfg(feature = "bolt")]
     #[tokio::test]
     async fn doctor_probe_bolt_preserves_protocol_error_code_offline() {
+        use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
+
+        const SERVER_TIMEOUT: Duration = Duration::from_secs(5);
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -1563,23 +1566,35 @@ mod tests {
         let addr = listener.local_addr().expect("local addr");
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                // Drain the 20-byte Bolt handshake before responding so Windows
-                // does not tear down the connection with a TCP RST.
-                let mut handshake = [0u8; 20];
-                let _ = socket.read_exact(&mut handshake).await;
-                let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
-                let _ = socket.flush().await;
-                let _ = done_rx.await;
-            }
+            let (mut socket, _) = tokio::time::timeout(SERVER_TIMEOUT, listener.accept())
+                .await
+                .expect("fake bolt server timed out waiting for client connection")
+                .expect("accept client connection");
+            // Drain the 20-byte Bolt handshake before responding so Windows
+            // does not tear down the connection with a TCP RST.
+            let mut handshake = [0u8; 20];
+            tokio::time::timeout(SERVER_TIMEOUT, socket.read_exact(&mut handshake))
+                .await
+                .expect("fake bolt server timed out reading 20-byte Bolt preamble")
+                .expect("read 20-byte Bolt preamble");
+            socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .await
+                .expect("write HTTP 400 response");
+            socket.flush().await.expect("flush HTTP 400 response");
+            let _ = tokio::time::timeout(SERVER_TIMEOUT, done_rx)
+                .await
+                .expect("fake bolt server timed out waiting for client completion");
         });
 
         let parsed = ParsedUri::parse(&format!("bolt://127.0.0.1:{}", addr.port())).expect("uri");
         let Err(failure) = probe_bolt(&parsed).await else {
+            let _ = done_tx.send(());
+            let _ = server.await;
             panic!("bad bolt handshake must fail");
         };
         let _ = done_tx.send(());
-        let _ = server.await;
+        server.await.expect("fake bolt server failed");
         assert_eq!(failure.code, EXIT_CHECK);
         assert_ne!(
             failure.error_code,

@@ -535,7 +535,11 @@ def _redact_libpq_dsn_span(match: re.Match[str]) -> str:
 
 
 def _redact_libpq_dsn(text: str) -> str:
-    """Redacts ``password=...`` in space-separated libpq key/value connection strings."""
+    """Redacts ``password=...`` in space-separated libpq key/value connection strings.
+
+    Only multi-keyword DSNs (containing ``password=...`` alongside at least one other
+    recognized libpq keyword) are redacted so lone query tokens remain untouched.
+    """
     return _LIBPQ_DSN_SPAN_RE.sub(_redact_libpq_dsn_span, text)
 
 

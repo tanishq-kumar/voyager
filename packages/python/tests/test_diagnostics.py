@@ -3021,12 +3021,42 @@ class TestDriverErrorContextWrapping:
         assert getattr(exc_info.value, "code", None) == "UNSUPPORTED_DIALECT"
         assert getattr(exc_info.value, "context", None) == {"reason": expected_reason}
 
-    def test_pool_exhausted_enrichment_sync_and_async_redacts_and_codes(self) -> None:
+    @pytest.mark.parametrize(
+        ("mode", "operation"),
+        [
+            ("sync", "execute"),
+            ("sync", "execute_to_arrow"),
+            ("sync", "execute_to_polars"),
+            ("sync", "stream"),
+            ("sync", "run_bulk"),
+            ("async", "execute"),
+            ("async", "execute_to_arrow"),
+            ("async", "execute_to_polars"),
+            ("async", "stream"),
+            ("async", "run_bulk"),
+        ],
+        ids=[
+            "sync-execute",
+            "sync-execute_to_arrow",
+            "sync-execute_to_polars",
+            "sync-stream",
+            "sync-run_bulk",
+            "async-execute",
+            "async-execute_to_arrow",
+            "async-execute_to_polars",
+            "async-stream",
+            "async-run_bulk",
+        ],
+    )
+    def test_pool_exhausted_enrichment_sync_and_async_redacts_and_codes(
+        self, mode: str, operation: str
+    ) -> None:
         import asyncio
         import traceback
         from unittest import mock
 
         from voyager_ogm import AsyncSession, Session, VoyagerError
+        from voyager_ogm.ingestion import BulkIngestionPlan
 
         uri_secret = "S3cr3tUriPoolPw!"
         dsn_secret = "S3cr3tDsnPoolPw!"
@@ -3048,75 +3078,103 @@ class TestDriverErrorContextWrapping:
                 ),
             ]
 
-        for secret, raw_exc in _make_errors():
-            fake_native = mock.MagicMock()
-            fake_native.execute_sync.side_effect = raw_exc
-            fake_native.stream_sync.side_effect = raw_exc
-            sess = Session("mock://")
-            sess._native_client = fake_native
-            sess._requested_backend = "auto"
-            sess._begin_stream()
-            try:
-                for op in ("execute", "stream"):
+        def _make_plan() -> BulkIngestionPlan:
+            return BulkIngestionPlan(
+                statement="UNWIND $batch AS row RETURN row",
+                total_records=1,
+                batch_size=1,
+                dialect="cypher",
+                batches_data=[[{"x": 1}]],
+            )
+
+        def _assert_pool_error(
+            err: VoyagerError,
+            secret: str,
+            sentinel_bridge: mock.MagicMock,
+            sess: Session | AsyncSession,
+        ) -> None:
+            assert isinstance(err, ValueError)
+            assert err.code == "POOL_EXHAUSTED"
+            assert err.cause_kind == "transient"
+            assert "1 active stream(s) open on this session" in str(err)
+            assert "close open streams with a context manager or increase pool max_size" in str(err)
+            assert err.__context__ is None
+            assert err.__cause__ is not None
+            cur: BaseException | None = err
+            while cur is not None:
+                assert secret not in str(cur)
+                cur = cur.__cause__
+            tb_text = "".join(traceback.format_exception(err))
+            assert secret not in tb_text
+            assert sentinel_bridge.method_calls == []
+            assert sess._circuit_router.state == "closed"
+            assert sess._circuit_router.consecutive_failures == 0
+
+        if mode == "sync":
+            for secret, raw_exc in _make_errors():
+                fake_native = mock.MagicMock()
+                fake_native.execute_sync.side_effect = raw_exc
+                fake_native.execute_arrow_sync.side_effect = raw_exc
+                fake_native.stream_sync.side_effect = raw_exc
+                sentinel_bridge = mock.MagicMock()
+                sess = Session("mock://")
+                sess._native_client = fake_native
+                sess._bridge = sentinel_bridge
+                sess._requested_backend = "auto"
+                sess._begin_stream()
+                try:
                     with pytest.raises(VoyagerError) as exc_info:
-                        if op == "execute":
+                        if operation == "execute":
                             sess.execute("RETURN 1")
-                        else:
+                        elif operation == "execute_to_arrow":
+                            sess.execute_to_arrow("RETURN 1")
+                        elif operation == "execute_to_polars":
+                            sess.execute_to_polars("RETURN 1")
+                        elif operation == "stream":
                             sess.stream("RETURN 1")
-                    err = exc_info.value
-                    assert isinstance(err, ValueError)
-                    assert err.code == "POOL_EXHAUSTED"
-                    assert err.cause_kind == "transient"
-                    assert "1 active stream(s) open on this session" in str(err)
-                    assert (
-                        "close open streams with a context manager or increase pool max_size"
-                        in str(err)
-                    )
-                    assert err.__context__ is None
-                    assert err.__cause__ is not None
-                    tb_text = "".join(traceback.format_exception(err))
-                    assert secret not in str(err)
-                    assert secret not in str(err.__cause__)
-                    assert secret not in tb_text
-            finally:
-                sess.close()
+                        elif operation == "run_bulk":
+                            sess.run_bulk(_make_plan())
+                        else:
+                            raise AssertionError(f"Unknown operation {operation}")
+                    _assert_pool_error(exc_info.value, secret, sentinel_bridge, sess)
+                finally:
+                    sess.close()
+            return
 
         async def _check_async() -> None:
             for secret, raw_exc in _make_errors():
                 fake_native = mock.MagicMock()
                 fake_native.execute = mock.AsyncMock(side_effect=raw_exc)
+                fake_native.execute_arrow = mock.AsyncMock(side_effect=raw_exc)
                 fake_native.stream = mock.AsyncMock(side_effect=raw_exc)
+                sentinel_bridge = mock.MagicMock()
+                sentinel_bridge.execute = mock.AsyncMock()
+                sentinel_bridge.execute_to_arrow = mock.AsyncMock()
+                sentinel_bridge.execute_to_polars = mock.AsyncMock()
+                sentinel_bridge.execute_bulk = mock.AsyncMock()
+                sentinel_bridge.stream = mock.AsyncMock()
+                sentinel_bridge.close = mock.AsyncMock()
                 asess = AsyncSession("mock://")
                 asess._native_client = fake_native
+                asess._bridge = sentinel_bridge
                 asess._requested_backend = "auto"
                 asess._begin_stream()
                 try:
-                    with pytest.raises(VoyagerError) as exec_exc:
-                        await asess.execute("RETURN 1")
-                    err = exec_exc.value
-                    assert isinstance(err, ValueError)
-                    assert err.code == "POOL_EXHAUSTED"
-                    assert err.cause_kind == "transient"
-                    assert "1 active stream(s) open on this session" in str(err)
-                    assert err.__context__ is None
-                    assert err.__cause__ is not None
-                    tb_text = "".join(traceback.format_exception(err))
-                    assert secret not in str(err)
-                    assert secret not in str(err.__cause__)
-                    assert secret not in tb_text
-
-                    with pytest.raises(VoyagerError) as stream_exc:
-                        async with asess.stream("RETURN 1"):
-                            pass
-                    s_err = stream_exc.value
-                    assert isinstance(s_err, ValueError)
-                    assert s_err.code == "POOL_EXHAUSTED"
-                    assert s_err.cause_kind == "transient"
-                    assert s_err.__context__ is None
-                    assert s_err.__cause__ is not None
-                    assert secret not in str(s_err)
-                    assert secret not in str(s_err.__cause__)
-                    assert secret not in "".join(traceback.format_exception(s_err))
+                    with pytest.raises(VoyagerError) as exc_info:
+                        if operation == "execute":
+                            await asess.execute("RETURN 1")
+                        elif operation == "execute_to_arrow":
+                            await asess.execute_to_arrow("RETURN 1")
+                        elif operation == "execute_to_polars":
+                            await asess.execute_to_polars("RETURN 1")
+                        elif operation == "stream":
+                            async with asess.stream("RETURN 1"):
+                                pass
+                        elif operation == "run_bulk":
+                            await asess.run_bulk(_make_plan())
+                        else:
+                            raise AssertionError(f"Unknown operation {operation}")
+                    _assert_pool_error(exc_info.value, secret, sentinel_bridge, asess)
                 finally:
                     await asess.close()
 
@@ -3221,6 +3279,102 @@ class TestDriverErrorContextWrapping:
         assert dsn_secret not in str(wrapped)
         assert dsn_secret not in str(wrapped.__cause__)
         assert dsn_secret not in "".join(traceback.format_exception(wrapped))
+
+    def test_fallback_bridge_execution_error_redacts_dsn_without_touching_query_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import traceback
+        from typing import Any
+
+        import psycopg
+        from voyager_ogm import Session, VoyagerError
+        from voyager_ogm.bridge import DatabaseBridge
+        from voyager_ogm.schema import _raise_enterprise_constraint_error
+        from voyager_ogm.session import _classify_fallback_bridge_error
+
+        dsn_secret = "S3cr3tFallbackExecPw!"
+        dsn_msg = (
+            "unexpected execution failure: host=db.internal port=5432 "
+            f"dbname=app user=alice password={dsn_secret}"
+        )
+        query_msg = "query execution failed near: WHERE p.password = $x"
+
+        assert _classify_fallback_bridge_error(psycopg.OperationalError(dsn_msg)) == (
+            "EXECUTION_ERROR"
+        )
+        assert _classify_fallback_bridge_error(psycopg.OperationalError(query_msg)) == (
+            "EXECUTION_ERROR"
+        )
+
+        class _TransientNativeClient:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                return None
+
+            def execute_sync(self, *_args: Any, **_kwargs: Any) -> Any:
+                raise VoyagerError("native connection reset", code="CONNECTION_FAILED")
+
+            def close(self) -> None:
+                return None
+
+        bridge_messages = iter([dsn_msg, query_msg])
+
+        class _FallbackPgBridge(DatabaseBridge):
+            def execute(
+                self, statement: str, parameters: dict[str, Any] | None = None
+            ) -> list[dict[str, Any]]:
+                raise psycopg.OperationalError(next(bridge_messages))
+
+            def begin_transaction(self) -> Any:
+                raise NotImplementedError
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr("voyager_ogm._voyager_rs.NativeClient", _TransientNativeClient)
+        monkeypatch.setattr(
+            "voyager_ogm.session.create_bridge",
+            lambda _uri, is_async=False, **_kw: _FallbackPgBridge(),
+        )
+
+        sess = Session("postgresql://alice:init_pw@127.0.0.1:5432/app")
+        try:
+            with pytest.raises(VoyagerError) as dsn_exc_info:
+                sess.execute("RETURN 1")
+            dsn_err = dsn_exc_info.value
+            assert dsn_err.code == "EXECUTION_ERROR"
+            assert dsn_err.__context__ is None
+            assert dsn_err.__cause__ is not None
+            assert "password=***" in str(dsn_err)
+            assert dsn_secret not in str(dsn_err)
+            assert dsn_secret not in str(dsn_err.__cause__)
+            assert dsn_secret not in "".join(traceback.format_exception(dsn_err))
+
+            with pytest.raises(VoyagerError) as query_exc_info:
+                sess.execute("RETURN 1")
+            query_err = query_exc_info.value
+            assert query_err.code == "EXECUTION_ERROR"
+            assert query_err.__context__ is None
+            assert query_err.__cause__ is not None
+            assert "WHERE p.password = $x" in str(query_err)
+            assert "WHERE p.password = $x" in str(query_err.__cause__)
+        finally:
+            sess.close()
+
+        schema_secret = "S3cr3tSchemaDsnPw!"
+        with pytest.raises(VoyagerError) as schema_exc_info:
+            _raise_enterprise_constraint_error(
+                ["CREATE CONSTRAINT c FOR (n:User) REQUIRE n.id IS UNIQUE"],
+                psycopg.OperationalError(
+                    "constraint error: host=db.internal port=5432 "
+                    f"dbname=app user=alice password={schema_secret}"
+                ),
+            )
+        schema_err = schema_exc_info.value
+        assert schema_err.code == "SCHEMA_ERROR"
+        assert schema_err.__cause__ is not None
+        assert schema_secret not in str(schema_err)
+        assert schema_secret not in str(schema_err.__cause__)
+        assert schema_secret not in "".join(traceback.format_exception(schema_err))
 
     def test_query_extract_topology_and_validate_code_try_build_errors(self) -> None:
         from voyager_ogm import Node, Query, VoyagerError

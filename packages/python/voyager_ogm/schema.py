@@ -174,6 +174,7 @@ def _raise_enterprise_constraint_error(skipped: list[str], first_err: BaseExcept
         code="SCHEMA_ERROR",
         message=message,
         engine="neo4j",
+        redact_dsn=True,
     )
     error.skipped = list(skipped)
     raise error from error.__cause__

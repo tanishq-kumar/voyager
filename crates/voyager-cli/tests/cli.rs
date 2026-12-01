@@ -312,21 +312,34 @@ fn doctor_connection_failure_exits_three() {
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let server = std::thread::spawn(move || {
         use std::io::Read;
+        use std::time::Duration;
 
-        if let Ok((mut stream, _)) = listener.accept() {
-            // Drain the 20-byte Bolt handshake before responding so Windows
-            // does not tear down the connection with a TCP RST.
-            let mut handshake = [0u8; 20];
-            let _ = stream.read_exact(&mut handshake);
-            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
-            let _ = stream.flush();
-            let _ = done_rx.recv();
-        }
+        let timeout = Duration::from_secs(5);
+        let (mut stream, _) = listener.accept().expect("accept client connection");
+        stream
+            .set_read_timeout(Some(timeout))
+            .expect("set server read timeout");
+        stream
+            .set_write_timeout(Some(timeout))
+            .expect("set server write timeout");
+        // Drain the 20-byte Bolt handshake before responding so Windows
+        // does not tear down the connection with a TCP RST.
+        let mut handshake = [0u8; 20];
+        stream
+            .read_exact(&mut handshake)
+            .expect("fake bolt server timed out or failed reading 20-byte Bolt preamble");
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .expect("write HTTP 400 response");
+        stream.flush().expect("flush HTTP 400 response");
+        done_rx
+            .recv_timeout(timeout)
+            .expect("fake bolt server timed out waiting for client completion");
     });
     let uri = format!("bolt://127.0.0.1:{port}");
     let output = run(&["doctor", "--uri", &uri]);
     let _ = done_tx.send(());
-    let _ = server.join();
+    server.join().expect("fake bolt server failed");
     assert_eq!(output.status.code(), Some(3));
     assert!(stderr(&output).contains("doctor:"), "{}", stderr(&output));
 }
