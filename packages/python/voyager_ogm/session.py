@@ -8,7 +8,6 @@ import itertools
 import logging
 import threading
 import time
-import warnings
 import weakref
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
@@ -33,6 +32,7 @@ from voyager_ogm.bridge import (
 )
 from voyager_ogm.config import get_config
 from voyager_ogm.entities import serialize_records_for_arrow
+from voyager_ogm.errors import VoyagerQueryWarning, VoyagerTxWarning, emit_warning
 from voyager_ogm.expressions import ParamExpr
 from voyager_ogm.ingestion import (
     BulkIngestionPlan,
@@ -1348,11 +1348,13 @@ class _SessionBase:
             An active UnitOfWork with savepoint support.
         """
         if not self._enable_identity_map:
-            warnings.warn(
-                "session.unit_of_work() has no effect because the identity map is disabled; "
-                "create the session with enable_identity_map=True to track and restore entities.",
-                UserWarning,
-                stacklevel=2,
+            emit_warning(
+                "UNIT_OF_WORK_IDENTITY_MAP_DISABLED",
+                "session.unit_of_work() has no effect because the identity map is disabled",
+                category=VoyagerTxWarning,
+                cause="UnitOfWork only tracks entities stored in the session identity map",
+                fix="Create the session with enable_identity_map=True to track and restore entities",
+                stacklevel=3,
             )
         return UnitOfWork(session=self)
 
@@ -1418,11 +1420,14 @@ class _SessionBase:
         collisions = set(runtime_params.keys()) & set(compiled_params.keys())
         if collisions:
             collision_keys = sorted(collisions)
-            warnings.warn(
-                f"Runtime parameter key collision detected: {collision_keys}. "
-                f"Runtime values will override compiled parameters.",
-                UserWarning,
-                stacklevel=4,
+            emit_warning(
+                "RUNTIME_PARAM_KEY_COLLISION",
+                f"Runtime parameter key collision detected: {collision_keys}; "
+                "runtime values will override compiled parameters",
+                category=VoyagerQueryWarning,
+                cause="Both the compiled query and runtime params defined the same key",
+                fix="Use distinct parameter names in runtime params",
+                stacklevel=5,
             )
             logger.warning(
                 "Runtime parameter key collision detected: %s. Runtime values will override compiled parameters.",

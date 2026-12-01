@@ -231,15 +231,52 @@ enum OutputFormat {
 #[derive(Debug)]
 struct Failure {
     code: u8,
+    error_code: voyager_ogm::ErrorCode,
     message: String,
+    context: Map<String, Value>,
 }
 
 impl Failure {
     fn new(code: u8, message: impl Into<String>) -> Self {
+        let error_code = match code {
+            EXIT_INVALID_SPEC => voyager_ogm::ErrorCode::InvalidSpec,
+            EXIT_IO => voyager_ogm::ErrorCode::IoError,
+            EXIT_UNSUPPORTED => voyager_ogm::ErrorCode::UnsupportedFeature,
+            _ => voyager_ogm::ErrorCode::ConnectionFailed,
+        };
         Self {
             code,
+            error_code,
             message: message.into(),
+            context: Map::new(),
         }
+    }
+
+    fn with_error_code(mut self, error_code: voyager_ogm::ErrorCode) -> Self {
+        self.error_code = error_code;
+        self
+    }
+
+    fn with_context(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.context.insert(key.into(), value);
+        self
+    }
+
+    fn to_json_value(&self) -> Value {
+        let mut document = Map::new();
+        document.insert(
+            "code".to_string(),
+            Value::String(self.error_code.as_str().to_string()),
+        );
+        document.insert("severity".to_string(), Value::String("error".to_string()));
+        document.insert("message".to_string(), Value::String(self.message.clone()));
+        document.insert(
+            "cause_kind".to_string(),
+            Value::String(self.error_code.cause_kind().to_string()),
+        );
+        document.insert("context".to_string(), Value::Object(self.context.clone()));
+        document.insert("docs_url".to_string(), Value::Null);
+        Value::Object(document)
     }
 
     fn invalid(error: &voyager_ogm::spec::SpecError) -> Self {
@@ -247,10 +284,15 @@ impl Failure {
             .path()
             .filter(|pointer| !pointer.is_empty())
             .unwrap_or("<root>");
-        Self::new(
+        let mut failure = Self::new(
             EXIT_INVALID_SPEC,
             format!("{path}: {} ({})", error.message(), error.code()),
         )
+        .with_error_code(error.code());
+        if let Some(pointer) = error.path().filter(|pointer| !pointer.is_empty()) {
+            failure = failure.with_context("path", Value::String(pointer.to_string()));
+        }
+        failure
     }
 
     fn invalid_with_hint(
@@ -279,14 +321,27 @@ impl Failure {
     }
 }
 
+impl Cli {
+    fn output_format(&self) -> OutputFormat {
+        match self.command {
+            Commands::Compile { format, .. } | Commands::Introspect { format, .. } => format,
+            Commands::Doctor { .. } | Commands::Validate { .. } => OutputFormat::Text,
+        }
+    }
+}
+
 #[tokio::main]
 pub(crate) async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let output_format = cli.output_format();
 
     match run(cli).await {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
         Err(failure) => {
-            eprintln!("{}", failure.message);
+            match output_format {
+                OutputFormat::Text => eprintln!("{}", failure.message),
+                OutputFormat::Json => eprintln!("{}", render_json(&failure.to_json_value())),
+            }
             ExitCode::from(failure.code)
         }
     }
@@ -400,10 +455,10 @@ fn run_compile(
         }
         Err(error) => {
             print_warnings(error.warnings());
-            Err(Failure::invalid_with_hint(
-                &error,
-                parsed.missing_version_and_envelope,
-            ))
+            Err(
+                Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
+                    .with_context("dialect", Value::String(dialect.api_name().to_string())),
+            )
         }
     }
 }
@@ -601,6 +656,8 @@ async fn run_introspect(
                     voyager_drivers::introspect::describe_error(&error)
                 ),
             )
+            .with_error_code(error.code())
+            .with_context("command", Value::String("introspect".to_string()))
         })?;
     match format {
         OutputFormat::Json => println!(

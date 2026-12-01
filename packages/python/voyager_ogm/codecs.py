@@ -9,7 +9,6 @@ execution behave identically.
 from __future__ import annotations
 
 import uuid
-import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -24,6 +23,7 @@ from voyager_ogm._voyager_rs import (
     VOYAGER_META_TYPE,
 )
 from voyager_ogm.entities import serialize_records_for_arrow
+from voyager_ogm.errors import VoyagerValueWarning, emit_warning
 from voyager_ogm.types import Duration, Json, Point, coerce_point_value
 
 _VOYAGER_META_TYPE = VOYAGER_META_TYPE.encode()
@@ -464,12 +464,15 @@ def arrow_table_to_polars(table: Any) -> pl.DataFrame:
         field_type = field.type
         metadata = field.metadata
         if has_union(field_type):
-            warnings.warn(
+            emit_warning(
+                "DUCKDB_UNION_POLARS_FALLBACK",
                 f"Arrow UNION column {field.name!r} was converted to a struct with a "
-                f"{union_tag_name_for_type(field_type)!r} field because Polars cannot "
-                "import Arrow union types.",
-                UserWarning,
-                stacklevel=2,
+                f"{union_tag_name_for_type(field_type)!r} field",
+                category=VoyagerValueWarning,
+                cause="Polars cannot import Arrow union types",
+                fix="Use execute_to_arrow() or execute() to preserve native UNION values, "
+                "or call voyager_ogm.silence_warning('DUCKDB_UNION_POLARS_FALLBACK')",
+                stacklevel=3,
             )
             column = column_without_unions(column)
             field_type = column.type

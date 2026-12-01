@@ -318,3 +318,51 @@ class TestVoyagerWarningsAndSilencing:
             silence_warning("")
         with pytest.raises(ValueError):
             silence_warning("   ")
+
+    def test_no_raw_user_warning_calls_in_package(self) -> None:
+        import ast
+
+        pkg_dir = REPO_ROOT / "packages" / "python" / "voyager_ogm"
+        offenders: list[str] = []
+        for py_file in sorted(pkg_dir.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "warn"
+                ):
+                    cat_arg = node.args[1] if len(node.args) >= 2 else None
+                    if cat_arg is None:
+                        for kw in node.keywords:
+                            if kw.arg == "category":
+                                cat_arg = kw.value
+                                break
+                    if isinstance(cat_arg, ast.Name) and cat_arg.id == "UserWarning":
+                        offenders.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}")
+        assert offenders == [], f"Found raw UserWarning calls: {offenders}"
+
+    def test_migrated_session_warnings_emit_typed_codes_and_silence(self) -> None:
+        from voyager_ogm import CompiledQuery, MockBridge, Session
+
+        session = Session(MockBridge(), enable_identity_map=False)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            session.unit_of_work()
+        assert len(caught) == 1
+        assert caught[0].category is VoyagerTxWarning
+        assert str(caught[0].message).startswith("[UNIT_OF_WORK_IDENTITY_MAP_DISABLED] ")
+
+        with warnings.catch_warnings(record=True) as caught_silenced:
+            warnings.simplefilter("always")
+            silence_warning("UNIT_OF_WORK_IDENTITY_MAP_DISABLED")
+            session.unit_of_work()
+            compiled = CompiledQuery(
+                statement="MATCH (p:Person) WHERE p.name = $p0 RETURN p",
+                parameters={"p0": "Ada"},
+            )
+            session.execute(compiled, parameters={"p0": "Grace"})
+
+        assert len(caught_silenced) == 1
+        assert caught_silenced[0].category is VoyagerQueryWarning
+        assert str(caught_silenced[0].message).startswith("[RUNTIME_PARAM_KEY_COLLISION] ")

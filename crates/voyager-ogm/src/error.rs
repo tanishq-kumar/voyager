@@ -4,69 +4,371 @@ use std::fmt;
 use thiserror::Error;
 
 /// Machine-readable diagnostic error code for Voyager OGM operations.
+///
+/// Every variant is registered 1:1 in `spec/diagnostics/registry.toml` and
+/// verified in CI by `just diagnostics-check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
 pub enum ErrorCode {
-    /// Target dialect does not support the requested operation or syntax.
+    /// The target dialect is unknown or does not support the requested operation.
+    ///
+    /// - **Cause (`engine`):** An unrecognised dialect name was passed, or the chosen dialect has
+    ///   no emitter for the requested statement or DDL.
+    /// - **Engines:** All.
+    /// - **Fix:** Use a supported dialect name (`cypher`, `falkordb`, `age`, `iso_gql`, `sql_pgq`,
+    ///   `duck_pgq`) or switch to a dialect that supports the operation.
+    ///
+    /// ```rust,ignore
+    /// let compiled = query.compile("cypher")?;
+    /// ```
     UnsupportedDialect,
-    /// Target dialect does not support a specific feature.
+    /// The target dialect does not support a query construct or function used in this query.
+    ///
+    /// - **Cause (`engine`):** The AST contains a feature (such as an `EXISTS` subquery on
+    ///   FalkorDB or a Cypher graph-introspection function on SQL/PGQ) that cannot be represented
+    ///   in the target dialect.
+    /// - **Engines:** All.
+    /// - **Fix:** Rewrite the query using portable constructs supported by the target dialect, or
+    ///   compile for a dialect that implements the feature.
+    ///
+    /// ```rust,ignore
+    /// // Replace unbounded hops on SQL/PGQ with an explicit upper bound:
+    /// builder.hops(Some(1), Some(3));
+    /// ```
     UnsupportedFeature,
-    /// Specified node label is unknown or unregistered in the schema registry.
+    /// A node label referenced by the query or operation is not registered in the schema.
+    ///
+    /// - **Cause (`user`):** Schema validation checked the label against the active
+    ///   `SchemaRegistry` and found no matching node definition.
+    /// - **Engines:** All.
+    /// - **Fix:** Register the node model with `SchemaRegistry` before validating, or fix the typo
+    ///   in the label name.
+    ///
+    /// ```rust,ignore
+    /// registry.register_node(person_schema);
+    /// ```
     UnknownNodeLabel,
-    /// Specified relationship type is unknown or unregistered in the schema registry.
+    /// A relationship type referenced by the query or operation is not registered in the schema.
+    ///
+    /// - **Cause (`user`):** Schema validation checked the relationship type against the active
+    ///   `SchemaRegistry` and found no matching edge definition.
+    /// - **Engines:** All.
+    /// - **Fix:** Register the relationship model with `SchemaRegistry` before validating, or fix
+    ///   the typo in the relationship type.
+    ///
+    /// ```rust,ignore
+    /// registry.register_relationship(knows_schema);
+    /// ```
     UnknownRelationshipType,
-    /// Property value does not conform to the expected schema field type.
+    /// A property value or expression does not match the declared schema type.
+    ///
+    /// - **Cause (`user`):** The value supplied for a node or relationship property is incompatible
+    ///   with the field type declared on the model.
+    /// - **Engines:** All.
+    /// - **Fix:** Convert the value to the expected type or update the model field annotation.
+    ///
+    /// ```text
+    /// Ensure integer properties receive an Int64 literal rather than a string.
+    /// ```
     PropertyTypeMismatch,
-    /// Property is not declared in the schema definition.
+    /// A query or mutation references a property that is not declared in the schema.
+    ///
+    /// - **Cause (`user`):** Strict schema validation rejected a property name that is absent from
+    ///   the registered node or relationship model.
+    /// - **Engines:** All.
+    /// - **Fix:** Declare the property on the model schema or correct the property name in the
+    ///   query.
+    ///
+    /// ```text
+    /// Declare `email` on the Person node schema before projecting `p.email`.
+    /// ```
     UndeclaredProperty,
-    /// Source or target node labels are incompatible with relationship schema definition.
+    /// Source or target node labels are incompatible with the relationship's schema definition.
+    ///
+    /// - **Cause (`user`):** A traversal or relationship creation connects node labels that do not
+    ///   match the source/target labels declared on the relationship model.
+    /// - **Engines:** All.
+    /// - **Fix:** Verify the traversal direction and node labels against the relationship's
+    ///   declared source and target models.
+    ///
+    /// ```text
+    /// Direction must match Knows(source=Person, target=Person).
+    /// ```
     IncompatibleEndpoints,
-    /// Graph topology schema version is unsupported.
+    /// The graph topology schema document uses an unsupported format version.
+    ///
+    /// - **Cause (`user`):** The serialized topology JSON specifies a schema version that this
+    ///   version of Voyager OGM cannot parse.
+    /// - **Engines:** All.
+    /// - **Fix:** Regenerate the topology document with a compatible Voyager OGM version or
+    ///   upgrade Voyager OGM.
+    ///
+    /// ```rust,ignore
+    /// let topology = extract_topology(&ast);
+    /// ```
     UnsupportedTopologyVersion,
-    /// Query clause syntax or structure is invalid.
+    /// A query clause has invalid syntax, ordering, or variable scoping.
+    ///
+    /// - **Cause (`user`):** The fluent builder or AST validator detected an invalid clause
+    ///   sequence (such as adding `MATCH` after `WITH`), an unbound variable, or an invalid
+    ///   identifier.
+    /// - **Engines:** All.
+    /// - **Fix:** Check clause ordering and ensure every referenced variable is bound in scope
+    ///   before it is used.
+    ///
+    /// ```text
+    /// Bind variables in MATCH before projecting with RETURN.
+    /// ```
     InvalidClause,
-    /// Query specification structure or interchange format is invalid.
+    /// The Query Spec v1 JSON document failed structural or semantic validation.
+    ///
+    /// - **Cause (`user`):** A required field is missing, a field has the wrong type, or the
+    ///   `spec_version` / `spec_revision` is unsupported.
+    /// - **Engines:** All.
+    /// - **Fix:** Fix the JSON document at the reported JSON Pointer according to
+    ///   `spec/query_spec.v1.schema.json`.
+    ///
+    /// ```rust,ignore
+    /// let compiled = voyager_ogm::spec::compile(&spec_json, "cypher", &opts)?;
+    /// ```
     InvalidSpec,
-    /// AST node handle index is out of bounds in the arena.
+    /// An internal AST node handle index is out of bounds in the arena.
+    ///
+    /// - **Cause (`voyager`):** A handle did not correspond to an allocated node in the current
+    ///   `QueryAstArena`, indicating a bug or mismatched arena.
+    /// - **Engines:** All.
+    /// - **Fix:** Avoid mixing handles across separate `QueryBuilder` instances; if encountered
+    ///   via public APIs, report a Voyager OGM bug.
+    ///
+    /// ```text
+    /// Keep all handles within the QueryBuilder arena that created them.
+    /// ```
     InvalidNodeHandle,
-    /// Required AST field or parameter is missing.
+    /// A required AST field, clause operand, or query parameter is missing.
+    ///
+    /// - **Cause (`user`):** A query or mutation omitted a mandatory argument required to compile
+    ///   or execute the statement.
+    /// - **Engines:** All.
+    /// - **Fix:** Provide the missing field or parameter named in the error message.
+    ///
+    /// ```text
+    /// Supply all required parameters before executing the compiled query.
+    /// ```
     MissingField,
-    /// AST structural invariant was violated during construction or transformation.
+    /// An internal AST structural invariant was violated during query construction or transformation.
+    ///
+    /// - **Cause (`voyager`):** The AST arena reached a state that should be unreachable through
+    ///   valid builder operations.
+    /// - **Engines:** All.
+    /// - **Fix:** Report the minimal reproducing query as a Voyager OGM issue.
+    ///
+    /// ```text
+    /// Capture `spec_export` output for the failing query when reporting an issue.
+    /// ```
     AstInvariantViolation,
-    /// Query emission failed during SQL/Cypher/GQL generation.
+    /// Query emission failed while translating the AST into the target dialect.
+    ///
+    /// - **Cause (`voyager`):** The dialect emitter encountered an expression or clause
+    ///   combination it could not render into valid target syntax.
+    /// - **Engines:** All.
+    /// - **Fix:** Check the error detail for the offending construct; rewrite the expression or
+    ///   report a Voyager OGM emitter bug.
+    ///
+    /// ```rust,ignore
+    /// let compiled = CypherEmitter::default().emit(&ast)?;
+    /// ```
     EmissionError,
-    /// Decoded element size exceeds available buffer capacity (allocation bomb protection).
+    /// A decoded wire element claimed a length larger than the available frame buffer.
+    ///
+    /// - **Cause (`engine`):** The server sent a truncated or malformed wire frame, triggering
+    ///   Voyager's allocation-bomb guard.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Fix:** Verify server health, protocol compatibility, and network integrity; do not
+    ///   bypass frame-size limits.
+    ///
+    /// ```text
+    /// Inspect server logs for truncated Bolt, RESP, or PostgreSQL wire frames.
+    /// ```
     ClaimedSizeExceedsBuffer,
-    /// Spatial Point missing required coordinate components (x/y or longitude/latitude).
+    /// A spatial `Point` is missing required coordinate components.
+    ///
+    /// - **Cause (`user`):** Constructing or decoding a `Point` requires either Cartesian `(x, y)`
+    ///   or geographic `(longitude, latitude)` coordinates.
+    /// - **Engines:** All.
+    /// - **Fix:** Provide both `x` and `y` (or `longitude` and `latitude`) as finite numbers when
+    ///   creating a `Point`.
+    ///
+    /// ```text
+    /// Provide finite (x, y) coordinates when building a spatial Point.
+    /// ```
     MissingCoordinates,
-    /// Failed to connect to database host.
+    /// Failed to establish a network connection to the database host.
+    ///
+    /// - **Cause (`transient`):** The target host/port was unreachable, refused the connection, or
+    ///   failed DNS resolution.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Fix:** Verify the database is running, the URI host and port are correct, and network
+    ///   rules permit the connection.
+    ///
+    /// ```text
+    /// Confirm the server is listening on the configured host and port.
+    /// ```
     ConnectionFailed,
-    /// Database rejected authentication credentials.
+    /// The database rejected the supplied authentication credentials.
+    ///
+    /// - **Cause (`user`):** The username, password, bearer token, or auth realm was invalid or
+    ///   lacked login privileges.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Fix:** Verify the credentials in the URI or environment variables and confirm the
+    ///   account is enabled on the database.
+    ///
+    /// ```text
+    /// Check username, password, or auth token for the target database.
+    /// ```
     AuthenticationFailed,
-    /// Connection pool exhausted and acquire timeout elapsed.
+    /// The connection pool had no idle connections available before the acquire timeout elapsed.
+    ///
+    /// - **Cause (`transient`):** All pooled connections are currently in use by active queries,
+    ///   transactions, or unclosed result streams.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Fix:** Close active streams and transactions promptly, or increase `pool_size` /
+    ///   acquire timeout.
+    ///
+    /// ```text
+    /// Drop or close open ResultStream handles before opening new concurrent queries.
+    /// ```
     PoolExhausted,
-    /// Network socket or database operation timed out.
+    /// A network socket or database operation timed out.
+    ///
+    /// - **Cause (`transient`):** The server did not respond within the configured connect, read,
+    ///   or query timeout.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Fix:** Check database load and query execution plans, or raise the configured timeout
+    ///   for long-running queries.
+    ///
+    /// ```text
+    /// Inspect slow queries with EXPLAIN/PROFILE before raising timeouts.
+    /// ```
     Timeout,
-    /// Protocol framing or serialization error.
+    /// A wire protocol framing, handshake, or serialization error occurred.
+    ///
+    /// - **Cause (`engine`):** The database returned an unexpected wire message or incompatible
+    ///   protocol version (Bolt, PostgreSQL, or RESP).
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Fix:** Confirm the URI scheme matches the server protocol and that the server version
+    ///   is supported.
+    ///
+    /// ```text
+    /// Match URI scheme to protocol: bolt://, postgresql://, or falkordb://.
+    /// ```
     ProtocolError,
-    /// TLS negotiation or handshake failed.
+    /// TLS negotiation or certificate verification failed.
+    ///
+    /// - **Cause (`transient`):** The server does not support TLS on that port, presented an
+    ///   untrusted or expired certificate, or had a hostname mismatch.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Fix:** Use a matching scheme (`+s` for CA-verified TLS, `+ssc` for self-signed
+    ///   certificates, or plain scheme for local non-TLS) and configure trusted CA certificates.
+    ///
+    /// ```text
+    /// Use bolt+ssc:// for local self-signed TLS certificates.
+    /// ```
     TlsError,
-    /// Connection was closed during operation.
+    /// The database connection, stream, or pool was closed during an operation.
+    ///
+    /// - **Cause (`transient`):** The client closed the session/pool or the server terminated the
+    ///   TCP connection mid-operation.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Fix:** Ensure operations do not run after closing the client, and retry transient
+    ///   server-side disconnects.
+    ///
+    /// ```text
+    /// Avoid reusing a client or stream after calling close().
+    /// ```
     Closed,
-    /// Connection URI string is malformed or invalid.
+    /// The database connection URI is malformed or uses an unrecognised scheme.
+    ///
+    /// - **Cause (`user`):** The URI failed parsing, omitted a required host, or contained invalid
+    ///   query parameters.
+    /// - **Engines:** All.
+    /// - **Fix:** Provide a valid URI such as `bolt://host:7687`,
+    ///   `postgresql://user:pass@host:5432/db`, `falkordb://host:6379/graph`, or `duckdb://:memory:`.
+    ///
+    /// ```text
+    /// Example: "postgresql://postgres:postgres@127.0.0.1:5432/voyager"
+    /// ```
     InvalidUri,
-    /// Query or command execution error returned by database.
+    /// The database engine reported an error while executing the statement.
+    ///
+    /// - **Cause (`engine`):** The server rejected the query or command due to a syntax error,
+    ///   runtime error, or engine constraint.
+    /// - **Engines:** All.
+    /// - **Fix:** Read the database error message and inspect the compiled statement and
+    ///   parameters.
+    ///
+    /// ```text
+    /// Inspect `compiled.statement` and `compiled.parameters` to diagnose engine errors.
+    /// ```
     ExecutionError,
-    /// Apache Arrow conversion or IPC error.
+    /// An Apache Arrow conversion, schema reconciliation, or IPC operation failed.
+    ///
+    /// - **Cause (`voyager`):** Building or exporting a `RecordBatch` failed due to incompatible
+    ///   column types, schema drift across chunks, or Arrow IPC errors.
+    /// - **Engines:** All.
+    /// - **Fix:** Ensure streamed result chunks have consistent column types, or report a Voyager
+    ///   OGM Arrow conversion bug.
+    ///
+    /// ```text
+    /// Verify streamed chunks share compatible column schemas.
+    /// ```
     ArrowError,
-    /// Transaction lifecycle, commit, or rollback error.
+    /// A transaction lifecycle, savepoint, commit, or rollback operation failed.
+    ///
+    /// - **Cause (`user`):** An operation was attempted on an already committed, rolled-back, or
+    ///   failed transaction, or while a transaction stream was still open.
+    /// - **Engines:** All.
+    /// - **Fix:** Close any open transaction streams before running another statement or
+    ///   committing, and avoid reusing finished transactions.
+    ///
+    /// ```text
+    /// Commit or roll back each transaction exactly once.
+    /// ```
     TransactionError,
-    /// Schema validation, registry lock, or constraint error.
+    /// A schema validation, DDL execution, or constraint operation failed.
+    ///
+    /// - **Cause (`user`):** A schema registry operation failed, or the target database rejected
+    ///   one or more DDL constraints (such as Enterprise-only constraints on Neo4j Community).
+    /// - **Engines:** All.
+    /// - **Fix:** Inspect the error message (and `.skipped` on Neo4j Community constraint errors)
+    ///   and adjust the schema definitions or target edition.
+    ///
+    /// ```text
+    /// Review skipped constraints or schema validation diagnostics.
+    /// ```
     SchemaError,
-    /// Underlying I/O error.
+    /// An underlying operating system or network I/O error occurred.
+    ///
+    /// - **Cause (`transient`):** Reading from or writing to a socket or file failed at the OS
+    ///   level.
+    /// - **Engines:** All.
+    /// - **Fix:** Check file paths and permissions for local files or network connectivity for
+    ///   remote database hosts.
+    ///
+    /// ```text
+    /// Verify file permissions and network socket reachability.
+    /// ```
     IoError,
-    /// Unspecified internal runtime error.
+    /// An unexpected internal runtime error occurred in Voyager OGM.
+    ///
+    /// - **Cause (`voyager`):** An internal invariant or runtime component failed outside normal
+    ///   user or database error paths.
+    /// - **Engines:** All.
+    /// - **Fix:** Report the full traceback and minimal reproduction as a Voyager OGM issue.
+    ///
+    /// ```text
+    /// Include `voyager_ogm::VERSION` and a minimal reproduction in bug reports.
+    /// ```
     InternalError,
 }
 
@@ -140,6 +442,43 @@ impl ErrorCode {
     /// Returns `true` if this error represents a transient network, timeout, or pool error.
     pub fn is_transient(&self) -> bool {
         !self.is_semantic()
+    }
+
+    /// Returns the diagnostic cause classification (`"user"`, `"engine"`, `"voyager"`, or
+    /// `"transient"`) matching `spec/diagnostics/registry.toml`.
+    pub fn cause_kind(&self) -> &'static str {
+        match self {
+            Self::UnsupportedDialect
+            | Self::UnsupportedFeature
+            | Self::ClaimedSizeExceedsBuffer
+            | Self::ProtocolError
+            | Self::ExecutionError => "engine",
+            Self::InvalidNodeHandle
+            | Self::AstInvariantViolation
+            | Self::EmissionError
+            | Self::ArrowError
+            | Self::InternalError => "voyager",
+            Self::ConnectionFailed
+            | Self::PoolExhausted
+            | Self::Timeout
+            | Self::TlsError
+            | Self::Closed
+            | Self::IoError => "transient",
+            Self::UnknownNodeLabel
+            | Self::UnknownRelationshipType
+            | Self::PropertyTypeMismatch
+            | Self::UndeclaredProperty
+            | Self::IncompatibleEndpoints
+            | Self::UnsupportedTopologyVersion
+            | Self::InvalidClause
+            | Self::InvalidSpec
+            | Self::MissingField
+            | Self::MissingCoordinates
+            | Self::AuthenticationFailed
+            | Self::InvalidUri
+            | Self::TransactionError
+            | Self::SchemaError => "user",
+        }
     }
 }
 

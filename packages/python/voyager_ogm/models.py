@@ -17,7 +17,6 @@ import sys
 import threading
 import types
 import typing
-import warnings
 import weakref
 from collections import defaultdict
 from collections.abc import Sequence
@@ -26,6 +25,8 @@ from typing import Any, ClassVar, Generic, TypeVar, cast, dataclass_transform
 from voyager_ogm.errors import (
     FieldConstraintError,
     SchemaValidationError,  # noqa: F401 - re-exported from voyager_ogm.models
+    VoyagerSchemaWarning,
+    emit_warning,
 )
 from voyager_ogm.expressions import (
     BinaryExpr,
@@ -1487,11 +1488,14 @@ def _evaluate_annotation(
         if annotation in _BUILTIN_TYPES:
             return _BUILTIN_TYPES[annotation]
         target = f"{cls.__name__}.{attr_name}" if attr_name else cls.__name__
-        warnings.warn(
+        emit_warning(
+            "UNRESOLVED_TYPE_ANNOTATION",
             f"Could not resolve type annotation {annotation!r} for {target}; "
-            f"falling back to Any ({exc}).",
-            UserWarning,
-            stacklevel=4,
+            f"falling back to Any ({exc})",
+            category=VoyagerSchemaWarning,
+            cause="Forward reference or local type was not visible in module globals/locals",
+            fix="Import or define the referenced type at module scope",
+            stacklevel=5,
         )
         return Any
 

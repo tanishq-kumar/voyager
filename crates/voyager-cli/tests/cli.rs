@@ -363,12 +363,40 @@ fn introspect_connection_failure_exits_three() {
         "json",
     ]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["severity"], "error");
+    assert_eq!(payload["code"], "CONNECTION_FAILED");
+    assert_eq!(payload["cause_kind"], "transient");
     assert!(
-        stderr(&output).starts_with("introspect: "),
-        "{}",
-        stderr(&output)
+        payload["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("introspect: ")),
+        "{payload}"
     );
+    assert_eq!(payload["context"]["command"], "introspect");
+    assert!(payload["docs_url"].is_null());
     assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn compile_json_error_emits_structured_diagnostic() {
+    let document = vector("invalid", "unknown-root-key.json");
+    let spec = serde_json::to_vec(&document["spec"]).expect("serialize spec");
+    let output = run_with_stdin(
+        &["compile", "-", "--dialect", "cypher", "--format", "json"],
+        &spec,
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty());
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "INVALID_SPEC");
+    assert_eq!(payload["severity"], "error");
+    assert_eq!(payload["cause_kind"], "user");
+    assert_eq!(payload["context"]["path"], "/bogus");
+    assert_eq!(payload["context"]["dialect"], "cypher");
+    assert!(payload["docs_url"].is_null());
 }
 
 #[test]
