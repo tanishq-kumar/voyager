@@ -654,14 +654,22 @@ def validate_graph_name(graph_name: str) -> str:
     return graph_name
 
 
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"([?&#])([^=&#\s\"'<>]*(?:password|token|secret)[^=&#\s\"'<>]*)=([^&#\s\"'<>]+)",
+    re.IGNORECASE,
+)
+
+
 def mask_uri_password(uri: str) -> str:
     """Masks password credentials in a database URI for safe error messages and logging.
 
-    Replaces password with '***' while retaining username, host, port, path, and query.
-    For non-string or non-URI inputs, returns the input converted to string.
+    Replaces userinfo passwords and sensitive query/fragment parameters with '***' while
+    retaining username, host, port, path, and non-sensitive query parameters. For non-string
+    or non-URI inputs, returns the input converted to string.
     """
     if not isinstance(uri, str) or "://" not in uri:
         return str(uri)
+    result = uri
     try:
         scheme, rest = uri.split("://", 1)
         slash_idx = rest.find("/")
@@ -680,7 +688,7 @@ def mask_uri_password(uri: str) -> str:
                 masked_authority = f"{user}:***@{hostport}"
             else:
                 masked_authority = f"{userinfo}@{hostport}"
-            return f"{scheme}://{masked_authority}{rest[limit:]}"
+            result = f"{scheme}://{masked_authority}{rest[limit:]}"
     except Exception:
-        pass
-    return uri
+        result = uri
+    return _SENSITIVE_QUERY_PARAM_RE.sub(r"\1\2=***", result)

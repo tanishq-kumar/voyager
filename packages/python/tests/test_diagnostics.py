@@ -1633,7 +1633,7 @@ class TestDriverErrorContextWrapping:
         assert cyc_a.__cause__ is cyc_b
         assert cyc_b.__context__ is cyc_a
 
-        # Deep 1000-link chain: no RecursionError and no secret reachable anywhere.
+        # Deep 1000-link chain: no RecursionError, truncated leaf marker, and no secret reachable.
         tail = RuntimeError(f"deepest bolt://u:{secret}@host:7687/db")
         cur: BaseException = tail
         for idx in range(1000):
@@ -1646,7 +1646,151 @@ class TestDriverErrorContextWrapping:
         for node in deep_nodes:
             assert secret not in str(node)
             assert secret not in repr(getattr(node, "args", ()))
+        assert any("... 968 further links truncated" in str(node) for node in deep_nodes)
         assert secret in str(tail)
+
+    def test_redacts_exception_groups_raising_str_falsy_bool_and_truncation_marker(self) -> None:
+        import traceback
+
+        from voyager_ogm.errors import wrap_driver_error
+
+        def _walk_graph(root: BaseException) -> list[BaseException]:
+            seen: set[int] = set()
+            out: list[BaseException] = []
+            stack: list[BaseException] = [root]
+            while stack:
+                node = stack.pop()
+                if id(node) in seen:
+                    continue
+                seen.add(id(node))
+                out.append(node)
+                if node.__cause__ is not None:
+                    stack.append(node.__cause__)
+                if node.__context__ is not None:
+                    stack.append(node.__context__)
+                if isinstance(node, BaseExceptionGroup):
+                    stack.extend(node.exceptions)
+            return out
+
+        secret = "group_secret_pw"
+
+        # N1: ExceptionGroup with redactable child + nested group + custom unconstructible group.
+        child_secret = RuntimeError(f"bolt://user:{secret}@host:7687/db")
+        child_clean = ValueError("harmless child")
+        eg = ExceptionGroup("batch failed", [child_clean, child_secret])
+        wrapped_eg = wrap_driver_error(eg, code="EXECUTION_ERROR")
+        tb_eg = "".join(traceback.format_exception(wrapped_eg))
+        assert secret not in tb_eg
+        assert isinstance(wrapped_eg.__cause__, ExceptionGroup)
+        for node in _walk_graph(wrapped_eg):
+            assert secret not in str(node)
+            assert secret not in repr(getattr(node, "args", ()))
+        assert secret in str(child_secret)
+
+        # Clean ExceptionGroup preserves identity.
+        clean_eg = ExceptionGroup("clean batch", [ValueError("ok")])
+        wrapped_clean_eg = wrap_driver_error(clean_eg, code="EXECUTION_ERROR")
+        assert wrapped_clean_eg.__cause__ is clean_eg
+
+        # Custom group whose constructor rejects 2-arg rebuild falls back to stand-in group.
+        class CustomGroup(ExceptionGroup):
+            def __new__(cls, msg: str, excs: list[Exception], tag: str) -> CustomGroup:
+                obj = super().__new__(cls, msg, excs)
+                return obj
+
+        custom_eg = CustomGroup("custom batch", [RuntimeError(f"neo4j://u:{secret}@h:7687")], "t")
+        wrapped_custom_eg = wrap_driver_error(custom_eg, code="EXECUTION_ERROR")
+        assert secret not in "".join(traceback.format_exception(wrapped_custom_eg))
+        for node in _walk_graph(wrapped_custom_eg):
+            assert secret not in str(node)
+            assert secret not in repr(getattr(node, "args", ()))
+
+        # N2: Raising __str__ must never replace wrap_driver_error with the __str__ failure.
+        class RaisingStrError(Exception):
+            def __str__(self) -> str:
+                raise ValueError("boom in __str__")
+
+        bad_str_plain = RaisingStrError()
+        wrapped_bad_plain = wrap_driver_error(bad_str_plain, code="CONNECTION_FAILED")
+        assert wrapped_bad_plain.code == "CONNECTION_FAILED"
+        assert "RaisingStrError: <message unavailable>" in str(wrapped_bad_plain)
+
+        # Session._record_native_failure also tolerates raising __str__ and MockBridge fallback redacts.
+        from voyager_ogm import Session
+
+        class _BadStrNative:
+            def execute_sync(self, stmt: str, params: dict[str, object] | None = None) -> object:
+                raise RaisingStrError()
+
+            def close(self) -> None:
+                return None
+
+        mock_sess = Session("mock://")
+        mock_sess._native_client = _BadStrNative()
+        try:
+            mock_sess.execute("RETURN 1")
+        finally:
+            mock_sess.close()
+
+        class _LeakyNative:
+            def execute_sync(self, stmt: str, params: dict[str, object] | None = None) -> object:
+                raise RuntimeError(f"native err bolt://u:{secret}@h:7687")
+
+            def close(self) -> None:
+                return None
+
+        no_fallback_sess = Session("mock://")
+        no_fallback_sess._is_explicit_mock = False
+        no_fallback_sess._native_client = _LeakyNative()
+        try:
+            with pytest.raises(RuntimeError) as no_fb_exc:
+                no_fallback_sess.execute("RETURN 1")
+            tb_no_fb = "".join(traceback.format_exception(no_fb_exc.value))
+            assert secret not in str(no_fb_exc.value)
+            assert secret not in tb_no_fb
+        finally:
+            no_fallback_sess.close()
+
+        bad_str_secret = RaisingStrError(f"postgresql://alice:{secret}@db:5432/app")
+        wrapped_bad_secret = wrap_driver_error(bad_str_secret, code="CONNECTION_FAILED")
+        assert "RaisingStrError: <message unavailable>" in str(wrapped_bad_secret)
+        assert secret not in "".join(traceback.format_exception(wrapped_bad_secret))
+        for node in _walk_graph(wrapped_bad_secret):
+            assert secret not in repr(getattr(node, "args", ()))
+
+        # N3: Falsy __bool__ exception preserves its redacted chain instead of dropping it.
+        class FalsyError(Exception):
+            def __bool__(self) -> bool:
+                return False
+
+        falsy_outer = FalsyError("outer")
+        falsy_outer.__context__ = RuntimeError(f"inner bolt://u:{secret}@host:7687")
+        wrapped_falsy = wrap_driver_error(falsy_outer, code="CONNECTION_FAILED")
+        assert isinstance(wrapped_falsy.__cause__, FalsyError)
+        assert wrapped_falsy.__cause__.__context__ is not None
+        assert "bolt://u:***@host:7687" in str(wrapped_falsy.__cause__.__context__)
+        assert secret not in "".join(traceback.format_exception(wrapped_falsy))
+
+        # N4: Exact 32-link clean chain preserves identity; 33-link chain appends truncation leaf.
+        leaf_32 = RuntimeError("leaf 32")
+        head_32: BaseException = leaf_32
+        for idx in range(32):
+            nxt = RuntimeError(f"step {idx}")
+            nxt.__context__ = head_32
+            head_32 = nxt
+        wrapped_32 = wrap_driver_error(head_32, code="EXECUTION_ERROR")
+        assert wrapped_32.__cause__ is head_32
+
+        leaf_33 = RuntimeError(f"leaf 33 bolt://u:{secret}@host:7687")
+        head_33: BaseException = leaf_33
+        for idx in range(33):
+            nxt = RuntimeError(f"step {idx}")
+            nxt.__context__ = head_33
+            head_33 = nxt
+        wrapped_33 = wrap_driver_error(head_33, code="EXECUTION_ERROR")
+        nodes_33 = _walk_graph(wrapped_33)
+        assert secret not in "".join(traceback.format_exception(wrapped_33))
+        assert any("... 1 further links truncated" in str(node) for node in nodes_33)
 
     def test_extract_native_error_code_rejects_false_positives(self) -> None:
         from voyager_ogm.errors import extract_native_error_code, wrap_driver_error
@@ -1706,7 +1850,8 @@ class TestDriverErrorContextWrapping:
                 call()
             err = exc_info.value
             assert isinstance(err, ValueError)
-            assert err.code == "CONNECTION_FAILED"
+            # Port 1 is refused on Linux/macOS but can time out on Windows runners.
+            assert err.code in {"CONNECTION_FAILED", "TIMEOUT"}
             assert err.context.get("backend") == "native"
             assert "secret" not in str(err)
             assert "secret" not in str(err.context)
@@ -1722,7 +1867,7 @@ class TestDriverErrorContextWrapping:
                     await coro
                 err = exc_info.value
                 assert isinstance(err, ValueError)
-                assert err.code == "CONNECTION_FAILED"
+                assert err.code in {"CONNECTION_FAILED", "TIMEOUT"}
                 assert err.context.get("backend") == "native"
                 assert "secret" not in str(err)
                 assert "secret" not in str(err.context)
@@ -1730,10 +1875,15 @@ class TestDriverErrorContextWrapping:
         asyncio.run(_check_async())
 
     def test_uri_redaction_ignores_non_uri_schemes(self) -> None:
-        from voyager_ogm.errors import _redact_uri_credentials
+        from voyager_ogm.bridges.base import mask_uri_password
+        from voyager_ogm.errors import _redact_uri_credentials, wrap_driver_error
 
         assert _redact_uri_credentials("ratio a://b:c@d") == "ratio a://b:c@d"
         assert _redact_uri_credentials("not_bolt://u:secret@h") == "not_bolt://u:secret@h"
+        assert (
+            _redact_uri_credentials("not_bolt://h?password=secret")
+            == "not_bolt://h?password=secret"
+        )
         assert (
             _redact_uri_credentials("fail bolt://u:secret@host:7687/db")
             == "fail bolt://u:***@host:7687/db"
@@ -1745,6 +1895,26 @@ class TestDriverErrorContextWrapping:
         assert (
             _redact_uri_credentials("fail valkeys://u:secret@host:6379")
             == "fail valkeys://u:***@host:6379"
+        )
+        assert (
+            _redact_uri_credentials(
+                "fail postgresql://alice@db:5432/app?password=secret&sslmode=require"
+            )
+            == "fail postgresql://alice@db:5432/app?password=***&sslmode=require"
+        )
+        assert (
+            _redact_uri_credentials("fail falkordb://127.0.0.1:6379?token=tok123&db=0")
+            == "fail falkordb://127.0.0.1:6379?token=***&db=0"
+        )
+        wrapped_qp = wrap_driver_error(
+            RuntimeError("connect falkordb://127.0.0.1:6379?password=secret_qp"),
+            code="CONNECTION_FAILED",
+        )
+        assert "secret_qp" not in str(wrapped_qp)
+        assert "secret_qp" not in str(wrapped_qp.__cause__)
+        assert (
+            mask_uri_password("falkordb://127.0.0.1:6379?password=secret_qp&db=0")
+            == "falkordb://127.0.0.1:6379?password=***&db=0"
         )
 
     def test_point_missing_coordinates_raises_coded_voyager_error(self) -> None:
@@ -1812,7 +1982,7 @@ class TestDriverErrorContextWrapping:
                 session.close()
 
         err = exc_info.value
-        assert err.code == "CONNECTION_FAILED"
+        assert err.code in {"CONNECTION_FAILED", "TIMEOUT"}
         assert err.cause_kind == "transient"
         assert err.context.get("engine") == "neo4j"
         assert err.context.get("backend") == "bridge"
@@ -1828,7 +1998,7 @@ class TestDriverErrorContextWrapping:
             try:
                 with pytest.raises(VoyagerError) as async_exc:
                     await async_session.execute("RETURN 1")
-                assert async_exc.value.code == "CONNECTION_FAILED"
+                assert async_exc.value.code in {"CONNECTION_FAILED", "TIMEOUT"}
                 assert async_exc.value.context.get("engine") == "neo4j"
                 assert async_exc.value.context.get("backend") == "bridge"
                 assert async_exc.value.__cause__ is not None
@@ -2403,6 +2573,22 @@ class TestDriverErrorContextWrapping:
             emit_table_ddl([], [], "cypher")
         assert getattr(tbl_cypher_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
         assert getattr(tbl_cypher_exc.value, "context", None) == {"reason": "unsupported_feature"}
+
+        for known_query_dialect in ("gql", "iso_gql"):
+            with pytest.raises(NotImplementedError) as tbl_gql_exc:
+                emit_table_ddl([], [], known_query_dialect)
+            assert getattr(tbl_gql_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
+            assert getattr(tbl_gql_exc.value, "context", None) == {"reason": "unsupported_feature"}
+
+            with pytest.raises(NotImplementedError) as mgr_gql_exc:
+                SchemaManager.generate_table_ddl(_F2DummyNode, dialect=known_query_dialect)
+            assert getattr(mgr_gql_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
+            assert getattr(mgr_gql_exc.value, "context", None) == {"reason": "unsupported_feature"}
+
+            with pytest.raises(NotImplementedError) as idx_gql_exc:
+                SchemaManager.generate_index_ddl(_F2DummyNode, dialect=known_query_dialect)
+            assert getattr(idx_gql_exc.value, "code", None) == "UNSUPPORTED_DIALECT"
+            assert getattr(idx_gql_exc.value, "context", None) == {"reason": "unsupported_feature"}
 
         with pytest.raises(NotImplementedError) as mgr_unknown_exc:
             SchemaManager.generate_table_ddl(dialect="mongodb")

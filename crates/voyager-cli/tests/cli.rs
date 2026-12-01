@@ -366,7 +366,13 @@ fn introspect_connection_failure_exits_three() {
     let payload: Value =
         serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
     assert_eq!(payload["severity"], "error");
-    assert_eq!(payload["code"], "CONNECTION_FAILED");
+    assert!(
+        matches!(
+            payload["code"].as_str(),
+            Some("CONNECTION_FAILED" | "TIMEOUT")
+        ),
+        "{payload}"
+    );
     assert_eq!(payload["cause_kind"], "transient");
     assert!(
         payload["message"]

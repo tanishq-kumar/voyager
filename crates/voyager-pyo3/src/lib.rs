@@ -124,17 +124,32 @@ const PYTHON_ONLY_CAUSE_KINDS: &[(&str, &str)] = &[
     ("UNDIRECTED_TRAVERSAL", "user"),
 ];
 
+fn is_known_dialect_name(name: &str) -> bool {
+    let trimmed = name.trim().trim_matches('\'');
+    if voyager_ogm::schema::DdlDialect::parse_str(trimmed).is_some() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    voyager_ogm::SUPPORTED_QUERY_DIALECTS
+        .iter()
+        .chain(voyager_ogm::SUPPORTED_QUERY_DIALECT_ALIASES.iter())
+        .any(|d| *d == lower)
+}
+
 fn unsupported_dialect_reason(msg: &str) -> &'static str {
-    if msg.starts_with("Unsupported query dialect:") || msg.contains("Supported DDL dialects:") {
+    if msg.starts_with("Unsupported query dialect:") {
         "unknown_dialect"
     } else if let Some((dialect_part, rest)) = msg.split_once(" does not support ") {
-        if rest.contains("relational table DDL generation")
-            && voyager_ogm::schema::DdlDialect::parse_str(dialect_part.trim()).is_none()
+        if (rest.contains("Supported DDL dialects:")
+            || rest.contains("relational table DDL generation"))
+            && !is_known_dialect_name(dialect_part)
         {
             "unknown_dialect"
         } else {
             "unsupported_feature"
         }
+    } else if msg.contains("Supported DDL dialects:") {
+        "unknown_dialect"
     } else {
         "unsupported_feature"
     }

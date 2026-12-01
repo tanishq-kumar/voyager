@@ -39,7 +39,9 @@ from voyager_ogm.errors import (
     VoyagerQueryWarning,
     VoyagerTxWarning,
     _mark_coroutine_function,
+    _redact_exception,
     _redact_uri_credentials,
+    _safe_exc_str,
     capture_caller_location,
     emit_warning,
     extract_native_error_code,
@@ -772,6 +774,12 @@ class ExecutionResult(list[dict[str, Any]]):
 Result = ExecutionResult
 
 
+def _safe_redacted_exc_message(exc: BaseException) -> str:
+    """Returns a URI-redacted message for ``exc`` without failing on broken ``__str__``."""
+    raw, _ = _safe_exc_str(exc)
+    return _redact_uri_credentials(raw)
+
+
 def _is_query_semantic_error(exc: Exception) -> bool:
     """Checks if the exception represents a query syntax, semantic, or constraint error.
 
@@ -781,12 +789,14 @@ def _is_query_semantic_error(exc: Exception) -> bool:
     """
     from voyager_ogm._voyager_rs import NativeCircuitRouter
 
-    return NativeCircuitRouter.is_semantic_error(str(exc))
+    raw, _ = _safe_exc_str(exc)
+    return NativeCircuitRouter.is_semantic_error(raw)
 
 
 def _is_pool_exhausted(exc: Exception) -> bool:
     """Checks whether ``exc`` is a native connection-pool exhaustion error."""
-    return "pool exhausted" in str(exc).lower()
+    raw, _ = _safe_exc_str(exc)
+    return "pool exhausted" in raw.lower()
 
 
 _TIMEOUT_ERROR_CLASSES: frozenset[str] = frozenset(
@@ -1033,6 +1043,7 @@ class _SessionBase:
                     pass
                 self._bridge = AsyncMockBridge() if is_async else MockBridge()
             else:
+                native_init_err: RuntimeError | None = None
                 try:
                     from voyager_ogm._voyager_rs import NativeClient
 
@@ -1045,8 +1056,17 @@ class _SessionBase:
                     )
                 except Exception as e:
                     if self._requested_backend == "native":
-                        raise RuntimeError(f"Failed to initialize native backend: {e}") from e
-                    self._circuit_router.trip()
+                        native_init_err = RuntimeError(
+                            f"Failed to initialize native backend: {_safe_redacted_exc_message(e)}"
+                        )
+                        cause_exc = _redact_exception(e)
+                        native_init_err.__cause__ = cause_exc
+                        if cause_exc is not e:
+                            native_init_err.__suppress_context__ = True
+                    else:
+                        self._circuit_router.trip()
+                if native_init_err is not None:
+                    raise native_init_err from native_init_err.__cause__
 
                 if self._requested_backend == "native":
                     # A native-only session has no bridge: bridge-only
@@ -1266,7 +1286,7 @@ class _SessionBase:
         was_closed = self._circuit_router.state == "closed"
         is_transient = not _is_query_semantic_error(exc)
         self._circuit_router.record_failure(is_transient)
-        redacted_msg = _redact_uri_credentials(str(exc))
+        redacted_msg = _safe_redacted_exc_message(exc)
         if was_closed:
             logger.warning(
                 "Native backend execution failed: %s. Falling back to bridge backend.",
@@ -1277,6 +1297,20 @@ class _SessionBase:
                 "Native re-enablement probe failed: %s. Remaining on bridge backend.",
                 redacted_msg,
             )
+
+    def _build_native_fallback_unavailable_error(
+        self, exc: Exception, *, operation: str = "execution"
+    ) -> RuntimeError:
+        """Builds a redacted ``RuntimeError`` when native execution fails without a real driver."""
+        err = RuntimeError(
+            f"Native backend {operation} failed: {_safe_redacted_exc_message(exc)}. "
+            "No official database driver available for fallback."
+        )
+        cause_exc = _redact_exception(exc)
+        err.__cause__ = cause_exc
+        if cause_exc is not exc:
+            err.__suppress_context__ = True
+        return err
 
     def _engine_name_for_uri(self) -> str | None:
         """Resolves the canonical registry engine name from the session's URI scheme."""
@@ -1451,8 +1485,8 @@ class _SessionBase:
         if count <= 0:
             return None
         return ValueError(
-            f"{exc} ({count} active stream(s) open on this session; close open streams "
-            "with a context manager or increase pool max_size)"
+            f"{_safe_redacted_exc_message(exc)} ({count} active stream(s) open on this session; "
+            "close open streams with a context manager or increase pool max_size)"
         )
 
     @property
@@ -2168,6 +2202,7 @@ class Session(_SessionBase):
         )
 
         if should_try_native:
+            unavailable_err: RuntimeError | None = None
             try:
                 native_res = self._native_client.execute_sync(stmt, params)
                 self._record_native_success()
@@ -2182,10 +2217,11 @@ class Session(_SessionBase):
                     isinstance(self._bridge, (MockBridge, AsyncMockBridge))
                     and not self._is_explicit_mock
                 ):
-                    raise RuntimeError(
-                        f"Native backend execution failed: {e}. No official database driver available for fallback."
-                    ) from e
-                self._record_native_failure(e)
+                    unavailable_err = self._build_native_fallback_unavailable_error(e)
+                else:
+                    self._record_native_failure(e)
+            if unavailable_err is not None:
+                raise unavailable_err from unavailable_err.__cause__
 
         bridge = self._require_bridge("Session.execute() fallback")
         raw_records = self._call_wrapped_fallback(bridge, lambda: bridge.execute(stmt, params))
@@ -2226,6 +2262,7 @@ class Session(_SessionBase):
         )
 
         if should_try_native:
+            unavailable_err = None
             try:
                 arrow_execute = getattr(self._native_client, "execute_arrow_sync", None)
                 if callable(arrow_execute):
@@ -2244,10 +2281,11 @@ class Session(_SessionBase):
                     isinstance(self._bridge, (MockBridge, AsyncMockBridge))
                     and not self._is_explicit_mock
                 ):
-                    raise RuntimeError(
-                        f"Native backend execution failed: {e}. No official database driver available for fallback."
-                    ) from e
-                self._record_native_failure(e)
+                    unavailable_err = self._build_native_fallback_unavailable_error(e)
+                else:
+                    self._record_native_failure(e)
+            if unavailable_err is not None:
+                raise unavailable_err from unavailable_err.__cause__
 
         bridge = self._require_bridge("Session.execute_to_polars() fallback")
         return self._call_wrapped_fallback(bridge, lambda: bridge.execute_to_polars(stmt, params))
@@ -2282,6 +2320,7 @@ class Session(_SessionBase):
         )
 
         if should_try_native:
+            unavailable_err = None
             try:
                 arrow_execute = getattr(self._native_client, "execute_arrow_sync", None)
                 if callable(arrow_execute):
@@ -2300,10 +2339,11 @@ class Session(_SessionBase):
                     isinstance(self._bridge, (MockBridge, AsyncMockBridge))
                     and not self._is_explicit_mock
                 ):
-                    raise RuntimeError(
-                        f"Native backend execution failed: {e}. No official database driver available for fallback."
-                    ) from e
-                self._record_native_failure(e)
+                    unavailable_err = self._build_native_fallback_unavailable_error(e)
+                else:
+                    self._record_native_failure(e)
+            if unavailable_err is not None:
+                raise unavailable_err from unavailable_err.__cause__
 
         bridge = self._require_bridge("Session.execute_to_arrow() fallback")
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
@@ -2364,6 +2404,7 @@ class Session(_SessionBase):
         )
 
         if should_try_native:
+            unavailable_err = None
             try:
                 native_stream = self._native_client.stream_sync(stmt, params, fetch_size)
             except Exception as e:
@@ -2376,10 +2417,11 @@ class Session(_SessionBase):
                     isinstance(self._bridge, (MockBridge, AsyncMockBridge))
                     and not self._is_explicit_mock
                 ):
-                    raise RuntimeError(
-                        f"Native backend stream failed: {e}. No official database driver available for fallback."
-                    ) from e
-                self._record_native_failure(e)
+                    unavailable_err = self._build_native_fallback_unavailable_error(
+                        e, operation="stream"
+                    )
+                else:
+                    self._record_native_failure(e)
             else:
                 self._record_native_success()
                 stream = ResultStream(
@@ -2392,6 +2434,8 @@ class Session(_SessionBase):
                 )
                 self._begin_stream()
                 return stream
+            if unavailable_err is not None:
+                raise unavailable_err from unavailable_err.__cause__
 
         bridge = self._require_bridge("Session.stream() fallback")
         source = self._call_wrapped_fallback(
@@ -2478,6 +2522,7 @@ class Session(_SessionBase):
         )
 
         if should_try_native:
+            unavailable_err = None
             try:
                 start_time = time.perf_counter()
                 total_batches = 0
@@ -2510,10 +2555,13 @@ class Session(_SessionBase):
                     isinstance(self._bridge, (MockBridge, AsyncMockBridge))
                     and not self._is_explicit_mock
                 ):
-                    raise RuntimeError(
-                        f"Native backend bulk execution failed: {e}. No official database driver available for fallback."
-                    ) from e
-                self._record_native_failure(e)
+                    unavailable_err = self._build_native_fallback_unavailable_error(
+                        e, operation="bulk execution"
+                    )
+                else:
+                    self._record_native_failure(e)
+            if unavailable_err is not None:
+                raise unavailable_err from unavailable_err.__cause__
 
         bridge = self._require_bridge("Session.run_bulk() fallback")
         return self._call_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
@@ -3207,6 +3255,7 @@ class AsyncSession(_SessionBase):
         )
 
         if should_try_native:
+            unavailable_err: RuntimeError | None = None
             try:
                 native_res = await self._native_client.execute(stmt, params)
                 self._record_native_success()
@@ -3221,10 +3270,11 @@ class AsyncSession(_SessionBase):
                     isinstance(self._bridge, (MockBridge, AsyncMockBridge))
                     and not self._is_explicit_mock
                 ):
-                    raise RuntimeError(
-                        f"Native backend execution failed: {e}. No official database driver available for fallback."
-                    ) from e
-                self._record_native_failure(e)
+                    unavailable_err = self._build_native_fallback_unavailable_error(e)
+                else:
+                    self._record_native_failure(e)
+            if unavailable_err is not None:
+                raise unavailable_err from unavailable_err.__cause__
 
         bridge = self._require_bridge("AsyncSession.execute() fallback")
         raw_records = await self._acall_wrapped_fallback(
@@ -3272,6 +3322,7 @@ class AsyncSession(_SessionBase):
                 )
 
                 if should_try_native:
+                    unavailable_err: RuntimeError | None = None
                     try:
                         arrow_execute = getattr(self._native_client, "execute_arrow", None)
                         if callable(arrow_execute):
@@ -3290,10 +3341,11 @@ class AsyncSession(_SessionBase):
                             isinstance(self._bridge, (MockBridge, AsyncMockBridge))
                             and not self._is_explicit_mock
                         ):
-                            raise RuntimeError(
-                                f"Native backend execution failed: {e}. No official database driver available for fallback."
-                            ) from e
-                        self._record_native_failure(e)
+                            unavailable_err = self._build_native_fallback_unavailable_error(e)
+                        else:
+                            self._record_native_failure(e)
+                    if unavailable_err is not None:
+                        raise unavailable_err from unavailable_err.__cause__
 
                 bridge = self._require_bridge("AsyncSession.execute_to_polars() fallback")
                 return await self._acall_wrapped_fallback(
@@ -3332,6 +3384,7 @@ class AsyncSession(_SessionBase):
         )
 
         if should_try_native:
+            unavailable_err = None
             try:
                 arrow_execute = getattr(self._native_client, "execute_arrow", None)
                 if callable(arrow_execute):
@@ -3350,10 +3403,11 @@ class AsyncSession(_SessionBase):
                     isinstance(self._bridge, (MockBridge, AsyncMockBridge))
                     and not self._is_explicit_mock
                 ):
-                    raise RuntimeError(
-                        f"Native backend execution failed: {e}. No official database driver available for fallback."
-                    ) from e
-                self._record_native_failure(e)
+                    unavailable_err = self._build_native_fallback_unavailable_error(e)
+                else:
+                    self._record_native_failure(e)
+            if unavailable_err is not None:
+                raise unavailable_err from unavailable_err.__cause__
 
         bridge = self._require_bridge("AsyncSession.execute_to_arrow() fallback")
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
@@ -3409,6 +3463,7 @@ class AsyncSession(_SessionBase):
                 and self._circuit_router.should_route_native()
             )
             if should_try_native:
+                unavailable_err: RuntimeError | None = None
                 try:
                     native_stream = await self._native_client.stream(stmt, params, fetch_size)
                 except Exception as e:
@@ -3421,14 +3476,16 @@ class AsyncSession(_SessionBase):
                         isinstance(self._bridge, (MockBridge, AsyncMockBridge))
                         and not self._is_explicit_mock
                     ):
-                        raise RuntimeError(
-                            f"Native backend stream failed: {e}. No official database driver "
-                            "available for fallback."
-                        ) from e
-                    self._record_native_failure(e)
+                        unavailable_err = self._build_native_fallback_unavailable_error(
+                            e, operation="stream"
+                        )
+                    else:
+                        self._record_native_failure(e)
                 else:
                     self._record_native_success()
                     return native_stream
+                if unavailable_err is not None:
+                    raise unavailable_err from unavailable_err.__cause__
 
             bridge = self._require_bridge("AsyncSession.stream() fallback")
             return await self._acall_wrapped_fallback(
@@ -3522,6 +3579,7 @@ class AsyncSession(_SessionBase):
         )
 
         if should_try_native:
+            unavailable_err = None
             try:
                 start_time = time.perf_counter()
                 total_batches = 0
@@ -3554,10 +3612,13 @@ class AsyncSession(_SessionBase):
                     isinstance(self._bridge, (MockBridge, AsyncMockBridge))
                     and not self._is_explicit_mock
                 ):
-                    raise RuntimeError(
-                        f"Native backend bulk execution failed: {e}. No official database driver available for fallback."
-                    ) from e
-                self._record_native_failure(e)
+                    unavailable_err = self._build_native_fallback_unavailable_error(
+                        e, operation="bulk execution"
+                    )
+                else:
+                    self._record_native_failure(e)
+            if unavailable_err is not None:
+                raise unavailable_err from unavailable_err.__cause__
 
         bridge = self._require_bridge("AsyncSession.run_bulk() fallback")
         return await self._acall_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
