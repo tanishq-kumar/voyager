@@ -132,5 +132,14 @@ fn unknown_dialect_is_rejected() {
     let error = compile_bulk_create("Person", &["name"], "batch", "row", "not_a_dialect")
         .expect_err("an unknown dialect must not fall back to Cypher");
     assert_eq!(error.code(), ErrorCode::UnsupportedDialect);
-    assert!(error.to_string().contains("not_a_dialect"), "{error}");
+    let msg = error.to_string();
+    assert!(msg.contains("not_a_dialect"), "{msg}");
+    assert!(
+        msg.contains("Unsupported query dialect: 'not_a_dialect'"),
+        "{msg}"
+    );
+    assert!(!msg.contains("does not support"), "{msg}");
+    for canonical in voyager_ogm::SUPPORTED_QUERY_DIALECTS {
+        assert!(msg.contains(canonical), "missing {canonical} in {msg}");
+    }
 }

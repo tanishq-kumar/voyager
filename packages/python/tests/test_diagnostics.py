@@ -437,6 +437,349 @@ impl ErrorCode {
         assert any("ErrorCode::cause_kind()" in err for err in errors)
         assert any("SUPPORTED_QUERY_DIALECTS" in err for err in errors)
 
+    def test_fails_when_raised_as_drifts_against_rust_raise_sites(self, tmp_path: Path) -> None:
+        checker = _load_checker()
+        reg_text = (REPO_ROOT / "spec" / "diagnostics" / "registry.toml").read_text("utf-8")
+        mut_reg = reg_text.replace(
+            'code = "CONNECTION_FAILED"\nseverity = "error"\narea = "driver"\ncause_kind = "transient"\nraised_as = "exception"',
+            'code = "CONNECTION_FAILED"\nseverity = "error"\narea = "driver"\ncause_kind = "transient"\nraised_as = "reserved"',
+            1,
+        )
+        assert mut_reg != reg_text
+        reg = tmp_path / "registry.toml"
+        reg.write_text(mut_reg, encoding="utf-8")
+        errors = checker.validate_registry(reg)
+        assert any("CONNECTION_FAILED" in err and "raised_as='exception'" in err for err in errors)
+
+    def test_fails_on_emit_warning_constant_alias_and_raw_voyager_warning(
+        self, tmp_path: Path
+    ) -> None:
+        checker = _load_checker()
+        reg = tmp_path / "registry.toml"
+        reg.write_text(
+            """
+[meta]
+version = 1
+retired = []
+
+[[diagnostic]]
+code = "KNOWN_WARN"
+severity = "warning"
+area = "value"
+cause_kind = "engine"
+raised_as = "warning"
+summary = "Summary."
+why = "Why."
+fix = "Fix."
+engines = ["all"]
+example = "pass"
+""",
+            encoding="utf-8",
+        )
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir()
+        (pkg_dir / "mod.py").write_text(
+            """
+import warnings
+from voyager_ogm.errors import VoyagerWarning
+from voyager_ogm.errors import emit_warning as ew
+
+BAD_CONST = "UNREGISTERED_CONST_WARN"
+
+def f(dynamic_name: str) -> None:
+    emit_warning(BAD_CONST, "msg")
+    emit_warning(dynamic_name, "msg")
+    ew("UNREGISTERED_ALIAS_WARN", "msg")
+    warnings.warn("[UNREGISTERED_RAW_WARN] boom.", VoyagerWarning)
+""",
+            encoding="utf-8",
+        )
+        errors = checker.validate_registry(
+            reg,
+            rust_path=None,
+            python_path=None,
+            schema_path=None,
+            python_pkg_dir=pkg_dir,
+            emitters_path=None,
+            pyo3_path=None,
+        )
+        assert any("UNREGISTERED_CONST_WARN" in err for err in errors)
+        assert any("dynamic_name" in err for err in errors)
+        assert any("UNREGISTERED_ALIAS_WARN" in err for err in errors)
+        assert any("UNREGISTERED_RAW_WARN" in err for err in errors)
+        assert any("raw warnings.warn()" in err for err in errors)
+
+    def test_fails_when_warning_cause_kind_drifts_or_missing_in_pyo3(self, tmp_path: Path) -> None:
+        checker = _load_checker()
+        reg_text = (REPO_ROOT / "spec" / "diagnostics" / "registry.toml").read_text("utf-8")
+        mut_reg = reg_text.replace(
+            'code = "DUCKDB_UNION_POLARS_FALLBACK"\nseverity = "warning"\narea = "value"\ncause_kind = "engine"',
+            'code = "DUCKDB_UNION_POLARS_FALLBACK"\nseverity = "warning"\narea = "value"\ncause_kind = "user"',
+            1,
+        )
+        assert mut_reg != reg_text
+        reg = tmp_path / "registry.toml"
+        reg.write_text(mut_reg, encoding="utf-8")
+        errors = checker.validate_registry(reg)
+        assert any(
+            "DUCKDB_UNION_POLARS_FALLBACK" in err and "PYTHON_ONLY_CAUSE_KINDS" in err
+            for err in errors
+        )
+
+        # Also catch a new non-ErrorCode diagnostic missing from PYTHON_ONLY_CAUSE_KINDS.
+        extra_reg = (
+            reg_text
+            + """
+[[diagnostic]]
+code = "NEW_PY_CODE"
+severity = "error"
+area = "bridge"
+cause_kind = "user"
+raised_as = "exception"
+rust = false
+summary = "Summary."
+why = "Why."
+fix = "Fix."
+engines = ["all"]
+example = "pass"
+"""
+        )
+        reg2 = tmp_path / "registry2.toml"
+        reg2.write_text(extra_reg, encoding="utf-8")
+        errors2 = checker.validate_registry(
+            reg2,
+            python_path=None,
+            schema_path=None,
+            python_pkg_dir=None,
+            emitters_path=None,
+        )
+        assert any("NEW_PY_CODE" in err and "PYTHON_ONLY_CAUSE_KINDS" in err for err in errors2)
+
+    def test_fails_when_registered_warning_has_no_callsite(self, tmp_path: Path) -> None:
+        checker = _load_checker()
+        reg = tmp_path / "registry.toml"
+        reg.write_text(
+            """
+[meta]
+version = 1
+retired = []
+
+[[diagnostic]]
+code = "NEVER_EMITTED_WARNING"
+severity = "warning"
+area = "value"
+cause_kind = "engine"
+raised_as = "warning"
+summary = "Summary."
+why = "Why."
+fix = "Fix."
+engines = ["all"]
+example = "pass"
+""",
+            encoding="utf-8",
+        )
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir()
+        (pkg_dir / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        errors = checker.validate_registry(
+            reg,
+            rust_path=None,
+            python_path=None,
+            schema_path=None,
+            python_pkg_dir=pkg_dir,
+            emitters_path=None,
+            pyo3_path=None,
+        )
+        assert any("NEVER_EMITTED_WARNING" in err and "no emit_warning" in err for err in errors)
+
+    def test_fails_when_error_code_all_mismatches_as_str(self, tmp_path: Path) -> None:
+        checker = _load_checker()
+        reg = tmp_path / "registry.toml"
+        reg.write_text(
+            """
+[meta]
+version = 1
+retired = []
+
+[[diagnostic]]
+code = "ONE_CODE"
+severity = "error"
+area = "query"
+cause_kind = "user"
+raised_as = "exception"
+summary = "Summary."
+why = "Why."
+fix = "Fix."
+engines = ["all"]
+example = "pass"
+
+[[diagnostic]]
+code = "TWO_CODE"
+severity = "error"
+area = "query"
+cause_kind = "user"
+raised_as = "exception"
+summary = "Summary."
+why = "Why."
+fix = "Fix."
+engines = ["all"]
+example = "pass"
+""",
+            encoding="utf-8",
+        )
+        rust_rs = tmp_path / "error.rs"
+        rust_rs.write_text(
+            """
+impl ErrorCode {
+    pub const ALL: &'static [ErrorCode] = &[
+        Self::OneCode,
+    ];
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OneCode => "ONE_CODE",
+            Self::TwoCode => "TWO_CODE",
+        }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        errors = checker.validate_registry(
+            reg,
+            rust_path=rust_rs,
+            python_path=None,
+            schema_path=None,
+            python_pkg_dir=None,
+            emitters_path=None,
+            pyo3_path=None,
+        )
+        assert any("TwoCode" in err and "ErrorCode::ALL" in err for err in errors)
+
+    def test_ignores_return_type_signature_and_rejects_helper_constructor(
+        self, tmp_path: Path
+    ) -> None:
+        checker = _load_checker()
+        reg = tmp_path / "registry.toml"
+        reg.write_text(
+            """
+[meta]
+version = 1
+retired = []
+
+[[diagnostic]]
+code = "REPORT_CODE"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "report"
+summary = "Summary."
+why = "Why."
+fix = "Fix."
+engines = ["all"]
+example = "pass"
+""",
+            encoding="utf-8",
+        )
+        schema_rs = tmp_path / "schema.rs"
+        schema_rs.write_text(
+            """
+fn ok_builder() -> ConformanceDiagnostic {
+    ConformanceDiagnostic {
+        code: "REPORT_CODE".to_string(),
+        severity: DiagnosticSeverity::Error,
+        message: "ok".to_string(),
+        entity_id: None,
+        suggestion: None,
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        errors_ok = checker.validate_registry(
+            reg,
+            rust_path=None,
+            python_path=None,
+            schema_path=schema_rs,
+            python_pkg_dir=None,
+            emitters_path=None,
+            pyo3_path=None,
+        )
+        assert errors_ok == []
+
+        schema_helper = tmp_path / "schema_helper.rs"
+        schema_helper.write_text(
+            """
+fn bad_builder() -> ConformanceDiagnostic {
+    ConformanceDiagnostic::new("REPORT_CODE", DiagnosticSeverity::Error)
+}
+""",
+            encoding="utf-8",
+        )
+        errors_helper = checker.validate_registry(
+            reg,
+            rust_path=None,
+            python_path=None,
+            schema_path=schema_helper,
+            python_pkg_dir=None,
+            emitters_path=None,
+            pyo3_path=None,
+        )
+        assert any("helper call is forbidden" in err for err in errors_helper)
+
+    def test_brace_matching_and_field_split_skip_char_literals_and_raw_strings(
+        self, tmp_path: Path
+    ) -> None:
+        checker = _load_checker()
+        reg = tmp_path / "registry.toml"
+        reg.write_text(
+            """
+[meta]
+version = 1
+retired = []
+
+[[diagnostic]]
+code = "RAW_LITERAL_CODE"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "report"
+summary = "Summary."
+why = "Why."
+fix = "Fix."
+engines = ["all"]
+example = "pass"
+""",
+            encoding="utf-8",
+        )
+        schema_rs = tmp_path / "schema.rs"
+        schema_rs.write_text(
+            """
+fn with_literals<'a>(_: &'a str) -> ConformanceDiagnostic {
+    let _ch = '{';
+    let _esc = '\\'';
+    let _raw = r#"{"}"#;
+    ConformanceDiagnostic {
+        code: "RAW_LITERAL_CODE".to_string(),
+        severity: DiagnosticSeverity::Error,
+        message: r#"has } and '{'"#.to_string(),
+        entity_id: None,
+        suggestion: None,
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        errors = checker.validate_registry(
+            reg,
+            rust_path=None,
+            python_path=None,
+            schema_path=schema_rs,
+            python_pkg_dir=None,
+            emitters_path=None,
+            pyo3_path=None,
+        )
+        assert errors == []
+
     def test_registry_examples_parse_and_avoid_known_wrong_apis(self) -> None:
         import ast
         import builtins
@@ -1218,3 +1561,297 @@ class TestDriverErrorContextWrapping:
                 await async_session.close()
 
         asyncio.run(_check_async_fallback())
+
+    def test_embedded_duckdb_uri_preserves_duckdb_error_subclasses(self) -> None:
+        import asyncio
+
+        duckdb = pytest.importorskip("duckdb")
+        from voyager_ogm import AsyncSession, Session
+
+        with Session("duckdb://:memory:") as session:
+            assert session.backend == "bridge"
+            assert session.native_client is None
+            with pytest.raises(duckdb.CatalogException) as exc_info:
+                session.execute("SELECT * FROM does_not_exist_486")
+            assert not isinstance(exc_info.value, VoyagerError)
+
+            with pytest.raises(VoyagerError) as multi_exc:
+                session.execute("CREATE TABLE t486 AS SELECT $v AS x; SELECT * FROM t486", {"v": 1})
+            assert multi_exc.value.code == "DUCKDB_MULTISTATEMENT_PARAMS"
+
+        async def _check_async() -> None:
+            async with AsyncSession("duckdb://:memory:") as async_session:
+                assert async_session.backend == "bridge"
+                assert async_session.native_client is None
+                with pytest.raises(duckdb.CatalogException) as async_exc:
+                    await async_session.execute("SELECT * FROM does_not_exist_486")
+                assert not isinstance(async_exc.value, VoyagerError)
+
+                with pytest.raises(VoyagerError) as async_multi:
+                    await async_session.execute(
+                        "CREATE TABLE t486_a AS SELECT $v AS x; SELECT * FROM t486_a",
+                        {"v": 1},
+                    )
+                assert async_multi.value.code == "DUCKDB_MULTISTATEMENT_PARAMS"
+
+        asyncio.run(_check_async())
+
+    def test_fallback_classifier_table_and_type_value_error_propagation(self) -> None:
+        from typing import Any
+
+        import neo4j.exceptions
+        import psycopg
+        import psycopg.errors
+        import redis.exceptions
+        from voyager_ogm import MockBridge, Session, VoyagerTransactionError
+        from voyager_ogm.session import _classify_fallback_bridge_error
+
+        class AuthError(Exception):
+            pass
+
+        pool_timeout_cls = type("PoolTimeout", (Exception,), {})
+
+        class SSLError(Exception):
+            pass
+
+        cases: list[tuple[Exception, str]] = [
+            (AuthError("bad creds"), "AUTHENTICATION_FAILED"),
+            (redis.exceptions.AuthenticationError("WRONGPASS"), "AUTHENTICATION_FAILED"),
+            (pool_timeout_cls("pool exhausted"), "POOL_EXHAUSTED"),
+            (TimeoutError("timed out"), "TIMEOUT"),
+            (
+                psycopg.errors.QueryCanceled("canceling statement due to statement timeout"),
+                "TIMEOUT",
+            ),
+            (psycopg.errors.ConnectionTimeout("timeout expired"), "TIMEOUT"),
+            (SSLError("tls handshake failed"), "TLS_ERROR"),
+            (psycopg.errors.DeadlockDetected("deadlock detected"), "EXECUTION_ERROR"),
+            (psycopg.errors.SerializationFailure("could not serialize access"), "EXECUTION_ERROR"),
+            (
+                psycopg.errors.InFailedSqlTransaction("current transaction is aborted"),
+                "TRANSACTION_ERROR",
+            ),
+            (RuntimeError("transaction is aborted; roll back"), "TRANSACTION_ERROR"),
+            (ValueError("Cannot commit inactive transaction"), "TRANSACTION_ERROR"),
+            (VoyagerTransactionError("Transaction is not active"), "TRANSACTION_ERROR"),
+            (neo4j.exceptions.CypherSyntaxError("Invalid input"), "INVALID_CLAUSE"),
+            (
+                neo4j.exceptions.ClientError("Neo.ClientError.Statement.SemanticError: bad"),
+                "INVALID_SPEC",
+            ),
+            (
+                psycopg.errors.UndefinedTable('relation "person" does not exist'),
+                "UNKNOWN_NODE_LABEL",
+            ),
+            (neo4j.exceptions.ServiceUnavailable("Couldn't connect"), "CONNECTION_FAILED"),
+            (neo4j.exceptions.SessionExpired("defunct connection"), "CONNECTION_FAILED"),
+            (redis.exceptions.ConnectionError("Error 111 connecting"), "CONNECTION_FAILED"),
+            (
+                psycopg.OperationalError('connection to server at "127.0.0.1", port 1 failed'),
+                "CONNECTION_FAILED",
+            ),
+            (psycopg.OperationalError("unexpected server state"), "EXECUTION_ERROR"),
+        ]
+        for exc, expected_code in cases:
+            assert _classify_fallback_bridge_error(exc) == expected_code, (
+                f"{type(exc).__name__}: {exc}"
+            )
+
+        # TypeError and parameter ValueError from a fallback bridge must propagate unchanged.
+        class _BadParamBridge(MockBridge):
+            def execute(
+                self, statement: str, parameters: dict[str, Any] | None = None
+            ) -> list[dict[str, Any]]:
+                if statement == "TYPE":
+                    raise TypeError("parameters must be a dict")
+                raise ValueError("parameter cannot be NaN")
+
+        sess = Session("bolt://127.0.0.1:1")
+        sess._bridge = _BadParamBridge()
+        sess._circuit_router.trip()
+        try:
+            with pytest.raises(TypeError, match="parameters must be a dict") as te:
+                sess.execute("TYPE")
+            assert not isinstance(te.value, VoyagerError)
+            with pytest.raises(ValueError, match="parameter cannot be NaN") as ve:
+                sess.execute("VAL")
+            assert not isinstance(ve.value, VoyagerError)
+        finally:
+            sess.close()
+
+    def test_async_deferred_warnings_gather_create_task_error_and_cancel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import asyncio
+        from typing import Any
+
+        import duckdb
+        from voyager_ogm import AsyncSession, VoyagerValueWarning
+        from voyager_ogm.bridge import AsyncDuckDbBridge
+
+        statement = "SELECT union_value(num := 2)::UNION(num INT, str VARCHAR) AS u"
+
+        async def _run() -> None:
+            con = duckdb.connect(":memory:")
+            session = AsyncSession(bridge=AsyncDuckDbBridge(con), dialect="duck_pgq")
+            try:
+                # 1. asyncio.gather points at this caller frame, not asyncio/events.py
+                with warnings.catch_warnings(record=True) as gather_caught:
+                    warnings.simplefilter("always")
+                    res = await asyncio.gather(session.execute_to_polars(statement))
+                assert len(res) == 1
+                assert len(gather_caught) == 1
+                assert gather_caught[0].category is VoyagerValueWarning
+                assert Path(gather_caught[0].filename).resolve() == Path(__file__).resolve()
+                assert "asyncio" not in gather_caught[0].filename
+
+                # 2. asyncio.create_task points at this caller frame, not asyncio/events.py
+                with warnings.catch_warnings(record=True) as task_caught:
+                    warnings.simplefilter("always")
+                    task = asyncio.create_task(session.execute_to_polars(statement))
+                    await task
+                assert len(task_caught) == 1
+                assert Path(task_caught[0].filename).resolve() == Path(__file__).resolve()
+                assert "asyncio" not in task_caught[0].filename
+
+                # 3. Warnings emitted before an error in the worker still flush in finally
+                def _warn_then_fail(_stmt: str, _params: Any = None) -> Any:
+                    emit_warning("DUCKDB_UNION_POLARS_FALLBACK", "converted u", area="value")
+                    raise RuntimeError("boom after warning")
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(session._bridge.sync_bridge, "execute_to_polars", _warn_then_fail)
+                    with warnings.catch_warnings(record=True) as err_caught:
+                        warnings.simplefilter("always")
+                        with pytest.raises(RuntimeError, match="boom after warning"):
+                            await session.execute_to_polars(statement)
+                    assert len(err_caught) == 1
+                    assert "[DUCKDB_UNION_POLARS_FALLBACK]" in str(err_caught[0].message)
+
+                # 4. Warnings emitted before task cancellation still flush in finally
+                import threading
+
+                warned_ev = threading.Event()
+                release_ev = threading.Event()
+
+                def _warn_then_wait(_stmt: str, _params: Any = None) -> Any:
+                    emit_warning("DUCKDB_UNION_POLARS_FALLBACK", "converted u", area="value")
+                    warned_ev.set()
+                    release_ev.wait(timeout=2.0)
+                    raise RuntimeError("unblocked")
+
+                with monkeypatch.context() as mp:
+                    mp.setattr(session._bridge.sync_bridge, "execute_to_polars", _warn_then_wait)
+                    try:
+                        with warnings.catch_warnings(record=True) as cancel_caught:
+                            warnings.simplefilter("always")
+                            c_task = asyncio.create_task(session.execute_to_polars(statement))
+                            while not warned_ev.is_set():
+                                await asyncio.sleep(0.01)
+                            c_task.cancel()
+                            with pytest.raises(asyncio.CancelledError):
+                                await c_task
+                        assert len(cancel_caught) == 1
+                        assert "[DUCKDB_UNION_POLARS_FALLBACK]" in str(cancel_caught[0].message)
+                    finally:
+                        release_ev.set()
+            finally:
+                await session.close()
+                con.close()
+
+        asyncio.run(_run())
+
+    def test_voyager_transaction_error_exported_stubbed_and_used_in_guards(self) -> None:
+        from voyager_ogm import MockBridge, Session, VoyagerTransactionError
+        from voyager_ogm.errors import VoyagerTransactionError as ErrorsTxErr
+
+        assert VoyagerTransactionError is ErrorsTxErr
+        assert "VoyagerTransactionError" in voyager_ogm.__all__
+        assert "VoyagerTransactionError" in voyager_ogm.errors.__all__
+        pyi_text = (
+            REPO_ROOT / "packages" / "python" / "voyager_ogm" / "_voyager_rs.pyi"
+        ).read_text("utf-8")
+        assert "class VoyagerTransactionError(VoyagerError, RuntimeError):" in pyi_text
+
+        with Session(MockBridge()) as session:
+            tx = session.transaction()
+            tx.commit()
+            with pytest.raises(VoyagerTransactionError) as err_commit:
+                tx.commit()
+            assert isinstance(err_commit.value, VoyagerError)
+            assert isinstance(err_commit.value, RuntimeError)
+            assert isinstance(err_commit.value, ValueError)
+            assert err_commit.value.code == "TRANSACTION_ERROR"
+
+            with pytest.raises(VoyagerTransactionError) as err_exec:
+                tx.execute("RETURN 1")
+            assert err_exec.value.code == "TRANSACTION_ERROR"
+
+    def test_bulk_unknown_dialect_memgraph_engine_cause_kind_and_constructor_wrap(self) -> None:
+        import asyncio
+        import tomllib
+
+        from voyager_ogm import AsyncSession, Session
+        from voyager_ogm._voyager_rs import NativeCircuitRouter, compile_bulk_create
+
+        # R9: bulk.rs uses canonical dialect list & message
+        with pytest.raises(VoyagerError) as bulk_exc:
+            compile_bulk_create("Person", ["name"], "batch", "row", "mongodb")
+        assert bulk_exc.value.code == "UNSUPPORTED_DIALECT"
+        bulk_msg = str(bulk_exc.value)
+        assert "mongodb does not support" not in bulk_msg
+        for canonical in ("cypher", "falkordb", "age", "iso_gql", "sql_pgq", "duck_pgq"):
+            assert canonical in bulk_msg
+
+        # R10: memgraph:// fallback reports engine='memgraph'
+        mg_sess = Session("memgraph://u:secret@127.0.0.1:1")
+        try:
+            with pytest.raises(VoyagerError) as mg_exc:
+                mg_sess.execute("RETURN 1")
+            assert mg_exc.value.context.get("engine") == "memgraph"
+            assert mg_exc.value.context.get("backend") == "bridge"
+        finally:
+            mg_sess.close()
+
+        # R11: VoyagerError.cause_kind covers every DIAGNOSTIC_CODES entry
+        data = tomllib.loads(
+            (REPO_ROOT / "spec" / "diagnostics" / "registry.toml").read_text("utf-8")
+        )
+        expected_kinds = {entry["code"]: entry["cause_kind"] for entry in data["diagnostic"]}
+        assert set(expected_kinds) == DIAGNOSTIC_CODES
+        for code, expected_kind in expected_kinds.items():
+            assert VoyagerError("msg", code=code).cause_kind == expected_kind
+
+        # R6: semantic pattern mapping aligns with NativeCircuitRouter
+        assert (
+            NativeCircuitRouter.semantic_error_code('relation "person" does not exist')
+            == "UNKNOWN_NODE_LABEL"
+        )
+        assert (
+            NativeCircuitRouter.semantic_error_code("violates foreign key constraint")
+            == "INCOMPATIBLE_ENDPOINTS"
+        )
+        assert (
+            NativeCircuitRouter.semantic_error_code("violates unique constraint")
+            == "PROPERTY_TYPE_MISMATCH"
+        )
+        assert "UNKNOWN_NODE_LABEL" not in CONFORMANCE_CODES
+
+        # R13: constructor-time create_bridge failure wraps in VoyagerError with redaction
+        with pytest.raises(VoyagerError) as pg_exc:
+            Session("postgresql://u:super_secret_pw@127.0.0.1:1")
+        assert pg_exc.value.code == "CONNECTION_FAILED"
+        assert pg_exc.value.cause_kind == "transient"
+        assert pg_exc.value.context.get("engine") == "postgres"
+        assert pg_exc.value.context.get("backend") == "bridge"
+        assert pg_exc.value.__cause__ is not None
+        assert "super_secret_pw" not in str(pg_exc.value)
+        assert "super_secret_pw" not in str(pg_exc.value.__cause__)
+
+        async def _check_async_pg() -> None:
+            with pytest.raises(VoyagerError) as apg_exc:
+                AsyncSession("postgresql://u:super_secret_pw@127.0.0.1:1")
+            assert apg_exc.value.code == "CONNECTION_FAILED"
+            assert "super_secret_pw" not in str(apg_exc.value)
+
+        asyncio.run(_check_async_pg())

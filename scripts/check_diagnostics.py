@@ -30,12 +30,14 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REGISTRY = REPO_ROOT / "spec" / "diagnostics" / "registry.toml"
+DEFAULT_CRATES_DIR = REPO_ROOT / "crates"
 DEFAULT_RUST_ERRORS = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "error.rs"
 DEFAULT_RUST_SCHEMA = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "schema.rs"
 DEFAULT_RUST_EMITTERS = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "emitters" / "mod.rs"
 DEFAULT_PYTHON_ERRORS = REPO_ROOT / "packages" / "python" / "voyager_ogm" / "errors.py"
 DEFAULT_PYTHON_PKG = REPO_ROOT / "packages" / "python" / "voyager_ogm"
 DEFAULT_PYO3_LIB = REPO_ROOT / "crates" / "voyager-pyo3" / "src" / "lib.rs"
+_UNSET: Any = object()
 
 VALID_SEVERITIES = frozenset({"error", "warning"})
 VALID_AREAS = frozenset({"spec", "query", "schema", "value", "driver", "tx", "bridge", "cli"})
@@ -80,32 +82,135 @@ RUST_SCHEMA_CODE_LITERAL_PATTERN = re.compile(
 RUST_SCHEMA_SEV_PATTERN = re.compile(r"^DiagnosticSeverity::(Error|Warning)$")
 
 
+def _advance_rust_literal_or_comment(text: str, i: int) -> int | None:
+    """If `text[i:]` starts a Rust comment, string, raw string, or char literal, returns end index."""
+    n = len(text)
+    ch = text[i]
+
+    # Line comment `//...`
+    if ch == "/" and i + 1 < n and text[i + 1] == "/":
+        nl = text.find("\n", i + 2)
+        return n if nl == -1 else nl + 1
+
+    # Block comment `/* ... */` (supports Rust nested block comments)
+    if ch == "/" and i + 1 < n and text[i + 1] == "*":
+        depth = 1
+        j = i + 2
+        while j < n - 1 and depth > 0:
+            if text[j] == "/" and text[j + 1] == "*":
+                depth += 1
+                j += 2
+            elif text[j] == "*" and text[j + 1] == "/":
+                depth -= 1
+                j += 2
+            else:
+                j += 1
+        return j if depth == 0 else n
+
+    # Raw strings: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+    raw_start = None
+    if ch == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+        raw_start = i + 1
+    elif (
+        ch in ("b", "c")
+        and i + 1 < n
+        and text[i + 1] == "r"
+        and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+    ):
+        raw_start = i + 2
+    if raw_start is not None:
+        j = raw_start
+        while j < n and text[j] == "#":
+            j += 1
+        if j < n and text[j] == '"':
+            hashes = j - raw_start
+            j += 1
+            closing = '"' + ("#" * hashes)
+            end = text.find(closing, j)
+            return n if end == -1 else end + len(closing)
+
+    # Normal / byte / C string literals: "...", b"...", c"..."
+    str_quote_idx = None
+    if ch == '"':
+        str_quote_idx = i
+    elif (
+        ch in ("b", "c")
+        and i + 1 < n
+        and text[i + 1] == '"'
+        and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+    ):
+        str_quote_idx = i + 1
+    if str_quote_idx is not None:
+        j = str_quote_idx + 1
+        while j < n:
+            if text[j] == "\\":
+                j += 2
+                continue
+            if text[j] == '"':
+                return j + 1
+            j += 1
+        return n
+
+    # Char / byte-char literals `'x'`, `'\''`, `'\u{...}'`, `b'x'` (distinguish from `'a` lifetimes)
+    char_quote_idx = None
+    if ch == "'":
+        char_quote_idx = i
+    elif (
+        ch == "b"
+        and i + 1 < n
+        and text[i + 1] == "'"
+        and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+    ):
+        char_quote_idx = i + 1
+    if char_quote_idx is not None:
+        if char_quote_idx + 1 < n and text[char_quote_idx + 1] == "\\":
+            j = char_quote_idx + 2
+            if j < n:
+                j += 1
+            while j < n and j - char_quote_idx <= 16:
+                if text[j] in ("\n", "\r"):
+                    break
+                if text[j] == "'":
+                    return j + 1
+                j += 1
+        elif (
+            char_quote_idx + 2 < n
+            and text[char_quote_idx + 1] not in ("'", "\n", "\r")
+            and text[char_quote_idx + 2] == "'"
+        ):
+            return char_quote_idx + 3
+
+    return None
+
+
+def _strip_rust_non_code(text: str) -> str:
+    """Replaces Rust comments and string/char literals with spaces, preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        next_i = _advance_rust_literal_or_comment(text, i)
+        if next_i is not None:
+            for ch in text[i:next_i]:
+                out.append("\n" if ch == "\n" else " ")
+            i = next_i
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
 def _find_matching_brace(text: str, open_idx: int) -> int:
-    """Returns the index of the `}` matching `{` at `open_idx`, skipping strings and comments."""
+    """Returns the index of the `}` matching `{` at `open_idx`, skipping literals and comments."""
     depth = 0
     i = open_idx
     n = len(text)
     while i < n:
+        next_i = _advance_rust_literal_or_comment(text, i)
+        if next_i is not None:
+            i = next_i
+            continue
         ch = text[i]
-        if ch == '"':
-            i += 1
-            while i < n:
-                if text[i] == "\\":
-                    i += 2
-                    continue
-                if text[i] == '"':
-                    i += 1
-                    break
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            nl = text.find("\n", i + 2)
-            i = n if nl == -1 else nl + 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            end = text.find("*/", i + 2)
-            i = n if end == -1 else end + 2
-            continue
         if ch == "{":
             depth += 1
         elif ch == "}":
@@ -126,27 +231,11 @@ def _split_top_level_fields(body: str) -> list[tuple[str, str]]:
     i = 0
     n = len(body)
     while i < n:
+        next_i = _advance_rust_literal_or_comment(body, i)
+        if next_i is not None:
+            i = next_i
+            continue
         ch = body[i]
-        if ch == '"':
-            i += 1
-            while i < n:
-                if body[i] == "\\":
-                    i += 2
-                    continue
-                if body[i] == '"':
-                    i += 1
-                    break
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and body[i + 1] == "/":
-            nl = body.find("\n", i + 2)
-            i = n if nl == -1 else nl + 1
-            continue
-        if ch == "/" and i + 1 < n and body[i + 1] == "*":
-            end = text_find = body.find("*/", i + 2)
-            _ = text_find
-            i = n if end == -1 else end + 2
-            continue
         if ch == "{":
             depth_brace += 1
         elif ch == "}":
@@ -180,8 +269,10 @@ def _split_top_level_fields(body: str) -> list[tuple[str, str]]:
     return fields
 
 
-def extract_rust_error_info(rust_path: Path) -> tuple[dict[str, str], dict[str, str] | None]:
-    """Extracts `(variant -> code)` from `as_str()` and optional `(code -> cause_kind)` from `cause_kind()`."""
+def extract_rust_error_info(
+    rust_path: Path,
+) -> tuple[dict[str, str], dict[str, str] | None, list[str] | None]:
+    """Extracts `(variant -> code)`, optional `(code -> cause_kind)`, and optional `ALL` variants."""
     text = rust_path.read_text(encoding="utf-8")
     as_str_match = re.search(r"pub fn as_str\(&self\)\s*->\s*&'static str\s*\{", text)
     if as_str_match is None:
@@ -194,9 +285,18 @@ def extract_rust_error_info(rust_path: Path) -> tuple[dict[str, str], dict[str, 
     if not variant_to_code:
         raise ValueError(f"No error code arms found in `ErrorCode::as_str` in {rust_path}")
 
+    all_match = re.search(
+        r"pub const ALL:\s*&(?:'static\s+)?\[ErrorCode\]\s*=\s*&\[(?P<body>.*?)\];",
+        text,
+        re.DOTALL,
+    )
+    all_variants: list[str] | None = None
+    if all_match is not None:
+        all_variants = re.findall(r"Self::([A-Za-z0-9_]+)", all_match.group("body"))
+
     cause_match = re.search(r"pub fn cause_kind\(&self\)\s*->\s*&'static str\s*\{", text)
     if cause_match is None:
-        return variant_to_code, None
+        return variant_to_code, None, all_variants
 
     c_open = text.find("{", cause_match.start())
     c_close = _find_matching_brace(text, c_open)
@@ -208,7 +308,7 @@ def extract_rust_error_info(rust_path: Path) -> tuple[dict[str, str], dict[str, 
             code = variant_to_code.get(variant)
             if code is not None:
                 code_to_cause[code] = cause
-    return variant_to_code, code_to_cause
+    return variant_to_code, code_to_cause, all_variants
 
 
 def _extract_str_set_from_ast(node: ast.AST) -> set[str] | None:
@@ -280,7 +380,20 @@ def extract_rust_schema_diagnostics(
     parse_errors: list[str] = []
     found_any = False
 
-    for match in re.finditer(r"(?<!struct\s)\bConformanceDiagnostic\s*\{", text):
+    stripped = _strip_rust_non_code(text)
+    for helper_match in re.finditer(
+        r"\bConformanceDiagnostic::([A-Za-z_][A-Za-z0-9_]*)\s*\(", stripped
+    ):
+        line_no = text.count("\n", 0, helper_match.start()) + 1
+        parse_errors.append(
+            f"{schema_path.name}:{line_no}: ConformanceDiagnostic::{helper_match.group(1)}() "
+            "helper call is forbidden; construct ConformanceDiagnostic { ... } with a static string literal 'code'"
+        )
+
+    for match in re.finditer(r"\bConformanceDiagnostic\s*\{", stripped):
+        prefix = stripped[: match.start()].rstrip()
+        if re.search(r"(?:->|\bstruct|\bimpl|\btrait)\s*$", prefix):
+            continue
         found_any = True
         open_idx = text.find("{", match.start())
         close_idx = _find_matching_brace(text, open_idx)
@@ -319,15 +432,275 @@ def extract_rust_schema_diagnostics(
             continue
         severities.setdefault(code, set()).add(sev_match.group(1).lower())
 
-    if not found_any:
+    if not found_any and not parse_errors:
         raise ValueError(f"No ConformanceDiagnostic codes found in {schema_path}")
     return codes, severities, parse_errors
+
+
+_BASE_WARNING_CLASSES = frozenset(
+    {
+        "VoyagerWarning",
+        "VoyagerValueWarning",
+        "VoyagerSchemaWarning",
+        "VoyagerQueryWarning",
+        "VoyagerDriverWarning",
+        "VoyagerTxWarning",
+    }
+)
+_BASE_ERROR_CTORS = frozenset(
+    {
+        "VoyagerError",
+        "SchemaValidationError",
+        "FieldConstraintError",
+        "VoyagerTransactionError",
+        "wrap_driver_error",
+    }
+)
+
+
+def _strip_rust_cfg_test_blocks(text: str) -> str:
+    """Removes `#[cfg(test)]` items (such as `mod tests { ... }`) from Rust source."""
+    out_parts: list[str] = []
+    pos = 0
+    for match in re.finditer(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]", text):
+        if match.start() < pos:
+            continue
+        out_parts.append(text[pos : match.start()])
+        brace_idx = text.find("{", match.end())
+        semi_idx = text.find(";", match.end())
+        if brace_idx != -1 and (semi_idx == -1 or brace_idx < semi_idx):
+            close_idx = _find_matching_brace(text, brace_idx)
+            pos = close_idx + 1
+        elif semi_idx != -1:
+            pos = semi_idx + 1
+        else:
+            pos = match.end()
+    out_parts.append(text[pos:])
+    return "".join(out_parts)
+
+
+def extract_rust_raised_codes(
+    crates_dir: Path,
+    variant_to_code: dict[str, str],
+) -> set[str]:
+    """Scans non-test Rust crate sources for raised/returned `ErrorCode` sites."""
+    raised: set[str] = set()
+    core_err_path = crates_dir / "voyager-ogm" / "src" / "error.rs"
+    net_err_path = crates_dir / "voyager-drivers" / "src" / "error.rs"
+
+    core_variant_map: dict[str, str] = {}
+    if core_err_path.is_file():
+        core_text = _strip_rust_cfg_test_blocks(core_err_path.read_text(encoding="utf-8"))
+        code_fn = re.search(r"pub fn code\(&self\)\s*->\s*ErrorCode\s*\{", core_text)
+        if code_fn is not None:
+            open_b = core_text.find("{", code_fn.start())
+            close_b = _find_matching_brace(core_text, open_b)
+            body = core_text[open_b + 1 : close_b]
+            for err_var, code_var in re.findall(
+                r"Self::([A-Za-z0-9_]+)(?:\([^)]*\)|\{\s*\.\.\s*\})?\s*=>\s*ErrorCode::([A-Za-z0-9_]+)",
+                body,
+            ):
+                if code_var in variant_to_code:
+                    core_variant_map[err_var] = variant_to_code[code_var]
+        if "#[from] std::io::Error" in core_text and "IoError" in core_variant_map:
+            raised.add(core_variant_map["IoError"])
+
+    net_variant_map: dict[str, set[str]] = {}
+    if net_err_path.is_file():
+        net_text = _strip_rust_cfg_test_blocks(net_err_path.read_text(encoding="utf-8"))
+        code_fn = re.search(
+            r"pub fn code\(&self\)\s*->\s*(?:voyager_ogm::)?ErrorCode\s*\{",
+            net_text,
+        )
+        if code_fn is not None:
+            open_b = net_text.find("{", code_fn.start())
+            close_b = _find_matching_brace(net_text, open_b)
+            body = net_text[open_b + 1 : close_b]
+            arm_matches = list(re.finditer(r"\bSelf::([A-Za-z0-9_]+)\s*(?:\([^)]*\))?\s*=>", body))
+            for idx, m in enumerate(arm_matches):
+                net_var = m.group(1)
+                end_pos = arm_matches[idx + 1].start() if idx + 1 < len(arm_matches) else len(body)
+                arm_body = body[m.end() : end_pos]
+                mapped = {
+                    variant_to_code[cv]
+                    for cv in re.findall(r"(?:voyager_ogm::)?ErrorCode::([A-Za-z0-9_]+)", arm_body)
+                    if cv in variant_to_code
+                }
+                if mapped:
+                    net_variant_map[net_var] = mapped
+        if "#[from] std::io::Error" in net_text and "IoError" in net_variant_map:
+            raised.update(net_variant_map["IoError"])
+        if "#[from] arrow_schema::ArrowError" in net_text and "ArrowError" in net_variant_map:
+            raised.update(net_variant_map["ArrowError"])
+
+    src_files: list[Path] = []
+    for pkg_dir in sorted(crates_dir.iterdir()):
+        src_dir = pkg_dir / "src"
+        if src_dir.is_dir():
+            src_files.extend(sorted(src_dir.rglob("*.rs")))
+
+    for rs_file in src_files:
+        if rs_file == core_err_path or rs_file == net_err_path:
+            continue
+        raw = rs_file.read_text(encoding="utf-8")
+        cleaned = _strip_rust_non_code(_strip_rust_cfg_test_blocks(raw))
+
+        for match in re.finditer(r"\bError::([A-Z][A-Za-z0-9_]*)\b", cleaned):
+            prefix = cleaned[max(0, match.start() - 12) : match.start()]
+            if prefix.endswith(("Net", "Code", "Arrow", "Spec")):
+                continue
+            code = core_variant_map.get(match.group(1))
+            if code is not None:
+                raised.add(code)
+
+        for match in re.finditer(r"\bNetError::([A-Z][A-Za-z0-9_]*)\b", cleaned):
+            codes = net_variant_map.get(match.group(1))
+            if codes:
+                raised.update(codes)
+
+        for match in re.finditer(r"\bErrorCode::([A-Z][A-Za-z0-9_]*)\b", cleaned):
+            code = variant_to_code.get(match.group(1))
+            if code is not None:
+                raised.add(code)
+
+    return raised
+
+
+def _resolve_warning_category(
+    cat_node: ast.AST | None,
+    warning_classes: set[str],
+) -> bool:
+    """Returns True if `cat_node` names a `VoyagerWarning` class or subclass."""
+    if isinstance(cat_node, ast.Name):
+        return cat_node.id in warning_classes
+    if isinstance(cat_node, ast.Attribute):
+        return cat_node.attr in warning_classes
+    return False
+
+
+def _scan_python_ast_calls(
+    node: ast.AST,
+    *,
+    rel: str,
+    is_errors_module: bool,
+    enclosing_fn: str | None,
+    module_consts: dict[str, str],
+    emit_warning_names: set[str],
+    error_ctor_names: set[str],
+    error_ctor_aliases: dict[str, str],
+    warning_classes: set[str],
+    warn_names: set[str],
+    warnings_mod_names: set[str],
+    emitted_warnings: list[tuple[str, int, str]],
+    raised_errors: list[tuple[str, int, str]],
+    scan_errors: list[str],
+) -> None:
+    """Recursively walks Python AST tracking enclosing function name for callsite scans."""
+    next_fn = enclosing_fn
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        next_fn = node.name
+    elif isinstance(node, ast.Call):
+        callee_name: str | None = None
+        is_warnings_warn = False
+        if isinstance(node.func, ast.Name):
+            callee_name = node.func.id
+            if callee_name in warn_names:
+                is_warnings_warn = True
+        elif isinstance(node.func, ast.Attribute):
+            callee_name = node.func.attr
+            if (
+                callee_name in {"warn", "warn_explicit"}
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in warnings_mod_names
+            ):
+                is_warnings_warn = True
+
+        if callee_name in emit_warning_names:
+            code_node: ast.AST | None = node.args[0] if node.args else None
+            if code_node is None:
+                for kw in node.keywords:
+                    if kw.arg == "code":
+                        code_node = kw.value
+                        break
+            if isinstance(code_node, ast.Constant) and isinstance(code_node.value, str):
+                emitted_warnings.append((rel, node.lineno, code_node.value))
+            elif isinstance(code_node, ast.Name):
+                if code_node.id in module_consts:
+                    emitted_warnings.append((rel, node.lineno, module_consts[code_node.id]))
+                elif not (is_errors_module and enclosing_fn == "flush_deferred_warnings"):
+                    scan_errors.append(
+                        f"{rel}:{node.lineno}: emit_warning() 'code' ({code_node.id}) must be a "
+                        "symbolic string literal or module-level string constant"
+                    )
+            elif code_node is not None:
+                scan_errors.append(
+                    f"{rel}:{node.lineno}: emit_warning() 'code' must be a symbolic string literal"
+                )
+        elif callee_name in error_ctor_names:
+            canonical = error_ctor_aliases.get(callee_name, callee_name)
+            code_kw: ast.AST | None = None
+            for kw in node.keywords:
+                if kw.arg == "code":
+                    code_kw = kw.value
+                    break
+            if isinstance(code_kw, ast.Constant) and isinstance(code_kw.value, str):
+                raised_errors.append((rel, node.lineno, code_kw.value))
+            elif isinstance(code_kw, ast.Name) and code_kw.id in module_consts:
+                raised_errors.append((rel, node.lineno, module_consts[code_kw.id]))
+            elif canonical == "SchemaValidationError" and code_kw is None:
+                raised_errors.append((rel, node.lineno, "SCHEMA_VALIDATION_ERROR"))
+            elif canonical == "FieldConstraintError" and code_kw is None:
+                raised_errors.append((rel, node.lineno, "FIELD_CONSTRAINT_ERROR"))
+            elif canonical == "VoyagerTransactionError" and code_kw is None:
+                raised_errors.append((rel, node.lineno, "TRANSACTION_ERROR"))
+        elif is_warnings_warn:
+            cat_arg: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
+            if cat_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "category":
+                        cat_arg = kw.value
+                        break
+            if _resolve_warning_category(cat_arg, warning_classes) and not (
+                is_errors_module and enclosing_fn == "emit_warning"
+            ):
+                msg_arg: ast.AST | None = node.args[0] if node.args else None
+                if msg_arg is None:
+                    for kw in node.keywords:
+                        if kw.arg == "message":
+                            msg_arg = kw.value
+                            break
+                if isinstance(msg_arg, ast.Constant) and isinstance(msg_arg.value, str):
+                    m = re.match(r"^\[([A-Z][A-Z0-9_]*)\]", msg_arg.value)
+                    if m is not None:
+                        emitted_warnings.append((rel, node.lineno, m.group(1)))
+                scan_errors.append(
+                    f"{rel}:{node.lineno}: raw warnings.warn()/warn_explicit() with a VoyagerWarning "
+                    "subclass is forbidden; use emit_warning()"
+                )
+
+    for child in ast.iter_child_nodes(node):
+        _scan_python_ast_calls(
+            child,
+            rel=rel,
+            is_errors_module=is_errors_module,
+            enclosing_fn=next_fn,
+            module_consts=module_consts,
+            emit_warning_names=emit_warning_names,
+            error_ctor_names=error_ctor_names,
+            error_ctor_aliases=error_ctor_aliases,
+            warning_classes=warning_classes,
+            warn_names=warn_names,
+            warnings_mod_names=warnings_mod_names,
+            emitted_warnings=emitted_warnings,
+            raised_errors=raised_errors,
+            scan_errors=scan_errors,
+        )
 
 
 def extract_python_callsite_codes(
     python_pkg_dir: Path,
 ) -> tuple[list[tuple[str, int, str]], list[tuple[str, int, str]], list[str]]:
-    """Scans Python package AST for `emit_warning`, `VoyagerError`, `SchemaValidationError`, and `wrap_driver_error` codes."""
+    """Scans Python package AST for `emit_warning`, `VoyagerError`, `SchemaValidationError`, `VoyagerTransactionError`, `wrap_driver_error`, and raw `VoyagerWarning` emits."""
     emitted_warnings: list[tuple[str, int, str]] = []
     raised_errors: list[tuple[str, int, str]] = []
     scan_errors: list[str] = []
@@ -347,38 +720,68 @@ def extract_python_callsite_codes(
             else str(py_file)
         )
 
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            callee_name: str | None = None
-            if isinstance(node.func, ast.Name):
-                callee_name = node.func.id
-            elif isinstance(node.func, ast.Attribute):
-                callee_name = node.func.attr
+        module_consts: dict[str, str] = {}
+        emit_warning_names = {"emit_warning"}
+        error_ctor_names = set(_BASE_ERROR_CTORS)
+        error_ctor_aliases: dict[str, str] = {}
+        warning_classes = set(_BASE_WARNING_CLASSES)
+        warn_names: set[str] = set()
+        warnings_mod_names = {"warnings"}
 
-            if callee_name == "emit_warning":
-                code_node: ast.AST | None = node.args[0] if node.args else None
-                if code_node is None:
-                    for kw in node.keywords:
-                        if kw.arg == "code":
-                            code_node = kw.value
-                            break
-                if isinstance(code_node, ast.Constant) and isinstance(code_node.value, str):
-                    emitted_warnings.append((rel, node.lineno, code_node.value))
-                elif code_node is not None and not isinstance(code_node, ast.Name):
-                    scan_errors.append(
-                        f"{rel}:{node.lineno}: emit_warning() 'code' must be a symbolic string literal"
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                if (
+                    isinstance(stmt.targets[0], ast.Name)
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)
+                ):
+                    module_consts[stmt.targets[0].id] = stmt.value.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    module_consts[stmt.target.id] = stmt.value.value
+            elif isinstance(stmt, ast.ClassDef):
+                for base in stmt.bases:
+                    base_name = (
+                        base.id
+                        if isinstance(base, ast.Name)
+                        else (base.attr if isinstance(base, ast.Attribute) else None)
                     )
-            elif callee_name in {"VoyagerError", "SchemaValidationError", "wrap_driver_error"}:
-                code_kw: ast.AST | None = None
-                for kw in node.keywords:
-                    if kw.arg == "code":
-                        code_kw = kw.value
-                        break
-                if isinstance(code_kw, ast.Constant) and isinstance(code_kw.value, str):
-                    raised_errors.append((rel, node.lineno, code_kw.value))
-                elif callee_name == "SchemaValidationError" and code_kw is None:
-                    raised_errors.append((rel, node.lineno, "SCHEMA_VALIDATION_ERROR"))
+                    if base_name in warning_classes:
+                        warning_classes.add(stmt.name)
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    if alias.name == "warnings":
+                        warnings_mod_names.add(alias.asname or alias.name)
+            elif isinstance(stmt, ast.ImportFrom):
+                mod = stmt.module or ""
+                for alias in stmt.names:
+                    local_name = alias.asname or alias.name
+                    if alias.name == "emit_warning":
+                        emit_warning_names.add(local_name)
+                    elif alias.name in _BASE_ERROR_CTORS:
+                        error_ctor_names.add(local_name)
+                        error_ctor_aliases[local_name] = alias.name
+                    elif alias.name in _BASE_WARNING_CLASSES:
+                        warning_classes.add(local_name)
+                    elif mod == "warnings" and alias.name in {"warn", "warn_explicit"}:
+                        warn_names.add(local_name)
+
+        _scan_python_ast_calls(
+            tree,
+            rel=rel,
+            is_errors_module=(py_file.name == "errors.py"),
+            enclosing_fn=None,
+            module_consts=module_consts,
+            emit_warning_names=emit_warning_names,
+            error_ctor_names=error_ctor_names,
+            error_ctor_aliases=error_ctor_aliases,
+            warning_classes=warning_classes,
+            warn_names=warn_names,
+            warnings_mod_names=warnings_mod_names,
+            emitted_warnings=emitted_warnings,
+            raised_errors=raised_errors,
+            scan_errors=scan_errors,
+        )
 
     return emitted_warnings, raised_errors, scan_errors
 
@@ -420,6 +823,7 @@ def validate_registry(
     python_pkg_dir: Path | None = DEFAULT_PYTHON_PKG,
     emitters_path: Path | None = DEFAULT_RUST_EMITTERS,
     pyo3_path: Path | None = DEFAULT_PYO3_LIB,
+    crates_dir: Path | None = _UNSET,
 ) -> list[str]:
     """Validates the diagnostics registry and returns a list of error messages."""
     errors: list[str] = []
@@ -566,9 +970,21 @@ def validate_registry(
                 if rust_flag is True:
                     rust_registry_errors.add(code)
 
+    rust_codes: set[str] | None = None
+    rust_raised_codes: set[str] | None = None
+    schema_codes: set[str] | None = None
+    py_raised_codes: set[str] | None = None
+    py_emitted_warning_codes: set[str] | None = None
+
+    effective_crates_dir = (
+        (DEFAULT_CRATES_DIR if rust_path == DEFAULT_RUST_ERRORS else None)
+        if crates_dir is _UNSET
+        else crates_dir
+    )
+
     if rust_path is not None:
         try:
-            variant_to_code, rust_cause_kinds = extract_rust_error_info(rust_path)
+            variant_to_code, rust_cause_kinds, all_variants = extract_rust_error_info(rust_path)
         except (OSError, ValueError) as exc:
             errors.append(str(exc))
         else:
@@ -585,6 +1001,26 @@ def validate_registry(
                     "Registry Rust error codes missing from crates/voyager-ogm/src/error.rs: "
                     + ", ".join(missing_in_rust)
                 )
+            if all_variants is None:
+                if rust_path == DEFAULT_RUST_ERRORS:
+                    errors.append(f"Could not locate `ErrorCode::ALL` in {rust_path.name}")
+            else:
+                if len(all_variants) != len(set(all_variants)):
+                    errors.append(f"ErrorCode::ALL in {rust_path.name} contains duplicate variants")
+                all_set = set(all_variants)
+                as_str_set = set(variant_to_code)
+                missing_from_all = sorted(as_str_set - all_set)
+                extra_in_all = sorted(all_set - as_str_set)
+                if missing_from_all:
+                    errors.append(
+                        f"ErrorCode variants in as_str() missing from ErrorCode::ALL in {rust_path.name}: "
+                        + ", ".join(missing_from_all)
+                    )
+                if extra_in_all:
+                    errors.append(
+                        f"ErrorCode::ALL variants missing from as_str() in {rust_path.name}: "
+                        + ", ".join(extra_in_all)
+                    )
             if rust_cause_kinds is not None:
                 for code in sorted(rust_codes & set(registry_cause_kinds)):
                     rust_ck = rust_cause_kinds.get(code)
@@ -597,6 +1033,16 @@ def validate_registry(
                         errors.append(
                             f"{code}: ErrorCode::cause_kind() returns {rust_ck!r}, "
                             f"but registry.toml declares {reg_ck!r}"
+                        )
+            if effective_crates_dir is not None and effective_crates_dir.is_dir():
+                rust_raised_codes = extract_rust_raised_codes(effective_crates_dir, variant_to_code)
+                for code in sorted(rust_raised_codes):
+                    if code not in seen_codes:
+                        continue
+                    if registry_raised_as.get(code) != "exception":
+                        errors.append(
+                            f"{code}: raised as a Rust error/exception, so registry.toml must declare "
+                            f"raised_as='exception' (got {registry_raised_as.get(code)!r})"
                         )
 
     if python_path is not None:
@@ -665,9 +1111,19 @@ def validate_registry(
                     + ", ".join(missing_schema_codes)
                 )
             for code in sorted(schema_codes & set(registry_raised_as)):
-                if registry_raised_as[code] != "report":
+                if registry_raised_as[code] not in {"report", "exception"}:
                     errors.append(
                         f"{code}: emitted via ConformanceDiagnostic in schema.rs, "
+                        f"so registry.toml must declare raised_as='report' or 'exception' "
+                        f"(got {registry_raised_as[code]!r})"
+                    )
+                elif (
+                    rust_raised_codes is not None
+                    and code not in rust_raised_codes
+                    and registry_raised_as[code] != "report"
+                ):
+                    errors.append(
+                        f"{code}: emitted only via ConformanceDiagnostic in schema.rs, "
                         f"so registry.toml must declare raised_as='report' (got {registry_raised_as[code]!r})"
                     )
             for code, emitted_sevs in sorted(schema_severities.items()):
@@ -684,22 +1140,56 @@ def validate_registry(
     if python_pkg_dir is not None and python_pkg_dir.exists():
         emitted_warnings, raised_errors, scan_errors = extract_python_callsite_codes(python_pkg_dir)
         errors.extend(scan_errors)
+        py_emitted_warning_codes = {code for _, _, code in emitted_warnings}
+        py_raised_codes = {code for _, _, code in raised_errors}
         for rel, line_no, code in emitted_warnings:
             if code not in all_registry_warnings:
                 errors.append(
                     f"{rel}:{line_no}: emit_warning({code!r}) is not registered as a Python warning "
                     "(severity='warning', raised_as='warning') in registry.toml"
                 )
+        for missing_warn in sorted(all_registry_warnings - py_emitted_warning_codes):
+            errors.append(
+                f"{missing_warn}: registered with raised_as='warning' in registry.toml, "
+                f"but no emit_warning({missing_warn!r}, ...) call site was found in {python_pkg_dir.name}"
+            )
         for rel, line_no, code in raised_errors:
             if code not in all_registry_errors:
                 errors.append(
                     f"{rel}:{line_no}: raised error code {code!r} is not registered as an error "
                     "in registry.toml"
                 )
-            elif registry_raised_as.get(code) == "report":
+            elif registry_raised_as.get(code) != "exception":
                 errors.append(
-                    f"{rel}:{line_no}: raised error code {code!r} is marked raised_as='report' in registry.toml"
+                    f"{rel}:{line_no}: raised error code {code!r} must have raised_as='exception' "
+                    f"in registry.toml (got {registry_raised_as.get(code)!r})"
                 )
+
+    if rust_raised_codes is not None and py_raised_codes is not None:
+        all_raised = rust_raised_codes | py_raised_codes
+        for code in sorted(seen_codes):
+            ra = registry_raised_as.get(code)
+            if ra == "exception" and code not in all_raised:
+                errors.append(
+                    f"{code}: registered with raised_as='exception', but no Rust or Python raise site was found"
+                )
+            elif ra == "reserved" and (
+                code in all_raised
+                or (schema_codes is not None and code in schema_codes)
+                or (py_emitted_warning_codes is not None and code in py_emitted_warning_codes)
+            ):
+                errors.append(
+                    f"{code}: registered with raised_as='reserved', but a raise/emit site was found"
+                )
+            elif ra == "report":
+                if schema_codes is not None and code not in schema_codes:
+                    errors.append(
+                        f"{code}: registered with raised_as='report', but not emitted in schema.rs"
+                    )
+                if code in all_raised:
+                    errors.append(
+                        f"{code}: registered with raised_as='report', but also raised as an exception"
+                    )
 
     if emitters_path is not None and emitters_path.is_file():
         try:
@@ -726,6 +1216,17 @@ def validate_registry(
             elif pyo3_ck != reg_ck:
                 errors.append(
                     f"{code}: PYTHON_ONLY_CAUSE_KINDS has {pyo3_ck!r}, but registry.toml declares {reg_ck!r}"
+                )
+            elif rust_codes is not None and code in rust_codes:
+                errors.append(
+                    f"{code}: defined in Rust ErrorCode and should not be duplicated in PYTHON_ONLY_CAUSE_KINDS"
+                )
+        if rust_codes is not None:
+            missing_non_rust_causes = sorted((seen_codes - rust_codes) - set(pyo3_causes))
+            if missing_non_rust_causes:
+                errors.append(
+                    "Non-ErrorCode diagnostics missing from PYTHON_ONLY_CAUSE_KINDS in "
+                    f"{pyo3_path.name}: " + ", ".join(missing_non_rust_causes)
                 )
 
     return errors

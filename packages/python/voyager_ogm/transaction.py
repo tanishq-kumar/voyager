@@ -13,9 +13,16 @@ import asyncio
 import inspect
 import threading
 import time
+from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any
 
 from voyager_ogm.bridge import BulkExecutionResult
+from voyager_ogm.errors import (
+    _mark_coroutine_function,
+    _transaction_error,
+    capture_caller_location,
+    with_caller_location,
+)
 from voyager_ogm.stream import (
     DEFAULT_STREAM_FETCH_SIZE,
     AsyncResultStream,
@@ -69,15 +76,16 @@ def _savepoint_error(driver_tx: Any) -> RuntimeError:
             "Savepoints are not supported by this backend; "
             "use Apache AGE/PostgreSQL for real savepoints"
         )
-    return RuntimeError(message)
+    return _transaction_error(message, backend=None)
 
 
 def _check_no_active_transaction(session: Any) -> None:
     """Raises when the session already has an attached database transaction."""
     active = getattr(session, "_active_transaction", None)
     if active is not None:
-        raise RuntimeError(
-            "A session transaction is already active; nested transactions are not supported"
+        raise _transaction_error(
+            "A session transaction is already active; nested transactions are not supported",
+            backend=None,
         )
 
 
@@ -207,14 +215,14 @@ class Transaction:
     def _ensure_can_execute(self) -> None:
         """Raises when the transaction cannot accept another statement."""
         if self.state == "FAILED":
-            raise RuntimeError(_ABORTED_MESSAGE)
+            raise _transaction_error(_ABORTED_MESSAGE, backend=self._route)
         if not self.is_active:
-            raise ValueError("Transaction is not active")
+            raise _transaction_error("Transaction is not active", backend=self._route)
 
     def _ensure_can_rollback(self) -> None:
         """Raises only when the transaction already completed."""
         if self.state not in ("ACTIVE", "FAILED"):
-            raise ValueError("Transaction is not active")
+            raise _transaction_error("Transaction is not active", backend=self._route)
 
     def execute(self, query_or_statement: Any, parameters: dict[str, Any] | None = None) -> Any:
         """Executes a query through this transaction.
@@ -407,7 +415,7 @@ class Transaction:
                         self._rollback_driver()
                     except BaseException:
                         pass
-                    raise RuntimeError(_ABORTED_MESSAGE)
+                    raise _transaction_error(_ABORTED_MESSAGE, backend=self._route)
                 self._ensure_can_execute()
                 try:
                     self._commit_driver()
@@ -618,14 +626,14 @@ class AsyncTransaction:
     def _ensure_can_execute(self) -> None:
         """Raises when the transaction cannot accept another statement."""
         if self.state == "FAILED":
-            raise RuntimeError(_ABORTED_MESSAGE)
+            raise _transaction_error(_ABORTED_MESSAGE, backend=self._route)
         if not self.is_active:
-            raise ValueError("Transaction is not active")
+            raise _transaction_error("Transaction is not active", backend=self._route)
 
     def _ensure_can_rollback(self) -> None:
         """Raises only when the transaction already completed."""
         if self.state not in ("ACTIVE", "FAILED"):
-            raise ValueError("Transaction is not active")
+            raise _transaction_error("Transaction is not active", backend=self._route)
 
     async def execute(
         self, query_or_statement: Any, parameters: dict[str, Any] | None = None
@@ -637,15 +645,22 @@ class AsyncTransaction:
             return await direct(self, query_or_statement, parameters)
         return await self._session.execute(query_or_statement, parameters)
 
-    async def execute_to_polars(
+    @_mark_coroutine_function
+    def execute_to_polars(
         self, query_or_statement: Any, parameters: dict[str, Any] | None = None
-    ) -> Any:
+    ) -> Coroutine[Any, Any, Any]:
         """Executes a query through this transaction and returns a Polars DataFrame."""
-        self._ensure_can_execute()
-        direct = getattr(self._session, "_execute_to_polars_on_transaction", None)
-        if callable(direct):
-            return await direct(self, query_or_statement, parameters)
-        return await self._session.execute_to_polars(query_or_statement, parameters)
+        caller = capture_caller_location()
+
+        async def _run() -> Any:
+            with with_caller_location(caller):
+                self._ensure_can_execute()
+                direct = getattr(self._session, "_execute_to_polars_on_transaction", None)
+                if callable(direct):
+                    return await direct(self, query_or_statement, parameters)
+                return await self._session.execute_to_polars(query_or_statement, parameters)
+
+        return _run()
 
     async def execute_to_arrow(
         self, query_or_statement: Any, parameters: dict[str, Any] | None = None
@@ -813,7 +828,7 @@ class AsyncTransaction:
                         await self._driver_tx.rollback()
                     except BaseException:
                         pass
-                    raise RuntimeError(_ABORTED_MESSAGE)
+                    raise _transaction_error(_ABORTED_MESSAGE, backend=self._route)
                 self._ensure_can_execute()
                 try:
                     await self._driver_tx.commit()

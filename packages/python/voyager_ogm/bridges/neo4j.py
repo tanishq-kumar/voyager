@@ -22,6 +22,7 @@ from voyager_ogm.bridges.base import (
 )
 from voyager_ogm.codecs import normalize_uuid, records_to_polars, zoneinfo_key
 from voyager_ogm.entities import convert_driver_value
+from voyager_ogm.errors import _transaction_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json
 
@@ -472,8 +473,9 @@ class Neo4jBoltTransaction:
     def _ensure_no_open_stream(self) -> None:
         """Fails fast when a stream is open on this transaction."""
         if self._open_stream:
-            raise RuntimeError(
-                "an active stream is open on this transaction; close or exhaust it first"
+            raise _transaction_error(
+                "an active stream is open on this transaction; close or exhaust it first",
+                engine="neo4j",
             )
 
     def _clear_open_stream(self) -> None:
@@ -498,9 +500,12 @@ class Neo4jBoltTransaction:
             A server-streaming bridge stream yielding record dictionaries.
         """
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back before executing more statements")
+            raise _transaction_error(
+                "transaction is aborted; roll back before executing more statements",
+                engine="neo4j",
+            )
         if not self.is_active:
-            raise ValueError("Cannot execute query on inactive transaction")
+            raise _transaction_error("Cannot execute query on inactive transaction", engine="neo4j")
         self._ensure_no_open_stream()
         validate_pagination_parameters(statement, parameters)
         fetch_size = max(1, int(fetch_size))
@@ -543,9 +548,12 @@ class Neo4jBoltTransaction:
     ) -> list[dict[str, Any]]:
         """Runs a Cypher statement inside the transaction."""
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back before executing more statements")
+            raise _transaction_error(
+                "transaction is aborted; roll back before executing more statements",
+                engine="neo4j",
+            )
         if not self.is_active:
-            raise ValueError("Cannot execute query on inactive transaction")
+            raise _transaction_error("Cannot execute query on inactive transaction", engine="neo4j")
         self._ensure_no_open_stream()
         validate_pagination_parameters(statement, parameters)
         try:
@@ -567,9 +575,14 @@ class Neo4jBoltTransaction:
     ) -> BulkExecutionResult:
         """Runs a bulk plan on the transaction's driver transaction."""
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back before executing more statements")
+            raise _transaction_error(
+                "transaction is aborted; roll back before executing more statements",
+                engine="neo4j",
+            )
         if not self.is_active:
-            raise ValueError("Cannot execute bulk plan on inactive transaction")
+            raise _transaction_error(
+                "Cannot execute bulk plan on inactive transaction", engine="neo4j"
+            )
         self._ensure_no_open_stream()
         start_time = time.perf_counter()
         statement = ""
@@ -607,9 +620,11 @@ class Neo4jBoltTransaction:
         """Commits the Bolt transaction and closes the driver session."""
         self._ensure_no_open_stream()
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back instead of committing")
+            raise _transaction_error(
+                "transaction is aborted; roll back instead of committing", engine="neo4j"
+            )
         if not self.is_active:
-            raise ValueError("Cannot commit inactive transaction")
+            raise _transaction_error("Cannot commit inactive transaction", engine="neo4j")
         try:
             self._tx.commit()
             self._state = "COMMITTED"
@@ -622,7 +637,7 @@ class Neo4jBoltTransaction:
     def rollback(self) -> None:
         """Rolls the Bolt transaction back and closes the driver session."""
         if self._state not in ("ACTIVE", "FAILED"):
-            raise ValueError("Cannot rollback inactive transaction")
+            raise _transaction_error("Cannot rollback inactive transaction", engine="neo4j")
         stream = self._active_stream
         self._active_stream = None
         if stream is not None:
@@ -642,23 +657,26 @@ class Neo4jBoltTransaction:
 
     def savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise RuntimeError(
+        raise _transaction_error(
             "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints"
+            "use Apache AGE/PostgreSQL for real savepoints",
+            engine="neo4j",
         )
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise RuntimeError(
+        raise _transaction_error(
             "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints"
+            "use Apache AGE/PostgreSQL for real savepoints",
+            engine="neo4j",
         )
 
     def release_savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise RuntimeError(
+        raise _transaction_error(
             "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints"
+            "use Apache AGE/PostgreSQL for real savepoints",
+            engine="neo4j",
         )
 
 
@@ -900,8 +918,9 @@ class AsyncNeo4jBoltTransaction:
     def _ensure_no_open_stream(self) -> None:
         """Fails fast when a stream is open on this transaction."""
         if self._open_stream:
-            raise RuntimeError(
-                "an active stream is open on this transaction; close or exhaust it first"
+            raise _transaction_error(
+                "an active stream is open on this transaction; close or exhaust it first",
+                engine="neo4j",
             )
 
     def _clear_open_stream(self) -> None:
@@ -926,9 +945,12 @@ class AsyncNeo4jBoltTransaction:
             An async server-streaming bridge stream yielding record dictionaries.
         """
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back before executing more statements")
+            raise _transaction_error(
+                "transaction is aborted; roll back before executing more statements",
+                engine="neo4j",
+            )
         if not self.is_active:
-            raise ValueError("Cannot execute query on inactive transaction")
+            raise _transaction_error("Cannot execute query on inactive transaction", engine="neo4j")
         self._ensure_no_open_stream()
         validate_pagination_parameters(statement, parameters)
         fetch_size = max(1, int(fetch_size))
@@ -983,9 +1005,12 @@ class AsyncNeo4jBoltTransaction:
     ) -> list[dict[str, Any]]:
         """Runs a Cypher statement inside the transaction."""
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back before executing more statements")
+            raise _transaction_error(
+                "transaction is aborted; roll back before executing more statements",
+                engine="neo4j",
+            )
         if not self.is_active:
-            raise ValueError("Cannot execute query on inactive transaction")
+            raise _transaction_error("Cannot execute query on inactive transaction", engine="neo4j")
         self._ensure_no_open_stream()
         validate_pagination_parameters(statement, parameters)
         try:
@@ -1007,9 +1032,14 @@ class AsyncNeo4jBoltTransaction:
     ) -> BulkExecutionResult:
         """Runs a bulk plan on the transaction's driver transaction."""
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back before executing more statements")
+            raise _transaction_error(
+                "transaction is aborted; roll back before executing more statements",
+                engine="neo4j",
+            )
         if not self.is_active:
-            raise ValueError("Cannot execute bulk plan on inactive transaction")
+            raise _transaction_error(
+                "Cannot execute bulk plan on inactive transaction", engine="neo4j"
+            )
         self._ensure_no_open_stream()
         start_time = time.perf_counter()
         statement = ""
@@ -1047,9 +1077,11 @@ class AsyncNeo4jBoltTransaction:
         """Commits the transaction and closes the driver session."""
         self._ensure_no_open_stream()
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back instead of committing")
+            raise _transaction_error(
+                "transaction is aborted; roll back instead of committing", engine="neo4j"
+            )
         if not self.is_active:
-            raise ValueError("Cannot commit inactive transaction")
+            raise _transaction_error("Cannot commit inactive transaction", engine="neo4j")
         try:
             await self._tx.commit()
             self._state = "COMMITTED"
@@ -1062,7 +1094,7 @@ class AsyncNeo4jBoltTransaction:
     async def rollback(self) -> None:
         """Rolls the transaction back and closes the driver session."""
         if self._state not in ("ACTIVE", "FAILED"):
-            raise ValueError("Cannot rollback inactive transaction")
+            raise _transaction_error("Cannot rollback inactive transaction", engine="neo4j")
         stream = self._active_stream
         self._active_stream = None
         if stream is not None:
@@ -1082,21 +1114,24 @@ class AsyncNeo4jBoltTransaction:
 
     async def savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise RuntimeError(
+        raise _transaction_error(
             "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints"
+            "use Apache AGE/PostgreSQL for real savepoints",
+            engine="neo4j",
         )
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise RuntimeError(
+        raise _transaction_error(
             "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints"
+            "use Apache AGE/PostgreSQL for real savepoints",
+            engine="neo4j",
         )
 
     async def release_savepoint(self, name: str) -> None:
         """Raises because Bolt engines do not support savepoints."""
-        raise RuntimeError(
+        raise _transaction_error(
             "Neo4j/Memgraph Bolt transactions do not support savepoints; "
-            "use Apache AGE/PostgreSQL for real savepoints"
+            "use Apache AGE/PostgreSQL for real savepoints",
+            engine="neo4j",
         )

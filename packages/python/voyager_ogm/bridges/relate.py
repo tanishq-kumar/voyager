@@ -17,6 +17,7 @@ from voyager_ogm.bridges.base import (
 )
 from voyager_ogm.codecs import arrow_table_to_polars, records_to_polars
 from voyager_ogm.entities import convert_driver_value
+from voyager_ogm.errors import _transaction_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 
 
@@ -260,16 +261,20 @@ class RelateBridgeTransaction:
         self._original_autocommit = getattr(conn, "autocommit", True)
         if self._original_autocommit is False:
             if self._transaction_open(conn):
-                raise RuntimeError(
+                raise _transaction_error(
                     "cannot begin a Relate transaction: the connection already has an "
-                    "explicit transaction with pending work; commit or roll it back first"
+                    "explicit transaction with pending work; commit or roll it back first",
+                    engine="relate",
                 )
         else:
             try:
                 conn.autocommit = False
             except Exception as exc:
                 self._restore_autocommit()
-                raise RuntimeError(f"cannot begin a Relate transaction: {exc}") from exc
+                raise _transaction_error(
+                    f"cannot begin a Relate transaction: {exc}",
+                    engine="relate",
+                ) from exc
         self._state = "ACTIVE"
 
     @property
@@ -334,9 +339,15 @@ class RelateBridgeTransaction:
     def _ensure_executable(self) -> None:
         """Rejects further statements once the transaction has failed."""
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back before executing more statements")
+            raise _transaction_error(
+                "transaction is aborted; roll back before executing more statements",
+                engine="relate",
+            )
         if not self.is_active:
-            raise ValueError("Cannot execute query on inactive transaction")
+            raise _transaction_error(
+                "Cannot execute query on inactive transaction",
+                engine="relate",
+            )
 
     def execute(
         self, statement: str, parameters: dict[str, Any] | None = None
@@ -376,9 +387,12 @@ class RelateBridgeTransaction:
     def commit(self) -> None:
         """Commits the transaction."""
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back instead of committing")
+            raise _transaction_error(
+                "transaction is aborted; roll back instead of committing",
+                engine="relate",
+            )
         if not self.is_active:
-            raise ValueError("Cannot commit inactive transaction")
+            raise _transaction_error("Cannot commit inactive transaction", engine="relate")
         try:
             self._bridge.con.commit()
             self._state = "COMMITTED"
@@ -391,7 +405,7 @@ class RelateBridgeTransaction:
     def rollback(self) -> None:
         """Rolls the transaction back."""
         if self._state not in ("ACTIVE", "FAILED"):
-            raise ValueError("Cannot rollback inactive transaction")
+            raise _transaction_error("Cannot rollback inactive transaction", engine="relate")
         try:
             self._bridge.con.rollback()
             self._state = "ROLLED_BACK"
@@ -403,15 +417,15 @@ class RelateBridgeTransaction:
 
     def savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise RuntimeError(self._savepoint_error_message)
+        raise _transaction_error(self._savepoint_error_message, engine="relate")
 
     def rollback_to_savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise RuntimeError(self._savepoint_error_message)
+        raise _transaction_error(self._savepoint_error_message, engine="relate")
 
     def release_savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise RuntimeError(self._savepoint_error_message)
+        raise _transaction_error(self._savepoint_error_message, engine="relate")
 
 
 class AsyncRelateBridge:
@@ -550,12 +564,12 @@ class AsyncRelateBridgeTransaction:
 
     async def savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise RuntimeError(self._sync._savepoint_error_message)
+        raise _transaction_error(self._sync._savepoint_error_message, engine="relate")
 
     async def rollback_to_savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise RuntimeError(self._sync._savepoint_error_message)
+        raise _transaction_error(self._sync._savepoint_error_message, engine="relate")
 
     async def release_savepoint(self, name: str) -> None:
         """Raises because Relate does not support savepoints."""
-        raise RuntimeError(self._sync._savepoint_error_message)
+        raise _transaction_error(self._sync._savepoint_error_message, engine="relate")

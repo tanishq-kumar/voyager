@@ -26,6 +26,7 @@ from voyager_ogm.bridges.base import (
     validate_pagination_parameters,
 )
 from voyager_ogm.codecs import records_to_polars, strip_json_markers, unwrap_json_marker
+from voyager_ogm.errors import _transaction_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json, parse_pg_interval_text
 
@@ -684,18 +685,30 @@ class PostgresBridgeTransaction:
         """Marks the transaction aborted after a statement/driver error."""
         self._state = "FAILED"
 
+    def _engine_name(self) -> str:
+        """Returns `'age'` for Apache AGE bridges and `'postgres'` otherwise."""
+        dialect = (getattr(self._bridge, "dialect", None) or "").lower()
+        return "age" if dialect in ("age", "apache_age", "postgres_age") else "postgres"
+
     def _ensure_executable(self) -> None:
         """Rejects further statements once the transaction has failed."""
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back before executing more statements")
+            raise _transaction_error(
+                "transaction is aborted; roll back before executing more statements",
+                engine=self._engine_name(),
+            )
         if not self.is_active:
-            raise ValueError("Cannot execute query on inactive transaction")
+            raise _transaction_error(
+                "Cannot execute query on inactive transaction",
+                engine=self._engine_name(),
+            )
 
     def _ensure_no_open_stream(self) -> None:
         """Fails fast when a stream is open on this transaction's connection."""
         if self._open_stream:
-            raise RuntimeError(
-                "an active stream is open on this transaction; close or exhaust it first"
+            raise _transaction_error(
+                "an active stream is open on this transaction; close or exhaust it first",
+                engine=self._engine_name(),
             )
 
     def stream(
@@ -822,17 +835,27 @@ class PostgresBridgeTransaction:
         """Commits the transaction."""
         self._ensure_no_open_stream()
         if self._state == "FAILED":
-            raise RuntimeError("transaction is aborted; roll back instead of committing")
+            raise _transaction_error(
+                "transaction is aborted; roll back instead of committing",
+                engine=self._engine_name(),
+            )
         if not self.is_active:
-            raise ValueError("Cannot commit inactive transaction")
+            raise _transaction_error(
+                "Cannot commit inactive transaction",
+                engine=self._engine_name(),
+            )
         try:
             status = _pg_transaction_status(self._bridge.conn)
             if status == "INERROR":
-                raise RuntimeError("transaction is aborted; PostgreSQL is in a failed state")
+                raise _transaction_error(
+                    "transaction is aborted; PostgreSQL is in a failed state",
+                    engine=self._engine_name(),
+                )
             tag = self._execute_sql("COMMIT")
             if tag is not None and tag.upper().startswith("ROLLBACK"):
-                raise RuntimeError(
-                    "transaction is aborted; PostgreSQL converted COMMIT into ROLLBACK"
+                raise _transaction_error(
+                    "transaction is aborted; PostgreSQL converted COMMIT into ROLLBACK",
+                    engine=self._engine_name(),
                 )
             self._state = "COMMITTED"
         except BaseException:
@@ -844,7 +867,10 @@ class PostgresBridgeTransaction:
     def rollback(self) -> None:
         """Rolls the transaction back, closing any open stream first."""
         if self._state not in ("ACTIVE", "FAILED"):
-            raise ValueError("Cannot rollback inactive transaction")
+            raise _transaction_error(
+                "Cannot rollback inactive transaction",
+                engine=self._engine_name(),
+            )
         stream = self._active_stream
         self._active_stream = None
         if stream is not None:

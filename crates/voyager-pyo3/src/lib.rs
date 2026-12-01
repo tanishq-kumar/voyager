@@ -111,11 +111,17 @@ fn native_code_for_net_error(
         .map(str::to_string)
 }
 
-/// Cause classifications for Python-defined diagnostic error codes (`rust = false` in `registry.toml`).
+/// Cause classifications for diagnostic codes not defined in `voyager_ogm::ErrorCode`
+/// (Python-only errors, emitted Python warnings, and report-only `UNDIRECTED_TRAVERSAL`).
 const PYTHON_ONLY_CAUSE_KINDS: &[(&str, &str)] = &[
     ("SCHEMA_VALIDATION_ERROR", "user"),
     ("FIELD_CONSTRAINT_ERROR", "user"),
     ("DUCKDB_MULTISTATEMENT_PARAMS", "engine"),
+    ("DUCKDB_UNION_POLARS_FALLBACK", "engine"),
+    ("UNRESOLVED_TYPE_ANNOTATION", "user"),
+    ("UNIT_OF_WORK_IDENTITY_MAP_DISABLED", "user"),
+    ("RUNTIME_PARAM_KEY_COLLISION", "user"),
+    ("UNDIRECTED_TRAVERSAL", "user"),
 ];
 
 fn make_voyager_err_with_context(
@@ -154,6 +160,15 @@ fn make_voyager_err_with_context(
 
 fn make_voyager_err(code: voyager_ogm::ErrorCode, msg: impl Into<String>) -> PyErr {
     make_voyager_err_with_context(code, msg, None, None)
+}
+
+fn make_native_transaction_err(msg: impl Into<String>) -> PyErr {
+    make_voyager_err_with_context(
+        voyager_ogm::ErrorCode::TransactionError,
+        msg,
+        None,
+        Some("native"),
+    )
 }
 
 /// Emits a Python `UserWarning` with the given message.
@@ -4533,10 +4548,10 @@ impl PyNativeTransaction {
     fn ensure_active(&self) -> PyResult<()> {
         match self.state.load(Ordering::Acquire) {
             TX_STATE_ACTIVE => Ok(()),
-            TX_STATE_FAILED => Err(PyRuntimeError::new_err(
+            TX_STATE_FAILED => Err(make_native_transaction_err(
                 "transaction is aborted; roll back before executing or committing more statements",
             )),
-            _ => Err(PyRuntimeError::new_err(
+            _ => Err(make_native_transaction_err(
                 "Transaction is not active; it was already committed or rolled back",
             )),
         }
@@ -4545,7 +4560,7 @@ impl PyNativeTransaction {
     fn ensure_rollback_allowed(&self) -> PyResult<()> {
         match self.state.load(Ordering::Acquire) {
             TX_STATE_ACTIVE | TX_STATE_FAILED => Ok(()),
-            _ => Err(PyRuntimeError::new_err(
+            _ => Err(make_native_transaction_err(
                 "Transaction is not active; it was already committed or rolled back",
             )),
         }
@@ -4558,7 +4573,7 @@ impl PyNativeTransaction {
 
     fn take(&self) -> PyResult<NativeTransactionHandle> {
         self.inner.lock().take().ok_or_else(|| {
-            PyRuntimeError::new_err("Transaction is not active; no pooled connection is leased")
+            make_native_transaction_err("Transaction is not active; no pooled connection is leased")
         })
     }
 
@@ -4570,7 +4585,7 @@ impl PyNativeTransaction {
         if self.supports_savepoints {
             Ok(())
         } else {
-            Err(PyRuntimeError::new_err(
+            Err(make_native_transaction_err(
                 "Savepoints are not supported by this backend (Bolt/Neo4j/Memgraph has no savepoints)",
             ))
         }
@@ -4673,7 +4688,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.execute_rows(&query, &params_map).await;
@@ -4703,7 +4718,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.execute_arrow(&query, &params_map).await;
@@ -4769,7 +4784,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.open_stream_cursor(&query, &params_map, &options).await;
@@ -4814,7 +4829,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             match tx.commit().await {
@@ -4866,7 +4881,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             match tx.rollback().await {
@@ -4912,7 +4927,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.savepoint(&name).await;
@@ -4955,7 +4970,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.rollback_to_savepoint(&name).await;
@@ -4993,7 +5008,7 @@ impl PyNativeTransaction {
                 Some(tx) => tx,
                 None => {
                     guard.disarm();
-                    return Err(PyRuntimeError::new_err("Transaction is not active"));
+                    return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
             let result = tx.release_savepoint(&name).await;
@@ -5885,6 +5900,12 @@ impl PyNativeCircuitRouter {
     #[staticmethod]
     fn is_semantic_error(error_msg: &str) -> bool {
         voyager_drivers::is_semantic_error(error_msg)
+    }
+
+    /// Returns the registered diagnostic code for a semantic query error string, if any.
+    #[staticmethod]
+    fn semantic_error_code(error_msg: &str) -> Option<&'static str> {
+        voyager_drivers::circuit::find_semantic_pattern(error_msg).map(|sp| sp.code.as_str())
     }
 
     /// Classifies an error string as "semantic" or "transient".

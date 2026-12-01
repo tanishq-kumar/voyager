@@ -566,6 +566,16 @@ impl fmt::Display for ErrorCode {
 /// Result alias for Voyager OGM core operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Formats [`Error::UnsupportedDialect`] without prepending `"<dialect> does not support "`
+/// when the message already explains an unknown query dialect.
+fn format_unsupported_dialect(dialect: &str, feature: &str) -> String {
+    if feature.starts_with("Unsupported query dialect:") {
+        feature.to_string()
+    } else {
+        format!("{dialect} does not support {feature}")
+    }
+}
+
 /// Primary error enum for AST construction, validation, and dialect emission.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -587,7 +597,7 @@ pub enum Error {
     },
 
     /// Unsupported dialect or capability.
-    #[error("{dialect} does not support {feature}")]
+    #[error("{}", format_unsupported_dialect(dialect, feature))]
     UnsupportedDialect {
         /// Target dialect name (e.g. "Apache AGE", "FalkorDB")
         dialect: String,

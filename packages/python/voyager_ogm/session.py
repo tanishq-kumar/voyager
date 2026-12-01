@@ -10,7 +10,7 @@ import threading
 import time
 import weakref
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, NoReturn, Self, TypedDict, TypeVar
@@ -20,10 +20,12 @@ from voyager_ogm.bridge import (
     AsyncDatabaseBridge,
     AsyncDuckDbBridge,
     AsyncMockBridge,
+    AsyncRelateBridge,
     BulkExecutionResult,
     DatabaseBridge,
     DuckDbBridge,
     MockBridge,
+    RelateBridge,
     _infer_record_columns,
     _strip_uri_namespace_prefix,
     create_bridge,
@@ -36,8 +38,11 @@ from voyager_ogm.errors import (
     VoyagerError,
     VoyagerQueryWarning,
     VoyagerTxWarning,
+    _mark_coroutine_function,
     _redact_uri_credentials,
+    capture_caller_location,
     emit_warning,
+    with_caller_location,
     wrap_driver_error,
 )
 from voyager_ogm.expressions import ParamExpr
@@ -69,6 +74,17 @@ logger = logging.getLogger("voyager_ogm.session")
 _T_Session = TypeVar("_T_Session")
 
 
+_EMBEDDED_URI_SCHEMES: frozenset[str] = frozenset({"mock", "duckdb", "relate", "relatedb"})
+
+
+def _uri_scheme(uri: str) -> str | None:
+    """Returns the lowercase scheme from a connection URI, stripping Voyager prefixes."""
+    stripped = _strip_uri_namespace_prefix(uri)
+    if "://" not in stripped:
+        return None
+    return stripped.split("://", 1)[0].lower()
+
+
 def _default_dialect_for_uri(uri: str) -> str | None:
     """Returns the default query dialect implied by a connection URI scheme, if any.
 
@@ -76,10 +92,9 @@ def _default_dialect_for_uri(uri: str) -> str | None:
     ``create_bridge``, so they default to the ``falkordb`` dialect. An explicit
     ``dialect=`` argument always overrides this.
     """
-    stripped = _strip_uri_namespace_prefix(uri)
-    if "://" not in stripped:
+    scheme = _uri_scheme(uri)
+    if scheme is None:
         return None
-    scheme = stripped.split("://", 1)[0].lower()
     if scheme in ("age", "age+s", "age+ssc"):
         return "age"
     if scheme in (
@@ -773,8 +788,79 @@ def _is_pool_exhausted(exc: Exception) -> bool:
     return "pool exhausted" in str(exc).lower()
 
 
+_TIMEOUT_ERROR_CLASSES: frozenset[str] = frozenset(
+    {
+        "Timeout",
+        "TimeoutError",
+        "QueryCanceled",
+        "ConnectionTimeout",
+        "CancellationTimeout",
+        "TransactionTimeout",
+        "IdleInTransactionSessionTimeout",
+        "IdleSessionTimeout",
+    }
+)
+_DEADLOCK_SERIALIZATION_CLASSES: frozenset[str] = frozenset(
+    {"DeadlockDetected", "SerializationFailure", "TransactionRollback"}
+)
+_TRANSACTION_ERROR_CLASSES: frozenset[str] = frozenset(
+    {
+        "TransactionError",
+        "VoyagerTransactionError",
+        "InFailedSqlTransaction",
+        "ActiveSqlTransaction",
+        "NoActiveSqlTransaction",
+        "InvalidTransactionState",
+        "InvalidTransactionInitiation",
+        "InvalidTransactionTermination",
+    }
+)
+_CONNECTION_ERROR_CLASSES: frozenset[str] = frozenset(
+    {
+        "ServiceUnavailable",
+        "SessionExpired",
+        "ConnectionError",
+        "ConnectionException",
+        "ConnectionFailure",
+        "ConnectionDoesNotExist",
+        "SqlclientUnableToEstablishSqlconnection",
+        "SqlserverRejectedEstablishmentOfSqlconnection",
+        "CannotConnectNow",
+        "AdminShutdown",
+        "CrashShutdown",
+    }
+)
+_TRANSACTION_ERROR_MARKERS: tuple[str, ...] = (
+    "transaction is aborted",
+    "current transaction is aborted",
+    "inactive transaction",
+    "cannot commit",
+    "cannot rollback",
+    "already committed",
+    "already rolled back",
+    "active stream is open",
+)
+_CONNECTION_ERROR_MARKERS: tuple[str, ...] = (
+    "connection refused",
+    "could not connect",
+    "couldn't connect",
+    "failed to establish connection",
+    "connection failed",
+    "server closed the connection",
+    "name or service not known",
+    "connection to server at",
+    "could not translate host name",
+    "broken pipe",
+    "connection reset",
+    "network is unreachable",
+    "no route to host",
+)
+
+
 def _classify_fallback_bridge_error(exc: Exception) -> str:
     """Maps a Python bridge driver exception onto a registered diagnostic code."""
+    from voyager_ogm._voyager_rs import NativeCircuitRouter
+
     exc_types = {cls.__name__ for cls in type(exc).__mro__}
     msg = str(exc).lower()
     if (
@@ -786,30 +872,42 @@ def _classify_fallback_bridge_error(exc: Exception) -> str:
         return "AUTHENTICATION_FAILED"
     if "PoolTimeout" in exc_types or "pool exhausted" in msg:
         return "POOL_EXHAUSTED"
-    if isinstance(exc, TimeoutError) or "Timeout" in exc_types or "timed out" in msg:
+    if (
+        isinstance(exc, TimeoutError)
+        or bool(exc_types & _TIMEOUT_ERROR_CLASSES)
+        or any(
+            marker in msg
+            for marker in ("timed out", "query canceled", "query cancelled", "statement timeout")
+        )
+    ):
         return "TIMEOUT"
     if "SSLError" in exc_types or ("tls" in msg and ("handshake" in msg or "certificate" in msg)):
         return "TLS_ERROR"
     if (
+        bool(exc_types & _DEADLOCK_SERIALIZATION_CLASSES)
+        or "deadlock detected" in msg
+        or "could not serialize access" in msg
+    ):
+        return "EXECUTION_ERROR"
+    if bool(exc_types & _TRANSACTION_ERROR_CLASSES) or any(
+        marker in msg for marker in _TRANSACTION_ERROR_MARKERS
+    ):
+        return "TRANSACTION_ERROR"
+
+    native_code = getattr(exc, "code", None)
+    probe_parts = [type(exc).__name__, str(exc)]
+    if isinstance(native_code, str) and native_code:
+        probe_parts.insert(0, native_code)
+    semantic_code = NativeCircuitRouter.semantic_error_code(" ".join(probe_parts))
+    if semantic_code is not None:
+        return semantic_code
+
+    if (
         isinstance(exc, ConnectionError)
-        or exc_types & {"ServiceUnavailable", "ConnectionError"}
-        or any(
-            marker in msg
-            for marker in (
-                "connection refused",
-                "could not connect",
-                "couldn't connect",
-                "failed to establish connection",
-                "connection failed",
-                "server closed the connection",
-                "name or service not known",
-            )
-        )
-        or ("OperationalError" in exc_types and not _is_query_semantic_error(exc))
+        or bool(exc_types & _CONNECTION_ERROR_CLASSES)
+        or any(marker in msg for marker in _CONNECTION_ERROR_MARKERS)
     ):
         return "CONNECTION_FAILED"
-    if "TransactionError" in exc_types:
-        return "TRANSACTION_ERROR"
     return "EXECUTION_ERROR"
 
 
@@ -864,6 +962,7 @@ class _SessionBase:
             self._optimization_level = optimization_level or cfg.optimization_level
 
         self._requested_backend = backend.lower() if isinstance(backend, str) else "auto"
+        self._uri_scheme: str | None = _uri_scheme(bridge) if isinstance(bridge, str) else None
         self._acquire_timeout = acquire_timeout
         self._native_client: Any = None
         self._circuit_cooldown_seconds = circuit_cooldown_seconds
@@ -888,6 +987,9 @@ class _SessionBase:
             )
             and not isinstance(bridge, (DatabaseBridge, AsyncDatabaseBridge))
         )
+        is_embedded_auto_uri = (
+            self._requested_backend == "auto" and self._uri_scheme in _EMBEDDED_URI_SCHEMES
+        )
 
         if is_native_candidate:
             self._native_client = bridge
@@ -898,6 +1000,7 @@ class _SessionBase:
             self._requested_backend in ("native", "auto")
             and isinstance(bridge, str)
             and not bridge.startswith("mock://")
+            and not is_embedded_auto_uri
         ):
             if fallback == "mock":
                 try:
@@ -924,20 +1027,23 @@ class _SessionBase:
                         age=self._wants_apache_age(graph_name),
                         acquire_timeout=acquire_timeout,
                     )
-                    if self._requested_backend == "native":
-                        # A native-only session has no bridge: bridge-only
-                        # features raise a clear error instead of opening an
-                        # unused connection.
-                        self._bridge = None
-                    else:
-                        self._bridge = create_bridge(
-                            bridge, is_async=is_async, graph_name=graph_name
-                        )
                 except Exception as e:
                     if self._requested_backend == "native":
                         raise RuntimeError(f"Failed to initialize native backend: {e}") from e
                     self._circuit_router.trip()
-                    self._bridge = create_bridge(bridge, is_async=is_async, graph_name=graph_name)
+
+                if self._requested_backend == "native":
+                    # A native-only session has no bridge: bridge-only
+                    # features raise a clear error instead of opening an
+                    # unused connection.
+                    self._bridge = None
+                else:
+                    try:
+                        self._bridge = create_bridge(
+                            bridge, is_async=is_async, graph_name=graph_name
+                        )
+                    except Exception as bridge_exc:
+                        self._wrap_constructor_bridge_error(bridge_exc)
         elif self._requested_backend == "native":
             raise ValueError(
                 f"Native backend requires a valid URI string, got: {type(bridge).__name__}"
@@ -1154,8 +1260,35 @@ class _SessionBase:
                 redacted_msg,
             )
 
+    def _engine_name_for_uri(self) -> str | None:
+        """Resolves the canonical registry engine name from the session's URI scheme."""
+        scheme = self._uri_scheme or ""
+        dialect = (self._dialect or "").lower()
+        if scheme.startswith("memgraph"):
+            return "memgraph"
+        if scheme.startswith(("bolt", "neo4j")):
+            return "memgraph" if dialect == "memgraph" else "neo4j"
+        if scheme.startswith("age"):
+            return "age"
+        if scheme.startswith(("postgresql", "postgres")):
+            return "age" if dialect in ("age", "apache_age", "postgres_age") else "postgres"
+        if scheme.startswith("valkey"):
+            return "valkey"
+        if scheme.startswith("redis"):
+            return "redis"
+        if scheme.startswith("falkor"):
+            return "falkordb"
+        if scheme == "duckdb":
+            return "duckdb"
+        if scheme in ("relate", "relatedb"):
+            return "relate"
+        return None
+
     def _fallback_engine_name(self, bridge: Any) -> str | None:
         """Resolves the canonical registry engine name for a fallback bridge."""
+        uri_engine = self._engine_name_for_uri()
+        if uri_engine is not None:
+            return uri_engine
         cls_name = type(bridge).__name__
         dialect = (self._dialect or "").lower()
         if cls_name in ("Neo4jBoltBridge", "AsyncNeo4jBoltBridge"):
@@ -1170,10 +1303,43 @@ class _SessionBase:
             return "relate"
         return None
 
+    def _wrap_constructor_bridge_error(self, exc: Exception) -> NoReturn:
+        """Wraps a constructor-time remote bridge connection failure in a coded `VoyagerError`."""
+        if isinstance(exc, (VoyagerError, ImportError, ValueError, TypeError)):
+            raise exc
+        if self._uri_scheme in _EMBEDDED_URI_SCHEMES:
+            raise exc
+        err = wrap_driver_error(
+            exc,
+            code=_classify_fallback_bridge_error(exc),
+            engine=self._engine_name_for_uri(),
+            backend="bridge",
+        )
+        raise err from err.__cause__
+
     def _wrap_fallback_bridge_error(self, bridge: Any, exc: Exception) -> NoReturn:
         """Wraps a fallback bridge driver exception in a coded `VoyagerError`."""
-        if isinstance(exc, VoyagerError) or not (
-            self._native_client is not None and self._requested_backend == "auto"
+        if isinstance(exc, (VoyagerError, TypeError, ValueError)):
+            raise exc
+        if isinstance(
+            bridge,
+            (
+                DuckDbBridge,
+                AsyncDuckDbBridge,
+                RelateBridge,
+                AsyncRelateBridge,
+                MockBridge,
+                AsyncMockBridge,
+            ),
+        ):
+            raise exc
+        native_failed = (
+            self._circuit_router.state != "closed" or self._circuit_router.consecutive_failures > 0
+        )
+        if not (
+            self._requested_backend == "auto"
+            and (self._native_client is not None or native_failed)
+            and native_failed
         ):
             raise exc
         err = wrap_driver_error(
@@ -3014,11 +3180,12 @@ class AsyncSession(_SessionBase):
             dialect=self._dialect,
         )
 
-    async def execute_to_polars(
+    @_mark_coroutine_function
+    def execute_to_polars(
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
-    ) -> pl.DataFrame:
+    ) -> Coroutine[Any, Any, pl.DataFrame]:
         """Asynchronously executes a query and streams results into a Polars DataFrame.
 
         When running on the native network backend, streams Arrow C data directly
@@ -3031,47 +3198,53 @@ class AsyncSession(_SessionBase):
         Returns:
             Columnar Polars DataFrame containing the result records.
         """
-        stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        caller = capture_caller_location()
 
-        active = self._active_transaction
-        if active is not None:
-            return await active._execute_to_polars(stmt, params)
+        async def _run() -> pl.DataFrame:
+            with with_caller_location(caller):
+                stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
 
-        should_try_native = (
-            self._native_client is not None
-            and self._requested_backend in ("native", "auto")
-            and self._circuit_router.should_route_native()
-        )
+                active = self._active_transaction
+                if active is not None:
+                    return await active._execute_to_polars(stmt, params)
 
-        if should_try_native:
-            try:
-                arrow_execute = getattr(self._native_client, "execute_arrow", None)
-                if callable(arrow_execute):
-                    native_res = await arrow_execute(stmt, params)
-                else:
-                    native_res = await self._native_client.execute(stmt, params)
-                self._record_native_success()
-                return _stream_to_polars(native_res.stream)
-            except Exception as e:
-                pool_exhausted = self._enrich_pool_exhausted(e)
-                if pool_exhausted is not None:
-                    raise pool_exhausted from e
-                if self._requested_backend == "native" or _is_query_semantic_error(e):
-                    raise
-                if (
-                    isinstance(self._bridge, (MockBridge, AsyncMockBridge))
-                    and not self._is_explicit_mock
-                ):
-                    raise RuntimeError(
-                        f"Native backend execution failed: {e}. No official database driver available for fallback."
-                    ) from e
-                self._record_native_failure(e)
+                should_try_native = (
+                    self._native_client is not None
+                    and self._requested_backend in ("native", "auto")
+                    and self._circuit_router.should_route_native()
+                )
 
-        bridge = self._require_bridge("AsyncSession.execute_to_polars() fallback")
-        try:
-            return await bridge.execute_to_polars(stmt, params)
-        except Exception as bridge_exc:
-            self._wrap_fallback_bridge_error(bridge, bridge_exc)
+                if should_try_native:
+                    try:
+                        arrow_execute = getattr(self._native_client, "execute_arrow", None)
+                        if callable(arrow_execute):
+                            native_res = await arrow_execute(stmt, params)
+                        else:
+                            native_res = await self._native_client.execute(stmt, params)
+                        self._record_native_success()
+                        return _stream_to_polars(native_res.stream)
+                    except Exception as e:
+                        pool_exhausted = self._enrich_pool_exhausted(e)
+                        if pool_exhausted is not None:
+                            raise pool_exhausted from e
+                        if self._requested_backend == "native" or _is_query_semantic_error(e):
+                            raise
+                        if (
+                            isinstance(self._bridge, (MockBridge, AsyncMockBridge))
+                            and not self._is_explicit_mock
+                        ):
+                            raise RuntimeError(
+                                f"Native backend execution failed: {e}. No official database driver available for fallback."
+                            ) from e
+                        self._record_native_failure(e)
+
+                bridge = self._require_bridge("AsyncSession.execute_to_polars() fallback")
+                try:
+                    return await bridge.execute_to_polars(stmt, params)
+                except Exception as bridge_exc:
+                    self._wrap_fallback_bridge_error(bridge, bridge_exc)
+
+        return _run()
 
     async def execute_to_arrow(
         self,

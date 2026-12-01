@@ -11,11 +11,11 @@ import difflib
 import inspect
 import re
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TypeVar
 
-from voyager_ogm._voyager_rs import VoyagerError
+from voyager_ogm._voyager_rs import VoyagerError, VoyagerTransactionError
 
 #: All registered Voyager OGM error codes (synced 1:1 with `spec/diagnostics/registry.toml`).
 ERROR_CODES: frozenset[str] = frozenset(
@@ -70,11 +70,8 @@ WARNING_CODES: frozenset[str] = frozenset(
 #: Report-only schema conformance diagnostic codes (`raised_as = "report"` in `registry.toml`).
 CONFORMANCE_CODES: frozenset[str] = frozenset(
     {
-        "UNKNOWN_NODE_LABEL",
         "UNKNOWN_RELATIONSHIP_TYPE",
-        "PROPERTY_TYPE_MISMATCH",
         "UNDECLARED_PROPERTY",
-        "INCOMPATIBLE_ENDPOINTS",
         "UNSUPPORTED_TOPOLOGY_VERSION",
         "UNDIRECTED_TRAVERSAL",
     }
@@ -229,6 +226,52 @@ def format_diagnostic(
 _DEFERRED_WARNINGS: contextvars.ContextVar[list[tuple[Any, ...]] | None] = contextvars.ContextVar(
     "voyager_deferred_warnings", default=None
 )
+_CALLER_LOCATION_OVERRIDE: contextvars.ContextVar[tuple[str, int, str] | None] = (
+    contextvars.ContextVar("voyager_caller_location", default=None)
+)
+
+
+def capture_caller_location() -> tuple[str, int, str] | None:
+    """Captures `(filename, lineno, module)` of the first stack frame outside `voyager_ogm`."""
+    override = _CALLER_LOCATION_OVERRIDE.get()
+    if override is not None:
+        return override
+    frame = inspect.currentframe()
+    try:
+        level = 0
+        while frame is not None:
+            mod_name = frame.f_globals.get("__name__", "")
+            if level >= 1 and mod_name != "voyager_ogm" and not mod_name.startswith("voyager_ogm."):
+                return (frame.f_code.co_filename, frame.f_lineno, mod_name)
+            frame = frame.f_back
+            level += 1
+        return None
+    finally:
+        del frame
+
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _mark_coroutine_function(fn: _F) -> _F:
+    """Marks a sync wrapper returning a coroutine as a coroutine function on Python 3.12+."""
+    marker = getattr(inspect, "markcoroutinefunction", None)
+    if callable(marker):
+        return marker(fn)
+    return fn
+
+
+@contextmanager
+def with_caller_location(caller: tuple[str, int, str] | None) -> Iterator[None]:
+    """Propagates a captured caller location across an async call chain."""
+    if caller is None or _CALLER_LOCATION_OVERRIDE.get() is not None:
+        yield
+        return
+    token = _CALLER_LOCATION_OVERRIDE.set(caller)
+    try:
+        yield
+    finally:
+        _CALLER_LOCATION_OVERRIDE.reset(token)
 
 
 @contextmanager
@@ -242,9 +285,15 @@ def defer_warnings_for_async() -> Iterator[list[tuple[Any, ...]]]:
         _DEFERRED_WARNINGS.reset(token)
 
 
-def flush_deferred_warnings(bucket: list[tuple[Any, ...]]) -> None:
-    """Emits warnings captured in a worker thread on the awaiting coroutine's stack."""
-    for code, message, category, area, cause, fix, docs_url in bucket:
+def flush_deferred_warnings(
+    bucket: list[tuple[Any, ...]],
+    *,
+    caller: tuple[str, int, str] | None = None,
+) -> None:
+    """Emits warnings captured in a worker thread on the awaiting caller's location."""
+    items = list(bucket)
+    bucket.clear()
+    for code, message, category, area, cause, fix, docs_url in items:
         emit_warning(
             code,
             message,
@@ -254,6 +303,7 @@ def flush_deferred_warnings(bucket: list[tuple[Any, ...]]) -> None:
             fix=fix,
             docs_url=docs_url,
             stacklevel=None,
+            caller=caller,
         )
 
 
@@ -283,11 +333,13 @@ def emit_warning(
     fix: str | None = None,
     docs_url: str | None = None,
     stacklevel: int | None = 2,
+    caller: tuple[str, int, str] | None = None,
 ) -> None:
     """Emits a coded Voyager warning formatted with a `[CODE]` prefix.
 
     Pass ``stacklevel=None`` to automatically point at the first call-stack frame
-    outside ``voyager_ogm``.
+    outside ``voyager_ogm``, or ``caller`` to attribute the warning to a
+    previously captured ``(filename, lineno, module)`` site.
     """
     deferred = _DEFERRED_WARNINGS.get()
     if deferred is not None:
@@ -295,8 +347,12 @@ def emit_warning(
         return
     if category is None:
         category = WARNING_CLASSES_BY_AREA.get(area or "", VoyagerWarning)
-    resolved_stacklevel = _external_stacklevel() if stacklevel is None else stacklevel
     formatted = format_diagnostic(code, message, cause=cause, fix=fix, docs_url=docs_url)
+    if caller is not None:
+        filename, lineno, mod_name = caller
+        warnings.warn_explicit(formatted, category, filename, lineno, module=mod_name)
+        return
+    resolved_stacklevel = _external_stacklevel() if stacklevel is None else stacklevel
     warnings.warn(formatted, category, stacklevel=resolved_stacklevel)
 
 
@@ -497,6 +553,21 @@ def wrap_driver_error(
     return err
 
 
+def _transaction_error(
+    message: str,
+    *,
+    engine: str | None = None,
+    backend: str | None = "bridge",
+) -> VoyagerTransactionError:
+    """Builds a coded `VoyagerTransactionError` (`TRANSACTION_ERROR`)."""
+    ctx: dict[str, Any] = {}
+    if engine is not None:
+        ctx["engine"] = engine
+    if backend is not None:
+        ctx["backend"] = backend
+    return VoyagerTransactionError(message, code="TRANSACTION_ERROR", context=ctx)
+
+
 __all__ = [
     "CONFORMANCE_CODES",
     "DIAGNOSTIC_CODES",
@@ -507,6 +578,7 @@ __all__ = [
     "VoyagerError",
     "VoyagerQueryWarning",
     "VoyagerSchemaWarning",
+    "VoyagerTransactionError",
     "VoyagerTxWarning",
     "VoyagerValueWarning",
     "VoyagerWarning",

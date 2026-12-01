@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import operator
 import re
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -570,9 +570,9 @@ class AsyncDatabaseBridge(Protocol):
         """
         ...
 
-    async def execute_to_polars(
+    def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
-    ) -> pl.DataFrame:
+    ) -> Coroutine[Any, Any, pl.DataFrame]:
         """Executes a compiled statement and returns records as a Polars DataFrame.
 
         Args:
