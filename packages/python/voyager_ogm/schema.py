@@ -167,7 +167,14 @@ def _raise_enterprise_constraint_error(skipped: list[str], first_err: BaseExcept
         f"{count} {label} {verb} Neo4j Enterprise Edition and {outcome} skipped; "
         f"the remaining constraints were applied:\n{details}"
     )
-    error = VoyagerError(message, code="SCHEMA_ERROR")
+    from voyager_ogm.errors import wrap_driver_error
+
+    error = wrap_driver_error(
+        first_err,
+        code="SCHEMA_ERROR",
+        message=message,
+        engine="neo4j",
+    )
     error.skipped = list(skipped)
     raise error from first_err
 

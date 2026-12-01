@@ -366,3 +366,108 @@ class TestVoyagerWarningsAndSilencing:
         assert len(caught_silenced) == 1
         assert caught_silenced[0].category is VoyagerQueryWarning
         assert str(caught_silenced[0].message).startswith("[RUNTIME_PARAM_KEY_COLLISION] ")
+
+
+class TestDuckDbMultistatementParamsError:
+    """Verifies #447: DuckDB multi-statement parameter limitation raises coded VoyagerError."""
+
+    def test_multistatement_params_outside_last_raises_coded_error(self) -> None:
+        from voyager_ogm import Session
+
+        with Session("duckdb://:memory:") as session:
+            stmt = "CREATE TABLE t447 AS SELECT $v AS x; SELECT * FROM t447"
+            with pytest.raises(VoyagerError) as exc_info:
+                session.execute(stmt, parameters={"v": 1})
+
+            err = exc_info.value
+            assert err.code == "DUCKDB_MULTISTATEMENT_PARAMS"
+            assert err.severity == "error"
+            assert err.docs_url is None
+            assert err.context["engine"] == "duckdb"
+            assert err.context["backend"] == "bridge"
+            assert isinstance(err.context.get("native_code"), str)
+            assert err.__cause__ is not None
+            assert (
+                "prepared parameters are only supported for the last statement"
+                in str(err.__cause__).lower()
+            )
+            msg = str(err)
+            assert msg.startswith("[DUCKDB_MULTISTATEMENT_PARAMS] ")
+            assert "DuckDB" in msg
+            assert "Split" in msg or "last statement" in msg
+
+            with pytest.raises(VoyagerError) as arrow_exc:
+                session.execute_to_arrow(stmt, parameters={"v": 1})
+            assert arrow_exc.value.code == "DUCKDB_MULTISTATEMENT_PARAMS"
+            assert arrow_exc.value.__cause__ is not None
+
+            with pytest.raises(VoyagerError) as polars_exc:
+                session.execute_to_polars(stmt, parameters={"v": 1})
+            assert polars_exc.value.code == "DUCKDB_MULTISTATEMENT_PARAMS"
+            assert polars_exc.value.__cause__ is not None
+
+            with pytest.raises(VoyagerError) as stream_exc:
+                with session.stream(stmt, parameters={"v": 1}):
+                    pass
+            assert stream_exc.value.code == "DUCKDB_MULTISTATEMENT_PARAMS"
+            assert stream_exc.value.__cause__ is not None
+
+    def test_multistatement_params_only_in_last_statement_succeeds(self) -> None:
+        from voyager_ogm import Session
+
+        with Session("duckdb://:memory:") as session:
+            rows = session.execute(
+                "CREATE TABLE t447_ok (x INTEGER); "
+                "INSERT INTO t447_ok VALUES (1), (2); "
+                "SELECT x FROM t447_ok WHERE x = $v",
+                parameters={"v": 2},
+            ).all()
+            assert rows == [{"x": 2}]
+
+
+class TestDriverErrorContextWrapping:
+    """Verifies __cause__ and .context['native_code'] preservation without leaking secrets."""
+
+    def test_extract_native_error_code_variants(self) -> None:
+        from voyager_ogm.errors import extract_native_error_code, wrap_driver_error
+
+        class FakePgError(Exception):
+            sqlstate = "42P01"
+
+        class FakeNeoError(Exception):
+            code = "Neo.ClientError.Statement.SyntaxError"
+
+        pg_exc = FakePgError("relation does not exist")
+        wrapped_pg = wrap_driver_error(pg_exc, engine="postgres", backend="bridge")
+        assert wrapped_pg.code == "EXECUTION_ERROR"
+        assert wrapped_pg.__cause__ is pg_exc
+        assert wrapped_pg.context == {
+            "engine": "postgres",
+            "backend": "bridge",
+            "native_code": "42P01",
+        }
+
+        neo_exc = FakeNeoError("Invalid input")
+        wrapped_neo = wrap_driver_error(neo_exc, engine="neo4j", backend="bridge")
+        assert wrapped_neo.__cause__ is neo_exc
+        assert wrapped_neo.context["native_code"] == "Neo.ClientError.Statement.SyntaxError"
+
+        msg_only = RuntimeError("ERROR: syntax error (SQLSTATE 42601)")
+        assert extract_native_error_code(msg_only) == "42601"
+
+        secret_err = RuntimeError("Connection failed for bolt://user:super_secret@host:7687")
+        wrapped_secret = wrap_driver_error(secret_err, code="CONNECTION_FAILED")
+        assert "native_code" not in wrapped_secret.context
+        assert "super_secret" not in str(wrapped_secret.context)
+
+    def test_native_pyo3_net_error_preserves_code_and_context(self) -> None:
+        from voyager_ogm import NativeClient
+
+        with pytest.raises(VoyagerError) as exc_info:
+            NativeClient("not-a-valid-uri://user:s3cr3t@host")
+        err = exc_info.value
+        assert isinstance(err, ValueError)
+        assert err.code == "INVALID_URI"
+        assert err.severity == "error"
+        assert err.context.get("backend") == "native"
+        assert "s3cr3t" not in str(err.context)

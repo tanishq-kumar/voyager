@@ -47,6 +47,7 @@ ERROR_CODES: frozenset[str] = frozenset(
         "INTERNAL_ERROR",
         "SCHEMA_VALIDATION_ERROR",
         "FIELD_CONSTRAINT_ERROR",
+        "DUCKDB_MULTISTATEMENT_PARAMS",
     }
 )
 
@@ -217,6 +218,82 @@ def silence_warning(code: str) -> None:
     )
 
 
+_SQLSTATE_RE = re.compile(r"\(SQLSTATE\s+([0-9A-Z]{5})\)")
+_NEO4J_CODE_RE = re.compile(r"\b(Neo\.[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+)\b")
+
+
+def extract_native_error_code(exc: BaseException) -> str | None:
+    """Extracts a database-native error code (SQLSTATE or Neo4j status) from a driver exception.
+
+    Returns ``None`` if no native diagnostic code is available. Never inspects or returns
+    credentials, URIs, or query parameter values.
+    """
+    for attr in ("sqlstate", "pgcode"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    diag = getattr(exc, "diag", None)
+    if diag is not None:
+        diag_state = getattr(diag, "sqlstate", None)
+        if isinstance(diag_state, str) and diag_state.strip():
+            return diag_state.strip()
+
+    code_attr = getattr(exc, "code", None)
+    if isinstance(code_attr, str) and code_attr.strip():
+        return code_attr.strip()
+
+    text = str(exc)
+    pg_match = _SQLSTATE_RE.search(text)
+    if pg_match is not None:
+        return pg_match.group(1)
+    neo_match = _NEO4J_CODE_RE.search(text)
+    if neo_match is not None:
+        return neo_match.group(1)
+    return None
+
+
+def wrap_driver_error(
+    exc: BaseException,
+    *,
+    code: str = "EXECUTION_ERROR",
+    message: str | None = None,
+    cause: str | None = None,
+    fix: str | None = None,
+    engine: str | None = None,
+    backend: str | None = None,
+    dialect: str | None = None,
+    extra_context: dict[str, Any] | None = None,
+) -> VoyagerError:
+    """Wraps a driver exception in a `VoyagerError` with `__cause__` and structured `.context`.
+
+    Automatically extracts `native_code` (SQLSTATE or Neo4j status code) from ``exc`` when
+    present. Callers should raise the returned error with ``raise wrap_driver_error(...) from exc``.
+    """
+    ctx: dict[str, Any] = {}
+    if engine is not None:
+        ctx["engine"] = engine
+    if backend is not None:
+        ctx["backend"] = backend
+    if dialect is not None:
+        ctx["dialect"] = dialect
+    native_code = extract_native_error_code(exc)
+    if native_code is not None:
+        ctx["native_code"] = native_code
+    if extra_context:
+        ctx.update(extra_context)
+
+    summary = message if message is not None else str(exc)
+    formatted = (
+        format_diagnostic(code, summary, cause=cause, fix=fix)
+        if (cause is not None or fix is not None)
+        else summary
+    )
+    err = VoyagerError(formatted, code=code, context=ctx, docs_url=None)
+    err.__cause__ = exc
+    return err
+
+
 __all__ = [
     "DIAGNOSTIC_CODES",
     "ERROR_CODES",
@@ -232,6 +309,8 @@ __all__ = [
     "WARNING_CLASSES_BY_AREA",
     "WARNING_CODES",
     "emit_warning",
+    "extract_native_error_code",
     "format_diagnostic",
     "silence_warning",
+    "wrap_driver_error",
 ]

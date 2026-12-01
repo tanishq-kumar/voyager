@@ -462,6 +462,21 @@ class Person(Node):
     age: int = Field(ge=0)
 """
 
+[[diagnostic]]
+code = "DUCKDB_MULTISTATEMENT_PARAMS"
+severity = "error"
+area = "bridge"
+cause_kind = "engine"
+rust = false
+summary = "DuckDB cannot bind parameters outside the last statement of a multi-statement query."
+why = "DuckDB only supports prepared parameters in the final statement of a multi-statement query string."
+fix = "Split the query into separate execute() calls, or move all bound parameters to the last statement."
+engines = ["duckdb"]
+example = """
+session.execute("CREATE TABLE t AS SELECT $v AS x", {"v": 1})
+rows = session.execute("SELECT * FROM t").all()
+"""
+
 # ============================================================================
 # Warnings
 # ============================================================================

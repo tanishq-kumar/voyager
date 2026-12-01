@@ -22,17 +22,67 @@ pyo3::create_exception!(
     pyo3::exceptions::PyValueError
 );
 
-fn make_voyager_err(code: voyager_ogm::ErrorCode, msg: impl Into<String>) -> PyErr {
+/// Extracts a database-native diagnostic code (PostgreSQL 5-character SQLSTATE
+/// or Neo4j status code such as `Neo.ClientError.Statement.SyntaxError`) from an
+/// error message without capturing surrounding query text or credentials.
+fn extract_native_code(msg: &str) -> Option<&str> {
+    if let Some(idx) = msg.find("(SQLSTATE ") {
+        let rest = &msg[idx + "(SQLSTATE ".len()..];
+        if rest.len() >= 6 {
+            let code = &rest[..5];
+            if rest.as_bytes()[5] == b')'
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return Some(code);
+            }
+        }
+    }
+
+    let mut search = msg;
+    while let Some(idx) = search.find("Neo.") {
+        let candidate = &search[idx..];
+        let end = candidate
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+            .unwrap_or(candidate.len());
+        let token = candidate[..end].trim_end_matches('.');
+        if token.split('.').count() >= 3 && token.split('.').all(|seg| !seg.is_empty()) {
+            return Some(token);
+        }
+        search = &search[idx + 4..];
+    }
+
+    None
+}
+
+fn make_voyager_err_with_context(
+    code: voyager_ogm::ErrorCode,
+    msg: impl Into<String>,
+    native_code: Option<&str>,
+    backend: Option<&str>,
+) -> PyErr {
     Python::attach(|py| {
         let py_err = VoyagerError::new_err(msg.into());
         let val = py_err.value(py);
         let _ = val.setattr("code", code.as_str());
         let _ = val.setattr("severity", "error");
-        let _ = val.setattr("context", PyDict::new(py));
+        let ctx = PyDict::new(py);
+        if let Some(backend_name) = backend {
+            let _ = ctx.set_item("backend", backend_name);
+        }
+        if let Some(native) = native_code {
+            let _ = ctx.set_item("native_code", native);
+        }
+        let _ = val.setattr("context", ctx);
         let _ = val.setattr("docs_url", py.None());
         let _ = val.setattr("skipped", PyList::empty(py));
         py_err
     })
+}
+
+fn make_voyager_err(code: voyager_ogm::ErrorCode, msg: impl Into<String>) -> PyErr {
+    make_voyager_err_with_context(code, msg, None, None)
 }
 
 /// Emits a Python `UserWarning` with the given message.
@@ -4099,7 +4149,7 @@ impl PyNativeClient {
                 ..Default::default()
             },
         )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(net_err_to_py)?;
         Ok(Self { client })
     }
 
@@ -4339,7 +4389,12 @@ impl PyNativeClient {
 fn net_err_to_py(err: voyager_drivers::NetError) -> PyErr {
     match err {
         voyager_drivers::NetError::TransactionError(_) => PyRuntimeError::new_err(err.to_string()),
-        other => PyValueError::new_err(other.to_string()),
+        other => {
+            let code = other.code();
+            let msg = other.to_string();
+            let native_code = extract_native_code(&msg).map(str::to_string);
+            make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
+        }
     }
 }
 
@@ -7982,10 +8037,13 @@ fn introspect_schema_json(py: Python<'_>, uri: &str, sample_size: usize) -> PyRe
                 .block_on(async move { voyager_drivers::introspect(&parsed, &options).await })
         })
         .map_err(|error| {
-            make_voyager_err(
-                error.code(),
-                voyager_drivers::introspect::describe_error(&error),
-            )
+            let code = error.code();
+            let msg = voyager_drivers::introspect::describe_error(&error);
+            let raw = error.to_string();
+            let native_code = extract_native_code(&raw)
+                .or_else(|| extract_native_code(&msg))
+                .map(str::to_string);
+            make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
         })?;
     serde_json::to_string(&schema.to_json_value())
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))
@@ -8152,5 +8210,25 @@ mod tests {
             age_columns: Vec::new(),
         };
         assert!(!result.has_age_columns());
+    }
+
+    #[test]
+    fn extract_native_code_parses_sqlstate_and_neo4j_status() {
+        assert_eq!(
+            extract_native_code("ERROR: relation \"foo\" does not exist (SQLSTATE 42P01)"),
+            Some("42P01")
+        );
+        assert_eq!(
+            extract_native_code("Neo.ClientError.Statement.SyntaxError: Invalid token"),
+            Some("Neo.ClientError.Statement.SyntaxError")
+        );
+        assert_eq!(
+            extract_native_code("Execution error: Neo.DatabaseError.General.UnknownError."),
+            Some("Neo.DatabaseError.General.UnknownError")
+        );
+        assert_eq!(
+            extract_native_code("Connection refused (bolt://user:secret@host:7687)"),
+            None
+        );
     }
 }
