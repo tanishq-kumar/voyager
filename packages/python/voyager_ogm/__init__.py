@@ -43,6 +43,7 @@ from voyager_ogm.bridge import (
 from voyager_ogm.config import VoyagerConfig, configure, get_config, reset_config
 from voyager_ogm.entities import GraphNode, GraphPath, GraphRelationship, json_default
 from voyager_ogm.errors import (
+    CONFORMANCE_CODES,
     DIAGNOSTIC_CODES,
     ERROR_CODES,
     WARNING_CODES,
@@ -325,6 +326,7 @@ __all__ = [
     "VoyagerTxWarning",
     "VoyagerValueWarning",
     "VoyagerWarning",
+    "CONFORMANCE_CODES",
     "DIAGNOSTIC_CODES",
     "ERROR_CODES",
     "WARNING_CODES",

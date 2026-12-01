@@ -814,6 +814,8 @@ class VoyagerError(ValueError):
     docs_url: str | None
     path: str | None
     skipped: list[str]
+    @property
+    def cause_kind(self) -> Literal["user", "engine", "voyager", "transient"] | None: ...
     def __init__(
         self,
         message: str = ...,

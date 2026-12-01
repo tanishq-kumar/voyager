@@ -27,6 +27,34 @@ pub use ddl::{
 pub use iso_gql::IsoGqlEmitter;
 pub use sql_pgq::{SqlPgqEmitter, SqlPgqFlavor};
 
+/// Canonical query dialect names accepted by query compilation and CLI tools.
+pub const SUPPORTED_QUERY_DIALECTS: &[&str] = &[
+    "cypher", "falkordb", "age", "iso_gql", "sql_pgq", "duck_pgq",
+];
+
+/// Accepted aliases for [`SUPPORTED_QUERY_DIALECTS`] in query compilation.
+pub const SUPPORTED_QUERY_DIALECT_ALIASES: &[&str] = &[
+    "opencypher",
+    "neo4j",
+    "memgraph",
+    "falkor",
+    "apache_age",
+    "postgres_age",
+    "gql",
+    "pgq",
+    "sql",
+    "duckpgq",
+];
+
+/// Formats the canonical `UNSUPPORTED_DIALECT` error message for query compilation.
+pub fn unsupported_query_dialect_message(dialect: &str) -> String {
+    format!(
+        "Unsupported query dialect: '{dialect}'. Choose from: {} (aliases: {}).",
+        SUPPORTED_QUERY_DIALECTS.join(", "),
+        SUPPORTED_QUERY_DIALECT_ALIASES.join(", "),
+    )
+}
+
 use crate::ast::{AstNode, LabelExpression, NodeHandle, QueryAstArena};
 use crate::error::{Error, Result};
 use std::collections::HashSet;

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import voyager_ogm
 from voyager_ogm import (
+    CONFORMANCE_CODES,
     DIAGNOSTIC_CODES,
     ERROR_CODES,
     WARNING_CODES,
@@ -62,6 +63,7 @@ code = "SAMPLE_ERROR"
 severity = "error"
 area = "query"
 cause_kind = "user"
+raised_as = "exception"
 summary = "Summary present."
 why = "Why present."
 fix = ""
@@ -70,7 +72,15 @@ example = "pass"
 """,
             encoding="utf-8",
         )
-        errors = checker.validate_registry(reg, rust_path=None, python_path=None, schema_path=None)
+        errors = checker.validate_registry(
+            reg,
+            rust_path=None,
+            python_path=None,
+            schema_path=None,
+            python_pkg_dir=None,
+            emitters_path=None,
+            pyo3_path=None,
+        )
         assert any("fix" in err for err in errors)
 
     def test_fails_when_code_missing_from_registry(self, tmp_path: Path) -> None:
@@ -87,6 +97,7 @@ code = "ONLY_ONE_CODE"
 severity = "error"
 area = "query"
 cause_kind = "user"
+raised_as = "exception"
 summary = "Summary."
 why = "Why."
 fix = "Fix."
@@ -110,7 +121,13 @@ impl ErrorCode {
             encoding="utf-8",
         )
         errors = checker.validate_registry(
-            reg, rust_path=rust_rs, python_path=None, schema_path=None
+            reg,
+            rust_path=rust_rs,
+            python_path=None,
+            schema_path=None,
+            python_pkg_dir=None,
+            emitters_path=None,
+            pyo3_path=None,
         )
         assert any("MISSING_FROM_REGISTRY" in err for err in errors)
 
@@ -128,6 +145,7 @@ code = "SAMPLE_ERROR"
 severity = "error"
 area = "query"
 cause_kind = "user"
+raised_as = "exception"
 summary = "Summary."
 why = "Why."
 fix = "Fix."
@@ -142,7 +160,13 @@ example = "pass"
             encoding="utf-8",
         )
         errors = checker.validate_registry(
-            reg, rust_path=None, python_path=py_err, schema_path=None
+            reg,
+            rust_path=None,
+            python_path=py_err,
+            schema_path=None,
+            python_pkg_dir=None,
+            emitters_path=None,
+            pyo3_path=None,
         )
         assert any("SAMPLE_ERROR" in err for err in errors)
         assert any("UNREGISTERED_CODE" in err for err in errors)
@@ -161,6 +185,7 @@ code = "VOY0001_BAD"
 severity = "error"
 area = "query"
 cause_kind = "user"
+raised_as = "exception"
 summary = "Summary."
 why = "Why."
 fix = "Fix."
@@ -172,6 +197,7 @@ code = "OLD_CODE"
 severity = "warning"
 area = "value"
 cause_kind = "engine"
+raised_as = "warning"
 summary = "Summary."
 why = "Why."
 fix = "Fix."
@@ -180,7 +206,15 @@ example = "pass"
 """,
             encoding="utf-8",
         )
-        errors = checker.validate_registry(reg, rust_path=None, python_path=None, schema_path=None)
+        errors = checker.validate_registry(
+            reg,
+            rust_path=None,
+            python_path=None,
+            schema_path=None,
+            python_pkg_dir=None,
+            emitters_path=None,
+            pyo3_path=None,
+        )
         assert any("numeric ID" in err for err in errors)
         assert any("retired code name" in err for err in errors)
 
@@ -198,6 +232,7 @@ code = "DRIFTED_CODE"
 severity = "error"
 area = "schema"
 cause_kind = "user"
+raised_as = "report"
 summary = "Summary."
 why = "Why."
 fix = "Fix."
@@ -227,10 +262,180 @@ report.add(ConformanceDiagnostic {
             encoding="utf-8",
         )
         errors = checker.validate_registry(
-            reg, rust_path=None, python_path=None, schema_path=schema_rs
+            reg,
+            rust_path=None,
+            python_path=None,
+            schema_path=schema_rs,
+            python_pkg_dir=None,
+            emitters_path=None,
+            pyo3_path=None,
         )
         assert any("UNREGISTERED_SCHEMA_CODE" in err for err in errors)
         assert any("DRIFTED_CODE" in err and "severity" in err for err in errors)
+
+    def test_fails_when_schema_fields_reordered_or_dynamic_code(self, tmp_path: Path) -> None:
+        checker = _load_checker()
+        reg = tmp_path / "registry.toml"
+        reg.write_text(
+            """
+[meta]
+version = 1
+retired = []
+
+[[diagnostic]]
+code = "REORDERED_CODE"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "report"
+summary = "Summary."
+why = "Why."
+fix = "Fix."
+engines = ["all"]
+example = "pass"
+""",
+            encoding="utf-8",
+        )
+        schema_rs = tmp_path / "schema.rs"
+        schema_rs.write_text(
+            """
+report.add(ConformanceDiagnostic {
+    code: "REORDERED_CODE".to_string(),
+    message: "msg".to_string(),
+    severity: DiagnosticSeverity::Warning,
+    entity_id: None,
+    suggestion: None,
+});
+report.add(ConformanceDiagnostic {
+    code: format!("HELPER_{}", 1),
+    severity: DiagnosticSeverity::Error,
+    message: "msg".to_string(),
+    entity_id: None,
+    suggestion: None,
+});
+""",
+            encoding="utf-8",
+        )
+        errors = checker.validate_registry(
+            reg,
+            rust_path=None,
+            python_path=None,
+            schema_path=schema_rs,
+            python_pkg_dir=None,
+            emitters_path=None,
+            pyo3_path=None,
+        )
+        assert any("REORDERED_CODE" in err and "severity" in err for err in errors)
+        assert any("static string literal" in err for err in errors)
+
+    def test_fails_on_unregistered_python_ast_callsite_codes(self, tmp_path: Path) -> None:
+        checker = _load_checker()
+        reg = tmp_path / "registry.toml"
+        reg.write_text(
+            """
+[meta]
+version = 1
+retired = []
+
+[[diagnostic]]
+code = "KNOWN_ERR"
+severity = "error"
+area = "driver"
+cause_kind = "user"
+raised_as = "exception"
+summary = "Summary."
+why = "Why."
+fix = "Fix."
+engines = ["all"]
+example = "pass"
+""",
+            encoding="utf-8",
+        )
+        pkg_dir = tmp_path / "pkg"
+        pkg_dir.mkdir()
+        (pkg_dir / "mod.py").write_text(
+            """
+def f():
+    emit_warning("UNREGISTERED_WARNING", "msg")
+    raise VoyagerError("boom", code="UNREGISTERED_RAISED_ERR")
+def g(exc):
+    return wrap_driver_error(exc, code="UNREGISTERED_WRAP_ERR")
+""",
+            encoding="utf-8",
+        )
+        errors = checker.validate_registry(
+            reg,
+            rust_path=None,
+            python_path=None,
+            schema_path=None,
+            python_pkg_dir=pkg_dir,
+            emitters_path=None,
+            pyo3_path=None,
+        )
+        assert any("UNREGISTERED_WARNING" in err for err in errors)
+        assert any("UNREGISTERED_RAISED_ERR" in err for err in errors)
+        assert any("UNREGISTERED_WRAP_ERR" in err for err in errors)
+
+    def test_fails_on_invalid_engines_and_cause_kind_and_dialect_drift(
+        self, tmp_path: Path
+    ) -> None:
+        checker = _load_checker()
+        reg = tmp_path / "registry.toml"
+        reg.write_text(
+            """
+[meta]
+version = 1
+retired = []
+
+[[diagnostic]]
+code = "UNSUPPORTED_DIALECT"
+severity = "error"
+area = "query"
+cause_kind = "user"
+raised_as = "exception"
+summary = "Summary."
+why = "Why."
+fix = "Use cypher or sql_pgq."
+engines = ["not_an_engine"]
+example = "pass"
+""",
+            encoding="utf-8",
+        )
+        rust_rs = tmp_path / "error.rs"
+        rust_rs.write_text(
+            """
+impl ErrorCode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UnsupportedDialect => "UNSUPPORTED_DIALECT",
+        }
+    }
+    pub fn cause_kind(&self) -> &'static str {
+        match self {
+            Self::UnsupportedDialect => "engine",
+        }
+    }
+}
+""",
+            encoding="utf-8",
+        )
+        emitters_rs = tmp_path / "mod.rs"
+        emitters_rs.write_text(
+            'pub const SUPPORTED_QUERY_DIALECTS: &[&str] = &["cypher", "falkordb", "duck_pgq"];\n',
+            encoding="utf-8",
+        )
+        errors = checker.validate_registry(
+            reg,
+            rust_path=rust_rs,
+            python_path=None,
+            schema_path=None,
+            python_pkg_dir=None,
+            emitters_path=emitters_rs,
+            pyo3_path=None,
+        )
+        assert any("invalid engines" in err for err in errors)
+        assert any("ErrorCode::cause_kind()" in err for err in errors)
+        assert any("SUPPORTED_QUERY_DIALECTS" in err for err in errors)
 
     def test_registry_examples_parse_and_avoid_known_wrong_apis(self) -> None:
         import ast
@@ -547,9 +752,14 @@ class TestVoyagerWarningsAndSilencing:
         ):
             assert issubclass(cls, VoyagerWarning)
             assert issubclass(cls, UserWarning)
-        assert DIAGNOSTIC_CODES == ERROR_CODES | WARNING_CODES
+        assert DIAGNOSTIC_CODES == ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES
         assert "DUCKDB_UNION_POLARS_FALLBACK" in WARNING_CODES
+        assert "UNDECLARED_PROPERTY" in CONFORMANCE_CODES
+        assert "UNDIRECTED_TRAVERSAL" in CONFORMANCE_CODES
+        assert "UNDECLARED_PROPERTY" not in WARNING_CODES
+        assert "UNDIRECTED_TRAVERSAL" not in WARNING_CODES
         assert "INVALID_SPEC" in ERROR_CODES
+        assert "INVALID_PATH" in ERROR_CODES
 
     def test_format_diagnostic_anatomy(self) -> None:
         msg = format_diagnostic(
@@ -570,11 +780,30 @@ class TestVoyagerWarningsAndSilencing:
         assert format_diagnostic("X_CODE", "", fix="Retry") == "[X_CODE] Fix: Retry."
         assert format_diagnostic("X_CODE", "why did this fail?") == "[X_CODE] why did this fail?"
         assert format_diagnostic("X_CODE", "watch out!") == "[X_CODE] watch out!"
-        assert format_diagnostic("X_CODE", "call `execute()`") == "[X_CODE] call `execute()`"
-        assert format_diagnostic("X_CODE", "see 'foo'") == "[X_CODE] see 'foo'"
+        assert format_diagnostic("X_CODE", "call `execute()`") == "[X_CODE] call `execute()`."
+        assert format_diagnostic("X_CODE", "see 'foo'") == "[X_CODE] see 'foo'."
         assert format_diagnostic("X_CODE", "boom...") == "[X_CODE] boom..."
         assert format_diagnostic("X_CODE", "boom.") == "[X_CODE] boom."
         assert format_diagnostic("X_CODE", "why?.") == "[X_CODE] why?"
+        assert format_diagnostic("X_CODE", 'he said "done."') == '[X_CODE] he said "done."'
+        assert (
+            format_diagnostic("X_CODE", "Point requires 'y'", fix="Provide y")
+            == "[X_CODE] Point requires 'y'. Fix: Provide y."
+        )
+
+    def test_format_diagnostic_multiline_body_separates_cause_and_fix(self) -> None:
+        msg = format_diagnostic(
+            "SCHEMA_ERROR",
+            "Skipped constraints:\n  - constraint 1\n  - constraint 2",
+            cause="Community Edition",
+            fix="Drop constraints",
+        )
+        assert msg == (
+            "[SCHEMA_ERROR] Skipped constraints:\n"
+            "  - constraint 1\n"
+            "  - constraint 2\n"
+            "Cause: Community Edition. Fix: Drop constraints."
+        )
 
     def test_silence_warning_suppresses_only_targeted_code(self) -> None:
         with warnings.catch_warnings(record=True) as caught:
@@ -616,6 +845,11 @@ class TestVoyagerWarningsAndSilencing:
             silence_warning("NOT_A_REAL_CODE")
         with pytest.raises(ValueError, match="DUCKDB_UNION_POLARS_FALLBACK"):
             silence_warning("DUCKDB_UNION_POLARS_FALLBAC")
+
+    def test_silence_warning_rejects_conformance_report_codes(self) -> None:
+        for report_code in ("UNDECLARED_PROPERTY", "UNDIRECTED_TRAVERSAL"):
+            with pytest.raises(ValueError, match="conformance report code"):
+                silence_warning(report_code)
 
     def test_no_raw_user_warning_calls_in_package(self) -> None:
         import ast
@@ -875,3 +1109,112 @@ class TestDriverErrorContextWrapping:
                 assert "secret" not in str(err.context)
 
         asyncio.run(_check_async())
+
+    def test_uri_redaction_ignores_non_uri_schemes(self) -> None:
+        from voyager_ogm.errors import _redact_uri_credentials
+
+        assert _redact_uri_credentials("ratio a://b:c@d") == "ratio a://b:c@d"
+        assert _redact_uri_credentials("not_bolt://u:secret@h") == "not_bolt://u:secret@h"
+        assert (
+            _redact_uri_credentials("fail bolt://u:secret@host:7687/db")
+            == "fail bolt://u:***@host:7687/db"
+        )
+        assert (
+            _redact_uri_credentials("fail postgresql+ssc://u:secret@host:5432/db")
+            == "fail postgresql+ssc://u:***@host:5432/db"
+        )
+        assert (
+            _redact_uri_credentials("fail valkeys://u:secret@host:6379")
+            == "fail valkeys://u:***@host:6379"
+        )
+
+    def test_point_missing_coordinates_raises_coded_voyager_error(self) -> None:
+        from voyager_ogm import Point
+
+        for bad_call in (
+            lambda: Point(),
+            lambda: Point(x=1.0),
+            lambda: Point(latitude=10.0),
+            lambda: Point(longitude=10.0),
+        ):
+            with pytest.raises(VoyagerError) as exc_info:
+                bad_call()
+            err = exc_info.value
+            assert isinstance(err, ValueError)
+            assert err.code == "MISSING_COORDINATES"
+            assert err.cause_kind == "user"
+
+    def test_voyager_error_cause_kind_getter(self) -> None:
+        assert VoyagerError("plain").cause_kind is None
+        assert VoyagerError("unknown", code="NO_SUCH_CODE").cause_kind is None
+        assert VoyagerError("spec", code="INVALID_SPEC").cause_kind == "user"
+        assert VoyagerError("path", code="INVALID_PATH").cause_kind == "user"
+        assert VoyagerError("conn", code="CONNECTION_FAILED").cause_kind == "transient"
+        assert VoyagerError("tls", code="TLS_ERROR").cause_kind == "user"
+        assert VoyagerError("internal", code="INTERNAL_ERROR").cause_kind == "voyager"
+        assert SchemaValidationError("bad").cause_kind == "user"
+        assert FieldConstraintError("Person", "age", "ge", -1).cause_kind == "user"
+        assert VoyagerError("duck", code="DUCKDB_MULTISTATEMENT_PARAMS").cause_kind == "engine"
+
+    def test_unsupported_dialect_lists_all_dialects_and_preserves_duck_pgq(self) -> None:
+        from voyager_ogm import Query
+
+        with pytest.raises(VoyagerError) as exc_info:
+            Query().compile("mongodb")
+        msg = str(exc_info.value)
+        for name in ("cypher", "falkordb", "age", "iso_gql", "sql_pgq", "duck_pgq"):
+            assert name in msg
+
+        spec = {
+            "spec_version": 1,
+            "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+            "linear_clauses": [["let", "threshold", ["lit", 30]]],
+            "projections": [["field", "p", "name", None]],
+        }
+        with pytest.raises(VoyagerError) as duck_exc:
+            compile_query_from_spec(spec, dialect="duck_pgq")
+        assert duck_exc.value.code == "UNSUPPORTED_FEATURE"
+        assert "Dialect 'duck_pgq' does not support feature" in str(duck_exc.value)
+
+    def test_session_auto_fallback_wraps_driver_error_and_omits_traceback_at_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import asyncio
+        import logging
+
+        from voyager_ogm import AsyncSession, Session
+
+        with caplog.at_level(logging.WARNING, logger="voyager_ogm.session"):
+            session = Session("bolt://user:super_secret@127.0.0.1:1")
+            try:
+                with pytest.raises(VoyagerError) as exc_info:
+                    session.execute("RETURN 1")
+            finally:
+                session.close()
+
+        err = exc_info.value
+        assert err.code == "CONNECTION_FAILED"
+        assert err.cause_kind == "transient"
+        assert err.context.get("engine") == "neo4j"
+        assert err.context.get("backend") == "bridge"
+        assert err.__cause__ is not None
+        assert "super_secret" not in str(err)
+        assert "super_secret" not in str(err.__cause__)
+        warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert warning_records
+        assert all(r.exc_info is None for r in warning_records)
+
+        async def _check_async_fallback() -> None:
+            async_session = AsyncSession("bolt://user:super_secret@127.0.0.1:1")
+            try:
+                with pytest.raises(VoyagerError) as async_exc:
+                    await async_session.execute("RETURN 1")
+                assert async_exc.value.code == "CONNECTION_FAILED"
+                assert async_exc.value.context.get("engine") == "neo4j"
+                assert async_exc.value.context.get("backend") == "bridge"
+                assert async_exc.value.__cause__ is not None
+                assert "super_secret" not in str(async_exc.value)
+            finally:
+                await async_session.close()
+
+        asyncio.run(_check_async_fallback())

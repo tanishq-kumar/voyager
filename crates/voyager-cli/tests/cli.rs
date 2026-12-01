@@ -286,7 +286,7 @@ fn doctor_without_uri_reports_only_build_facts() {
     assert!(text.contains("voyager-ogm"), "{text}");
     assert!(text.contains("driver protocol features:"), "{text}");
     assert!(
-        text.contains("supported dialects: cypher, age, iso_gql, sql_pgq, duck_pgq"),
+        text.contains("supported dialects: cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq"),
         "{text}"
     );
     assert!(text.contains("query spec: v1 revision 1"), "{text}");
@@ -397,6 +397,49 @@ fn compile_json_error_emits_structured_diagnostic() {
     assert_eq!(payload["context"]["path"], "/bogus");
     assert_eq!(payload["context"]["dialect"], "cypher");
     assert!(payload["docs_url"].is_null());
+    let msg = payload["message"].as_str().expect("message string");
+    assert!(!msg.contains("(INVALID_SPEC)"), "{msg}");
+    assert!(!msg.contains("Invalid query spec at '/bogus'"), "{msg}");
+}
+
+#[test]
+fn compile_json_missing_file_emits_invalid_path_user_cause_and_clean_message() {
+    let missing = repo_root().join("definitely_missing_spec_486.json");
+    let path_str = missing.to_str().expect("utf8 path");
+    let json_out = run(&["compile", path_str, "--format", "json"]);
+    assert_eq!(json_out.status.code(), Some(4), "{}", stderr(&json_out));
+    let payload: Value =
+        serde_json::from_slice(&json_out.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "INVALID_PATH");
+    assert_eq!(payload["cause_kind"], "user");
+    let msg = payload["message"].as_str().expect("message string");
+    assert!(!msg.starts_with("error: "), "{msg}");
+    assert!(msg.starts_with("cannot read "), "{msg}");
+
+    let text_out = run(&["compile", path_str]);
+    assert_eq!(text_out.status.code(), Some(4));
+    assert!(stderr(&text_out).starts_with("error: cannot read "));
+}
+
+#[test]
+fn compile_duck_pgq_unsupported_feature_reports_duck_pgq_dialect() {
+    let document = valid_vector("linear-clauses.json");
+    let spec = serde_json::to_vec(&document["spec"]).expect("serialize spec");
+    let output = run_with_stdin(
+        &["compile", "-", "--dialect", "duck_pgq", "--format", "json"],
+        &spec,
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let payload: Value =
+        serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "UNSUPPORTED_FEATURE");
+    assert_eq!(payload["context"]["dialect"], "duck_pgq");
+    let msg = payload["message"].as_str().expect("message string");
+    assert!(
+        msg.contains("Dialect 'duck_pgq' does not support feature"),
+        "{msg}"
+    );
+    assert!(!msg.contains("(UNSUPPORTED_FEATURE)"), "{msg}");
 }
 
 #[test]

@@ -52,7 +52,7 @@ from voyager_ogm.codecs import (
     records_to_polars,
 )
 from voyager_ogm.entities import json_default
-from voyager_ogm.errors import wrap_driver_error
+from voyager_ogm.errors import defer_warnings_for_async, flush_deferred_warnings, wrap_driver_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json
 
@@ -1376,7 +1376,12 @@ class AsyncDuckDbBridge:
         Returns:
             Polars DataFrame.
         """
-        return await asyncio.to_thread(self.sync_bridge.execute_to_polars, statement, parameters)
+        with defer_warnings_for_async() as pending_warnings:
+            result = await asyncio.to_thread(
+                self.sync_bridge.execute_to_polars, statement, parameters
+            )
+        flush_deferred_warnings(pending_warnings)
+        return result
 
     async def execute_to_arrow(
         self, statement: str, parameters: DuckDbParameters | None = None
@@ -1474,10 +1479,15 @@ class AsyncDuckDbBridgeTransaction:
     ) -> pl.DataFrame:
         """Executes a statement and returns a Polars DataFrame."""
         try:
-            return await asyncio.to_thread(self._sync.execute_to_polars, statement, parameters)
+            with defer_warnings_for_async() as pending_warnings:
+                result = await asyncio.to_thread(
+                    self._sync.execute_to_polars, statement, parameters
+                )
         except asyncio.CancelledError:
             self._sync._mark_failed()
             raise
+        flush_deferred_warnings(pending_warnings)
+        return result
 
     async def execute_to_arrow(
         self, statement: str, parameters: DuckDbParameters | None = None

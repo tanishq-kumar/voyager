@@ -6,10 +6,13 @@ All symbolic diagnostic codes declared here are verified in CI against
 
 from __future__ import annotations
 
+import contextvars
 import difflib
 import inspect
 import re
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from voyager_ogm._voyager_rs import VoyagerError
@@ -46,6 +49,7 @@ ERROR_CODES: frozenset[str] = frozenset(
         "TRANSACTION_ERROR",
         "SCHEMA_ERROR",
         "IO_ERROR",
+        "INVALID_PATH",
         "INTERNAL_ERROR",
         "SCHEMA_VALIDATION_ERROR",
         "FIELD_CONSTRAINT_ERROR",
@@ -53,11 +57,9 @@ ERROR_CODES: frozenset[str] = frozenset(
     }
 )
 
-#: All registered Voyager OGM warning codes (synced 1:1 with `spec/diagnostics/registry.toml`).
+#: Emitted Python `VoyagerWarning` codes (synced with `severity = "warning"`, `raised_as = "warning"`).
 WARNING_CODES: frozenset[str] = frozenset(
     {
-        "UNDECLARED_PROPERTY",
-        "UNDIRECTED_TRAVERSAL",
         "DUCKDB_UNION_POLARS_FALLBACK",
         "UNRESOLVED_TYPE_ANNOTATION",
         "UNIT_OF_WORK_IDENTITY_MAP_DISABLED",
@@ -65,8 +67,21 @@ WARNING_CODES: frozenset[str] = frozenset(
     }
 )
 
-#: Union of all registered error and warning codes.
-DIAGNOSTIC_CODES: frozenset[str] = ERROR_CODES | WARNING_CODES
+#: Report-only schema conformance diagnostic codes (`raised_as = "report"` in `registry.toml`).
+CONFORMANCE_CODES: frozenset[str] = frozenset(
+    {
+        "UNKNOWN_NODE_LABEL",
+        "UNKNOWN_RELATIONSHIP_TYPE",
+        "PROPERTY_TYPE_MISMATCH",
+        "UNDECLARED_PROPERTY",
+        "INCOMPATIBLE_ENDPOINTS",
+        "UNSUPPORTED_TOPOLOGY_VERSION",
+        "UNDIRECTED_TRAVERSAL",
+    }
+)
+
+#: Union of all registered error, warning, and conformance report codes.
+DIAGNOSTIC_CODES: frozenset[str] = ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES
 
 
 class SchemaValidationError(VoyagerError):
@@ -174,7 +189,11 @@ def _format_sentence(text: str, *, multiline_verbatim: bool = False) -> str:
         stripped = stripped[:-1]
     if not stripped:
         return ""
-    if stripped.endswith(("?", "!", "`", "'", '"')):
+    if stripped.endswith(("?", "!")):
+        return stripped
+    # A closing quote/backtick ends a quoted name, not the sentence, so it still gets a
+    # period unless the quoted text itself ends with sentence punctuation.
+    if stripped.endswith(("`", "'", '"')) and stripped[:-1].endswith((".", "?", "!")):
         return stripped
     return f"{stripped}."
 
@@ -190,16 +209,52 @@ def format_diagnostic(
     """Formats a diagnostic message following Voyager's standard message anatomy.
 
     Order: `[CODE] <what happened>. Cause: <why>. Fix: <how to fix it>. (<docs_url>)`
+    Multi-line bodies are separated from trailing `Cause:`/`Fix:` sections by a newline.
     """
     body = _format_sentence(message, multiline_verbatim=True)
-    parts = [f"[{code}] {body}" if body else f"[{code}]"]
+    header = f"[{code}] {body}" if body else f"[{code}]"
+    tail: list[str] = []
     if cause and cause.strip():
-        parts.append(f"Cause: {_format_sentence(cause)}")
+        tail.append(f"Cause: {_format_sentence(cause)}")
     if fix and fix.strip():
-        parts.append(f"Fix: {_format_sentence(fix)}")
+        tail.append(f"Fix: {_format_sentence(fix)}")
     if docs_url:
-        parts.append(f"Docs: {docs_url}")
-    return " ".join(parts)
+        tail.append(f"Docs: {docs_url}")
+    if not tail:
+        return header
+    separator = "\n" if "\n" in body else " "
+    return f"{header}{separator}{' '.join(tail)}"
+
+
+_DEFERRED_WARNINGS: contextvars.ContextVar[list[tuple[Any, ...]] | None] = contextvars.ContextVar(
+    "voyager_deferred_warnings", default=None
+)
+
+
+@contextmanager
+def defer_warnings_for_async() -> Iterator[list[tuple[Any, ...]]]:
+    """Captures `emit_warning` calls inside a worker thread for re-emission in the caller."""
+    bucket: list[tuple[Any, ...]] = []
+    token = _DEFERRED_WARNINGS.set(bucket)
+    try:
+        yield bucket
+    finally:
+        _DEFERRED_WARNINGS.reset(token)
+
+
+def flush_deferred_warnings(bucket: list[tuple[Any, ...]]) -> None:
+    """Emits warnings captured in a worker thread on the awaiting coroutine's stack."""
+    for code, message, category, area, cause, fix, docs_url in bucket:
+        emit_warning(
+            code,
+            message,
+            category=category,
+            area=area,
+            cause=cause,
+            fix=fix,
+            docs_url=docs_url,
+            stacklevel=None,
+        )
 
 
 def _external_stacklevel() -> int:
@@ -234,6 +289,10 @@ def emit_warning(
     Pass ``stacklevel=None`` to automatically point at the first call-stack frame
     outside ``voyager_ogm``.
     """
+    deferred = _DEFERRED_WARNINGS.get()
+    if deferred is not None:
+        deferred.append((code, message, category, area, cause, fix, docs_url))
+        return
     if category is None:
         category = WARNING_CLASSES_BY_AREA.get(area or "", VoyagerWarning)
     resolved_stacklevel = _external_stacklevel() if stacklevel is None else stacklevel
@@ -249,10 +308,16 @@ def silence_warning(code: str) -> None:
             `"DUCKDB_UNION_POLARS_FALLBACK"`).
 
     Raises:
-        ValueError: If `code` is empty or not a known code in `WARNING_CODES`.
+        ValueError: If `code` is empty, a report-only conformance code, or not in `WARNING_CODES`.
     """
     if not isinstance(code, str) or not code.strip():
         raise ValueError("silence_warning(code) requires a non-empty warning code string.")
+    if code in CONFORMANCE_CODES:
+        raise ValueError(
+            f"{code!r} is a schema conformance report code, not a Python VoyagerWarning, "
+            "so silence_warning() cannot suppress it. Filter ConformanceReport.warnings or "
+            "ConformanceReport.errors instead."
+        )
     if code not in WARNING_CODES:
         known_codes = sorted(WARNING_CODES)
         matches = difflib.get_close_matches(code, known_codes, n=1, cutoff=0.6)
@@ -274,12 +339,52 @@ _SQLSTATE_RE = re.compile(r"\(SQLSTATE\s+([0-9A-Z]{5})\)")
 _NEO4J_CODE_RE = re.compile(
     r"\b(Neo\.(?:ClientError|TransientError|DatabaseError)\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+)\b"
 )
-_URI_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s:/?#\"'<>]*):([^\s/?#\"'<>]*)@")
+_KNOWN_URI_SCHEMES: tuple[str, ...] = (
+    "bolt+ssc",
+    "bolt+s",
+    "bolt",
+    "neo4j+ssc",
+    "neo4j+s",
+    "neo4j",
+    "memgraph+ssc",
+    "memgraph+s",
+    "memgraph",
+    "postgresql+ssc",
+    "postgresql+s",
+    "postgresql",
+    "postgres+ssc",
+    "postgres+s",
+    "postgres",
+    "age+ssc",
+    "age+s",
+    "age",
+    "falkordbs",
+    "falkordb",
+    "falkor",
+    "rediss",
+    "redis",
+    "valkeys",
+    "valkey",
+    "duckdb",
+    "relatedb",
+    "relate",
+    "mock",
+    "https",
+    "http",
+    "wss",
+    "ws",
+)
+_URI_USERINFO_RE = re.compile(
+    r"(?<![A-Za-z0-9_.+-])("
+    + "|".join(re.escape(scheme) for scheme in _KNOWN_URI_SCHEMES)
+    + r")://([^\s:/?#\"'<>@]*):([^\s/?#\"'<>]*)@",
+    re.IGNORECASE,
+)
 
 
 def _redact_uri_credentials(text: str) -> str:
-    """Redacts URI userinfo passwords (`scheme://user:***@`) in error text."""
-    return _URI_USERINFO_RE.sub(r"\1\2:***@", text)
+    """Redacts URI userinfo passwords (`scheme://user:***@`) for known URI schemes."""
+    return _URI_USERINFO_RE.sub(r"\1://\2:***@", text)
 
 
 def _redact_exception(exc: BaseException) -> BaseException:
@@ -393,6 +498,7 @@ def wrap_driver_error(
 
 
 __all__ = [
+    "CONFORMANCE_CODES",
     "DIAGNOSTIC_CODES",
     "ERROR_CODES",
     "FieldConstraintError",

@@ -8,6 +8,7 @@ use thiserror::Error;
 /// Every variant is registered 1:1 in `spec/diagnostics/registry.toml` and
 /// verified in CI by `just diagnostics-check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
 pub enum ErrorCode {
@@ -183,12 +184,12 @@ pub enum ErrorCode {
     ///
     /// - **Cause (`engine`):** The server sent a truncated or malformed wire frame, triggering
     ///   Voyager's allocation-bomb guard.
-    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Engines:** Neo4j, Memgraph.
     /// - **Fix:** Verify server health, protocol compatibility, and network integrity; do not
     ///   bypass frame-size limits.
     ///
     /// ```text
-    /// Inspect server logs for truncated Bolt, RESP, or PostgreSQL wire frames.
+    /// Inspect server logs for truncated Bolt wire frames.
     /// ```
     ClaimedSizeExceedsBuffer,
     /// A spatial `Point` is missing required coordinate components.
@@ -207,7 +208,7 @@ pub enum ErrorCode {
     ///
     /// - **Cause (`transient`):** The target host/port was unreachable, refused the connection, or
     ///   failed DNS resolution.
-    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL, Redis, Valkey.
     /// - **Fix:** Verify the database is running, the URI host and port are correct, and network
     ///   rules permit the connection.
     ///
@@ -219,7 +220,7 @@ pub enum ErrorCode {
     ///
     /// - **Cause (`user`):** The username, password, bearer token, or auth realm was invalid or
     ///   lacked login privileges.
-    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL, Redis, Valkey.
     /// - **Fix:** Verify the credentials in the URI or environment variables and confirm the
     ///   account is enabled on the database.
     ///
@@ -231,7 +232,7 @@ pub enum ErrorCode {
     ///
     /// - **Cause (`transient`):** All pooled connections are currently in use by active queries,
     ///   transactions, or unclosed result streams.
-    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL, Redis, Valkey.
     /// - **Fix:** Close active streams and transactions promptly, or increase `pool_size` /
     ///   acquire timeout.
     ///
@@ -243,7 +244,7 @@ pub enum ErrorCode {
     ///
     /// - **Cause (`transient`):** The server did not respond within the configured connect, read,
     ///   or query timeout.
-    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL, Redis, Valkey.
     /// - **Fix:** Check database load and query execution plans, or raise the configured timeout
     ///   for long-running queries.
     ///
@@ -255,7 +256,7 @@ pub enum ErrorCode {
     ///
     /// - **Cause (`engine`):** The database returned an unexpected wire message or incompatible
     ///   protocol version (Bolt, PostgreSQL, or RESP).
-    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL, Redis, Valkey.
     /// - **Fix:** Confirm the URI scheme matches the server protocol and that the server version
     ///   is supported.
     ///
@@ -265,9 +266,10 @@ pub enum ErrorCode {
     ProtocolError,
     /// TLS negotiation or certificate verification failed.
     ///
-    /// - **Cause (`transient`):** The server does not support TLS on that port, presented an
-    ///   untrusted or expired certificate, or had a hostname mismatch.
-    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Cause (`user`):** The server does not support TLS on that port, the local CA/client
+    ///   certificate configuration is invalid, the server presented an untrusted/expired
+    ///   certificate, or the scheme (`+s` vs `+ssc`) does not match the server configuration.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL, Redis, Valkey.
     /// - **Fix:** Use a matching scheme (`+s` for CA-verified TLS, `+ssc` for self-signed
     ///   certificates, or plain scheme for local non-TLS) and configure trusted CA certificates.
     ///
@@ -279,7 +281,7 @@ pub enum ErrorCode {
     ///
     /// - **Cause (`transient`):** The client closed the session/pool or the server terminated the
     ///   TCP connection mid-operation.
-    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL, Redis, Valkey.
     /// - **Fix:** Ensure operations do not run after closing the client, and retry transient
     ///   server-side disconnects.
     ///
@@ -359,18 +361,29 @@ pub enum ErrorCode {
     /// Review skipped constraints or schema validation diagnostics.
     /// ```
     SchemaError,
-    /// An underlying operating system or network I/O error occurred.
+    /// An underlying operating system or network socket I/O error occurred.
     ///
-    /// - **Cause (`transient`):** Reading from or writing to a socket or file failed at the OS
-    ///   level.
+    /// - **Cause (`transient`):** Reading from or writing to a network socket or stream failed at
+    ///   the OS level.
     /// - **Engines:** All.
-    /// - **Fix:** Check file paths and permissions for local files or network connectivity for
-    ///   remote database hosts.
+    /// - **Fix:** Check network connectivity, server health, and stream state before retrying.
     ///
     /// ```text
-    /// Verify file permissions and network socket reachability.
+    /// Retry transient socket or stream I/O errors after verifying host reachability.
     /// ```
     IoError,
+    /// A local input file path does not exist or cannot be read.
+    ///
+    /// - **Cause (`user`):** The specified file path is missing, points to a directory, or lacks
+    ///   read permissions.
+    /// - **Engines:** All.
+    /// - **Fix:** Verify the file path exists, is a readable regular file, or pass `-` to read
+    ///   from stdin.
+    ///
+    /// ```text
+    /// voyager compile spec.json --dialect cypher
+    /// ```
+    InvalidPath,
     /// An unexpected internal runtime error occurred in Voyager OGM.
     ///
     /// - **Cause (`voyager`):** An internal invariant or runtime component failed outside normal
@@ -385,6 +398,50 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Every registered [`ErrorCode`] variant in declaration order.
+    pub const ALL: &'static [ErrorCode] = &[
+        Self::UnsupportedDialect,
+        Self::UnsupportedFeature,
+        Self::UnknownNodeLabel,
+        Self::UnknownRelationshipType,
+        Self::PropertyTypeMismatch,
+        Self::UndeclaredProperty,
+        Self::IncompatibleEndpoints,
+        Self::UnsupportedTopologyVersion,
+        Self::InvalidClause,
+        Self::InvalidSpec,
+        Self::InvalidNodeHandle,
+        Self::MissingField,
+        Self::AstInvariantViolation,
+        Self::EmissionError,
+        Self::ClaimedSizeExceedsBuffer,
+        Self::MissingCoordinates,
+        Self::ConnectionFailed,
+        Self::AuthenticationFailed,
+        Self::PoolExhausted,
+        Self::Timeout,
+        Self::ProtocolError,
+        Self::TlsError,
+        Self::Closed,
+        Self::InvalidUri,
+        Self::MissingCredentials,
+        Self::ExecutionError,
+        Self::ArrowError,
+        Self::TransactionError,
+        Self::SchemaError,
+        Self::IoError,
+        Self::InvalidPath,
+        Self::InternalError,
+    ];
+
+    /// Parses a symbolic `SCREAMING_SNAKE_CASE` diagnostic code into an [`ErrorCode`].
+    pub fn from_str_code(code: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|variant| variant.as_str() == code)
+    }
+
     /// Returns the static screaming-snake-case representation of this error code.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -418,6 +475,7 @@ impl ErrorCode {
             Self::TransactionError => "TRANSACTION_ERROR",
             Self::SchemaError => "SCHEMA_ERROR",
             Self::IoError => "IO_ERROR",
+            Self::InvalidPath => "INVALID_PATH",
             Self::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -450,6 +508,7 @@ impl ErrorCode {
                 | Self::InvalidUri
                 | Self::MissingCredentials
                 | Self::SchemaError
+                | Self::InvalidPath
         )
     }
 
@@ -475,7 +534,6 @@ impl ErrorCode {
             Self::ConnectionFailed
             | Self::PoolExhausted
             | Self::Timeout
-            | Self::TlsError
             | Self::Closed
             | Self::IoError => "transient",
             Self::UnknownNodeLabel
@@ -489,10 +547,12 @@ impl ErrorCode {
             | Self::MissingField
             | Self::MissingCoordinates
             | Self::AuthenticationFailed
+            | Self::TlsError
             | Self::InvalidUri
             | Self::MissingCredentials
             | Self::TransactionError
-            | Self::SchemaError => "user",
+            | Self::SchemaError
+            | Self::InvalidPath => "user",
         }
     }
 }

@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from voyager_ogm.errors import VoyagerError, format_diagnostic
 from voyager_ogm.expressions import (
     Expression,
     FunctionExpr,
@@ -201,14 +202,28 @@ class Point(Expression):
             elif x is not None:
                 res_x = float(x)
             else:
-                raise ValueError("Geographic WGS-84 Point requires 'longitude' or 'x'")
+                raise VoyagerError(
+                    format_diagnostic(
+                        "MISSING_COORDINATES",
+                        "Geographic WGS-84 Point requires 'longitude' or 'x'",
+                        fix="Provide both longitude and latitude (or x and y) when creating a Point",
+                    ),
+                    code="MISSING_COORDINATES",
+                )
 
             if latitude is not None:
                 res_y = float(latitude)
             elif y is not None:
                 res_y = float(y)
             else:
-                raise ValueError("Geographic WGS-84 Point requires 'latitude' or 'y'")
+                raise VoyagerError(
+                    format_diagnostic(
+                        "MISSING_COORDINATES",
+                        "Geographic WGS-84 Point requires 'latitude' or 'y'",
+                        fix="Provide both longitude and latitude (or x and y) when creating a Point",
+                    ),
+                    code="MISSING_COORDINATES",
+                )
 
             if is_3d_point:
                 if height is not None:
@@ -234,14 +249,28 @@ class Point(Expression):
             elif longitude is not None:
                 res_x = float(longitude)
             else:
-                raise ValueError("Cartesian Point requires 'x'")
+                raise VoyagerError(
+                    format_diagnostic(
+                        "MISSING_COORDINATES",
+                        "Cartesian Point requires 'x'",
+                        fix="Provide both x and y as finite numbers when creating a Cartesian Point",
+                    ),
+                    code="MISSING_COORDINATES",
+                )
 
             if y is not None:
                 res_y = float(y)
             elif latitude is not None:
                 res_y = float(latitude)
             else:
-                raise ValueError("Cartesian Point requires 'y'")
+                raise VoyagerError(
+                    format_diagnostic(
+                        "MISSING_COORDINATES",
+                        "Cartesian Point requires 'y'",
+                        fix="Provide both x and y as finite numbers when creating a Cartesian Point",
+                    ),
+                    code="MISSING_COORDINATES",
+                )
 
             if is_3d_point:
                 if z is not None:

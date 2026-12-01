@@ -152,3 +152,33 @@ def test_duckdb_polars_non_union_columns_do_not_warn(duckdb_session: Session) ->
         frame = duckdb_session.execute_to_polars("SELECT 1 AS n, 'x' AS s")
 
     assert frame.to_dicts() == [{"n": 1, "s": "x"}]
+
+
+@pytest.mark.asyncio
+async def test_async_duckdb_polars_union_warning_points_at_caller() -> None:
+    """AsyncSession.execute_to_polars() emits DUCKDB_UNION_POLARS_FALLBACK at the user frame."""
+    from voyager_ogm import AsyncSession
+    from voyager_ogm.bridge import AsyncDuckDbBridge
+
+    duckdb = pytest.importorskip("duckdb")
+    con = duckdb.connect(":memory:")
+    async_session = AsyncSession(bridge=AsyncDuckDbBridge(con), dialect="duck_pgq")
+    statement = "SELECT union_value(num := 2)::UNION(num INT, str VARCHAR) AS u"
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            frame = await async_session.execute_to_polars(statement)
+        assert len(caught) == 1
+        assert caught[0].filename == __file__
+        assert frame["u"].to_list() == [{"num": 2, "str": None, "tag": "num"}]
+
+        async with async_session.transaction() as tx:
+            with warnings.catch_warnings(record=True) as tx_caught:
+                warnings.simplefilter("always")
+                tx_frame = await tx.execute_to_polars(statement)
+        assert len(tx_caught) == 1
+        assert tx_caught[0].filename == __file__
+        assert tx_frame["u"].to_list() == [{"num": 2, "str": None, "tag": "num"}]
+    finally:
+        await async_session.close()
+        con.close()

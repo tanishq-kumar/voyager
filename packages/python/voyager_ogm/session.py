@@ -13,7 +13,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, NoReturn, Self, TypedDict, TypeVar
 from urllib.parse import parse_qs, urlsplit
 
 from voyager_ogm.bridge import (
@@ -32,7 +32,14 @@ from voyager_ogm.bridge import (
 )
 from voyager_ogm.config import get_config
 from voyager_ogm.entities import serialize_records_for_arrow
-from voyager_ogm.errors import VoyagerQueryWarning, VoyagerTxWarning, emit_warning
+from voyager_ogm.errors import (
+    VoyagerError,
+    VoyagerQueryWarning,
+    VoyagerTxWarning,
+    _redact_uri_credentials,
+    emit_warning,
+    wrap_driver_error,
+)
 from voyager_ogm.expressions import ParamExpr
 from voyager_ogm.ingestion import (
     BulkIngestionPlan,
@@ -766,6 +773,46 @@ def _is_pool_exhausted(exc: Exception) -> bool:
     return "pool exhausted" in str(exc).lower()
 
 
+def _classify_fallback_bridge_error(exc: Exception) -> str:
+    """Maps a Python bridge driver exception onto a registered diagnostic code."""
+    exc_types = {cls.__name__ for cls in type(exc).__mro__}
+    msg = str(exc).lower()
+    if (
+        exc_types & {"AuthError", "AuthenticationError"}
+        or "authentication failed" in msg
+        or "unauthorized" in msg
+        or "wrongpass" in msg
+    ):
+        return "AUTHENTICATION_FAILED"
+    if "PoolTimeout" in exc_types or "pool exhausted" in msg:
+        return "POOL_EXHAUSTED"
+    if isinstance(exc, TimeoutError) or "Timeout" in exc_types or "timed out" in msg:
+        return "TIMEOUT"
+    if "SSLError" in exc_types or ("tls" in msg and ("handshake" in msg or "certificate" in msg)):
+        return "TLS_ERROR"
+    if (
+        isinstance(exc, ConnectionError)
+        or exc_types & {"ServiceUnavailable", "ConnectionError"}
+        or any(
+            marker in msg
+            for marker in (
+                "connection refused",
+                "could not connect",
+                "couldn't connect",
+                "failed to establish connection",
+                "connection failed",
+                "server closed the connection",
+                "name or service not known",
+            )
+        )
+        or ("OperationalError" in exc_types and not _is_query_semantic_error(exc))
+    ):
+        return "CONNECTION_FAILED"
+    if "TransactionError" in exc_types:
+        return "TRANSACTION_ERROR"
+    return "EXECUTION_ERROR"
+
+
 class _SessionBase:
     """Shared query preparation, identity mapping, and plan compilation base class.
 
@@ -1095,17 +1142,47 @@ class _SessionBase:
         was_closed = self._circuit_router.state == "closed"
         is_transient = not _is_query_semantic_error(exc)
         self._circuit_router.record_failure(is_transient)
+        redacted_msg = _redact_uri_credentials(str(exc))
         if was_closed:
             logger.warning(
                 "Native backend execution failed: %s. Falling back to bridge backend.",
-                exc,
-                exc_info=True,
+                redacted_msg,
             )
         else:
             logger.debug(
                 "Native re-enablement probe failed: %s. Remaining on bridge backend.",
-                exc,
+                redacted_msg,
             )
+
+    def _fallback_engine_name(self, bridge: Any) -> str | None:
+        """Resolves the canonical registry engine name for a fallback bridge."""
+        cls_name = type(bridge).__name__
+        dialect = (self._dialect or "").lower()
+        if cls_name in ("Neo4jBoltBridge", "AsyncNeo4jBoltBridge"):
+            return "memgraph" if dialect == "memgraph" else "neo4j"
+        if cls_name in ("PostgresBridge", "AsyncPostgresBridge"):
+            return "age" if dialect in ("age", "apache_age", "postgres_age") else "postgres"
+        if cls_name in ("FalkorDBBridge", "AsyncFalkorDBBridge"):
+            return "falkordb"
+        if cls_name in ("DuckDbBridge", "AsyncDuckDbBridge"):
+            return "duckdb"
+        if cls_name in ("RelateBridge", "AsyncRelateBridge"):
+            return "relate"
+        return None
+
+    def _wrap_fallback_bridge_error(self, bridge: Any, exc: Exception) -> NoReturn:
+        """Wraps a fallback bridge driver exception in a coded `VoyagerError`."""
+        if isinstance(exc, VoyagerError) or not (
+            self._native_client is not None and self._requested_backend == "auto"
+        ):
+            raise exc
+        err = wrap_driver_error(
+            exc,
+            code=_classify_fallback_bridge_error(exc),
+            engine=self._fallback_engine_name(bridge),
+            backend="bridge",
+        )
+        raise err from err.__cause__
 
     @property
     def active_stream_count(self) -> int:
@@ -1873,7 +1950,11 @@ class Session(_SessionBase):
                     ) from e
                 self._record_native_failure(e)
 
-        raw_records = self._require_bridge("Session.execute() fallback").execute(stmt, params)
+        bridge = self._require_bridge("Session.execute() fallback")
+        try:
+            raw_records = bridge.execute(stmt, params)
+        except Exception as bridge_exc:
+            self._wrap_fallback_bridge_error(bridge, bridge_exc)
         return ExecutionResult(
             records=raw_records,
             statement=stmt,
@@ -1934,9 +2015,11 @@ class Session(_SessionBase):
                     ) from e
                 self._record_native_failure(e)
 
-        return self._require_bridge("Session.execute_to_polars() fallback").execute_to_polars(
-            stmt, params
-        )
+        bridge = self._require_bridge("Session.execute_to_polars() fallback")
+        try:
+            return bridge.execute_to_polars(stmt, params)
+        except Exception as bridge_exc:
+            self._wrap_fallback_bridge_error(bridge, bridge_exc)
 
     def execute_to_arrow(
         self,
@@ -1994,7 +2077,10 @@ class Session(_SessionBase):
         bridge = self._require_bridge("Session.execute_to_arrow() fallback")
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
         if callable(arrow_execute):
-            return arrow_execute(stmt, params)
+            try:
+                return arrow_execute(stmt, params)
+            except Exception as bridge_exc:
+                self._wrap_fallback_bridge_error(bridge, bridge_exc)
         res = self.execute(query_or_statement, parameters)
         return res.to_arrow()
 
@@ -2080,7 +2166,10 @@ class Session(_SessionBase):
                 return stream
 
         bridge = self._require_bridge("Session.stream() fallback")
-        source = open_bridge_stream(bridge, stmt, params, fetch_size)
+        try:
+            source = open_bridge_stream(bridge, stmt, params, fetch_size)
+        except Exception as bridge_exc:
+            self._wrap_fallback_bridge_error(bridge, bridge_exc)
         stream = ResultStream(
             source,
             statement=stmt,
@@ -2199,7 +2288,11 @@ class Session(_SessionBase):
                     ) from e
                 self._record_native_failure(e)
 
-        return self._require_bridge("Session.run_bulk() fallback").execute_bulk(plan)
+        bridge = self._require_bridge("Session.run_bulk() fallback")
+        try:
+            return bridge.execute_bulk(plan)
+        except Exception as bridge_exc:
+            self._wrap_fallback_bridge_error(bridge, bridge_exc)
 
     def ingest_parquet(
         self,
@@ -2909,9 +3002,11 @@ class AsyncSession(_SessionBase):
                     ) from e
                 self._record_native_failure(e)
 
-        raw_records = await self._require_bridge("AsyncSession.execute() fallback").execute(
-            stmt, params
-        )
+        bridge = self._require_bridge("AsyncSession.execute() fallback")
+        try:
+            raw_records = await bridge.execute(stmt, params)
+        except Exception as bridge_exc:
+            self._wrap_fallback_bridge_error(bridge, bridge_exc)
         return ExecutionResult(
             records=raw_records,
             statement=stmt,
@@ -2972,9 +3067,11 @@ class AsyncSession(_SessionBase):
                     ) from e
                 self._record_native_failure(e)
 
-        return await self._require_bridge(
-            "AsyncSession.execute_to_polars() fallback"
-        ).execute_to_polars(stmt, params)
+        bridge = self._require_bridge("AsyncSession.execute_to_polars() fallback")
+        try:
+            return await bridge.execute_to_polars(stmt, params)
+        except Exception as bridge_exc:
+            self._wrap_fallback_bridge_error(bridge, bridge_exc)
 
     async def execute_to_arrow(
         self,
@@ -3032,7 +3129,10 @@ class AsyncSession(_SessionBase):
         bridge = self._require_bridge("AsyncSession.execute_to_arrow() fallback")
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
         if callable(arrow_execute):
-            return await arrow_execute(stmt, params)
+            try:
+                return await arrow_execute(stmt, params)
+            except Exception as bridge_exc:
+                self._wrap_fallback_bridge_error(bridge, bridge_exc)
         res = await self.execute(query_or_statement, parameters)
         return res.to_arrow()
 
@@ -3105,7 +3205,10 @@ class AsyncSession(_SessionBase):
                     return native_stream
 
             bridge = self._require_bridge("AsyncSession.stream() fallback")
-            return await open_async_bridge_stream(bridge, stmt, params, fetch_size)
+            try:
+                return await open_async_bridge_stream(bridge, stmt, params, fetch_size)
+            except Exception as bridge_exc:
+                self._wrap_fallback_bridge_error(bridge, bridge_exc)
 
         return AsyncResultStream(
             opener,
@@ -3231,7 +3334,11 @@ class AsyncSession(_SessionBase):
                     ) from e
                 self._record_native_failure(e)
 
-        return await self._require_bridge("AsyncSession.run_bulk() fallback").execute_bulk(plan)
+        bridge = self._require_bridge("AsyncSession.run_bulk() fallback")
+        try:
+            return await bridge.execute_bulk(plan)
+        except Exception as bridge_exc:
+            self._wrap_fallback_bridge_error(bridge, bridge_exc)
 
     async def ingest_parquet(
         self,

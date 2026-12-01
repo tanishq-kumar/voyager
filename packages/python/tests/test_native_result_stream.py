@@ -606,8 +606,14 @@ def test_in_transaction_stream_fail_fast_commit_rollback_and_cancel() -> None:
         s = tx.stream_sync("ROWS 25", fetch_size=10)
         assert tx.has_open_stream is True
 
-        with pytest.raises(RuntimeError, match="active stream"):
+        with pytest.raises(RuntimeError, match="active stream") as tx_exc:
             tx.execute_sync("RETURN 1")
+        from voyager_ogm import VoyagerError
+
+        assert isinstance(tx_exc.value, VoyagerError)
+        assert tx_exc.value.code == "TRANSACTION_ERROR"
+        assert tx_exc.value.cause_kind == "user"
+        assert tx_exc.value.context.get("backend") == "native"
         with pytest.raises(RuntimeError, match="active stream"):
             tx.execute_arrow_sync("RETURN 1")
         with pytest.raises(RuntimeError, match="active stream"):

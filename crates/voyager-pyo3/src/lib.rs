@@ -111,14 +111,30 @@ fn native_code_for_net_error(
         .map(str::to_string)
 }
 
+/// Cause classifications for Python-defined diagnostic error codes (`rust = false` in `registry.toml`).
+const PYTHON_ONLY_CAUSE_KINDS: &[(&str, &str)] = &[
+    ("SCHEMA_VALIDATION_ERROR", "user"),
+    ("FIELD_CONSTRAINT_ERROR", "user"),
+    ("DUCKDB_MULTISTATEMENT_PARAMS", "engine"),
+];
+
 fn make_voyager_err_with_context(
     code: voyager_ogm::ErrorCode,
     msg: impl Into<String>,
     native_code: Option<&str>,
     backend: Option<&str>,
 ) -> PyErr {
+    let msg_str = msg.into();
     Python::attach(|py| {
-        let py_err = VoyagerError::new_err(msg.into());
+        let py_err = if code == voyager_ogm::ErrorCode::TransactionError {
+            py.import("voyager_ogm._voyager_rs")
+                .and_then(|m| m.getattr("VoyagerTransactionError"))
+                .and_then(|cls| cls.call1((msg_str.as_str(),)))
+                .map(PyErr::from_value)
+                .unwrap_or_else(|_| VoyagerError::new_err(msg_str.clone()))
+        } else {
+            VoyagerError::new_err(msg_str.clone())
+        };
         let val = py_err.value(py);
         let _ = val.setattr("code", code.as_str());
         let _ = val.setattr("severity", "error");
@@ -2983,7 +2999,9 @@ impl PyQueryBuilder {
             }
             "duckpgq" | "duck_pgq" => {
                 let name = graph_name.unwrap_or_else(|| "graph_table".into());
-                let mut emitter = SqlPgqEmitter::new(name).for_duckpgq();
+                let mut emitter = SqlPgqEmitter::new(name)
+                    .for_duckpgq()
+                    .with_dialect_name(dialect.to_lowercase());
                 emitter
                     .visit_query(&arena, root)
                     .map_err(|e| PyValueError::new_err(e.to_string()))?
@@ -3005,9 +3023,7 @@ impl PyQueryBuilder {
             other => {
                 return Err(make_voyager_err(
                     voyager_ogm::ErrorCode::UnsupportedDialect,
-                    format!(
-                        "Unsupported query dialect: '{other}'. Choose from 'cypher', 'sql_pgq', 'iso_gql', or 'apache_age'."
-                    ),
+                    voyager_ogm::unsupported_query_dialect_message(other),
                 ));
             }
         };
@@ -4435,15 +4451,10 @@ impl PyNativeClient {
 }
 
 fn net_err_to_py(err: voyager_drivers::NetError) -> PyErr {
-    match err {
-        voyager_drivers::NetError::TransactionError(_) => PyRuntimeError::new_err(err.to_string()),
-        other => {
-            let code = other.code();
-            let native_code = native_code_for_net_error(&other, None);
-            let msg = other.to_string();
-            make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
-        }
-    }
+    let code = err.code();
+    let native_code = native_code_for_net_error(&err, None);
+    let msg = err.to_string();
+    make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
 }
 
 type NativeTransactionHandle =
@@ -8159,8 +8170,16 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // `skipped` is initialized to an empty list on every instance; schema helpers replace it with the
     // statements skipped on Neo4j Community. The class-level default also covers errors raised from Rust,
     // which bypass this Python __init__.
+    let cause_kinds = PyDict::new(m.py());
+    for code in voyager_ogm::ErrorCode::ALL {
+        cause_kinds.set_item(code.as_str(), code.cause_kind())?;
+    }
+    for (code, kind) in PYTHON_ONLY_CAUSE_KINDS {
+        cause_kinds.set_item(*code, *kind)?;
+    }
+    m.add("_VOYAGER_CAUSE_KINDS", cause_kinds)?;
     m.py().run(
-        c"def _init(self, message='', *args, code=None, context=None, docs_url=None, path=None, skipped=None, **kwargs):\n    super(VoyagerError, self).__init__(message, *args, **kwargs)\n    self.code = code\n    self.severity = 'error'\n    self.context = dict(context) if context is not None else {}\n    self.docs_url = docs_url\n    self.path = path\n    self.skipped = list(skipped) if skipped is not None else []\nVoyagerError.__init__ = _init\nVoyagerError.code = None\nVoyagerError.severity = 'error'\nVoyagerError.context = {}\nVoyagerError.docs_url = None\nVoyagerError.path = None\nVoyagerError.skipped = []\n",
+        c"import types as _types\n_cause_kind_map = _types.MappingProxyType(dict(_VOYAGER_CAUSE_KINDS))\ndel _VOYAGER_CAUSE_KINDS\ndel _types\ndef _init(self, message='', *args, code=None, context=None, docs_url=None, path=None, skipped=None, **kwargs):\n    super(VoyagerError, self).__init__(message, *args, **kwargs)\n    self.code = code\n    self.severity = 'error'\n    self.context = dict(context) if context is not None else {}\n    self.docs_url = docs_url\n    self.path = path\n    self.skipped = list(skipped) if skipped is not None else []\ndef _cause_kind(self, _map=_cause_kind_map):\n    if isinstance(self.code, str):\n        return _map.get(self.code)\n    return None\ndel _cause_kind_map\nVoyagerError.__init__ = _init\nVoyagerError.code = None\nVoyagerError.severity = 'error'\nVoyagerError.context = {}\nVoyagerError.docs_url = None\nVoyagerError.path = None\nVoyagerError.skipped = []\nVoyagerError.cause_kind = property(_cause_kind)\nclass VoyagerTransactionError(VoyagerError, RuntimeError):\n    pass\n",
         Some(&m.dict()),
         None,
     )?;

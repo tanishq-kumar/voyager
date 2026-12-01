@@ -192,6 +192,9 @@ enum Dialect {
     /// openCypher (Neo4j, Memgraph, FalkorDB)
     #[value(name = "cypher")]
     Cypher,
+    /// FalkorDB Cypher (Redis / RESP)
+    #[value(name = "falkordb")]
+    FalkorDb,
     /// Apache AGE (PostgreSQL extension)
     #[value(name = "age")]
     Age,
@@ -210,10 +213,11 @@ impl Dialect {
     fn api_name(self) -> &'static str {
         match self {
             Self::Cypher => "cypher",
+            Self::FalkorDb => "falkordb",
             Self::Age => "age",
             Self::IsoGql => "iso_gql",
             Self::SqlPgq => "sql_pgq",
-            Self::DuckPgq => "duckpgq",
+            Self::DuckPgq => "duck_pgq",
         }
     }
 }
@@ -229,11 +233,41 @@ enum OutputFormat {
 }
 
 #[derive(Debug)]
-struct Failure {
+struct FailureInner {
     code: u8,
     error_code: voyager_ogm::ErrorCode,
     message: String,
+    text_message: Option<String>,
     context: Map<String, Value>,
+}
+
+#[derive(Debug)]
+struct Failure(Box<FailureInner>);
+
+impl std::ops::Deref for Failure {
+    type Target = FailureInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Failure {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+fn strip_spec_error_prefix<'a>(message: &'a str, path: Option<&str>) -> &'a str {
+    if let Some(pointer) = path.filter(|pointer| !pointer.is_empty()) {
+        let prefix = format!("Invalid query spec at '{pointer}': ");
+        if let Some(rest) = message.strip_prefix(&prefix) {
+            return rest;
+        }
+    } else if let Some(rest) = message.strip_prefix("Invalid query spec at the document root: ") {
+        return rest;
+    }
+    message
 }
 
 impl Failure {
@@ -244,22 +278,32 @@ impl Failure {
             EXIT_UNSUPPORTED => voyager_ogm::ErrorCode::UnsupportedFeature,
             _ => voyager_ogm::ErrorCode::ConnectionFailed,
         };
-        Self {
+        Self(Box::new(FailureInner {
             code,
             error_code,
             message: message.into(),
+            text_message: None,
             context: Map::new(),
-        }
+        }))
     }
 
     fn with_error_code(mut self, error_code: voyager_ogm::ErrorCode) -> Self {
-        self.error_code = error_code;
+        self.0.error_code = error_code;
+        self
+    }
+
+    fn with_text_message(mut self, text_message: impl Into<String>) -> Self {
+        self.0.text_message = Some(text_message.into());
         self
     }
 
     fn with_context(mut self, key: impl Into<String>, value: Value) -> Self {
-        self.context.insert(key.into(), value);
+        self.0.context.insert(key.into(), value);
         self
+    }
+
+    fn text(&self) -> &str {
+        self.text_message.as_deref().unwrap_or(&self.message)
     }
 
     fn to_json_value(&self) -> Value {
@@ -284,11 +328,10 @@ impl Failure {
             .path()
             .filter(|pointer| !pointer.is_empty())
             .unwrap_or("<root>");
-        let mut failure = Self::new(
-            EXIT_INVALID_SPEC,
-            format!("{path}: {} ({})", error.message(), error.code()),
-        )
-        .with_error_code(error.code());
+        let detail = strip_spec_error_prefix(error.message(), error.path());
+        let mut failure = Self::new(EXIT_INVALID_SPEC, format!("{path}: {detail}"))
+            .with_text_message(format!("{path}: {detail} ({})", error.code()))
+            .with_error_code(error.code());
         if let Some(pointer) = error.path().filter(|pointer| !pointer.is_empty()) {
             failure = failure.with_context("path", Value::String(pointer.to_string()));
         }
@@ -301,9 +344,11 @@ impl Failure {
     ) -> Self {
         let mut failure = Self::invalid(error);
         if missing_version_and_envelope {
-            failure.message.push_str(
-                "\nhint: pass a bare Query Spec with \"spec_version\": 1, or a spec vector envelope {\"spec\": {\"spec_version\": 1, ...}}",
-            );
+            let hint = "\nhint: pass a bare Query Spec with \"spec_version\": 1, or a spec vector envelope {\"spec\": {\"spec_version\": 1, ...}}";
+            failure.message.push_str(hint);
+            if let Some(text) = failure.text_message.as_mut() {
+                text.push_str(hint);
+            }
         }
         failure
     }
@@ -339,7 +384,7 @@ pub(crate) async fn main() -> ExitCode {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
         Err(failure) => {
             match output_format {
-                OutputFormat::Text => eprintln!("{}", failure.message),
+                OutputFormat::Text => eprintln!("{}", failure.text()),
                 OutputFormat::Json => eprintln!("{}", render_json(&failure.to_json_value())),
             }
             ExitCode::from(failure.code)
@@ -467,10 +512,8 @@ fn validate_spec_value(spec: &Value, missing_version_and_envelope: bool) -> Resu
     let builder = build_query(spec)
         .map_err(|error| Failure::invalid_with_hint(&error, missing_version_and_envelope))?;
     builder.try_build().map_err(|error| {
-        Failure::new(
-            EXIT_INVALID_SPEC,
-            format!("<root>: {error} ({})", error.code()),
-        )
+        Failure::new(EXIT_INVALID_SPEC, format!("<root>: {error}"))
+            .with_text_message(format!("<root>: {error} ({})", error.code()))
     })?;
     Ok(())
 }
@@ -478,10 +521,11 @@ fn validate_spec_value(spec: &Value, missing_version_and_envelope: bool) -> Resu
 fn vector_dialect_api_name(key: &str) -> Result<&'static str, Failure> {
     match key {
         "cypher" => Ok("cypher"),
+        "falkordb" => Ok("falkordb"),
         "age" => Ok("age"),
         "iso_gql" => Ok("iso_gql"),
         "sql_pgq" => Ok("sql_pgq"),
-        "duck_pgq" => Ok("duckpgq"),
+        "duck_pgq" => Ok("duck_pgq"),
         other => Err(Failure::invalid_message(format!(
             "<root>: unknown dialect '{other}' in vector 'expected' (INVALID_SPEC)"
         ))),
@@ -818,7 +862,10 @@ fn print_build_facts() {
             "not built (enable the `tls` Cargo feature)"
         }
     );
-    println!("supported dialects: cypher, age, iso_gql, sql_pgq, duck_pgq");
+    println!(
+        "supported dialects: {}",
+        voyager_ogm::SUPPORTED_QUERY_DIALECTS.join(", ")
+    );
     println!(
         "query spec: v{} revision {}",
         voyager_ogm::spec::SPEC_VERSION,
@@ -1123,13 +1170,17 @@ fn format_latency(latency: Duration) -> String {
 fn read_input(input: &str) -> Result<String, Failure> {
     if input == "-" {
         let mut text = String::new();
-        io::stdin()
-            .read_to_string(&mut text)
-            .map_err(|error| Failure::io(format!("error: cannot read stdin: {error}")))?;
+        io::stdin().read_to_string(&mut text).map_err(|error| {
+            Failure::io(format!("cannot read stdin: {error}"))
+                .with_text_message(format!("error: cannot read stdin: {error}"))
+        })?;
         Ok(text)
     } else {
-        fs::read_to_string(input)
-            .map_err(|error| Failure::io(format!("error: cannot read '{input}': {error}")))
+        fs::read_to_string(input).map_err(|error| {
+            Failure::io(format!("cannot read '{input}': {error}"))
+                .with_text_message(format!("error: cannot read '{input}': {error}"))
+                .with_error_code(voyager_ogm::ErrorCode::InvalidPath)
+        })
     }
 }
 
@@ -1142,7 +1193,8 @@ struct ParsedSpecInput {
 
 fn parse_spec_input(text: &str) -> Result<ParsedSpecInput, Failure> {
     let value: Value = serde_json::from_str(text).map_err(|error| {
-        Failure::invalid_message(format!("<root>: invalid JSON: {error} (INVALID_SPEC)"))
+        Failure::invalid_message(format!("<root>: invalid JSON: {error}"))
+            .with_text_message(format!("<root>: invalid JSON: {error} (INVALID_SPEC)"))
     })?;
     if let Value::Object(map) = &value {
         if map.contains_key("spec_version") {
