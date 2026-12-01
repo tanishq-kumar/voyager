@@ -3084,7 +3084,7 @@ impl PyQueryBuilder {
             .inner
             .clone()
             .try_build()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
         let topology = GraphTopology::from_arena(&arena, Some(root));
         topology_to_py_dict(&topology, py)
     }
@@ -3100,7 +3100,7 @@ impl PyQueryBuilder {
             .inner
             .clone()
             .try_build()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
         let topology = GraphTopology::from_arena(&arena, Some(root));
         let reg = match registry {
             Some(r) => r.registry(),

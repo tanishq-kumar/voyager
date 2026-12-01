@@ -2319,6 +2319,29 @@ class TestDriverErrorContextWrapping:
             ),
             (lambda: type("SSLError", (Exception,), {})("tls handshake failed"), "TLS_ERROR"),
             (
+                lambda: __import__("ssl").SSLError("TLS handshake failed"),
+                "TLS_ERROR",
+            ),
+            (
+                lambda: __import__("psycopg", fromlist=["OperationalError"]).OperationalError(
+                    "SSL error: certificate verify failed (unable to get local issuer certificate)"
+                ),
+                "TLS_ERROR",
+            ),
+            (
+                lambda: __import__("psycopg", fromlist=["OperationalError"]).OperationalError(
+                    "SSL SYSCALL error: EOF detected"
+                ),
+                "TLS_ERROR",
+            ),
+            (lambda: RuntimeError("certificate verify failed"), "TLS_ERROR"),
+            (
+                lambda: __import__("psycopg", fromlist=["OperationalError"]).OperationalError(
+                    'connection to server at "db.internal", port 5432 failed: SSL error: tlsv1 alert'
+                ),
+                "TLS_ERROR",
+            ),
+            (
                 lambda: __import__(
                     "psycopg.errors", fromlist=["DeadlockDetected"]
                 ).DeadlockDetected("deadlock detected"),
@@ -2437,6 +2460,11 @@ class TestDriverErrorContextWrapping:
             "pg-query-canceled",
             "pg-connection-timeout",
             "ssl-error-class",
+            "stdlib-ssl-error",
+            "pg-op-ssl-error-cert",
+            "pg-op-ssl-syscall",
+            "runtime-cert-verify-failed",
+            "pg-op-connect-ssl-error",
             "pg-deadlock-detected",
             "pg-serialization-failure",
             "pg-in-failed-tx",
@@ -2992,3 +3020,222 @@ class TestDriverErrorContextWrapping:
                 raise AssertionError(f"Unknown surface {surface}")
         assert getattr(exc_info.value, "code", None) == "UNSUPPORTED_DIALECT"
         assert getattr(exc_info.value, "context", None) == {"reason": expected_reason}
+
+    def test_pool_exhausted_enrichment_sync_and_async_redacts_and_codes(self) -> None:
+        import asyncio
+        import traceback
+        from unittest import mock
+
+        from voyager_ogm import AsyncSession, Session, VoyagerError
+
+        uri_secret = "S3cr3tUriPoolPw!"
+        dsn_secret = "S3cr3tDsnPoolPw!"
+
+        def _make_errors() -> list[tuple[str, Exception]]:
+            return [
+                (
+                    uri_secret,
+                    VoyagerError(
+                        f"pool exhausted for bolt://alice:{uri_secret}@db.internal:7687/neo4j",
+                        code="POOL_EXHAUSTED",
+                    ),
+                ),
+                (
+                    dsn_secret,
+                    RuntimeError(
+                        f"pool exhausted: host=db.internal port=5432 dbname=prod user=alice password={dsn_secret}"
+                    ),
+                ),
+            ]
+
+        for secret, raw_exc in _make_errors():
+            fake_native = mock.MagicMock()
+            fake_native.execute_sync.side_effect = raw_exc
+            fake_native.stream_sync.side_effect = raw_exc
+            sess = Session("mock://")
+            sess._native_client = fake_native
+            sess._requested_backend = "auto"
+            sess._begin_stream()
+            try:
+                for op in ("execute", "stream"):
+                    with pytest.raises(VoyagerError) as exc_info:
+                        if op == "execute":
+                            sess.execute("RETURN 1")
+                        else:
+                            sess.stream("RETURN 1")
+                    err = exc_info.value
+                    assert isinstance(err, ValueError)
+                    assert err.code == "POOL_EXHAUSTED"
+                    assert err.cause_kind == "transient"
+                    assert "1 active stream(s) open on this session" in str(err)
+                    assert (
+                        "close open streams with a context manager or increase pool max_size"
+                        in str(err)
+                    )
+                    assert err.__context__ is None
+                    assert err.__cause__ is not None
+                    tb_text = "".join(traceback.format_exception(err))
+                    assert secret not in str(err)
+                    assert secret not in str(err.__cause__)
+                    assert secret not in tb_text
+            finally:
+                sess.close()
+
+        async def _check_async() -> None:
+            for secret, raw_exc in _make_errors():
+                fake_native = mock.MagicMock()
+                fake_native.execute = mock.AsyncMock(side_effect=raw_exc)
+                fake_native.stream = mock.AsyncMock(side_effect=raw_exc)
+                asess = AsyncSession("mock://")
+                asess._native_client = fake_native
+                asess._requested_backend = "auto"
+                asess._begin_stream()
+                try:
+                    with pytest.raises(VoyagerError) as exec_exc:
+                        await asess.execute("RETURN 1")
+                    err = exec_exc.value
+                    assert isinstance(err, ValueError)
+                    assert err.code == "POOL_EXHAUSTED"
+                    assert err.cause_kind == "transient"
+                    assert "1 active stream(s) open on this session" in str(err)
+                    assert err.__context__ is None
+                    assert err.__cause__ is not None
+                    tb_text = "".join(traceback.format_exception(err))
+                    assert secret not in str(err)
+                    assert secret not in str(err.__cause__)
+                    assert secret not in tb_text
+
+                    with pytest.raises(VoyagerError) as stream_exc:
+                        async with asess.stream("RETURN 1"):
+                            pass
+                    s_err = stream_exc.value
+                    assert isinstance(s_err, ValueError)
+                    assert s_err.code == "POOL_EXHAUSTED"
+                    assert s_err.cause_kind == "transient"
+                    assert s_err.__context__ is None
+                    assert s_err.__cause__ is not None
+                    assert secret not in str(s_err)
+                    assert secret not in str(s_err.__cause__)
+                    assert secret not in "".join(traceback.format_exception(s_err))
+                finally:
+                    await asess.close()
+
+        asyncio.run(_check_async())
+
+    def test_record_native_failure_redacts_uri_and_dsn_logs(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import logging
+
+        from voyager_ogm import Session, VoyagerError
+
+        uri_secret = "S3cr3tLogUriPw!"
+        dsn_secret = "S3cr3tLogDsnPw!"
+        sess = Session("mock://")
+        try:
+            with caplog.at_level(logging.DEBUG, logger="voyager_ogm.session"):
+                sess._record_native_failure(
+                    VoyagerError(
+                        f"connect failed: bolt://alice:{uri_secret}@db.internal:7687/neo4j",
+                        code="CONNECTION_FAILED",
+                    )
+                )
+                sess._record_native_failure(
+                    RuntimeError(
+                        f"probe failed: host=db.internal port=5432 dbname=prod user=alice password={dsn_secret}"
+                    )
+                )
+            assert len(caplog.records) >= 2
+            assert any(r.levelno == logging.WARNING for r in caplog.records)
+            assert any(r.levelno == logging.DEBUG for r in caplog.records)
+            assert uri_secret not in caplog.text
+            assert dsn_secret not in caplog.text
+            for record in caplog.records:
+                msg = record.getMessage()
+                assert uri_secret not in msg
+                assert dsn_secret not in msg
+        finally:
+            sess.close()
+
+    def test_native_fallback_unavailable_redacts_non_voyager_dsn(self) -> None:
+        import traceback
+
+        import psycopg
+        from voyager_ogm import Session
+
+        dsn_secret = "S3cr3tUnavailableDsnPw!"
+
+        class _LeakyPgNative:
+            def execute_sync(self, stmt: str, params: dict[str, object] | None = None) -> object:
+                raise psycopg.OperationalError(
+                    f"connection failed: host=db.internal port=5432 dbname=prod user=alice password={dsn_secret}"
+                )
+
+            def close(self) -> None:
+                return None
+
+        sess = Session("mock://")
+        sess._is_explicit_mock = False
+        sess._native_client = _LeakyPgNative()
+        try:
+            with pytest.raises(RuntimeError) as exc_info:
+                sess.execute("RETURN 1")
+            err = exc_info.value
+            assert err.__context__ is None
+            assert err.__cause__ is not None
+            tb_text = "".join(traceback.format_exception(err))
+            assert dsn_secret not in str(err)
+            assert dsn_secret not in str(err.__cause__)
+            assert dsn_secret not in tb_text
+        finally:
+            sess.close()
+
+    def test_fallback_classifier_handles_raising_str_and_ssl_dsn_redaction(self) -> None:
+        import traceback
+
+        import psycopg
+        from voyager_ogm.errors import wrap_driver_error
+        from voyager_ogm.session import _classify_fallback_bridge_error
+
+        class _RaisingStrError(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("boom in __str__")
+
+        assert _classify_fallback_bridge_error(_RaisingStrError()) == "EXECUTION_ERROR"
+
+        class SSLError(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("boom in __str__")
+
+        assert _classify_fallback_bridge_error(SSLError()) == "TLS_ERROR"
+
+        dsn_secret = "S3cr3tSslDsnPw!"
+        ssl_exc = psycopg.OperationalError(
+            f"SSL error: certificate verify failed host=db.internal port=5432 user=alice password={dsn_secret}"
+        )
+        code = _classify_fallback_bridge_error(ssl_exc)
+        assert code == "TLS_ERROR"
+        wrapped = wrap_driver_error(ssl_exc, code=code, engine="postgres", backend="bridge")
+        assert wrapped.code == "TLS_ERROR"
+        assert wrapped.cause_kind == "user"
+        assert dsn_secret not in str(wrapped)
+        assert dsn_secret not in str(wrapped.__cause__)
+        assert dsn_secret not in "".join(traceback.format_exception(wrapped))
+
+    def test_query_extract_topology_and_validate_code_try_build_errors(self) -> None:
+        from voyager_ogm import Node, Query, VoyagerError
+
+        class _TopoP(Node):
+            name: str
+
+        class _TopoQ(Node):
+            age: int
+
+        bad_query = Query().match(_TopoP(alias="p")).return_(_TopoQ(alias="q").age)
+        for fn in (bad_query.extract_topology, bad_query.validate):
+            with pytest.raises(VoyagerError) as exc_info:
+                fn()
+            err = exc_info.value
+            assert isinstance(err, ValueError)
+            assert err.code == "INVALID_CLAUSE"
+            assert err.cause_kind == "user"

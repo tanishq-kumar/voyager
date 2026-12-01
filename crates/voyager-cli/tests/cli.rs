@@ -309,13 +309,23 @@ fn doctor_without_uri_reports_only_build_facts() {
 fn doctor_connection_failure_exits_three() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let port = listener.local_addr().expect("local addr").port();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let server = std::thread::spawn(move || {
+        use std::io::Read;
+
         if let Ok((mut stream, _)) = listener.accept() {
+            // Drain the 20-byte Bolt handshake before responding so Windows
+            // does not tear down the connection with a TCP RST.
+            let mut handshake = [0u8; 20];
+            let _ = stream.read_exact(&mut handshake);
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            let _ = stream.flush();
+            let _ = done_rx.recv();
         }
     });
     let uri = format!("bolt://127.0.0.1:{port}");
     let output = run(&["doctor", "--uri", &uri]);
+    let _ = done_tx.send(());
     let _ = server.join();
     assert_eq!(output.status.code(), Some(3));
     assert!(stderr(&output).contains("doctor:"), "{}", stderr(&output));

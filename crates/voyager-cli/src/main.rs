@@ -1554,16 +1554,23 @@ mod tests {
     #[cfg(feature = "bolt")]
     #[tokio::test]
     async fn doctor_probe_bolt_preserves_protocol_error_code_offline() {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind ephemeral port");
         let addr = listener.local_addr().expect("local addr");
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
+                // Drain the 20-byte Bolt handshake before responding so Windows
+                // does not tear down the connection with a TCP RST.
+                let mut handshake = [0u8; 20];
+                let _ = socket.read_exact(&mut handshake).await;
                 let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                let _ = socket.flush().await;
+                let _ = done_rx.await;
             }
         });
 
@@ -1571,6 +1578,7 @@ mod tests {
         let Err(failure) = probe_bolt(&parsed).await else {
             panic!("bad bolt handshake must fail");
         };
+        let _ = done_tx.send(());
         let _ = server.await;
         assert_eq!(failure.code, EXIT_CHECK);
         assert_ne!(

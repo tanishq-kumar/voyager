@@ -6,6 +6,7 @@ import contextvars
 import inspect
 import itertools
 import logging
+import ssl
 import threading
 import time
 import weakref
@@ -36,7 +37,6 @@ from voyager_ogm.bridges.base import _VoyagerInputValueError
 from voyager_ogm.config import get_config
 from voyager_ogm.entities import serialize_records_for_arrow
 from voyager_ogm.errors import (
-    _CONNECTION_ERROR_CODES,
     VoyagerError,
     VoyagerQueryWarning,
     VoyagerRuntimeError,
@@ -883,7 +883,8 @@ def _classify_fallback_bridge_error(exc: Exception) -> str:
     from voyager_ogm._voyager_rs import NativeCircuitRouter
 
     exc_types = {cls.__name__ for cls in type(exc).__mro__}
-    msg = str(exc).lower()
+    raw_msg, _ = _safe_exc_str(exc)
+    msg = raw_msg.lower()
     native_code = extract_native_error_code(exc)
     sqlstate = (
         native_code.upper() if isinstance(native_code, str) and len(native_code) == 5 else None
@@ -909,7 +910,14 @@ def _classify_fallback_bridge_error(exc: Exception) -> str:
         )
     ):
         return "TIMEOUT"
-    if "SSLError" in exc_types or ("tls" in msg and ("handshake" in msg or "certificate" in msg)):
+    if (
+        isinstance(exc, ssl.SSLError)
+        or "SSLError" in exc_types
+        or "ssl error" in msg
+        or "ssl syscall" in msg
+        or "certificate verify failed" in msg
+        or (("tls" in msg or "ssl" in msg) and ("handshake" in msg or "certificate" in msg))
+    ):
         return "TLS_ERROR"
     if (
         bool(exc_types & _DEADLOCK_SERIALIZATION_CLASSES)
@@ -933,7 +941,7 @@ def _classify_fallback_bridge_error(exc: Exception) -> str:
     ):
         return "CONNECTION_FAILED"
 
-    probe_parts = [type(exc).__name__, str(exc)]
+    probe_parts = [type(exc).__name__, raw_msg]
     exc_code = getattr(exc, "code", None)
     if isinstance(exc_code, str) and exc_code:
         probe_parts.insert(0, exc_code)
@@ -1311,7 +1319,7 @@ class _SessionBase:
         was_closed = self._circuit_router.state == "closed"
         is_transient = not _is_query_semantic_error(exc)
         self._circuit_router.record_failure(is_transient)
-        redacted_msg = _safe_redacted_exc_message(exc)
+        redacted_msg = _safe_redacted_exc_message(exc, redact_dsn=True)
         if was_closed:
             logger.warning(
                 "Native backend execution failed: %s. Falling back to bridge backend.",
@@ -1327,12 +1335,11 @@ class _SessionBase:
         self, exc: Exception, *, operation: str = "execution"
     ) -> RuntimeError:
         """Builds a redacted ``RuntimeError`` when native execution fails without a real driver."""
-        redact_dsn = getattr(exc, "code", None) in _CONNECTION_ERROR_CODES
         err = RuntimeError(
-            f"Native backend {operation} failed: {_safe_redacted_exc_message(exc, redact_dsn=redact_dsn)}. "
+            f"Native backend {operation} failed: {_safe_redacted_exc_message(exc, redact_dsn=True)}. "
             "No official database driver available for fallback."
         )
-        cause_exc = _redact_exception(exc, redact_dsn=redact_dsn)
+        cause_exc = _redact_exception(exc, redact_dsn=True)
         err.__cause__ = cause_exc
         if cause_exc is not exc:
             err.__suppress_context__ = True
@@ -1514,22 +1521,57 @@ class _SessionBase:
             if self._active_stream_count > 0:
                 self._active_stream_count -= 1
 
-    def _enrich_pool_exhausted(self, exc: Exception) -> ValueError | None:
+    def _enrich_pool_exhausted(self, exc: Exception) -> VoyagerError | None:
         """Explains a pool-exhaustion error caused by this session's own open streams.
 
         Local pool starvation by open user streams is not a server outage: the
         returned error tells the caller how to recover and must be re-raised
-        without recording a circuit-router failure or falling back to a bridge.
+        outside the ``except`` block without recording a circuit-router failure
+        or falling back to a bridge.
         """
         if not _is_pool_exhausted(exc):
             return None
         count = self.active_stream_count
         if count <= 0:
             return None
-        return ValueError(
-            f"{_safe_redacted_exc_message(exc)} ({count} active stream(s) open on this session; "
-            "close open streams with a context manager or increase pool max_size)"
+        ctx: dict[str, Any] = {"backend": "native"}
+        engine = self._engine_name_for_uri()
+        if engine is not None:
+            ctx["engine"] = engine
+        native_code = extract_native_error_code(exc)
+        if native_code is not None:
+            ctx["native_code"] = native_code
+        err = VoyagerError(
+            f"{_safe_redacted_exc_message(exc, redact_dsn=True)} ({count} active stream(s) open on this session; "
+            "close open streams with a context manager or increase pool max_size)",
+            code="POOL_EXHAUSTED",
+            context=ctx,
         )
+        cause_exc = _redact_exception(exc, redact_dsn=True)
+        err.__cause__ = cause_exc
+        if cause_exc is not exc:
+            err.__suppress_context__ = True
+        return err
+
+    def _handle_native_exception(
+        self, exc: Exception, *, operation: str = "execution"
+    ) -> tuple[VoyagerError | RuntimeError | None, bool]:
+        """Handles a native execution error, returning ``(deferred_err, should_reraise)``.
+
+        Callers must re-raise inside the active ``except`` block when
+        ``should_reraise`` is ``True``, and raise ``deferred_err`` from
+        ``deferred_err.__cause__`` *outside* the ``except`` block so the raw
+        unredacted exception is never attached to ``__context__``.
+        """
+        pool_exhausted = self._enrich_pool_exhausted(exc)
+        if pool_exhausted is not None:
+            return pool_exhausted, False
+        if self._requested_backend == "native" or _is_query_semantic_error(exc):
+            return None, True
+        if isinstance(self._bridge, (MockBridge, AsyncMockBridge)) and not self._is_explicit_mock:
+            return self._build_native_fallback_unavailable_error(exc, operation=operation), False
+        self._record_native_failure(exc)
+        return None, False
 
     @property
     def native_client(self) -> Any:
@@ -2244,26 +2286,17 @@ class Session(_SessionBase):
         )
 
         if should_try_native:
-            unavailable_err: RuntimeError | None = None
+            deferred_err: VoyagerError | RuntimeError | None = None
             try:
                 native_res = self._native_client.execute_sync(stmt, params)
                 self._record_native_success()
                 return self._native_execution_result(native_res, stmt, q_obj)
             except Exception as e:
-                pool_exhausted = self._enrich_pool_exhausted(e)
-                if pool_exhausted is not None:
-                    raise pool_exhausted from e
-                if self._requested_backend == "native" or _is_query_semantic_error(e):
+                deferred_err, should_reraise = self._handle_native_exception(e)
+                if should_reraise:
                     raise
-                if (
-                    isinstance(self._bridge, (MockBridge, AsyncMockBridge))
-                    and not self._is_explicit_mock
-                ):
-                    unavailable_err = self._build_native_fallback_unavailable_error(e)
-                else:
-                    self._record_native_failure(e)
-            if unavailable_err is not None:
-                raise unavailable_err from unavailable_err.__cause__
+            if deferred_err is not None:
+                raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.execute() fallback")
         raw_records = self._call_wrapped_fallback(bridge, lambda: bridge.execute(stmt, params))
@@ -2304,7 +2337,7 @@ class Session(_SessionBase):
         )
 
         if should_try_native:
-            unavailable_err = None
+            deferred_err: VoyagerError | RuntimeError | None = None
             try:
                 arrow_execute = getattr(self._native_client, "execute_arrow_sync", None)
                 if callable(arrow_execute):
@@ -2314,20 +2347,11 @@ class Session(_SessionBase):
                 self._record_native_success()
                 return _stream_to_polars(native_res.stream)
             except Exception as e:
-                pool_exhausted = self._enrich_pool_exhausted(e)
-                if pool_exhausted is not None:
-                    raise pool_exhausted from e
-                if self._requested_backend == "native" or _is_query_semantic_error(e):
+                deferred_err, should_reraise = self._handle_native_exception(e)
+                if should_reraise:
                     raise
-                if (
-                    isinstance(self._bridge, (MockBridge, AsyncMockBridge))
-                    and not self._is_explicit_mock
-                ):
-                    unavailable_err = self._build_native_fallback_unavailable_error(e)
-                else:
-                    self._record_native_failure(e)
-            if unavailable_err is not None:
-                raise unavailable_err from unavailable_err.__cause__
+            if deferred_err is not None:
+                raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.execute_to_polars() fallback")
         return self._call_wrapped_fallback(bridge, lambda: bridge.execute_to_polars(stmt, params))
@@ -2362,7 +2386,7 @@ class Session(_SessionBase):
         )
 
         if should_try_native:
-            unavailable_err = None
+            deferred_err = None
             try:
                 arrow_execute = getattr(self._native_client, "execute_arrow_sync", None)
                 if callable(arrow_execute):
@@ -2372,20 +2396,11 @@ class Session(_SessionBase):
                 self._record_native_success()
                 return _stream_to_arrow(native_res.stream)
             except Exception as e:
-                pool_exhausted = self._enrich_pool_exhausted(e)
-                if pool_exhausted is not None:
-                    raise pool_exhausted from e
-                if self._requested_backend == "native" or _is_query_semantic_error(e):
+                deferred_err, should_reraise = self._handle_native_exception(e)
+                if should_reraise:
                     raise
-                if (
-                    isinstance(self._bridge, (MockBridge, AsyncMockBridge))
-                    and not self._is_explicit_mock
-                ):
-                    unavailable_err = self._build_native_fallback_unavailable_error(e)
-                else:
-                    self._record_native_failure(e)
-            if unavailable_err is not None:
-                raise unavailable_err from unavailable_err.__cause__
+            if deferred_err is not None:
+                raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.execute_to_arrow() fallback")
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
@@ -2446,24 +2461,13 @@ class Session(_SessionBase):
         )
 
         if should_try_native:
-            unavailable_err = None
+            deferred_err = None
             try:
                 native_stream = self._native_client.stream_sync(stmt, params, fetch_size)
             except Exception as e:
-                pool_exhausted = self._enrich_pool_exhausted(e)
-                if pool_exhausted is not None:
-                    raise pool_exhausted from e
-                if self._requested_backend == "native" or _is_query_semantic_error(e):
+                deferred_err, should_reraise = self._handle_native_exception(e, operation="stream")
+                if should_reraise:
                     raise
-                if (
-                    isinstance(self._bridge, (MockBridge, AsyncMockBridge))
-                    and not self._is_explicit_mock
-                ):
-                    unavailable_err = self._build_native_fallback_unavailable_error(
-                        e, operation="stream"
-                    )
-                else:
-                    self._record_native_failure(e)
             else:
                 self._record_native_success()
                 stream = ResultStream(
@@ -2476,8 +2480,8 @@ class Session(_SessionBase):
                 )
                 self._begin_stream()
                 return stream
-            if unavailable_err is not None:
-                raise unavailable_err from unavailable_err.__cause__
+            if deferred_err is not None:
+                raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.stream() fallback")
         source = self._call_wrapped_fallback(
@@ -2564,7 +2568,7 @@ class Session(_SessionBase):
         )
 
         if should_try_native:
-            unavailable_err = None
+            deferred_err = None
             try:
                 start_time = time.perf_counter()
                 total_batches = 0
@@ -2588,22 +2592,13 @@ class Session(_SessionBase):
                     statement=statement,
                 )
             except Exception as e:
-                pool_exhausted = self._enrich_pool_exhausted(e)
-                if pool_exhausted is not None:
-                    raise pool_exhausted from e
-                if self._requested_backend == "native" or _is_query_semantic_error(e):
+                deferred_err, should_reraise = self._handle_native_exception(
+                    e, operation="bulk execution"
+                )
+                if should_reraise:
                     raise
-                if (
-                    isinstance(self._bridge, (MockBridge, AsyncMockBridge))
-                    and not self._is_explicit_mock
-                ):
-                    unavailable_err = self._build_native_fallback_unavailable_error(
-                        e, operation="bulk execution"
-                    )
-                else:
-                    self._record_native_failure(e)
-            if unavailable_err is not None:
-                raise unavailable_err from unavailable_err.__cause__
+            if deferred_err is not None:
+                raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.run_bulk() fallback")
         return self._call_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
@@ -3297,26 +3292,17 @@ class AsyncSession(_SessionBase):
         )
 
         if should_try_native:
-            unavailable_err: RuntimeError | None = None
+            deferred_err: VoyagerError | RuntimeError | None = None
             try:
                 native_res = await self._native_client.execute(stmt, params)
                 self._record_native_success()
                 return self._native_execution_result(native_res, stmt, q_obj)
             except Exception as e:
-                pool_exhausted = self._enrich_pool_exhausted(e)
-                if pool_exhausted is not None:
-                    raise pool_exhausted from e
-                if self._requested_backend == "native" or _is_query_semantic_error(e):
+                deferred_err, should_reraise = self._handle_native_exception(e)
+                if should_reraise:
                     raise
-                if (
-                    isinstance(self._bridge, (MockBridge, AsyncMockBridge))
-                    and not self._is_explicit_mock
-                ):
-                    unavailable_err = self._build_native_fallback_unavailable_error(e)
-                else:
-                    self._record_native_failure(e)
-            if unavailable_err is not None:
-                raise unavailable_err from unavailable_err.__cause__
+            if deferred_err is not None:
+                raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("AsyncSession.execute() fallback")
         raw_records = await self._acall_wrapped_fallback(
@@ -3364,7 +3350,7 @@ class AsyncSession(_SessionBase):
                 )
 
                 if should_try_native:
-                    unavailable_err: RuntimeError | None = None
+                    deferred_err: VoyagerError | RuntimeError | None = None
                     try:
                         arrow_execute = getattr(self._native_client, "execute_arrow", None)
                         if callable(arrow_execute):
@@ -3374,20 +3360,11 @@ class AsyncSession(_SessionBase):
                         self._record_native_success()
                         return _stream_to_polars(native_res.stream)
                     except Exception as e:
-                        pool_exhausted = self._enrich_pool_exhausted(e)
-                        if pool_exhausted is not None:
-                            raise pool_exhausted from e
-                        if self._requested_backend == "native" or _is_query_semantic_error(e):
+                        deferred_err, should_reraise = self._handle_native_exception(e)
+                        if should_reraise:
                             raise
-                        if (
-                            isinstance(self._bridge, (MockBridge, AsyncMockBridge))
-                            and not self._is_explicit_mock
-                        ):
-                            unavailable_err = self._build_native_fallback_unavailable_error(e)
-                        else:
-                            self._record_native_failure(e)
-                    if unavailable_err is not None:
-                        raise unavailable_err from unavailable_err.__cause__
+                    if deferred_err is not None:
+                        raise deferred_err from deferred_err.__cause__
 
                 bridge = self._require_bridge("AsyncSession.execute_to_polars() fallback")
                 return await self._acall_wrapped_fallback(
@@ -3426,7 +3403,7 @@ class AsyncSession(_SessionBase):
         )
 
         if should_try_native:
-            unavailable_err = None
+            deferred_err = None
             try:
                 arrow_execute = getattr(self._native_client, "execute_arrow", None)
                 if callable(arrow_execute):
@@ -3436,20 +3413,11 @@ class AsyncSession(_SessionBase):
                 self._record_native_success()
                 return _stream_to_arrow(native_res.stream)
             except Exception as e:
-                pool_exhausted = self._enrich_pool_exhausted(e)
-                if pool_exhausted is not None:
-                    raise pool_exhausted from e
-                if self._requested_backend == "native" or _is_query_semantic_error(e):
+                deferred_err, should_reraise = self._handle_native_exception(e)
+                if should_reraise:
                     raise
-                if (
-                    isinstance(self._bridge, (MockBridge, AsyncMockBridge))
-                    and not self._is_explicit_mock
-                ):
-                    unavailable_err = self._build_native_fallback_unavailable_error(e)
-                else:
-                    self._record_native_failure(e)
-            if unavailable_err is not None:
-                raise unavailable_err from unavailable_err.__cause__
+            if deferred_err is not None:
+                raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("AsyncSession.execute_to_arrow() fallback")
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
@@ -3505,29 +3473,20 @@ class AsyncSession(_SessionBase):
                 and self._circuit_router.should_route_native()
             )
             if should_try_native:
-                unavailable_err: RuntimeError | None = None
+                deferred_err: VoyagerError | RuntimeError | None = None
                 try:
                     native_stream = await self._native_client.stream(stmt, params, fetch_size)
                 except Exception as e:
-                    pool_exhausted = self._enrich_pool_exhausted(e)
-                    if pool_exhausted is not None:
-                        raise pool_exhausted from e
-                    if self._requested_backend == "native" or _is_query_semantic_error(e):
+                    deferred_err, should_reraise = self._handle_native_exception(
+                        e, operation="stream"
+                    )
+                    if should_reraise:
                         raise
-                    if (
-                        isinstance(self._bridge, (MockBridge, AsyncMockBridge))
-                        and not self._is_explicit_mock
-                    ):
-                        unavailable_err = self._build_native_fallback_unavailable_error(
-                            e, operation="stream"
-                        )
-                    else:
-                        self._record_native_failure(e)
                 else:
                     self._record_native_success()
                     return native_stream
-                if unavailable_err is not None:
-                    raise unavailable_err from unavailable_err.__cause__
+                if deferred_err is not None:
+                    raise deferred_err from deferred_err.__cause__
 
             bridge = self._require_bridge("AsyncSession.stream() fallback")
             return await self._acall_wrapped_fallback(
@@ -3621,7 +3580,7 @@ class AsyncSession(_SessionBase):
         )
 
         if should_try_native:
-            unavailable_err = None
+            deferred_err = None
             try:
                 start_time = time.perf_counter()
                 total_batches = 0
@@ -3645,22 +3604,13 @@ class AsyncSession(_SessionBase):
                     statement=statement,
                 )
             except Exception as e:
-                pool_exhausted = self._enrich_pool_exhausted(e)
-                if pool_exhausted is not None:
-                    raise pool_exhausted from e
-                if self._requested_backend == "native" or _is_query_semantic_error(e):
+                deferred_err, should_reraise = self._handle_native_exception(
+                    e, operation="bulk execution"
+                )
+                if should_reraise:
                     raise
-                if (
-                    isinstance(self._bridge, (MockBridge, AsyncMockBridge))
-                    and not self._is_explicit_mock
-                ):
-                    unavailable_err = self._build_native_fallback_unavailable_error(
-                        e, operation="bulk execution"
-                    )
-                else:
-                    self._record_native_failure(e)
-            if unavailable_err is not None:
-                raise unavailable_err from unavailable_err.__cause__
+            if deferred_err is not None:
+                raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("AsyncSession.run_bulk() fallback")
         return await self._acall_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
