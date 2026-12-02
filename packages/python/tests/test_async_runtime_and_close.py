@@ -286,3 +286,75 @@ async def test_native_client_close_async_is_awaitable_on_real_extension() -> Non
         assert ticks >= 1
     finally:
         _stop_stub_server(proc)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork() is Unix-only")
+def test_inherited_native_handles_fail_fast_after_fork_with_timeout() -> None:
+    """Inherited NativeClient, NativeTransaction, and NativeResultStream fail with FORKED_PROCESS_HANDLE instead of hanging."""
+    from test_native_result_stream import _BoltStreamStub
+
+    stub = _BoltStreamStub()
+    try:
+        script = f"""
+import os, signal, sys, time
+from voyager_ogm import NativeClient, Session, VoyagerError
+
+client = NativeClient("{stub.uri}", min_idle=1, max_size=4)
+assert client.execute_sync("RETURN 1 AS n", {{}}).to_dicts() == [{{"n": 1}}]
+tx = client.begin_transaction_sync()
+stream = client.stream_sync("ROWS 10", {{}}, fetch_size=5)
+session = Session("{stub.uri}", dialect="cypher", backend="native")
+assert session.execute("RETURN 1 AS n").all() == [{{"n": 1}}]
+
+pid = os.fork()
+if pid == 0:
+    try:
+        for label, fn in [
+            ("client", lambda: client.execute_sync("RETURN 1 AS n", {{}})),
+            ("tx", lambda: tx.execute_sync("RETURN 1 AS n", {{}})),
+            ("stream", lambda: stream.next_chunk_sync()),
+            ("session", lambda: session.execute("RETURN 1 AS n")),
+        ]:
+            try:
+                fn()
+            except VoyagerError as exc:
+                assert exc.code == "FORKED_PROCESS_HANDLE", (label, exc.code)
+            else:
+                raise AssertionError(f"{{label}} unexpectedly succeeded after fork")
+        # Close calls on inherited handles must be safe non-blocking no-ops in the child.
+        stream.close_sync()
+        session.close()
+        client.close()
+        os._exit(0)
+    except BaseException as exc:
+        print(f"child failed: {{exc!r}}", file=sys.stderr, flush=True)
+        os._exit(1)
+
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    wpid, status = os.waitpid(pid, os.WNOHANG)
+    if wpid != 0:
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+        break
+    time.sleep(0.02)
+else:
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    raise AssertionError("child process hung using inherited native handles after os.fork()")
+
+# Parent handles remain usable after child exits.
+assert client.execute_sync("RETURN 1 AS n", {{}}).to_dicts() == [{{"n": 1}}]
+tx.rollback_sync()
+stream.close_sync()
+session.close()
+client.close()
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert completed.returncode == 0, completed.stderr
+    finally:
+        stub.close()

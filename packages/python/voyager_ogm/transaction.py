@@ -168,9 +168,21 @@ class Transaction:
             NotImplementedError: If the selected backend has no transaction support.
         """
         with self._lock:
+            if self._begun or self._released:
+                raise _transaction_error(
+                    "Transaction has already been begun"
+                    if self._begun
+                    else "Transaction cannot be reused after completion",
+                    backend=self._route,
+                )
             _check_no_active_transaction(self._session)
             route = _select_route(self._session)
             bridge = getattr(self._session, "_bridge", None)
+            is_single_bridge = (
+                route == "bridge"
+                and callable(getattr(self._session, "_is_single_connection_bridge", None))
+                and self._session._is_single_connection_bridge(bridge)
+            )
             if route == "native":
                 begin = getattr(self._session._native_client, "begin_transaction_sync", None)
                 if not callable(begin):
@@ -180,7 +192,18 @@ class Transaction:
                 begin = getattr(bridge, "begin_transaction", None)
                 if not callable(begin):
                     raise _begin_error(self._session, route, bridge)
-                self._driver_tx = begin()
+                if is_single_bridge:
+                    with self._session._bridge_tx_lock:
+                        owner = self._session._bridge_tx_owner
+                        if owner is not None and not getattr(owner, "_released", False):
+                            raise _transaction_error(
+                                "Session bridge connection is currently held by an active transaction in another thread or task",
+                                backend="bridge",
+                            )
+                        self._driver_tx = begin()
+                        self._session._bridge_tx_owner = self
+                else:
+                    self._driver_tx = begin()
 
             self._route = route
             if getattr(self._session, "identity_map_enabled", False):
@@ -316,9 +339,17 @@ class Transaction:
             dialect=self._session.dialect,
             as_format=as_format,
             on_release=self._session._end_stream,
-            on_error=(self._session._record_native_failure if self.backend == "native" else None),
+            on_error=(
+                self._session._record_native_failure
+                if self.backend == "native"
+                and getattr(self._session, "_requested_backend", "auto") == "auto"
+                else None
+            ),
         )
         self._session._begin_stream()
+        track = getattr(self._session, "_track_stream", None)
+        if callable(track):
+            track(stream_obj)
         return stream_obj
 
     def _execute_sync(self, statement: str, parameters: dict[str, Any] | None) -> Any:
@@ -389,6 +420,11 @@ class Transaction:
         self._released = True
         if getattr(self._session, "_active_transaction", None) is self:
             self._session._active_transaction = None
+        bridge_lock = getattr(self._session, "_bridge_tx_lock", None)
+        if bridge_lock is not None:
+            with bridge_lock:
+                if getattr(self._session, "_bridge_tx_owner", None) is self:
+                    self._session._bridge_tx_owner = None
 
     def _commit_driver(self) -> None:
         """Commits on the selected backend's synchronous API."""
@@ -459,7 +495,7 @@ class Transaction:
     def rollback_to_savepoint(self, name: str) -> None:
         """Rolls the database and unit of work back to a named savepoint."""
         with self._lock:
-            self._ensure_can_execute()
+            self._ensure_can_rollback()
             if not self.supports_savepoints:
                 raise _savepoint_error(self._driver_tx)
             if self.backend == "native":
@@ -565,6 +601,17 @@ class AsyncTransaction:
             session: AsyncSession that will own and route statements.
         """
         _check_no_active_transaction(session)
+        try:
+            creator_task = asyncio.current_task()
+        except RuntimeError:
+            creator_task = None
+        self._creator_task_key = id(creator_task) if creator_task is not None else 0
+        has_creator = getattr(session, "_has_creator_tx", None)
+        if callable(has_creator) and has_creator(self._creator_task_key):
+            raise _transaction_error(
+                "A session transaction is already active; nested transactions are not supported",
+                backend=None,
+            )
         self._session = session
         self._driver_tx: Any = None
         self._route: str | None = None
@@ -579,8 +626,30 @@ class AsyncTransaction:
         Returns:
             This transaction.
         """
+        get_lock = getattr(self._session, "_get_async_begin_lock", None)
+        session_lock = get_lock() if callable(get_lock) else None
+        if session_lock is not None:
+            async with session_lock:
+                return await self._begin_locked()
+        return await self._begin_locked()
+
+    async def _begin_locked(self) -> AsyncTransaction:
+        """Performs the check-and-begin transition under the session's async begin lock."""
         async with self._lock:
+            if self._begun or self._released:
+                raise _transaction_error(
+                    "Transaction has already been begun"
+                    if self._begun
+                    else "Transaction cannot be reused after completion",
+                    backend=self._route,
+                )
             _check_no_active_transaction(self._session)
+            has_creator = getattr(self._session, "_has_creator_tx", None)
+            if callable(has_creator) and has_creator(self._creator_task_key):
+                raise _transaction_error(
+                    "A session transaction is already active; nested transactions are not supported",
+                    backend=None,
+                )
             route = _select_route(self._session)
             bridge = getattr(self._session, "_bridge", None)
             if route == "native":
@@ -592,11 +661,37 @@ class AsyncTransaction:
                 if not callable(begin):
                     raise _begin_error(self._session, route, bridge)
 
-            self._driver_tx = await begin()
+            is_single_bridge = (
+                route == "bridge"
+                and callable(getattr(self._session, "_is_single_connection_bridge", None))
+                and self._session._is_single_connection_bridge(bridge)
+            )
+            if is_single_bridge:
+                with self._session._bridge_tx_lock:
+                    owner = self._session._bridge_tx_owner
+                    if owner is not None and not getattr(owner, "_released", False):
+                        raise _transaction_error(
+                            "Session bridge connection is currently held by an active transaction in another thread or task",
+                            backend="bridge",
+                        )
+                    self._session._bridge_tx_owner = self
+                try:
+                    self._driver_tx = await begin()
+                except BaseException:
+                    with self._session._bridge_tx_lock:
+                        if self._session._bridge_tx_owner is self:
+                            self._session._bridge_tx_owner = None
+                    raise
+            else:
+                self._driver_tx = await begin()
+
             self._route = route
             if getattr(self._session, "identity_map_enabled", False):
                 self._unit_of_work = UnitOfWork(session=self._session)
             self._session._active_transaction = self
+            set_creator = getattr(self._session, "_set_creator_tx", None)
+            if callable(set_creator):
+                set_creator(self._creator_task_key, self)
             self._begun = True
             self._released = False
             return self
@@ -724,15 +819,24 @@ class AsyncTransaction:
                 return await result
             return result
 
-        return AsyncResultStream(
+        stream_obj = AsyncResultStream(
             opener,
             statement=statement,
             dialect=self._session.dialect,
             as_format=as_format,
             on_open=self._session._begin_stream,
             on_release=self._session._end_stream,
-            on_error=(self._session._record_native_failure if self.backend == "native" else None),
+            on_error=(
+                self._session._record_native_failure
+                if self.backend == "native"
+                and getattr(self._session, "_requested_backend", "auto") == "auto"
+                else None
+            ),
         )
+        track = getattr(self._session, "_track_stream", None)
+        if callable(track):
+            track(stream_obj)
+        return stream_obj
 
     async def _execute(self, statement: str, parameters: dict[str, Any] | None) -> Any:
         """Executes a statement through the selected backend transaction."""
@@ -816,6 +920,14 @@ class AsyncTransaction:
         self._released = True
         if getattr(self._session, "_active_transaction", None) is self:
             self._session._active_transaction = None
+        release_creator = getattr(self._session, "_release_creator_tx", None)
+        if callable(release_creator):
+            release_creator(self._creator_task_key, self)
+        bridge_lock = getattr(self._session, "_bridge_tx_lock", None)
+        if bridge_lock is not None:
+            with bridge_lock:
+                if getattr(self._session, "_bridge_tx_owner", None) is self:
+                    self._session._bridge_tx_owner = None
 
     async def commit(self) -> None:
         """Commits the database transaction and the paired unit of work."""
@@ -873,7 +985,7 @@ class AsyncTransaction:
     async def rollback_to_savepoint(self, name: str) -> None:
         """Rolls the database and unit of work back to a named savepoint."""
         async with self._lock:
-            self._ensure_can_execute()
+            self._ensure_can_rollback()
             if not self.supports_savepoints:
                 raise _savepoint_error(self._driver_tx)
             await self._driver_tx.rollback_to_savepoint(name)

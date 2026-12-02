@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import inspect
 import itertools
@@ -21,11 +22,13 @@ from voyager_ogm.bridge import (
     AsyncDatabaseBridge,
     AsyncDuckDbBridge,
     AsyncMockBridge,
+    AsyncNeo4jBoltBridge,
     AsyncRelateBridge,
     BulkExecutionResult,
     DatabaseBridge,
     DuckDbBridge,
     MockBridge,
+    Neo4jBoltBridge,
     RelateBridge,
     _infer_record_columns,
     _strip_uri_namespace_prefix,
@@ -46,6 +49,7 @@ from voyager_ogm.errors import (
     _redact_exception,
     _redact_uri_credentials,
     _safe_exc_str,
+    _transaction_error,
     capture_caller_location,
     emit_warning,
     extract_native_error_code,
@@ -786,17 +790,70 @@ def _safe_redacted_exc_message(exc: BaseException, *, redact_dsn: bool = False) 
     return _redact_uri_credentials(raw)
 
 
+_NON_TRANSPORT_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "UNSUPPORTED_DIALECT",
+        "UNSUPPORTED_FEATURE",
+        "UNKNOWN_NODE_LABEL",
+        "UNKNOWN_RELATIONSHIP_TYPE",
+        "PROPERTY_TYPE_MISMATCH",
+        "INCOMPATIBLE_ENDPOINTS",
+        "UNSUPPORTED_TOPOLOGY_VERSION",
+        "INVALID_CLAUSE",
+        "INVALID_SPEC",
+        "INVALID_NODE_HANDLE",
+        "MISSING_FIELD",
+        "AST_INVARIANT_VIOLATION",
+        "EMISSION_ERROR",
+        "CLAIMED_SIZE_EXCEEDS_BUFFER",
+        "MISSING_COORDINATES",
+        "INVALID_URI",
+        "MISSING_CREDENTIALS",
+        "EXECUTION_ERROR",
+        "ARROW_ERROR",
+        "TRANSACTION_ERROR",
+        "SCHEMA_ERROR",
+        "INVALID_PATH",
+        "INTERNAL_ERROR",
+        "SCHEMA_VALIDATION_ERROR",
+        "FIELD_CONSTRAINT_ERROR",
+        "DUCKDB_MULTISTATEMENT_PARAMS",
+        "RECURSION_DEPTH_EXCEEDED",
+        "FORKED_PROCESS_HANDLE",
+        "POOL_EXHAUSTED",
+    }
+)
+
+
 def _is_query_semantic_error(exc: Exception) -> bool:
     """Checks if the exception represents a query syntax, semantic, or constraint error.
 
     In async web servers, semantic query errors must NEVER trigger permanent backend degradation,
     as they are query-specific defects that would fail identically across all drivers.
-    Delegates directly to the native voyager-drivers error classification engine.
+    Delegates to coded Voyager diagnostics, SQLSTATE/Neo4j native codes, and voyager-drivers.
     """
     from voyager_ogm._voyager_rs import NativeCircuitRouter
 
+    if isinstance(exc, VoyagerError):
+        code = getattr(exc, "code", None)
+        if code in _NON_TRANSPORT_ERROR_CODES:
+            return True
+        if code == "PROTOCOL_ERROR":
+            ctx = getattr(exc, "context", None)
+            native_code = ctx.get("native_code") if isinstance(ctx, dict) else None
+            if isinstance(native_code, str):
+                if native_code.startswith("Neo.ClientError."):
+                    return True
+                if len(native_code) == 5 and not (
+                    native_code.startswith(("08", "53"))
+                    or native_code in ("57P01", "57P02", "57P03")
+                ):
+                    return True
+
     raw, _ = _safe_exc_str(exc)
-    return NativeCircuitRouter.is_semantic_error(raw)
+    if NativeCircuitRouter.is_semantic_error(raw):
+        return True
+    return "division by zero" in raw.lower()
 
 
 def _is_pool_exhausted(exc: Exception) -> bool:
@@ -1139,6 +1196,14 @@ class _SessionBase:
         self._tx_token: int = next(_SESSION_TX_COUNTER)
         self._active_stream_count = 0
         self._stream_count_lock = threading.Lock()
+        self._open_streams: weakref.WeakSet[Any] = weakref.WeakSet()
+        self._bridge_tx_lock = threading.Lock()
+        self._bridge_tx_owner: Any = None
+        self._async_begin_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
+        self._async_begin_locks_guard = threading.Lock()
+        self._creator_task_txs: dict[int, weakref.ref[Any]] = {}
 
         self._is_explicit_mock = (
             bridge is None
@@ -1315,10 +1380,13 @@ class _SessionBase:
             logger.info("Native execution backend recovered. Restored active backend to 'native'.")
 
     def _record_native_failure(self, exc: Exception) -> None:
-        """Records a native execution failure, logging a warning and opening the circuit breaker."""
+        """Records a native transport failure under backend='auto', logging and opening the circuit."""
+        if self._requested_backend != "auto":
+            return
+        if _is_query_semantic_error(exc) or _is_pool_exhausted(exc):
+            return
         was_closed = self._circuit_router.state == "closed"
-        is_transient = not _is_query_semantic_error(exc)
-        self._circuit_router.record_failure(is_transient)
+        self._circuit_router.record_failure(True)
         redacted_msg = _safe_redacted_exc_message(exc, redact_dsn=True)
         if was_closed:
             logger.warning(
@@ -1521,6 +1589,67 @@ class _SessionBase:
         with self._stream_count_lock:
             if self._active_stream_count > 0:
                 self._active_stream_count -= 1
+
+    def _track_stream(self, stream: Any) -> Any:
+        """Registers a weak reference to an open stream for session-close cleanup."""
+        with self._stream_count_lock:
+            self._open_streams.add(stream)
+        return stream
+
+    def _drain_open_streams_snapshot(self) -> list[Any]:
+        """Returns a snapshot of currently tracked streams."""
+        with self._stream_count_lock:
+            return list(self._open_streams)
+
+    def _get_async_begin_lock(self) -> asyncio.Lock:
+        """Returns the per-event-loop lock serializing AsyncTransaction.begin()."""
+        loop = asyncio.get_running_loop()
+        with self._async_begin_locks_guard:
+            lock = self._async_begin_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._async_begin_locks[loop] = lock
+            return lock
+
+    def _has_creator_tx(self, task_key: int) -> bool:
+        """Returns whether an active transaction created in ``task_key`` is still open."""
+        ref = self._creator_task_txs.get(task_key)
+        if ref is None:
+            return False
+        tx = ref()
+        if tx is None or getattr(tx, "_released", False):
+            self._creator_task_txs.pop(task_key, None)
+            return False
+        return True
+
+    def _set_creator_tx(self, task_key: int, tx: Any) -> None:
+        """Records an active transaction against its creator task key."""
+        self._creator_task_txs[task_key] = weakref.ref(tx)
+
+    def _release_creator_tx(self, task_key: int, tx: Any) -> None:
+        """Clears the creator-task active transaction entry when ``tx`` releases."""
+        ref = self._creator_task_txs.get(task_key)
+        if ref is None:
+            return
+        current = ref()
+        if current is None or current is tx:
+            self._creator_task_txs.pop(task_key, None)
+
+    def _is_single_connection_bridge(self, bridge: Any) -> bool:
+        """Returns whether ``bridge`` shares one underlying connection across operations."""
+        return bridge is not None and not isinstance(
+            bridge, (Neo4jBoltBridge, AsyncNeo4jBoltBridge)
+        )
+
+    def _ensure_bridge_not_in_tx(self) -> None:
+        """Rejects non-transactional bridge use from another thread/task during a single-connection tx."""
+        with self._bridge_tx_lock:
+            owner = self._bridge_tx_owner
+            if owner is not None and not getattr(owner, "_released", False):
+                raise _transaction_error(
+                    "Session bridge connection is currently held by an active transaction in another thread or task",
+                    backend="bridge",
+                )
 
     def _enrich_pool_exhausted(self, exc: Exception) -> VoyagerError | None:
         """Explains a pool-exhaustion error caused by this session's own open streams.
@@ -2300,6 +2429,7 @@ class Session(_SessionBase):
                 raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.execute() fallback")
+        self._ensure_bridge_not_in_tx()
         raw_records = self._call_wrapped_fallback(bridge, lambda: bridge.execute(stmt, params))
         return ExecutionResult(
             records=raw_records,
@@ -2355,6 +2485,7 @@ class Session(_SessionBase):
                 raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.execute_to_polars() fallback")
+        self._ensure_bridge_not_in_tx()
         return self._call_wrapped_fallback(bridge, lambda: bridge.execute_to_polars(stmt, params))
 
     def execute_to_arrow(
@@ -2404,6 +2535,7 @@ class Session(_SessionBase):
                 raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.execute_to_arrow() fallback")
+        self._ensure_bridge_not_in_tx()
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
         if callable(arrow_execute):
             return self._call_wrapped_fallback(bridge, lambda: arrow_execute(stmt, params))
@@ -2477,14 +2609,17 @@ class Session(_SessionBase):
                     dialect=self._dialect,
                     as_format=as_format,
                     on_release=self._end_stream,
-                    on_error=self._record_native_failure,
+                    on_error=(
+                        self._record_native_failure if self._requested_backend == "auto" else None
+                    ),
                 )
                 self._begin_stream()
-                return stream
+                return self._track_stream(stream)
             if deferred_err is not None:
                 raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.stream() fallback")
+        self._ensure_bridge_not_in_tx()
         source = self._call_wrapped_fallback(
             bridge, lambda: open_bridge_stream(bridge, stmt, params, fetch_size)
         )
@@ -2496,7 +2631,7 @@ class Session(_SessionBase):
             on_release=self._end_stream,
         )
         self._begin_stream()
-        return stream
+        return self._track_stream(stream)
 
     def ping(self) -> bool:
         """Pings the database connection to verify liveness and network connectivity."""
@@ -2519,6 +2654,7 @@ class Session(_SessionBase):
         ping_fn = getattr(self._bridge, "ping", None)
         if callable(ping_fn):
             try:
+                self._ensure_bridge_not_in_tx()
                 return bool(ping_fn())
             except Exception:
                 return False
@@ -2602,6 +2738,7 @@ class Session(_SessionBase):
                 raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.run_bulk() fallback")
+        self._ensure_bridge_not_in_tx()
         return self._call_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
 
     def ingest_parquet(
@@ -3109,7 +3246,16 @@ class Session(_SessionBase):
     text_search = fulltext_search
 
     def close(self) -> None:
-        """Closes the underlying database bridge and native connection pool, clearing the identity map."""
+        """Closes open streams, the underlying database bridge and native pool, clearing the identity map."""
+        for open_stream in self._drain_open_streams_snapshot():
+            try:
+                close_from_session = getattr(open_stream, "_close_from_session", None)
+                if callable(close_from_session):
+                    close_from_session()
+                else:
+                    open_stream.close()
+            except Exception:
+                logger.warning("Failed to close open result stream during session close")
         active = self._active_transaction
         if active is not None:
             try:
@@ -3306,6 +3452,7 @@ class AsyncSession(_SessionBase):
                 raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("AsyncSession.execute() fallback")
+        self._ensure_bridge_not_in_tx()
         raw_records = await self._acall_wrapped_fallback(
             bridge, lambda: bridge.execute(stmt, params)
         )
@@ -3368,6 +3515,7 @@ class AsyncSession(_SessionBase):
                         raise deferred_err from deferred_err.__cause__
 
                 bridge = self._require_bridge("AsyncSession.execute_to_polars() fallback")
+                self._ensure_bridge_not_in_tx()
                 return await self._acall_wrapped_fallback(
                     bridge, lambda: bridge.execute_to_polars(stmt, params)
                 )
@@ -3421,6 +3569,7 @@ class AsyncSession(_SessionBase):
                 raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("AsyncSession.execute_to_arrow() fallback")
+        self._ensure_bridge_not_in_tx()
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
         if callable(arrow_execute):
             return await self._acall_wrapped_fallback(bridge, lambda: arrow_execute(stmt, params))
@@ -3467,7 +3616,10 @@ class AsyncSession(_SessionBase):
         if active is not None:
             return active._stream_prepared(stmt, params, fetch_size=fetch_size, as_format=as_format)
 
+        opened_native = False
+
         async def opener() -> Any:
+            nonlocal opened_native
             should_try_native = (
                 self._native_client is not None
                 and self._requested_backend in ("native", "auto")
@@ -3484,25 +3636,33 @@ class AsyncSession(_SessionBase):
                     if should_reraise:
                         raise
                 else:
+                    opened_native = True
                     self._record_native_success()
                     return native_stream
                 if deferred_err is not None:
                     raise deferred_err from deferred_err.__cause__
 
             bridge = self._require_bridge("AsyncSession.stream() fallback")
+            self._ensure_bridge_not_in_tx()
+            opened_native = False
             return await self._acall_wrapped_fallback(
                 bridge, lambda: open_async_bridge_stream(bridge, stmt, params, fetch_size)
             )
 
-        return AsyncResultStream(
+        def _on_native_stream_error(exc: Exception) -> None:
+            if opened_native and self._requested_backend == "auto":
+                self._record_native_failure(exc)
+
+        stream = AsyncResultStream(
             opener,
             statement=stmt,
             dialect=self._dialect,
             as_format=as_format,
             on_open=self._begin_stream,
             on_release=self._end_stream,
-            on_error=self._record_native_failure,
+            on_error=(_on_native_stream_error if self._requested_backend == "auto" else None),
         )
+        return self._track_stream(stream)
 
     async def ping(self) -> bool:
         """Pings the database connection asynchronously to verify liveness."""
@@ -3528,6 +3688,7 @@ class AsyncSession(_SessionBase):
         ping_fn = getattr(self._bridge, "ping", None)
         if callable(ping_fn):
             try:
+                self._ensure_bridge_not_in_tx()
                 res = ping_fn()
                 if hasattr(res, "__await__"):
                     return bool(await res)
@@ -3614,6 +3775,7 @@ class AsyncSession(_SessionBase):
                 raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("AsyncSession.run_bulk() fallback")
+        self._ensure_bridge_not_in_tx()
         return await self._acall_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
 
     async def ingest_parquet(
@@ -4096,7 +4258,22 @@ class AsyncSession(_SessionBase):
     text_search = fulltext_search
 
     async def close(self) -> None:
-        """Asynchronously closes the underlying database bridge and native connection pool, clearing the identity map."""
+        """Asynchronously closes open streams, the bridge and native pool, clearing the identity map."""
+        for open_stream in self._drain_open_streams_snapshot():
+            try:
+                close_async = getattr(open_stream, "_close_from_session_async", None)
+                if callable(close_async):
+                    res = close_async()
+                    if inspect.isawaitable(res):
+                        await res
+                else:
+                    close_sync = getattr(open_stream, "_close_from_session", None)
+                    if callable(close_sync):
+                        close_sync()
+                    else:
+                        await open_stream.aclose()
+            except Exception:
+                logger.warning("Failed to close open result stream during async session close")
         active = self._active_transaction
         if active is not None:
             try:

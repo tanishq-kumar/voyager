@@ -317,3 +317,86 @@ def test_live_stream_rss_and_ttfb(engine: str) -> None:
         assert big["delta_kb"] > one["delta_kb"], (one, big)
     if engine == "duckdb":
         assert big["delta_kb"] <= 5 * 1024, big
+
+
+@pytest.mark.parametrize("backend", ["native", "auto"])
+def test_live_pg19_midstream_semantic_error_does_not_trip_circuit_breaker(backend: str) -> None:
+    """Case 4 (#507): semantic mid-stream division-by-zero leaves circuit closed and session usable."""
+    from voyager_ogm import VoyagerError
+
+    _require("pg19")
+    session = Session(PG19_URI, dialect="sql_pgq", backend=backend, pool_size=2)
+    try:
+        query = "SELECT i, 100 / (10 - i) AS v FROM generate_series(1, 10) AS t(i)"
+        with session.stream(query, fetch_size=2) as stream:
+            first_batch = next(stream)
+            assert len(first_batch) == 2
+            with pytest.raises(VoyagerError):
+                for _ in stream:
+                    pass
+        assert session.circuit_router.state == "closed"
+        assert session.consecutive_native_failures == 0
+        assert session.execute("SELECT 1 AS ok").all() == [{"ok": 1}]
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize(
+    "engine,backend", [("duckdb", "bridge"), ("pg19", "bridge"), ("pg19", "native")]
+)
+def test_live_session_close_closes_open_streams_and_next_raises(engine: str, backend: str) -> None:
+    """Case 9 (#507): Session.close() closes open streams across DuckDB bridge, PG bridge, and PG native."""
+    from voyager_ogm import VoyagerError
+
+    _require(engine)
+    if engine == "duckdb":
+        import duckdb
+
+        session = Session(bridge=duckdb.connect(), dialect="duckpgq")
+    else:
+        session = Session(PG19_URI, dialect="sql_pgq", backend=backend, pool_size=2)
+
+    stream = session.stream(_query(engine, 50), fetch_size=10)
+    first = next(stream)
+    assert len(first) == 10
+    assert session.active_stream_count == 1
+
+    session.close()
+    assert stream.is_closed is True
+    assert session.active_stream_count == 0
+    with pytest.raises(VoyagerError) as exc_info:
+        next(stream)
+    assert exc_info.value.code == "CLOSED"
+    stream.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "engine,backend", [("duckdb", "bridge"), ("pg19", "bridge"), ("pg19", "native")]
+)
+async def test_live_async_session_close_closes_open_streams_and_anext_raises(
+    engine: str, backend: str
+) -> None:
+    """Case 9 (#507): AsyncSession.close() closes open streams and next() raises CLOSED."""
+    from voyager_ogm import AsyncSession, VoyagerError
+
+    _require(engine)
+    if engine == "duckdb":
+        import duckdb
+
+        session = AsyncSession(bridge=duckdb.connect(), dialect="duckpgq")
+    else:
+        session = AsyncSession(PG19_URI, dialect="sql_pgq", backend=backend, pool_size=2)
+
+    stream = await session.stream(_query(engine, 50), fetch_size=10)
+    first = await stream.__anext__()
+    assert len(first) == 10
+    assert session.active_stream_count == 1
+
+    await session.close()
+    assert stream.is_closed is True
+    assert session.active_stream_count == 0
+    with pytest.raises(VoyagerError) as exc_info:
+        await stream.__anext__()
+    assert exc_info.value.code == "CLOSED"
+    await stream.aclose()

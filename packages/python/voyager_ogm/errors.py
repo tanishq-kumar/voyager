@@ -53,6 +53,8 @@ ERROR_CODES: frozenset[str] = frozenset(
         "IO_ERROR",
         "INVALID_PATH",
         "INTERNAL_ERROR",
+        "RECURSION_DEPTH_EXCEEDED",
+        "FORKED_PROCESS_HANDLE",
         "SCHEMA_VALIDATION_ERROR",
         "FIELD_CONSTRAINT_ERROR",
         "DUCKDB_MULTISTATEMENT_PARAMS",

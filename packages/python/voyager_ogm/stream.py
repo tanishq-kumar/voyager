@@ -27,6 +27,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from typing import Any, Literal
 
 from voyager_ogm.bridges.base import BufferedBridgeStream
+from voyager_ogm.errors import VoyagerError
 
 __all__ = [
     "DEFAULT_STREAM_FETCH_SIZE",
@@ -193,6 +194,7 @@ class ResultStream:
         self._release = _StreamRelease(on_release)
         self._on_error = on_error
         self._closed = False
+        self._closed_by_session = False
         self._reader_created = False
         self._is_native_sync = _is_native_sync_source(source)
         self._next_dicts_sync = (
@@ -265,8 +267,26 @@ class ResultStream:
         """Iterates over batches in the configured format."""
         return self
 
+    def _ensure_not_closed_by_session(self) -> None:
+        """Raises a coded CLOSED error when read after the owning session closed."""
+        if self._closed_by_session:
+            raise VoyagerError(
+                "ResultStream is closed because its owning session was closed",
+                code="CLOSED",
+            )
+
+    def _close_from_session(self) -> None:
+        """Closes an open stream when its owning session closes."""
+        was_closed = self.is_closed
+        try:
+            self.close()
+        finally:
+            if not was_closed:
+                self._closed_by_session = True
+
     def __next__(self) -> Any:
         """Pulls and formats the next batch, or raises ``StopIteration``."""
+        self._ensure_not_closed_by_session()
         if self._as_format == "dicts" and self._next_dicts_sync is not None:
             batch = self._next_dicts_batch()
             if batch is None:
@@ -279,6 +299,7 @@ class ResultStream:
 
     def _next_dicts_batch(self) -> list[dict[str, Any]] | None:
         """Fast path pulling one native dict batch directly without an ArrowStream wrapper."""
+        self._ensure_not_closed_by_session()
         if self._closed:
             return None
         next_dicts = self._next_dicts_sync
@@ -302,6 +323,7 @@ class ResultStream:
 
     def _next_chunk(self) -> Any:
         """Pulls one raw chunk and releases the lease when the wire is drained."""
+        self._ensure_not_closed_by_session()
         if self._closed:
             return None
         source = self._source
@@ -328,6 +350,7 @@ class ResultStream:
 
     def iter_rows(self) -> Iterator[dict[str, Any]]:
         """Yields one dictionary per row regardless of the configured batch format."""
+        self._ensure_not_closed_by_session()
         if self._next_dicts_sync is not None:
             while True:
                 batch = self._next_dicts_batch()
@@ -342,6 +365,7 @@ class ResultStream:
 
     def iter_batches(self) -> Iterator[Any]:
         """Yields batches in the configured format (alias for plain iteration)."""
+        self._ensure_not_closed_by_session()
         if self._as_format == "dicts" and self._next_dicts_sync is not None:
             while True:
                 batch = self._next_dicts_batch()
@@ -369,6 +393,7 @@ class ResultStream:
                 "to_arrow_reader() may only be called once per stream: "
                 "the Apache Arrow C Data Interface enforces single-pass consumption"
             )
+        self._ensure_not_closed_by_session()
         self._reader_created = True
         source = self._source
         if source is None:
@@ -526,6 +551,7 @@ class AsyncResultStream:
         self._source: Any = None
         self._opened = False
         self._closed = False
+        self._closed_by_session = False
         self._is_native_async = False
         self._next_dicts: Callable[[], Any] | None = None
 
@@ -571,8 +597,28 @@ class AsyncResultStream:
         source = self._source
         return getattr(source, "summary", None) if source is not None else None
 
+    def _ensure_not_closed_by_session(self) -> None:
+        """Raises a coded CLOSED error when read after the owning session closed."""
+        if self._closed_by_session:
+            raise VoyagerError(
+                "AsyncResultStream is closed because its owning session was closed",
+                code="CLOSED",
+            )
+
+    async def _close_from_session_async(self) -> None:
+        """Closes this async stream when its owning session closes."""
+        was_closed = self._closed or (self._opened and self._release.released)
+        try:
+            await self.aclose()
+        finally:
+            if not was_closed:
+                self._closed_by_session = True
+
     async def open(self) -> AsyncResultStream:
         """Opens the stream if it is not already open and returns it."""
+        self._ensure_not_closed_by_session()
+        if self._closed:
+            raise VoyagerError("Cannot open a closed AsyncResultStream", code="CLOSED")
         if self._source is not None:
             return self
         self._source = await self._opener()
@@ -618,6 +664,7 @@ class AsyncResultStream:
 
     async def __anext__(self) -> Any:
         """Pulls and formats the next batch, or raises ``StopAsyncIteration``."""
+        self._ensure_not_closed_by_session()
         if self._as_format == "dicts":
             if self._source is None and not self._closed:
                 await self.open()
@@ -633,6 +680,7 @@ class AsyncResultStream:
 
     async def _next_dicts_batch(self) -> list[dict[str, Any]] | None:
         """Fast path pulling one native dict batch directly without an ArrowStream wrapper."""
+        self._ensure_not_closed_by_session()
         if self._closed:
             return None
         next_dicts = self._next_dicts
@@ -656,6 +704,7 @@ class AsyncResultStream:
 
     async def _next_chunk(self) -> Any:
         """Pulls one raw chunk and releases the lease when the wire is drained."""
+        self._ensure_not_closed_by_session()
         if self._closed:
             return None
         if self._source is None:
@@ -685,6 +734,7 @@ class AsyncResultStream:
 
     async def iter_rows(self) -> AsyncIterator[dict[str, Any]]:
         """Yields one dictionary per row regardless of the configured batch format."""
+        self._ensure_not_closed_by_session()
         if self._source is None and not self._closed:
             await self.open()
         if self._next_dicts is not None:
@@ -704,6 +754,7 @@ class AsyncResultStream:
 
     async def iter_batches(self) -> AsyncIterator[Any]:
         """Yields batches in the configured format (alias for async iteration)."""
+        self._ensure_not_closed_by_session()
         if self._as_format == "dicts":
             if self._source is None and not self._closed:
                 await self.open()
@@ -725,6 +776,7 @@ class AsyncResultStream:
         if self._closed:
             return
         self._closed = True
+        self._on_open = None
         source = self._source
         try:
             if source is not None:
@@ -734,7 +786,8 @@ class AsyncResultStream:
                     if inspect.isawaitable(result):
                         await result
         finally:
-            self._release.release()
+            if self._opened:
+                self._release.release()
 
     async def close(self) -> None:
         """Alias for :meth:`aclose`."""
