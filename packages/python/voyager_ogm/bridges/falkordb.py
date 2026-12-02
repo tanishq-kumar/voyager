@@ -18,7 +18,12 @@ from voyager_ogm.bridges.base import (
     SyncBridgeStreamAsAsync,
     validate_pagination_parameters,
 )
-from voyager_ogm.codecs import normalize_uuid, point_param_map, records_to_polars
+from voyager_ogm.codecs import (
+    arrow_table_to_polars,
+    normalize_uuid,
+    point_param_map,
+    records_to_arrow,
+)
 from voyager_ogm.entities import (
     GraphNode,
     GraphPath,
@@ -212,6 +217,10 @@ class FalkorDBBridge:
         """
         return BufferedBridgeStream.from_records(self.execute(statement, parameters), fetch_size)
 
+    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+        """Executes Cypher statement and returns a canonical Apache Arrow Table."""
+        return records_to_arrow(self.execute(statement, parameters))
+
     def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
@@ -224,7 +233,7 @@ class FalkorDBBridge:
         Returns:
             Polars DataFrame.
         """
-        return records_to_polars(self.execute(statement, parameters))
+        return arrow_table_to_polars(self.execute_to_arrow(statement, parameters))
 
     def execute_bulk(
         self,
@@ -353,6 +362,12 @@ class AsyncFalkorDBBridge:
         """
         stream = await asyncio.to_thread(self.sync_bridge.stream, statement, parameters, fetch_size)
         return SyncBridgeStreamAsAsync(stream, offload=True)
+
+    async def execute_to_arrow(
+        self, statement: str, parameters: dict[str, Any] | None = None
+    ) -> Any:
+        """Asynchronously executes query returning a canonical Apache Arrow Table."""
+        return await asyncio.to_thread(self.sync_bridge.execute_to_arrow, statement, parameters)
 
     async def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None

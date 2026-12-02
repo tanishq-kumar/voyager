@@ -18,7 +18,7 @@ from voyager_ogm.bridges.base import (
     validate_graph_name,
     validate_pagination_parameters,
 )
-from voyager_ogm.codecs import records_to_polars
+from voyager_ogm.codecs import records_to_arrow, records_to_polars
 from voyager_ogm.errors import _transaction_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import unwrap_spatial_param
@@ -100,6 +100,13 @@ class MockTransaction:
             raise _transaction_error("Cannot execute query on inactive transaction")
         self._ensure_no_open_stream()
         return self._bridge.execute(statement, parameters)
+
+    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+        """Executes a statement through the mock bridge and returns an Arrow Table."""
+        if not self.is_active:
+            raise _transaction_error("Cannot execute query on inactive transaction")
+        self._ensure_no_open_stream()
+        return self._bridge.execute_to_arrow(statement, parameters)
 
     def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
@@ -242,6 +249,18 @@ class MockBridge:
         records = self.execute(statement, parameters)
         return BufferedBridgeStream.from_records(records, fetch_size)
 
+    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+        """Records the query and returns the next canned result as an Apache Arrow Table."""
+        validate_pagination_parameters(statement, parameters)
+        params = unwrap_spatial_param(parameters or {})
+        self.executed_queries.append((statement, params))
+        if self._canned_results:
+            res, cols = self._canned_results.pop(0)
+            if isinstance(res, pl.DataFrame):
+                return res.to_arrow()
+            return records_to_arrow(BridgeResult(res, columns=cols))
+        return records_to_arrow(BridgeResult([], columns=()))
+
     def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
@@ -348,6 +367,12 @@ class AsyncMockTransaction:
     ) -> list[dict[str, Any]]:
         """Executes a statement through the mock bridge."""
         return self._sync.execute(statement, parameters)
+
+    async def execute_to_arrow(
+        self, statement: str, parameters: dict[str, Any] | None = None
+    ) -> Any:
+        """Executes a statement and returns an Apache Arrow Table."""
+        return self._sync.execute_to_arrow(statement, parameters)
 
     async def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
@@ -456,6 +481,12 @@ class AsyncMockBridge:
         return SyncBridgeStreamAsAsync(
             self.sync_mock.stream(statement, parameters, fetch_size), offload=False
         )
+
+    async def execute_to_arrow(
+        self, statement: str, parameters: dict[str, Any] | None = None
+    ) -> Any:
+        """Asynchronously executes query returning an Apache Arrow Table."""
+        return self.sync_mock.execute_to_arrow(statement, parameters)
 
     async def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None

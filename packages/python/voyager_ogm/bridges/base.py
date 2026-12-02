@@ -95,17 +95,26 @@ class BridgeResult(list[dict[str, Any]]):
         self,
         records: Sequence[dict[str, Any]] = (),
         columns: Sequence[str] | None = None,
+        column_hints: Sequence[Any] | None = None,
     ) -> None:
         super().__init__(records)
         if columns is not None:
             self._columns: tuple[str, ...] = tuple(str(col) for col in columns)
         else:
             self._columns = _infer_record_columns(records)
+        self._column_hints: tuple[Any, ...] = (
+            tuple(column_hints) if column_hints is not None else ()
+        )
 
     @property
     def columns(self) -> tuple[str, ...]:
         """Ordered projection column names from the driver metadata."""
         return self._columns
+
+    @property
+    def column_hints(self) -> tuple[Any, ...]:
+        """Optional per-column Arrow schema hints from the driver metadata."""
+        return self._column_hints
 
 
 class BridgeStreamChunk:
@@ -122,6 +131,7 @@ class BridgeStreamChunk:
         records: Sequence[dict[str, Any]] | None = None,
         *,
         columns: Sequence[str] = (),
+        column_hints: Sequence[Any] | None = None,
         arrow_batch: Any = None,
         decode_records: Callable[[], Sequence[dict[str, Any]]] | None = None,
     ) -> None:
@@ -130,11 +140,13 @@ class BridgeStreamChunk:
         Args:
             records: Row dictionaries, when already decoded.
             columns: Projected column names.
+            column_hints: Optional per-column Arrow schema hints.
             arrow_batch: Canonical Arrow record batch, when the chunk is Arrow-backed.
             decode_records: Lazy dictionary decoder for Arrow-backed chunks.
         """
         self._records = list(records) if records is not None else None
         self._columns = tuple(str(column) for column in columns)
+        self._column_hints = tuple(column_hints) if column_hints is not None else ()
         self._arrow_batch = arrow_batch
         self._decode_records = decode_records
 
@@ -142,6 +154,11 @@ class BridgeStreamChunk:
     def columns(self) -> list[str]:
         """Projected column names."""
         return list(self._columns)
+
+    @property
+    def column_hints(self) -> tuple[Any, ...]:
+        """Optional per-column Arrow schema hints."""
+        return self._column_hints
 
     @property
     def num_rows(self) -> int:
@@ -167,16 +184,16 @@ class BridgeStreamChunk:
 
     def to_record_batch(self) -> Any:
         """Returns this chunk as a single canonical ``pyarrow.RecordBatch``."""
-        import pyarrow as pa
-
         if self._arrow_batch is not None:
             return self._arrow_batch
+        from voyager_ogm._arrow_builder import records_to_record_batch
+
         records = self.to_dicts()
-        if not records:
-            return pa.RecordBatch.from_arrays(
-                [pa.array([], type=pa.null()) for _ in self._columns], names=list(self._columns)
-            )
-        return pa.RecordBatch.from_pylist(records)
+        return records_to_record_batch(
+            records,
+            columns=self._columns,
+            column_hints=self._column_hints,
+        )
 
 
 class BridgeStream:
@@ -192,6 +209,7 @@ class BridgeStream:
         self,
         *,
         columns: Sequence[str],
+        column_hints: Sequence[Any] | None = None,
         is_server_streaming: bool,
         close_callback: Callable[[], Any] | None = None,
         gc_callback: Callable[[], Any] | None = None,
@@ -200,11 +218,13 @@ class BridgeStream:
 
         Args:
             columns: Projected column names.
+            column_hints: Optional per-column Arrow schema hints.
             is_server_streaming: Whether the driver pulls rows from a server cursor.
             close_callback: Cleanup run on exhaustion or explicit close.
             gc_callback: Non-blocking local cleanup run when the stream is dropped.
         """
         self._columns = tuple(str(column) for column in columns)
+        self._column_hints = tuple(column_hints) if column_hints is not None else ()
         self._is_server_streaming = bool(is_server_streaming)
         self._close_callback = close_callback
         self._gc_callback = gc_callback
@@ -214,6 +234,11 @@ class BridgeStream:
     def columns(self) -> list[str]:
         """Projected column names."""
         return list(self._columns)
+
+    @property
+    def column_hints(self) -> tuple[Any, ...]:
+        """Optional per-column Arrow schema hints."""
+        return self._column_hints
 
     @property
     def is_server_streaming(self) -> bool:
@@ -263,6 +288,7 @@ class BufferedBridgeStream(BridgeStream):
         columns: Sequence[str],
         fetch_size: int = 1_000,
         *,
+        column_hints: Sequence[Any] | None = None,
         is_server_streaming: bool = False,
         close_callback: Callable[[], Any] | None = None,
         gc_callback: Callable[[], Any] | None = None,
@@ -273,12 +299,14 @@ class BufferedBridgeStream(BridgeStream):
             records: Materialized row dictionaries.
             columns: Projected column names.
             fetch_size: Maximum rows per yielded chunk.
+            column_hints: Optional per-column Arrow schema hints.
             is_server_streaming: Always ``False`` for buffered slicing.
             close_callback: Cleanup run on exhaustion or explicit close.
             gc_callback: Non-blocking local cleanup run when the stream is dropped.
         """
         super().__init__(
             columns=columns,
+            column_hints=column_hints,
             is_server_streaming=is_server_streaming,
             close_callback=close_callback,
             gc_callback=gc_callback,
@@ -312,10 +340,12 @@ class BufferedBridgeStream(BridgeStream):
         columns = getattr(records, "columns", None)
         if columns is None:
             columns = _infer_record_columns(records)
+        column_hints = getattr(records, "column_hints", None)
         return cls(
             records,
             columns,
             fetch_size,
+            column_hints=column_hints,
             is_server_streaming=is_server_streaming,
             close_callback=close_callback,
             gc_callback=gc_callback,
@@ -329,7 +359,11 @@ class BufferedBridgeStream(BridgeStream):
             self.close()
             return None
         end = min(len(self._records), self._offset + self._fetch_size)
-        chunk = BridgeStreamChunk(self._records[self._offset : end], columns=self._columns)
+        chunk = BridgeStreamChunk(
+            self._records[self._offset : end],
+            columns=self._columns,
+            column_hints=self._column_hints,
+        )
         self._offset = end
         return chunk
 
@@ -342,6 +376,7 @@ class GeneratorBridgeStream(BridgeStream):
         chunks: Iterator[BridgeStreamChunk],
         *,
         columns: Sequence[str],
+        column_hints: Sequence[Any] | None = None,
         is_server_streaming: bool,
         close_callback: Callable[[], Any] | None = None,
         gc_callback: Callable[[], Any] | None = None,
@@ -351,12 +386,14 @@ class GeneratorBridgeStream(BridgeStream):
         Args:
             chunks: Iterator yielding decoded chunks.
             columns: Projected column names.
+            column_hints: Optional per-column Arrow schema hints.
             is_server_streaming: Whether the driver pulls rows from a server cursor.
             close_callback: Cleanup run on exhaustion or explicit close.
             gc_callback: Non-blocking local cleanup run when the stream is dropped.
         """
         super().__init__(
             columns=columns,
+            column_hints=column_hints,
             is_server_streaming=is_server_streaming,
             close_callback=close_callback,
             gc_callback=gc_callback,
@@ -382,6 +419,7 @@ class AsyncBridgeStream:
         chunks: AsyncIterator[BridgeStreamChunk],
         *,
         columns: Sequence[str],
+        column_hints: Sequence[Any] | None = None,
         is_server_streaming: bool,
         close_callback: Callable[[], Any] | None = None,
         gc_callback: Callable[[], Any] | None = None,
@@ -391,11 +429,13 @@ class AsyncBridgeStream:
         Args:
             chunks: Async iterator yielding decoded chunks.
             columns: Projected column names.
+            column_hints: Optional per-column Arrow schema hints.
             is_server_streaming: Whether the driver pulls rows from a server cursor.
             close_callback: Cleanup run on exhaustion or explicit close.
             gc_callback: Non-blocking local cleanup run when the stream is dropped.
         """
         self._columns = tuple(str(column) for column in columns)
+        self._column_hints = tuple(column_hints) if column_hints is not None else ()
         self._is_server_streaming = bool(is_server_streaming)
         self._chunks = chunks
         self._close_callback = close_callback
@@ -406,6 +446,11 @@ class AsyncBridgeStream:
     def columns(self) -> list[str]:
         """Projected column names."""
         return list(self._columns)
+
+    @property
+    def column_hints(self) -> tuple[Any, ...]:
+        """Optional per-column Arrow schema hints."""
+        return self._column_hints
 
     @property
     def is_server_streaming(self) -> bool:
@@ -475,6 +520,11 @@ class SyncBridgeStreamAsAsync:
     def columns(self) -> list[str]:
         """Projected column names."""
         return self._stream.columns
+
+    @property
+    def column_hints(self) -> tuple[Any, ...]:
+        """Optional per-column Arrow schema hints."""
+        return getattr(self._stream, "column_hints", ())
 
     @property
     def is_server_streaming(self) -> bool:

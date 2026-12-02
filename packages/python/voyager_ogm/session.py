@@ -18,6 +18,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVar, cast
 from urllib.parse import parse_qs, urlsplit
 
+from voyager_ogm._arrow_builder import AgeColumnHint, records_to_arrow
 from voyager_ogm.bridge import (
     AsyncDatabaseBridge,
     AsyncDuckDbBridge,
@@ -36,8 +37,8 @@ from voyager_ogm.bridge import (
     validate_graph_name,
     validate_pagination_parameters,
 )
+from voyager_ogm.codecs import arrow_table_to_polars
 from voyager_ogm.config import get_config
-from voyager_ogm.entities import serialize_records_for_arrow
 from voyager_ogm.errors import (
     VoyagerError,
     VoyagerInputValueError,
@@ -133,16 +134,35 @@ def _default_dialect_for_uri(uri: str) -> str | None:
     return None
 
 
+_FALKOR_URI_SCHEMES = frozenset(
+    {
+        "falkordb",
+        "falkordbs",
+        "falkor",
+        "redis",
+        "rediss",
+        "valkey",
+        "valkeys",
+    }
+)
+
+
 def _graph_name_from_uri(uri: str) -> str | None:
-    """Extracts ``?graph=`` or ``?graph_name=`` from a connection URI, if present."""
+    """Extracts the graph name from a connection URI (``?graph=``/``?graph_name=`` or FalkorDB path)."""
     stripped = _strip_uri_namespace_prefix(uri)
     if "://" not in stripped:
         return None
     parsed = urlsplit(stripped)
-    if not parsed.query:
-        return None
-    qs = parse_qs(parsed.query)
-    return qs.get("graph", qs.get("graph_name", [None]))[0]
+    if parsed.query:
+        qs = parse_qs(parsed.query)
+        query_graph = qs.get("graph", qs.get("graph_name", [None]))[0]
+        if query_graph:
+            return query_graph
+    scheme = parsed.scheme.lower()
+    if scheme in _FALKOR_URI_SCHEMES:
+        path_graph = parsed.path.lstrip("/")
+        return path_graph or "voyager_graph"
+    return None
 
 
 _EMPTY_TRANSACTIONS: Mapping[int, Any] = MappingProxyType({})
@@ -303,6 +323,7 @@ class ExecutionResult(list[dict[str, Any]]):
         stream: Any = None,
         summary: Any = None,
         columns: Sequence[str] | None = None,
+        column_hints: Any = None,
     ) -> None:
         self._stream = stream
         self._summary = summary
@@ -313,6 +334,9 @@ class ExecutionResult(list[dict[str, Any]]):
         self._edges: list[dict[str, Any]] | None = None
         self._cached_df: pl.DataFrame | None = None
         self._cached_table: pa.Table | None = None
+        self._column_hints = (
+            column_hints if column_hints is not None else getattr(records, "column_hints", None)
+        )
 
         if columns is not None:
             self._columns: tuple[str, ...] = tuple(str(col) for col in columns)
@@ -488,10 +512,9 @@ class ExecutionResult(list[dict[str, Any]]):
         """
         if self._cached_df is not None:
             return self._cached_df
-        import polars as pl
 
         if self._cached_table is not None:
-            df = pl.DataFrame(self._cached_table)
+            df = arrow_table_to_polars(self._cached_table)
             self._cached_df = df
             return df
 
@@ -503,13 +526,7 @@ class ExecutionResult(list[dict[str, Any]]):
             except Exception:
                 pass
 
-        records = serialize_records_for_arrow(self._ensure_records())
-        if records:
-            df = pl.DataFrame(records)
-        elif self._columns:
-            df = pl.DataFrame(schema=list(self._columns))
-        else:
-            df = pl.DataFrame()
+        df = arrow_table_to_polars(self.to_arrow())
         self._cached_df = df
         return df
 
@@ -521,12 +538,6 @@ class ExecutionResult(list[dict[str, Any]]):
         """
         if self._cached_table is not None:
             return self._cached_table
-        import pyarrow as pa
-
-        if self._cached_df is not None:
-            tbl = self._cached_df.to_arrow()
-            self._cached_table = tbl
-            return tbl
 
         if self._stream is not None and not getattr(self._stream, "is_consumed", False):
             try:
@@ -536,14 +547,17 @@ class ExecutionResult(list[dict[str, Any]]):
             except Exception:
                 pass
 
-        records = serialize_records_for_arrow(self._ensure_records())
-        if records:
-            tbl = pa.Table.from_pylist(records)
-        elif self._columns:
-            schema = pa.schema([(col, pa.string()) for col in self._columns])
-            tbl = pa.Table.from_pylist([], schema=schema)
-        else:
-            tbl = pa.Table.from_pylist([])
+        if self._records is None and self._cached_df is not None:
+            tbl = self._cached_df.to_arrow()
+            self._cached_table = tbl
+            return tbl
+
+        records = self._ensure_records()
+        tbl = records_to_arrow(
+            records,
+            columns=self._columns,
+            column_hints=self._column_hints,
+        )
         self._cached_table = tbl
         return tbl
 
@@ -658,27 +672,18 @@ class ExecutionResult(list[dict[str, Any]]):
             if as_format == "dicts":
                 yield chunk
             elif as_format == "polars":
-                import polars as pl
-
-                serialized_chunk = serialize_records_for_arrow(chunk)
-                yield pl.DataFrame(serialized_chunk) if serialized_chunk else pl.DataFrame()
-            elif as_format == "arrow":
-                import pyarrow as pa
-
-                serialized_chunk = serialize_records_for_arrow(chunk)
-                yield (
-                    pa.Table.from_pylist(serialized_chunk)
-                    if serialized_chunk
-                    else pa.Table.from_pylist([])
+                yield arrow_table_to_polars(
+                    records_to_arrow(
+                        chunk,
+                        columns=self._columns,
+                        column_hints=self._column_hints,
+                    )
                 )
-            elif as_format == "stream":
-                import pyarrow as pa
-
-                serialized_chunk = serialize_records_for_arrow(chunk)
-                yield (
-                    pa.Table.from_pylist(serialized_chunk)
-                    if serialized_chunk
-                    else pa.Table.from_pylist([])
+            elif as_format in ("arrow", "stream"):
+                yield records_to_arrow(
+                    chunk,
+                    columns=self._columns,
+                    column_hints=self._column_hints,
                 )
             else:
                 raise ValueError(f"Unsupported batch format: '{as_format}'")
@@ -1329,13 +1334,18 @@ class _SessionBase:
         stream_cols = getattr(stream, "columns", None)
         columns = stream_cols if stream_cols is not None else getattr(result, "columns", None)
         if bool(getattr(result, "has_age_columns", False)):
+            dicts = result.to_dicts()
+            age_hints = (
+                {str(col): AgeColumnHint() for col in columns} if columns is not None else None
+            )
             return ExecutionResult(
-                records=result.to_dicts(),
+                records=dicts,
                 statement=statement,
                 query=query,
                 dialect=self._dialect,
                 summary=getattr(result, "summary", None),
                 columns=columns,
+                column_hints=age_hints,
             )
         return ExecutionResult(
             records=None,

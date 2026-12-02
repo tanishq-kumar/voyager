@@ -25,7 +25,14 @@ from voyager_ogm.bridges.base import (
     validate_graph_name,
     validate_pagination_parameters,
 )
-from voyager_ogm.codecs import records_to_polars, strip_json_markers, unwrap_json_marker
+from voyager_ogm.codecs import (
+    arrow_table_to_polars,
+    pg_column_hints_from_description,
+    records_to_arrow,
+    records_to_polars,
+    strip_json_markers,
+    unwrap_json_marker,
+)
 from voyager_ogm.errors import _transaction_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json, parse_pg_interval_text
@@ -440,6 +447,9 @@ class PostgresBridge:
         cursor.execute(stmt, params or None)
         if cursor.description:
             cols = [str(d[0]) for d in cursor.description]
+            hints = pg_column_hints_from_description(
+                cursor.description, agtype_oid=self._agtype_oid, streaming=False
+            )
             rows = cursor.fetchall()
             decoded = [
                 self._decode_row(cursor, row, convert_timedelta=not has_adapters) for row in rows
@@ -447,12 +457,23 @@ class PostgresBridge:
             return BridgeResult(
                 [dict(zip(cols, row, strict=False)) for row in decoded],
                 columns=cols,
+                column_hints=hints,
             )
         return BridgeResult([], columns=())
+
+    def _execute_cursor_arrow(self, cursor: Any, stmt: str, params: Any) -> Any:
+        """Executes a formatted statement on a psycopg cursor and returns a canonical Arrow Table."""
+        return records_to_arrow(self._execute_cursor(cursor, stmt, params))
 
     def _execute_cursor_polars(self, cursor: Any, stmt: str, params: Any) -> pl.DataFrame:
         """Executes a formatted statement on a psycopg cursor and returns a Polars DataFrame."""
         return records_to_polars(self._execute_cursor(cursor, stmt, params))
+
+    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+        """Executes query on PostgreSQL and returns a canonical Apache Arrow Table."""
+        stmt, params = self._format_pgq_statement(statement, parameters or {})
+        with self.conn.cursor() as cur:
+            return self._execute_cursor_arrow(cur, stmt, params)
 
     def execute(
         self, statement: str, parameters: dict[str, Any] | None = None
@@ -486,6 +507,9 @@ class PostgresBridge:
             has_adapters = _configure_pg_adapters(cursor)
             cursor.execute(stmt, params or None)
             columns = [str(item[0]) for item in cursor.description] if cursor.description else []
+            column_hints = pg_column_hints_from_description(
+                cursor.description, agtype_oid=self._agtype_oid, streaming=True
+            )
         except BaseException:
             cursor.close()
             raise
@@ -502,6 +526,7 @@ class PostgresBridge:
                 yield BridgeStreamChunk(
                     [dict(zip(columns, row, strict=False)) for row in decoded],
                     columns=columns,
+                    column_hints=column_hints,
                 )
 
         def _close() -> None:
@@ -514,6 +539,7 @@ class PostgresBridge:
         return GeneratorBridgeStream(
             _chunks(),
             columns=columns,
+            column_hints=column_hints,
             is_server_streaming=True,
             close_callback=_close,
             gc_callback=on_close,
@@ -778,19 +804,23 @@ class PostgresBridgeTransaction:
             self._mark_failed()
             raise
 
-    def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
-    ) -> pl.DataFrame:
-        """Executes a statement and returns a Polars DataFrame."""
+    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+        """Executes a statement and returns a canonical Apache Arrow Table."""
         self._ensure_executable()
         self._ensure_no_open_stream()
         stmt, params = self._bridge._format_pgq_statement(statement, parameters or {})
         try:
             with self._bridge.conn.cursor() as cur:
-                return self._bridge._execute_cursor_polars(cur, stmt, params)
+                return self._bridge._execute_cursor_arrow(cur, stmt, params)
         except BaseException:
             self._mark_failed()
             raise
+
+    def execute_to_polars(
+        self, statement: str, parameters: dict[str, Any] | None = None
+    ) -> pl.DataFrame:
+        """Executes a statement and returns a Polars DataFrame."""
+        return arrow_table_to_polars(self.execute_to_arrow(statement, parameters))
 
     def execute_bulk(
         self,
@@ -992,6 +1022,12 @@ class AsyncPostgresBridge:
         stream = await asyncio.to_thread(self.sync_bridge.stream, statement, parameters, fetch_size)
         return SyncBridgeStreamAsAsync(stream, offload=True)
 
+    async def execute_to_arrow(
+        self, statement: str, parameters: dict[str, Any] | None = None
+    ) -> Any:
+        """Asynchronously executes query returning a canonical Apache Arrow Table."""
+        return await asyncio.to_thread(self.sync_bridge.execute_to_arrow, statement, parameters)
+
     async def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
@@ -1074,6 +1110,16 @@ class AsyncPostgresBridgeTransaction:
             self._sync._mark_failed()
             raise
         return SyncBridgeStreamAsAsync(stream, offload=True)
+
+    async def execute_to_arrow(
+        self, statement: str, parameters: dict[str, Any] | None = None
+    ) -> Any:
+        """Executes a statement and returns a canonical Apache Arrow Table."""
+        try:
+            return await asyncio.to_thread(self._sync.execute_to_arrow, statement, parameters)
+        except asyncio.CancelledError:
+            self._sync._mark_failed()
+            raise
 
     async def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None

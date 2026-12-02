@@ -20,7 +20,12 @@ from voyager_ogm.bridges.base import (
     _infer_record_columns,
     validate_pagination_parameters,
 )
-from voyager_ogm.codecs import normalize_uuid, records_to_polars, zoneinfo_key
+from voyager_ogm.codecs import (
+    arrow_table_to_polars,
+    normalize_uuid,
+    records_to_arrow,
+    zoneinfo_key,
+)
 from voyager_ogm.entities import convert_driver_value
 from voyager_ogm.errors import _transaction_error
 from voyager_ogm.ingestion import BulkIngestionPlan
@@ -349,6 +354,10 @@ class Neo4jBoltBridge:
             close_callback=session.close,
         )
 
+    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+        """Executes Cypher statement and returns a canonical Apache Arrow Table."""
+        return records_to_arrow(self.execute(statement, parameters))
+
     def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
@@ -361,7 +370,7 @@ class Neo4jBoltBridge:
         Returns:
             Polars DataFrame.
         """
-        return records_to_polars(self.execute(statement, parameters))
+        return arrow_table_to_polars(self.execute_to_arrow(statement, parameters))
 
     def execute_bulk(
         self,
@@ -599,11 +608,15 @@ class Neo4jBoltTransaction:
             self._mark_failed()
             raise
 
+    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+        """Runs a Cypher statement and returns a canonical Apache Arrow Table."""
+        return records_to_arrow(self.execute(statement, parameters))
+
     def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
         """Runs a Cypher statement and returns a Polars DataFrame."""
-        return records_to_polars(self.execute(statement, parameters))
+        return arrow_table_to_polars(self.execute_to_arrow(statement, parameters))
 
     def execute_bulk(
         self,
@@ -819,6 +832,12 @@ class AsyncNeo4jBoltBridge:
             close_callback=session.close,
         )
 
+    async def execute_to_arrow(
+        self, statement: str, parameters: dict[str, Any] | None = None
+    ) -> Any:
+        """Asynchronously executes Cypher statement returning a canonical Apache Arrow Table."""
+        return records_to_arrow(await self.execute(statement, parameters))
+
     async def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
@@ -831,7 +850,7 @@ class AsyncNeo4jBoltBridge:
         Returns:
             Polars DataFrame.
         """
-        return records_to_polars(await self.execute(statement, parameters))
+        return arrow_table_to_polars(await self.execute_to_arrow(statement, parameters))
 
     async def execute_bulk(
         self,
@@ -1089,11 +1108,17 @@ class AsyncNeo4jBoltTransaction:
             self._mark_failed()
             raise
 
+    async def execute_to_arrow(
+        self, statement: str, parameters: dict[str, Any] | None = None
+    ) -> Any:
+        """Runs a Cypher statement and returns a canonical Apache Arrow Table."""
+        return records_to_arrow(await self.execute(statement, parameters))
+
     async def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
         """Runs a Cypher statement and returns a Polars DataFrame."""
-        return records_to_polars(await self.execute(statement, parameters))
+        return arrow_table_to_polars(await self.execute_to_arrow(statement, parameters))
 
     async def execute_bulk(
         self,

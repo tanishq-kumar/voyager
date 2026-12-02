@@ -15,7 +15,7 @@ from voyager_ogm.bridges.base import (
     _infer_record_columns,
     validate_pagination_parameters,
 )
-from voyager_ogm.codecs import arrow_table_to_polars, records_to_polars
+from voyager_ogm.codecs import arrow_table_to_polars, records_to_arrow, records_to_polars
 from voyager_ogm.entities import convert_driver_value
 from voyager_ogm.errors import _transaction_error
 from voyager_ogm.ingestion import BulkIngestionPlan
@@ -141,6 +141,10 @@ class RelateBridge:
         if not cols:
             cols = _infer_record_columns(normalized)
         return BridgeResult(normalized, columns=cols)
+
+    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+        """Executes a Cypher statement and returns a canonical Apache Arrow Table."""
+        return records_to_arrow(self.execute(statement, parameters))
 
     def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
@@ -360,6 +364,10 @@ class RelateBridgeTransaction:
             self._mark_failed()
             raise
 
+    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+        """Executes a Cypher statement and returns a canonical Apache Arrow Table."""
+        return records_to_arrow(self.execute(statement, parameters))
+
     def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
@@ -451,6 +459,13 @@ class AsyncRelateBridge:
         await asyncio.sleep(0)
         return self.sync_bridge.execute(statement, parameters)
 
+    async def execute_to_arrow(
+        self, statement: str, parameters: dict[str, Any] | None = None
+    ) -> Any:
+        """Asynchronously executes a Cypher statement and returns a canonical Arrow Table."""
+        await asyncio.sleep(0)
+        return self.sync_bridge.execute_to_arrow(statement, parameters)
+
     async def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
@@ -516,6 +531,17 @@ class AsyncRelateBridgeTransaction:
         await asyncio.sleep(0)
         try:
             return self._sync.execute(statement, parameters)
+        except asyncio.CancelledError:
+            self._sync._mark_failed()
+            raise
+
+    async def execute_to_arrow(
+        self, statement: str, parameters: dict[str, Any] | None = None
+    ) -> Any:
+        """Executes a statement and returns a canonical Apache Arrow Table."""
+        await asyncio.sleep(0)
+        try:
+            return self._sync.execute_to_arrow(statement, parameters)
         except asyncio.CancelledError:
             self._sync._mark_failed()
             raise

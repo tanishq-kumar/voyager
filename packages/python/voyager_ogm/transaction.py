@@ -391,7 +391,14 @@ class Transaction:
             arrow_execute = getattr(self._driver_tx, "execute_to_arrow", None)
             if callable(arrow_execute):
                 return arrow_execute(statement, parameters)
-            return self._driver_tx.execute_to_polars(statement, parameters).to_arrow()
+            from voyager_ogm._arrow_builder import records_to_arrow
+
+            result = self._driver_tx.execute(statement, parameters)
+            return records_to_arrow(
+                result,
+                columns=getattr(result, "columns", None),
+                column_hints=getattr(result, "column_hints", None),
+            )
 
     def _execute_bulk_sync(self, plan: Any) -> BulkExecutionResult:
         """Executes every batch of a bulk plan through the transaction."""
@@ -884,7 +891,14 @@ class AsyncTransaction:
                 arrow_execute = getattr(self._driver_tx, "execute_to_arrow", None)
                 if callable(arrow_execute):
                     return await arrow_execute(statement, parameters)
-                return (await self._driver_tx.execute_to_polars(statement, parameters)).to_arrow()
+                from voyager_ogm._arrow_builder import records_to_arrow
+
+                result = await self._driver_tx.execute(statement, parameters)
+                return records_to_arrow(
+                    result,
+                    columns=getattr(result, "columns", None),
+                    column_hints=getattr(result, "column_hints", None),
+                )
             except asyncio.CancelledError:
                 self._release()
                 raise
