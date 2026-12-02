@@ -490,6 +490,37 @@ example = """
 # Capture the traceback and `voyager_ogm.version()` for bug reports.
 """
 
+[[diagnostic]]
+code = "RECURSION_DEPTH_EXCEEDED"
+severity = "error"
+area = "value"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A Python input value or query specification exceeded the maximum recursion depth."
+why = "The input contained a self-referencing list/dict cycle or nested containers deeper than the PyO3 conversion limit."
+fix = "Remove circular references from parameters, literals, or specs, and keep container nesting within the supported depth limit."
+engines = ["all"]
+example = """
+# Pass acyclic, bounded-depth values in query parameters:
+session.execute("SELECT $v AS v", parameters={"v": 1})
+"""
+
+[[diagnostic]]
+code = "FORKED_PROCESS_HANDLE"
+severity = "error"
+area = "driver"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A native client, transaction, or stream handle was used in a forked child process."
+why = "Unix os.fork() duplicates address space without parent reactor threads or valid socket state, so using an inherited native handle in the child would deadlock or corrupt parent connections."
+fix = "Create a fresh Session or NativeClient inside the child process after os.fork() instead of reusing a parent handle."
+engines = ["neo4j", "memgraph", "falkordb", "age", "postgres", "redis", "valkey"]
+example = """
+# Create a fresh Session inside each forked child process rather than reusing a parent handle:
+child_session = Session(uri)
+child_session.close()
+"""
+
 # ============================================================================
 # Python Schema & Bridge Exception Codes
 # ============================================================================

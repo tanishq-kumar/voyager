@@ -395,6 +395,30 @@ pub enum ErrorCode {
     /// Include `voyager_ogm::VERSION` and a minimal reproduction in bug reports.
     /// ```
     InternalError,
+    /// A Python input value or query specification exceeded the maximum recursion depth.
+    ///
+    /// - **Cause (`user`):** The input contained a self-referencing list/dict cycle or nested
+    ///   containers deeper than the conversion depth limit.
+    /// - **Engines:** All.
+    /// - **Fix:** Remove circular references and keep container nesting within the supported
+    ///   depth limit.
+    ///
+    /// ```text
+    /// Pass acyclic, bounded-depth values to parameters, literals, and query specs.
+    /// ```
+    RecursionDepthExceeded,
+    /// A native client, transaction, or stream handle was used in a forked child process.
+    ///
+    /// - **Cause (`user`):** Unix `os.fork()` duplicates process memory without the parent's
+    ///   Tokio reactor threads, so inherited handles cannot safely execute I/O.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL, Redis, Valkey.
+    /// - **Fix:** Create a fresh `Session` or `NativeClient` inside the child process after
+    ///   `os.fork()`.
+    ///
+    /// ```text
+    /// Instantiate a new Session/NativeClient in each forked worker process.
+    /// ```
+    ForkedProcessHandle,
 }
 
 impl ErrorCode {
@@ -432,6 +456,8 @@ impl ErrorCode {
         Self::IoError,
         Self::InvalidPath,
         Self::InternalError,
+        Self::RecursionDepthExceeded,
+        Self::ForkedProcessHandle,
     ];
 
     /// Parses a symbolic `SCREAMING_SNAKE_CASE` diagnostic code into an [`ErrorCode`].
@@ -477,6 +503,8 @@ impl ErrorCode {
             Self::IoError => "IO_ERROR",
             Self::InvalidPath => "INVALID_PATH",
             Self::InternalError => "INTERNAL_ERROR",
+            Self::RecursionDepthExceeded => "RECURSION_DEPTH_EXCEEDED",
+            Self::ForkedProcessHandle => "FORKED_PROCESS_HANDLE",
         }
     }
 
@@ -509,6 +537,8 @@ impl ErrorCode {
                 | Self::MissingCredentials
                 | Self::SchemaError
                 | Self::InvalidPath
+                | Self::RecursionDepthExceeded
+                | Self::ForkedProcessHandle
         )
     }
 
@@ -552,7 +582,9 @@ impl ErrorCode {
             | Self::MissingCredentials
             | Self::TransactionError
             | Self::SchemaError
-            | Self::InvalidPath => "user",
+            | Self::InvalidPath
+            | Self::RecursionDepthExceeded
+            | Self::ForkedProcessHandle => "user",
         }
     }
 }

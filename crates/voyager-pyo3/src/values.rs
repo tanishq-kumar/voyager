@@ -1935,7 +1935,24 @@ fn extract_zone_id(tzinfo: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
 }
 
 fn py_any_to_param_value(val: &Bound<'_, PyAny>) -> PyResult<voyager_drivers::ParamValue> {
+    py_any_to_param_value_depth(val, 0)
+}
+
+fn py_any_to_param_value_depth(
+    val: &Bound<'_, PyAny>,
+    depth: usize,
+) -> PyResult<voyager_drivers::ParamValue> {
     use voyager_drivers::{ParamTimezone, ParamValue};
+
+    if depth > crate::MAX_AST_DEPTH {
+        return Err(crate::make_voyager_err(
+            voyager_ogm::ErrorCode::RecursionDepthExceeded,
+            format!(
+                "Maximum parameter recursion depth exceeded ({}). Input is too deeply nested or self-referencing.",
+                crate::MAX_AST_DEPTH
+            ),
+        ));
+    }
 
     if val.is_none() {
         Ok(ParamValue::Json(serde_json::Value::Null))
@@ -1957,7 +1974,7 @@ fn py_any_to_param_value(val: &Bound<'_, PyAny>) -> PyResult<voyager_drivers::Pa
         )))
     } else if val.hasattr("__voyager_json__")? {
         let inner = val.getattr("value")?;
-        let converted = py_any_to_param_value(&inner)?;
+        let converted = py_any_to_param_value_depth(&inner, depth + 1)?;
         Ok(ParamValue::Jsonb(Box::new(converted)))
     } else if let Ok(b) = val.cast::<PyBytes>() {
         Ok(ParamValue::Bytes(b.as_bytes().to_vec()))
@@ -1966,13 +1983,13 @@ fn py_any_to_param_value(val: &Bound<'_, PyAny>) -> PyResult<voyager_drivers::Pa
     } else if let Ok(list) = val.cast::<PyList>() {
         let mut items = Vec::with_capacity(list.len());
         for item in list {
-            items.push(py_any_to_param_value(&item)?);
+            items.push(py_any_to_param_value_depth(&item, depth + 1)?);
         }
         Ok(ParamValue::List(items))
     } else if let Ok(tuple) = val.cast::<PyTuple>() {
         let mut items = Vec::with_capacity(tuple.len());
         for item in tuple {
-            items.push(py_any_to_param_value(&item)?);
+            items.push(py_any_to_param_value_depth(&item, depth + 1)?);
         }
         Ok(ParamValue::List(items))
     } else if let Ok(dict) = val.cast::<PyDict>() {
@@ -1989,7 +2006,7 @@ fn py_any_to_param_value(val: &Bound<'_, PyAny>) -> PyResult<voyager_drivers::Pa
             } else {
                 k.extract::<String>()?
             };
-            map.insert(key, py_any_to_param_value(&v)?);
+            map.insert(key, py_any_to_param_value_depth(&v, depth + 1)?);
         }
         Ok(ParamValue::Map(map))
     } else {
@@ -2110,7 +2127,7 @@ fn py_any_to_param_value(val: &Bound<'_, PyAny>) -> PyResult<voyager_drivers::Pa
             Ok(ParamValue::Decimal(s))
         } else if val.hasattr("to_cypher_dict")? {
             let cypher_dict = val.call_method0("to_cypher_dict")?;
-            py_any_to_param_value(&cypher_dict)
+            py_any_to_param_value_depth(&cypher_dict, depth + 1)
         } else {
             let s: String = val.str()?.extract()?;
             Ok(ParamValue::Json(serde_json::Value::String(s)))

@@ -192,7 +192,7 @@ fn make_voyager_err_with_context(
     })
 }
 
-fn make_voyager_err(code: voyager_ogm::ErrorCode, msg: impl Into<String>) -> PyErr {
+pub(crate) fn make_voyager_err(code: voyager_ogm::ErrorCode, msg: impl Into<String>) -> PyErr {
     make_voyager_err_with_context(code, msg, None, None)
 }
 
@@ -415,6 +415,18 @@ fn compiled_query_to_py_dict<'py>(
 }
 
 fn py_to_literal(val: &Bound<'_, PyAny>) -> PyResult<LiteralValue> {
+    py_to_literal_depth(val, 0)
+}
+
+fn py_to_literal_depth(val: &Bound<'_, PyAny>, depth: usize) -> PyResult<LiteralValue> {
+    if depth > MAX_AST_DEPTH {
+        return Err(make_voyager_err(
+            voyager_ogm::ErrorCode::RecursionDepthExceeded,
+            format!(
+                "Maximum literal recursion depth exceeded ({MAX_AST_DEPTH}). Input is too deeply nested or self-referencing."
+            ),
+        ));
+    }
     if val.is_none() {
         Ok(LiteralValue::Null)
     } else if let Ok(b) = val.cast::<PyBool>() {
@@ -428,13 +440,13 @@ fn py_to_literal(val: &Bound<'_, PyAny>) -> PyResult<LiteralValue> {
     } else if let Ok(list) = val.cast::<PyList>() {
         let mut items = Vec::with_capacity(list.len());
         for item in list {
-            items.push(py_to_literal(&item)?);
+            items.push(py_to_literal_depth(&item, depth + 1)?);
         }
         Ok(LiteralValue::List(items))
     } else if let Ok(tuple) = val.cast::<PyTuple>() {
         let mut items = Vec::with_capacity(tuple.len());
         for item in tuple {
-            items.push(py_to_literal(&item)?);
+            items.push(py_to_literal_depth(&item, depth + 1)?);
         }
         Ok(LiteralValue::List(items))
     } else if let Ok(dict) = val.cast::<PyDict>() {
@@ -445,7 +457,7 @@ fn py_to_literal(val: &Bound<'_, PyAny>) -> PyResult<LiteralValue> {
             } else {
                 k.extract()?
             };
-            let val_lit = py_to_literal(&v)?;
+            let val_lit = py_to_literal_depth(&v, depth + 1)?;
             entries.push((key_str, val_lit));
         }
         Ok(LiteralValue::Map(entries))
@@ -957,7 +969,10 @@ impl PyAstExpr {
 }
 
 /// Maximum recursion depth allowed when converting Python expression trees to AST node handles.
-const MAX_AST_DEPTH: usize = 256;
+pub(crate) const MAX_AST_DEPTH: usize = 256;
+
+/// Maximum recursion depth allowed when converting a Python Query Spec dictionary to JSON.
+const MAX_SPEC_JSON_DEPTH: usize = 512;
 
 fn is_known_expr_tag(tag: &str) -> bool {
     matches!(
@@ -1531,16 +1546,19 @@ fn handle_list_literal_tuple(
 fn handle_literal_fallback(
     builder: &mut QueryBuilder,
     val: &Bound<'_, PyAny>,
+    depth: usize,
     _path: &SpecPath,
 ) -> PyResult<NodeHandle> {
-    if let Ok(lit) = py_to_literal(val) {
-        Ok(builder.literal(lit))
-    } else {
-        let msg = format!(
-            "Cannot convert Python object to AST node handle: {}",
-            json_type_name(val)
-        );
-        Err(make_voyager_err(voyager_ogm::ErrorCode::InvalidSpec, msg))
+    match py_to_literal_depth(val, depth) {
+        Ok(lit) => Ok(builder.literal(lit)),
+        Err(err) if err.is_instance_of::<VoyagerError>(val.py()) => Err(err),
+        Err(_) => {
+            let msg = format!(
+                "Cannot convert Python object to AST node handle: {}",
+                json_type_name(val)
+            );
+            Err(make_voyager_err(voyager_ogm::ErrorCode::InvalidSpec, msg))
+        }
     }
 }
 
@@ -1571,7 +1589,7 @@ fn py_to_node_handle_depth(
     if let Some(tuple) = as_spec_sequence(val) {
         return handle_expr_sequence(builder, tuple, depth, path);
     }
-    handle_literal_fallback(builder, val, path)
+    handle_literal_fallback(builder, val, depth, path)
 }
 
 /// Suggestion appended to expression-array errors, naming the two explicit
@@ -2011,7 +2029,7 @@ fn build_subquery_from_py(
         return Ok(sub_h);
     }
     if let Ok(dict) = spec.cast::<PyDict>() {
-        let nested = py_spec_to_json_value(dict.as_any())?;
+        let nested = py_spec_to_json_value_depth(dict.as_any(), depth)?;
         let nested_builder =
             voyager_ogm::spec::build_nested_query(&nested).map_err(spec_error_to_py)?;
         let (nested_arena, nested_handle) = nested_builder.build();
@@ -3748,6 +3766,21 @@ fn compile_bulk_create_rel<'py>(
 /// report the original JSON type at the containing object, exactly as the
 /// Python-only consumer did.
 fn py_spec_to_json_value(val: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+    py_spec_to_json_value_depth(val, 0)
+}
+
+fn py_spec_to_json_value_depth(
+    val: &Bound<'_, PyAny>,
+    depth: usize,
+) -> PyResult<serde_json::Value> {
+    if depth > MAX_SPEC_JSON_DEPTH {
+        return Err(make_voyager_err(
+            voyager_ogm::ErrorCode::RecursionDepthExceeded,
+            format!(
+                "Maximum AST expression recursion depth exceeded ({MAX_SPEC_JSON_DEPTH}). Query Spec is too deeply nested or self-referencing."
+            ),
+        ));
+    }
     if val.is_none() {
         Ok(serde_json::Value::Null)
     } else if let Ok(b) = val.cast::<PyBool>() {
@@ -3766,13 +3799,13 @@ fn py_spec_to_json_value(val: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> 
     } else if let Ok(list) = val.cast::<PyList>() {
         let mut items = Vec::with_capacity(list.len());
         for item in list {
-            items.push(py_spec_to_json_value(&item)?);
+            items.push(py_spec_to_json_value_depth(&item, depth + 1)?);
         }
         Ok(serde_json::Value::Array(items))
     } else if let Ok(tuple) = val.cast::<PyTuple>() {
         let mut items = Vec::with_capacity(tuple.len());
         for item in tuple {
-            items.push(py_spec_to_json_value(&item)?);
+            items.push(py_spec_to_json_value_depth(&item, depth + 1)?);
         }
         Ok(serde_json::Value::Array(items))
     } else if let Ok(dict) = val.cast::<PyDict>() {
@@ -3783,7 +3816,7 @@ fn py_spec_to_json_value(val: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> 
             } else {
                 voyager_ogm::spec::encode_non_string_key(json_type_name(&k))
             };
-            map.insert(key, py_spec_to_json_value(&v)?);
+            map.insert(key, py_spec_to_json_value_depth(&v, depth + 1)?);
         }
         Ok(serde_json::Value::Object(map))
     } else if val.hasattr("to_spec_dict")? {
@@ -3791,7 +3824,7 @@ fn py_spec_to_json_value(val: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> 
         // position: serialise it through its own Query Spec representation so
         // the Rust consumer sees a plain JSON document.
         let spec = val.call_method0("to_spec_dict")?;
-        py_spec_to_json_value(&spec)
+        py_spec_to_json_value_depth(&spec, depth + 1)
     } else if val.hasattr("isoformat")? {
         let iso: String = val.call_method0("isoformat")?.extract()?;
         Ok(serde_json::Value::String(iso))
@@ -3814,7 +3847,7 @@ fn py_spec_to_json_value(val: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> 
         }
     } else if val.hasattr("to_cypher_dict")? {
         let cypher_dict = val.call_method0("to_cypher_dict")?;
-        py_spec_to_json_value(&cypher_dict)
+        py_spec_to_json_value_depth(&cypher_dict, depth + 1)
     } else {
         let s: String = val.str()?.extract()?;
         Ok(serde_json::Value::String(s))
@@ -4205,10 +4238,24 @@ fn get_runtime_pid() -> u32 {
     RUNTIME_PID.load(AtomicOrdering::Acquire)
 }
 
+fn ensure_same_process(creator_pid: u32, handle_name: &str) -> PyResult<()> {
+    let current_pid = std::process::id();
+    if creator_pid != current_pid {
+        return Err(make_voyager_err(
+            voyager_ogm::ErrorCode::ForkedProcessHandle,
+            format!(
+                "{handle_name} cannot be used in a forked child process (created in PID {creator_pid}, used in PID {current_pid}); create a new Session or NativeClient in the child process"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Native asynchronous Rust network client managing connection pooling and wire protocols.
 #[pyclass(name = "NativeClient")]
 pub struct PyNativeClient {
     client: voyager_drivers::NativeClient,
+    creator_pid: u32,
 }
 
 #[pymethods]
@@ -4268,7 +4315,10 @@ impl PyNativeClient {
             },
         )
         .map_err(net_err_to_py)?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            creator_pid: std::process::id(),
+        })
     }
 
     /// Returns the target connection URI.
@@ -4285,6 +4335,7 @@ impl PyNativeClient {
 
     /// Synchronously returns the negotiated wire protocol version (e.g. `"5.4"` for Bolt), if any.
     fn protocol_version_sync(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         let client = self.client.clone();
         py.detach(|| get_tokio_runtime().block_on(async move { client.protocol_version().await }))
             .map_err(net_err_to_py)
@@ -4301,6 +4352,7 @@ impl PyNativeClient {
         query: String,
         params: Option<Bound<'py, PyDict>>,
     ) -> PyResult<PyNativeQueryResult> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         let params_map = py_dict_to_params(params)?;
         let client = self.client.clone();
         let query_result = py
@@ -4324,6 +4376,7 @@ impl PyNativeClient {
         query: String,
         params: Option<Bound<'py, PyDict>>,
     ) -> PyResult<PyNativeQueryResult> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         let params_map = py_dict_to_params(params)?;
         let client = self.client.clone();
         let query_result = py
@@ -4344,6 +4397,7 @@ impl PyNativeClient {
         query: String,
         params: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         let params_map = py_dict_to_params(params)?;
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
@@ -4364,6 +4418,7 @@ impl PyNativeClient {
         query: String,
         params: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         let params_map = py_dict_to_params(params)?;
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
@@ -4385,6 +4440,7 @@ impl PyNativeClient {
         params: Option<Bound<'py, PyDict>>,
         fetch_size: usize,
     ) -> PyResult<PyNativeResultStream> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         if fetch_size == 0 {
             return Err(PyValueError::new_err("fetch_size must be at least 1"));
         }
@@ -4409,6 +4465,7 @@ impl PyNativeClient {
         params: Option<Bound<'py, PyDict>>,
         fetch_size: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         if fetch_size == 0 {
             return Err(PyValueError::new_err("fetch_size must be at least 1"));
         }
@@ -4426,6 +4483,7 @@ impl PyNativeClient {
 
     /// Diagnostic pool telemetry snapshot for tests and connection-lease assertions.
     fn _pool_metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         let pool = self.client.pool();
         let snap = pool.metrics();
         let dict = PyDict::new(py);
@@ -4446,6 +4504,7 @@ impl PyNativeClient {
 
     /// Synchronously checks database connectivity.
     fn ping_sync(&self, py: Python<'_>) -> PyResult<bool> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         let client = self.client.clone();
         py.detach(|| get_tokio_runtime().block_on(async move { client.ping().await }))
             .map(|_| true)
@@ -4454,6 +4513,7 @@ impl PyNativeClient {
 
     /// Asynchronously checks database connectivity.
     fn ping<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
             client.ping().await.map(|_| true).map_err(net_err_to_py)
@@ -4462,6 +4522,7 @@ impl PyNativeClient {
 
     /// Synchronously leases one pooled connection and begins a native transaction.
     fn begin_transaction_sync(&self, py: Python<'_>) -> PyResult<PyNativeTransaction> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         let client = self.client.clone();
         let tx = py
             .detach(|| {
@@ -4473,6 +4534,7 @@ impl PyNativeClient {
 
     /// Asynchronously leases one pooled connection and begins a native transaction.
     fn begin_transaction<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
             let tx = client.begin_transaction().await.map_err(net_err_to_py)?;
@@ -4482,6 +4544,10 @@ impl PyNativeClient {
 
     /// Closes the connection pool synchronously.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
+        if self.creator_pid != std::process::id() {
+            // Never await parent pool shutdown or send wire close frames from a forked child.
+            return Ok(());
+        }
         let client = self.client.clone();
         py.detach(|| get_tokio_runtime().block_on(async move { client.close().await }));
         Ok(())
@@ -4489,6 +4555,9 @@ impl PyNativeClient {
 
     /// Asynchronously closes the connection pool without blocking the event loop.
     fn close_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if self.creator_pid != std::process::id() {
+            return tokio_future_into_py(py, async move { Ok(()) });
+        }
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
             client.close().await;
@@ -4565,6 +4634,7 @@ pub struct PyNativeTransaction {
     inner: Arc<parking_lot::Mutex<Option<NativeTransactionHandle>>>,
     state: Arc<AtomicU8>,
     supports_savepoints: bool,
+    creator_pid: u32,
 }
 
 impl PyNativeTransaction {
@@ -4574,6 +4644,7 @@ impl PyNativeTransaction {
             inner: Arc::new(parking_lot::Mutex::new(Some(tx))),
             state: Arc::new(AtomicU8::new(TX_STATE_ACTIVE)),
             supports_savepoints,
+            creator_pid: std::process::id(),
         }
     }
 
@@ -4668,6 +4739,7 @@ impl PyNativeTransaction {
         query: String,
         params: Option<Bound<'_, PyDict>>,
     ) -> PyResult<PyNativeQueryResult> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         let params_map = py_dict_to_params(params)?;
         let mut tx = self.take()?;
@@ -4689,6 +4761,7 @@ impl PyNativeTransaction {
         query: String,
         params: Option<Bound<'_, PyDict>>,
     ) -> PyResult<PyNativeQueryResult> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         let params_map = py_dict_to_params(params)?;
         let mut tx = self.take()?;
@@ -4710,6 +4783,7 @@ impl PyNativeTransaction {
         query: String,
         params: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         let params_map = py_dict_to_params(params)?;
         let inner = self.inner.clone();
@@ -4740,6 +4814,7 @@ impl PyNativeTransaction {
         query: String,
         params: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         let params_map = py_dict_to_params(params)?;
         let inner = self.inner.clone();
@@ -4771,6 +4846,7 @@ impl PyNativeTransaction {
         params: Option<Bound<'_, PyDict>>,
         fetch_size: usize,
     ) -> PyResult<PyNativeResultStream> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         if fetch_size == 0 {
             return Err(PyValueError::new_err("fetch_size must be at least 1"));
         }
@@ -4802,6 +4878,7 @@ impl PyNativeTransaction {
         params: Option<Bound<'py, PyDict>>,
         fetch_size: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         if fetch_size == 0 {
             return Err(PyValueError::new_err("fetch_size must be at least 1"));
         }
@@ -4831,6 +4908,7 @@ impl PyNativeTransaction {
 
     /// Synchronously commits the transaction.
     fn commit_sync(&self, py: Python<'_>) -> PyResult<()> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         let mut tx = self.take()?;
         let (tx, result) = py.detach(|| {
@@ -4852,6 +4930,7 @@ impl PyNativeTransaction {
 
     /// Asynchronously commits the transaction.
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         let inner = self.inner.clone();
         let state = self.state.clone();
@@ -4883,6 +4962,7 @@ impl PyNativeTransaction {
 
     /// Synchronously rolls the transaction back.
     fn rollback_sync(&self, py: Python<'_>) -> PyResult<()> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_rollback_allowed()?;
         let mut tx = self.take()?;
         let (tx, result) = py.detach(|| {
@@ -4904,6 +4984,7 @@ impl PyNativeTransaction {
 
     /// Asynchronously rolls the transaction back.
     fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_rollback_allowed()?;
         let inner = self.inner.clone();
         let state = self.state.clone();
@@ -4935,6 +5016,7 @@ impl PyNativeTransaction {
 
     /// Synchronously creates a real database savepoint.
     fn savepoint_sync(&self, py: Python<'_>, name: String) -> PyResult<()> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         self.ensure_savepoints()?;
         let mut tx = self.take()?;
@@ -4949,6 +5031,7 @@ impl PyNativeTransaction {
 
     /// Asynchronously creates a real database savepoint.
     fn savepoint<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         self.ensure_savepoints()?;
         let inner = self.inner.clone();
@@ -4973,7 +5056,8 @@ impl PyNativeTransaction {
 
     /// Synchronously rolls the transaction back to a savepoint.
     fn rollback_to_savepoint_sync(&self, py: Python<'_>, name: String) -> PyResult<()> {
-        self.ensure_active()?;
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
+        self.ensure_rollback_allowed()?;
         self.ensure_savepoints()?;
         let mut tx = self.take()?;
         let (tx, result) = py.detach(|| {
@@ -4992,7 +5076,8 @@ impl PyNativeTransaction {
         py: Python<'py>,
         name: String,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.ensure_active()?;
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
+        self.ensure_rollback_allowed()?;
         self.ensure_savepoints()?;
         let inner = self.inner.clone();
         let state = self.state.clone();
@@ -5016,6 +5101,7 @@ impl PyNativeTransaction {
 
     /// Synchronously releases a database savepoint.
     fn release_savepoint_sync(&self, py: Python<'_>, name: String) -> PyResult<()> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         self.ensure_savepoints()?;
         let mut tx = self.take()?;
@@ -5030,6 +5116,7 @@ impl PyNativeTransaction {
 
     /// Asynchronously releases a database savepoint.
     fn release_savepoint<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         self.ensure_savepoints()?;
         let inner = self.inner.clone();
@@ -5330,6 +5417,7 @@ struct NativeArrowStreamReader {
     inner: Arc<parking_lot::Mutex<Option<NativeStreamOwner>>>,
     state: Arc<AtomicU8>,
     summary: Arc<parking_lot::Mutex<voyager_drivers::QuerySummary>>,
+    creator_pid: u32,
 }
 
 impl NativeArrowStreamReader {
@@ -5342,6 +5430,7 @@ impl NativeArrowStreamReader {
             summary: Arc::new(parking_lot::Mutex::new(
                 voyager_drivers::QuerySummary::empty(),
             )),
+            creator_pid: std::process::id(),
         }
     }
 
@@ -5358,6 +5447,7 @@ impl NativeArrowStreamReader {
             inner,
             state,
             summary,
+            creator_pid: std::process::id(),
         }
     }
 }
@@ -5366,6 +5456,15 @@ impl Iterator for NativeArrowStreamReader {
     type Item = Result<arrow_array::RecordBatch, arrow_schema::ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let current_pid = std::process::id();
+        if self.creator_pid != current_pid {
+            return Some(Err(arrow_schema::ArrowError::ExternalError(Box::new(
+                StreamOpError::Runtime(format!(
+                    "NativeArrowStreamReader cannot be used in a forked child process (created in PID {}, used in PID {current_pid})",
+                    self.creator_pid
+                )),
+            ))));
+        }
         if let Some(first) = self.pending_first.take() {
             return Some(Ok(first));
         }
@@ -5450,6 +5549,7 @@ pub struct PyNativeResultStream {
     summary: Arc<parking_lot::Mutex<voyager_drivers::QuerySummary>>,
     consumed: Arc<AtomicBool>,
     locked_arrow_schema: Arc<parking_lot::Mutex<Option<Arc<arrow_schema::Schema>>>>,
+    creator_pid: u32,
 }
 
 impl PyNativeResultStream {
@@ -5472,6 +5572,7 @@ impl PyNativeResultStream {
             summary: Arc::new(parking_lot::Mutex::new(summary)),
             consumed: Arc::new(AtomicBool::new(false)),
             locked_arrow_schema: Arc::new(parking_lot::Mutex::new(None)),
+            creator_pid: std::process::id(),
         }
     }
 
@@ -5499,6 +5600,7 @@ impl PyNativeResultStream {
             summary: Arc::new(parking_lot::Mutex::new(summary)),
             consumed: Arc::new(AtomicBool::new(false)),
             locked_arrow_schema: Arc::new(parking_lot::Mutex::new(None)),
+            creator_pid: std::process::id(),
         }
     }
 
@@ -5588,6 +5690,7 @@ impl PyNativeResultStream {
 
     /// Synchronously pulls the next chunk as a row-backed `ArrowStream`, or `None` when exhausted.
     fn next_chunk_sync(&self, py: Python<'_>) -> PyResult<Option<PyArrowStream>> {
+        ensure_same_process(self.creator_pid, "NativeResultStream")?;
         if self.state.load(Ordering::Acquire) != STREAM_STATE_ACTIVE {
             return Ok(None);
         }
@@ -5607,6 +5710,7 @@ impl PyNativeResultStream {
 
     /// Asynchronously pulls the next chunk as a row-backed `ArrowStream`, or `None` when exhausted.
     fn next_chunk<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeResultStream")?;
         let inner = self.inner.clone();
         let state = self.state.clone();
         let summary = self.summary.clone();
@@ -5617,6 +5721,7 @@ impl PyNativeResultStream {
 
     /// Synchronously pulls the next chunk directly as a Python `list[dict]`, or `None` when exhausted.
     fn next_dicts_sync<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
+        ensure_same_process(self.creator_pid, "NativeResultStream")?;
         if self.state.load(Ordering::Acquire) != STREAM_STATE_ACTIVE {
             return Ok(None);
         }
@@ -5639,6 +5744,7 @@ impl PyNativeResultStream {
 
     /// Asynchronously pulls the next chunk directly as a Python `list[dict]`, or `None` when exhausted.
     fn next_dicts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeResultStream")?;
         let inner = self.inner.clone();
         let state = self.state.clone();
         let summary = self.summary.clone();
@@ -5649,6 +5755,11 @@ impl PyNativeResultStream {
 
     /// Synchronously closes the stream, discarding any unread server-side rows. Idempotent.
     fn close_sync(&self, py: Python<'_>) -> PyResult<()> {
+        if self.creator_pid != std::process::id() {
+            self.state.store(STREAM_STATE_CLOSED, Ordering::Release);
+            std::mem::forget(self.inner.lock().take());
+            return Ok(());
+        }
         if self.state.load(Ordering::Acquire) != STREAM_STATE_ACTIVE {
             return Ok(());
         }
@@ -5665,6 +5776,11 @@ impl PyNativeResultStream {
 
     /// Asynchronously closes the stream, discarding any unread server-side rows. Idempotent.
     fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if self.creator_pid != std::process::id() {
+            self.state.store(STREAM_STATE_CLOSED, Ordering::Release);
+            std::mem::forget(self.inner.lock().take());
+            return tokio_future_into_py(py, async move { Ok(()) });
+        }
         let inner = self.inner.clone();
         let state = self.state.clone();
         let summary = self.summary.clone();
@@ -5697,6 +5813,7 @@ impl PyNativeResultStream {
     }
 
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeResultStream")?;
         let inner = self.inner.clone();
         let state = self.state.clone();
         let summary = self.summary.clone();
@@ -5740,6 +5857,11 @@ impl PyNativeResultStream {
         _exc_val: Option<Bound<'py, PyAny>>,
         _exc_tb: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if self.creator_pid != std::process::id() {
+            self.state.store(STREAM_STATE_CLOSED, Ordering::Release);
+            std::mem::forget(self.inner.lock().take());
+            return tokio_future_into_py(py, async move { Ok(false) });
+        }
         let has_exc = exc_type.is_some_and(|e| !e.is_none());
         let inner = self.inner.clone();
         let state = self.state.clone();
@@ -5765,6 +5887,7 @@ impl PyNativeResultStream {
         py: Python<'py>,
         requested_schema: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, pyo3::types::PyCapsule>> {
+        ensure_same_process(self.creator_pid, "NativeResultStream")?;
         let _ = requested_schema;
         if self.consumed.swap(true, Ordering::SeqCst) {
             return Err(PyRuntimeError::new_err(
@@ -5964,6 +6087,18 @@ impl PyNativeCircuitRouter {
 /// `Optional[T]` and `T | None` map to the type of `T`; any other union maps to
 /// [`FieldType::Any`]. Other annotations are named by their `__name__`.
 fn annotation_field_type(ann: &Bound<'_, PyAny>) -> PyResult<FieldType> {
+    annotation_field_type_depth(ann, 0)
+}
+
+fn annotation_field_type_depth(ann: &Bound<'_, PyAny>, depth: usize) -> PyResult<FieldType> {
+    if depth > MAX_AST_DEPTH {
+        return Err(make_voyager_err(
+            voyager_ogm::ErrorCode::RecursionDepthExceeded,
+            format!(
+                "Maximum type annotation recursion depth exceeded ({MAX_AST_DEPTH}). Annotation is too deeply nested."
+            ),
+        ));
+    }
     if ann.is_none() {
         return Ok(FieldType::Any);
     }
@@ -5987,7 +6122,7 @@ fn annotation_field_type(ann: &Bound<'_, PyAny>) -> PyResult<FieldType> {
             }
         }
         return match members.as_slice() {
-            [single] => annotation_field_type(single),
+            [single] => annotation_field_type_depth(single, depth + 1),
             _ => Ok(FieldType::Any),
         };
     }

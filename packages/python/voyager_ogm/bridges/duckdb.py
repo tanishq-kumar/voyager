@@ -1204,13 +1204,17 @@ class DuckDbBridgeTransaction:
         self._ensure_executable()
         self._ensure_no_open_stream()
         bridge = self._bridge
-        bridge._ensure_duckpgq_for_statement(statement)
-        stmt, params = bridge._format_pgq_statement(statement, parameters or {})
-        params = _adapt_duckdb_parameters(stmt, params)
-        fetch_size = max(1, int(fetch_size))
-        stream = bridge._open_arrow_stream(
-            bridge.con, stmt, params, fetch_size, on_close=self._clear_open_stream
-        )
+        try:
+            bridge._ensure_duckpgq_for_statement(statement)
+            stmt, params = bridge._format_pgq_statement(statement, parameters or {})
+            params = _adapt_duckdb_parameters(stmt, params)
+            fetch_size = max(1, int(fetch_size))
+            stream = bridge._open_arrow_stream(
+                bridge.con, stmt, params, fetch_size, on_close=self._clear_open_stream
+            )
+        except BaseException:
+            self._mark_failed()
+            raise
         self._open_stream = True
         self._active_stream = stream
         return stream

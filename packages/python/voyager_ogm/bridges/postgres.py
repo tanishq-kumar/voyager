@@ -730,13 +730,17 @@ class PostgresBridgeTransaction:
         self._ensure_executable()
         self._ensure_no_open_stream()
         fetch_size = max(1, int(fetch_size))
-        stream = self._bridge._open_cursor_stream(
-            self._bridge.conn,
-            statement,
-            parameters or {},
-            fetch_size,
-            on_close=self._clear_open_stream,
-        )
+        try:
+            stream = self._bridge._open_cursor_stream(
+                self._bridge.conn,
+                statement,
+                parameters or {},
+                fetch_size,
+                on_close=self._clear_open_stream,
+            )
+        except BaseException:
+            self._mark_failed()
+            raise
         self._open_stream = True
         self._active_stream = stream
         return stream
@@ -896,11 +900,20 @@ class PostgresBridgeTransaction:
         self._execute_sql(f"SAVEPOINT {name}")
 
     def rollback_to_savepoint(self, name: str) -> None:
-        """Rolls back to a real SAVEPOINT."""
-        self._ensure_executable()
+        """Rolls back to a real SAVEPOINT, restoring ACTIVE state on success."""
+        if self._state not in ("ACTIVE", "FAILED"):
+            raise _transaction_error(
+                "Cannot rollback to savepoint on inactive transaction",
+                engine=self._engine_name(),
+            )
         self._ensure_no_open_stream()
         name = _validate_savepoint_name(name)
-        self._execute_sql(f"ROLLBACK TO SAVEPOINT {name}")
+        try:
+            self._execute_sql(f"ROLLBACK TO SAVEPOINT {name}")
+            self._state = "ACTIVE"
+        except BaseException:
+            self._mark_failed()
+            raise
 
     def release_savepoint(self, name: str) -> None:
         """Releases a real SAVEPOINT."""
