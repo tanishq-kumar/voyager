@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0-alpha.3] - 2026-12-02
+
 Third alpha of the 0.5 line. It adds pull-based result streaming across the native drivers and the Python SDK, a diagnostics registry with structured error and warning codes, and a round of OLTP performance and driver hardening work.
 
 Highlights of 0.5.0-alpha.3:
@@ -642,7 +644,9 @@ Breaking changes in the 0.4 line are marked **Breaking** in the sections below (
 
 
 
-[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.2...HEAD
+
+[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.3...HEAD
+[0.5.0-alpha.3]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.2...v0.5.0-alpha.3
 [0.5.0-alpha.2]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.1...v0.5.0-alpha.2
 [0.5.0-alpha.1]: https://github.com/tanishq-kumar/voyager/compare/v0.4.3...v0.5.0-alpha.1
 [0.4.3]: https://github.com/tanishq-kumar/voyager/compare/v0.4.2...v0.4.3
