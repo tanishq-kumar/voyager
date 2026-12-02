@@ -36,6 +36,7 @@ from typing import (
 from voyager_ogm.errors import (
     FieldConstraintError,
     SchemaValidationError,  # noqa: F401 - re-exported from voyager_ogm.models
+    VoyagerError,
     VoyagerSchemaWarning,
     emit_warning,
 )
@@ -128,6 +129,46 @@ def _attr_name_for_property(model: type[Any], prop_name: str) -> str:
         if _db_property_name(field_desc, attr) == prop_name:
             return attr
     return prop_name
+
+
+def _normalise_entity_values(model: type[Any], values: dict[str, Any]) -> dict[str, Any]:
+    """Maps database property names in constructor values to attribute names.
+
+    Reading a stored node returns a mapping keyed by database property names, so
+    ``Model(**row)`` must accept those names for fields declared with
+    ``Field(name=...)`` and store them under the Python attribute name. Values
+    may use either name, but not both for the same field.
+
+    Args:
+        model: Node or Relationship class being constructed.
+        values: Keyword values supplied to the constructor.
+
+    Returns:
+        A new mapping keyed by attribute name for declared fields.
+
+    Raises:
+        VoyagerError: If one field is supplied by both its attribute and
+            database property name.
+    """
+    schema = getattr(model, "_schema_fields", {})
+    if not schema:
+        return dict(values)
+    normalised: dict[str, Any] = {}
+    sources: dict[str, str] = {}
+    for key, value in values.items():
+        attr = key if key in schema else _attr_name_for_property(model, key)
+        previous = sources.get(attr)
+        if previous is not None and previous != key:
+            db_name = _db_property_name(schema.get(attr), attr)
+            raise VoyagerError(
+                f"{model.__name__}() received both '{previous}' and '{key}' for field "
+                f"'{attr}' (database name '{db_name}'). Use the attribute name or the "
+                "database name, not both.",
+                code="INVALID_INPUT",
+            )
+        sources[attr] = key
+        normalised[attr] = value
+    return normalised
 
 
 def _hydrate_field_value(field_desc: Mapped[Any] | None, value: Any) -> Any:
@@ -2414,6 +2455,7 @@ class Node:
             used_legacy_alias = alias_kw is not None
 
         session = values.pop("session", None)
+        values = _normalise_entity_values(self.__class__, values)
         if used_legacy_alias:
             cls_name = type(self).__name__
             shaped = "None" if alias_arg is None else repr(alias_arg)
@@ -2515,7 +2557,12 @@ class Node:
 
         record = {k: serialize_param_value(v) for k, v in self._dirty_fields.items()}
         primary_val = self.get(resolved_key_field)
-        if primary_val is not None:
+        primary_attr = _attr_name_for_property(self.__class__, resolved_key_field)
+        if (
+            primary_val is not None
+            and primary_attr not in record
+            and resolved_key_field not in record
+        ):
             record[resolved_key_field] = serialize_param_value(primary_val)
 
         plan = active_session.bulk_upsert(
@@ -2573,7 +2620,12 @@ class Node:
 
         record = {k: serialize_param_value(v) for k, v in self._dirty_fields.items()}
         primary_val = self.get(resolved_key_field)
-        if primary_val is not None:
+        primary_attr = _attr_name_for_property(self.__class__, resolved_key_field)
+        if (
+            primary_val is not None
+            and primary_attr not in record
+            and resolved_key_field not in record
+        ):
             record[resolved_key_field] = serialize_param_value(primary_val)
 
         plan = active_session.bulk_upsert(
@@ -2911,6 +2963,7 @@ class Relationship:
         auto_alias = alias_arg is None
         self._cached_alias = self._alias
         self._bound_fields: dict[str, BoundField[Any]] = {}
+        values = _normalise_entity_values(self.__class__, values)
         hydrated_values: dict[str, Any] = {}
         schema = getattr(self, "_schema_fields", {})
         for k, v in values.items():
