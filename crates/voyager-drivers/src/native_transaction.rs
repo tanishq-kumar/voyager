@@ -389,7 +389,8 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
             self.state = NativeTransactionState::RolledBack;
             return Ok(());
         }
-        if conn.is_broken() {
+        if conn.is_broken() || (!conn.is_valid() && !conn.can_rollback()) {
+            conn.mark_broken();
             drop(conn);
             self.state = NativeTransactionState::RolledBack;
             return Ok(());

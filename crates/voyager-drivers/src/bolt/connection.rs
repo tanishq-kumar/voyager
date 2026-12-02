@@ -11,8 +11,8 @@ use tokio::time::timeout;
 use tracing::debug;
 
 use super::decode_result::{
-    BoltResultDecoder, PullSuccessMeta, decode_pull_success_metadata, decode_pull_success_summary,
-    decode_run_success_columns, decode_run_success_metadata, peek_bolt_message_tag,
+    BoltResultDecoder, PullSuccessMeta, decode_pull_success_metadata, decode_run_success_columns,
+    decode_run_success_metadata, peek_bolt_message_tag,
 };
 use super::messages::{
     BoltRequest, BoltResponse, encode_discard_message, encode_pull_all_message,
@@ -1017,9 +1017,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 continue;
             }
 
-            if let Some(summary) = decode_pull_success_summary(&frame)? {
+            if let Some(meta) = decode_pull_success_metadata(&frame)? {
+                if let Some(bm) = meta.bookmark {
+                    self.last_bookmark = Some(bm);
+                }
                 self.is_valid = true;
-                break summary;
+                break meta.summary;
             }
 
             let mut owned_frame = bytes::Bytes::copy_from_slice(&frame);
@@ -1035,6 +1038,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     );
                 }
                 BoltResponse::Success { metadata } => {
+                    self.update_bookmark_from_map(&metadata);
                     self.is_valid = true;
                     break Self::parse_summary_metrics(&metadata);
                 }
@@ -1827,6 +1831,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncConnection for BoltCo
 
     fn is_in_transaction(&self) -> bool {
         self.in_transaction
+    }
+
+    fn can_rollback(&self) -> bool {
+        self.is_valid && self.in_transaction
     }
 
     async fn close(&mut self) -> Result<()> {

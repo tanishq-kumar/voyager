@@ -1054,6 +1054,9 @@ impl PostgresConnection {
             }
 
             if let Some(err) = response.error {
+                if plan.needs_parse {
+                    self.prepared_statements.remove(&key);
+                }
                 let code = response.error_code.as_deref();
                 let invalid_statement = code == Some(SQLSTATE_INVALID_STATEMENT_NAME);
                 let plan_changed = code == Some(SQLSTATE_CACHED_PLAN_RESULT_TYPE_CHANGED);
@@ -1740,7 +1743,9 @@ impl AsyncConnection for PostgresConnection {
     }
 
     fn can_rollback(&self) -> bool {
-        self.transaction_status != TransactionStatus::Idle
+        !self.is_broken
+            && !self.has_active_portal
+            && self.transaction_status != TransactionStatus::Idle
     }
 
     async fn close(&mut self) -> Result<()> {

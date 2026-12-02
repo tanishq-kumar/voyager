@@ -2227,3 +2227,79 @@ async fn test_bolt_stream_prefetch_early_close_and_drop() {
 
     client.close().await;
 }
+
+#[tokio::test]
+async fn test_bolt_execute_and_execute_with_mode_update_last_bookmark() {
+    use tokio::io::AsyncWriteExt;
+    use voyager_drivers::bolt::{BoltVersion, encode_chunks};
+    use voyager_drivers::engine::ResultMode;
+
+    fn frame_resp(resp: &BoltResponse) -> Vec<u8> {
+        let val = match resp {
+            BoltResponse::Success { metadata } => BoltValue::Structure {
+                tag: 0x70,
+                fields: vec![BoltValue::Map(metadata.clone())],
+            },
+            BoltResponse::Record { fields } => BoltValue::Structure {
+                tag: 0x71,
+                fields: vec![BoltValue::List(fields.clone())],
+            },
+            _ => unreachable!(),
+        };
+        let mut payload = BytesMut::new();
+        PackStream::encode(&val, &mut payload);
+        let mut wire = BytesMut::new();
+        encode_chunks(&payload, &mut wire);
+        wire.to_vec()
+    }
+
+    let (client_stream, mut server_stream) = tokio::io::duplex(65536);
+    let server = tokio::spawn(async move {
+        let bookmarks = ["bm:exec-default", "bm:exec-rows", "bm:exec-arrow"];
+        for bm in bookmarks {
+            let _run = read_message_frame(&mut server_stream).await.unwrap();
+            let _pull = read_message_frame(&mut server_stream).await.unwrap();
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&frame_resp(&BoltResponse::Success {
+                metadata: HashMap::from([(
+                    "fields".to_string(),
+                    BoltValue::List(vec![BoltValue::String("x".to_string())]),
+                )]),
+            }));
+            wire.extend_from_slice(&frame_resp(&BoltResponse::Record {
+                fields: vec![BoltValue::Integer(1)],
+            }));
+            wire.extend_from_slice(&frame_resp(&BoltResponse::Success {
+                metadata: HashMap::from([("bookmark".to_string(), BoltValue::String(bm.into()))]),
+            }));
+            server_stream.write_all(&wire).await.unwrap();
+            server_stream.flush().await.unwrap();
+        }
+    });
+
+    let mut conn = BoltConnection::from_stream(client_stream, BoltVersion { major: 5, minor: 4 });
+    assert!(conn.last_bookmark.is_none());
+
+    let res_default = conn
+        .execute("RETURN 1 AS x", &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(res_default.row_count(), 1);
+    assert_eq!(conn.last_bookmark.as_deref(), Some("bm:exec-default"));
+
+    let res_rows = conn
+        .execute_with_mode("RETURN 1 AS x", &HashMap::new(), ResultMode::Rows)
+        .await
+        .unwrap();
+    assert_eq!(res_rows.row_count(), 1);
+    assert_eq!(conn.last_bookmark.as_deref(), Some("bm:exec-rows"));
+
+    let res_arrow = conn
+        .execute_with_mode("RETURN 1 AS x", &HashMap::new(), ResultMode::Arrow)
+        .await
+        .unwrap();
+    assert_eq!(res_arrow.row_count(), 1);
+    assert_eq!(conn.last_bookmark.as_deref(), Some("bm:exec-arrow"));
+
+    server.await.unwrap();
+}

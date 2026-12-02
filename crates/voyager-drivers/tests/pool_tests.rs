@@ -996,3 +996,54 @@ async fn test_pool_exhaustion_with_active_bolt_stream_and_buffered_immediate_rel
     assert_eq!(c2.num_rows(), 1);
     assert!(buf_stream.next_chunk().await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn test_pool_handover_permit_and_connection_cancellation_serves_next_waiter() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let factory = Arc::new(MockConnectionFactory::new());
+    let config = PoolConfig::new()
+        .with_max_size(1)
+        .with_acquire_timeout(Duration::from_secs(5));
+    let pool = ConnectionPool::new(config, factory);
+
+    // 1. Handover::Permit path: broken connection hands permit to waiter 1, waiter 1 is
+    //    cancelled before consuming it, waiter 2 must receive it promptly (not at AcquireTimeout).
+    let mut c1 = pool.acquire().await.expect("acquire c1");
+    let mut w1 = Box::pin(pool.acquire());
+    let mut w2 = Box::pin(pool.acquire());
+    let mut w3 = Box::pin(pool.acquire());
+
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(w1.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(w2.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(w3.as_mut().poll(&mut cx), Poll::Pending));
+
+    c1.mark_broken();
+    drop(c1); // sends Handover::Permit to w1
+    drop(w1); // unconsumed permit must return through handle_permit_return to w2
+
+    let c2 = tokio::time::timeout(Duration::from_millis(250), w2)
+        .await
+        .expect("waiter 2 must not stall until AcquireTimeout after Handover::Permit cancel")
+        .expect("waiter 2 acquire must succeed");
+
+    // 2. Handover::Connection path: healthy connection returned to w3 after another waiter
+    //    ahead of it is cancelled before polling its channel.
+    let mut w4 = Box::pin(pool.acquire());
+    assert!(matches!(w4.as_mut().poll(&mut cx), Poll::Pending));
+
+    drop(c2); // sends Handover::Connection to w3
+    drop(w3); // unconsumed connection must recycle to w4
+
+    let c4 = tokio::time::timeout(Duration::from_millis(250), w4)
+        .await
+        .expect("waiter 4 must not stall until AcquireTimeout after Handover::Connection cancel")
+        .expect("waiter 4 acquire must succeed");
+    drop(c4);
+
+    assert_eq!(pool.idle_count(), 1);
+    assert_eq!(pool.active_count(), 0);
+    assert_eq!(pool.metrics().acquire_timeout_count, 0);
+}

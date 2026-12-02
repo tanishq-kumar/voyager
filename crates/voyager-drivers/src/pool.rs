@@ -21,12 +21,43 @@ struct IdleEntry<C: AsyncConnection> {
     last_used_at: Instant,
 }
 
+/// RAII guard for a handed-over semaphore permit that returns itself to the next waiter
+/// if dropped unconsumed (for example when the waiter times out or is cancelled).
+struct HandoverPermit<C: AsyncConnection + 'static> {
+    permit: Option<OwnedSemaphorePermit>,
+    pool: Option<Arc<PoolInner<C>>>,
+}
+
+impl<C: AsyncConnection + 'static> HandoverPermit<C> {
+    fn new(pool: Arc<PoolInner<C>>, permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            permit: Some(permit),
+            pool: Some(pool),
+        }
+    }
+
+    fn take(mut self) -> OwnedSemaphorePermit {
+        self.pool = None;
+        self.permit.take().expect("HandoverPermit taken twice")
+    }
+}
+
+impl<C: AsyncConnection + 'static> Drop for HandoverPermit<C> {
+    fn drop(&mut self) {
+        let permit = self.permit.take();
+        let pool = self.pool.take();
+        if let (Some(permit), Some(pool)) = (permit, pool) {
+            pool.handle_permit_return(Some(permit));
+        }
+    }
+}
+
 /// Direct handover payload transferred to a waiting checkout task under saturation.
 enum Handover<C: AsyncConnection + 'static> {
     /// A ready-to-use pooled connection with its active lease permit.
     Connection(PooledConnection<C>),
     /// A released permit allowing the waiter to establish a replacement connection.
-    Permit(OwnedSemaphorePermit),
+    Permit(HandoverPermit<C>),
 }
 
 type WaiterSender<C> = oneshot::Sender<Handover<C>>;
@@ -103,14 +134,14 @@ impl<C: AsyncConnection + 'static> PoolInner<C> {
                         current_conn = c;
                         current_permit = p;
                     }
-                    Err(Handover::Permit(p)) => {
+                    Err(Handover::Permit(guard)) => {
                         // `oneshot::Sender::send` returns the value it was given, so this
                         // arm is unreachable today; recover instead of panicking, since this
                         // runs on the `Drop for PooledConnection` path where a panic can abort.
                         warn!(
                             "Handover invariant violated: permit returned while handing over connection; dropping stray permit"
                         );
-                        drop(p);
+                        drop(guard.take());
                     }
                 }
             }
@@ -129,16 +160,17 @@ impl<C: AsyncConnection + 'static> PoolInner<C> {
     }
 
     /// Handles returning a permit back to waiters or dropping it to replenish the semaphore.
-    fn handle_permit_return(&self, mut permit: Option<OwnedSemaphorePermit>) {
+    fn handle_permit_return(self: &Arc<Self>, mut permit: Option<OwnedSemaphorePermit>) {
         if let Some(p) = permit.take() {
             let mut waiters = self.waiters.lock();
             let mut current_permit = p;
             while let Some(tx) = waiters.pop_front() {
                 if !tx.is_closed() {
-                    match tx.send(Handover::Permit(current_permit)) {
+                    let guard = HandoverPermit::new(self.clone(), current_permit);
+                    match tx.send(Handover::Permit(guard)) {
                         Ok(()) => return,
-                        Err(Handover::Permit(ret_p)) => {
-                            current_permit = ret_p;
+                        Err(Handover::Permit(ret_guard)) => {
+                            current_permit = ret_guard.take();
                         }
                         Err(Handover::Connection(returned_pooled)) => {
                             // `oneshot::Sender::send` returns the value it was given, so
@@ -288,8 +320,8 @@ impl<C: AsyncConnection + 'static> ConnectionPool<C> {
                         let candidate = conn.map(|c| (c, created_at, Instant::now()));
                         return self.obtain_with_permit(permit, candidate).await;
                     }
-                    Ok(Ok(Handover::Permit(permit))) => {
-                        return self.obtain_with_permit(permit, None).await;
+                    Ok(Ok(Handover::Permit(guard))) => {
+                        return self.obtain_with_permit(guard.take(), None).await;
                     }
                     Ok(Err(_)) => {
                         return Err(NetError::Closed(

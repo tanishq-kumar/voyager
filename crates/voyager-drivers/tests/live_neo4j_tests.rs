@@ -769,3 +769,107 @@ async fn test_live_neo4j_stream_ttfb_1k_vs_100k() {
 
     client.close().await;
 }
+
+#[tokio::test]
+async fn test_live_neo4j_native_transaction_rollback_after_query_timeout() {
+    if !is_neo4j_online().await {
+        eprintln!("[SKIP] Live Neo4j instance is not reachable on 127.0.0.1:7687");
+        return;
+    }
+
+    use std::time::Duration;
+    use voyager_drivers::engine::ResultMode;
+    use voyager_drivers::{NativeTransaction, NativeTransactionState, NetError};
+
+    let cfg = PoolConfig {
+        max_size: 1,
+        ..Default::default()
+    };
+    let pool: ConnectionPool<Box<dyn AsyncConnection>> = ConnectionPool::from_fn(cfg, || async {
+        let bcfg = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+        let mut c = BoltConnection::connect(&bcfg).await?;
+        c.set_query_timeout(Some(Duration::from_millis(120)));
+        Ok(Box::new(c) as Box<dyn AsyncConnection>)
+    });
+
+    let mut tx = NativeTransaction::begin(pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    let err = tx
+        .execute_rows(
+            "UNWIND range(1, 20000) AS x UNWIND range(1, 2000) AS y RETURN count(*)",
+            &HashMap::new(),
+        )
+        .await
+        .expect_err("heavy cartesian UNWIND must hit 120ms query_timeout");
+    assert!(matches!(err, NetError::Timeout(_)), "got: {err:?}");
+
+    tx.rollback()
+        .await
+        .expect("rollback after query_timeout must succeed");
+    assert_eq!(tx.state(), NativeTransactionState::RolledBack);
+    assert_eq!(pool.total_count(), 0);
+    drop(tx);
+
+    let mut follow_conn = pool.acquire().await.unwrap();
+    let follow = follow_conn
+        .execute_with_mode("RETURN 42 AS ok", &HashMap::new(), ResultMode::Rows)
+        .await
+        .unwrap();
+    assert_eq!(
+        follow.result_rows.as_deref().map(Vec::as_slice),
+        Some(&[vec![voyager_drivers::ResultValue::Int(42)]][..])
+    );
+    drop(follow_conn);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_live_neo4j_execute_updates_last_bookmark() {
+    if !is_neo4j_online().await {
+        eprintln!("[SKIP] Live Neo4j instance is not reachable on 127.0.0.1:7687");
+        return;
+    }
+
+    use voyager_drivers::engine::ResultMode;
+
+    let bcfg = ConnectionConfig::from_uri(NEO4J_URI).with_auth(NEO4J_USER, NEO4J_PASS);
+    let mut conn = BoltConnection::connect(&bcfg).await.unwrap();
+    assert!(conn.last_bookmark.is_none());
+
+    conn.execute_with_mode(
+        "CREATE (n:`zz_fix506_BM` {k: 1}) RETURN n.k AS k",
+        &HashMap::new(),
+        ResultMode::Rows,
+    )
+    .await
+    .unwrap();
+    let bm1 = conn
+        .last_bookmark
+        .clone()
+        .expect("execute_with_mode(Rows) must populate last_bookmark");
+
+    conn.execute_with_mode(
+        "CREATE (n:`zz_fix506_BM` {k: 2}) RETURN n.k AS k",
+        &HashMap::new(),
+        ResultMode::Arrow,
+    )
+    .await
+    .unwrap();
+    let bm2 = conn
+        .last_bookmark
+        .clone()
+        .expect("execute_with_mode(Arrow) must populate last_bookmark");
+    assert_ne!(bm1, bm2);
+
+    conn.execute("MATCH (n:`zz_fix506_BM`) DETACH DELETE n", &HashMap::new())
+        .await
+        .unwrap();
+    let bm3 = conn
+        .last_bookmark
+        .clone()
+        .expect("execute() must populate last_bookmark");
+    assert_ne!(bm2, bm3);
+
+    conn.close().await.unwrap();
+}
