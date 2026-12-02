@@ -1394,9 +1394,10 @@ fn parse_hms_duration_token(tok: &str) -> Option<(i64, i64)> {
     } else {
         0
     };
-    let total_secs = h.checked_mul(3_600)?.checked_add(m * 60 + s)?;
+    let m_secs = m.checked_mul(60)?;
+    let total_secs = h.checked_mul(3_600)?.checked_add(m_secs)?.checked_add(s)?;
     if neg {
-        Some((-total_secs, -nanos))
+        Some((total_secs.checked_neg()?, nanos.checked_neg()?))
     } else {
         Some((total_secs, nanos))
     }
@@ -1430,7 +1431,7 @@ fn parse_pg_interval_sec_decimal(raw: &str) -> Option<(i64, i64)> {
         0
     };
     if neg {
-        Some((-secs, -nanos))
+        Some((secs.checked_neg()?, nanos.checked_neg()?))
     } else {
         Some((secs, nanos))
     }
@@ -1505,9 +1506,9 @@ fn parse_pg_iso_duration(raw: &str) -> Option<BoltDuration> {
     seconds = seconds.checked_add(extra_secs)?;
     nanoseconds = nanoseconds.rem_euclid(1_000_000_000);
     if overall_neg {
-        months = -months;
-        days = -days;
-        seconds = -seconds;
+        months = months.checked_neg()?;
+        days = days.checked_neg()?;
+        seconds = seconds.checked_neg()?;
         if nanoseconds != 0 {
             seconds = seconds.checked_sub(1)?;
             nanoseconds = 1_000_000_000 - nanoseconds;
@@ -1641,10 +1642,14 @@ fn parse_pg_interval(raw: &str) -> Option<BoltDuration> {
     let total_ns = (seconds as i128)
         .checked_mul(1_000_000_000)?
         .checked_add(nanoseconds as i128)?;
-    let total_ns = if ago { -total_ns } else { total_ns };
+    let total_ns = if ago {
+        total_ns.checked_neg()?
+    } else {
+        total_ns
+    };
     if ago {
-        months = -months;
-        days = -days;
+        months = months.checked_neg()?;
+        days = days.checked_neg()?;
     }
     let norm_secs = i64::try_from(total_ns / 1_000_000_000).ok()?;
     let norm_ns = (total_ns % 1_000_000_000) as i64;
@@ -1847,12 +1852,12 @@ fn decode_pg_scalar_cell(raw: &str, oid: i32, field_name: &str) -> Result<Option
             })))),
         },
         1184 => match parse_pg_timestamptz_micros(raw) {
-            Some((us, 0)) => Ok(Some(ResultValue::DateTime(Box::new(ResultDateTime {
+            Some((us, offset_secs)) => Ok(Some(ResultValue::DateTime(Box::new(ResultDateTime {
                 seconds: us.div_euclid(1_000_000),
                 nanoseconds: us.rem_euclid(1_000_000) * 1_000,
-                tz: ResultTimezone::Offset(0),
+                tz: ResultTimezone::Offset(offset_secs),
             })))),
-            _ => Ok(Some(ResultValue::TypedText(Box::new(ResultTypedText {
+            None => Ok(Some(ResultValue::TypedText(Box::new(ResultTypedText {
                 meta_type: META_TYPE_DATETIME_TZ,
                 text: raw.into(),
             })))),
@@ -3485,5 +3490,96 @@ mod pg_array_tests {
             parse_agtype("99999999999999999999999999").unwrap(),
             AgeValue::Float(_)
         ));
+    }
+
+    #[test]
+    fn interval_i64_min_negation_falls_back_without_panic() {
+        let hostile_inputs = [
+            "-P-9223372036854775808M",
+            "-P-9223372036854775808Y",
+            "-P-9223372036854775808D",
+            "-PT-9223372036854775808S",
+            "-9223372036854775808 mons ago",
+            "-9223372036854775808 days ago",
+            "-9223372036854775808:00:00",
+            "--9223372036854775808:00:00",
+            "-0:0:-9223372036854775808 ago",
+            "0:-9223372036854775808:0",
+            "--9223372036854775808",
+            "--9223372036854775808 ago",
+        ];
+
+        for raw in hostile_inputs {
+            assert_eq!(parse_pg_interval(raw), None, "expected None for {raw:?}");
+            let batch = rows_to_record_batch_with_column_types(
+                &["iv".to_string()],
+                &[vec![Some(raw.to_string())]],
+                &[false],
+                &[1186],
+            )
+            .expect("hostile interval must fall back cleanly without error or panic");
+            assert_eq!(batch.schema().field(0).data_type(), &DataType::Utf8);
+            assert_eq!(
+                batch
+                    .schema()
+                    .field(0)
+                    .metadata()
+                    .get(VOYAGER_META_TYPE)
+                    .map(String::as_str),
+                Some(META_TYPE_DURATION)
+            );
+        }
+    }
+
+    #[test]
+    fn timestamptz_non_utc_offset_decodes_to_datetime_and_utc_arrow() {
+        use arrow_schema::TimeUnit;
+
+        let raw = "2026-01-15 10:11:12+05:30";
+        let decoded = decode_pg_scalar_cell(raw, 1184, "tz").unwrap().unwrap();
+        assert_eq!(
+            decoded,
+            ResultValue::DateTime(Box::new(ResultDateTime {
+                seconds: 1_768_452_072,
+                nanoseconds: 0,
+                tz: ResultTimezone::Offset(19_800),
+            }))
+        );
+
+        let batch = rows_to_record_batch_with_column_types(
+            &["tz".to_string(), "tz_arr".to_string()],
+            &[vec![Some(raw.to_string()), Some(format!("{{{raw}}}"))]],
+            &[false, false],
+            &[1184, 1185],
+        )
+        .unwrap();
+        assert_eq!(
+            batch.schema().field(0).data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+        );
+        assert_eq!(
+            batch.schema().field(1).data_type(),
+            &DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            )))
+        );
+        assert_eq!(
+            batch
+                .column(0)
+                .as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+                .value(0),
+            1_768_452_072_000_000
+        );
+        assert_eq!(
+            batch
+                .column(1)
+                .as_list::<i32>()
+                .value(0)
+                .as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+                .value(0),
+            1_768_452_072_000_000
+        );
     }
 }

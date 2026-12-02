@@ -242,7 +242,7 @@ impl TestkitBackend {
                 for step_idx in 0..(p.sequence.len() / 2) {
                     let rel_code = p.sequence[2 * step_idx];
                     let next_node_idx = p.sequence[2 * step_idx + 1] as usize;
-                    let rel_idx = (rel_code.abs() - 1) as usize;
+                    let rel_idx = rel_code.unsigned_abs().saturating_sub(1) as usize;
 
                     if let (Some(prev_node), Some(next_node), Some(unbound_rel)) = (
                         p.nodes.get(current_node_idx),

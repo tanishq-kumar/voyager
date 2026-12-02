@@ -1407,17 +1407,6 @@ pub(crate) fn decode_pull_success_metadata(frame: &[u8]) -> Result<Option<PullSu
     }))
 }
 
-/// Decodes [`crate::engine::QuerySummary`] metrics from a Bolt `PULL` `SUCCESS` (`0x70`) frame
-/// without allocating a metadata `HashMap`, nested `stats` `HashMap`, or `BoltValue` enum.
-///
-/// Returns `Ok(None)` when the frame tag is not `0x70` (for example `0x7F FAILURE`).
-#[cfg(feature = "bolt")]
-pub(crate) fn decode_pull_success_summary(
-    frame: &[u8],
-) -> Result<Option<crate::engine::QuerySummary>> {
-    Ok(decode_pull_success_metadata(frame)?.map(|m| m.summary))
-}
-
 /// Lightweight zero-copy cursor over a PackStream byte slice.
 struct SliceCursor<'a> {
     data: &'a [u8],
@@ -2196,7 +2185,9 @@ mod tests {
         };
         let mut pull_buf = BytesMut::new();
         PackStream::encode(&pull_success, &mut pull_buf);
-        let summary = decode_pull_success_summary(&pull_buf).unwrap().unwrap();
+        let meta = decode_pull_success_metadata(&pull_buf).unwrap().unwrap();
+        let summary = meta.summary;
+        assert_eq!(meta.bookmark.as_deref(), Some("bm:1"));
         assert_eq!(summary.nodes_created, 3);
         assert_eq!(summary.nodes_deleted, 1);
         assert_eq!(summary.relationships_created, 2);
@@ -2216,7 +2207,7 @@ mod tests {
         let mut fail_buf = BytesMut::new();
         PackStream::encode(&failure, &mut fail_buf);
         assert!(decode_run_success_columns(&fail_buf).unwrap().is_none());
-        assert!(decode_pull_success_summary(&fail_buf).unwrap().is_none());
+        assert!(decode_pull_success_metadata(&fail_buf).unwrap().is_none());
 
         // Malformed UTF-8 in skipped metadata string is rejected
         let bad_run: &[u8] = &[0xB1, 0x70, 0xA1, 0x81, b'x', 0x82, 0xFF, 0xFE];

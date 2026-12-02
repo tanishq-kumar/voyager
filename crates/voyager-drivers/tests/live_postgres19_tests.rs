@@ -1078,3 +1078,183 @@ async fn test_live_postgres19_stream_ttfb_1k_vs_100k() {
 
     client.close().await;
 }
+
+#[tokio::test]
+async fn test_live_postgres19_failed_parse_does_not_poison_explicit_tx() {
+    let mut conn = match get_pg19_connection().await {
+        Some(c) => c,
+        None => return,
+    };
+
+    use voyager_drivers::engine::ResultMode;
+    use voyager_drivers::params::ParamValue;
+
+    let tbl = "zz_fix506_pg_cache_repro";
+    let _ = conn
+        .execute(&format!("DROP TABLE IF EXISTS \"{tbl}\""), &HashMap::new())
+        .await;
+
+    let query = format!("SELECT id FROM \"{tbl}\" WHERE id = $v");
+    let params = HashMap::from([("v".to_string(), ParamValue::Json(serde_json::json!(1)))]);
+
+    // 1. Initial Parse fails because the table does not exist yet (SQLSTATE 42P01).
+    let err = conn
+        .execute_with_mode(&query, &params, ResultMode::Rows)
+        .await
+        .expect_err("query against missing table must fail");
+    assert!(
+        err.to_string().contains("42P01"),
+        "expected 42P01 missing-table error, got: {err}"
+    );
+
+    // 2. Create and populate the table, then run the exact same query inside an explicit tx.
+    conn.execute(&format!("CREATE TABLE \"{tbl}\" (id int)"), &HashMap::new())
+        .await
+        .unwrap();
+    conn.execute(
+        &format!("INSERT INTO \"{tbl}\" VALUES (1)"),
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
+
+    conn.begin_transaction().await.unwrap();
+    let res = conn
+        .execute_with_mode(&query, &params, ResultMode::Rows)
+        .await
+        .expect("re-running query in explicit tx after failed Parse must succeed");
+    assert_eq!(
+        res.result_rows.as_deref().map(Vec::as_slice),
+        Some(&[vec![voyager_drivers::ResultValue::Int(1)]][..])
+    );
+    conn.commit_transaction().await.unwrap();
+
+    let _ = conn
+        .execute(&format!("DROP TABLE IF EXISTS \"{tbl}\""), &HashMap::new())
+        .await;
+    let _ = conn.close().await;
+}
+
+#[tokio::test]
+async fn test_live_postgres19_native_transaction_rollback_after_query_timeout() {
+    if get_pg19_connection().await.is_none() {
+        return;
+    }
+
+    use std::time::Duration;
+    use voyager_drivers::config::PoolConfig;
+    use voyager_drivers::pool::ConnectionPool;
+    use voyager_drivers::{NativeTransaction, NativeTransactionState, NetError};
+
+    let cfg = PoolConfig {
+        max_size: 1,
+        ..Default::default()
+    };
+    let pool: ConnectionPool<Box<dyn AsyncConnection>> = ConnectionPool::from_fn(cfg, || async {
+        let parsed = ParsedUri::parse(&pg19_uri())?;
+        let mut c = PostgresConnection::connect(&parsed).await?;
+        c.set_query_timeout(Some(Duration::from_millis(120)));
+        Ok(Box::new(c) as Box<dyn AsyncConnection>)
+    });
+
+    let mut tx = NativeTransaction::begin(pool.acquire().await.unwrap())
+        .await
+        .unwrap();
+    let err = tx
+        .execute_rows("SELECT pg_sleep(2)", &HashMap::new())
+        .await
+        .expect_err("pg_sleep(2) must hit 120ms query_timeout");
+    assert!(matches!(err, NetError::Timeout(_)), "got: {err:?}");
+
+    tx.rollback()
+        .await
+        .expect("rollback after query_timeout must succeed");
+    assert_eq!(tx.state(), NativeTransactionState::RolledBack);
+    assert_eq!(pool.total_count(), 0);
+    drop(tx);
+
+    let mut follow_conn = pool.acquire().await.unwrap();
+    let follow = follow_conn
+        .execute_with_mode(
+            "SELECT 42 AS ok",
+            &HashMap::new(),
+            voyager_drivers::engine::ResultMode::Rows,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        follow.result_rows.as_deref().map(Vec::as_slice),
+        Some(&[vec![voyager_drivers::ResultValue::Int(42)]][..])
+    );
+    drop(follow_conn);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn test_live_postgres19_timestamptz_non_utc_session_offset() {
+    if get_pg19_connection().await.is_none() {
+        return;
+    }
+
+    use arrow_array::cast::AsArray;
+    use arrow_schema::{DataType, TimeUnit};
+    use voyager_drivers::value::ResultTimezone;
+    use voyager_drivers::{NativeClient, ResultValue};
+
+    let client = NativeClient::new(&pg19_uri(), None).unwrap();
+    let mut tx = client.begin_transaction().await.unwrap();
+    tx.execute("SET LOCAL TIME ZONE 'Asia/Kolkata'", &HashMap::new())
+        .await
+        .unwrap();
+
+    let q = "SELECT \
+        '2026-01-15 10:11:12+05:30'::timestamptz AS tz, \
+        ARRAY['2026-01-15 10:11:12+05:30'::timestamptz] AS tz_arr";
+    let rows_res = tx.execute_rows(q, &HashMap::new()).await.unwrap();
+    let arr_res = tx.execute_arrow(q, &HashMap::new()).await.unwrap();
+    tx.rollback().await.unwrap();
+
+    // 2026-01-15 10:11:12+05:30 == 2026-01-15 04:41:12Z == 1_768_452_072s
+    let rows = rows_res.result_rows.as_ref().expect("result_rows");
+    assert_eq!(rows.len(), 1);
+    let scalar_dt = &rows[0][0];
+    let ResultValue::DateTime(dt) = scalar_dt else {
+        panic!("expected ResultValue::DateTime, got {scalar_dt:?}");
+    };
+    assert_eq!(dt.seconds, 1_768_452_072);
+    assert_eq!(dt.nanoseconds, 0);
+    assert_eq!(dt.tz, ResultTimezone::Offset(19_800));
+
+    let ResultValue::List(items) = &rows[0][1] else {
+        panic!("expected List for tz_arr, got {:?}", rows[0][1]);
+    };
+    assert_eq!(items.as_ref(), std::slice::from_ref(scalar_dt));
+
+    let rows_batch = rows_res.to_record_batch().unwrap().unwrap();
+    let arrow_batch = &arr_res.batches[0];
+    assert_eq!(rows_batch, *arrow_batch);
+
+    let schema = arrow_batch.schema();
+    assert_eq!(
+        schema.field(0).data_type(),
+        &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+    );
+    assert_eq!(
+        schema.field(1).data_type(),
+        &DataType::List(std::sync::Arc::new(arrow_schema::Field::new(
+            "item",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        )))
+    );
+
+    let ts_col = arrow_batch
+        .column(0)
+        .as_primitive::<arrow_array::types::TimestampMicrosecondType>();
+    assert_eq!(ts_col.value(0), 1_768_452_072_000_000);
+    let ts_arr_col = arrow_batch.column(1).as_list::<i32>().value(0);
+    let ts_arr_vals = ts_arr_col.as_primitive::<arrow_array::types::TimestampMicrosecondType>();
+    assert_eq!(ts_arr_vals.value(0), 1_768_452_072_000_000);
+
+    client.close().await;
+}

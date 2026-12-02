@@ -642,6 +642,73 @@ fn extract_dt_sn(dt: &ResultDateTime) -> Option<(i64, i64)> {
     }
 }
 
+fn build_datetime_timestamp_column(
+    name: &str,
+    values: &[Option<&ResultValue>],
+    tz: String,
+) -> Result<(Field, ArrayRef)> {
+    let count = values.len();
+    let all_us = values.iter().all(|v| match v {
+        Some(ResultValue::DateTime(dt)) => extract_dt_sn(dt)
+            .and_then(|(s, n)| timestamp_micros(s, n))
+            .is_some(),
+        None => true,
+        _ => false,
+    });
+    if all_us {
+        let mut builder =
+            TimestampMicrosecondBuilder::with_capacity(count).with_timezone(tz.clone());
+        for v in values {
+            match v {
+                Some(ResultValue::DateTime(dt)) => {
+                    let (s, n) = extract_dt_sn(dt).expect("checked");
+                    builder.append_value(timestamp_micros(s, n).expect("checked"));
+                }
+                _ => builder.append_null(),
+            }
+        }
+        return Ok((
+            Field::new(
+                name,
+                DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from(tz))),
+                true,
+            ),
+            Arc::new(builder.finish()),
+        ));
+    }
+
+    let all_ns = values.iter().all(|v| match v {
+        Some(ResultValue::DateTime(dt)) => extract_dt_sn(dt)
+            .and_then(|(s, n)| timestamp_nanos(s, n))
+            .is_some(),
+        None => true,
+        _ => false,
+    });
+    if all_ns {
+        let mut builder =
+            TimestampNanosecondBuilder::with_capacity(count).with_timezone(tz.clone());
+        for v in values {
+            match v {
+                Some(ResultValue::DateTime(dt)) => {
+                    let (s, n) = extract_dt_sn(dt).expect("checked");
+                    builder.append_value(timestamp_nanos(s, n).expect("checked"));
+                }
+                _ => builder.append_null(),
+            }
+        }
+        return Ok((
+            Field::new(
+                name,
+                DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from(tz))),
+                true,
+            ),
+            Arc::new(builder.finish()),
+        ));
+    }
+
+    build_datetime_tz_fallback(name, values)
+}
+
 fn build_datetime_tz_fallback(
     name: &str,
     values: &[Option<&ResultValue>],
@@ -1157,69 +1224,32 @@ fn build_typed_scalar_column(
             }
         }
         ScalarKind::DateTimeOffset(Some(tz)) | ScalarKind::DateTimeZone(Some(tz)) => {
-            let all_us = values.iter().all(|v| match v {
-                Some(ResultValue::DateTime(dt)) => extract_dt_sn(dt)
-                    .and_then(|(s, n)| timestamp_micros(s, n))
-                    .is_some(),
-                None => true,
-                _ => false,
-            });
-            if all_us {
-                let mut builder =
-                    TimestampMicrosecondBuilder::with_capacity(count).with_timezone(tz.clone());
-                for v in values {
-                    match v {
-                        Some(ResultValue::DateTime(dt)) => {
-                            let (s, n) = extract_dt_sn(dt).expect("checked");
-                            builder.append_value(timestamp_micros(s, n).expect("checked"));
-                        }
-                        _ => builder.append_null(),
-                    }
-                }
-                Ok((
-                    Field::new(
-                        name,
-                        DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from(tz))),
-                        true,
-                    ),
-                    Arc::new(builder.finish()),
-                ))
+            build_datetime_timestamp_column(name, values, tz)
+        }
+        ScalarKind::DateTimeOffset(None) => {
+            if matches!(
+                hint,
+                ColumnHint::PgEmptyTyped(EmptyColumnKind::TimestampTzUtc)
+            ) {
+                build_datetime_timestamp_column(name, values, "UTC".to_string())
             } else {
-                let all_ns = values.iter().all(|v| match v {
-                    Some(ResultValue::DateTime(dt)) => extract_dt_sn(dt)
-                        .and_then(|(s, n)| timestamp_nanos(s, n))
-                        .is_some(),
-                    None => true,
-                    _ => false,
-                });
-                if all_ns {
-                    let mut builder =
-                        TimestampNanosecondBuilder::with_capacity(count).with_timezone(tz.clone());
-                    for v in values {
-                        match v {
-                            Some(ResultValue::DateTime(dt)) => {
-                                let (s, n) = extract_dt_sn(dt).expect("checked");
-                                builder.append_value(timestamp_nanos(s, n).expect("checked"));
-                            }
-                            _ => builder.append_null(),
-                        }
-                    }
-                    Ok((
-                        Field::new(
-                            name,
-                            DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from(tz))),
-                            true,
-                        ),
-                        Arc::new(builder.finish()),
-                    ))
-                } else {
-                    build_datetime_tz_fallback(name, values)
-                }
+                build_datetime_tz_fallback(name, values)
             }
         }
-        ScalarKind::DateTimeOffset(None)
-        | ScalarKind::DateTimeZone(None)
-        | ScalarKind::DateTimeMixed => build_datetime_tz_fallback(name, values),
+        ScalarKind::DateTimeMixed => {
+            if matches!(
+                hint,
+                ColumnHint::PgEmptyTyped(EmptyColumnKind::TimestampTzUtc)
+            ) && values
+                .iter()
+                .all(|v| matches!(v, None | Some(ResultValue::DateTime(_))))
+            {
+                build_datetime_timestamp_column(name, values, "UTC".to_string())
+            } else {
+                build_datetime_tz_fallback(name, values)
+            }
+        }
+        ScalarKind::DateTimeZone(None) => build_datetime_tz_fallback(name, values),
         ScalarKind::Duration => {
             let all_us = values.iter().all(|v| match v {
                 Some(ResultValue::Duration(d)) => duration_micros(d).is_some(),

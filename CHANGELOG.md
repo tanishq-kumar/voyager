@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Native driver statement cache, timeout rollback, pool handover, and parser fixes (#506)**: cleared failed initial PostgreSQL prepared-statement entries so reusing the query inside an explicit transaction succeeds; made `NativeTransaction::rollback()` discard invalidated connections after a query timeout and transition to `RolledBack`; ensured cancelled or timed-out `ConnectionPool` permit handovers wake the next queued waiter; switched PostgreSQL interval negation to checked arithmetic; updated `BoltConnection::last_bookmark` from `PULL` `SUCCESS` metadata in `execute()` and `execute_with_mode()`; decoded PostgreSQL `TIMESTAMPTZ` values with non-UTC session offsets to `ResultValue::DateTime` and UTC Arrow timestamps consistently with arrays; and updated `test_plaintext_tls_downgrade_prevention` to work with or without local plaintext database servers running.
+
 ## [0.5.0-alpha.3] - 2026-12-02
 
 Third alpha of the 0.5 line. It adds pull-based result streaming across the native drivers and the Python SDK, a diagnostics registry with structured error and warning codes, and a round of OLTP performance and driver hardening work.

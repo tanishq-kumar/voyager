@@ -401,20 +401,31 @@ async fn test_plaintext_tls_downgrade_prevention() {
 
     // With the `tls` feature the client starts TLS (tls_tests.rs checks that the first
     // bytes on the wire are a ClientHello / SSLRequest); without it, every TLS URI is
-    // refused before connecting, naming the feature.
+    // refused before connecting, naming the feature. Use an unused ephemeral port so local
+    // or tunneled servers on default ports cannot change the outcome, and check TLS_AVAILABLE
+    // before matching NetError::TlsError in case a plaintext port is probed with TLS enabled.
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .expect("local addr")
+        .port();
+    let closed_bolt_uri = format!("bolt+s://neo4j:password@127.0.0.1:{closed_port}");
+    let closed_redis_uri = format!("rediss://default:password@127.0.0.1:{closed_port}");
+    let closed_pg_uri = format!("postgresql+s://postgres:secret@127.0.0.1:{closed_port}/mydb");
+
     for uri in [
-        uri,
-        "rediss://default:password@127.0.0.1:6379",
-        "postgresql+s://postgres:secret@127.0.0.1:5432/mydb",
+        closed_bolt_uri.as_str(),
+        closed_redis_uri.as_str(),
+        closed_pg_uri.as_str(),
     ] {
         match connect_any(uri).await {
             Ok(_) => panic!("{uri}: nothing listens there, expected an error"),
+            // With TLS the connection attempt fails on the closed port (or TLS handshake).
+            Err(_) if voyager_drivers::TLS_AVAILABLE => {}
             Err(NetError::TlsError(msg)) => {
                 assert!(msg.contains("Plaintext downgrade rejected"), "{msg}");
                 assert!(msg.contains("`tls` feature"), "{msg}");
             }
-            // With TLS the connection attempt itself fails: nothing listens there.
-            Err(_) if voyager_drivers::TLS_AVAILABLE => {}
             Err(other) => {
                 panic!("{uri}: without the tls feature expected a TlsError, got {other:?}")
             }

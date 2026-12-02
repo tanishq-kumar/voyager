@@ -168,6 +168,10 @@ impl AsyncConnection for MockConnection {
         self.in_transaction
     }
 
+    fn can_rollback(&self) -> bool {
+        self.is_valid && self.in_transaction
+    }
+
     async fn close(&mut self) -> Result<()> {
         self.is_valid = false;
         Ok(())
