@@ -7,25 +7,25 @@ import gc
 import pytest
 from conftest import get_test_host
 from voyager_ogm.bridge import MockBridge
-from voyager_ogm.models import Field, Node
+from voyager_ogm.models import Field, Mapped, Node
 from voyager_ogm.session import AsyncSession, Session
 
 
 class Person(Node):
     """Test person node model."""
 
-    id: str = Field(primary_key=True)
-    name: str = Field(index=True)
-    age: int = Field(default=0)
-    salary: float = Field(default=0.0)
+    id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field(index=True)
+    age: Mapped[int] = Field(default=0)
+    salary: Mapped[float] = Field(default=0.0)
 
 
 class Company(Node):
     """Test company node model."""
 
-    id: str = Field(primary_key=True)
-    title: str = Field(index=True)
-    industry: str = Field(default="Tech")
+    id: Mapped[str] = Field(primary_key=True)
+    title: Mapped[str] = Field(index=True)
+    industry: Mapped[str] = Field(default="Tech")
 
 
 class TestIdentityMapBasics:

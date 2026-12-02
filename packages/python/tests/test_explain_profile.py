@@ -5,6 +5,7 @@ import copy
 from voyager_ogm import (
     CompiledQuery,
     Field,
+    Mapped,
     MockBridge,
     Node,
     Query,
@@ -17,15 +18,15 @@ from voyager_ogm import (
 
 @node("Person")
 class Person(Node):
-    name: str = Field()
-    age: int = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 class TestExplainAndProfile:
     """Test suite for query plan explanation and live execution profiling."""
 
     def test_fluent_chaining_explain(self) -> None:
-        p = Person("p")
+        p = Person.alias("p")
         query = Query.match(p).where(p.age > 30).return_(p.name).explain()
 
         assert query.execution_mode == "explain"
@@ -48,7 +49,7 @@ class TestExplainAndProfile:
         assert compiled_age.execution_mode == "explain"
 
     def test_fluent_chaining_profile(self) -> None:
-        p = Person("p")
+        p = Person.alias("p")
         query = Query.match(p).where(p.age > 30).return_(p.name).profile()
 
         assert query.execution_mode == "profile"
@@ -71,7 +72,7 @@ class TestExplainAndProfile:
         assert compiled_age.execution_mode == "profile"
 
     def test_fluent_chaining_both_composability(self) -> None:
-        p = Person("p")
+        p = Person.alias("p")
 
         # Explain then Profile
         q1 = Query.match(p).where(p.age > 30).return_(p.name).explain().profile()
@@ -98,7 +99,7 @@ class TestExplainAndProfile:
         assert c2.execution_mode == "explain_and_profile"
 
     def test_function_style_explain_and_profile(self) -> None:
-        p = Person("p")
+        p = Person.alias("p")
         base_query = Query.match(p).where(p.age > 30).return_(p.name)
 
         assert base_query.execution_mode == "normal"
@@ -132,7 +133,7 @@ class TestExplainAndProfile:
         assert both_query3.compile("cypher").statement.startswith("PROFILE MATCH (p:Person)")
 
     def test_clone_copy_and_deepcopy(self) -> None:
-        p = Person("p")
+        p = Person.alias("p")
         q = Query.match(p).where(p.age > 30).return_(p.name)
 
         q_cloned = q.clone()
@@ -166,7 +167,7 @@ class TestExplainAndProfile:
         bridge = MockBridge()
         session = Session(bridge=bridge, dialect="cypher")
 
-        p = Person("p")
+        p = Person.alias("p")
         q = Query.match(p).where(p.age > 25).return_(p.name).explain()
 
         session.execute(q)

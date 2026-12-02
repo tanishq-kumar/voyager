@@ -7,6 +7,7 @@ from voyager_ogm import (
     AsyncMockBridge,
     AsyncSession,
     Field,
+    Mapped,
     MockBridge,
     Node,
     Session,
@@ -17,9 +18,9 @@ from voyager_ogm import (
 class UowPerson(Node):
     """Test node model tracked by the session identity map."""
 
-    id: str = Field(primary_key=True)
-    name: str = Field()
-    balance: float = Field(default=0.0)
+    id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    balance: Mapped[float] = Field(default=0.0)
 
 
 def _make_session() -> tuple[Session, MockBridge, UowPerson]:

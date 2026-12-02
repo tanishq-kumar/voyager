@@ -24,6 +24,7 @@ import pytest
 from conftest import get_test_host
 from voyager_ogm import (
     Field,
+    Mapped,
     NativeClient,
     Node,
     Query,
@@ -48,21 +49,21 @@ PLACES = "PLACES"
 
 @node(USER)
 class Fix325bUser(Node):
-    uid: str = Field(primary_key=True)
-    email: str = Field(unique=True)
-    name: str = Field(index=True)
+    uid: Mapped[str] = Field(primary_key=True)
+    email: Mapped[str] = Field(unique=True)
+    name: Mapped[str] = Field(index=True)
     age: int = 0
 
 
 @node(ORDER)
 class Fix325bOrder(Node):
-    oid: str = Field(primary_key=True)
+    oid: Mapped[str] = Field(primary_key=True)
     total: float = 0.0
 
 
 @relationship(PLACES, source_node=Fix325bUser, target_node=Fix325bOrder)
 class Fix325bPlaces(Relationship):
-    at: str = Field(index=True)
+    at: Mapped[str] = Field(index=True)
 
 
 MODELS: list[Any] = [Fix325bUser, Fix325bOrder, Fix325bPlaces]
@@ -200,7 +201,7 @@ def test_live_postgresql_19_reserved_word_labels(postgres19: NativeClient) -> No
         "VALUES ('u1', 'o1', '2024-01-01'), ('u2', 'o2', '2024-02-02')"
     )
 
-    user, order = Fix325bUser("u1"), Fix325bOrder("o1")
+    user, order = Fix325bUser.alias("u1"), Fix325bOrder.alias("o1")
     joined = (
         Query.match(user)
         .to(Fix325bPlaces, var="p")

@@ -6,6 +6,7 @@ import polars as pl
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -20,14 +21,14 @@ from voyager_ogm import (
 
 @node("Person")
 class Person(Node):
-    id: Field[int] = Field()
-    name: Field[str] = Field()
-    age: Field[int] = Field()
+    id: Mapped[int] = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 @relationship("FOLLOWS")
 class Follows(Relationship):
-    since: Field[int] = Field()
+    since: Mapped[int] = Field()
 
 
 @pytest.fixture(autouse=True)

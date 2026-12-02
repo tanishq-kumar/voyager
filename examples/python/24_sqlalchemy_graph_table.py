@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from sqlalchemy import Column, Integer, String, create_engine, select
 from sqlalchemy.orm import DeclarativeBase
-from voyager_ogm import Field, Node, Query, Relationship, graph_table, node, relationship
+from voyager_ogm import Field, Mapped, Node, Query, Relationship, graph_table, node, relationship
 
 
 # 1. Relational SQLAlchemy ORM Table
@@ -37,19 +37,19 @@ class SQLEmployee(Base):
 # 2. Multi-label Graph Node Models
 @node(labels=["Person", "Employee"])
 class GraphStaff(Node):
-    staff_id: int = Field(primary_key=True)
-    clearance: str = Field(default="TopSecret")
+    staff_id: Mapped[int] = Field(primary_key=True)
+    clearance: Mapped[str] = Field(default="TopSecret")
 
 
 @node(labels=["Project"])
 class GraphProject(Node):
-    project_id: str = Field(primary_key=True)
-    code_name: str = Field(default="Voyager")
+    project_id: Mapped[str] = Field(primary_key=True)
+    code_name: Mapped[str] = Field(default="Voyager")
 
 
 @relationship(type_name="ASSIGNED_TO")
 class AssignedTo(Relationship):
-    role: str = Field(default="Lead Engineer")
+    role: Mapped[str] = Field(default="Lead Engineer")
 
 
 def main() -> None:
@@ -58,9 +58,9 @@ def main() -> None:
     print("=" * 70)
 
     # 1. Construct graph traversal query with multi-label node
-    staff = GraphStaff(alias="p")
-    proj = GraphProject(alias="proj")
-    rel = AssignedTo(alias="r")
+    staff = GraphStaff.alias("p")
+    proj = GraphProject.alias("proj")
+    rel = AssignedTo.alias("r")
 
     q = Query.match(staff).to(rel).node(proj)
 

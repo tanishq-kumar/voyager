@@ -14,6 +14,7 @@ import pytest
 from jsonschema import Draft202012Validator
 from voyager_ogm import (
     Field,
+    Mapped,
     NativeSchemaRegistry,
     Node,
     Point,
@@ -33,32 +34,32 @@ class Color(enum.Enum):
 class ExpPerson(Node, label="ExpPerson"):
     __description__ = "A person in the graph."
 
-    id: str = Field(primary_key=True, description="Stable identifier.")
-    name: str = Field(nullable=False, min_length=1, max_length=50)
-    email: str = Field(unique=True, pattern=r"[^@\s]+@[^@\s]+")
-    age: int = Field(ge=0, le=150)
-    score: float = Field(gt=0.0, lt=1.0, default=0.5)
+    id: Mapped[str] = Field(primary_key=True, description="Stable identifier.")
+    name: Mapped[str] = Field(nullable=False, min_length=1, max_length=50)
+    email: Mapped[str] = Field(unique=True, pattern=r"[^@\s]+@[^@\s]+")
+    age: Mapped[int] = Field(ge=0, le=150)
+    score: Mapped[float] = Field(gt=0.0, lt=1.0, default=0.5)
     active: bool = True
-    status: str = Field(choices=["active", "inactive"], default="active", index=True)
+    status: Mapped[str] = Field(choices=["active", "inactive"], default="active", index=True)
     nickname: str | None = None
-    tags: list[str] = Field(default_factory=list, max_length=3)
-    attrs: dict[str, int] = Field(default_factory=dict)
-    born: datetime.date = Field(default=datetime.date(2000, 1, 2))
+    tags: Mapped[list[str]] = Field(default_factory=list, max_length=3)
+    attrs: Mapped[dict[str, int]] = Field(default_factory=dict)
+    born: Mapped[datetime.date] = Field(default=datetime.date(2000, 1, 2))
     seen_at: datetime.datetime | None = None
     wake: datetime.time | None = None
     tenure: datetime.timedelta | None = None
     home: Point | None = None
-    token: str = Field(default_factory=lambda: uuid.uuid4().hex, name="api_token")
+    token: Mapped[str] = Field(default_factory=lambda: uuid.uuid4().hex, name="api_token")
 
 
 class ExpMovie(Node):
     __labels__ = ["ExpMovie", "ExpWork"]
 
-    title: str = Field(primary_key=True)
+    title: Mapped[str] = Field(primary_key=True)
     released: int | None = None
     color: Color | None = None
     rating: Literal["G", "PG", "R"] = "G"
-    embedding: list[float] = VectorProperty(dimensions=3)
+    embedding: Mapped[list[float]] = VectorProperty(dimensions=3)
 
 
 class ExpActedIn(
@@ -69,8 +70,8 @@ class ExpActedIn(
 ):
     __description__ = "Who acted in which movie."
 
-    role: str = Field(nullable=False, description="Character name.")
-    billing: int = Field(default=1, ge=1)
+    role: Mapped[str] = Field(nullable=False, description="Character name.")
+    billing: Mapped[int] = Field(default=1, ge=1)
 
 
 class ExpKnows(Relationship, direction="undirected"):
@@ -79,7 +80,7 @@ class ExpKnows(Relationship, direction="undirected"):
 
 @node("ExpDecorated")
 class ExpDecorated:
-    code: str = Field(primary_key=True, pattern=r"^[A-Z]{3}$")
+    code: Mapped[str] = Field(primary_key=True, pattern=r"^[A-Z]{3}$")
 
 
 @relationship(
@@ -254,7 +255,7 @@ class TestExportSchema:
 
     def test_compiled_pattern_constraint(self) -> None:
         class ExpCompiled(Node):
-            code: str = Field(pattern=re.compile(r"\d+"))
+            code: Mapped[str] = Field(pattern=re.compile(r"\d+"))
 
         props = export_schema([ExpCompiled])["nodes"][0]["properties"]
         assert props["code"]["constraints"] == {"pattern": r"\d+"}
@@ -452,7 +453,7 @@ class TestToJsonSchema:
 
     def test_nullable_false_enum_excludes_null(self) -> None:
         class ExpStrict(Node):
-            kind: str = Field(nullable=False, choices=["a", "b"])
+            kind: Mapped[str] = Field(nullable=False, choices=["a", "b"])
 
         prop = ExpStrict.to_json_schema()["properties"]["kind"]
         assert prop == {"type": "string", "enum": ["a", "b"]}
@@ -478,7 +479,7 @@ class TestToJsonSchema:
 
     def test_string_or_list_length_constraint(self) -> None:
         class ExpMixed(Node):
-            value: str | list[str] = Field(min_length=2)
+            value: Mapped[str | list[str]] = Field(min_length=2)
 
         prop = ExpMixed.to_json_schema()["properties"]["value"]
         assert prop["minItems"] == 2
@@ -489,8 +490,8 @@ class TestToJsonSchema:
 
     def test_non_json_default_is_omitted(self) -> None:
         class ExpOpaque(Node):
-            blob: Any = Field(default=object())
-            when: datetime.timedelta = Field(default=datetime.timedelta(hours=1))
+            blob: Mapped[Any] = Field(default=object())
+            when: Mapped[datetime.timedelta] = Field(default=datetime.timedelta(hours=1))
 
         props = ExpOpaque.to_json_schema()["properties"]
         assert "default" not in props["blob"]

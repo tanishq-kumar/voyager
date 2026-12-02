@@ -240,29 +240,29 @@ Define models with Python type annotations and build queries once. Voyager compi
 **Example:** [Multi-dialect compilation](https://github.com/tanishq-kumar/voyager/blob/main/examples/python/08_multi_dialect_compilation.py) and [enterprise dialects & multi-label DDL](https://github.com/tanishq-kumar/voyager/blob/main/examples/python/09_enterprise_dialects.py).
 
 ```python
-from voyager_ogm import Node, Relationship, Query, node, relationship
+from voyager_ogm import Field, Mapped, Node, Relationship, Query, node, relationship
 
 
 @node(label="Person")
-class Person:
-    name: str
-    age: int
-    city: str = "London"
+class Person(Node):
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
+    city: Mapped[str] = Field(default="London")
 
 
 @relationship(type_name="WORKS_AT")
-class WorksAt:
-    since: int = 2024
+class WorksAt(Relationship):
+    since: Mapped[int] = Field(default=2024)
 
 
 @node(label="Company")
-class Company:
-    name: str
+class Company(Node):
+    name: Mapped[str] = Field()
 
 
-p = Person()
-c = Company()
-w = WorksAt()
+p = Person.alias("p")
+c = Company.alias("c")
+w = WorksAt.alias("w")
 
 query = (
     Query.match(p)
@@ -277,10 +277,10 @@ query = (
 # 1. Compile to openCypher (Neo4j, Memgraph, FalkorDB)
 cypher = query.compile("cypher")
 print(cypher.statement)
-# MATCH (_person_0:Person)-[_works_at_0:WORKS_AT]->(_company_0:Company)
-# WHERE (_person_0.age >= $p0) AND (_company_0.name = $p1)
-# RETURN _person_0.name, _person_0.age, _company_0.name AS company_name
-# ORDER BY _person_0.name ASC LIMIT 10
+# MATCH (p:Person)-[w:WORKS_AT]->(c:Company)
+# WHERE (p.age >= $p0) AND (c.name = $p1)
+# RETURN p.name, p.age, c.name AS company_name
+# ORDER BY p.name ASC LIMIT 10
 
 # 2. Compile to SQL:2023 PGQ (DuckDB DuckPGQ; PostgreSQL SQL/PGQ experimental on 19 Beta 1-3 / 20 dev)
 pgq = query.compile("sql_pgq", graph_name="corp_graph")

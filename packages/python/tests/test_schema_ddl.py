@@ -19,6 +19,7 @@ from neo4j import GraphDatabase
 from neo4j.exceptions import ConstraintError
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Relationship,
     SchemaManager,
@@ -47,17 +48,17 @@ _load_env()
 class User(Node):
     """User entity with constraints and Graph Types."""
 
-    user_id: str = Field(primary_key=True)
-    email: str = Field(unique=True)
-    age: int = Field(index=True)
-    bio: str = Field()
+    user_id: Mapped[str] = Field(primary_key=True)
+    email: Mapped[str] = Field(unique=True)
+    age: Mapped[int] = Field(index=True)
+    bio: Mapped[str] = Field()
 
 
 @relationship(type_name="FOLLOWS", source_node=User, target_node=User)
 class Follows(Relationship):
     """FOLLOWS edge with property constraint."""
 
-    since: int = Field()
+    since: Mapped[int] = Field()
 
 
 def test_schema_ddl_generation():
@@ -116,8 +117,8 @@ def test_unique_constraint_emitted_before_not_null():
 
     @node(label="OrderedKeyNode")
     class OrderedKeyNode(Node):
-        uid: str = Field(primary_key=True)
-        alias: str = Field(unique=True, nullable=False)
+        uid: Mapped[str] = Field(primary_key=True)
+        alias: Mapped[str] = Field(unique=True, nullable=False)
 
     @relationship(
         type_name="ORDERED_KEY_REL",
@@ -125,7 +126,7 @@ def test_unique_constraint_emitted_before_not_null():
         target_node=OrderedKeyNode,
     )
     class OrderedKeyRel(Relationship):
-        rid: str = Field(primary_key=True)
+        rid: Mapped[str] = Field(primary_key=True)
 
     node_stmts = SchemaManager.generate_constraint_ddl(OrderedKeyNode)
     node_unique = next(i for i, s in enumerate(node_stmts) if "uid_unique" in s)
@@ -175,8 +176,8 @@ def test_cypher25_composite_facets_and_empty_entities():
 
     @node(label="Member")
     class Member(Node):
-        member_id: str = Field(primary_key=True)
-        login: str = Field(unique=True, nullable=False)
+        member_id: Mapped[str] = Field(primary_key=True)
+        login: Mapped[str] = Field(unique=True, nullable=False)
 
     @relationship(type_name="TAGGED", source_node=Member, target_node=Tag)
     class Tagged(Relationship):
@@ -299,13 +300,13 @@ def test_live_postgres19_pgq_ddl_execution():
 
     @node(label="Member")
     class Member(Node):
-        member_id: str = Field(primary_key=True)
-        name: str = Field()
-        age: int = Field()
+        member_id: Mapped[str] = Field(primary_key=True)
+        name: Mapped[str] = Field()
+        age: Mapped[int] = Field()
 
     @relationship(type_name="FRIENDS_WITH", source_node=Member, target_node=Member)
     class FriendsWith(Relationship):
-        since: int = Field()
+        since: Mapped[int] = Field()
 
     cur = conn.cursor()
     try:
@@ -385,19 +386,19 @@ def test_pgq_ddl_uses_label_table_names_and_distinct_edge_keys():
 
     @node(label="Fix325Person")
     class Fix325Person(Node):
-        pid: str = Field(primary_key=True)
+        pid: Mapped[str] = Field(primary_key=True)
 
     @node(label="Fix325Company")
     class Fix325Company(Node):
-        cid: str = Field(primary_key=True)
+        cid: Mapped[str] = Field(primary_key=True)
 
     @relationship(type_name="FIX325_KNOWS", source_node=Fix325Person, target_node=Fix325Person)
     class Fix325Knows(Relationship):
-        since: int = Field()
+        since: Mapped[int] = Field()
 
     @relationship(type_name="FIX325_WORKS_AT", source_node=Fix325Person, target_node=Fix325Company)
     class Fix325WorksAt(Relationship):
-        since: int = Field()
+        since: Mapped[int] = Field()
 
     ddl = SchemaManager.generate_pgq_ddl(
         "fix325", Fix325Person, Fix325Company, Fix325Knows, Fix325WorksAt
@@ -416,7 +417,7 @@ def test_pgq_ddl_for_a_relationship_uses_the_endpoint_key():
 
     @node(label="Fix325EdgePerson")
     class Fix325EdgePerson(Node):
-        pid: str = Field(primary_key=True)
+        pid: Mapped[str] = Field(primary_key=True)
 
     @relationship(
         type_name="FIX325_EDGE_KNOWS",
@@ -424,7 +425,7 @@ def test_pgq_ddl_for_a_relationship_uses_the_endpoint_key():
         target_node=Fix325EdgePerson,
     )
     class Fix325EdgeKnows(Relationship):
-        since: int = Field()
+        since: Mapped[int] = Field()
 
     ddl = SchemaManager.generate_ddl(Fix325EdgeKnows, dialect="pgq")[0]
     assert 'SOURCE KEY ("src_pid") REFERENCES "fix325edgeperson" ("pid")' in ddl
@@ -437,13 +438,13 @@ def test_schema_manager_generate_table_ddl():
 
     @node(label="T327User")
     class T327User(Node):
-        uid: str = Field(primary_key=True)
-        email: str = Field(unique=True)
-        age: int = Field(default=0, nullable=False)
+        uid: Mapped[str] = Field(primary_key=True)
+        email: Mapped[str] = Field(unique=True)
+        age: Mapped[int] = Field(default=0, nullable=False)
 
     @relationship(type_name="T327_FOLLOWS", source_node=T327User, target_node=T327User)
     class T327Follows(Relationship):
-        since: int = Field(nullable=False)
+        since: Mapped[int] = Field(nullable=False)
 
     # PostgreSQL table DDL
     pg_tables = SchemaManager.generate_table_ddl(T327User, T327Follows, dialect="postgres")
@@ -481,7 +482,7 @@ def test_schema_manager_generate_table_ddl_relationship_alone():
 
     @node(label="T327SoloNode")
     class T327SoloNode(Node):
-        nid: str = Field(primary_key=True)
+        nid: Mapped[str] = Field(primary_key=True)
 
     @relationship(
         type_name="T327_SOLO_REL",
@@ -489,7 +490,7 @@ def test_schema_manager_generate_table_ddl_relationship_alone():
         target_node=T327SoloNode,
     )
     class T327SoloRel(Relationship):
-        weight: float = Field()
+        weight: Mapped[float] = Field()
 
     tables = SchemaManager.generate_table_ddl(T327SoloRel, dialect="postgres")
     assert len(tables) == 2
@@ -502,9 +503,9 @@ def test_schema_manager_generate_pgq_schema_ddl_run_order():
 
     @node(label="T327OrderNode")
     class T327OrderNode(Node):
-        oid: str = Field(primary_key=True)
-        code: str = Field(unique=True)
-        score: int = Field(index=True)
+        oid: Mapped[str] = Field(primary_key=True)
+        code: Mapped[str] = Field(unique=True)
+        score: Mapped[int] = Field(index=True)
 
     @relationship(
         type_name="T327_ORDER_EDGE",
@@ -512,7 +513,7 @@ def test_schema_manager_generate_pgq_schema_ddl_run_order():
         target_node=T327OrderNode,
     )
     class T327OrderEdge(Relationship):
-        priority: int = Field(index=True)
+        priority: Mapped[int] = Field(index=True)
 
     ddl = SchemaManager.generate_pgq_schema_ddl(
         "t327_graph", T327OrderNode, T327OrderEdge, dialect="postgres"
@@ -561,7 +562,7 @@ def test_schema_manager_generate_table_ddl_explicit_relationship_pk():
 
     @node(label="T327PersonNode")
     class T327PersonNode(Node):
-        pid: str = Field(primary_key=True)
+        pid: Mapped[str] = Field(primary_key=True)
 
     @relationship(
         type_name="T327_CALLS",
@@ -569,8 +570,8 @@ def test_schema_manager_generate_table_ddl_explicit_relationship_pk():
         target_node=T327PersonNode,
     )
     class T327Calls(Relationship):
-        call_id: str = Field(primary_key=True)
-        duration: int = Field(default=0)
+        call_id: Mapped[str] = Field(primary_key=True)
+        duration: Mapped[int] = Field(default=0)
 
     # Postgres: uses declared primary key, no surrogate
     pg_ddl = SchemaManager.generate_table_ddl(T327PersonNode, T327Calls, dialect="postgres")
@@ -590,7 +591,7 @@ def test_schema_manager_generate_table_ddl_surrogate_key_name_collision():
 
     @node(label="T327ItemNode")
     class T327ItemNode(Node):
-        iid: str = Field(primary_key=True)
+        iid: Mapped[str] = Field(primary_key=True)
 
     @relationship(
         type_name="T327_CONNECTS",
@@ -598,8 +599,8 @@ def test_schema_manager_generate_table_ddl_surrogate_key_name_collision():
         target_node=T327ItemNode,
     )
     class T327Connects(Relationship):
-        id: str = Field(nullable=False)
-        weight: float = Field(default=1.0)
+        id: Mapped[str] = Field(nullable=False)
+        weight: Mapped[float] = Field(default=1.0)
 
     pg_ddl = SchemaManager.generate_table_ddl(T327ItemNode, T327Connects, dialect="postgres")
     assert len(pg_ddl) == 2
@@ -736,7 +737,7 @@ def test_dialect_ddl_error_handling():
     # 5. Relationship missing endpoints raises ValueError in PGQ
     @relationship(type_name="ORPHAN_REL")
     class OrphanRel(Relationship):
-        weight: float = Field()
+        weight: Mapped[float] = Field()
 
     with pytest.raises(ValueError, match="missing source_labels"):
         SchemaManager.generate_pgq_ddl("orphan_pgq", User, OrphanRel)
@@ -769,8 +770,8 @@ def test_schema_manager_native_registration_and_delegation():
     # Test dynamic declaration auto-registers into global schema registry
     @node(label="DecoratedAuthor")
     class DecoratedAuthor(Node):
-        author_id: str = Field(primary_key=True)
-        pen_name: str = Field(unique=True)
+        author_id: Mapped[str] = Field(primary_key=True)
+        pen_name: Mapped[str] = Field(unique=True)
 
     assert reg.has_node("DecoratedAuthor")
     author_meta = reg.get_node("DecoratedAuthor")
@@ -823,7 +824,7 @@ def test_pure_ddl_generators_multi_dialect():
 
     @relationship(type_name="FOLLOWS_INDEXED", source_node=User, target_node=User)
     class FollowsIndexed(Relationship):
-        since: int = Field(index=True)
+        since: Mapped[int] = Field(index=True)
 
     # 1. openCypher index and constraint generation
     cypher_indexes = SchemaManager.generate_index_ddl(User, FollowsIndexed, dialect="cypher")
@@ -1042,9 +1043,9 @@ def _assert_enterprise_constraint_error(error: VoyagerError, generated: list[str
 class EnterpriseDemoNode(Node):
     """Node with a primary key, a unique field, and an indexed field for DDL tests."""
 
-    uid: str = Field(primary_key=True)
-    slug: str = Field(unique=True)
-    rank: int = Field(index=True)
+    uid: Mapped[str] = Field(primary_key=True)
+    slug: Mapped[str] = Field(unique=True)
+    rank: Mapped[int] = Field(index=True)
 
 
 @relationship(
@@ -1055,7 +1056,7 @@ class EnterpriseDemoNode(Node):
 class EnterpriseDemoRel(Relationship):
     """Relationship with a primary key for DDL tests."""
 
-    rid: str = Field(primary_key=True)
+    rid: Mapped[str] = Field(primary_key=True)
 
 
 def test_create_constraints_reports_enterprise_only_and_applies_rest():
@@ -1095,7 +1096,7 @@ def test_create_constraints_reraises_unrelated_error_immediately():
 
     @node(label="UnrelatedFailureNode")
     class UnrelatedFailureNode(Node):
-        uid: str = Field(primary_key=True)
+        uid: Mapped[str] = Field(primary_key=True)
 
     class _UnrelatedFailureBridge(MockBridge):
         def execute(
@@ -1158,7 +1159,7 @@ async def test_async_create_constraints_reraises_unrelated_error_immediately():
 
     @node(label="AsyncUnrelatedFailureNode")
     class AsyncUnrelatedFailureNode(Node):
-        uid: str = Field(primary_key=True)
+        uid: Mapped[str] = Field(primary_key=True)
 
     class _AsyncUnrelatedFailureBridge(AsyncMockBridge):
         async def execute(
@@ -1268,11 +1269,11 @@ def test_schema_registration_loud_failure(caplog: pytest.LogCaptureFixture):
 
     @node(label="LoudFailNode")
     class LoudFailNode(Node):
-        id: str = Field(primary_key=True)
+        id: Mapped[str] = Field(primary_key=True)
 
     @relationship(type_name="LOUD_FAIL_REL", source_node=LoudFailNode, target_node=LoudFailNode)
     class LoudFailRel(Relationship):
-        weight: float = Field()
+        weight: Mapped[float] = Field()
 
     class FailingRegistry:
         def register_node(self, *args: Any, **kwargs: Any) -> None:
@@ -1436,7 +1437,7 @@ def test_live_neo4j_relationship_unique_constraint() -> None:
 
     @node(label="LiveUniqueAccount")
     class LiveUniqueAccount(Node):
-        account_id: str = Field(primary_key=True)
+        account_id: Mapped[str] = Field(primary_key=True)
 
     @relationship(
         type_name="LIVE_UNIQUE_TRANSFER",
@@ -1444,7 +1445,7 @@ def test_live_neo4j_relationship_unique_constraint() -> None:
         target_node=LiveUniqueAccount,
     )
     class LiveUniqueTransfer(Relationship):
-        ref: str = Field(unique=True)
+        ref: Mapped[str] = Field(unique=True)
 
     session = Session(driver, dialect="cypher")
     try:
@@ -1538,7 +1539,7 @@ def test_live_community_enterprise_only_constraints_are_reported() -> None:
 
     @node(label="LiveCommunityKeyNode")
     class LiveCommunityKeyNode(Node):
-        uid: str = Field(primary_key=True)
+        uid: Mapped[str] = Field(primary_key=True)
 
     @relationship(
         type_name="LIVE_COMMUNITY_KEY_REL",
@@ -1546,7 +1547,7 @@ def test_live_community_enterprise_only_constraints_are_reported() -> None:
         target_node=LiveCommunityKeyNode,
     )
     class LiveCommunityKeyRel(Relationship):
-        rid: str = Field(primary_key=True)
+        rid: Mapped[str] = Field(primary_key=True)
 
     session = Session(driver, dialect="cypher")
     try:
@@ -1628,7 +1629,7 @@ def test_live_native_community_enterprise_only_constraints_are_reported() -> Non
 
     @node(label="LiveNativeCommunityKeyNode")
     class LiveNativeCommunityKeyNode(Node):
-        uid: str = Field(primary_key=True)
+        uid: Mapped[str] = Field(primary_key=True)
 
     @relationship(
         type_name="LIVE_NATIVE_COMMUNITY_KEY_REL",
@@ -1636,7 +1637,7 @@ def test_live_native_community_enterprise_only_constraints_are_reported() -> Non
         target_node=LiveNativeCommunityKeyNode,
     )
     class LiveNativeCommunityKeyRel(Relationship):
-        rid: str = Field(primary_key=True)
+        rid: Mapped[str] = Field(primary_key=True)
 
     try:
         session = Session(native_uri, dialect="cypher", backend="native")

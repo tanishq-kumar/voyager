@@ -28,6 +28,7 @@ from voyager_ogm import (
     AsyncSession,
     Field,
     HybridSession,
+    Mapped,
     MockBridge,
     Node,
     Query,
@@ -54,9 +55,9 @@ class SqlEmployee(Base):
 
 @node(label="GraphUser")
 class GraphUser(Node):
-    user_id: int = Field(primary_key=True)
-    skills: list[str] = Field(default_factory=list)
-    centrality: float = Field(default=0.0)
+    user_id: Mapped[int] = Field(primary_key=True)
+    skills: Mapped[list[str]] = Field(default_factory=list)
+    centrality: Mapped[float] = Field(default=0.0)
 
 
 # -----------------------------------------------------------------------------
@@ -87,7 +88,7 @@ async def demo_async_session() -> None:
         print(f"AsyncSession active: backend={session.backend}, dialect={session.dialect}")
 
         # Async query execution
-        u = GraphUser(alias="u")
+        u = GraphUser.alias("u")
         q = Query.match(u).where(u.centrality > 0.8).return_(u.user_id, u.skills, u.centrality)
 
         results = await session.execute(q)
@@ -139,7 +140,7 @@ def demo_hybrid_session() -> None:
         sql_stmt = select(SqlEmployee).where(SqlEmployee.department == "Core AI")
 
         def build_graph_query(employee_ids: list[int]) -> Query:
-            u = GraphUser(alias="gu")
+            u = GraphUser.alias("gu")
             return (
                 Query.match(u)
                 .where(u.user_id.in_(employee_ids))
@@ -180,7 +181,7 @@ async def demo_async_hybrid_session() -> None:
 
         async with AsyncHybridSession(sa_session, graph_async_session) as async_hybrid:
             stmt = select(SqlEmployee).where(SqlEmployee.department == "Research")
-            gu = GraphUser(alias="gu")
+            gu = GraphUser.alias("gu")
             df = await async_hybrid.query_graph_from_relational(
                 sa_statement=stmt,
                 relational_key=SqlEmployee.id,

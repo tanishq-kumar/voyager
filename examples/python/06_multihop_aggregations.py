@@ -23,18 +23,18 @@ Run with:
 
 from __future__ import annotations
 
-from voyager_ogm import Field, Query, node, relationship
+from voyager_ogm import Field, Mapped, Node, Query, Relationship, node, relationship
 
 
 @node(label="User")
-class User:
+class User(Node):
     username: str
     reputation: int
-    country: str = Field(index=True)
+    country: Mapped[str] = Field(index=True)
 
 
 @relationship(type_name="FOLLOWS")
-class Follows:
+class Follows(Relationship):
     since: int = 2024
 
 
@@ -45,9 +45,9 @@ def main() -> None:
 
     # Scenario: Find all reachable influential friends between 1 and 3 hops away
     # Shape: (start_user:User)-[:FOLLOWS*1..3]->(influencer:User)
-    start_user = User("u_start")
-    influencer = User("u_influencer")
-    follows = Follows("rel")
+    start_user = User.alias("u_start")
+    influencer = User.alias("u_influencer")
+    follows = Follows.alias("rel")
 
     query = (
         Query.match(start_user)

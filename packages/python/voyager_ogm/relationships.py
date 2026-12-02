@@ -191,9 +191,9 @@ def _bind_predicate(expr: Any, target_model: type[Any], target_alias: str, query
         PropExpr,
         UnaryExpr,
     )
-    from voyager_ogm.models import AggregationExpr, BoundField, Field, PredicateExpr
+    from voyager_ogm.models import AggregationExpr, BoundField, Mapped, PredicateExpr
 
-    if isinstance(expr, Field):
+    if isinstance(expr, Mapped):
         owner = getattr(expr, "_owner", None)
         if owner is target_model:
             return BoundField(target_alias, expr.name or "", model_class=owner)

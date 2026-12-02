@@ -5,6 +5,7 @@ import math
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     MockBridge,
     Node,
     Point,
@@ -24,8 +25,8 @@ from voyager_ogm.types import (
 class Place(Node):
     """Test node entity containing spatial Point fields."""
 
-    name: str = Field(index=True)
-    location: Point = Field(...)
+    name: Mapped[str] = Field(index=True)
+    location: Mapped[Point] = Field(...)
 
 
 def test_point_constructor_wgs84_2d():
@@ -194,7 +195,7 @@ def test_model_definition_and_automatic_hydration():
 
 
 def test_query_spatial_distance_cross_dialect():
-    p = Place(alias="p")
+    p = Place.alias("p")
     target_point = Point(latitude=52.52, longitude=13.405)
 
     # 1. Query using BoundField.distance_to(other) < threshold
@@ -216,7 +217,7 @@ def test_query_spatial_distance_cross_dialect():
 
 
 def test_query_spatial_fn_helpers():
-    p = Place(alias="p")
+    p = Place.alias("p")
     target_point = Point(latitude=52.52, longitude=13.405)
 
     # 2. Query using fn.point.distance(...)
@@ -301,7 +302,7 @@ def test_point_write_path_mock_bridge_roundtrip():
 
 def test_point_distance_strict_in_memory_type_error():
     """Verify Point.distance() strictly requires a Point instance and raises TypeError for AST expressions."""
-    p = Place(alias="p")
+    p = Place.alias("p")
     target = Point(latitude=52.52, longitude=13.405)
 
     with pytest.raises(TypeError, match="Point.distance\\(\\) calculates in-memory distance"):

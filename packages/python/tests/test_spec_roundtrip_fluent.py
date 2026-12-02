@@ -18,7 +18,7 @@ import pytest
 from jsonschema import Draft202012Validator
 from voyager_ogm import Query, VoyagerError, compile_query_from_spec, fn, reset_config
 from voyager_ogm.expressions import case, col, list_comprehension
-from voyager_ogm.models import Field, Node, Relationship
+from voyager_ogm.models import Field, Mapped, Node, Relationship
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCHEMA = json.loads((REPO_ROOT / "spec" / "query_spec.v1.schema.json").read_text(encoding="utf-8"))
@@ -38,9 +38,9 @@ class RoundtripPerson(Node):
 
     __labels__ = ["RoundtripPerson"]
 
-    name: str = Field()
-    age: int = Field()
-    city: str = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
+    city: Mapped[str] = Field()
 
 
 class RoundtripKnows(Relationship):
@@ -48,15 +48,15 @@ class RoundtripKnows(Relationship):
 
     __type__ = "ROUNDTRIP_KNOWS"
 
-    since: int = Field()
+    since: Mapped[int] = Field()
 
 
 def _person(alias: str = "p") -> RoundtripPerson:
-    return RoundtripPerson(alias=alias)
+    return RoundtripPerson.alias(alias)
 
 
 def _query_match_properties() -> Query:
-    p = RoundtripPerson(alias="p", name="Alice", age=30)
+    p = RoundtripPerson.alias("p")
     return Query.match(p).return_(p.name, p.age)
 
 
@@ -71,12 +71,12 @@ def _query_where_predicates() -> Query:
 
 def _query_multi_hop_edges() -> Query:
     p, f = _person("p"), _person("f")
-    return Query.match(p).to(RoundtripKnows(alias="r", since=2020)).node(f).return_(p.name, f.name)
+    return Query.match(p).to(RoundtripKnows.alias("r")).node(f).return_(p.name, f.name)
 
 
 def _query_variable_length_edges() -> Query:
     p, f = _person("p"), _person("f")
-    return Query.match(p).to(RoundtripKnows(alias="r")).node(f).hops(1, 3).return_(f.name)
+    return Query.match(p).to(RoundtripKnows.alias("r")).node(f).hops(1, 3).return_(f.name)
 
 
 def _query_optional_match() -> Query:
@@ -84,7 +84,7 @@ def _query_optional_match() -> Query:
     return (
         Query.match(p)
         .optional_match(p)
-        .to(RoundtripKnows(alias="r"))
+        .to(RoundtripKnows.alias("r"))
         .node(f)
         .return_(p.name, f.name)
     )
@@ -93,7 +93,7 @@ def _query_optional_match() -> Query:
 def _query_path_mode() -> Query:
     p, f = _person("p"), _person("f")
     return (
-        Query.match(p).trail("path").to(RoundtripKnows(alias="r")).node(f).return_(p.name, f.name)
+        Query.match(p).trail("path").to(RoundtripKnows.alias("r")).node(f).return_(p.name, f.name)
     )
 
 
@@ -182,14 +182,21 @@ def _query_count_subquery() -> Query:
 
 
 def _query_create() -> Query:
-    p = RoundtripPerson(alias="p", name="Alice", age=30)
-    return Query.create(p).return_(p.name)
+    p = RoundtripPerson(name="Alice", age=30)
+    p_q = RoundtripPerson.alias("p")
+    return Query.create(p, variable="p").return_(p_q.name)
 
 
 def _query_merge_with_sets() -> Query:
-    p = RoundtripPerson(alias="p", name="Alice")
+    p = RoundtripPerson(name="Alice")
+    p_q = RoundtripPerson.alias("p")
     p.age = 30
-    return Query.merge(p).on_create_set(p.age == 30).on_match_set(p.age == 31).return_(p.name)
+    return (
+        Query.merge(p, variable="p")
+        .on_create_set(p_q.age == 30)
+        .on_match_set(p_q.age == 31)
+        .return_(p_q.name)
+    )
 
 
 def _query_set_and_remove() -> Query:
@@ -218,18 +225,18 @@ def _query_linear_clauses() -> Query:
 
 
 def _query_load_csv() -> Query:
-    row = RoundtripPerson(alias="row")
+    row = RoundtripPerson.alias("row")
     return Query.load_csv("file:///tmp/roundtrip.csv").match(row).return_(row.name)
 
 
 def _query_open_hops_min() -> Query:
     p, f = _person("p"), _person("f")
-    return Query.match(p).to(RoundtripKnows(alias="r")).node(f).hops(min_hops=2).return_(f.name)
+    return Query.match(p).to(RoundtripKnows.alias("r")).node(f).hops(min_hops=2).return_(f.name)
 
 
 def _query_open_hops_max() -> Query:
     p, f = _person("p"), _person("f")
-    return Query.match(p).to(RoundtripKnows(alias="r")).node(f).hops(max_hops=3).return_(f.name)
+    return Query.match(p).to(RoundtripKnows.alias("r")).node(f).hops(max_hops=3).return_(f.name)
 
 
 def _query_set_map_merge() -> Query:

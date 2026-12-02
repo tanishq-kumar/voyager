@@ -17,26 +17,26 @@ Run with:
 
 from __future__ import annotations
 
-from voyager_ogm import Field, Query, node, relationship
+from voyager_ogm import Field, Mapped, Node, Query, Relationship, node, relationship
 
 
 @node(label="Customer")
-class User:
-    username: str = Field(unique=True, index=True)
-    email: str = Field(unique=True)
-    age: int = Field(default=18)
-    city: str = Field(default="London", index=True)
+class User(Node):
+    username: Mapped[str] = Field(unique=True, index=True)
+    email: Mapped[str] = Field(unique=True)
+    age: Mapped[int] = Field(default=18)
+    city: Mapped[str] = Field(default="London", index=True)
 
 
 @node(label="Item")
-class Product:
-    sku: str = Field(unique=True)
+class Product(Node):
+    sku: Mapped[str] = Field(unique=True)
     price: float
     category: str
 
 
 @relationship(type_name="PURCHASED", direction="outgoing")
-class Purchased:
+class Purchased(Relationship):
     order_id: str
     quantity: int = 1
 
@@ -44,9 +44,9 @@ class Purchased:
 def main() -> None:
     print("=== Voyager OGM (Python) - Approach 2: Custom Labels & Constraints ===\n")
 
-    user = User("u")
-    prod = Product("p")
-    purchased = Purchased("rel")
+    user = User.alias("u")
+    prod = Product.alias("p")
+    purchased = Purchased.alias("rel")
 
     query = (
         Query.match(user)

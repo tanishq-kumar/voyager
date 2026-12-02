@@ -17,10 +17,21 @@ import sys
 import threading
 import types
 import typing
+import warnings
 import weakref
 from collections import defaultdict
-from collections.abc import Sequence
-from typing import Any, ClassVar, Generic, TypeVar, cast, dataclass_transform
+from collections.abc import Callable, Sequence
+from collections.abc import Set as AbstractSet
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Generic,
+    TypeVar,
+    cast,
+    dataclass_transform,
+    overload,
+)
 
 from voyager_ogm.errors import (
     FieldConstraintError,
@@ -33,6 +44,7 @@ from voyager_ogm.expressions import (
     Expression,
     FunctionExpr,
     PropExpr,
+    _ExpressionBase,
     to_expression,
 )
 from voyager_ogm.relationships import (
@@ -59,6 +71,7 @@ except ImportError:
 logger = logging.getLogger("voyager_ogm")
 
 _T = TypeVar("_T")
+_M = TypeVar("_M")
 
 # Distinguishes an annotated attribute that is absent from the class body from
 # one explicitly assigned ``None``: ``None`` is a real default (#333).
@@ -95,7 +108,29 @@ _HYDRATORS: dict[Any, Any] = {
 }
 
 
-def _hydrate_field_value(field_desc: Field | None, value: Any) -> Any:
+def _field_attr_name(field_desc: Mapped[Any] | None, fallback: str) -> str:
+    """Returns the Python attribute name used as the ``_values`` key for a field."""
+    if field_desc is None:
+        return fallback
+    return field_desc.attr_name or fallback
+
+
+def _db_property_name(field_desc: Mapped[Any] | None, fallback: str) -> str:
+    """Returns the database property name a field is emitted as."""
+    if field_desc is None:
+        return fallback
+    return field_desc.name or fallback
+
+
+def _attr_name_for_property(model: type[Any], prop_name: str) -> str:
+    """Maps a database property name back to its Python attribute name."""
+    for attr, field_desc in getattr(model, "_schema_fields", {}).items():
+        if _db_property_name(field_desc, attr) == prop_name:
+            return attr
+    return prop_name
+
+
+def _hydrate_field_value(field_desc: Mapped[Any] | None, value: Any) -> Any:
     """Hydrates a raw property value (such as a dictionary or driver spatial object) into a rich type via the _HYDRATORS registry."""
     if field_desc is None or value is None:
         return value
@@ -155,7 +190,7 @@ def reset_alias_counters() -> None:
 
     Example:
         >>> reset_alias_counters()
-        >>> p = Person()
+        >>> p = Person.alias()
         >>> p.alias
         '_person_0'
     """
@@ -195,7 +230,17 @@ def _extract_base_types(type_hint: Any) -> set[type]:
     return set()
 
 
-def _validate_field_declaration(cls: type, attr_name: str, field: Field[Any]) -> None:
+def _unwrap_mapped_annotation(annotation: Any) -> Any:
+    """Unwraps ``Mapped[T]`` annotations to ``T`` while leaving plain hints unchanged."""
+    if annotation is Mapped:
+        return Any
+    if typing.get_origin(annotation) is Mapped:
+        args = typing.get_args(annotation)
+        return args[0] if args else Any
+    return annotation
+
+
+def _validate_field_declaration(cls: type, attr_name: str, field: Mapped[Any]) -> None:
     """Validates Field constraint declarations against the class annotation at definition time."""
     field._owner = cls
     if field.name is None:
@@ -332,8 +377,12 @@ def _validate_field_declaration(cls: type, attr_name: str, field: Field[Any]) ->
             )
 
 
-class Field(Generic[_T]):
-    r"""Property descriptor supporting type-safe predicate expressions, value constraints, and schema reflection.
+class Mapped(Generic[_T]):
+    r"""Typed property descriptor supporting entity reads/writes and query expressions.
+
+    Class-level access (``Person.age``) yields a typed ``BoundField[T]`` for query
+    filtering and projections; instance-level access (``person.age``) reads and writes
+    the stored property value typed as ``T``.
 
     Attributes:
         default: Default value if not assigned during model instantiation.
@@ -366,10 +415,10 @@ class Field(Generic[_T]):
 
     Example:
         >>> class Person(Node):
-        ...     name: str = Field(min_length=1, max_length=200)
-        ...     email: str = Field(unique=True, pattern=r"^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")
-        ...     age: int = Field(ge=0, le=150)
-        ...     status: str = Field(choices=["active", "inactive"])
+        ...     name: Mapped[str] = Field(min_length=1, max_length=200)
+        ...     email: Mapped[str] = Field(unique=True, pattern=r"^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$")
+        ...     age: Mapped[int] = Field(ge=0, le=150)
+        ...     status: Mapped[str] = Field(choices=["active", "inactive"])
     """
 
     def __init__(
@@ -423,6 +472,7 @@ class Field(Generic[_T]):
         self.default = default
         self.default_factory = default_factory
         self.name = name
+        self.attr_name: str | None = None
         self.primary_key = primary_key
         self.unique = unique or primary_key
         self.index = index or primary_key
@@ -430,6 +480,7 @@ class Field(Generic[_T]):
         self.nullable = False if primary_key else (True if nullable is None else nullable)
         self.index_type = index_type or ("BTREE" if self.index else None)
         self.description = description
+        type_annotation = _unwrap_mapped_annotation(type_annotation)
         if isinstance(type_annotation, str) and type_annotation in _BUILTIN_TYPES:
             self.type_annotation = _BUILTIN_TYPES[type_annotation]
         else:
@@ -767,53 +818,76 @@ class Field(Generic[_T]):
             return self.default_factory()
         return self.default
 
-    def __class_getitem__(cls, item: Any) -> Any:
-        """Enables generic typing support like `Field[str]` or `Field[int]`.
-
-        Args:
-            item: Generic type parameter.
-
-        Returns:
-            A Field descriptor initialized with the type annotation.
-        """
-        return cls(type_annotation=item)
-
     def __set_name__(self, owner: type, name: str) -> None:
-        """Captures the assigned class attribute name.
+        """Captures the assigned class attribute name and any custom property name.
 
         Args:
             owner: The owning class object.
             name: The attribute name string.
         """
+        self.attr_name = name
         if self.name is None:
             self.name = name
         self._owner = owner
 
-    def __get__(self, instance: Any, owner: type | None = None) -> Any:
-        """Returns the BoundField descriptor for an instance or the descriptor itself.
+    @overload
+    def __get__(self, instance: None, owner: type[Any] | None = None) -> BoundField[_T]: ...
 
-        Args:
-            instance: Instance of Node or Relationship, or None when accessed from class.
-            owner: Owning class.
+    @overload
+    def __get__(self, instance: object, owner: type[Any] | None = None) -> _T: ...
 
-        Returns:
-            BoundField bound to instance's alias, or Field on class-level access.
-        """
+    def __get__(self, instance: Any, owner: type[Any] | None = None) -> Any:
+        """Returns a ``BoundField[T]`` on class access or stored value ``T`` on instance access."""
+        owner_cls = owner if owner is not None else self._owner
         if instance is None:
-            return self
-        alias = getattr(instance, "alias", None)
-        if alias is None:
-            return self
+            return BoundField("", self.name or "", model_class=owner_cls)
+        if getattr(instance, "_is_query_alias", False):
+            assert self.name is not None
+            alias_str = getattr(instance, "_alias", "")
+            bound_fields = getattr(instance, "_bound_fields", None)
+            if isinstance(bound_fields, dict):
+                bound = bound_fields.get(self.name)
+                if bound is None:
+                    bound = BoundField(alias_str, self.name, model_class=owner_cls)
+                    bound_fields[self.name] = bound
+                return bound
+            return BoundField(alias_str, self.name, model_class=owner_cls)
         assert self.name is not None
-        if hasattr(instance, "_bound_fields") and isinstance(instance._bound_fields, dict):
-            bound = instance._bound_fields.get(self.name)
-            if bound is None:
-                bound = BoundField(alias, self.name)
-                instance._bound_fields[self.name] = bound
-            return bound
-        return BoundField(alias, self.name)
+        key = self.attr_name or self.name
+        values = getattr(instance, "_values", None)
+        if isinstance(values, dict) and key in values:
+            return values[key]
+        if self.default_factory is not None:
+            val = self.default_factory()
+            if isinstance(values, dict):
+                values[key] = val
+            return val
+        if self.default is not ...:
+            return self.default
+        if _annotation_is_nullable(self.type_annotation):
+            return None
+        raise AttributeError(
+            f"'{type(instance).__name__}' object has no attribute '{key}': "
+            f"the field was never set and has no default."
+        )
 
-    def bind(self, alias: str) -> BoundField:
+    def __set__(self, instance: Any, value: _T) -> None:
+        """Sets a property value on an entity instance."""
+        assert self.name is not None
+        if not hasattr(instance, "_values"):
+            object.__setattr__(instance, "_values", {})
+        if not hasattr(instance, "_dirty_fields"):
+            object.__setattr__(instance, "_dirty_fields", {})
+        if not hasattr(instance, "_defaulted_fields"):
+            object.__setattr__(instance, "_defaulted_fields", set())
+        key = self.attr_name or self.name
+        hydrated = _hydrate_field_value(self, value)
+        self.validate_value(hydrated, type(instance))
+        instance._values[key] = hydrated
+        instance._dirty_fields[key] = hydrated
+        instance._defaulted_fields.discard(key)
+
+    def bind(self, alias: str) -> BoundField[_T]:
         """Explicitly binds this property field to a target variable alias.
 
         Args:
@@ -823,25 +897,25 @@ class Field(Generic[_T]):
             A BoundField instance referencing the variable and property.
         """
         assert self.name is not None
-        return BoundField(alias, self.name)
+        return BoundField(alias, self.name, model_class=self._owner)
 
     def __repr__(self) -> str:
         owner_name = self._owner.__name__ if self._owner else ""
         if owner_name:
             return f"{owner_name}.{self.name}"
-        return f"Field({self.name})"
+        return f"Mapped({self.name})"
 
     def __hash__(self) -> int:
-        # Defining __eq__ would otherwise make Field unhashable; keep identity hashing.
+        # Defining __eq__ would otherwise make Mapped unhashable; keep identity hashing.
         return id(self)
 
-    def __eq__(self, other: Any) -> Any:  # type: ignore[override]
-        if isinstance(other, Field) and self is other:
+    def __eq__(self, other: Any) -> Any:  # type: ignore[override]  # Field descriptors support identity equality and PredicateExpr generation
+        if isinstance(other, Mapped) and self is other:
             return True
         return PredicateExpr("", self.name or "", "eq", other, model_class=self._owner)
 
-    def __ne__(self, other: Any) -> Any:  # type: ignore[override]
-        if isinstance(other, Field) and self is other:
+    def __ne__(self, other: Any) -> Any:  # type: ignore[override]  # Field descriptors support identity inequality and PredicateExpr generation
+        if isinstance(other, Mapped) and self is other:
             return False
         return PredicateExpr("", self.name or "", "neq", other, model_class=self._owner)
 
@@ -969,28 +1043,12 @@ class Field(Generic[_T]):
             FunctionExpr representing the spatial distance expression.
         """
         name = self.name or ""
-        bf = BoundField("", name, model_class=self._owner)
+        bf: BoundField[Any] = BoundField("", name, model_class=self._owner)
         return bf.distance_to(other)
 
 
-class VectorProperty(Field):
-    """Declarative vector embedding property descriptor for Vector Search and GraphRAG.
-
-    Attributes:
-        dimensions: Dimensionality of the embedding vector (e.g. 1536, 768, 384).
-        similarity: Distance/similarity metric ('cosine', 'euclidean', 'dot').
-        index_name: Optional explicit index identifier name.
-
-    Example:
-        >>> class Article(Node):
-        ...     __labels__ = ["Article"]
-        ...     id: str = Field(primary_key=True)
-        ...     embedding: list[float] = VectorProperty(
-        ...         dimensions=1536,
-        ...         similarity="cosine",
-        ...         index_name="article_embedding_idx"
-        ...     )
-    """
+class _VectorPropertyDescriptor(Mapped[_T]):
+    """Internal descriptor backing :func:`VectorProperty` declarations."""
 
     def __init__(
         self,
@@ -1004,23 +1062,6 @@ class VectorProperty(Field):
         nullable: bool = True,
         type_annotation: Any = None,
     ) -> None:
-        """Initializes a VectorProperty descriptor.
-
-        Args:
-            dimensions: Dimensionality of the vector (positive integer).
-            similarity: Distance/similarity function ('cosine', 'euclidean', 'dot').
-            index_name: Optional custom index name.
-            default: Default fallback value for this property.
-            default_factory: Zero-argument callable producing a default value.
-            name: Custom database property name (defaults to attribute name).
-            nullable: Whether the property can store null values. Defaults to an explicit
-                ``True`` (not inferred from the annotation), because embeddings are often
-                absent until computed.
-            type_annotation: Python type annotation class (defaults to list[float]).
-
-        Raises:
-            ValueError: If dimensions is not a positive integer or similarity is invalid.
-        """
         if not isinstance(dimensions, int) or dimensions <= 0:
             raise ValueError(f"Vector dimensions must be a positive integer, got {dimensions!r}")
         sim_norm = similarity.strip().lower()
@@ -1050,8 +1091,185 @@ class VectorProperty(Field):
         )
 
 
-class BoundField(Expression):
-    """A field bound to a specific node or relationship alias instance.
+@overload
+def Field(
+    default: _T,
+    *,
+    name: str | None = None,
+    unique: bool = False,
+    index: bool = False,
+    primary_key: bool = False,
+    nullable: bool | None = None,
+    type_annotation: Any = None,
+    index_type: str | None = None,
+    description: str | None = None,
+    pattern: str | re.Pattern[str] | None = None,
+    ge: int | float | None = None,
+    gt: int | float | None = None,
+    le: int | float | None = None,
+    lt: int | float | None = None,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    choices: Sequence[Any] | None = None,
+) -> Mapped[_T]: ...
+
+
+@overload
+def Field(
+    *,
+    default_factory: Callable[[], _T],
+    name: str | None = None,
+    unique: bool = False,
+    index: bool = False,
+    primary_key: bool = False,
+    nullable: bool | None = None,
+    type_annotation: Any = None,
+    index_type: str | None = None,
+    description: str | None = None,
+    pattern: str | re.Pattern[str] | None = None,
+    ge: int | float | None = None,
+    gt: int | float | None = None,
+    le: int | float | None = None,
+    lt: int | float | None = None,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    choices: Sequence[Any] | None = None,
+) -> Mapped[_T]: ...
+
+
+@overload
+def Field(
+    *,
+    name: str | None = None,
+    unique: bool = False,
+    index: bool = False,
+    primary_key: bool = False,
+    nullable: bool | None = None,
+    type_annotation: Any = None,
+    index_type: str | None = None,
+    description: str | None = None,
+    pattern: str | re.Pattern[str] | None = None,
+    ge: int | float | None = None,
+    gt: int | float | None = None,
+    le: int | float | None = None,
+    lt: int | float | None = None,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    choices: Sequence[Any] | None = None,
+) -> Mapped[_T]: ...  # type: ignore[type-var]  # PEP 681 required field overload infers _T from target annotation
+
+
+def Field(
+    default: Any = ...,
+    *,
+    default_factory: Any = None,
+    name: str | None = None,
+    unique: bool = False,
+    index: bool = False,
+    primary_key: bool = False,
+    nullable: bool | None = None,
+    type_annotation: Any = None,
+    index_type: str | None = None,
+    description: str | None = None,
+    pattern: str | re.Pattern[str] | None = None,
+    ge: int | float | None = None,
+    gt: int | float | None = None,
+    le: int | float | None = None,
+    lt: int | float | None = None,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    choices: Sequence[Any] | None = None,
+) -> Mapped[Any]:
+    """Declares a typed graph property descriptor with constraints and schema metadata."""
+    return Mapped(
+        default=default,
+        default_factory=default_factory,
+        name=name,
+        unique=unique,
+        index=index,
+        primary_key=primary_key,
+        nullable=nullable,
+        type_annotation=type_annotation,
+        index_type=index_type,
+        description=description,
+        pattern=pattern,
+        ge=ge,
+        gt=gt,
+        le=le,
+        lt=lt,
+        min_length=min_length,
+        max_length=max_length,
+        choices=choices,
+    )
+
+
+@overload
+def VectorProperty(
+    dimensions: int,
+    similarity: str = "cosine",
+    *,
+    index_name: str | None = None,
+    default: _T,
+    name: str | None = None,
+    nullable: bool = True,
+    type_annotation: Any = None,
+) -> Mapped[_T]: ...
+
+
+@overload
+def VectorProperty(
+    dimensions: int,
+    similarity: str = "cosine",
+    *,
+    index_name: str | None = None,
+    default_factory: Callable[[], _T],
+    name: str | None = None,
+    nullable: bool = True,
+    type_annotation: Any = None,
+) -> Mapped[_T]: ...
+
+
+@overload
+def VectorProperty(
+    dimensions: int,
+    similarity: str = "cosine",
+    *,
+    index_name: str | None = None,
+    name: str | None = None,
+    nullable: bool = True,
+    type_annotation: Any = None,
+) -> Mapped[list[float]]: ...
+
+
+def VectorProperty(
+    dimensions: int,
+    similarity: str = "cosine",
+    *,
+    index_name: str | None = None,
+    default: Any = ...,
+    default_factory: Any = None,
+    name: str | None = None,
+    nullable: bool = True,
+    type_annotation: Any = None,
+) -> Mapped[Any]:
+    """Declarative vector embedding property descriptor for Vector Search and GraphRAG."""
+    return _VectorPropertyDescriptor(
+        dimensions=dimensions,
+        similarity=similarity,
+        index_name=index_name,
+        default=default,
+        default_factory=default_factory,
+        name=name,
+        nullable=nullable,
+        type_annotation=type_annotation,
+    )
+
+
+_BoundFieldBase = Expression
+
+
+class BoundField(_BoundFieldBase, Generic[_T]):
+    """A field bound to a specific node or relationship alias instance or class.
 
     Overloads comparison, arithmetic, and boolean operators to produce AST `Expression`
     and `PredicateExpr` objects for query building.
@@ -1085,88 +1303,108 @@ class BoundField(Expression):
         return ("prop", self.target_alias, self.field_name)
 
     def __hash__(self) -> int:
-        """Returns the hash of this bound field based on its target alias and property name."""
-        return hash((self.target_alias, self.field_name))
+        """Returns the hash of this bound field based on its target alias, property name, and model class."""
+        return hash((self.target_alias, self.field_name, self.model_class))
 
     def __bool__(self) -> bool:
         """Explicitly disallows evaluating a BoundField in a boolean context."""
         raise TypeError(
             f"Evaluating a BoundField ('{self.target_alias}.{self.field_name}') in a boolean context "
             "(e.g. 'if node.prop:') is not supported. "
-            f"To inspect in-memory property values, use entity.get('{self.field_name}') instead."
+            f"To inspect in-memory property values, read the entity attribute directly instead."
         )
 
     def __repr__(self) -> str:
         return f"{self.target_alias}.{self.field_name}"
 
-    def __eq__(self, other: Any) -> Any:  # type: ignore[override]
-        """Creates an equality predicate `alias.prop = value`, or returns True if comparing identical bound fields."""
-        if isinstance(other, BoundField) and (self.target_alias, self.field_name) == (
+    def __eq__(self, other: object) -> bool | PredicateExpr:  # type: ignore[override]  # ty: ignore[invalid-method-override]  # BoundField equality builds PredicateExpr
+        """Creates an equality predicate ``alias.prop = value``.
+
+        Two BoundField objects with the same alias/field/model compare equal as
+        Python objects. Returning ``True`` for that case (rather than a
+        predicate) keeps hash-based set membership and dict-key lookup working;
+        a predicate would raise in a boolean context and break those protocols.
+        """
+        if isinstance(other, BoundField) and (
+            self.target_alias,
+            self.field_name,
+            self.model_class,
+        ) == (
             other.target_alias,
             other.field_name,
+            other.model_class,
         ):
             return True
         return PredicateExpr(
             self.target_alias, self.field_name, "eq", other, model_class=self.model_class
         )
 
-    def __gt__(self, other: Any) -> PredicateExpr:
+    def __gt__(self, other: _T | _ExpressionBase) -> PredicateExpr:
         """Creates a greater-than predicate `alias.prop > value`."""
         return PredicateExpr(
             self.target_alias, self.field_name, "gt", other, model_class=self.model_class
         )
 
-    def __ge__(self, other: Any) -> PredicateExpr:
+    def __ge__(self, other: _T | _ExpressionBase) -> PredicateExpr:
         """Creates a greater-than-or-equal predicate `alias.prop >= value`."""
         return PredicateExpr(
             self.target_alias, self.field_name, "gte", other, model_class=self.model_class
         )
 
-    def __lt__(self, other: Any) -> PredicateExpr:
+    def __lt__(self, other: _T | _ExpressionBase) -> PredicateExpr:
         """Creates a less-than predicate `alias.prop < value`."""
         return PredicateExpr(
             self.target_alias, self.field_name, "lt", other, model_class=self.model_class
         )
 
-    def __le__(self, other: Any) -> PredicateExpr:
+    def __le__(self, other: _T | _ExpressionBase) -> PredicateExpr:
         """Creates a less-than-or-equal predicate `alias.prop <= value`."""
         return PredicateExpr(
             self.target_alias, self.field_name, "lte", other, model_class=self.model_class
         )
 
-    def __ne__(self, other: Any) -> PredicateExpr:  # type: ignore[override]
+    def __ne__(self, other: object) -> PredicateExpr:  # type: ignore[override]  # BoundField inequality builds PredicateExpr
         """Creates a not-equal predicate `alias.prop != value`."""
         return PredicateExpr(
             self.target_alias, self.field_name, "ne", other, model_class=self.model_class
         )
 
-    def in_(self, other: Any) -> PredicateExpr:
+    def in_(self, other: Sequence[_T] | AbstractSet[_T] | _ExpressionBase) -> PredicateExpr:
         """Creates an IN list membership predicate `alias.prop IN values`."""
         val_list = list(other) if isinstance(other, (list, tuple, set)) else other
         return PredicateExpr(
             self.target_alias, self.field_name, "in", val_list, model_class=self.model_class
         )
 
-    def not_in(self, other: Any) -> PredicateExpr:
+    def not_in(self, other: Sequence[_T] | AbstractSet[_T] | _ExpressionBase) -> PredicateExpr:
         """Creates a NOT IN list membership predicate `alias.prop NOT IN values`."""
         val_list = list(other) if isinstance(other, (list, tuple, set)) else other
         return PredicateExpr(
             self.target_alias, self.field_name, "not_in", val_list, model_class=self.model_class
         )
 
-    def startswith(self, prefix: Any) -> PredicateExpr:
+    def startswith(  # ty: ignore[invalid-method-override]
+        self: BoundField[str] | BoundField[str | None],
+        prefix: str | _ExpressionBase,
+    ) -> PredicateExpr:
         """Creates a prefix predicate `alias.prop STARTS WITH prefix`."""
         return PredicateExpr(
             self.target_alias, self.field_name, "starts_with", prefix, model_class=self.model_class
         )
 
-    def endswith(self, suffix: Any) -> PredicateExpr:
+    def endswith(  # ty: ignore[invalid-method-override]
+        self: BoundField[str] | BoundField[str | None],
+        suffix: str | _ExpressionBase,
+    ) -> PredicateExpr:
         """Creates a suffix predicate `alias.prop ENDS WITH suffix`."""
         return PredicateExpr(
             self.target_alias, self.field_name, "ends_with", suffix, model_class=self.model_class
         )
 
-    def contains(self, substring: Any) -> PredicateExpr:
+    def contains(  # ty: ignore[invalid-method-override]
+        self: BoundField[str] | BoundField[str | None],
+        substring: str | _ExpressionBase,
+    ) -> PredicateExpr:
         """Creates a string substring predicate `alias.prop CONTAINS value`."""
         return PredicateExpr(
             self.target_alias, self.field_name, "contains", substring, model_class=self.model_class
@@ -1218,6 +1456,130 @@ class BoundField(Expression):
             FunctionExpr representing the spatial distance expression.
         """
         return FunctionExpr("point.distance", [self, to_expression(other)])
+
+
+class AliasProxy(Generic[_M]):
+    """Typed query variable proxy bound to a model class and query alias.
+
+    Supports strictly typed indexed expressions (``p[Person.age] > 18``) and
+    ergonomic attribute access (``p.age > 18``).
+    """
+
+    def __init__(self, model_cls: type[_M], alias_name: str | None = None) -> None:
+        self._model_cls = model_cls
+        is_rel = isinstance(model_cls, type) and issubclass(model_cls, Relationship)
+        if is_rel:
+            base = (
+                getattr(model_cls, "_cached_type", None)
+                or getattr(model_cls, "__type__", None)
+                or model_cls.__name__.upper()
+            )
+        else:
+            cached_lbl = getattr(model_cls, "_cached_label", None)
+            labels = getattr(model_cls, "__labels__", None)
+            base = cached_lbl or (labels[0] if labels else model_cls.__name__)
+        self._alias_is_explicit = bool(alias_name)
+        self._alias = alias_name if alias_name else _get_next_alias(base)
+        self._bound_fields: dict[str, BoundField[Any]] = {}
+
+    @property
+    def alias(self) -> str:
+        """Returns the query variable alias string."""
+        return self._alias
+
+    @property
+    def labels(self) -> list[str]:
+        """Returns the node labels for the proxied model."""
+        lbls = getattr(self._model_cls, "__labels__", None)
+        if lbls:
+            return list(lbls)
+        cached = getattr(self._model_cls, "_cached_labels", None)
+        if cached:
+            return list(cached)
+        return [self._model_cls.__name__]
+
+    @property
+    def edge_type(self) -> str:
+        """Returns the relationship type for the proxied relationship model."""
+        return (
+            getattr(self._model_cls, "_cached_type", None)
+            or getattr(self._model_cls, "__type__", None)
+            or self._model_cls.__name__.upper()
+        )
+
+    def count(self) -> AggregationExpr:
+        """Returns a `COUNT(alias)` aggregation expression."""
+        return AggregationExpr(self._alias, "*", "count")
+
+    def __getitem__(self, field: BoundField[_T]) -> BoundField[_T]:
+        """Binds a class-level ``Model.field`` expression to this proxy's alias."""
+        field_model = getattr(field, "model_class", None)
+        if isinstance(field_model, type) and not issubclass(self._model_cls, field_model):
+            raise ValueError(
+                f"Cannot bind '{field_model.__name__}.{getattr(field, 'field_name', '?')}' "
+                f"to an alias of '{self._model_cls.__name__}': the field belongs to a "
+                f"different model."
+            )
+        if isinstance(field, BoundField):
+            field_name = field.field_name
+        else:
+            field_name = getattr(field, "name", None) or ""
+        return BoundField(self._alias, field_name, model_class=self._model_cls)
+
+    def __getattr__(self, name: str) -> BoundField[Any]:
+        """Dynamically resolves declared properties into BoundField descriptors."""
+        if name.startswith("_"):
+            raise AttributeError(name)
+        schema_fields = getattr(self._model_cls, "_schema_fields", None)
+        field_desc = None
+        if schema_fields:
+            if name not in schema_fields:
+                matches = difflib.get_close_matches(name, schema_fields.keys(), n=1, cutoff=0.6)
+                suggestion = f". Did you mean '{matches[0]}'?" if matches else ""
+                raise AttributeError(
+                    f"'{self._model_cls.__name__}' has no property '{name}'{suggestion}"
+                )
+            field_desc = schema_fields[name]
+        if name not in self._bound_fields:
+            field_name = getattr(field_desc, "name", None) or name
+            self._bound_fields[name] = BoundField(
+                self._alias, field_name, model_class=self._model_cls
+            )
+        return self._bound_fields[name]
+
+    def __repr__(self) -> str:
+        return f"AliasProxy({self._model_cls.__name__}, {self._alias!r})"
+
+
+def alias(model: type[_M], name: str | None = None) -> AliasProxy[_M]:
+    """Creates a typed query alias proxy for ``model`` (``alias(Person, "p")``)."""
+    return AliasProxy(model, name)
+
+
+class _AliasFactory(Generic[_M]):
+    """Class-level callable returned by ``Model.alias``."""
+
+    def __init__(self, model_cls: type[_M]) -> None:
+        self._model_cls = model_cls
+
+    def __call__(self, name: str | None = None) -> AliasProxy[_M]:
+        return AliasProxy(self._model_cls, name)
+
+
+class _AliasDescriptor:
+    """Exposes ``Model.alias(name)`` on classes and ``entity.alias`` on instances."""
+
+    @overload
+    def __get__(self, instance: None, owner: type[_M]) -> _AliasFactory[_M]: ...
+
+    @overload
+    def __get__(self, instance: object, owner: type[Any] | None = None) -> str: ...
+
+    def __get__(self, instance: Any, owner: type[Any] | None = None) -> Any:
+        if instance is None:
+            assert owner is not None
+            return _AliasFactory(owner)
+        return instance._alias
 
 
 class AggregationExpr(Expression):
@@ -1424,7 +1786,7 @@ def _annotation_namespaces(cls: Any) -> tuple[dict[str, Any], dict[str, Any]]:
         locals_ns[param.__name__] = param
     for key, value in vars(cls).items():
         if not (key.startswith("__") and key.endswith("__")) and not isinstance(
-            value, (Field, RelationshipDescriptor)
+            value, (Mapped, RelationshipDescriptor)
         ):
             locals_ns[key] = value
     cls_name = getattr(cls, "__name__", None)
@@ -1556,8 +1918,8 @@ def _annotation_is_nullable(annotation: Any) -> bool:
     return False
 
 
-def _resolve_field_nullability(field: Field[Any]) -> None:
-    """Resolves ``Field.nullable`` from the primary-key flag, explicit value, or annotation.
+def _resolve_field_nullability(field: Mapped[Any]) -> None:
+    """Resolves ``Mapped.nullable`` from the primary-key flag, explicit value, or annotation.
 
     Primary keys are always non-nullable. An explicit ``nullable=True``/``False`` wins over
     the annotation. Otherwise the stored ``type_annotation`` decides, failing open to True.
@@ -1573,8 +1935,8 @@ def _resolve_field_nullability(field: Field[Any]) -> None:
         field.nullable = _annotation_is_nullable(field.type_annotation)
 
 
-def _process_type_annotations(cls: Any) -> dict[str, Field]:
-    """Extracts type annotations and injects Field descriptors automatically.
+def _process_type_annotations(cls: Any) -> dict[str, Mapped[Any]]:
+    """Extracts type annotations and injects Mapped field descriptors automatically.
 
     Each field annotation is evaluated independently in the model's module and
     class namespaces. Any annotation that cannot be evaluated emits a
@@ -1585,12 +1947,12 @@ def _process_type_annotations(cls: Any) -> dict[str, Field]:
         cls: Class to inspect.
 
     Returns:
-        Dictionary mapping field attribute names to Field descriptors.
+        Dictionary mapping field attribute names to Mapped descriptors.
     """
     if "_annotations_processed" in cls.__dict__:
-        return cast(dict[str, Field], cls.__dict__.get("_schema_fields", {}))
+        return cast(dict[str, Mapped[Any]], cls.__dict__.get("_schema_fields", {}))
 
-    fields_map: dict[str, Field] = {}
+    fields_map: dict[str, Mapped[Any]] = {}
 
     # Inherit schema fields from base classes in MRO
     for base in reversed(cls.__mro__):
@@ -1604,11 +1966,17 @@ def _process_type_annotations(cls: Any) -> dict[str, Field]:
         if attr_name.startswith("_"):
             continue
 
-        existing_val = getattr(cls, attr_name, _MISSING_CLASS_ATTR)
+        # ``getattr_static`` avoids triggering ``Mapped.__get__`` (which now
+        # returns a ``BoundField`` on class access) so the descriptor itself is
+        # what gets inspected and reused.
+        try:
+            existing_val = inspect.getattr_static(cls, attr_name, _MISSING_CLASS_ATTR)
+        except AttributeError:
+            existing_val = _MISSING_CLASS_ATTR
         if isinstance(existing_val, RelationshipDescriptor):
             existing_val._set_owner(cls, attr_name)
             continue
-        if not isinstance(existing_val, Field) and inspect.isroutine(existing_val):
+        if not isinstance(existing_val, Mapped) and inspect.isroutine(existing_val):
             continue
 
         type_hint = _evaluate_annotation(
@@ -1618,41 +1986,61 @@ def _process_type_annotations(cls: Any) -> dict[str, Field]:
             globals_ns=globals_ns,
             locals_ns=locals_ns,
         )
+        type_hint = _unwrap_mapped_annotation(type_hint)
+        if isinstance(type_hint, typing.ForwardRef):
+            type_hint = _evaluate_annotation(
+                cls,
+                type_hint.__forward_arg__,
+                attr_name=attr_name,
+                globals_ns=globals_ns,
+                locals_ns=locals_ns,
+            )
         if isinstance(type_hint, str) and type_hint in _BUILTIN_TYPES:
             type_hint = _BUILTIN_TYPES[type_hint]
 
-        if isinstance(existing_val, Field):
+        if isinstance(existing_val, Mapped):
             if attr_name not in cls.__dict__:
                 # The annotation overrides an inherited descriptor for this
                 # subclass; clone it so re-inference cannot change the base.
                 existing_val = copy.copy(existing_val)
                 setattr(cls, attr_name, existing_val)
             existing_val.type_annotation = type_hint
+            existing_val.attr_name = attr_name
             if existing_val.name is None:
                 existing_val.name = attr_name
             fields_map[attr_name] = existing_val
         else:
-            field_desc: Field[Any] = Field(
+            field_desc: Mapped[Any] = Mapped(
                 default=... if existing_val is _MISSING_CLASS_ATTR else existing_val,
                 name=attr_name,
                 type_annotation=type_hint,
             )
+            field_desc.attr_name = attr_name
             setattr(cls, attr_name, field_desc)
             fields_map[attr_name] = field_desc
 
-    # Discover any explicit Field descriptors defined without type annotations
+    # Discover any explicit Mapped descriptors defined without type annotations
     for attr_name in dir(cls):
         if attr_name.startswith("_") or attr_name in fields_map:
             continue
-        val = getattr(cls, attr_name, None)
-        if isinstance(val, Field):
+        try:
+            val = inspect.getattr_static(cls, attr_name, None)
+        except AttributeError:
+            continue
+        if isinstance(val, Mapped):
+            val.attr_name = attr_name
             if val.name is None:
                 val.name = attr_name
             fields_map[attr_name] = val
 
-    for f in fields_map.values():
-        _resolve_field_nullability(f)
-        f._owner = cls
+    for attr_name, field_desc in fields_map.items():
+        _resolve_field_nullability(field_desc)
+        # Inherited descriptors are shared with their base class; never rewrite
+        # their owner, otherwise the last defined subclass wins and
+        # ``Animal.name`` would resolve as ``Cat``. Class-level access passes
+        # the accessed owner to ``Mapped.__get__`` instead.
+        if cls.__dict__.get(attr_name) is field_desc or field_desc._owner is None:
+            field_desc._owner = cls
 
     for attr_name, field_desc in fields_map.items():
         _validate_field_declaration(cls, attr_name, field_desc)
@@ -1664,7 +2052,7 @@ def _process_type_annotations(cls: Any) -> dict[str, Field]:
 
 def _apply_field_defaults(
     values: dict[str, Any],
-    schema: dict[str, Field],
+    schema: dict[str, Mapped[Any]],
 ) -> set[str]:
     """Fills in declared defaults for fields absent from ``values``.
 
@@ -1757,7 +2145,7 @@ def _resolve_declared_type(cls: type) -> str | None:
     return declared_type
 
 
-@dataclass_transform(field_specifiers=(Field,))
+@dataclass_transform(kw_only_default=True, field_specifiers=(Field, VectorProperty))
 class Node:
     """Base class for Voyager OGM Graph Node Entities.
 
@@ -1781,7 +2169,7 @@ class Node:
 
     __labels__: ClassVar[list[str]] = []
     __description__: ClassVar[str | None] = None
-    _schema_fields: ClassVar[dict[str, Field]] = {}
+    _schema_fields: ClassVar[dict[str, Mapped[Any]]] = {}
     _schema_relationships: ClassVar[dict[str, RelationshipDescriptor[Any]]] = {}
     _cached_labels: ClassVar[list[str]] = ["Node"]
     _cached_label: ClassVar[str] = "Node"
@@ -1997,21 +2385,62 @@ class Node:
             dialect=dialect,
         )
 
-    def __init__(self, alias: str | None = None, **values: Any) -> None:
-        """Instantiates a Node entity with a unique query alias.
+    def __init__(self, *args: Any, **values: Any) -> None:
+        """Instantiates a Node entity with property keyword arguments.
 
-        Args:
-            alias: Optional explicit variable alias. If omitted, an auto-alias
-                (e.g. `_person_0`) is deterministically generated.
-            **values: Property key-value pairs, or optional `session` reference.
+        Passing a positional alias string (``Person("p")``) or ``alias=...`` is
+        deprecated; use ``Person.alias("p")`` or ``alias(Person, "p")`` for query
+        aliasing instead.
         """
+        alias_kw = values.pop("alias", None)
+        if len(args) > 1:
+            raise TypeError(
+                f"{type(self).__name__}() takes keyword arguments for fields "
+                f"(or at most 1 deprecated alias argument), got {len(args)} positional arguments"
+            )
+        if len(args) == 1:
+            pos_arg = args[0]
+            if pos_arg is not None and not isinstance(pos_arg, str):
+                raise TypeError(
+                    f"{type(self).__name__}() takes keyword arguments for fields; "
+                    f"legacy positional alias must be str or None, got {type(pos_arg).__name__}"
+                )
+            if alias_kw is not None:
+                raise TypeError(f"{type(self).__name__}() got multiple values for argument 'alias'")
+            alias_arg: str | None = pos_arg
+            used_legacy_alias = True
+        else:
+            alias_arg = alias_kw
+            used_legacy_alias = alias_kw is not None
+
+        session = values.pop("session", None)
+        if used_legacy_alias:
+            cls_name = type(self).__name__
+            shaped = "None" if alias_arg is None else repr(alias_arg)
+            suggestion = (
+                f"{cls_name}.alias()" if alias_arg is None else f"{cls_name}.alias({alias_arg!r})"
+            )
+            warnings.warn(
+                f"{cls_name}({shaped}) is deprecated for query aliasing and will be removed "
+                f"in a future release; use {suggestion} instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            # Legacy alias construction always behaved as a query variable:
+            # attribute reads returned ``BoundField`` even when field values
+            # were supplied alongside the alias.
+            self._is_query_alias = True
+        else:
+            # Zero-argument construction creates an entity with all declared
+            # defaults applied; it is never a query variable.
+            self._is_query_alias = False
+
         cached_label = getattr(self.__class__, "_cached_label", None)
         if not cached_label:
             cached_label = self.__labels__[0] if self.__labels__ else self.__class__.__name__
-        self._alias = alias or _get_next_alias(cached_label)
+        self._alias = alias_arg or _get_next_alias(cached_label)
         self._cached_alias = self._alias
-        self._bound_fields: dict[str, BoundField] = {}
-        session = values.pop("session", None)
+        self._bound_fields: dict[str, BoundField[Any]] = {}
         self._session_ref: weakref.ref[Any] | None = (
             weakref.ref(session) if session is not None else None
         )
@@ -2157,10 +2586,7 @@ class Node:
         self.clear_dirty()
         return result
 
-    @property
-    def alias(self) -> str:
-        """Returns the variable alias assigned to this node instance."""
-        return self._alias
+    alias = _AliasDescriptor()
 
     @property
     def labels(self) -> list[str]:
@@ -2177,8 +2603,8 @@ class Node:
         self._dirty_fields.clear()
 
     def get(self, name: str, default: Any = None) -> Any:
-        """Retrieves an in-memory property value."""
-        return self._values.get(name, default)
+        """Retrieves an in-memory property value by attribute or database name."""
+        return self._values.get(_attr_name_for_property(type(self), name), default)
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name.startswith("_"):
@@ -2202,35 +2628,29 @@ class Node:
         """Returns a `COUNT(alias)` node aggregation expression."""
         return AggregationExpr(self._alias, "*", "count")
 
-    def __getattr__(self, name: str) -> BoundField:
-        """Dynamically resolves unknown property names into BoundField descriptors.
+    if not TYPE_CHECKING:
 
-        Args:
-            name: Property name accessed on the node.
-
-        Returns:
-            BoundField bound to this node's alias and property name.
-
-        Raises:
-            AttributeError: If name starts with an underscore or is not declared in schema.
-        """
-        if name.startswith("_"):
-            raise AttributeError(name)
-        if self._schema_fields:
-            if name not in self._schema_fields:
-                matches = difflib.get_close_matches(
-                    name, self._schema_fields.keys(), n=1, cutoff=0.6
-                )
-                suggestion = f". Did you mean '{matches[0]}'?" if matches else ""
-                raise AttributeError(
-                    f"'{type(self).__name__}' has no property '{name}'{suggestion}"
-                )
-        if name not in self._bound_fields:
-            self._bound_fields[name] = BoundField(self._alias, name)
-        return self._bound_fields[name]
+        def __getattr__(self, name: str) -> BoundField[Any]:
+            """Dynamically resolves unknown property names on legacy aliased nodes."""
+            if name.startswith("_"):
+                raise AttributeError(name)
+            if self._schema_fields:
+                if name not in self._schema_fields:
+                    matches = difflib.get_close_matches(
+                        name, self._schema_fields.keys(), n=1, cutoff=0.6
+                    )
+                    suggestion = f". Did you mean '{matches[0]}'?" if matches else ""
+                    raise AttributeError(
+                        f"'{type(self).__name__}' has no property '{name}'{suggestion}"
+                    )
+            if not getattr(self, "_is_query_alias", False):
+                raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+            if name not in self._bound_fields:
+                self._bound_fields[name] = BoundField(self._alias, name, model_class=self.__class__)
+            return self._bound_fields[name]
 
 
-@dataclass_transform(field_specifiers=(Field,))
+@dataclass_transform(kw_only_default=True, field_specifiers=(Field, VectorProperty))
 class Relationship:
     """Base class for Voyager OGM Graph Relationship Entities.
 
@@ -2259,7 +2679,7 @@ class Relationship:
     __target_labels__: ClassVar[list[str]] = []
     _cached_type: ClassVar[str] = ""
     _cached_types: ClassVar[list[str]] = []
-    _schema_fields: ClassVar[dict[str, Field]] = {}
+    _schema_fields: ClassVar[dict[str, Mapped[Any]]] = {}
 
     def __init_subclass__(
         cls,
@@ -2432,14 +2852,51 @@ class Relationship:
 
     text_search = fulltext_search
 
-    def __init__(self, alias: str | None = None, **values: Any) -> None:
-        """Instantiates a Relationship entity with a unique query alias.
+    def __init__(self, *args: Any, **values: Any) -> None:
+        """Instantiates a Relationship entity with property keyword arguments.
 
-        Args:
-            alias: Optional explicit variable alias. If omitted, an auto-alias
-                (e.g. `_acted_in_0`) is generated.
-            **values: Edge property key-value pairs.
+        Passing a positional alias string (``ActedIn("r")``) or ``alias=...`` is
+        deprecated; use ``ActedIn.alias("r")`` or ``alias(ActedIn, "r")`` instead.
         """
+        alias_kw = values.pop("alias", None)
+        if len(args) > 1:
+            raise TypeError(
+                f"{type(self).__name__}() takes keyword arguments for fields "
+                f"(or at most 1 deprecated alias argument), got {len(args)} positional arguments"
+            )
+        if len(args) == 1:
+            pos_arg = args[0]
+            if pos_arg is not None and not isinstance(pos_arg, str):
+                raise TypeError(
+                    f"{type(self).__name__}() takes keyword arguments for fields; "
+                    f"legacy positional alias must be str or None, got {type(pos_arg).__name__}"
+                )
+            if alias_kw is not None:
+                raise TypeError(f"{type(self).__name__}() got multiple values for argument 'alias'")
+            alias_arg: str | None = pos_arg
+            used_legacy_alias = True
+        else:
+            alias_arg = alias_kw
+            used_legacy_alias = alias_kw is not None
+
+        if used_legacy_alias:
+            cls_name = type(self).__name__
+            shaped = "None" if alias_arg is None else repr(alias_arg)
+            suggestion = (
+                f"{cls_name}.alias()" if alias_arg is None else f"{cls_name}.alias({alias_arg!r})"
+            )
+            warnings.warn(
+                f"{cls_name}({shaped}) is deprecated for query aliasing and will be removed "
+                f"in a future release; use {suggestion} instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            self._is_query_alias = True
+        else:
+            # Zero-argument construction creates an entity with all declared
+            # defaults applied; it is never a query variable.
+            self._is_query_alias = False
+
         cached_type = getattr(self.__class__, "_cached_type", None)
         rel_type = (
             getattr(self, "__edge_type__", None)
@@ -2447,13 +2904,13 @@ class Relationship:
             or self.__type__
             or self.__class__.__name__.upper()
         )
-        if alias is None:
+        if alias_arg is None:
             self._alias = _get_next_alias(rel_type)
         else:
-            self._alias = alias
-        auto_alias = alias is None
+            self._alias = alias_arg
+        auto_alias = alias_arg is None
         self._cached_alias = self._alias
-        self._bound_fields: dict[str, BoundField] = {}
+        self._bound_fields: dict[str, BoundField[Any]] = {}
         hydrated_values: dict[str, Any] = {}
         schema = getattr(self, "_schema_fields", {})
         for k, v in values.items():
@@ -2475,10 +2932,7 @@ class Relationship:
                 val = self._values[name]
                 field_desc.validate_value(val, self.__class__)
 
-    @property
-    def alias(self) -> str:
-        """Returns the variable alias assigned to this relationship instance."""
-        return self._alias
+    alias = _AliasDescriptor()
 
     @property
     def _alias_is_explicit(self) -> bool:
@@ -2493,8 +2947,8 @@ class Relationship:
         )
 
     def get(self, name: str, default: Any = None) -> Any:
-        """Retrieves an in-memory property value."""
-        return self._values.get(name, default)
+        """Retrieves an in-memory property value by attribute or database name."""
+        return self._values.get(_attr_name_for_property(type(self), name), default)
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name.startswith("_"):
@@ -2511,35 +2965,63 @@ class Relationship:
             self._values[name] = value
             self._defaulted_fields.discard(name)
 
-    def __getattr__(self, name: str) -> BoundField:
-        """Dynamically resolves unknown edge property names into BoundField descriptors.
+    if not TYPE_CHECKING:
 
-        Args:
-            name: Property name.
-
-        Returns:
-            BoundField bound to this edge's alias and property name.
-
-        Raises:
-            AttributeError: If name starts with an underscore or is not declared in schema.
-        """
-        if name.startswith("_"):
-            raise AttributeError(name)
-        if self._schema_fields:
-            if name not in self._schema_fields:
-                matches = difflib.get_close_matches(
-                    name, self._schema_fields.keys(), n=1, cutoff=0.6
-                )
-                suggestion = f". Did you mean '{matches[0]}'?" if matches else ""
-                raise AttributeError(
-                    f"'{type(self).__name__}' has no property '{name}'{suggestion}"
-                )
-        if name not in self._bound_fields:
-            self._bound_fields[name] = BoundField(self._alias, name)
-        return self._bound_fields[name]
+        def __getattr__(self, name: str) -> BoundField[Any]:
+            """Dynamically resolves unknown edge property names on legacy aliased edges."""
+            if name.startswith("_"):
+                raise AttributeError(name)
+            if self._schema_fields:
+                if name not in self._schema_fields:
+                    matches = difflib.get_close_matches(
+                        name, self._schema_fields.keys(), n=1, cutoff=0.6
+                    )
+                    suggestion = f". Did you mean '{matches[0]}'?" if matches else ""
+                    raise AttributeError(
+                        f"'{type(self).__name__}' has no property '{name}'{suggestion}"
+                    )
+            if not getattr(self, "_is_query_alias", False):
+                raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+            if name not in self._bound_fields:
+                self._bound_fields[name] = BoundField(self._alias, name, model_class=self.__class__)
+            return self._bound_fields[name]
 
 
-@dataclass_transform(field_specifiers=(Field,))
+class _ModelClassMeta(type):
+    def __getattr__(cls, name: str) -> BoundField[Any]:
+        raise AttributeError(name)
+
+
+class _NodeModelProtocol(Node, metaclass=_ModelClassMeta):
+    """Static view of a plain class decorated with ``@node``."""
+
+    def __init__(self, **values: Any) -> None: ...
+
+
+class _RelationshipModelProtocol(Relationship, metaclass=_ModelClassMeta):
+    """Static view of a plain class decorated with ``@relationship``."""
+
+    def __init__(self, **values: Any) -> None: ...
+
+
+_FactoryResult = Callable[[type[Any]], type[_NodeModelProtocol]]
+_RelationshipFactoryResult = Callable[[type[Any]], type[_RelationshipModelProtocol]]
+
+
+@overload
+def node(target: type[Any], /) -> type[_NodeModelProtocol]: ...
+
+
+@overload
+def node(
+    target: str | list[str] | None = None,
+    *,
+    label: str | list[str] | None = None,
+    labels: list[str] | None = None,
+) -> _FactoryResult: ...
+
+
+@dataclass_transform(kw_only_default=True, field_specifiers=(Field, VectorProperty))
 def node(target: type | str | list[str] | None = None, **kwargs: Any) -> Any:
     """Decorator to mark a Python class as a Voyager Graph Node.
 
@@ -2619,7 +3101,28 @@ def node(target: type | str | list[str] | None = None, **kwargs: Any) -> Any:
     return decorator
 
 
-@dataclass_transform(field_specifiers=(Field,))
+@overload
+def relationship(target: type[Any], /) -> type[_RelationshipModelProtocol]: ...
+
+
+@overload
+def relationship(
+    target: str | None = None,
+    *,
+    type_name: str | None = None,
+    type_: str | None = None,
+    type: str | None = None,
+    direction: str = "outgoing",
+    source_node: type[Any] | None = None,
+    target_node: type[Any] | None = None,
+    source_labels: list[str] | None = None,
+    target_labels: list[str] | None = None,
+    from_labels: list[str] | None = None,
+    to_labels: list[str] | None = None,
+) -> _RelationshipFactoryResult: ...
+
+
+@dataclass_transform(kw_only_default=True, field_specifiers=(Field, VectorProperty))
 def relationship(target: type | str | None = None, **kwargs: Any) -> Any:
     """Decorator to mark a Python class as a Voyager Graph Relationship.
 

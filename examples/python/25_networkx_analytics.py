@@ -19,6 +19,7 @@ from __future__ import annotations
 import networkx as nx
 from voyager_ogm import (
     Field,
+    Mapped,
     MockBridge,
     Node,
     Query,
@@ -31,13 +32,13 @@ from voyager_ogm import (
 
 @node(label="User")
 class User(Node):
-    id: int = Field(primary_key=True)
-    name: str = Field()
+    id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
 
 
 @relationship(type_name="FOLLOWS")
 class Follows(Relationship):
-    weight: float = Field(default=1.0)
+    weight: Mapped[float] = Field(default=1.0)
 
 
 def main() -> None:
@@ -68,9 +69,9 @@ def main() -> None:
     )
 
     session = Session(bridge=bridge, dialect="cypher")
-    a = User(alias="a")
-    b = User(alias="b")
-    r = Follows(alias="r")
+    a = User.alias("a")
+    b = User.alias("b")
+    r = Follows.alias("r")
     q = Query.match(a).to(r).node(b).return_(a, r, b)
     res = session.execute(q)
 

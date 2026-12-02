@@ -70,7 +70,7 @@ def reset_aliases():
 
 QUERY_CORPUS: dict[str, Callable[[], Query]] = {
     # 1. Node Patterns & Label Expressions
-    "single_node_match": lambda: Query.match(Person("p")).return_(Person("p").name),
+    "single_node_match": lambda: Query.match(Person.alias("p")).return_(Person.alias("p").name),
     "single_node_multi_label": lambda: Query.match_node("p", labels=["Person", "Employee"]).return_(
         "p.name"
     ),
@@ -85,203 +85,238 @@ QUERY_CORPUS: dict[str, Callable[[], Query]] = {
     ).return_("n.name"),
     # 2. Path Traversals & Repetitions
     "directed_outgoing_traversal": lambda: (
-        Query.match(Person("a"))
+        Query.match(Person.alias("a"))
         .to(Knows, "r")
-        .node(Person("b"))
-        .return_(Person("a").name, Person("b").name)
+        .node(Person.alias("b"))
+        .return_(Person.alias("a").name, Person.alias("b").name)
     ),
     "directed_incoming_traversal": lambda: (
-        Query.match(Person("a"))
+        Query.match(Person.alias("a"))
         .from_(WorksAt, "w")
-        .node(Company("c"))
-        .return_(Person("a").name, Company("c").name)
+        .node(Company.alias("c"))
+        .return_(Person.alias("a").name, Company.alias("c").name)
     ),
     "undirected_traversal": lambda: (
-        Query.match(Person("a"))
+        Query.match(Person.alias("a"))
         .edge(Knows, "r")
-        .node(Person("b"))
-        .return_(Person("a").name, Person("b").name)
+        .node(Person.alias("b"))
+        .return_(Person.alias("a").name, Person.alias("b").name)
     ),
     "anonymous_edge_traversal": lambda: (
-        Query.match(Person("a")).to().node(Person("b")).return_(Person("a").name, Person("b").name)
+        Query.match(Person.alias("a"))
+        .to()
+        .node(Person.alias("b"))
+        .return_(Person.alias("a").name, Person.alias("b").name)
     ),
     "quantified_hops_range": lambda: (
-        Query.match(Person("a"))
+        Query.match(Person.alias("a"))
         .to(Knows, "r")
         .hops(1, 3)
-        .node(Person("b"))
-        .return_(Person("a").name, Person("b").name)
+        .node(Person.alias("b"))
+        .return_(Person.alias("a").name, Person.alias("b").name)
     ),
     "quantified_hops_exact": lambda: (
-        Query.match(Person("a"))
+        Query.match(Person.alias("a"))
         .to(Knows, "r")
         .hops(2, 2)
-        .node(Person("b"))
-        .return_(Person("a").name, Person("b").name)
+        .node(Person.alias("b"))
+        .return_(Person.alias("a").name, Person.alias("b").name)
     ),
     "multi_pattern_branching": lambda: (
-        Query.match(Person("a"))
+        Query.match(Person.alias("a"))
         .to(Knows, "r1")
-        .node(Person("b"))
+        .node(Person.alias("b"))
         .pattern()
-        .match(Person("b"))
+        .match(Person.alias("b"))
         .to(WorksAt, "r2")
-        .node(Company("c"))
-        .return_(Person("a").name, Person("b").name, Company("c").name)
+        .node(Company.alias("c"))
+        .return_(Person.alias("a").name, Person.alias("b").name, Company.alias("c").name)
     ),
     # 3. Predicates & Expressions
     "relational_predicates_chained": lambda: (
-        Query.match(Person("p"))
-        .where(Person("p").age > 21, Person("p").age <= 65)
-        .return_(Person("p").name, Person("p").age)
+        Query.match(Person.alias("p"))
+        .where(Person.alias("p").age > 21, Person.alias("p").age <= 65)
+        .return_(Person.alias("p").name, Person.alias("p").age)
     ),
     "equality_inequality_predicates": lambda: (
-        Query.match(Person("p"))
-        .where(Person("p").city == "London", Person("p").name != "Bob")
-        .return_(Person("p").name)
+        Query.match(Person.alias("p"))
+        .where(Person.alias("p").city == "London", Person.alias("p").name != "Bob")
+        .return_(Person.alias("p").name)
     ),
     "boolean_and_or_expressions": lambda: (
-        Query.match(Person("p"))
-        .where((Person("p").age > 18) & (Person("p").age < 65))
-        .return_(Person("p").name)
+        Query.match(Person.alias("p"))
+        .where((Person.alias("p").age > 18) & (Person.alias("p").age < 65))
+        .return_(Person.alias("p").name)
     ),
     "in_and_not_in_predicates": lambda: (
-        Query.match(Person("p"))
+        Query.match(Person.alias("p"))
         .where(
-            Person("p").city.in_(["London", "Paris", "Berlin"]),
-            Person("p").name.not_in(["Mallory"]),
+            Person.alias("p").city.in_(["London", "Paris", "Berlin"]),
+            Person.alias("p").name.not_in(["Mallory"]),
         )
-        .return_(Person("p").name)
+        .return_(Person.alias("p").name)
     ),
     "string_predicates_starts_contains_ends": lambda: (
-        Query.match(Person("p"))
+        Query.match(Person.alias("p"))
         .where(
-            Person("p").name.startswith("Al"),
-            Person("p").city.contains("York"),
-            Person("p").name.endswith("ce"),
+            Person.alias("p").name.startswith("Al"),
+            Person.alias("p").city.contains("York"),
+            Person.alias("p").name.endswith("ce"),
         )
-        .return_(Person("p").name)
+        .return_(Person.alias("p").name)
     ),
     "null_and_not_null_predicates": lambda: (
-        Query.match(Person("p"))
-        .where(Person("p").skills.is_null(), Person("p").city.is_not_null())
-        .return_(Person("p").name)
+        Query.match(Person.alias("p"))
+        .where(Person.alias("p").skills.is_null(), Person.alias("p").city.is_not_null())
+        .return_(Person.alias("p").name)
     ),
     "where_not_predicate": lambda: (
-        Query.match(Person("p")).where_not(Person("p").age < 18).return_(Person("p").name)
+        Query.match(Person.alias("p"))
+        .where_not(Person.alias("p").age < 18)
+        .return_(Person.alias("p").name)
     ),
-    "math_arithmetic_expressions": lambda: Query.match(Person("p")).return_(
-        doubled=Person("p").age * 2,
-        offset=Person("p").age + 10,
-        ratio=Person("p").age / 5,
+    "math_arithmetic_expressions": lambda: Query.match(Person.alias("p")).return_(
+        doubled=Person.alias("p").age * 2,
+        offset=Person.alias("p").age + 10,
+        ratio=Person.alias("p").age / 5,
     ),
-    "string_concatenation_and_functions": lambda: Query.match(Person("p")).return_(
-        greeting=Person("p").name + " lives in " + Person("p").city,
-        upper_name=Person("p").name.upper(),
-        lower_city=Person("p").city.lower(),
+    "string_concatenation_and_functions": lambda: Query.match(Person.alias("p")).return_(
+        greeting=Person.alias("p").name + " lives in " + Person.alias("p").city,
+        upper_name=Person.alias("p").name.upper(),
+        lower_city=Person.alias("p").city.lower(),
     ),
     # 4. Projections, Aggregations & Pagination
     "aggregate_functions": lambda: (
-        Query.match(Person("p"))
+        Query.match(Person.alias("p"))
         .to(WorksAt, "w")
-        .node(Company("c"))
+        .node(Company.alias("c"))
         .return_(
-            company=Company("c").name,
-            total=fn.count(Person("p")),
-            avg_age=fn.avg(Person("p").age),
-            min_age=fn.min(Person("p").age),
-            max_age=fn.max(Person("p").age),
+            company=Company.alias("c").name,
+            total=fn.count(Person.alias("p")),
+            avg_age=fn.avg(Person.alias("p").age),
+            min_age=fn.min(Person.alias("p").age),
+            max_age=fn.max(Person.alias("p").age),
         )
     ),
-    "distinct_projections": lambda: Query.match(Person("p")).distinct().return_(Person("p").city),
+    "distinct_projections": lambda: (
+        Query.match(Person.alias("p")).distinct().return_(Person.alias("p").city)
+    ),
     "order_by_multi_and_pagination": lambda: (
-        Query.match(Person("p"))
-        .return_(Person("p").name, Person("p").age)
-        .order_by(Person("p").age, ascending=False)
-        .order_by(Person("p").name, ascending=True)
+        Query.match(Person.alias("p"))
+        .return_(Person.alias("p").name, Person.alias("p").age)
+        .order_by(Person.alias("p").age, ascending=False)
+        .order_by(Person.alias("p").name, ascending=True)
         .skip(10)
         .limit(25)
     ),
     "with_pipeline_and_filtering": lambda: (
-        Query.match(Person("p"))
-        .where(Person("p").age > 21)
-        .with_(name=Person("p").name, age=Person("p").age)
+        Query.match(Person.alias("p"))
+        .where(Person.alias("p").age > 21)
+        .with_(name=Person.alias("p").name, age=Person.alias("p").age)
         .where(col("age") < 50)
         .return_(col("name"))
         .limit(10)
     ),
     "with_distinct_pipeline": lambda: (
-        Query.match(Person("p")).with_(city=Person("p").city, distinct=True).return_(col("city"))
+        Query.match(Person.alias("p"))
+        .with_(city=Person.alias("p").city, distinct=True)
+        .return_(col("city"))
     ),
     # 5. Path Search Modes & Path Variables
     "path_mode_trail": lambda: (
-        Query.match().trail("p").node(Person("a")).to(Knows, "k").node(Person("b")).return_("p")
+        Query.match()
+        .trail("p")
+        .node(Person.alias("a"))
+        .to(Knows, "k")
+        .node(Person.alias("b"))
+        .return_("p")
     ),
     "path_mode_simple": lambda: (
-        Query.match().simple("p").node(Person("a")).to(Knows, "k").node(Person("b")).return_("p")
+        Query.match()
+        .simple("p")
+        .node(Person.alias("a"))
+        .to(Knows, "k")
+        .node(Person.alias("b"))
+        .return_("p")
     ),
     "path_mode_acyclic": lambda: (
-        Query.match().acyclic("p").node(Person("a")).to(Knows, "k").node(Person("b")).return_("p")
+        Query.match()
+        .acyclic("p")
+        .node(Person.alias("a"))
+        .to(Knows, "k")
+        .node(Person.alias("b"))
+        .return_("p")
     ),
     "path_mode_walk": lambda: (
-        Query.match().walk("p").node(Person("a")).to(Knows, "k").node(Person("b")).return_("p")
+        Query.match()
+        .walk("p")
+        .node(Person.alias("a"))
+        .to(Knows, "k")
+        .node(Person.alias("b"))
+        .return_("p")
     ),
     "path_variable_binding": lambda: (
         Query.match()
         .path_variable("p")
-        .node(Person("a"))
+        .node(Person.alias("a"))
         .to(Knows, "k")
-        .node(Person("b"))
+        .node(Person.alias("b"))
         .return_("p")
     ),
     # 6. Linear Statements (GQL LET / FILTER)
     "linear_let_and_linear_filter": lambda: (
-        Query.match(Person("p"))
-        .let_("full_name", Person("p").name + " Senior")
-        .linear_filter(Person("p").age >= 60)
+        Query.match(Person.alias("p"))
+        .let_("full_name", Person.alias("p").name + " Senior")
+        .linear_filter(Person.alias("p").age >= 60)
         .return_("full_name")
     ),
     # 7. Graph Mutations (DML)
-    "mutation_create": lambda: Query.create(Person("p")).return_(Person("p").name),
+    "mutation_create": lambda: Query.create(Person.alias("p")).return_(Person.alias("p").name),
     "mutation_merge_with_on_create_on_match": lambda: (
-        Query.merge(Person("p"))
-        .on_create_set(Person("p").name == "Alice")
-        .on_match_set(Person("p").city == "Paris")
-        .return_(Person("p").name)
+        Query.merge(Person.alias("p"))
+        .on_create_set(Person.alias("p").name == "Alice")
+        .on_match_set(Person.alias("p").city == "Paris")
+        .return_(Person.alias("p").name)
     ),
     "mutation_set_and_remove": lambda: (
-        Query.match(Person("p"))
-        .where(Person("p").name == "Alice")
-        .set(Person("p").age == 30)
-        .remove(Person("p").city)
-        .return_(Person("p").name)
+        Query.match(Person.alias("p"))
+        .where(Person.alias("p").name == "Alice")
+        .set(Person.alias("p").age == 30)
+        .remove(Person.alias("p").city)
+        .return_(Person.alias("p").name)
     ),
     "mutation_delete": lambda: (
-        Query.match(Person("p")).where(Person("p").age < 18).delete(Person("p"))
+        Query.match(Person.alias("p")).where(Person.alias("p").age < 18).delete(Person.alias("p"))
     ),
     "mutation_detach_delete": lambda: (
-        Query.match(Person("p")).where(Person("p").age < 18).detach_delete(Person("p"))
+        Query.match(Person.alias("p"))
+        .where(Person.alias("p").age < 18)
+        .detach_delete(Person.alias("p"))
     ),
     # 8. Ingestion & Ingest Plans
     "unwind_batch": lambda: (
-        Query.unwind("$batch", "item").match(Person("p")).return_(Person("p").name)
+        Query.unwind("$batch", "item").match(Person.alias("p")).return_(Person.alias("p").name)
     ),
     "load_csv": lambda: (
         Query.load_csv("file:///data.csv", with_headers=True, alias="row")
-        .match(Person("p"))
-        .return_(Person("p").name)
+        .match(Person.alias("p"))
+        .return_(Person.alias("p").name)
     ),
     # 9. Optimizer & Execution Modes
     "optimizer_predicate_pushdown": lambda: (
-        Query.match(Person("p"))
-        .where(Person("p").city == "London")
-        .return_(Person("p").name)
+        Query.match(Person.alias("p"))
+        .where(Person.alias("p").city == "London")
+        .return_(Person.alias("p").name)
         .optimize()
     ),
-    "execution_mode_explain": lambda: Query.match(Person("p")).return_(Person("p").name).explain(),
-    "execution_mode_profile": lambda: Query.match(Person("p")).return_(Person("p").name).profile(),
+    "execution_mode_explain": lambda: (
+        Query.match(Person.alias("p")).return_(Person.alias("p").name).explain()
+    ),
+    "execution_mode_profile": lambda: (
+        Query.match(Person.alias("p")).return_(Person.alias("p").name).profile()
+    ),
     "execution_mode_explain_and_profile": lambda: (
-        Query.match(Person("p")).return_(Person("p").name).explain().profile()
+        Query.match(Person.alias("p")).return_(Person.alias("p").name).explain().profile()
     ),
 }
 

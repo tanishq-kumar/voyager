@@ -48,10 +48,11 @@ def test_python_create_relationship_path():
 
 def test_python_merge_with_on_create_and_on_match():
     p = Person()
+    pa = Person.alias(p.alias)
     query = (
         Query.merge(p)
-        .on_create_set(p.name == "Alice", p.age == 30)
-        .on_match_set(p.status == "ACTIVE")
+        .on_create_set(pa.name == "Alice", pa.age == 30)
+        .on_match_set(pa.status == "ACTIVE")
     )
     compiled = query.compile("cypher")
 
@@ -68,7 +69,7 @@ def test_python_merge_with_on_create_and_on_match():
 
 
 def test_python_match_then_set_properties():
-    p = Person()
+    p = Person.alias()
     query = (
         Query.match(p).where(p.age > 18).set(p.status == "VERIFIED", p.age == 21).return_(p.name)
     )
@@ -87,7 +88,7 @@ def test_python_match_then_set_properties():
 
 
 def test_python_detach_delete():
-    p = Person()
+    p = Person.alias()
     query = Query.match(p).where(p.status == "BANNED").detach_delete(p)
     compiled = query.compile("cypher")
 
@@ -99,7 +100,7 @@ def test_python_detach_delete():
 
 
 def test_python_remove_property():
-    p = Person()
+    p = Person.alias()
     query = Query.match(p).where(p.name == "TempUser").remove(p.status)
     compiled = query.compile("cypher")
 
@@ -130,7 +131,7 @@ def test_python_model_dirty_tracking():
 
 
 def test_set_kwargs_bare_map_is_rejected_not_merged():
-    p = Person()
+    p = Person.alias()
     # A key without a dot is not a map merge (use set_merge); since #295 it raises
     with pytest.raises(VoyagerError) as exc_info:
         Query.match(p).set(p={"city": "Berlin"})
@@ -143,7 +144,7 @@ def test_set_kwargs_bare_map_is_rejected_not_merged():
 
 
 def test_set_merge_explicit_method():
-    p = Person()
+    p = Person.alias()
     query = Query.match(p).set_merge(p, {"city": "Berlin"}).return_(p)
     compiled = query.compile("cypher")
     assert "SET _person_0 += $p0" in compiled.statement
@@ -151,9 +152,9 @@ def test_set_merge_explicit_method():
 
 
 def test_open_hops_fluent_compilation():
-    p = Person()
-    f = Person()
-    rel = Follows()
+    p = Person.alias()
+    f = Person.alias()
+    rel = Follows.alias()
 
     # max_hops=3 emits *1..3 (main-compatible)
     q_max = Query.match(p).to(rel).node(f).hops(max_hops=3).return_(f)

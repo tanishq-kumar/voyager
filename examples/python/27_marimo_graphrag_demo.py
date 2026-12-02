@@ -193,6 +193,7 @@ def _(active_df, mo, pl, viewer):
 def _():
     from voyager_ogm import (
         Field,
+        Mapped,
         Node,
         Query,
         Relationship,
@@ -206,46 +207,46 @@ def _():
 
     @node(label="Customer")
     class Customer(Node):
-        cust_id: str = Field(primary_key=True)
-        tier: str = Field(default="Gold")
-        credit_limit: float = Field(default=50000.0)
+        cust_id: Mapped[str] = Field(primary_key=True)
+        tier: Mapped[str] = Field(default="Gold")
+        credit_limit: Mapped[float] = Field(default=50000.0)
 
     @node(label="Account")
     class Account(Node):
-        acc_num: str = Field(primary_key=True)
-        currency: str = Field(default="EUR")
-        balance: float = Field(default=0.0)
+        acc_num: Mapped[str] = Field(primary_key=True)
+        currency: Mapped[str] = Field(default="EUR")
+        balance: Mapped[float] = Field(default=0.0)
 
     @node(label="Merchant")
     class Merchant(Node):
-        merchant_id: str = Field(primary_key=True)
-        name: str = Field(default="")
-        country: str = Field(default="DE")
+        merchant_id: Mapped[str] = Field(primary_key=True)
+        name: Mapped[str] = Field(default="")
+        country: Mapped[str] = Field(default="DE")
 
     @relationship(type_name="OWNS")
     class Owns(Relationship):
-        since: str = Field(default="2024-01-01")
+        since: Mapped[str] = Field(default="2024-01-01")
 
     @relationship(type_name="TRANSFERRED_TO")
     class TransferredTo(Relationship):
-        amount: float = Field(default=0.0)
-        timestamp: str = Field(default="")
+        amount: Mapped[float] = Field(default=0.0)
+        timestamp: Mapped[str] = Field(default="")
 
     @relationship(type_name="PAID")
     class Paid(Relationship):
-        amount: float = Field(default=0.0)
+        amount: Mapped[float] = Field(default=0.0)
 
     # ---------------------------------------------------------------------------
     # 2. Author Complex Multi-Hop Graph Path Queries
     # ---------------------------------------------------------------------------
 
-    c = Customer(alias="c")
-    o = Owns(alias="o")
-    a1 = Account(alias="a1")
-    tx = TransferredTo(alias="tx")
-    a2 = Account(alias="a2")
-    p = Paid(alias="p")
-    m = Merchant(alias="m")
+    c = Customer.alias("c")
+    o = Owns.alias("o")
+    a1 = Account.alias("a1")
+    tx = TransferredTo.alias("tx")
+    a2 = Account.alias("a2")
+    p = Paid.alias("p")
+    m = Merchant.alias("m")
 
     # Fraud Ring & Cross-Border Payment Investigation Path:
     # (c:Customer)-[o:OWNS]->(a1:Account)-[tx:TRANSFERRED_TO]->(a2:Account)-[p:PAID]->(m:Merchant)

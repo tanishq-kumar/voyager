@@ -15,6 +15,7 @@ from conftest import get_test_host
 from conftest import is_port_open as _is_port_open
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -32,13 +33,13 @@ except ImportError:
 
 @node(label="Person")
 class Person(Node):
-    name: str = Field()
-    age: int = Field(default=30)
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field(default=30)
 
 
 @relationship(type_name="KNOWS")
 class Knows(Relationship):
-    since: int = Field(default=2020)
+    since: Mapped[int] = Field(default=2020)
 
 
 def _base_age_spec() -> dict:
@@ -66,9 +67,9 @@ def _base_age_spec() -> dict:
 
 def test_age_multiple_whole_entities_emit_unique_columns() -> None:
     """Verifies that returning multiple whole entities emits unique column names."""
-    a = Person(alias="a")
-    b = Person(alias="b")
-    r = Knows(alias="r")
+    a = Person.alias("a")
+    b = Person.alias("b")
+    r = Knows.alias("r")
 
     query = Query.match(a).to(r).node(b).return_(a, r, b)
     compiled = query.compile("apache_age", graph_name="test_graph")

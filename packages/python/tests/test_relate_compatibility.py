@@ -21,6 +21,7 @@ from voyager_ogm import (
     Field,
     GraphNode,
     GraphRelationship,
+    Mapped,
     Node,
     Point,
     Query,
@@ -49,14 +50,14 @@ pytestmark = pytest.mark.skipif(
 
 @node("RelatePerson")
 class RelatePerson(Node):
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
     age: int
 
 
 @node("RelateCity")
 class RelateCity(Node):
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
 
 
@@ -119,7 +120,7 @@ def test_relate_node_crud_and_cypher_parity(relate_conn):
     session.execute("CREATE (p:RelatePerson {id: 3, name: 'Charlie', age: 35})")
 
     # 2. Query via Voyager OGM Query Builder
-    p = RelatePerson()
+    p = RelatePerson.alias()
     q = Query.match(p).where(p.age >= 30).return_(p.name, p.age).order_by(p.age)
     records = session.execute(q)
 
@@ -148,8 +149,8 @@ def test_relate_relationship_traversals(relate_conn):
         "CREATE (p)-[:LIVES_IN {since: 2018}]->(c)"
     )
 
-    p = RelatePerson()
-    c = RelateCity()
+    p = RelatePerson.alias()
+    c = RelateCity.alias()
     q = Query.match(p).to(LivesIn, var="r").node(c).return_(p.name, c.name)
 
     records = session.execute(q)
@@ -282,7 +283,7 @@ async def test_relate_async_session_crud(relate_conn):
 
     await session.execute("CREATE (:RelatePerson {id: 10, name: 'AsyncAlice', age: 29})")
 
-    p = RelatePerson()
+    p = RelatePerson.alias()
     q = Query.match(p).where(p.id == 10).return_(p.name, p.age)
     records = await session.execute(q)
 
@@ -297,8 +298,8 @@ async def test_relate_async_session_crud(relate_conn):
 
 def test_relate_and_neo4j_query_parity():
     """Verifies that the compiled Cypher statement executed against Relate matches Neo4j standards."""
-    p = RelatePerson()
-    c = RelateCity()
+    p = RelatePerson.alias()
+    c = RelateCity.alias()
     q = (
         Query.match(p)
         .to(LivesIn, var="r")

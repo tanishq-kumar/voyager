@@ -17,7 +17,7 @@ import neomodel
 import polars as pl
 from neo4j import GraphDatabase
 from pydantic import BaseModel
-from voyager_ogm import Field, Node, Query, node
+from voyager_ogm import Field, Mapped, Node, Query, node
 
 # ---------------------------------------------------------------------------
 # 1. Models Definition
@@ -45,12 +45,12 @@ class PydanticPerson(BaseModel):
 
 @node(label="BenchmarkPerson")
 class VoyagerPerson(Node):
-    person_id: int = Field(primary_key=True)
-    name: str = Field()
-    age: int = Field(index=True)
-    score: float = Field()
-    city: str = Field()
-    active: bool = Field()
+    person_id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field(index=True)
+    score: Mapped[float] = Field()
+    city: Mapped[str] = Field()
+    active: Mapped[bool] = Field()
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +120,7 @@ def run_rigorous_benchmark(record_count: int = 10_000, rounds: int = 5) -> None:
     # Voyager AST Compilation
     t0 = time.perf_counter()
     for _ in range(1000):
-        p = VoyagerPerson(alias="p")
+        p = VoyagerPerson.alias("p")
         q = Query.match(p).where(p.age > 21, p.city == "London").return_(p.person_id, p.name, p.age)
         _ = q.compile("cypher")
     t_voyager_compile = ((time.perf_counter() - t0) / 1000) * 1_000_000  # microseconds
@@ -208,7 +208,7 @@ def run_rigorous_benchmark(record_count: int = 10_000, rounds: int = 5) -> None:
     for _ in range(rounds):
         gc.collect()
         t0 = time.perf_counter()
-        p = VoyagerPerson(alias="p")
+        p = VoyagerPerson.alias("p")
         q = Query.match(p).return_(
             person_id=p.person_id,
             name=p.name,

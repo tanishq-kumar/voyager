@@ -7,13 +7,13 @@ Cypher to a SQL server; an unknown dialect raises ``UNSUPPORTED_DIALECT``.
 from __future__ import annotations
 
 import pytest
-from voyager_ogm import Field, Node, Session, VoyagerError, create_bulk_create_plan, node
+from voyager_ogm import Field, Mapped, Node, Session, VoyagerError, create_bulk_create_plan, node
 
 
 @node("ZzBulkDialectPerson")
 class Person(Node):
-    id: Field[int] = Field()
-    name: Field[str] = Field()
+    id: Mapped[int] = Field()
+    name: Mapped[str] = Field()
 
 
 @pytest.fixture()

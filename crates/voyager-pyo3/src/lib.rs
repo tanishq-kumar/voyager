@@ -117,6 +117,7 @@ const PYTHON_ONLY_CAUSE_KINDS: &[(&str, &str)] = &[
     ("SCHEMA_VALIDATION_ERROR", "user"),
     ("FIELD_CONSTRAINT_ERROR", "user"),
     ("DUCKDB_MULTISTATEMENT_PARAMS", "engine"),
+    ("INVALID_INPUT", "user"),
     ("DUCKDB_UNION_POLARS_FALLBACK", "engine"),
     ("UNRESOLVED_TYPE_ANNOTATION", "user"),
     ("UNIT_OF_WORK_IDENTITY_MAP_DISABLED", "user"),
@@ -8369,7 +8370,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     m.add("_VOYAGER_CAUSE_KINDS", cause_kinds)?;
     m.py().run(
-        c"import types as _types\n_cause_kind_map = _types.MappingProxyType(dict(_VOYAGER_CAUSE_KINDS))\ndel _VOYAGER_CAUSE_KINDS\ndel _types\ndef _init(self, message='', *args, code=None, context=None, docs_url=None, path=None, skipped=None, **kwargs):\n    super(VoyagerError, self).__init__(message, *args, **kwargs)\n    self.code = code\n    self.severity = 'error'\n    self.context = dict(context) if context is not None else {}\n    self.docs_url = docs_url\n    self.path = path\n    self.skipped = list(skipped) if skipped is not None else []\ndef _cause_kind(self, _map=_cause_kind_map):\n    if isinstance(self.code, str):\n        return _map.get(self.code)\n    return None\ndel _cause_kind_map\nVoyagerError.__init__ = _init\nVoyagerError.code = None\nVoyagerError.severity = 'error'\nVoyagerError.context = {}\nVoyagerError.docs_url = None\nVoyagerError.path = None\nVoyagerError.skipped = []\nVoyagerError.cause_kind = property(_cause_kind)\nclass VoyagerTransactionError(VoyagerError, RuntimeError):\n    pass\n",
+        c"import types as _types\n_cause_kind_map = _types.MappingProxyType(dict(_VOYAGER_CAUSE_KINDS))\ndel _VOYAGER_CAUSE_KINDS\ndel _types\ndef _init(self, message='', *args, code=None, context=None, docs_url=None, path=None, skipped=None, **kwargs):\n    super(VoyagerError, self).__init__(message, *args, **kwargs)\n    self.code = code\n    self.severity = 'error'\n    self.context = dict(context) if context is not None else {}\n    self.docs_url = docs_url\n    self.path = path\n    self.skipped = list(skipped) if skipped is not None else []\ndef _cause_kind(self, _map=_cause_kind_map):\n    if isinstance(self.code, str):\n        return _map.get(self.code)\n    return None\ndel _cause_kind_map\nVoyagerError.__init__ = _init\nVoyagerError.code = None\nVoyagerError.severity = 'error'\nVoyagerError.context = {}\nVoyagerError.docs_url = None\nVoyagerError.path = None\nVoyagerError.skipped = []\nVoyagerError.cause_kind = property(_cause_kind)\ndel _init, _cause_kind\nclass VoyagerTransactionError(VoyagerError, RuntimeError):\n    pass\n",
         Some(&m.dict()),
         None,
     )?;

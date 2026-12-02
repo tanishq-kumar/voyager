@@ -1,30 +1,30 @@
 """Tests for the rule-based AST Query Optimizer & Predicate Pushdown Pass."""
 
 import pytest
-from voyager_ogm import Field, Node, Query, node, relationship
+from voyager_ogm import Field, Mapped, Node, Query, node, relationship
 
 
 @node(label="Person")
 class Person:
-    name: str = Field()
-    age: int = Field()
-    city: str = Field(default="London")
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
+    city: Mapped[str] = Field(default="London")
 
 
 @relationship(type_name="WORKS_AT")
 class WorksAt:
-    since: int = Field(default=2020)
+    since: Mapped[int] = Field(default=2020)
 
 
 @node(label="Company")
 class Company:
-    name: str = Field()
-    industry: str = Field(default="Tech")
+    name: Mapped[str] = Field()
+    industry: Mapped[str] = Field(default="Tech")
 
 
 def test_optimizer_predicate_pushdown_single_node():
     """Verify single-node equality filters are hoisted into inline property maps."""
-    p = Person("p")
+    p = Person.alias("p")
     query = Query.match(p).where(p.city == "New York").return_(p.name).optimize()
 
     compiled = query.compile("cypher")
@@ -35,7 +35,7 @@ def test_optimizer_predicate_pushdown_single_node():
 
 def test_optimizer_compile_flag_pushdown():
     """Verify compile(optimize=True) parameter works equivalently."""
-    p = Person("p")
+    p = Person.alias("p")
     query = Query.match(p).where(p.city == "Berlin").return_(p.name)
 
     # Without optimize: standard WHERE clause
@@ -52,9 +52,9 @@ def test_optimizer_compile_flag_pushdown():
 
 def test_optimizer_multi_hop_pushdown():
     """Verify pushdown across multi-hop node patterns."""
-    p = Person("p")
-    w = WorksAt("w")
-    c = Company("c")
+    p = Person.alias("p")
+    w = WorksAt.alias("w")
+    c = Company.alias("c")
 
     query = (
         Query.match(p)
@@ -74,7 +74,7 @@ def test_optimizer_multi_hop_pushdown():
 
 def test_optimizer_iso_gql_pushdown():
     """Verify ISO GQL syntax compatibility with optimized inlined property maps."""
-    p = Person("p")
+    p = Person.alias("p")
     query = Query.match(p).where(p.city == "Paris").return_(p.name).optimize()
 
     compiled = query.compile("iso_gql")
@@ -84,7 +84,7 @@ def test_optimizer_iso_gql_pushdown():
 
 def test_optimizer_optimization_levels():
     """Verify optimization levels: None, Standard, Aggressive."""
-    p = Person("p")
+    p = Person.alias("p")
     query = Query.match(p).where(p.city == "London").return_(p.name)
 
     # None: unoptimized
@@ -98,7 +98,7 @@ def test_optimizer_optimization_levels():
 
 def test_sql_pgq_rejects_mutations():
     """Verify SQL:2023 PGQ rejects mutations with an informative error."""
-    p = Person("p")
+    p = Person.alias("p")
     p.name = "Alice"
     query = Query.create(p)
 
@@ -108,10 +108,10 @@ def test_sql_pgq_rejects_mutations():
 
 def test_optimizer_branching_patterns_pushdown():
     """Verify pushdown across branching multi-match query patterns."""
-    p = Person("p")
-    w = WorksAt("w")
-    c = Company("c")
-    p2 = Person("p2")
+    p = Person.alias("p")
+    w = WorksAt.alias("w")
+    c = Company.alias("c")
+    p2 = Person.alias("p2")
 
     query = (
         Query.match(p)
@@ -143,9 +143,9 @@ def test_optimizer_with_functions_and_rich_expressions():
     """Verify optimizer correctly partitions constant property equalities from function & rich expressions."""
     from voyager_ogm import case, fn
 
-    p = Person("p")
-    w = WorksAt("w")
-    c = Company("c")
+    p = Person.alias("p")
+    w = WorksAt.alias("w")
+    c = Company.alias("c")
 
     query = (
         Query.match(p)
@@ -179,8 +179,8 @@ def test_optimizer_with_functions_and_rich_expressions():
 
 def test_optimizer_anti_optimizations_and_safety_guards():
     """Verify optimizer refuses to apply unsafe transformations (anti-optimizations)."""
-    p1 = Person("p1")
-    p2 = Person("p2")
+    p1 = Person.alias("p1")
+    p2 = Person.alias("p2")
 
     # Guard 1: Cross-variable equality (p1.city == p2.city) MUST NOT be hoisted into property maps
     q1 = (
@@ -213,7 +213,7 @@ def test_optimizer_rhs_functions_over_parameters_hoisting():
     """Verify functions evaluated on parameters/literals (RHS) ARE hoisted into pattern maps."""
     from voyager_ogm import fn
 
-    p = Person("p")
+    p = Person.alias("p")
     # p.city == fn.to_upper("london") -> (p:Person {city: toUpper($p0)})
     q = Query.match(p).where(p.city == fn.to_upper("london")).return_(p.name).optimize()
 
@@ -227,7 +227,7 @@ def test_optimizer_constant_folding_in_python_queries():
     """Verify constant folding across arithmetic expressions and partial reassociation in Python SDK."""
     from voyager_ogm import lit
 
-    p = Person("p")
+    p = Person.alias("p")
     # p.age == (lit(10) + lit(20)) -> 30
     q = Query.match(p).where(p.age == (lit(10) + lit(20))).return_(p.name).optimize()
     compiled = q.compile("cypher")
@@ -248,7 +248,7 @@ def test_optimizer_linear_clauses_and_mutation_tracking():
     from voyager_ogm import fn, lit
 
     # 1. Constant folding and variable tracking in LET and FILTER
-    n = Node("_n0", label="Person")
+    n = Node.alias("_n0")
     q = (
         Query.match(n)
         .let_(total=lit(10) + lit(20))
@@ -264,7 +264,7 @@ def test_optimizer_linear_clauses_and_mutation_tracking():
     assert "FILTER _n0.age > $p1" in c_gql.statement
 
     # 2. Variable tracking in CREATE mutation
-    n_mut = Node("_n0", label="Person")
+    n_mut = Node.alias("_n0")
     q_mut = (
         Query.match(n_mut)
         .create()

@@ -23,6 +23,7 @@ import json
 
 from voyager_ogm import (
     Field,
+    Mapped,
     NativeSchemaRegistry,
     Node,
     Relationship,
@@ -43,11 +44,11 @@ class User(Node):
 
     __description__ = "A registered account holder in the social network."
 
-    user_id: str = Field(primary_key=True, description="Stable account identifier.")
-    email: str = Field(unique=True, description="Primary contact email address.")
-    age: int = Field(index=True, description="Age in years.")
-    bio: str = Field(index=True, description="Free-text profile biography.")
-    city: str = Field(default="London", index=True)
+    user_id: Mapped[str] = Field(primary_key=True, description="Stable account identifier.")
+    email: Mapped[str] = Field(unique=True, description="Primary contact email address.")
+    age: Mapped[int] = Field(index=True, description="Age in years.")
+    bio: Mapped[str] = Field(index=True, description="Free-text profile biography.")
+    city: Mapped[str] = Field(default="London", index=True)
     is_active: bool = True
 
 
@@ -57,7 +58,7 @@ class Follows(Relationship):
 
     __description__ = "A directed follow relationship between two users."
 
-    since: int = Field(index=True, description="Epoch seconds when the follow began.")
+    since: Mapped[int] = Field(index=True, description="Epoch seconds when the follow began.")
     weight: float = 1.0
 
 
@@ -196,11 +197,11 @@ def main() -> None:
     class PlainUser(Node):
         __labels__ = ["User"]
 
-        user_id: str = Field(primary_key=True)
-        email: str = Field(unique=True)
-        age: int = Field(index=True)
-        bio: str = Field(index=True)
-        city: str = Field(default="London", index=True)
+        user_id: Mapped[str] = Field(primary_key=True)
+        email: Mapped[str] = Field(unique=True)
+        age: Mapped[int] = Field(index=True)
+        bio: Mapped[str] = Field(index=True)
+        city: Mapped[str] = Field(default="London", index=True)
         is_active: bool = True
 
     plain_registry = NativeSchemaRegistry()

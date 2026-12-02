@@ -33,6 +33,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -59,38 +60,38 @@ def is_port_open(host: str, port: int, timeout: float = 2.0) -> bool:
 
 @node(label="Customer")
 class Customer(Node):
-    cust_id: str = Field(primary_key=True)
-    tier: str = Field()
+    cust_id: Mapped[str] = Field(primary_key=True)
+    tier: Mapped[str] = Field()
 
 
 @node(label="Account")
 class Account(Node):
-    acc_num: str = Field(primary_key=True)
-    currency: str = Field()
+    acc_num: Mapped[str] = Field(primary_key=True)
+    currency: Mapped[str] = Field()
 
 
 @node(label="Merchant")
 class Merchant(Node):
-    merchant_id: str = Field(primary_key=True)
-    name: str = Field()
-    country: str = Field()
+    merchant_id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    country: Mapped[str] = Field()
 
 
 @relationship(type_name="OWNS")
 class Owns(Relationship):
-    since: str = Field()
+    since: Mapped[str] = Field()
 
 
 @relationship(type_name="TRANSFERRED_TO")
 class TransferredTo(Relationship):
-    amount: float = Field()
-    timestamp: str = Field()
+    amount: Mapped[float] = Field()
+    timestamp: Mapped[str] = Field()
 
 
 @relationship(type_name="PAID")
 class Paid(Relationship):
-    amount: float = Field()
-    category: str = Field()
+    amount: Mapped[float] = Field()
+    category: Mapped[str] = Field()
 
 
 def main() -> None:
@@ -256,13 +257,13 @@ def main() -> None:
     # ---------------------------------------------------------------------------
     # 5. Construct Fluent Traversal Query & Execute on Neo4j
     # ---------------------------------------------------------------------------
-    c = Customer(alias="c")
-    o = Owns(alias="o")
-    a1 = Account(alias="a1")
-    tx = TransferredTo(alias="tx")
-    a2 = Account(alias="a2")
-    p = Paid(alias="p")
-    m = Merchant(alias="m")
+    c = Customer.alias("c")
+    o = Owns.alias("o")
+    a1 = Account.alias("a1")
+    tx = TransferredTo.alias("tx")
+    a2 = Account.alias("a2")
+    p = Paid.alias("p")
+    m = Merchant.alias("m")
 
     # (c:Customer)-[o:OWNS]->(a1:Account)-[tx:TRANSFERRED_TO]->(a2:Account)-[p:PAID]->(m:Merchant)
     fraud_query = (

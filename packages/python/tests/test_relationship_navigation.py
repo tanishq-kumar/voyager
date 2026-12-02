@@ -14,6 +14,7 @@ from conftest import get_test_host
 from voyager_ogm import (
     AsyncSession,
     Field,
+    Mapped,
     Node,
     Relationship,
     RelationshipFrom,
@@ -65,7 +66,7 @@ class Feat121Follows(Relationship, type_name="FEAT121_FOLLOWS"):
 
 @node(label="Feat121Person")
 class Feat121Person:
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     name: str
     age: int = 0
     friends: RelationshipTo[Feat121Person] = RelationshipTo(
@@ -81,7 +82,7 @@ class Feat121Person:
 
 @node(label="Feat121CircleA")
 class Feat121CircleA:
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     peers: RelationshipTo[Feat121CircleB] = RelationshipTo(
         target="Feat121CircleB", rel_type="FEAT121_CIRCLE"
     )
@@ -89,7 +90,7 @@ class Feat121CircleA:
 
 @node(label="Feat121CircleB")
 class Feat121CircleB:
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     peers: RelationshipTo[Feat121CircleA] = RelationshipTo(
         target="Feat121CircleA", rel_type="FEAT121_CIRCLE"
     )
@@ -97,7 +98,7 @@ class Feat121CircleB:
 
 @node(label="Feat121Broken")
 class Feat121Broken:
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     missing: RelationshipTo[Feat121NoSuchModel] = RelationshipTo(  # noqa: F821
         target="Feat121NoSuchModel", rel_type="FEAT121_MISSING"
     )
@@ -582,7 +583,7 @@ def _exercise_live_relationship_navigation(
 
 @node(label="Feat121LivePerson")
 class Feat121LivePerson:
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     name: str
     age: int = 0
     friends: RelationshipTo[Feat121LivePerson] = RelationshipTo(
@@ -799,8 +800,8 @@ async def test_live_async_relationship_navigation_on_native_session() -> None:
 
 @node(label="Feat121PgqSource")
 class Feat121PgqSource(Node):
-    id: str = Field(primary_key=True)
-    name: str = Field()
+    id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
     targets: RelationshipTo[Feat121PgqTarget] = RelationshipTo(
         target="Feat121PgqTarget", rel_type="FEAT121_PGQ_KNOWS"
     )
@@ -808,8 +809,8 @@ class Feat121PgqSource(Node):
 
 @node(label="Feat121PgqTarget")
 class Feat121PgqTarget(Node):
-    id: str = Field(primary_key=True)
-    name: str = Field()
+    id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
     age: int = 0
 
 

@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -33,23 +34,23 @@ GRAPH_NAME = "zz_pgq_aggregate_graph"
 class ZzAggCustomer(Node):
     """Customer vertex for the aggregate/property-graph tests."""
 
-    id: int = Field(primary_key=True)
-    name: str = Field()
+    id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
 
 
 @node(label="ZzAggProduct")
 class ZzAggProduct(Node):
     """Product vertex for the aggregate/property-graph tests."""
 
-    id: int = Field(primary_key=True)
-    name: str = Field()
+    id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
 
 
 @relationship(type_name="ZZ_AGG_PURCHASED", source_node=ZzAggCustomer, target_node=ZzAggProduct)
 class ZzAggPurchased(Relationship):
     """Purchase edge carrying the amount the aggregate sums."""
 
-    amount: float = Field()
+    amount: Mapped[float] = Field()
 
 
 def _duckpgq_available() -> bool:
@@ -93,9 +94,9 @@ def _seed_duckdb(session: Session) -> None:
 
 
 def _function_form_query() -> Query:
-    customer = ZzAggCustomer(alias="c")
-    product = ZzAggProduct(alias="p")
-    purchase = ZzAggPurchased(alias="e")
+    customer = ZzAggCustomer.alias("c")
+    product = ZzAggProduct.alias("p")
+    purchase = ZzAggPurchased.alias("e")
     return (
         Query.match(customer)
         .to(purchase)
@@ -108,9 +109,9 @@ def _function_form_query() -> Query:
 
 
 def _method_form_query() -> Query:
-    customer = ZzAggCustomer(alias="c")
-    product = ZzAggProduct(alias="p")
-    purchase = ZzAggPurchased(alias="e")
+    customer = ZzAggCustomer.alias("c")
+    product = ZzAggProduct.alias("p")
+    purchase = ZzAggPurchased.alias("e")
     return (
         Query.match(customer)
         .to(purchase)
@@ -216,9 +217,9 @@ def test_duckpgq_function_form_aggregate_all_functions() -> None:
         _seed_duckdb(session)
         _create_graph(session)
 
-        customer = ZzAggCustomer(alias="c")
-        product = ZzAggProduct(alias="p")
-        purchase = ZzAggPurchased(alias="e")
+        customer = ZzAggCustomer.alias("c")
+        product = ZzAggProduct.alias("p")
+        purchase = ZzAggPurchased.alias("e")
 
         def build(use_function_form: bool) -> Query:
             aggregations: dict[str, Any] = {

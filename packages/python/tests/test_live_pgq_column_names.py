@@ -74,9 +74,9 @@ def test_duckpgq_embedded_session_column_disambiguation():
 
     session = Session(bridge=con, dialect="duckpgq")
 
-    a = Person(alias="a")
-    b = Person(alias="b")
-    c = Person(alias="c")
+    a = Person.alias("a")
+    b = Person.alias("b")
+    c = Person.alias("c")
 
     # 1. Two unaliased same-name properties:
     q2 = Query.match(a).to(Knows, var="r").node(b).where(a.id == 1).return_(a.name, b.name)
@@ -169,8 +169,8 @@ def test_postgres19_live_session_column_disambiguation():
         )
 
         session = Session(PG19_URI, dialect="sql_pgq")
-        a = Person(alias="a")
-        b = Person(alias="b")
+        a = Person.alias("a")
+        b = Person.alias("b")
 
         q = Query.match(a).to(Knows, var="r").node(b).where(a.id == 1).return_(a.name, b.name)
         compiled = q.compile("sql_pgq", graph_name=graph_name)

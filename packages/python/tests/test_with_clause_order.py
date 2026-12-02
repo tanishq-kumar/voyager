@@ -51,9 +51,9 @@ def _assert_reorder_error(error: VoyagerError, expected_prefix: str) -> None:
 
 def test_bh09_match_after_with_raises_immediately_on_builder_call() -> None:
     """BH-09 repro raises immediately at .match(), never as a confusing scope error."""
-    p1 = Person("p1")
-    p2 = Person("p2")
-    k = Knows("k")
+    p1 = Person.alias("p1")
+    p2 = Person.alias("p2")
+    k = Knows.alias("k")
 
     q = Query.match(p1).where(p1.name == "Alice").with_(p1)
     with pytest.raises(VoyagerError) as exc_info:
@@ -69,9 +69,9 @@ def test_bh09_match_after_with_raises_immediately_on_builder_call() -> None:
 
 def test_clauses_before_with_cannot_be_added_after_with() -> None:
     """Every pre-WITH clause raises immediately when chained after .with_()."""
-    p1 = Person("p1")
-    p2 = Person("p2")
-    k = Knows("k")
+    p1 = Person.alias("p1")
+    p2 = Person.alias("p2")
+    k = Knows.alias("k")
 
     cases: list[tuple[str, Callable[[Query], Any]]] = [
         ("MATCH after WITH is not supported", lambda q: q.match(p2)),
@@ -100,8 +100,8 @@ def test_clauses_before_with_cannot_be_added_after_with() -> None:
 
 def test_with_cannot_follow_mutations_or_return() -> None:
     """Calling .with_() after a mutation or .return_() raises immediately."""
-    p1 = Person("p1")
-    p2 = Person("p2")
+    p1 = Person.alias("p1")
+    p2 = Person.alias("p2")
 
     mutation_cases: list[Callable[[], Any]] = [
         lambda: Query.create(p1).with_(p1),
@@ -128,7 +128,7 @@ def test_with_cannot_follow_mutations_or_return() -> None:
 
 def test_valid_with_pipelines_and_spec_roundtrip_unchanged() -> None:
     """Valid WITH + WHERE, chained WITH, WITH + SET, and QuerySpec roundtrip remain working."""
-    p = Person("p")
+    p = Person.alias("p")
 
     q_set = Query.match(p).with_(p).set(p.age == 30).return_(p.name)
     assert (

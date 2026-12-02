@@ -23,6 +23,7 @@ from typing import Any
 
 from voyager_ogm import (
     Field,
+    Mapped,
     MockBridge,
     Node,
     Relationship,
@@ -41,7 +42,7 @@ class Knows(Relationship):
 
 @node(label="Person")
 class Person(Node):
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     name: str
     age: int = 0
 
@@ -51,7 +52,7 @@ class Person(Node):
 
 @node(label="Team")
 class Team(Node):
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     name: str
 
     # Circular forward reference: Team mentions Person before Person is defined.

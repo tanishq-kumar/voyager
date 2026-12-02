@@ -17,32 +17,32 @@ Run with:
 
 from __future__ import annotations
 
-from voyager_ogm import Query, node, relationship
+from voyager_ogm import Node, Query, Relationship, node, relationship
 
 
 @node("Person")
-class Person:
+class Person(Node):
     name: str
     age: int
 
 
 @node("Movie")
-class Movie:
+class Movie(Node):
     title: str
     released: int
 
 
 @relationship("ACTED_IN")
-class ActedIn:
+class ActedIn(Relationship):
     pass
 
 
 def main() -> None:
     print("=== Voyager OGM (Python) - Approach 4: Multi-Dialect Compilation ===\n")
 
-    p = Person("p")
-    m = Movie("m")
-    r = ActedIn("r")
+    p = Person.alias("p")
+    m = Movie.alias("m")
+    r = ActedIn.alias("r")
 
     query = (
         Query.match(p)

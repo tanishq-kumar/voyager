@@ -18,6 +18,7 @@ from voyager_ogm import (
     AsyncSession,
     DuckDbBridge,
     Field,
+    Mapped,
     MockBridge,
     Neo4jBoltBridge,
     Node,
@@ -33,7 +34,7 @@ from voyager_ogm import (
 
 @node
 class Person(Node):
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
     age: int
 
@@ -48,7 +49,7 @@ def test_mock_bridge_query_recording():
     bridge = MockBridge()
     session = Session(bridge=bridge, dialect="cypher")
 
-    p = Person()
+    p = Person.alias()
     q = Query.match(p).where(p.age > 21)
     res = session.execute(q)
 
@@ -105,7 +106,7 @@ async def test_async_session_and_async_mock_bridge():
     bridge.queue_result([{"id": 10, "name": "Charlie", "age": 40}])
 
     session = AsyncSession(bridge=bridge, dialect="cypher")
-    p = Person()
+    p = Person.alias()
     records = await session.execute(Query.match(p).where(p.name == "Charlie"))
 
     assert len(records) == 1
@@ -530,7 +531,7 @@ def test_session_runtime_parameters_merging():
     bridge = MockBridge()
     session = Session(bridge=bridge, dialect="cypher")
 
-    p = Person()
+    p = Person.alias()
     q = Query.match(p).where(p.age > 21)
 
     # 1. session.execute(query, parameters={...})
@@ -560,7 +561,7 @@ async def test_async_session_runtime_parameters_merging():
     bridge = AsyncMockBridge()
     session = AsyncSession(bridge=bridge, dialect="cypher")
 
-    p = Person()
+    p = Person.alias()
     q = Query.match(p).where(p.age > 25)
 
     await session.execute(q, parameters={"runtime_limit": 5})
@@ -649,7 +650,7 @@ def test_session_parameter_collision_warning():
     bridge = MockBridge()
     session = Session(bridge=bridge, dialect="cypher")
 
-    q = Query.match(Node("Person", name="Alice")).where(Node("Person").age > 25)
+    q = Query.match(Node.alias("Person")).where(Node.alias("Person").age > 25)
     compiled = q.compile(dialect="cypher")
     assert "p0" in compiled.parameters
 
@@ -666,7 +667,7 @@ async def test_async_session_parameter_collision_warning():
     bridge = AsyncMockBridge()
     session = AsyncSession(bridge=bridge, dialect="cypher")
 
-    q = Query.match(Node("Person", name="Bob")).where(Node("Person").age > 30)
+    q = Query.match(Node.alias("Person")).where(Node.alias("Person").age > 30)
     compiled = q.compile(dialect="cypher")
     assert "p0" in compiled.parameters
 

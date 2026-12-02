@@ -44,8 +44,8 @@ class Manages(Relationship):
 
 
 def test_query_incoming_edge_traversal():
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     query = (
         Query.match(p)
@@ -61,8 +61,8 @@ def test_query_incoming_edge_traversal():
 
 
 def test_query_optional_match_and_distinct():
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     query = (
         Query.match(p)
@@ -85,7 +85,7 @@ def test_query_optional_match_and_distinct():
 
 
 def test_field_binding_and_operators():
-    p = Person("p")
+    p = Person.alias("p")
     assert (p.age >= 18).op == "gte"
     assert (p.age <= 65).op == "lte"
     assert (p.score < 50.0).op == "lt"
@@ -98,14 +98,14 @@ def test_field_binding_and_operators():
 
 
 def test_query_order_by_desc_shortcut():
-    p = Person("p")
+    p = Person.alias("p")
     query = Query.match(p).return_(p.name).order_by_desc(p.age)
     compiled = query.compile("cypher")
     assert "ORDER BY p.age DESC" in compiled.statement
 
 
 def test_query_with_clause_and_intermediate_pipeline():
-    p = Person("p")
+    p = Person.alias("p")
 
     query = (
         Query.match(p)
@@ -130,8 +130,8 @@ def test_query_with_clause_and_intermediate_pipeline():
 
 
 def test_query_hybrid_method_chaining():
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     # UNWIND then CREATE
     q1 = Query.unwind("$batch", "row").create(p)
@@ -166,7 +166,7 @@ def test_query_hybrid_method_chaining():
 
 
 def test_query_input_validation_exceptions():
-    p = Person("p")
+    p = Person.alias("p")
 
     # Negative limit
     with pytest.raises(ValueError, match="limit count must be non-negative"):
@@ -196,15 +196,15 @@ def test_query_input_validation_exceptions():
 
 
 def test_query_offset_alias():
-    p = Person("p")
+    p = Person.alias("p")
     query = Query.match(p).return_(p.name).offset(10).limit(5)
     compiled = query.compile("cypher")
     assert "SKIP 10 LIMIT 5" in compiled.statement
 
 
 def test_query_subquery_static_methods():
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     sub = Query.match(c).where(c.name == p.name)
     exists_expr = Query.exists(sub)
@@ -220,8 +220,8 @@ def test_query_subquery_static_methods():
 
 
 def test_query_match_patterns_and_path():
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     p1 = Path.match(p).to("WORKS_AT").node(c)
     p2 = Path.match(p).to("MANAGES").node(c)
@@ -234,8 +234,8 @@ def test_query_match_patterns_and_path():
 
 
 def test_query_subquery_with_and_projections_roundtrip():
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     sub = (
         Query.match(c)
@@ -260,10 +260,10 @@ def test_query_subquery_with_and_projections_roundtrip():
 
 
 def test_query_match_patterns_multi_path():
-    a = Person("a")
-    b = Person("b")
-    c = Person("c")
-    d = Person("d")
+    a = Person.alias("a")
+    b = Person.alias("b")
+    c = Person.alias("c")
+    d = Person.alias("d")
 
     p = Path.match(a).to("KNOWS").node(b).pattern().node(c).to("KNOWS").node(d)
     query = Query.match_patterns(p).return_(a.name, d.name)
@@ -275,7 +275,7 @@ def test_query_match_patterns_multi_path():
 
 
 def test_query_project_field_as_without_dot():
-    p = Person("p")
+    p = Person.alias("p")
     query = Query.match(p).return_("name AS n")
     compiled = query.compile("cypher")
     assert "RETURN name AS n" in compiled.statement
@@ -300,7 +300,7 @@ def test_query_unknown_aggregation_raises():
 
 
 def test_query_with_where_before_order_by():
-    p = Person("p")
+    p = Person.alias("p")
     query = (
         Query.match(p)
         .with_(name=p.name, age=p.age)
@@ -319,8 +319,8 @@ def test_query_with_where_before_order_by():
 def test_query_multi_clause_match_optional_match_to_spec():
     from voyager_ogm._voyager_rs import compile_query_from_spec
 
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     q = Query.match(p).where(p.age > 20).optional_match(c).where(c.name == "Acme")
 
@@ -366,8 +366,8 @@ def test_query_multi_clause_match_optional_match_to_spec():
 def test_query_to_spec_mutations_roundtrip():
     from voyager_ogm._voyager_rs import compile_query_from_spec
 
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     # MATCH then CREATE
     q_create = Query.match(p).create(c)
@@ -455,8 +455,8 @@ def test_query_to_spec_mutations_roundtrip():
 
 
 def test_query_subquery_rejects_mutations():
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     # EXISTS rejects CREATE
     with pytest.raises(
@@ -502,8 +502,8 @@ def test_query_subquery_rejects_mutations():
 
 
 def test_query_hybrid_chaining_path_boundaries():
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     # q.match(p).match(c) should produce separate MATCH clauses
     q_match = Query.match(p).match(c)
@@ -552,7 +552,7 @@ def test_query_hybrid_chaining_path_boundaries():
 
 
 def test_query_has_mutations_native():
-    p = Person("p")
+    p = Person.alias("p")
 
     # Read queries
     q_read = Query.match(p).where(p.age > 21).return_(p.name)
@@ -591,7 +591,7 @@ def test_query_has_mutations_native():
 
 
 def test_aliased_expr_to_spec_preserves_alias():
-    p = Person("p")
+    p = Person.alias("p")
 
     aliased = p.name.as_("full_name")
     spec = aliased.to_spec()
@@ -610,8 +610,8 @@ def test_aliased_expr_to_spec_preserves_alias():
 def test_fn_count_and_exists_decoupled_from_lazy_import():
     from voyager_ogm import fn
 
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     # fn.count on field produces function call
     agg = fn.count(p.name)
@@ -638,8 +638,8 @@ def test_fn_count_and_exists_decoupled_from_lazy_import():
 
 
 def test_query_match_patterns_native_composition():
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     p1 = Path.match(p).to("WORKS_AT").node(c)
     p2 = Path.match(p).to("MANAGES").node(c)
@@ -658,7 +658,7 @@ def test_query_match_patterns_native_composition():
 
 
 def test_query_has_no_mirrored_python_collections():
-    p = Person("p")
+    p = Person.alias("p")
     queries = [
         Query(),
         Query.match(p).where(p.age > 20).return_(p.name),
@@ -743,7 +743,7 @@ def test_native_ast_expr_direct_allocation_and_operators():
 
 
 def test_query_where_property_fast_path():
-    p = Person("p")
+    p = Person.alias("p")
     # Simple predicate uses where_property directly
     q = Query.match(p).where(p.age > 21).return_(p.name)
     compiled = q.compile("cypher")

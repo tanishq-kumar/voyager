@@ -122,9 +122,9 @@ def test_fluent_chaining_lifecycle_integrity():
 
     Asserts zero unauthorized heap attributes at every step of the chain.
     """
-    p = Person("p")
-    p2 = Person("p2")
-    c = Company("c")
+    p = Person.alias("p")
+    p2 = Person.alias("p2")
+    c = Company.alias("c")
 
     q = Query()
     assert_architectural_integrity(q)
@@ -222,7 +222,7 @@ def test_fluent_chaining_lifecycle_integrity():
 
 def test_mutation_methods_integrity():
     """Mutation methods must strictly delegate to native AST without Python heap mirrors."""
-    p = Person("p")
+    p = Person.alias("p")
 
     # CREATE
     q_create = Query.create(p)
@@ -257,13 +257,13 @@ def test_ingestion_and_batch_methods_integrity():
     q_csv = Query.load_csv("file:///data.csv", with_headers=True, alias="row")
     assert_architectural_integrity(q_csv)
 
-    q_yield = Query.match(Person("p")).yield_("node", "score")
+    q_yield = Query.match(Person.alias("p")).yield_("node", "score")
     assert_architectural_integrity(q_yield)
 
 
 def test_traversal_modes_and_path_variables_delegation():
     """Path search modes and path variables must not store Python-side mirrors."""
-    p = Person("p")
+    p = Person.alias("p")
 
     # trail
     q_trail = Query.match().trail("path").node(p)
@@ -292,7 +292,7 @@ def test_cloning_and_copy_isolation():
     Modifying a clone must not contaminate the original query, and clones must satisfy
     the authorized attribute whitelist.
     """
-    p = Person("p")
+    p = Person.alias("p")
     original = Query.match(p).where(p.age > 21)
     assert_architectural_integrity(original)
 
@@ -347,7 +347,7 @@ def test_all_public_methods_maintain_attribute_whitelist():
         if not name.startswith("_") and (inspect.isfunction(member) or inspect.ismethod(member))
     ]
 
-    p = Person("p")
+    p = Person.alias("p")
     dummy_args: dict[str, Any] = {
         "match": (p,),
         "match_node": ("p", ["Person"]),

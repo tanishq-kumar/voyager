@@ -5,14 +5,19 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from voyager_ogm import Field, Node, Query, VoyagerError
+from voyager_ogm import Field, Mapped, Node, Query, VoyagerError, reset_alias_counters
 
 
 class Person(Node):
-    name: str = Field()
-    city: str = Field()
-    age: int = Field()
-    status: str = Field()
+    name: Mapped[str] = Field()
+    city: Mapped[str] = Field()
+    age: Mapped[int] = Field()
+    status: Mapped[str] = Field()
+
+
+@pytest.fixture(autouse=True)
+def _reset_aliases() -> None:
+    reset_alias_counters()
 
 
 REJECTED_KWARGS_SET: list[tuple[dict[str, Any], str]] = [
@@ -31,7 +36,7 @@ REJECTED_KWARGS_SET: list[tuple[dict[str, Any], str]] = [
 
 @pytest.mark.parametrize("kwargs,offending", REJECTED_KWARGS_SET)
 def test_query_set_rejected_keyword_arguments(kwargs: dict[str, Any], offending: str) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p)
     with pytest.raises(VoyagerError) as exc_info:
         q.set(**kwargs)
@@ -44,7 +49,7 @@ def test_query_set_rejected_keyword_arguments(kwargs: dict[str, Any], offending:
     )
 
 
-p_clean = Person(alias="p")
+p_clean = Person.alias("p")
 REJECTED_POSITIONAL_SET: list[tuple[Any, str]] = [
     ("Berlin", "'Berlin'"),
     (123, "123"),
@@ -58,7 +63,7 @@ REJECTED_POSITIONAL_SET: list[tuple[Any, str]] = [
 
 @pytest.mark.parametrize("arg,offending", REJECTED_POSITIONAL_SET)
 def test_query_set_rejected_positional_arguments(arg: Any, offending: str) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p)
     with pytest.raises(VoyagerError) as exc_info:
         q.set(arg)
@@ -85,7 +90,7 @@ REJECTED_MERGE_SET_KWARGS: list[tuple[str, dict[str, Any], str]] = [
 def test_merge_set_rejected_keyword_arguments(
     method_name: str, kwargs: dict[str, Any], offending: str
 ) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.merge(p)
     method = getattr(q, method_name)
     with pytest.raises(VoyagerError) as exc_info:
@@ -112,7 +117,7 @@ REJECTED_MERGE_SET_POSITIONAL: list[tuple[str, Any, str]] = [
 def test_merge_set_rejected_positional_arguments(
     method_name: str, arg: Any, offending: str
 ) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.merge(p)
     method = getattr(q, method_name)
     with pytest.raises(VoyagerError) as exc_info:
@@ -124,7 +129,7 @@ def test_merge_set_rejected_positional_arguments(
 
 
 def test_supported_set_predicate_expression() -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p).set(p.city == "Berlin").return_(p.name)
     compiled_cypher = q.compile("cypher")
     assert compiled_cypher.statement == "MATCH (p:Person) SET p.city = $p0 RETURN p.name"
@@ -136,7 +141,7 @@ def test_supported_set_predicate_expression() -> None:
 
 
 def test_supported_set_multiple_predicate_expressions() -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p).set(p.name == "Alice", p.city == "Berlin").return_(p.name)
     compiled = q.compile("cypher")
     assert compiled.statement == "MATCH (p:Person) SET p.name = $p0, p.city = $p1 RETURN p.name"
@@ -144,28 +149,27 @@ def test_supported_set_multiple_predicate_expressions() -> None:
 
 
 def test_supported_set_node_with_dirty_fields() -> None:
-    p = Person(alias="p")
-    p.city = "Berlin"
+    p = Person(city="Berlin")
+    p_q = Person.alias("p")
     assert p.dirty_fields == {"city": "Berlin"}
-    q = Query.match(p).set(p).return_(p.name)
+    q = Query.match(p_q).set(p).return_(p_q.name)
     compiled = q.compile("cypher")
     assert compiled.statement == "MATCH (p:Person) SET p.city = $p0 RETURN p.name"
     assert compiled.parameters == {"p0": "Berlin"}
 
 
 def test_supported_set_node_with_multiple_dirty_fields() -> None:
-    p = Person(alias="p")
-    p.name = "Alice"
-    p.city = "Berlin"
+    p = Person(name="Alice", city="Berlin")
+    p_q = Person.alias("p")
     assert p.dirty_fields == {"name": "Alice", "city": "Berlin"}
-    q = Query.match(p).set(p).return_(p.name)
+    q = Query.match(p_q).set(p).return_(p_q.name)
     compiled = q.compile("cypher")
     assert compiled.statement == "MATCH (p:Person) SET p.name = $p0, p.city = $p1 RETURN p.name"
     assert compiled.parameters == {"p0": "Alice", "p1": "Berlin"}
 
 
 def test_supported_set_dotted_kwargs() -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p).set(**{"p.city": "Berlin"}).return_(p.name)
     compiled = q.compile("cypher")
     assert compiled.statement == "MATCH (p:Person) SET p.city = $p0 RETURN p.name"
@@ -173,7 +177,7 @@ def test_supported_set_dotted_kwargs() -> None:
 
 
 def test_supported_set_mixed_forms() -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p).set(p.name == "Alice", **{"p.city": "Berlin"}).return_(p.name)
     compiled = q.compile("cypher")
     assert compiled.statement == "MATCH (p:Person) SET p.name = $p0, p.city = $p1 RETURN p.name"
@@ -188,7 +192,7 @@ def test_supported_set_class_level_resolution() -> None:
 
 
 def test_supported_on_create_and_on_match_set_forms() -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.merge(p).on_create_set(p.city == "Berlin").on_match_set(p.name == "Alice")
     compiled = q.compile("cypher")
     assert (
@@ -199,9 +203,8 @@ def test_supported_on_create_and_on_match_set_forms() -> None:
 
 
 def test_supported_merge_set_dirty_node_and_dotted_kwargs() -> None:
-    p = Person(alias="p")
-    p_dirty = Person(alias="p")
-    p_dirty.city = "Berlin"
+    p = Person.alias("p")
+    p_dirty = Person(city="Berlin")
     q = Query.merge(p).on_create_set(p_dirty).on_match_set(**{"p.name": "Alice"})
     compiled = q.compile("cypher")
     assert (
@@ -214,7 +217,8 @@ def test_supported_merge_set_dirty_node_and_dotted_kwargs() -> None:
 @pytest.mark.parametrize("method_name", ["set", "on_create_set", "on_match_set"])
 def test_node_without_changed_fields_is_a_no_op(method_name: str) -> None:
     """A Node with no changed fields writes nothing and does not raise, as before."""
-    p = Person(alias="p")
+    p = Person.alias("p")
+    p_node = Person()
     q = Query.match(p) if method_name == "set" else Query.merge(p)
-    getattr(q, method_name)(p)
+    getattr(q, method_name)(p_node)
     assert "SET" not in q.return_(p).compile("cypher").statement

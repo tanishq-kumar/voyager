@@ -21,6 +21,7 @@ from conftest import get_test_host
 from conftest import is_port_open as _is_port_open
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -42,14 +43,14 @@ GRAPH_NAME = "zz_bh_b1_diff_graph"
 class ZzBhB1Person(Node):
     """Test person vertex for SQL/PGQ differential checks."""
 
-    id: int = Field(primary_key=True)
-    name: str = Field()
-    age: int = Field()
-    score: float = Field()
-    active: bool = Field()
-    age_str: str = Field()
-    bool_str: str = Field()
-    opt_text: str | None = Field(default=None, nullable=True)
+    id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
+    score: Mapped[float] = Field()
+    active: Mapped[bool] = Field()
+    age_str: Mapped[str] = Field()
+    bool_str: Mapped[str] = Field()
+    opt_text: Mapped[str | None] = Field(default=None, nullable=True)
 
 
 @relationship(
@@ -60,7 +61,7 @@ class ZzBhB1Person(Node):
 class ZzBhB1Knows(Relationship):
     """Test relationship for quantifier and introspection checks."""
 
-    since: int = Field(default=2020)
+    since: Mapped[int] = Field(default=2020)
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +71,7 @@ class ZzBhB1Knows(Relationship):
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_bh01_substring_zero_based_across_forms(dialect: str) -> None:
-    p = ZzBhB1Person(alias="p")
+    p = ZzBhB1Person.alias("p")
     query = Query.match(p).return_(
         lit3=fn.substring(p.name, 0, 3),
         lit2=fn.substring(p.name, 1),
@@ -94,7 +95,7 @@ def test_bh01_substring_zero_based_across_forms(dialect: str) -> None:
 
 
 def test_bh03_split_postgres_vs_duckpgq() -> None:
-    p = ZzBhB1Person(alias="p")
+    p = ZzBhB1Person.alias("p")
     query = Query.match(p).return_(parts=fn.split(p.name, "i"))
 
     pg = query.compile("sql_pgq", graph_name=GRAPH_NAME)
@@ -106,7 +107,7 @@ def test_bh03_split_postgres_vs_duckpgq() -> None:
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_bh04_type_casts_emit_valid_sql_casts(dialect: str) -> None:
-    p = ZzBhB1Person(alias="p")
+    p = ZzBhB1Person.alias("p")
     query = Query.match(p).return_(
         as_str=fn.to_string(p.age),
         as_int=fn.to_integer(p.age_str),
@@ -147,9 +148,9 @@ def test_bh04_type_casts_emit_valid_sql_casts(dialect: str) -> None:
     ],
 )
 def test_bh05_graph_introspection_functions_rejected(dialect: str, builder_fn: Any) -> None:
-    p = ZzBhB1Person(alias="p")
-    p2 = ZzBhB1Person(alias="p2")
-    k = ZzBhB1Knows(alias="k")
+    p = ZzBhB1Person.alias("p")
+    p2 = ZzBhB1Person.alias("p2")
+    k = ZzBhB1Knows.alias("k")
     query = builder_fn(p, k, p2)
 
     with pytest.raises(ValueError, match="Graph introspection function"):
@@ -169,7 +170,7 @@ def test_bh05_id_function_rejected_via_spec(dialect: str) -> None:
 
 
 def test_bh06_two_arg_round_postgres_vs_duckpgq() -> None:
-    p = ZzBhB1Person(alias="p")
+    p = ZzBhB1Person.alias("p")
     query = Query.match(p).return_(r2=fn.round_(p.score, 1), r1=fn.round_(p.score))
 
     pg = query.compile("sql_pgq", graph_name=GRAPH_NAME)
@@ -184,9 +185,9 @@ def test_bh06_two_arg_round_postgres_vs_duckpgq() -> None:
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 @pytest.mark.parametrize("min_hops", [0, 1, 2])
 def test_bh08_unbounded_hops_rejected(dialect: str, min_hops: int) -> None:
-    p1 = ZzBhB1Person(alias="p1")
-    p2 = ZzBhB1Person(alias="p2")
-    k = ZzBhB1Knows(alias="k")
+    p1 = ZzBhB1Person.alias("p1")
+    p2 = ZzBhB1Person.alias("p2")
+    k = ZzBhB1Knows.alias("k")
     query = Query.match(p1).to(k).hops(min_hops, None).node(p2).return_(a=p1.name, b=p2.name)
 
     with pytest.raises(ValueError, match="upper bound"):
@@ -222,7 +223,7 @@ def _duckpgq_available() -> bool:
 
 
 def _differential_queries() -> list[tuple[str, Query, dict[str, Any]]]:
-    p = ZzBhB1Person(alias="p")
+    p = ZzBhB1Person.alias("p")
     return [
         (
             "substring_lit3",

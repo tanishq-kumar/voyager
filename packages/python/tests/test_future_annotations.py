@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     NativeSchemaRegistry,
     Node,
     Relationship,
@@ -31,7 +32,7 @@ class Status(enum.Enum):
 
 
 class HealthyNode(Node):
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     age: int | None
     tags: list[str]
     born: datetime.date
@@ -48,19 +49,19 @@ class HealthyRel(Relationship, type_name="HEALTHY_REL"):
 
 
 class ForwardSourceNode(Node):
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     knows: RelationshipTo[ForwardTargetNode] = RelationshipTo(
         target="ForwardTargetNode", rel_type="KNOWS_FORWARD"
     )
 
 
 class ForwardTargetNode(Node):
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     label: str
 
 
 class SelfRefNode(Node):
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     parent: SelfRefNode | None = None
 
 
@@ -212,7 +213,7 @@ def test_relationship_descriptor_forward_ref_does_not_warn() -> None:
         warnings.simplefilter("always")
 
         class LateNodeCheck(Node):
-            id: str = Field(primary_key=True)
+            id: Mapped[str] = Field(primary_key=True)
             rel: RelationshipTo[ForwardTargetNode] = RelationshipTo(
                 target="ForwardTargetNode", rel_type="LATE_REL"
             )

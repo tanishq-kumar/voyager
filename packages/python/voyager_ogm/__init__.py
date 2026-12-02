@@ -49,7 +49,9 @@ from voyager_ogm.errors import (
     ERROR_CODES,
     WARNING_CODES,
     VoyagerDriverWarning,
+    VoyagerInputValueError,
     VoyagerQueryWarning,
+    VoyagerRuntimeError,
     VoyagerSchemaWarning,
     VoyagerTxWarning,
     VoyagerValueWarning,
@@ -102,15 +104,18 @@ from voyager_ogm.ingestion import (
     ingest_parquet_relationships,
 )
 from voyager_ogm.models import (
+    AliasProxy,
     BoundField,
     Field,
     FieldConstraintError,
+    Mapped,
     Node,
     PredicateExpr,
     Relationship,
     RelationshipFrom,
     RelationshipTo,
     VectorProperty,
+    alias,
     node,
     relationship,
     reset_alias_counters,
@@ -127,6 +132,11 @@ from voyager_ogm.query import (
     explain,
     profile,
     validate_query,
+)
+from voyager_ogm.relationships import (
+    AsyncRelationshipManager,
+    RelationshipDescriptor,
+    RelationshipManager,
 )
 from voyager_ogm.schema import (
     FullTextIndex,
@@ -229,6 +239,7 @@ query = Query
 GraphQuery = Query
 
 __all__ = [
+    "AliasProxy",
     "AliasedExpr",
     "ArrowStream",
     "AstExpr",
@@ -240,6 +251,7 @@ __all__ = [
     "AsyncNeo4jBoltBridge",
     "AsyncPostgresBridge",
     "AsyncRelateBridge",
+    "AsyncRelationshipManager",
     "AsyncResultStream",
     "AsyncSession",
     "AsyncTransaction",
@@ -278,6 +290,7 @@ __all__ = [
     "ListCompExpr",
     "ListLiteralExpr",
     "LiteralExpr",
+    "Mapped",
     "MappingsResult",
     "MockBridge",
     "NativeCircuitRouter",
@@ -302,7 +315,9 @@ __all__ = [
     "QueryResult",
     "RelateBridge",
     "Relationship",
+    "RelationshipDescriptor",
     "RelationshipFrom",
+    "RelationshipManager",
     "RelationshipTo",
     "Result",
     "ResultStream",
@@ -322,7 +337,9 @@ __all__ = [
     "VoyagerConfig",
     "VoyagerDriverWarning",
     "VoyagerError",
+    "VoyagerInputValueError",
     "VoyagerQueryWarning",
+    "VoyagerRuntimeError",
     "VoyagerSchemaWarning",
     "VoyagerTransactionError",
     "VoyagerTxWarning",
@@ -334,6 +351,7 @@ __all__ = [
     "WARNING_CODES",
     "silence_warning",
     "adapt_tantivy_query",
+    "alias",
     "canonical_fulltext_index_name",
     "canonical_vector_index_name",
     "case",

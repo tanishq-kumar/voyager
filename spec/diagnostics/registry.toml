@@ -573,6 +573,21 @@ session.execute("CREATE TABLE t AS SELECT $v AS x", {"v": 1})
 rows = session.execute("SELECT * FROM t").all()
 """
 
+[[diagnostic]]
+code = "INVALID_INPUT"
+severity = "error"
+area = "bridge"
+cause_kind = "user"
+raised_as = "exception"
+rust = false
+summary = "An invalid connection URI, driver argument, or graph name was supplied."
+why = "Voyager input validation rejected a missing driver or URI, an unrecognized or schemaless URI, or an unsafe graph identifier."
+fix = "Provide a valid driver, a connection URI with a supported scheme, or an alphanumeric/underscore graph name starting with a letter or underscore."
+engines = ["all"]
+example = """
+validate_graph_name("my_graph")
+"""
+
 # ============================================================================
 # Warnings
 # ============================================================================

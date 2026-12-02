@@ -14,6 +14,7 @@ from __future__ import annotations
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -25,20 +26,20 @@ from voyager_ogm import (
 
 @node("Person")
 class Person(Node):
-    id: int = Field(primary_key=True)
-    name: str = Field()
-    age: int = Field()
+    id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 @node("Company")
 class Company(Node):
-    name: str = Field(unique=True)
-    founded: int = Field()
+    name: Mapped[str] = Field(unique=True)
+    founded: Mapped[int] = Field()
 
 
 @relationship(type_name="TX")
 class Tx(Relationship):
-    amount: float = Field()
+    amount: Mapped[float] = Field()
 
 
 @relationship(type_name="KNOWS")
@@ -213,7 +214,7 @@ def test_unmatched_class_field_raises_value_error():
 
 
 def test_aliased_instance_remains_unchanged():
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p).return_(p.name)
     compiled = q.compile("cypher")
     assert compiled.statement == "MATCH (p:Person) RETURN p.name"

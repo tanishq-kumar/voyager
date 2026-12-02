@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from conftest import get_test_host, is_port_open
-from voyager_ogm import Field, Node, Query, Session, fn
+from voyager_ogm import Field, Mapped, Node, Query, Session, fn
 
 pytestmark = pytest.mark.live
 
@@ -25,7 +25,7 @@ KNOWS_TYPE = "ZZ_BH_B7_LIVE_KNOWS"
 
 class ZzBhB7LivePerson(Node):
     __label__ = PERSON_LABEL
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
     age: int
 
@@ -35,8 +35,8 @@ def _tag() -> str:
 
 
 def _exists_query() -> Query:
-    p1 = ZzBhB7LivePerson("p1")
-    p2 = ZzBhB7LivePerson("p2")
+    p1 = ZzBhB7LivePerson.alias("p1")
+    p2 = ZzBhB7LivePerson.alias("p2")
     sub = Query.match(p1).to(KNOWS_TYPE).node(p2)
     return Query.match(p1).where(fn.exists(sub)).return_(a=p1.name)
 
@@ -69,9 +69,12 @@ def test_live_default_falkordb_session_round_trip() -> None:
 
         # CRUD.
         created = ZzBhB7LivePerson(id=1, name=f"ada-{tag}", age=36)
-        session.execute(Query.create(created).return_(created.name))
+        created_ref = ZzBhB7LivePerson.alias(created.alias)
+        session.execute(Query.create(created).return_(created_ref.name))
         fetched = session.execute(
-            Query.match(created).where(created.id == 1).return_(a=created.name, b=created.age)
+            Query.match(created)
+            .where(created_ref.id == 1)
+            .return_(a=created_ref.name, b=created_ref.age)
         )
         assert fetched.all() == [{"a": f"ada-{tag}", "b": 36}]
 
@@ -86,7 +89,7 @@ def test_live_default_falkordb_session_round_trip() -> None:
         assert result.total_records == 2
 
         # Aggregate.
-        p = ZzBhB7LivePerson("p")
+        p = ZzBhB7LivePerson.alias("p")
         totals = session.execute(
             Query.match(p).return_(count=fn.count(p.id), total=fn.sum(p.age))
         ).first()

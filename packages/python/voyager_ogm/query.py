@@ -28,9 +28,10 @@ from voyager_ogm.expressions import (
 )
 from voyager_ogm.models import (
     AggregationExpr,
+    AliasProxy,
     BoundField,
-    Field,
     FieldConstraintError,
+    Mapped,
     Node,
     PredicateExpr,
     Relationship,
@@ -232,7 +233,7 @@ class Query:
     traversals, filter predicates, aggregations, and pagination.
 
     Example:
-        >>> p = Person("p")
+        >>> p = Person.alias("p")
         >>> query = (
         ...     Query.match(p)
         ...     .where(p.age >= 21)
@@ -293,13 +294,20 @@ class Query:
         return self.clone()
 
     @staticmethod
+    def _db_property_names(entity: Node | Relationship) -> dict[str, str]:
+        """Maps entity attribute names to database property names."""
+        schema = getattr(type(entity), "_schema_fields", {})
+        return {attr: (getattr(field, "name", None) or attr) for attr, field in schema.items()}
+
+    @staticmethod
     def _extract_instance_properties(entity: Node | Relationship) -> list[tuple[str, Any]]:
         """Extracts non-None property values explicitly set on an entity instance."""
-        values = getattr(entity, "_values", {})
-        dirty = getattr(entity, "_dirty_fields", {})
-        combined = dict(values)
+        values: dict[str, Any] = getattr(entity, "_values", {})
+        dirty: dict[str, Any] = getattr(entity, "_dirty_fields", {})
+        names = Query._db_property_names(entity)
+        combined: dict[str, Any] = dict(values)
         combined.update(dirty)
-        return [(k, v) for k, v in combined.items() if v is not None]
+        return [(names.get(k, k), v) for k, v in combined.items() if v is not None]
 
     @staticmethod
     def _extract_merge_properties(
@@ -314,7 +322,8 @@ class Query:
         helper only partitions the values along that native decision.
         """
         all_props = Query._extract_instance_properties(entity)
-        defaulted = set(getattr(entity, "_defaulted_fields", set()))
+        names = Query._db_property_names(entity)
+        defaulted = {names.get(k, k) for k in getattr(entity, "_defaulted_fields", set())}
         supplied = [name for name, _ in all_props]
         key_names = set(_native_merge_key_fields(type(entity), supplied, defaulted))
 
@@ -328,7 +337,7 @@ class Query:
         if model_class is None:
             raise ValueError(
                 "Cannot resolve class-level field: owning model class is unknown. "
-                "Use an aliased instance instead (e.g. p = Person(alias='p'))."
+                "Use a query alias instead (e.g. p = Person.alias('p'))."
             )
         candidate_labels: list[str] = []
         if isinstance(model_class, type) and issubclass(model_class, Node):
@@ -358,18 +367,18 @@ class Query:
             raise ValueError(
                 f"Class-level field on '{name}' cannot be resolved: "
                 f"no pattern for '{name}' exists in the query. "
-                f"Use an aliased instance instead (e.g. p = {name}(alias='p'))."
+                f"Use an aliased instance instead (e.g. p = {name}.alias('p'))."
             )
         else:
             raise ValueError(
                 f"Class-level field on '{name}' is ambiguous: "
                 f"multiple patterns ({', '.join(matches)}) were created from '{name}'. "
-                f"Use an aliased instance instead (e.g. p = {name}(alias='p'))."
+                f"Use an aliased instance instead (e.g. p = {name}.alias('p'))."
             )
 
     def _resolve_expr(self, expr: Any) -> Any:
         """Recursively resolves class-level fields and expressions to bound aliases."""
-        if isinstance(expr, Field):
+        if isinstance(expr, Mapped):
             owner = getattr(expr, "_owner", None)
             alias = self._resolve_model_alias(owner)
             return BoundField(alias, expr.name or "", model_class=owner)
@@ -478,7 +487,7 @@ class Query:
     @hybridmethod
     def match(
         self: Any,
-        node_or_type: Node | type[Node] | str | None = None,
+        node_or_type: Node | AliasProxy[Any] | type[Any] | str | None = None,
         labels: list[str] | str | None = None,
         variable: str | None = None,
     ) -> Query:
@@ -535,7 +544,7 @@ class Query:
                     raise ValueError("Cannot import mutating query into MATCH clause")
                 first_pattern = False
                 seen_vars = set(q._native.import_match_patterns(pat._native, list(seen_vars)))
-            elif isinstance(pat, Node):
+            elif isinstance(pat, (Node, AliasProxy)):
                 if not first_pattern:
                     q.pattern()
                 first_pattern = False
@@ -550,7 +559,7 @@ class Query:
     @hybridmethod
     def create(
         self: Any,
-        node_or_type: Node | type[Node] | str | None = None,
+        node_or_type: Node | AliasProxy[Any] | type[Any] | str | None = None,
         labels: list[str] | str | None = None,
         variable: str | None = None,
     ) -> Query:
@@ -576,7 +585,7 @@ class Query:
     @hybridmethod
     def merge(
         self: Any,
-        node_or_type: Node | type[Node] | str | None = None,
+        node_or_type: Node | AliasProxy[Any] | type[Any] | str | None = None,
         labels: list[str] | str | None = None,
         variable: str | None = None,
     ) -> Query:
@@ -600,32 +609,32 @@ class Query:
         return q
 
     @staticmethod
-    def _relationship_endpoint_alias(endpoint: Node | str, role: str) -> str:
+    def _relationship_endpoint_alias(endpoint: Node | AliasProxy[Any] | str, role: str) -> str:
         """Resolves a relationship endpoint to the alias bound earlier in the query."""
-        if isinstance(endpoint, Node):
+        if isinstance(endpoint, (Node, AliasProxy)):
             return endpoint.alias
         if isinstance(endpoint, str) and endpoint:
             return endpoint
         raise TypeError(
-            f"create_relationship {role} must be a Node instance or an alias string, "
+            f"create_relationship {role} must be a Node, AliasProxy, or alias string, "
             f"got {type(endpoint).__name__}"
         )
 
     @staticmethod
     def _relationship_variable(
-        rel: Relationship | type[Relationship] | str,
+        rel: Relationship | AliasProxy[Any] | type[Relationship] | str,
         variable: str | None,
     ) -> str | None:
         """Returns the requested relation alias, falling back to an explicitly supplied instance alias."""
         if variable is not None:
             return variable
-        if isinstance(rel, Relationship) and rel._alias_is_explicit:
+        if isinstance(rel, (Relationship, AliasProxy)) and rel._alias_is_explicit:
             return rel.alias
         return None
 
     @staticmethod
     def _relationship_set_variable(
-        rel: Relationship | type[Relationship] | str,
+        rel: Relationship | AliasProxy[Any] | type[Relationship] | str,
         rel_type: str,
         variable: str | None,
     ) -> str:
@@ -638,13 +647,13 @@ class Query:
         """
         if variable is not None:
             return variable
-        if isinstance(rel, Relationship):
+        if isinstance(rel, (Relationship, AliasProxy)):
             return rel.alias
         return _get_next_alias(rel_type)
 
     @staticmethod
     def _relationship_creation_parts(
-        rel: Relationship | type[Relationship] | str,
+        rel: Relationship | AliasProxy[Any] | type[Relationship] | str,
     ) -> tuple[str, str, list[tuple[str, Any]], AbstractSet[str]]:
         """Extracts type, direction, properties, and defaulted property names from a relationship."""
         if isinstance(rel, Relationship):
@@ -653,6 +662,14 @@ class Query:
                 getattr(type(rel), "__direction__", "outgoing"),
                 Query._extract_instance_properties(rel),
                 set(getattr(rel, "_defaulted_fields", set())),
+            )
+        if isinstance(rel, AliasProxy):
+            model_cls = rel._model_cls
+            return (
+                rel.edge_type,
+                getattr(model_cls, "__direction__", "outgoing"),
+                [],
+                set(),
             )
         if isinstance(rel, type) and issubclass(rel, Relationship):
             rel_type = (
@@ -664,16 +681,16 @@ class Query:
         if isinstance(rel, str) and rel:
             return rel, "outgoing", [], set()
         raise TypeError(
-            "relationship must be a Relationship instance, Relationship subclass, "
+            "relationship must be a Relationship instance, AliasProxy, Relationship subclass, "
             f"or relationship type string, got {type(rel).__name__}"
         )
 
     @hybridmethod
     def create_relationship(
         self: Any,
-        source: Node | str,
-        rel: Relationship | type[Relationship] | str,
-        target: Node | str,
+        source: Node | AliasProxy[Any] | str,
+        rel: Relationship | AliasProxy[Any] | type[Relationship] | str,
+        target: Node | AliasProxy[Any] | str,
         *,
         variable: str | None = None,
     ) -> Query:
@@ -707,7 +724,7 @@ class Query:
                 the message names the unbound alias.
 
         Example:
-            >>> a, b = Person(alias="a"), Person(alias="b")
+            >>> a, b = Person.alias("a"), Person.alias("b")
             >>> query = (
             ...     Query.match(a).where(a.id == 1)
             ...     .match(b).where(b.id == 2)
@@ -736,9 +753,9 @@ class Query:
     @hybridmethod
     def merge_relationship(
         self: Any,
-        source: Node | str,
-        rel: Relationship | type[Relationship] | str,
-        target: Node | str,
+        source: Node | AliasProxy[Any] | str,
+        rel: Relationship | AliasProxy[Any] | type[Relationship] | str,
+        target: Node | AliasProxy[Any] | str,
         *,
         variable: str | None = None,
     ) -> Query:
@@ -811,7 +828,7 @@ class Query:
     @hybridmethod
     def optional_match(
         self: Any,
-        node_or_type: Node | type[Node] | str | None = None,
+        node_or_type: Node | AliasProxy[Any] | type[Any] | str | None = None,
         labels: list[str] | str | None = None,
         variable: str | None = None,
     ) -> Query:
@@ -1063,14 +1080,14 @@ class Query:
 
     def node(
         self,
-        node_or_var: Node | type[Node] | str | None = None,
+        node_or_var: Node | AliasProxy[Any] | type[Any] | str | None = None,
         labels: list[str] | str | None = None,
         variable: str | None = None,
     ) -> Query:
         """Appends a node pattern to the query path.
 
         Args:
-            node_or_var: Node instance, Node subclass, variable alias string, or None.
+            node_or_var: Node instance, AliasProxy, Node subclass, variable alias string, or None.
             labels: Optional label or list of labels when `node_or_var` is a variable name.
             variable: Optional variable alias name.
 
@@ -1083,11 +1100,14 @@ class Query:
         if variable is not None and node_or_var is None:
             node_or_var = variable
         mode = self._native.clause_mode()
-        if isinstance(node_or_var, Node):
-            lbls = getattr(node_or_var, "_cached_labels", None)
-            if lbls is None:
-                lbls = node_or_var.labels
-            alias = node_or_var._alias
+        if isinstance(node_or_var, AliasProxy):
+            lbls = node_or_var.labels
+            alias = variable or node_or_var._alias
+            self._native.node(alias, lbls)
+        elif isinstance(node_or_var, Node):
+            raw_lbls = getattr(node_or_var, "_cached_labels", None)
+            lbls = list(raw_lbls) if raw_lbls is not None else node_or_var.labels
+            alias = variable or node_or_var._alias
             if mode == "create":
                 if self._native.is_variable_declared(alias):
                     self._native.node(alias, lbls)
@@ -1104,15 +1124,18 @@ class Query:
             else:
                 self._native.node(alias, lbls)
         elif isinstance(node_or_var, type) and issubclass(node_or_var, Node):
-            lbls = getattr(node_or_var, "_cached_labels", None)
-            if lbls is None:
-                lbls = getattr(node_or_var, "__labels__", [node_or_var.__name__])
+            raw_lbls = getattr(node_or_var, "_cached_labels", None)
+            lbls = (
+                list(raw_lbls)
+                if raw_lbls is not None
+                else getattr(node_or_var, "__labels__", [node_or_var.__name__])
+            )
             cached_label = getattr(
                 node_or_var,
                 "_cached_label",
                 lbls[0] if lbls else node_or_var.__name__,
             )
-            alias = _get_next_alias(cached_label)
+            alias = variable or _get_next_alias(cached_label)
             self._native.node(alias, lbls)
         elif isinstance(node_or_var, str):
             lbls = [labels] if isinstance(labels, str) else (labels or [])
@@ -1126,7 +1149,7 @@ class Query:
 
     def _extract_rel_info(
         self,
-        rel: Relationship | type[Relationship] | str | list[str] | None,
+        rel: Relationship | AliasProxy[Any] | type[Relationship] | str | list[str] | None,
         var: str | None,
         edge_type: str | list[str] | None = None,
         variable: str | None = None,
@@ -1134,10 +1157,15 @@ class Query:
         actual_rel = rel if rel is not None else edge_type
         actual_var = var if var is not None else variable
         mode = self._native.clause_mode()
-        if isinstance(actual_rel, Relationship):
+        if isinstance(actual_rel, AliasProxy):
+            cached_types = getattr(actual_rel._model_cls, "_cached_types", None)
+            types = cached_types or [actual_rel.edge_type]
+            alias = actual_var or actual_rel._alias
+            return types, alias, None
+        elif isinstance(actual_rel, Relationship):
             cached_types = getattr(actual_rel, "_cached_types", None)
             types = cached_types or [actual_rel.edge_type]
-            alias = actual_rel._alias
+            alias = actual_var or actual_rel._alias
             props = None
             if mode in ("create", "merge"):
                 props = self._extract_instance_properties(actual_rel)
@@ -1163,7 +1191,7 @@ class Query:
 
     def to(
         self,
-        rel: Relationship | type[Relationship] | str | list[str] | None = None,
+        rel: Relationship | AliasProxy[Any] | type[Relationship] | str | list[str] | None = None,
         var: str | None = None,
         *,
         edge_type: str | list[str] | None = None,
@@ -1188,7 +1216,7 @@ class Query:
 
     def from_(
         self,
-        rel: Relationship | type[Relationship] | str | list[str] | None = None,
+        rel: Relationship | AliasProxy[Any] | type[Relationship] | str | list[str] | None = None,
         var: str | None = None,
         *,
         edge_type: str | list[str] | None = None,
@@ -1213,7 +1241,7 @@ class Query:
 
     def edge(
         self,
-        rel: Relationship | type[Relationship] | str | list[str] | None = None,
+        rel: Relationship | AliasProxy[Any] | type[Relationship] | str | list[str] | None = None,
         var: str | None = None,
         *,
         edge_type: str | list[str] | None = None,
@@ -1520,7 +1548,7 @@ class Query:
             _reject_aggregation(raw_assign)
             assign = (
                 self._resolve_expr(raw_assign)
-                if isinstance(raw_assign, (PredicateExpr, Expression, Field, BoundField))
+                if isinstance(raw_assign, (PredicateExpr, Expression, Mapped, BoundField))
                 else raw_assign
             )
             if (
@@ -1534,9 +1562,19 @@ class Query:
             elif isinstance(assign, Node):
                 # A Node with no changed fields has nothing to write; that is not
                 # a dropped assignment, so it stays a no-op as before.
+                target_alias = assign.alias
+                if not self._native.is_variable_declared(target_alias):
+                    target_alias = self._resolve_model_alias(type(assign))
+                names = self._db_property_names(assign)
+                defaulted = set(getattr(assign, "_defaulted_fields", set()))
                 for field_name, val in assign.dirty_fields.items():
+                    if field_name in defaulted:
+                        # Values filled from declared defaults are create-only
+                        # (see the MERGE path); subsetting an existing pattern
+                        # must not overwrite the stored value with them.
+                        continue
                     _reject_aggregation(val)
-                    native_call(assign.alias, field_name, val)
+                    native_call(target_alias, names.get(field_name, field_name), val)
             else:
                 raise VoyagerError(
                     f"Invalid argument {raw_assign!r}. {forms_msg}",
@@ -1596,58 +1634,60 @@ class Query:
         self._apply_set_items("set", self._native.set_property, assignments, kwargs)
         return self
 
-    def set_merge(self, target: Node | str, val_map: dict[str, Any] | Any) -> Query:
+    def set_merge(
+        self, target: Node | AliasProxy[Any] | str, val_map: dict[str, Any] | Any
+    ) -> Query:
         """Adds a SET target += map merge assignment to the active statement.
 
         Args:
-            target: Node instance or entity variable string.
+            target: Node instance, AliasProxy, or entity variable string.
             val_map: Map/dictionary of properties to merge, or a map expression.
 
         Returns:
             The Query instance for fluent chaining.
         """
         _reject_aggregation(val_map)
-        var = target.alias if isinstance(target, Node) else str(target)
+        var = target.alias if isinstance(target, (Node, AliasProxy)) else str(target)
         self._native.set_merge(var, val_map)
         return self
 
-    def delete(self, *targets: Node | Relationship | str) -> Query:
+    def delete(self, *targets: Node | Relationship | AliasProxy[Any] | str) -> Query:
         """Adds a DELETE clause for one or more entity variables.
 
         Args:
-            *targets: Node instances, Relationship instances, or variable strings.
+            *targets: Node instances, Relationship instances, AliasProxy, or variable strings.
 
         Returns:
             The Query instance for fluent chaining.
         """
         names: list[str] = []
         for t in targets:
-            if isinstance(t, (Node, Relationship)):
+            if isinstance(t, (Node, Relationship, AliasProxy)):
                 names.append(t.alias)
             else:
                 names.append(str(t))
         self._native.delete(names)
         return self
 
-    def detach_delete(self, *targets: Node | Relationship | str) -> Query:
+    def detach_delete(self, *targets: Node | Relationship | AliasProxy[Any] | str) -> Query:
         """Adds a DETACH DELETE clause for one or more entity variables.
 
         Args:
-            *targets: Node instances, Relationship instances, or variable strings.
+            *targets: Node instances, Relationship instances, AliasProxy, or variable strings.
 
         Returns:
             The Query instance for fluent chaining.
         """
         names: list[str] = []
         for t in targets:
-            if isinstance(t, (Node, Relationship)):
+            if isinstance(t, (Node, Relationship, AliasProxy)):
                 names.append(t.alias)
             else:
                 names.append(str(t))
         self._native.detach_delete(names)
         return self
 
-    def remove(self, *properties: BoundField | str) -> Query:
+    def remove(self, *properties: BoundField[Any] | str) -> Query:
         """Adds a REMOVE clause for one or more property fields.
 
         Args:
@@ -1687,7 +1727,7 @@ class Query:
             nat = getattr(field, "_native_expr", None)
             expr_spec = field.to_spec() if nat is None else nat
             self._native.select_expr(expr_spec, alias)
-        elif isinstance(field, Field) or (hasattr(field, "name") and not hasattr(field, "alias")):
+        elif isinstance(field, Mapped) or (hasattr(field, "name") and not hasattr(field, "alias")):
             var_name = getattr(field, "target_alias", "") or ""
             name = getattr(field, "name", "") or ""
             self._native.field(var_name, name, alias)
@@ -1776,7 +1816,7 @@ class Query:
             )
         if len(args) == 2:
             var_name = str(args[0])
-            expr = to_expression(args[1])
+            expr = to_expression(self._resolve_expr(args[1]))
             _reject_aggregation(expr)
             nat = getattr(expr, "_native_expr", None)
             expr_spec = expr.to_spec() if nat is None else nat
@@ -1787,7 +1827,7 @@ class Query:
                     f"let_() single positional argument must be a dict of assignments, got {type(args[0]).__name__}"
                 )
             for k, v in args[0].items():
-                expr = to_expression(v)
+                expr = to_expression(self._resolve_expr(v))
                 _reject_aggregation(expr)
                 nat = getattr(expr, "_native_expr", None)
                 expr_spec = expr.to_spec() if nat is None else nat
@@ -1798,7 +1838,7 @@ class Query:
             )
 
         for k, v in kwargs.items():
-            expr = to_expression(v)
+            expr = to_expression(self._resolve_expr(v))
             _reject_aggregation(expr)
             nat = getattr(expr, "_native_expr", None)
             expr_spec = expr.to_spec() if nat is None else nat
@@ -1826,7 +1866,8 @@ class Query:
         """
         if not predicates:
             raise ValueError("linear_filter() requires at least one predicate expression")
-        for pred in predicates:
+        for raw_pred in predicates:
+            pred = self._resolve_expr(raw_pred)
             _reject_aggregation(pred)
             nat = getattr(pred, "_native_expr", None)
             if nat is not None:
@@ -2092,7 +2133,7 @@ class Query:
             ConformanceReport indicating whether the query conforms to the schema.
 
         Example:
-            >>> q = Query.match(Person("p")).to(ActedIn("a")).node(Movie("m"))
+            >>> q = Query.match(Person.alias("p")).to(ActedIn.alias("a")).node(Movie.alias("m"))
             >>> report = q.validate()
             >>> assert report.is_valid
         """

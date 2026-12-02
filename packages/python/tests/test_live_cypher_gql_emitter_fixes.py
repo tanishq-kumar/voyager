@@ -39,13 +39,13 @@ def _tag() -> str:
 
 
 def _power_query() -> Query:
-    p = ZzBhB2Person("p")
+    p = ZzBhB2Person.alias("p")
     return Query.match(p).return_(v=fn.power(p.age, 2))
 
 
 def _exists_query() -> Query:
-    p1 = ZzBhB2Person("p1")
-    p2 = ZzBhB2Person("p2")
+    p1 = ZzBhB2Person.alias("p1")
+    p2 = ZzBhB2Person.alias("p2")
     sub = Query.match(p1).to(KNOWS_TYPE).node(p2)
     return Query.match(p1).where(fn.exists(sub)).return_(a=p1.name)
 

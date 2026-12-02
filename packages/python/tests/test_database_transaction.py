@@ -20,6 +20,7 @@ from voyager_ogm import (
     BulkExecutionResult,
     FalkorDBBridge,
     Field,
+    Mapped,
     MockBridge,
     Neo4jBoltBridge,
     Node,
@@ -30,9 +31,9 @@ from voyager_ogm import (
 class TxPerson(Node):
     """Identity-mapped node used by transaction rollback tests."""
 
-    id: str = Field(primary_key=True)
-    name: str = Field()
-    balance: float = Field(default=0.0)
+    id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    balance: Mapped[float] = Field(default=0.0)
 
 
 class _StrictTransaction:

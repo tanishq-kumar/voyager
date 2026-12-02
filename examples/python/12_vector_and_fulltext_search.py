@@ -21,6 +21,7 @@ from __future__ import annotations
 from voyager_ogm import (
     Field,
     FullTextIndex,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -40,10 +41,10 @@ class Document(Node):
         FullTextIndex(["title", "body"], name="doc_fulltext_idx", analyzer="english")
     ]
 
-    doc_id: str = Field(primary_key=True)
-    title: str = Field(index=True)
-    body: str = Field()
-    embedding: list[float] = VectorProperty(
+    doc_id: Mapped[str] = Field(primary_key=True)
+    title: Mapped[str] = Field(index=True)
+    body: Mapped[str] = Field()
+    embedding: Mapped[list[float]] = VectorProperty(
         dimensions=3,  # 3-dim embedding for demo; set 1536 for OpenAI / 384 for sentence-transformers
         similarity="cosine",
         index_name="doc_embedding_idx",
@@ -56,8 +57,8 @@ class References(Relationship):
         FullTextIndex("citation_note", name="ref_notes_idx", analyzer="standard")
     ]
 
-    citation_note: str = Field()
-    weight: float = Field(default=1.0)
+    citation_note: Mapped[str] = Field()
+    weight: Mapped[float] = Field(default=1.0)
 
 
 def main() -> None:

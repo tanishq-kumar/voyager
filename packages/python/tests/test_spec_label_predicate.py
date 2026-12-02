@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from jsonschema import Draft202012Validator
 from voyager_ogm import Query, VoyagerError, compile_query_from_spec, has_label, ident
-from voyager_ogm.models import Field, Node
+from voyager_ogm.models import Field, Mapped, Node
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCHEMA = json.loads((REPO_ROOT / "spec" / "query_spec.v1.schema.json").read_text(encoding="utf-8"))
@@ -48,8 +48,8 @@ class LabelPredicateNode(Node):
 
     __labels__ = ["LabelPredicateNode"]
 
-    name: str = Field()
-    var: str = Field()
+    name: Mapped[str] = Field()
+    var: Mapped[str] = Field()
 
 
 def test_schema_accepts_label_predicate() -> None:
@@ -111,7 +111,7 @@ def test_multiple_labels_mean_all_of_them() -> None:
 
 def test_fluent_has_label_round_trips_through_the_spec() -> None:
     """The fluent label predicate serialises and recompiles to the same statement."""
-    p = LabelPredicateNode(alias="p")
+    p = LabelPredicateNode.alias("p")
     query = Query.match(p).where((p.var > "te") & has_label("p", "TextNode")).return_(p.var)
     spec = query.to_spec_dict()
     Draft202012Validator(SCHEMA).validate(spec)

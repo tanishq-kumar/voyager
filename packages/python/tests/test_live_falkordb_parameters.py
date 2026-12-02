@@ -12,7 +12,7 @@ import uuid
 
 import pytest
 from conftest import get_test_host
-from voyager_ogm import Field, Node, Relationship, RelationshipTo, Session
+from voyager_ogm import Field, Mapped, Node, Relationship, RelationshipTo, Session
 from voyager_ogm.ingestion import BulkIngestionPlan
 
 pytestmark = pytest.mark.live
@@ -38,8 +38,8 @@ class ZzLiveKnows(Relationship, type_name="ZZ_LIVE_KNOWS"):
 class ZzLivePerson(Node):
     __label__ = "ZzLivePerson339"
 
-    pid: int = Field(primary_key=True)
-    name: str = Field()
+    pid: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
     friends: RelationshipTo[ZzLivePerson] = RelationshipTo(
         target="ZzLivePerson", rel_type="ZZ_LIVE_KNOWS", model=ZzLiveKnows
     )

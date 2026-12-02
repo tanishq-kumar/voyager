@@ -65,6 +65,7 @@ from conftest import is_port_open as _is_port_open
 from neo4j import GraphDatabase
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -115,52 +116,52 @@ HOST = get_test_host()
 
 @node(label="MatrixUser")
 class MatrixUser(Node):
-    user_id: str = Field(primary_key=True)
-    username: str = Field(unique=True)
-    age: int = Field(index=True)
-    city: str = Field()
-    active: bool = Field()
+    user_id: Mapped[str] = Field(primary_key=True)
+    username: Mapped[str] = Field(unique=True)
+    age: Mapped[int] = Field(index=True)
+    city: Mapped[str] = Field()
+    active: Mapped[bool] = Field()
 
 
 @relationship(type_name="MATRIX_FOLLOWS")
 class MatrixFollows(Relationship):
-    since: int = Field()
+    since: Mapped[int] = Field()
 
 
 @node(label="FnUser")
 class FnUser(Node):
-    user_id: str = Field(primary_key=True)
-    username: str = Field()
-    city: str = Field()
-    age: int = Field()
-    salary: float = Field()
-    skills: list = Field()
-    active: bool = Field()
-    email: str = Field(default="")
+    user_id: Mapped[str] = Field(primary_key=True)
+    username: Mapped[str] = Field()
+    city: Mapped[str] = Field()
+    age: Mapped[int] = Field()
+    salary: Mapped[float] = Field()
+    skills: Mapped[list] = Field()
+    active: Mapped[bool] = Field()
+    email: Mapped[str] = Field(default="")
 
 
 @node(label="Person")
 class Person(Node):
-    name: str = Field()
-    age: int = Field()
-    city: str = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
+    city: Mapped[str] = Field()
 
 
 @node(label="Company")
 class Company(Node):
-    name: str = Field()
-    industry: str = Field()
+    name: Mapped[str] = Field()
+    industry: Mapped[str] = Field()
 
 
 @relationship(type_name="KNOWS")
 class Knows(Relationship):
-    since: int = Field()
+    since: Mapped[int] = Field()
 
 
 @relationship(type_name="WORKS_AT")
 class WorksAt(Relationship):
-    since: int = Field()
-    role: str = Field()
+    since: Mapped[int] = Field()
+    role: Mapped[str] = Field()
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +231,7 @@ class TestNeo4jLiveMatrix:
         assert bulk_res.total_batches == 2
 
         # 4. Fluent Query Traversal with Predicates & Projections
-        u = MatrixUser(alias="u")
+        u = MatrixUser.alias("u")
         q = (
             Query.match(u)
             .where(u.age >= 25, u.city == "London")
@@ -276,7 +277,7 @@ class TestNeo4jLiveMatrix:
             )
 
         # 2. Test Single-Node Pushdown Query
-        u = MatrixUser(alias="u")
+        u = MatrixUser.alias("u")
         q1 = (
             Query.match(u)
             .where(u.city == "Tokyo")
@@ -298,9 +299,9 @@ class TestNeo4jLiveMatrix:
         assert records1[1]["age"] == 45
 
         # 3. Test Multi-Hop Traversal with Selective Mixed Pushdown
-        a = MatrixUser(alias="a")
-        b = MatrixUser(alias="b")
-        r = MatrixFollows(alias="r")
+        a = MatrixUser.alias("a")
+        b = MatrixUser.alias("b")
+        r = MatrixFollows.alias("r")
 
         q2 = (
             Query.match(a)
@@ -351,7 +352,7 @@ class TestNeo4jLiveMatrix:
             )
 
         # 2. Test Math, String Functions, and CASE WHEN in projections and filters
-        u = MatrixUser(alias="u")
+        u = MatrixUser.alias("u")
         q = (
             Query.match(u)
             .where((u.age >= 20) & (fn.to_lower(u.city) == "london"))
@@ -390,11 +391,11 @@ class TestNeo4jLiveMatrix:
                 """
             )
 
-        a = MatrixUser(alias="a")
-        b = MatrixUser(alias="b")
-        c = MatrixUser(alias="c")
-        r1 = MatrixFollows(alias="r1")
-        r2 = MatrixFollows(alias="r2")
+        a = MatrixUser.alias("a")
+        b = MatrixUser.alias("b")
+        c = MatrixUser.alias("c")
+        r1 = MatrixFollows.alias("r1")
+        r2 = MatrixFollows.alias("r2")
 
         q = (
             Query.match(a)
@@ -451,7 +452,7 @@ class TestNeo4jLiveMatrix:
                 """
             )
 
-        u = FnUser(alias="p")
+        u = FnUser.alias("p")
 
         # 1. String functions
         q_str = (
@@ -599,9 +600,9 @@ class TestMemgraphLiveMatrix:
             )
 
         # 3. Multi-hop Traversal Query (1..2 hops)
-        a = MatrixUser(alias="a")
-        f = MatrixFollows(alias="r")
-        b = MatrixUser(alias="b")
+        a = MatrixUser.alias("a")
+        f = MatrixFollows.alias("r")
+        b = MatrixUser.alias("b")
 
         q = (
             Query.match(a)
@@ -638,7 +639,7 @@ class TestMemgraphLiveMatrix:
             )
 
         # 2. Test arithmetic + string functions in projection
-        u = MatrixUser(alias="u")
+        u = MatrixUser.alias("u")
         q = (
             Query.match(u)
             .where(u.username == "Lucas")
@@ -674,11 +675,11 @@ class TestMemgraphLiveMatrix:
                 """
             )
 
-        a = MatrixUser(alias="a")
-        b = MatrixUser(alias="b")
-        c = MatrixUser(alias="c")
-        r1 = MatrixFollows(alias="r1")
-        r2 = MatrixFollows(alias="r2")
+        a = MatrixUser.alias("a")
+        b = MatrixUser.alias("b")
+        c = MatrixUser.alias("c")
+        r1 = MatrixFollows.alias("r1")
+        r2 = MatrixFollows.alias("r2")
 
         q = (
             Query.match(a)
@@ -735,7 +736,7 @@ class TestMemgraphLiveMatrix:
                 """
             )
 
-        u = FnUser(alias="p")
+        u = FnUser.alias("p")
 
         # 1. String functions
         q_str = (
@@ -886,7 +887,7 @@ class TestApacheAgeLiveMatrix:
             )
 
             # Read using AgeEmitter compilation
-            u = MatrixUser(alias="u")
+            u = MatrixUser.alias("u")
             q = Query.match(u).where(u.username == "Diana").return_(u.username, u.age, u.city)
             compiled = q.compile("apache_age", graph_name="live_matrix_graph")
 
@@ -932,11 +933,11 @@ class TestApacheAgeLiveMatrix:
                 """
             )
 
-            a = MatrixUser(alias="a")
-            b = MatrixUser(alias="b")
-            c = MatrixUser(alias="c")
-            r1 = MatrixFollows(alias="r1")
-            r2 = MatrixFollows(alias="r2")
+            a = MatrixUser.alias("a")
+            b = MatrixUser.alias("b")
+            c = MatrixUser.alias("c")
+            r1 = MatrixFollows.alias("r1")
+            r2 = MatrixFollows.alias("r2")
 
             q = (
                 Query.match(a)
@@ -1006,7 +1007,7 @@ class TestApacheAgeLiveMatrix:
                 """
             )
 
-            u = FnUser(alias="p")
+            u = FnUser.alias("p")
             q = (
                 Query.match(u)
                 .where(fn.to_lower(u.city) == "london")
@@ -1107,9 +1108,9 @@ class TestDuckDbLiveMatrix:
         )
 
         # 2. Compile Voyager Query targeting SQL:2023 PGQ dialect
-        a = MatrixUser(alias="a")
-        f = MatrixFollows(alias="r")
-        b = MatrixUser(alias="b")
+        a = MatrixUser.alias("a")
+        f = MatrixFollows.alias("r")
+        b = MatrixUser.alias("b")
 
         q = (
             Query.match(a)
@@ -1256,9 +1257,9 @@ class TestDuckDbLiveMatrix:
         )
 
         session = Session(bridge=conn, dialect="sql_pgq")
-        p = Person(alias="p")
-        p2 = Person(alias="p2")
-        c = Company(alias="c")
+        p = Person.alias("p")
+        p2 = Person.alias("p2")
+        c = Company.alias("c")
 
         # Scenario 1: Single Node + Scalar Functions (LOWER, UPPER)
         q1 = (
@@ -1549,9 +1550,9 @@ class TestPostgres19LiveMatrix:
             session = Session(bridge=pg19_conn, dialect="sql_pgq")
 
             # 2. Compile and execute Voyager Query targeting SQL:PGQ via PostgresBridge
-            a = MatrixUser(alias="a")
-            b = MatrixUser(alias="b")
-            r = MatrixFollows(alias="r")
+            a = MatrixUser.alias("a")
+            b = MatrixUser.alias("b")
+            r = MatrixFollows.alias("r")
 
             q = (
                 Query.match(a)
@@ -1617,7 +1618,7 @@ class TestPostgres19LiveMatrix:
             )
 
             session = Session(bridge=pg19_conn, dialect="sql_pgq")
-            u = MatrixUser(alias="p")
+            u = MatrixUser.alias("p")
 
             q = (
                 Query.match(u)
@@ -1674,9 +1675,9 @@ class TestFalkorDBLiveMatrix:
         )
 
         # 3. Compile Voyager Cypher Query
-        a = MatrixUser(alias="a")
-        f = MatrixFollows(alias="r")
-        b = MatrixUser(alias="b")
+        a = MatrixUser.alias("a")
+        f = MatrixFollows.alias("r")
+        b = MatrixUser.alias("b")
 
         q = (
             Query.match(a)
@@ -1713,11 +1714,11 @@ class TestFalkorDBLiveMatrix:
             """
         )
 
-        a = MatrixUser(alias="a")
-        b = MatrixUser(alias="b")
-        c = MatrixUser(alias="c")
-        r1 = MatrixFollows(alias="r1")
-        r2 = MatrixFollows(alias="r2")
+        a = MatrixUser.alias("a")
+        b = MatrixUser.alias("b")
+        c = MatrixUser.alias("c")
+        r1 = MatrixFollows.alias("r1")
+        r2 = MatrixFollows.alias("r2")
 
         q = (
             Query.match(a)
@@ -1783,7 +1784,7 @@ class TestFalkorDBLiveMatrix:
             """
         )
 
-        u = FnUser(alias="p")
+        u = FnUser.alias("p")
         q = (
             Query.match(u)
             .where(fn.to_lower(u.city) == "london")

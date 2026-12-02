@@ -34,7 +34,7 @@ class Employee(Node):
 
 def test_duckpgq_compilation_aggregates():
     """DuckPGQ flavor emits empty list [] instead of PostgreSQL array literal '{}'."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p).return_(
         total_age=p.age.sum(),
         cities=p.city.collect(),
@@ -59,7 +59,7 @@ def test_duckpgq_compilation_aggregates():
 
 def test_duckpgq_compilation_distinct_and_grouped():
     """DuckPGQ flavor supports DISTINCT and grouped aggregations."""
-    e = Employee(alias="e")
+    e = Employee.alias("e")
     q = (
         Query.match(e)
         .return_(
@@ -98,7 +98,7 @@ def test_duckpgq_aggregates_on_in_memory_duckdb_without_duckpgq():
         """
     )
 
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p).return_(
         total_age=p.age.sum(),
         names=p.name.collect(),
@@ -154,7 +154,7 @@ def test_duckpgq_end_to_end_graph_table_if_available():
     )
 
     session = Session(bridge=con, dialect="duckpgq")
-    p = Person(alias="p")
+    p = Person.alias("p")
 
     # 1. Normal execution with null filtering:
     q = Query.match(p).return_(

@@ -1,0 +1,133 @@
+"""Positive type-check module for the documented Voyager OGM model API.
+
+This module must produce zero errors under both mypy and ty. It is not
+collected by pytest; ``scripts/check_types.py`` runs the checkers over it.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from voyager_ogm import (
+    BoundField,
+    Field,
+    ListCompExpr,
+    Mapped,
+    Node,
+    Query,
+    Relationship,
+    Session,
+    VectorProperty,
+    alias,
+    node,
+    relationship,
+)
+from voyager_ogm.expressions import Expression
+
+if TYPE_CHECKING:
+    from typing import reveal_type
+
+
+class Person(Node):
+    name: Mapped[str] = Field(primary_key=True)
+    age: Mapped[int] = Field(default=0, ge=0)
+    bio: Mapped[str | None] = Field(default=None)
+    tags: Mapped[list[str]] = Field(default_factory=list)
+
+
+class WorksAt(Relationship, type_name="WORKS_AT"):
+    since: Mapped[int] = Field(default=2024)
+
+
+@node(label="Doc")
+class Doc(Node):
+    title: Mapped[str] = Field()
+    embedding: Mapped[list[float]] = VectorProperty(dimensions=3)
+
+
+@relationship(type_name="CITES")
+class Cites(Relationship):
+    weight: Mapped[float] = Field(default=1.0)
+
+
+# Decorators on a plain class still construct and expose the typed field API.
+# ``Model.alias`` is statically visible only through a Node/Relationship base
+# (mypy ignores class-decorator return types); the free alias() entry point is
+# typed for plain decorated classes.
+@node
+class PlainActor:
+    name: Mapped[str] = Field(primary_key=True)
+
+
+plain_actor_alias = alias(PlainActor, "pa")
+
+
+class RenamedMovie(Node):
+    title: Mapped[str] = Field(primary_key=True, name="movie_title")
+    year: Mapped[int] = Field(default=2000, name="release_year")
+
+
+renamed_alias = RenamedMovie.alias("rm")
+renamed_year: BoundField[int] = renamed_alias[RenamedMovie.year]
+renamed_year_class: BoundField[int] = RenamedMovie.year
+renamed_alias.year.regex("^19")
+
+
+def takes_expression(expr: Expression) -> None: ...
+
+
+p_ent = Person(name="Alice", age=30)
+p_default = Person(name="Bob")
+p_default.age = 31
+
+name_val: str = p_ent.name
+age_val: int = p_ent.age
+bio_val: str | None = p_ent.bio
+tags_val: list[str] = p_ent.tags
+alias_val: str = p_ent.alias
+
+if TYPE_CHECKING:
+    reveal_type(p_ent.name)
+    reveal_type(p_ent.age)
+    reveal_type(Person.age)
+    reveal_type(Person.name)
+
+p = Person.alias("p")
+p2 = alias(Person, "p2")
+w = WorksAt.alias("w")
+d = alias(Doc, "d")
+c = alias(Cites, "c")
+auto_alias = Person.alias()
+
+takes_expression(p[Person.name])
+takes_expression(Person.name)
+tags_comprehension = ListCompExpr("t", p[Person.tags])
+
+q_class = (
+    Query.match(Person)
+    .where(Person.age >= 18, Person.name.contains("Al"), Person.bio.startswith("hi"))
+    .return_(Person.name, Person.age)
+)
+q_proxy = (
+    Query.match(p)
+    .to(w)
+    .node(p2)
+    .where(
+        p[Person.age] > 21,
+        p[Person.name].contains("Al"),
+        w[WorksAt.since] >= 2020,
+        p.age > 21,
+    )
+    .return_(p[Person.name], p[Person.age], w[WorksAt.since])
+)
+q_plain = (
+    Query.match(d).to(c).node(p).where(d.title == "Paper", c.weight > 0.5).return_(d[Doc.title])
+)
+
+session = Session(dialect="cypher")
+fetched = session.get(Person, "Alice")
+if fetched is not None:
+    fetched_age: int = fetched.age
+    fetched_name: str = fetched.name
+
+same_person: Person = p_ent

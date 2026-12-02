@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Relationship,
     SchemaRegistry,
@@ -31,19 +32,19 @@ from voyager_ogm import (
 
 @node(labels=["Person"])
 class Person(Node):
-    name: str = Field(primary_key=True)
-    age: int = Field(default=30)
+    name: Mapped[str] = Field(primary_key=True)
+    age: Mapped[int] = Field(default=30)
 
 
 @node(labels=["Movie"])
 class Movie(Node):
-    title: str = Field(primary_key=True)
-    released: int = Field(default=2000)
+    title: Mapped[str] = Field(primary_key=True)
+    released: Mapped[int] = Field(default=2000)
 
 
 @relationship(type_name="ACTED_IN")
 class ActedIn(Relationship):
-    role: str = Field(default="Actor")
+    role: Mapped[str] = Field(default="Actor")
 
 
 def main() -> None:

@@ -209,6 +209,7 @@ watch job="clippy":
 typecheck:
     uv run --no-sync ty check packages/python
     uv run --no-sync mypy packages/python/voyager_ogm
+    uv run --no-sync python scripts/check_types.py
 
 # Full Continuous Integration (CI) verification suite
 ci: fmt-check lint diagnostics-check deny machete audit test

@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -26,32 +27,32 @@ from voyager_ogm.models import BoundField
 
 @node("Account")
 class Account(Node):
-    acc_no: str = Field(primary_key=True)
-    status: str = Field(default="PENDING")
-    name: str = Field()
+    acc_no: Mapped[str] = Field(primary_key=True)
+    status: Mapped[str] = Field(default="PENDING")
+    name: Mapped[str] = Field()
 
 
 @node("Bag")
 class Bag(Node):
-    id: int = Field(primary_key=True)
-    tags: list[str] = Field(default_factory=list)
+    id: Mapped[int] = Field(primary_key=True)
+    tags: Mapped[list[str]] = Field(default_factory=list)
 
 
 @node("Plain")
 class Plain(Node):
-    id: int = Field(primary_key=True)
-    name: str = Field()
+    id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
 
 
 @node("Setting")
 class Setting(Node):
-    status: str = Field(default="PENDING")
+    status: Mapped[str] = Field(default="PENDING")
 
 
 @relationship("RATED")
 class Rated(Relationship):
-    score: int = Field(default=5)
-    tags: list[str] = Field(default_factory=list)
+    score: Mapped[int] = Field(default=5)
+    tags: Mapped[list[str]] = Field(default_factory=list)
 
 
 @pytest.fixture(autouse=True)
@@ -78,7 +79,7 @@ def test_issue_repro_exposes_default_through_get_and_create() -> None:
 
 def test_instance_attribute_is_still_bound_field_in_query_dsl() -> None:
     """Aliased instances keep building expressions from their field attributes."""
-    account = Account(alias="a")
+    account = Account.alias("a")
     assert isinstance(account.status, BoundField)
 
     compiled = Query.match(account).where(account.status == "ACTIVE").return_(account.name)
@@ -138,8 +139,8 @@ def test_default_factory_is_called_per_instance() -> None:
 
     @node("FactoryBag")
     class FactoryBag(Node):
-        id: int = Field(primary_key=True)
-        tags: list[str] = Field(default_factory=make_tags)
+        id: Mapped[int] = Field(primary_key=True)
+        tags: Mapped[list[str]] = Field(default_factory=make_tags)
 
     # Defining the model must not invoke the factory.
     assert calls == []
@@ -189,17 +190,18 @@ def test_both_default_and_default_factory_raises() -> None:
         Field(default="value", default_factory=list)
 
 
-def test_class_level_access_still_returns_field_reference() -> None:
-    """Class-level access keeps returning the descriptor used by the query DSL."""
-    assert isinstance(Account.status, Field)
-    assert Account.status is Account._schema_fields["status"]
-    assert Account.status is Account.__dict__["status"]
+def test_class_level_access_returns_typed_bound_field() -> None:
+    """Class-level access returns a typed BoundField while the stored descriptor is untouched."""
+    assert isinstance(Account.status, BoundField)
+    assert Account._schema_fields["status"] is Account.__dict__["status"]
 
 
-def test_field_without_default_still_returns_bound_field() -> None:
-    """Fields with no declared default keep today's instance behaviour."""
+def test_field_without_default_is_never_a_bound_field() -> None:
+    """An entity read of an unset, default-less field raises AttributeError."""
     plain = Plain(id=1)
-    assert isinstance(plain.name, BoundField)
+    plain._values.pop("name", None)
+    with pytest.raises(AttributeError, match="name"):
+        _ = plain.name
 
 
 def test_bulk_create_plan_fills_defaults() -> None:

@@ -14,6 +14,7 @@ from voyager_ogm import (
     AsyncSession,
     Field,
     FullTextIndex,
+    Mapped,
     MockBridge,
     Node,
     Query,
@@ -26,7 +27,7 @@ from voyager_ogm import (
 
 class User(Node):
     __label__ = "User"
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
     age: int = 30
 
@@ -71,7 +72,7 @@ def test_session_age_default_graph_name() -> None:
     session = Session(dialect="age")
     assert session.graph_name == "age_graph"
 
-    u = User("u")
+    u = User.alias("u")
     q_match = Query.match(u).where(u.name == "Alice").return_(u.name)
     res = session.execute(q_match)
     assert "cypher('age_graph'," in res.statement
@@ -90,7 +91,7 @@ def test_session_age_custom_graph_name() -> None:
     session = Session(dialect="age", graph_name="g2")
     assert session.graph_name == "g2"
 
-    u = User("u")
+    u = User.alias("u")
     # MATCH
     q_match = Query.match(u).where(u.name == "Alice").return_(u.name)
     res_match = session.execute(q_match)
@@ -123,7 +124,7 @@ async def test_async_session_age_custom_graph_name() -> None:
     # Default
     async_default = AsyncSession(dialect="age")
     assert async_default.graph_name == "age_graph"
-    u = User("u")
+    u = User.alias("u")
     res_def = await async_default.execute(Query.match(u).return_(u.name))
     assert "cypher('age_graph'," in res_def.statement
 
@@ -140,7 +141,7 @@ async def test_async_session_age_custom_graph_name() -> None:
 
 def test_query_compile_graph_name_validation() -> None:
     """Verifies that Query.compile validates graph_name and raises ValueError on invalid identifiers."""
-    u = User("u")
+    u = User.alias("u")
     q = Query.match(u).return_(u.name)
 
     compiled = q.compile(dialect="age", graph_name="custom_graph")
@@ -160,7 +161,7 @@ def test_precedence_and_single_source_of_truth() -> None:
     s1 = Session(bridge=bridge, dialect="age")
     assert s1.graph_name == "bridge_graph"
 
-    u = User("u")
+    u = User.alias("u")
     res1 = s1.execute(Query.match(u).return_(u.name))
     assert "cypher('bridge_graph'," in res1.statement
 
@@ -204,7 +205,7 @@ def test_session_transaction_write_honors_graph_name() -> None:
     mock_bridge = MockBridge()
     session = Session(bridge=mock_bridge, dialect="age", graph_name="tx_graph")
 
-    u = User("u")
+    u = User.alias("u")
     with session.transaction():
         session.execute(Query.create(u).return_(u.name))
 
@@ -230,8 +231,8 @@ def test_active_record_save_and_flush_honors_graph_name() -> None:
 
 class Article(Node):
     __label__ = "Article"
-    id: int = Field(primary_key=True)
-    title: str = Field(index=True)
+    id: Mapped[int] = Field(primary_key=True)
+    title: Mapped[str] = Field(index=True)
     body: str
 
     __fulltext_indexes__ = [

@@ -145,6 +145,9 @@ jobs:
       - name: Check Python Types (mypy)
         run: uv run --all-extras --no-extra cli mypy packages/python/voyager_ogm
 
+      - name: Check documented model typing (mypy + ty)
+        run: uv run --all-extras --no-extra cli python scripts/check_types.py
+
   # =========================================================================
   # 2b. Cargo Feature Combination Check (cheap clippy gate, no test runs)
   # =========================================================================

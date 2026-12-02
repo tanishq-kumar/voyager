@@ -19,6 +19,7 @@ from conftest import get_test_host
 from conftest import is_port_open as _is_port_open
 from voyager_ogm import (
     Field,
+    Mapped,
     Query,
     VoyagerError,
     compile_query_from_spec,
@@ -36,20 +37,20 @@ except ImportError:
 
 @node(label="Person")
 class Person:
-    name: str = Field()
-    age: int = Field()
-    city: str = Field()
-    skills: list[str] = Field(default_factory=list)
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
+    city: Mapped[str] = Field()
+    skills: Mapped[list[str]] = Field(default_factory=list)
 
 
 @node(label="Company")
 class Company:
-    name: str = Field()
+    name: Mapped[str] = Field()
 
 
 @relationship(type_name="WORKS_AT")
 class WorksAt:
-    since: int = Field(default=2020)
+    since: Mapped[int] = Field(default=2020)
 
 
 def _base_spec() -> dict[str, Any]:
@@ -67,8 +68,8 @@ def _base_spec() -> dict[str, Any]:
 
 
 def test_sql_pgq_optional_match_raises() -> None:
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
     query = Query.match(p).optional_match(c).return_(p.name, c.name)
 
     with pytest.raises(ValueError, match="OPTIONAL MATCH"):
@@ -76,7 +77,7 @@ def test_sql_pgq_optional_match_raises() -> None:
 
 
 def test_sql_pgq_distinct_is_emitted() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     compiled = Query.match(p).distinct().return_(p.city).compile("sql_pgq", graph_name="g")
 
     assert compiled.statement == (
@@ -85,7 +86,7 @@ def test_sql_pgq_distinct_is_emitted() -> None:
 
 
 def test_sql_pgq_load_csv_raises() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     query = (
         Query.load_csv("file:///persons.csv", with_headers=True, alias="row")
         .match(p)
@@ -97,7 +98,7 @@ def test_sql_pgq_load_csv_raises() -> None:
 
 
 def test_sql_pgq_regex_operator_raises() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     query = Query.match(p).where(p.name.regex("A.*")).return_(p.name)
 
     with pytest.raises(ValueError, match="Regular expression") as exc_info:
@@ -106,8 +107,8 @@ def test_sql_pgq_regex_operator_raises() -> None:
 
 
 def test_sql_pgq_subquery_expressions_raise_without_ast_dump() -> None:
-    p = Person("p")
-    c = Company("c")
+    p = Person.alias("p")
+    c = Company.alias("c")
 
     exists_query = (
         Query.match(p).where(Query.exists(Query.match(p).to(WorksAt).node(c))).return_(p.name)
@@ -142,7 +143,7 @@ def test_sql_pgq_subquery_expressions_raise_without_ast_dump() -> None:
 
 
 def test_sql_pgq_requires_a_projection() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     with pytest.raises(ValueError, match="at least one projection") as exc_info:
         Query.match(p).compile("sql_pgq", graph_name="g")
     assert "COLUMNS ()" not in str(exc_info.value)
@@ -269,14 +270,14 @@ INVALID_GRAPH_NAMES = [
 
 @pytest.mark.parametrize("graph_name", VALID_GRAPH_NAMES)
 def test_fluent_sql_pgq_accepts_valid_graph_names(graph_name: str) -> None:
-    p = Person("p")
+    p = Person.alias("p")
     compiled = Query.match(p).return_(p.name).compile("sql_pgq", graph_name=graph_name)
     assert f"FROM GRAPH_TABLE ({graph_name} MATCH" in compiled.statement
 
 
 @pytest.mark.parametrize("graph_name", INVALID_GRAPH_NAMES)
 def test_fluent_sql_pgq_rejects_invalid_graph_names(graph_name: str) -> None:
-    p = Person("p")
+    p = Person.alias("p")
     with pytest.raises(ValueError, match="Invalid graph name"):
         Query.match(p).return_(p.name).compile("sql_pgq", graph_name=graph_name)
 

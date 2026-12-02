@@ -17,7 +17,7 @@ from voyager_ogm import (
     param,
 )
 from voyager_ogm.bridge import validate_pagination_parameters
-from voyager_ogm.models import Field
+from voyager_ogm.models import Field, Mapped
 
 DIALECTS = ("cypher", "age", "iso_gql", "sql_pgq", "duckpgq")
 
@@ -141,13 +141,13 @@ def test_consumer_keeps_literal_validation() -> None:
 class _PaginationPerson(Node):
     __labels__ = ["PaginationPerson"]
 
-    name: str = Field()
-    age: int = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 def test_fluent_pagination_parameter_round_trips_through_spec() -> None:
     """A fluent parameter stays a parameter in the exported spec."""
-    p = _PaginationPerson(alias="p")
+    p = _PaginationPerson.alias("p")
     query = Query.match(p).return_(p.name).skip(param("s")).limit(param("$l"))
 
     compiled = query.compile("cypher")
@@ -164,7 +164,7 @@ def test_fluent_pagination_parameter_round_trips_through_spec() -> None:
 
 def test_fluent_pagination_parameters_compile_in_every_dialect() -> None:
     """Every emitter keeps both pagination positions as parameters."""
-    p = _PaginationPerson(alias="p")
+    p = _PaginationPerson.alias("p")
     query = Query.match(p).return_(p.name).skip(param("s")).limit(param("l"))
 
     assert query.compile("cypher").statement.endswith("SKIP $s LIMIT $l")

@@ -15,7 +15,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVar, cast
 from urllib.parse import parse_qs, urlsplit
 
 from voyager_ogm.bridge import (
@@ -36,11 +36,11 @@ from voyager_ogm.bridge import (
     validate_graph_name,
     validate_pagination_parameters,
 )
-from voyager_ogm.bridges.base import _VoyagerInputValueError
 from voyager_ogm.config import get_config
 from voyager_ogm.entities import serialize_records_for_arrow
 from voyager_ogm.errors import (
     VoyagerError,
+    VoyagerInputValueError,
     VoyagerQueryWarning,
     VoyagerRuntimeError,
     VoyagerTxWarning,
@@ -83,6 +83,7 @@ from voyager_ogm.unit_of_work import UnitOfWork
 
 logger = logging.getLogger("voyager_ogm.session")
 _T_Session = TypeVar("_T_Session")
+_ModelT = TypeVar("_ModelT")
 
 
 _EMBEDDED_URI_SCHEMES: frozenset[str] = frozenset({"mock", "duckdb", "relate", "relatedb"})
@@ -1468,7 +1469,7 @@ class _SessionBase:
             (
                 VoyagerError,
                 ImportError,
-                _VoyagerInputValueError,
+                VoyagerInputValueError,
                 TypeError,
                 StopIteration,
                 StopAsyncIteration,
@@ -1803,7 +1804,9 @@ class _SessionBase:
             return key_field
         return get_primary_key_field(model) or "id"
 
-    def register(self, node: Any, key_field: str | None = None, is_clean: bool = False) -> Any:
+    def register(
+        self, node: _ModelT, key_field: str | None = None, is_clean: bool = False
+    ) -> _ModelT:
         """Registers a node instance with this session's Identity Map.
 
         Args:
@@ -1816,39 +1819,40 @@ class _SessionBase:
             The registered instance, an existing tracked instance with the same
             identity, or the node unchanged when tracking is disabled.
         """
-        if hasattr(node, "_validate_for_save"):
-            node._validate_for_save()
+        node_obj: Any = node
+        if hasattr(node_obj, "_validate_for_save"):
+            node_obj._validate_for_save()
 
         if not self._enable_identity_map:
             return node
 
-        if is_clean and hasattr(node, "clear_dirty"):
-            node.clear_dirty()
+        if is_clean and hasattr(node_obj, "clear_dirty"):
+            node_obj.clear_dirty()
 
-        resolved_key_field = self._resolve_key_field(type(node), key_field)
+        resolved_key_field = self._resolve_key_field(type(node_obj), key_field)
         key_val = (
-            node.get(resolved_key_field)
-            if hasattr(node, "get")
-            else getattr(node, resolved_key_field, None)
+            node_obj.get(resolved_key_field)
+            if hasattr(node_obj, "get")
+            else getattr(node_obj, resolved_key_field, None)
         )
         if key_val is None:
             return node
 
-        map_key = (type(node), key_val)
+        map_key = (type(node_obj), key_val)
         existing = self._identity_map.get(map_key)
-        if existing is not None and existing is not node:
-            if hasattr(node, "dirty_fields"):
-                for k, v in node.dirty_fields.items():
+        if existing is not None and existing is not node_obj:
+            if hasattr(node_obj, "dirty_fields"):
+                for k, v in node_obj.dirty_fields.items():
                     setattr(existing, k, v)
             if is_clean and hasattr(existing, "clear_dirty"):
                 existing.clear_dirty()
             if hasattr(existing, "_attach_session"):
                 existing._attach_session(self)
-            return existing
+            return cast(_ModelT, existing)
 
-        self._identity_map[map_key] = node
-        if hasattr(node, "_attach_session"):
-            node._attach_session(self)
+        self._identity_map[map_key] = node_obj
+        if hasattr(node_obj, "_attach_session"):
+            node_obj._attach_session(self)
         return node
 
     def _stage_relationship(self, operation: Any) -> None:
@@ -1873,7 +1877,7 @@ class _SessionBase:
         """Restores staged relationship operations from a snapshot."""
         self._pending_relationships = list(snapshot)
 
-    def get_node(self, model: type[Any], key: Any = None, **kwargs: Any) -> Any | None:
+    def get_node(self, model: type[_ModelT], key: Any = None, **kwargs: Any) -> _ModelT | None:
         """Retrieves a tracked node instance from the Identity Map if present."""
         if not self._enable_identity_map:
             return None
@@ -1881,7 +1885,7 @@ class _SessionBase:
             key = kwargs.get("id") if "id" in kwargs else next(iter(kwargs.values()))
         return self._identity_map.get((model, key))
 
-    def get(self, model: type[Any], key: Any = None, **kwargs: Any) -> Any | None:
+    def get(self, model: type[_ModelT], key: Any = None, **kwargs: Any) -> _ModelT | None:
         """Retrieves a tracked node instance from the Identity Map by key or kwargs (e.g. `id="alice_42"`).
 
         Args:
@@ -4256,6 +4260,61 @@ class AsyncSession(_SessionBase):
 
     # Ergonomic alias for fulltext_search
     text_search = fulltext_search
+
+    async def explore(self, target: Any = None, **kwargs: Any) -> Any:
+        """Asynchronously opens an interactive graph and records visualizer for a Query, DataFrame, or database view.
+
+        Args:
+            target: Query instance, Polars DataFrame, or raw query string.
+            **kwargs: Styling and layout arguments passed to GraphViewer.
+
+        Returns:
+            Interactive GraphViewer component for Marimo, Jupyter, and VS Code.
+        """
+        from voyager_ogm.query import Query
+        from voyager_ogm.viewer import GraphViewer
+
+        if target is None:
+            target = "MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 100"
+
+        if isinstance(target, Query):
+            cypher_stmt = ""
+            gql_stmt = ""
+            pgq_stmt = ""
+            try:
+                cypher_stmt = target.compile("cypher").statement
+            except Exception:
+                cypher_stmt = str(target)
+            try:
+                gql_stmt = target.compile("iso_gql").statement
+            except Exception:
+                gql_stmt = cypher_stmt
+            try:
+                pgq_stmt = target.compile("sql_pgq", graph_name="graph_catalog").statement
+            except Exception:
+                pgq_stmt = cypher_stmt
+            res = await self.execute(target)
+            nodes, edges = res.to_graph()
+            default_view = kwargs.pop("default_view", "auto")
+            detected_default = (
+                default_view if default_view != "auto" else ("graph" if edges or nodes else "table")
+            )
+            return GraphViewer(
+                nodes=nodes,
+                edges=edges,
+                records=res.all(),
+                query_statement=cypher_stmt,
+                gql_statement=gql_stmt,
+                pgq_statement=pgq_stmt,
+                default_view=detected_default,
+                **kwargs,
+            )
+        if isinstance(target, str):
+            res = await self.execute(target)
+            return res.show(**kwargs)
+        if hasattr(target, "to_dicts"):
+            return GraphViewer.from_polars(target, **kwargs)
+        return GraphViewer(nodes=[], edges=[], records=[], **kwargs)
 
     async def close(self) -> None:
         """Asynchronously closes open streams, the bridge and native pool, clearing the identity map."""

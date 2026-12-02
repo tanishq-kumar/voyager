@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -17,24 +18,24 @@ from voyager_ogm import (
 
 @node(labels=["Person"])
 class Person(Node):
-    name: str = Field(primary_key=True)
-    age: int = Field(default=0)
+    name: Mapped[str] = Field(primary_key=True)
+    age: Mapped[int] = Field(default=0)
 
 
 @node(labels=["Movie"])
 class Movie(Node):
-    title: str = Field(primary_key=True)
-    released: int = Field(default=0)
+    title: Mapped[str] = Field(primary_key=True)
+    released: Mapped[int] = Field(default=0)
 
 
 @node(labels=["Company"])
 class Company(Node):
-    company_id: str = Field(primary_key=True)
-    name: str = Field(default="")
+    company_id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field(default="")
 
 
 class ActedIn(Relationship, type_name="ACTED_IN"):
-    role: str = Field(default="")
+    role: Mapped[str] = Field(default="")
 
 
 @pytest.fixture(autouse=True)
@@ -56,9 +57,9 @@ def setup_models() -> None:
 
 def test_query_validate_conforming() -> None:
     """Verifies that a query correctly conforming to the schema passes validation."""
-    p = Person("p", name="Keanu Reeves")
-    m = Movie("m")
-    act = ActedIn("a", role="Neo")
+    p = Person.alias("p")
+    m = Movie.alias("m")
+    act = ActedIn.alias("a")
 
     q = Query.match(p).to(act).node(m).where(m.released == 1999).return_(p.name, m.title)
 
@@ -85,8 +86,8 @@ def test_query_validate_unknown_node_label() -> None:
 
 def test_query_validate_unknown_relationship_type() -> None:
     """Verifies that an unknown relationship type triggers an error with a fuzzy suggestion."""
-    p = Person("p")
-    m = Movie("m")
+    p = Person.alias("p")
+    m = Movie.alias("m")
     q = Query.match(p).to(edge_type="ACTED_ON").node(m).return_(p.name)
 
     report = q.validate()
@@ -103,9 +104,9 @@ def test_query_validate_unknown_relationship_type() -> None:
 
 def test_query_validate_incompatible_endpoints() -> None:
     """Verifies that connecting incompatible endpoints triggers an error."""
-    c = Company("c")
-    m = Movie("m")
-    act = ActedIn("a")
+    c = Company.alias("c")
+    m = Movie.alias("m")
+    act = ActedIn.alias("a")
     q = Query.match(c).to(act).node(m).return_(c.name)
 
     report = q.validate()
@@ -117,7 +118,7 @@ def test_query_validate_incompatible_endpoints() -> None:
 
 def test_query_validate_property_type_mismatch() -> None:
     """Verifies that filtering with an incompatible property type triggers an error."""
-    p = Person("p")
+    p = Person.alias("p")
     # Person.age is an integer, but filtered with a string
     q = Query.match(p).where(p.age == "twenty").return_(p.name)
 
@@ -148,9 +149,9 @@ def test_isolated_custom_registry() -> None:
     """Verifies that queries can be validated against an isolated SchemaRegistry."""
     custom_reg = SchemaRegistry()
     # No schemas registered in custom_reg
-    p = Person("p")
-    m = Movie("m")
-    act = ActedIn("a")
+    p = Person.alias("p")
+    m = Movie.alias("m")
+    act = ActedIn.alias("a")
     q = Query.match(p).to(act).node(m).return_(p.name)
 
     # With empty registry, everything is valid because no rules are registered

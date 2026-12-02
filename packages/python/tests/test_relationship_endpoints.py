@@ -4,16 +4,16 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from voyager_ogm import Field, Node, Relationship, relationship
+from voyager_ogm import Field, Mapped, Node, Relationship, relationship
 from voyager_ogm._voyager_rs import NativeSchemaRegistry
 
 
 class EpPerson(Node):
-    name: str = Field()
+    name: Mapped[str] = Field()
 
 
 class EpCompany(Node):
-    name: str = Field()
+    name: Mapped[str] = Field()
 
 
 def _registry_entry(model: Any) -> dict[str, Any]:
@@ -28,7 +28,7 @@ def test_class_keywords_declare_endpoints_and_direction() -> None:
     class EpWorksAt(
         Relationship, source_node=EpPerson, target_node=EpCompany, direction="incoming"
     ):
-        since: int = Field()
+        since: Mapped[int] = Field()
 
     assert EpWorksAt.__source_labels__ == ["EpPerson"]
     assert EpWorksAt.__target_labels__ == ["EpCompany"]
@@ -37,7 +37,7 @@ def test_class_keywords_declare_endpoints_and_direction() -> None:
 
 def test_label_keywords_declare_endpoints() -> None:
     class EpOwns(Relationship, source_labels=["EpPerson"], to_labels=["EpCompany"]):
-        share: float = Field()
+        share: Mapped[float] = Field()
 
     assert EpOwns.__source_labels__ == ["EpPerson"]
     assert EpOwns.__target_labels__ == ["EpCompany"]
@@ -49,7 +49,7 @@ def test_class_body_declarations_are_kept() -> None:
         __source_labels__ = ["EpPerson"]
         __target_labels__ = ["EpPerson"]
         __direction__ = "undirected"
-        level: int = Field()
+        level: Mapped[int] = Field()
 
     assert EpManages.__source_labels__ == ["EpPerson"]
     assert EpManages.__target_labels__ == ["EpPerson"]
@@ -61,7 +61,7 @@ def test_decorator_endpoints_and_direction() -> None:
         type_name="EP_KNOWS", source_node=EpPerson, target_node=EpPerson, direction="incoming"
     )
     class EpKnows(Relationship):
-        since: int = Field()
+        since: Mapped[int] = Field()
 
     assert EpKnows.__type__ == "EP_KNOWS"
     assert EpKnows.__source_labels__ == ["EpPerson"]

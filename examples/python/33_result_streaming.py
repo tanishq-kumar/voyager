@@ -68,6 +68,7 @@ import pyarrow.parquet as pq
 from voyager_ogm import (
     AsyncSession,
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -117,16 +118,16 @@ AMOUNT_SQL = "SELECT amount FROM purchased"
 class Customer(Node):
     """A shop customer."""
 
-    id: int = Field(primary_key=True)
-    name: str = Field()
+    id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
 
 
 @node(label="Product")
 class Product(Node):
     """Something the shop sells."""
 
-    id: int = Field(primary_key=True)
-    name: str = Field()
+    id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
 
 
 @relationship(type_name="PURCHASED", source_node=Customer, target_node=Product)
@@ -137,16 +138,16 @@ class Purchased(Relationship):
     (`AT TIME ZONE`), which would need quoting in every SQL target.
     """
 
-    amount: float = Field()
-    purchased_at: int = Field()
+    amount: Mapped[float] = Field()
+    purchased_at: Mapped[int] = Field()
 
 
 # Step 2: Build the queries once; every engine and every section reuses them.
 def purchases_query(min_customer_id: int | None = None) -> Query:
     """Builds the (Customer)-[:PURCHASED]->(Product) scan used by every section."""
-    customer = Customer(alias="c")
-    product = Product(alias="p")
-    purchase = Purchased(alias="e")
+    customer = Customer.alias("c")
+    product = Product.alias("p")
+    purchase = Purchased.alias("e")
     query = Query.match(customer).to(purchase).node(product)
     if min_customer_id is not None:
         query = query.where(customer.id >= min_customer_id)
@@ -162,9 +163,9 @@ def purchases_query(min_customer_id: int | None = None) -> Query:
 
 def revenue_query() -> Query:
     """Builds the per-product revenue aggregate the running total reproduces."""
-    customer = Customer(alias="c")
-    product = Product(alias="p")
-    purchase = Purchased(alias="e")
+    customer = Customer.alias("c")
+    product = Product.alias("p")
+    purchase = Purchased.alias("e")
     # `purchase.amount.sum()` is an AggregationExpr, so the SQL/PGQ emitter can
     # push the SUM into the `GRAPH_TABLE` query and add the required GROUP BY.
     return (
@@ -177,9 +178,9 @@ def revenue_query() -> Query:
 
 def amounts_query() -> Query:
     """Builds the minimal purchase projection the Polars section vectorizes."""
-    customer = Customer(alias="c")
-    product = Product(alias="p")
-    purchase = Purchased(alias="e")
+    customer = Customer.alias("c")
+    product = Product.alias("p")
+    purchase = Purchased.alias("e")
     return Query.match(customer).to(purchase).node(product).return_(amount=purchase.amount)
 
 
@@ -611,8 +612,8 @@ def _seed_live_shop(session: Session, base: int) -> None:
 
 def _delete_live_shop(session: Session, base: int) -> None:
     """Deletes only this run's customers and products, and their edges."""
-    customer = Customer(alias="c")
-    product = Product(alias="p")
+    customer = Customer.alias("c")
+    product = Product.alias("p")
     session.execute(
         Query.match(customer)
         .where(customer.id >= base, customer.id <= base + LIVE_CUSTOMERS)
@@ -630,7 +631,7 @@ def _stream_live_query(session: Session, query: Query, label: str) -> None:
     # Warm up first: opening the connection, authenticating and planning a cold
     # query can take far longer than the stream itself, and would otherwise show
     # up as "time to first batch".
-    warm_up = Customer(alias="w")
+    warm_up = Customer.alias("w")
     session.execute(Query.match(warm_up).return_(warm_up.id).limit(1))
     started = time.perf_counter()
     first_batch_at: float | None = None

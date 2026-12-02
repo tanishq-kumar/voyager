@@ -19,6 +19,7 @@ import pytest
 from conftest import get_test_host
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -46,7 +47,7 @@ except Exception:
 
 @node("Person")
 class Person(Node):
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
     age: int
     city: str
@@ -60,7 +61,7 @@ class Knows(Relationship):
 
 @node("Account")
 class Account(Node):
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     owner: str
     balance: float
 
@@ -206,7 +207,7 @@ def test_duckdb_financial_fraud_pattern_scenario():
 
 def test_multi_dialect_query_compilation_parity():
     """Verify AST compilation produces syntactically valid queries across all 3 dialects."""
-    p = Person()
+    p = Person.alias()
 
     # Query: MATCH (p:Person) WHERE p.age >= 21 AND p.city == 'London' RETURN p.name, p.age
     q = Query.match(p).where(p.age >= 21, p.city == "London").return_(p.name, p.age)

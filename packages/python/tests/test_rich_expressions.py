@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -30,24 +31,24 @@ from voyager_ogm.expressions import (
 
 class Person(Node):
     __label__ = "Person"
-    name: str = Field(index=True)
-    age: int = Field(default=0)
-    salary: float = Field(default=0.0)
-    city: str = Field(default="NYC")
-    skills: list[str] = Field(default_factory=list)
-    created_at: str = Field(default="2026-01-01")
+    name: Mapped[str] = Field(index=True)
+    age: Mapped[int] = Field(default=0)
+    salary: Mapped[float] = Field(default=0.0)
+    city: Mapped[str] = Field(default="NYC")
+    skills: Mapped[list[str]] = Field(default_factory=list)
+    created_at: Mapped[str] = Field(default="2026-01-01")
 
 
 class Movie(Node):
     __label__ = "Movie"
-    title: str = Field(index=True)
-    released: int = Field(default=2000)
-    rating: float = Field(default=5.0)
+    title: Mapped[str] = Field(index=True)
+    released: Mapped[int] = Field(default=2000)
+    rating: Mapped[float] = Field(default=5.0)
 
 
 class ActedIn(Relationship):
     __edge_type__ = "ACTED_IN"
-    role: str = Field(default="Actor")
+    role: Mapped[str] = Field(default="Actor")
 
 
 class Directed(Relationship):
@@ -60,7 +61,7 @@ def _clean_state() -> None:
 
 
 def test_arithmetic_operator_expressions() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     # Math expressions
     expr_add = p.age + 5
     expr_sub = p.age - 2
@@ -92,7 +93,7 @@ def test_arithmetic_operator_expressions() -> None:
 
 
 def test_boolean_and_bitwise_operators() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     cond_and = (p.age >= 18) & (p.city == "London")
     cond_or = (p.city == "NYC") | (p.city == "SF")
     cond_not = ~(p.age < 21)
@@ -115,7 +116,7 @@ def test_boolean_and_bitwise_operators() -> None:
 
 
 def test_null_checks_and_unary_expressions() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     null_check = p.city.is_null()
     not_null_check = p.skills.is_not_null()
 
@@ -130,7 +131,7 @@ def test_null_checks_and_unary_expressions() -> None:
 
 
 def test_string_and_scalar_functions() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     q = (
         Query.match(p)
         .where(fn.to_lower(p.name) == "alice")
@@ -152,7 +153,7 @@ def test_string_and_scalar_functions() -> None:
 
 
 def test_temporal_functions() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     q = Query.match(p).return_(
         fn.datetime().as_("now"),
         fn.date_trunc("day", p.created_at).as_("trunc_created"),
@@ -167,7 +168,7 @@ def test_temporal_functions() -> None:
 
 
 def test_case_when_conditional_expression() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     tier_expr = case().when(p.age < 18, "Youth").when(p.age < 65, "Adult").else_("Senior")
     assert isinstance(tier_expr, CaseExpr)
 
@@ -185,7 +186,7 @@ def test_case_when_conditional_expression() -> None:
 
 
 def test_list_comprehension() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     x = ident("x")
     comp = list_comprehension(
         var="x",
@@ -202,8 +203,8 @@ def test_list_comprehension() -> None:
 
 
 def test_pattern_comprehension() -> None:
-    p = Person("p")
-    m = Movie("m")
+    p = Person.alias("p")
+    m = Movie.alias("m")
     comp = pattern_comprehension(
         path=Query.match(p).to(ActedIn).node(m),
         proj=m.title,
@@ -218,8 +219,8 @@ def test_pattern_comprehension() -> None:
 
 
 def test_existential_and_count_subqueries() -> None:
-    p = Person("p")
-    m = Movie("m")
+    p = Person.alias("p")
+    m = Movie.alias("m")
 
     # Existential subquery
     q_exists = (
@@ -242,9 +243,9 @@ def test_existential_and_count_subqueries() -> None:
 
 
 def test_branching_graph_topologies_multi_pattern() -> None:
-    p = Person("p")
-    m = Movie("m")
-    d = Person("d")
+    p = Person.alias("p")
+    m = Movie.alias("m")
+    d = Person.alias("d")
 
     # MATCH (p:Person)-[:ACTED_IN]->(m:Movie), (d:Person)-[:DIRECTED]->(m)
     q = (
@@ -267,7 +268,7 @@ def test_branching_graph_topologies_multi_pattern() -> None:
 
 
 def test_multi_dialect_rich_expressions() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     q = (
         Query.match(p)
         .where((p.age >= 21) & (p.salary > 50000))
@@ -292,7 +293,7 @@ def test_multi_dialect_rich_expressions() -> None:
 
 
 def test_scalar_mathematical_functions() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     q = Query.match(p).return_(
         fn.abs_(p.salary).as_("abs_val"),
         fn.ceil(p.salary).as_("ceil_val"),
@@ -325,7 +326,7 @@ def test_scalar_mathematical_functions() -> None:
 
 
 def test_extended_string_functions() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     q = Query.match(p).return_(
         fn.substring(p.name, 0, 3).as_("sub_name"),
         fn.left(p.name, 2).as_("left_name"),
@@ -348,7 +349,7 @@ def test_extended_string_functions() -> None:
 
 
 def test_list_and_reflection_functions() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     q = Query.match(p).return_(
         fn.last(p.skills).as_("last_skill"),
         fn.range_(1, 10, 2).as_("num_range"),
@@ -375,9 +376,9 @@ def test_list_and_reflection_functions() -> None:
 
 
 def test_graph_and_path_functions() -> None:
-    p = Person("p")
-    m = Movie("m")
-    rel = ActedIn(alias="r")
+    p = Person.alias("p")
+    m = Movie.alias("m")
+    rel = ActedIn.alias("r")
     p_path = ident("p_path")
 
     q = (
@@ -405,7 +406,7 @@ def test_graph_and_path_functions() -> None:
 
 
 def test_dynamic_custom_function_dispatch() -> None:
-    p = Person("p")
+    p = Person.alias("p")
     # 1. Explicit fn.call("custom_func", *args)
     q1 = Query.match(p).return_(
         fn.call("apoc.text.clean", p.name).as_("clean_name"),

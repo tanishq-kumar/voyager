@@ -984,6 +984,7 @@ fn with_literals<'a>(_: &'a str) -> ConformanceDiagnostic {
             SchemaRegistry,
             Session,
             extract_topology_from_query,
+            validate_graph_name,
             validate_query,
         )
         from voyager_ogm.query import CompiledQuery, ConformanceReport
@@ -1148,8 +1149,8 @@ fn with_literals<'a>(_: &'a str) -> ConformanceDiagnostic {
             class Knows(Relationship):
                 since: int = 0
 
-            p = Person("p", name="Ada", age=36)
-            f = Person("f", name="Bob", age=40)
+            p = Person.alias("p")
+            f = Person.alias("f")
             query = Query.match(p).where(p.age > 0).return_(p.name)
             q = Query.match(p)
             isolated_reg = SchemaRegistry()
@@ -1178,6 +1179,7 @@ fn with_literals<'a>(_: &'a str) -> ConformanceDiagnostic {
                 "q": q,
                 "session": sess,
                 "uri": "duckdb://:memory:",
+                "validate_graph_name": validate_graph_name,
                 "registry": isolated_reg,
             }
             try:
@@ -2061,7 +2063,7 @@ class TestDriverErrorContextWrapping:
         class _PersonCompile(Node):
             name: str
 
-        p = _PersonCompile(alias="p")
+        p = _PersonCompile.alias("p")
         with pytest.raises(VoyagerError) as exc_info:
             Query().match(p).let_("x", 1).return_(p.name).compile("duck_pgq")
         err = exc_info.value
@@ -2138,22 +2140,35 @@ class TestDriverErrorContextWrapping:
         assert "secret_pw" not in str(inj_exc.value)
         assert "secret_pw" not in str(inj_exc.value.__cause__)
 
-        # Voyager input validation stays uncoded plain ValueError (not VoyagerError)
-        with pytest.raises(ValueError, match="Invalid graph name") as gn_exc:
+        # Voyager input validation raises coded VoyagerInputValueError (subclasses VoyagerError and ValueError)
+        from voyager_ogm import VoyagerInputValueError
+
+        with pytest.raises(VoyagerInputValueError, match="Invalid graph name") as gn_exc:
             Session("bolt://127.0.0.1:7687", backend="bridge", graph_name="bad-name!")
-        assert not isinstance(gn_exc.value, VoyagerError)
+        assert isinstance(gn_exc.value, VoyagerError)
+        assert isinstance(gn_exc.value, ValueError)
+        assert gn_exc.value.code == "INVALID_INPUT"
+        assert gn_exc.value.cause_kind == "user"
 
-        with pytest.raises(ValueError, match="Invalid graph name") as direct_gn_exc:
+        with pytest.raises(VoyagerInputValueError, match="Invalid graph name") as direct_gn_exc:
             validate_graph_name("bad-name!")
-        assert not isinstance(direct_gn_exc.value, VoyagerError)
+        assert isinstance(direct_gn_exc.value, VoyagerError)
+        assert direct_gn_exc.value.code == "INVALID_INPUT"
+        assert direct_gn_exc.value.cause_kind == "user"
 
-        with pytest.raises(ValueError, match="No bridge available for URI") as scheme_exc:
+        with pytest.raises(
+            VoyagerInputValueError, match="No bridge available for URI"
+        ) as scheme_exc:
             Session("mysql://u:secret_pw@127.0.0.1:3306/db", backend="bridge")
-        assert not isinstance(scheme_exc.value, VoyagerError)
+        assert isinstance(scheme_exc.value, VoyagerError)
+        assert scheme_exc.value.code == "INVALID_INPUT"
+        assert scheme_exc.value.cause_kind == "user"
 
-        with pytest.raises(ValueError, match="Invalid connection URI") as no_scheme_exc:
+        with pytest.raises(VoyagerInputValueError, match="Invalid connection URI") as no_scheme_exc:
             Session("not-a-uri", backend="bridge")
-        assert not isinstance(no_scheme_exc.value, VoyagerError)
+        assert isinstance(no_scheme_exc.value, VoyagerError)
+        assert no_scheme_exc.value.code == "INVALID_INPUT"
+        assert no_scheme_exc.value.cause_kind == "user"
 
     def test_session_auto_fallback_wraps_driver_error_and_omits_traceback_at_warning(
         self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
@@ -3385,7 +3400,7 @@ class TestDriverErrorContextWrapping:
         class _TopoQ(Node):
             age: int
 
-        bad_query = Query().match(_TopoP(alias="p")).return_(_TopoQ(alias="q").age)
+        bad_query = Query().match(_TopoP.alias("p")).return_(_TopoQ.alias("q").age)
         for fn in (bad_query.extract_topology, bad_query.validate):
             with pytest.raises(VoyagerError) as exc_info:
                 fn()

@@ -18,13 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from conftest import is_port_open as _check_port  # noqa: E402
-from voyager_ogm import (  # noqa: E402
+from voyager_ogm import (
     Field,
     Node,
     Query,
@@ -33,6 +27,12 @@ from voyager_ogm import (  # noqa: E402
     relationship,
     reset_alias_counters,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from conftest import is_port_open as _check_port  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Domain Models
@@ -113,7 +113,7 @@ def test_gql_match_and_where_predicates(
     expected_params: dict[str, Any],
 ):
     """ISO GQL: MATCH (p:Person) WHERE <predicates> RETURN p.name."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     preds = pred_builder(p)
     q = Query.match(p).where(*preds).return_(p.name).order_by(p.name)
 
@@ -153,8 +153,8 @@ def test_gql_quantified_paths_and_directions(
     expected_gql_statement: str,
 ):
     """ISO GQL: Quantified path syntax {min, max} and direction emission."""
-    a = Person(alias="a")
-    b = Person(alias="b")
+    a = Person.alias("a")
+    b = Person.alias("b")
 
     q = Query.match(a)
     if min_h == 1 and max_h == 1:
@@ -183,8 +183,8 @@ def test_gql_quantified_paths_and_directions(
 )
 def test_gql_quantified_edge_directions(direction: str, expected_fragment: str):
     """Each quantified edge keeps its own direction, never wrapping the whole path."""
-    a = Person(alias="a")
-    b = Person(alias="b")
+    a = Person.alias("a")
+    b = Person.alias("b")
 
     q = Query.match(a)
     if direction == "to":
@@ -202,8 +202,8 @@ def test_gql_quantified_edge_directions(direction: str, expected_fragment: str):
 
 
 def test_gql_quantified_edge_with_path_variable():
-    a = Person(alias="a")
-    b = Person(alias="b")
+    a = Person.alias("a")
+    b = Person.alias("b")
     q = Query.match().path_variable("p").node(a).to(Knows, "r").hops(1, 3).node(b).return_("p")
 
     compiled = q.compile(dialect="iso_gql")
@@ -239,7 +239,7 @@ def test_gql_pagination_and_projections(
     expected_fragment: str,
 ):
     """ISO GQL: RETURN [DISTINCT] ... [OFFSET n] [LIMIT m]."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     target_field = p.city if distinct else p.name
     sort_field = p.city if distinct else p.age
 
@@ -260,7 +260,7 @@ def test_gql_pagination_and_projections(
 
 def test_gql_aggregations_and_grouping():
     """ISO GQL: RETURN p.city AS city, count(p) AS count ORDER BY city ASC."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p).return_(city=p.city, count=p.count()).order_by(p.city)
     compiled = q.compile(dialect="iso_gql")
     assert "RETURN p.city AS city, COUNT(p) AS count ORDER BY p.city ASC" in compiled.statement
@@ -275,35 +275,39 @@ def test_gql_aggregations_and_grouping():
     ("mutation_fn", "expected_gql_statement", "expected_params"),
     [
         (
-            lambda: Query.create(Person(alias="p")),
+            lambda: Query.create(Person.alias("p")),
             "INSERT (p:Person)",
             {},
         ),
         (
-            lambda: Query.create(Person(alias="a")).to(Knows(alias="r")).node(Person(alias="b")),
+            lambda: Query.create(Person.alias("a")).to(Knows.alias("r")).node(Person.alias("b")),
             "INSERT (a:Person)-[r:KNOWS]->(b:Person)",
             {},
         ),
         (
             lambda: (
-                Query.match(Person(alias="p"))
-                .where(Person("p").name == "Dan")
-                .set(Person("p").age == 45, Person("p").city == "Oxford")
+                Query.match(Person.alias("p"))
+                .where(Person.alias("p").name == "Dan")
+                .set(Person.alias("p").age == 45, Person.alias("p").city == "Oxford")
             ),
             "MATCH (p:Person) WHERE p.name = $p0 SET p.age = $p1, p.city = $p2",
             {"p0": "Dan", "p1": 45, "p2": "Oxford"},
         ),
         (
             lambda: (
-                Query.match(Person(alias="p"))
-                .where(Person("p").name == "Dan")
-                .remove(Person("p").city)
+                Query.match(Person.alias("p"))
+                .where(Person.alias("p").name == "Dan")
+                .remove(Person.alias("p").city)
             ),
             "MATCH (p:Person) WHERE p.name = $p0 REMOVE p.city",
             {"p0": "Dan"},
         ),
         (
-            lambda: Query.match(Person(alias="p")).where(Person("p").age < 18).delete(Person("p")),
+            lambda: (
+                Query.match(Person.alias("p"))
+                .where(Person.alias("p").age < 18)
+                .delete(Person.alias("p"))
+            ),
             "MATCH (p:Person) WHERE p.age < $p0 DELETE p",
             {"p0": 18},
         ),
@@ -331,9 +335,9 @@ def test_gql_dml_mutations(
 def test_gql_accepts_identical_merge_sets():
     """UPSERT ... SET is equivalent when ON CREATE and ON MATCH assign the same values."""
     q = (
-        Query.merge(Person(alias="p"))
-        .on_create_set(Person("p").name == "Ada")
-        .on_match_set(Person("p").name == "Ada")
+        Query.merge(Person.alias("p"))
+        .on_create_set(Person.alias("p").name == "Ada")
+        .on_match_set(Person.alias("p").name == "Ada")
     )
     compiled = q.compile(dialect="iso_gql")
     assert compiled.statement == "UPSERT (p:Person) SET p.name = $p0"
@@ -343,31 +347,35 @@ def test_gql_accepts_identical_merge_sets():
 def test_gql_rejects_distinct_merge_sets():
     """ISO GQL UPSERT has no ON CREATE / ON MATCH distinction, so distinct lists fail loudly."""
     q = (
-        Query.merge(Person(alias="p"))
-        .on_create_set(Person("p").name == "Eva")
-        .on_match_set(Person("p").age == 30)
+        Query.merge(Person.alias("p"))
+        .on_create_set(Person.alias("p").name == "Eva")
+        .on_match_set(Person.alias("p").age == 30)
     )
     with pytest.raises(ValueError, match="ON CREATE SET / ON MATCH SET"):
         q.compile(dialect="iso_gql")
 
 
 def test_gql_rejects_detach_delete():
-    q = Query.match(Person(alias="p")).where(Person("p").age < 18).detach_delete(Person("p"))
+    q = (
+        Query.match(Person.alias("p"))
+        .where(Person.alias("p").age < 18)
+        .detach_delete(Person.alias("p"))
+    )
     with pytest.raises(ValueError, match="DETACH DELETE"):
         q.compile(dialect="iso_gql")
 
 
 def test_gql_rejects_load_csv():
-    q = Query.load_csv("file:///data.csv", with_headers=True, alias="row").match(Person(alias="p"))
+    q = Query.load_csv("file:///data.csv", with_headers=True, alias="row").match(Person.alias("p"))
     with pytest.raises(ValueError, match="LOAD CSV"):
         q.compile(dialect="iso_gql")
 
 
 def test_gql_rejects_regex_operator():
     q = (
-        Query.match(Person(alias="p"))
-        .where(Person("p").name.regex("^A.*"))
-        .return_(Person("p").name)
+        Query.match(Person.alias("p"))
+        .where(Person.alias("p").name.regex("^A.*"))
+        .return_(Person.alias("p").name)
     )
     with pytest.raises(ValueError, match="regular expression match operator"):
         q.compile(dialect="iso_gql")
@@ -380,7 +388,7 @@ def test_gql_rejects_regex_operator():
 
 def test_gql_unwind_and_procedures():
     """ISO GQL: UNWIND $batch AS row INSERT (p:Person) and CALL proc YIELD."""
-    q_unwind = Query.unwind("batch", "row").create(Person(alias="p"))
+    q_unwind = Query.unwind("batch", "row").create(Person.alias("p"))
     comp_unwind = q_unwind.compile(dialect="iso_gql")
     assert comp_unwind.statement == "UNWIND $batch AS row INSERT (p:Person)"
 
@@ -391,8 +399,8 @@ def test_gql_unwind_and_procedures():
 
 def test_gql_optional_match_outer_join():
     """ISO GQL: OPTIONAL MATCH outer join traversal."""
-    a = Person(alias="a")
-    c = Company(alias="c")
+    a = Person.alias("a")
+    c = Company.alias("c")
     q = (
         Query.match(a)
         .optional_match(a)
@@ -411,7 +419,7 @@ def test_gql_standard_functions_and_concatenation():
     """ISO GQL: Standard functions (upper, lower, char_length, cardinality) and || concatenation."""
     from voyager_ogm import fn
 
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p).return_(
         lower_name=fn.to_lower(p.name),
         upper_name=fn.to_upper(p.name),
@@ -434,8 +442,8 @@ def test_gql_standard_functions_and_concatenation():
 
 def test_gql_path_search_modes():
     """ISO GQL: Traversal search modes (TRAIL, SIMPLE, ACYCLIC, WALK) and Cypher compatibility."""
-    p = Person(alias="a")
-    f = Person(alias="b")
+    p = Person.alias("a")
+    f = Person.alias("b")
 
     # TRAIL with path variable
     q_trail = Query.match(p).trail("path").to("KNOWS").node(f).return_("path")
@@ -602,7 +610,7 @@ def test_gql_label_expressions():
 
 def test_gql_linear_statements_and_pagination():
     """ISO GQL: Linear LET and FILTER clauses, and OFFSET pagination."""
-    p = Person(alias="p")
+    p = Person.alias("p")
 
     # LET and linear_filter
     q = (
@@ -680,7 +688,7 @@ def test_gql_string_concatenation_and_helpers():
     """ISO GQL: Nested string additions emit || in GQL and +, helper methods on expressions."""
     from voyager_ogm import fn
 
-    p = Person(alias="p")
+    p = Person.alias("p")
 
     # Nested addition p.name + " lives in " + p.city
     q_str = Query.match(p).return_(
@@ -927,8 +935,8 @@ def test_opengql_tier3_live_falkordb_execution():
 
 @pytest.mark.parametrize("dialect", ["cypher", "iso_gql"])
 def test_hop_bounds_reject_max_below_min(dialect: str):
-    a = Person(alias="a")
-    b = Person(alias="b")
+    a = Person.alias("a")
+    b = Person.alias("b")
     q = Query.match(a).to(Knows, "r").hops(3, 1).node(b).return_(b.name)
 
     with pytest.raises(ValueError, match=r"max_hops \(1\).*min_hops \(3\)"):

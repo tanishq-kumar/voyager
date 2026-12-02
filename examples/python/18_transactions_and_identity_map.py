@@ -26,15 +26,15 @@ from __future__ import annotations
 import os
 import socket
 
-from voyager_ogm import Field, MockBridge, Node, Session, node
+from voyager_ogm import Field, Mapped, MockBridge, Node, Session, node
 
 
 @node(label="Customer")
 class Customer(Node):
-    id: str = Field(primary_key=True)
-    name: str = Field()
-    balance: float = Field(default=0.0)
-    tier: str = Field(default="Standard")
+    id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    balance: Mapped[float] = Field(default=0.0)
+    tier: Mapped[str] = Field(default="Standard")
 
 
 def _port_open(host: str, port: int, timeout: float = 2.0) -> bool:

@@ -71,7 +71,7 @@ def _seed_tables(con: Any) -> None:
 
 
 def _person_query() -> Query:
-    person = StreamPerson(alias="p")
+    person = StreamPerson.alias("p")
     return Query.match(person).return_(name=person.name).order_by(person.name)
 
 

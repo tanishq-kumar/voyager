@@ -26,6 +26,7 @@ from voyager_ogm import (
     Field,
     HybridQuery,
     HybridSession,
+    Mapped,
     MockBridge,
     Node,
     PropertyGraph,
@@ -76,13 +77,13 @@ class SQLFollows(Base):
 
 @node(label="GraphUser")
 class GraphUser(Node):
-    user_id: int = Field(primary_key=True)
-    username: str = Field()
+    user_id: Mapped[int] = Field(primary_key=True)
+    username: Mapped[str] = Field()
 
 
 @relationship(type_name="FOLLOWS")
 class FollowsRel(Relationship):
-    since: int = Field()
+    since: Mapped[int] = Field()
 
 
 def main() -> None:
@@ -127,9 +128,9 @@ def main() -> None:
     # Pillar 2: First-Class `graph_table()` FromClause Compilation
     # -----------------------------------------------------------------------
     print("[Pillar 2] First-Class graph_table() FromClause (SQL:2023 / DuckPGQ):")
-    u = GraphUser(alias="u")
-    f = FollowsRel(alias="f")
-    friend = GraphUser(alias="friend")
+    u = GraphUser.alias("u")
+    f = FollowsRel.alias("f")
+    friend = GraphUser.alias("friend")
 
     gt = graph_table(
         graph=pg,
