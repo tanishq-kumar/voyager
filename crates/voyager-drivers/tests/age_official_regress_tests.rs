@@ -4,7 +4,7 @@
 //! over voyager-drivers's native PostgreSQL wire protocol connection.
 
 use voyager_drivers::ParsedUri;
-use voyager_drivers::postgres::{AgeValue, PostgresConnection, parse_agtype};
+use voyager_drivers::postgres::PostgresConnection;
 
 const AGE_URI: &str = "age://postgres:voyagerpass123@127.0.0.1:5455/voyager_graph";
 
@@ -77,8 +77,8 @@ async fn test_official_age_regress_create_and_data_types() {
         .as_any()
         .downcast_ref::<arrow_array::StringArray>()
         .unwrap();
-    assert_eq!(name_col.value(0), "\"Alice\"");
-    assert_eq!(name_col.value(1), "\"Bob\"");
+    assert_eq!(name_col.value(0), "Alice");
+    assert_eq!(name_col.value(1), "Bob");
 
     let age_col = batch
         .column(1)
@@ -158,8 +158,8 @@ async fn test_official_age_regress_match_and_operators() {
         .as_any()
         .downcast_ref::<arrow_array::StringArray>()
         .unwrap();
-    assert_eq!(name_col.value(0), "\"Charlie\"");
-    assert_eq!(name_col.value(1), "\"Eve\"");
+    assert_eq!(name_col.value(0), "Charlie");
+    assert_eq!(name_col.value(1), "Eve");
 
     // Test Aggregation: COUNT, MIN, MAX
     let agg_sql = format!(
@@ -346,24 +346,32 @@ async fn test_official_age_regress_vle_and_paths() {
     assert_eq!(val_col.value(1), 3);
     assert_eq!(val_col.value(2), 4);
 
-    // Verify parsed 3-hop path structure
+    // Verify canonical JSON 3-hop path structure and Arrow field metadata
+    let path_schema = batch.schema();
+    let path_meta = path_schema.field(1).metadata();
+    assert_eq!(
+        path_meta.get("voyager.encoding").map(String::as_str),
+        Some("json")
+    );
+    assert_eq!(
+        path_meta.get("voyager.kind").map(String::as_str),
+        Some("path")
+    );
+
     let path_str_col = batch
         .column(1)
         .as_any()
         .downcast_ref::<arrow_array::StringArray>()
         .unwrap();
-    let hop3_path_raw = path_str_col.value(2);
-    let hop3_path = parse_agtype(hop3_path_raw).unwrap();
-
-    if let AgeValue::Path(path) = hop3_path {
-        assert_eq!(path.vertices.len(), 4); // n1, n2, n3, n4
-        assert_eq!(path.edges.len(), 3); // 3 step edges
-        let bolt_path = path.to_bolt_path();
-        assert_eq!(bolt_path.nodes.len(), 4);
-        assert_eq!(bolt_path.relationships.len(), 3);
-    } else {
-        panic!("Expected AgeValue::Path for 3-hop path");
-    }
+    let hop3_path: serde_json::Value = serde_json::from_str(path_str_col.value(2)).unwrap();
+    assert_eq!(hop3_path["kind"], "path");
+    let nodes = hop3_path["nodes"].as_array().unwrap();
+    let relationships = hop3_path["relationships"].as_array().unwrap();
+    assert_eq!(nodes.len(), 4); // n1, n2, n3, n4
+    assert_eq!(relationships.len(), 3); // 3 step edges
+    assert_eq!(nodes[0]["properties"]["val"], 1);
+    assert_eq!(nodes[3]["properties"]["val"], 4);
+    assert_eq!(relationships[0]["type"], "STEP");
 
     // Clean up
     let _ = conn

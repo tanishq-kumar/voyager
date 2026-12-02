@@ -309,7 +309,7 @@ async fn test_live_postgres19_sql_pgq_graph_table_and_arrow() {
     assert!(
         compiled
             .statement
-            .contains("ORDER BY source ASC NULLS LAST")
+            .contains("ORDER BY \"source\" ASC NULLS LAST")
     );
 
     let res = conn.execute_simple(&compiled.statement).await.unwrap();
@@ -349,11 +349,11 @@ async fn test_live_postgres19_sql_pgq_graph_table_and_arrow() {
     let mut pgq_agg = SqlPgqEmitter::new("net_pgq_graph");
     let compiled_agg = pgq_agg.visit_query(&agg_arena, agg_root).unwrap();
 
-    assert!(compiled_agg.statement.contains("GROUP BY city"));
+    assert!(compiled_agg.statement.contains("GROUP BY \"city\""));
     assert!(
         compiled_agg
             .statement
-            .contains("ORDER BY city ASC NULLS LAST")
+            .contains("ORDER BY \"city\" ASC NULLS LAST")
     );
 
     let agg_res = conn.execute_simple(&compiled_agg.statement).await.unwrap();
