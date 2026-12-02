@@ -89,7 +89,7 @@ async fn test_live_age_graph_lifecycle_and_cypher() {
         create_edge_res
     );
 
-    // 4. Query Vertices and Parse agtype
+    // 4. Query Vertices and verify Arrow canonical JSON + field metadata
     let query_vertices_sql = format!(
         "SELECT * FROM cypher('{}', $$ MATCH (p:Person) RETURN p ORDER BY p.name $$) as (p agtype);",
         graph_name
@@ -99,32 +99,42 @@ async fn test_live_age_graph_lifecycle_and_cypher() {
     assert_eq!(query_res.row_count(), 2);
 
     let batch = &query_res.batches[0];
+    let schema = batch.schema();
+    let p_meta = schema.field(0).metadata();
+    assert_eq!(
+        p_meta.get("voyager.encoding").map(String::as_str),
+        Some("json")
+    );
+    assert_eq!(p_meta.get("voyager.kind").map(String::as_str), Some("node"));
+
     let string_array = batch
         .column(0)
         .as_any()
         .downcast_ref::<arrow_array::StringArray>()
         .unwrap();
 
-    let p1_raw = string_array.value(0);
-    let p2_raw = string_array.value(1);
+    let p1_json: serde_json::Value = serde_json::from_str(string_array.value(0)).unwrap();
+    assert_eq!(p1_json["kind"], "node");
+    assert_eq!(p1_json["labels"], serde_json::json!(["Person"]));
+    assert_eq!(p1_json["properties"]["name"], "Alice");
+    assert_eq!(p1_json["properties"]["age"], 30);
 
-    let p1_val = parse_agtype(p1_raw).unwrap();
-    let p2_val = parse_agtype(p2_raw).unwrap();
+    let p2_json: serde_json::Value = serde_json::from_str(string_array.value(1)).unwrap();
+    assert_eq!(p2_json["kind"], "node");
+    assert_eq!(p2_json["labels"], serde_json::json!(["Person"]));
+    assert_eq!(p2_json["properties"]["name"], "Bob");
+    assert_eq!(p2_json["properties"]["age"], 35);
 
-    if let AgeValue::Vertex(v1) = p1_val {
-        assert_eq!(v1.label, "Person");
-        assert_eq!(v1.properties.get("name").unwrap(), "Alice");
-        assert_eq!(v1.properties.get("age").unwrap(), 30);
-    } else {
-        panic!("Expected AgeValue::Vertex for p1");
-    }
-
-    if let AgeValue::Vertex(v2) = p2_val {
-        assert_eq!(v2.label, "Person");
-        assert_eq!(v2.properties.get("name").unwrap(), "Bob");
-        assert_eq!(v2.properties.get("age").unwrap(), 35);
-    } else {
-        panic!("Expected AgeValue::Vertex for p2");
+    // Keep direct coverage of parse_agtype on raw agtype entity text
+    let raw_vertex =
+        r#"{"id": 1, "label": "Person", "properties": {"name": "Alice", "age": 30}}::vertex"#;
+    match parse_agtype(raw_vertex).unwrap() {
+        AgeValue::Vertex(v) => {
+            assert_eq!(v.label, "Person");
+            assert_eq!(v.properties.get("name").unwrap(), "Alice");
+            assert_eq!(v.properties.get("age").unwrap(), 30);
+        }
+        other => panic!("Expected AgeValue::Vertex for raw agtype, got {other:?}"),
     }
 
     // 5. Query Scalar Projections (Arrow Column Types)
@@ -136,7 +146,7 @@ async fn test_live_age_graph_lifecycle_and_cypher() {
     assert_eq!(scalar_res.columns.len(), 3);
     assert_eq!(scalar_res.row_count(), 1);
 
-    // 6. Query Path
+    // 6. Query Path (canonical JSON + field metadata)
     let query_path_sql = format!(
         "SELECT * FROM cypher('{}', $$ MATCH p = (a:Person)-[:KNOWS]->(b:Person) RETURN p $$) as (p agtype);",
         graph_name
@@ -144,25 +154,37 @@ async fn test_live_age_graph_lifecycle_and_cypher() {
     let path_res = conn.execute_simple(&query_path_sql).await.unwrap();
     assert_eq!(path_res.row_count(), 1);
     let path_batch = &path_res.batches[0];
+    let path_schema = path_batch.schema();
+    let path_meta = path_schema.field(0).metadata();
+    assert_eq!(
+        path_meta.get("voyager.encoding").map(String::as_str),
+        Some("json")
+    );
+    assert_eq!(
+        path_meta.get("voyager.kind").map(String::as_str),
+        Some("path")
+    );
+
     let path_str_col = path_batch
         .column(0)
         .as_any()
         .downcast_ref::<arrow_array::StringArray>()
         .unwrap();
-    let path_raw = path_str_col.value(0);
-    let path_val = parse_agtype(path_raw).unwrap();
-
-    if let AgeValue::Path(path) = path_val {
-        assert_eq!(path.vertices.len(), 2);
-        assert_eq!(path.edges.len(), 1);
-        assert_eq!(path.edges[0].label, "KNOWS");
-
-        let bolt_path = path.to_bolt_path();
-        assert_eq!(bolt_path.nodes.len(), 2);
-        assert_eq!(bolt_path.relationships.len(), 1);
-    } else {
-        panic!("Expected AgeValue::Path");
-    }
+    let path_json: serde_json::Value = serde_json::from_str(path_str_col.value(0)).unwrap();
+    assert_eq!(path_json["kind"], "path");
+    let nodes = path_json["nodes"].as_array().unwrap();
+    let relationships = path_json["relationships"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(relationships.len(), 1);
+    assert_eq!(nodes[0]["labels"], serde_json::json!(["Person"]));
+    assert_eq!(nodes[0]["properties"]["name"], "Alice");
+    assert_eq!(nodes[1]["labels"], serde_json::json!(["Person"]));
+    assert_eq!(nodes[1]["properties"]["name"], "Bob");
+    assert_eq!(relationships[0]["kind"], "relationship");
+    assert_eq!(relationships[0]["type"], "KNOWS");
+    assert_eq!(relationships[0]["properties"]["since"], 2022);
+    assert_eq!(relationships[0]["start_id"], nodes[0]["id"]);
+    assert_eq!(relationships[0]["end_id"], nodes[1]["id"]);
 
     // 7. Teardown / Drop Graph
     let drop_res = conn
@@ -655,46 +677,72 @@ async fn test_live_age_stream_ttfb_1k_vs_100k() {
         .await
         .unwrap();
 
+    // Seed 100k vertices once upfront so the measured queries scan existing graph
+    // rows instead of evaluating `UNWIND range(1, 100000)` inside `cypher()`.
+    // In Apache AGE, `UNWIND range(1, 100000)` materializes the entire SRF result
+    // into a tuplestore before returning row 1 (~18-25ms server-side startup even
+    // with LIMIT 1), masking portal streaming; `MATCH (n:StreamItem)` lowers to
+    // a pipelined `Seq Scan`, so the driver's named-portal `Execute{max_rows}`
+    // delivers the first 1,000-row batch before reading the remaining 99,000.
+    client
+        .execute_rows(
+            &format!(
+                "SELECT * FROM cypher('{graph_name}', $$ UNWIND range(1, 100000) AS i CREATE (:StreamItem {{i: i}}) $$) as (v agtype);"
+            ),
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
+
     let q_1k = format!(
-        "SELECT * FROM cypher('{graph_name}', $$ UNWIND range(1, 1000) AS i RETURN i $$) as (i agtype);"
+        "SELECT * FROM cypher('{graph_name}', $$ MATCH (n:StreamItem) RETURN n.i LIMIT 1000 $$) as (i agtype);"
     );
     let t0_1k = Instant::now();
     let mut s_1k = client
         .stream(&q_1k, &HashMap::new(), StreamOptions::new(1_000))
         .await
         .unwrap();
+    assert!(s_1k.is_server_streaming());
     let first_1k = s_1k.next_chunk().await.unwrap().unwrap();
     let ttfb_1k = t0_1k.elapsed();
     assert_eq!(first_1k.num_rows(), 1_000);
     while s_1k.next_chunk().await.unwrap().is_some() {}
 
     let q_100k = format!(
-        "SELECT * FROM cypher('{graph_name}', $$ UNWIND range(1, 100000) AS i RETURN i $$) as (i agtype);"
+        "SELECT * FROM cypher('{graph_name}', $$ MATCH (n:StreamItem) RETURN n.i $$) as (i agtype);"
     );
     let t0_100k = Instant::now();
     let mut s_100k = client
         .stream(&q_100k, &HashMap::new(), StreamOptions::new(1_000))
         .await
         .unwrap();
+    assert!(s_100k.is_server_streaming());
     let first_100k = s_100k.next_chunk().await.unwrap().unwrap();
     let ttfb_100k = t0_100k.elapsed();
     assert_eq!(first_100k.num_rows(), 1_000);
+    let mut chunk_count = 1usize;
     let mut total_100k = first_100k.num_rows();
     while let Some(c) = s_100k.next_chunk().await.unwrap() {
+        assert_eq!(c.num_rows(), 1_000);
+        chunk_count += 1;
         total_100k += c.num_rows();
     }
     let ttlb_100k = t0_100k.elapsed();
+    let tail_100k = ttlb_100k.saturating_sub(ttfb_100k);
     assert_eq!(total_100k, 100_000);
+    assert_eq!(chunk_count, 100);
 
+    let ratio = ttfb_100k.as_secs_f64() / ttlb_100k.as_secs_f64();
     eprintln!(
-        "[age stream] ttfb_1k={:?}, ttfb_100k={:?}, ttlb_100k={:?}",
-        ttfb_1k, ttfb_100k, ttlb_100k
+        "[age stream] ttfb_1k={:?}, ttfb_100k={:?}, tail_100k={:?}, ttlb_100k={:?}, ratio={:.4}",
+        ttfb_1k, ttfb_100k, tail_100k, ttlb_100k, ratio
     );
     assert!(
         ttfb_100k.as_secs_f64() < ttlb_100k.as_secs_f64() * 0.25,
-        "100k AGE TTFB {:?} was not well below TTLB {:?}",
+        "100k AGE TTFB {:?} was not well below TTLB {:?} (ratio={:.4})",
         ttfb_100k,
-        ttlb_100k
+        ttlb_100k,
+        ratio
     );
 
     let _ = client
