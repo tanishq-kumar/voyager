@@ -7,7 +7,7 @@ and interactive selection events.
 from __future__ import annotations
 
 import polars as pl
-from voyager_ogm import GraphViewer
+from voyager_ogm import GraphViewer, Mapped
 
 
 class TestMarimoGraphViewer:
@@ -97,15 +97,15 @@ class TestMarimoGraphViewer:
 
         @node(label="Person")
         class Person(Node):
-            name: str = Field(primary_key=True)
+            name: Mapped[str] = Field(primary_key=True)
 
         @relationship(type_name="KNOWS")
         class Knows(Relationship):
             pass
 
-        p1 = Person(alias="p1")
-        k = Knows(alias="k")
-        p2 = Person(alias="p2")
+        p1 = Person.alias("p1")
+        k = Knows.alias("k")
+        p2 = Person.alias("p2")
 
         query = Query.match(p1).to(k).node(p2).return_(source="p1.name", target="p2.name")
 
@@ -217,15 +217,15 @@ class TestMarimoGraphViewer:
 
         @node(label="Customer")
         class Customer(Node):
-            cust_id: str = Field(primary_key=True)
+            cust_id: Mapped[str] = Field(primary_key=True)
 
         @node(label="Account")
         class Account(Node):
-            acc_num: str = Field(primary_key=True)
+            acc_num: Mapped[str] = Field(primary_key=True)
 
         @node(label="Merchant")
         class Merchant(Node):
-            merchant_id: str = Field(primary_key=True)
+            merchant_id: Mapped[str] = Field(primary_key=True)
 
         @relationship(type_name="OWNS")
         class Owns(Relationship):
@@ -233,19 +233,19 @@ class TestMarimoGraphViewer:
 
         @relationship(type_name="TRANSFERRED_TO")
         class TransferredTo(Relationship):
-            amount: float = Field(default=0.0)
+            amount: Mapped[float] = Field(default=0.0)
 
         @relationship(type_name="PAID")
         class Paid(Relationship):
             pass
 
-        c = Customer(alias="c")
-        o = Owns(alias="o")
-        a1 = Account(alias="a1")
-        tx = TransferredTo(alias="tx")
-        a2 = Account(alias="a2")
-        p = Paid(alias="p")
-        m = Merchant(alias="m")
+        c = Customer.alias("c")
+        o = Owns.alias("o")
+        a1 = Account.alias("a1")
+        tx = TransferredTo.alias("tx")
+        a2 = Account.alias("a2")
+        p = Paid.alias("p")
+        m = Merchant.alias("m")
 
         fraud_query = (
             Query.match(c)

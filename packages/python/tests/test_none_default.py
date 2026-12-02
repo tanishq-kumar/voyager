@@ -13,6 +13,7 @@ import json
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -27,9 +28,9 @@ from voyager_ogm.bridge import MockBridge
 
 @node("Zz333NoneDefault")
 class Zz333NoneDefault(Node):
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     bare_none: str | None = None
-    field_none: str | None = Field(default=None)
+    field_none: Mapped[str | None] = Field(default=None)
     non_optional_none: str = None
     kept: str = "kept"
 
@@ -37,13 +38,13 @@ class Zz333NoneDefault(Node):
 @relationship("ZZ333_NONE_DEFAULT_REL")
 class Zz333NoneRel(Relationship):
     score: int | None = None
-    explicit_none: str | None = Field(default=None)
+    explicit_none: Mapped[str | None] = Field(default=None)
     label: str = "rel"
 
 
 @node("Zz333NoneBase")
 class Zz333NoneBase(Node):
-    id: str = Field(primary_key=True)
+    id: Mapped[str] = Field(primary_key=True)
     inherited_none: str | None = None
     inherited_value: str = "base"
 
@@ -182,12 +183,15 @@ def test_merge_writes_an_explicitly_supplied_value_on_create_and_match() -> None
 
 
 def test_relationship_merge_skips_none_defaults() -> None:
-    source = Zz333NoneDefault(alias="a", id="a")
-    target = Zz333NoneDefault(alias="b", id="b")
-    rel = Zz333NoneRel(alias="r")
+    source = Zz333NoneDefault.alias("a")
+    target = Zz333NoneDefault.alias("b")
+    rel = Zz333NoneRel()
 
     compiled = (
-        Query.match(source).match(target).merge_relationship(source, rel, target).compile("cypher")
+        Query.match(source)
+        .match(target)
+        .merge_relationship(source, rel, target, variable="r")
+        .compile("cypher")
     )
 
     assert "MERGE (a)-[r:ZZ333_NONE_DEFAULT_REL]->(b)" in compiled.statement

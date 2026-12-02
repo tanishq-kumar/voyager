@@ -17,38 +17,38 @@ Run with:
 
 from __future__ import annotations
 
-from voyager_ogm import Field, Query, node, relationship
+from voyager_ogm import Field, Mapped, Node, Query, Relationship, node, relationship
 
 
 # Step 1: Define Entities
 @node(label="Actor")
-class Actor:
+class Actor(Node):
     name: str
     born: int
 
 
 @node(label="Movie")
-class Movie:
+class Movie(Node):
     title: str
     released: int
     genre: str = "Sci-Fi"
 
 
 @node(label="Director")
-class Director:
+class Director(Node):
     name: str
 
 
 # Step 2: Define Relationships (Edges) with typed properties
 @relationship(type_name="ACTED_IN")
-class ActedIn:
+class ActedIn(Relationship):
     # Field(name="character_name") maps Python attribute 'role' to graph property 'character_name'
-    role: str = Field(name="character_name")
+    role: Mapped[str] = Field(name="character_name")
     earnings: float = 0.0
 
 
 @relationship(type_name="DIRECTED")
-class Directed:
+class Directed(Relationship):
     year: int = 1999
 
 
@@ -59,11 +59,11 @@ def main() -> None:
 
     # Graph Shape We Are Querying:
     # (Actor) -[ACTED_IN]-> (Movie) <-[DIRECTED]- (Director)
-    actor = Actor("a")
-    movie = Movie("m")
-    director = Director("d")
-    acted_in = ActedIn("rel_act")
-    directed = Directed("rel_dir")
+    actor = Actor.alias("a")
+    movie = Movie.alias("m")
+    director = Director.alias("d")
+    acted_in = ActedIn.alias("rel_act")
+    directed = Directed.alias("rel_dir")
 
     query = (
         Query.match(actor)

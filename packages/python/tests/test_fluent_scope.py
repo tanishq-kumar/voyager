@@ -77,23 +77,25 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "issue-287-with-then-return-dropped-variable",
         lambda: (
-            Query.match(Person(alias="p")).with_(name=Person("p").name).return_(Person("p").name)
+            Query.match(Person.alias("p"))
+            .with_(name=Person.alias("p").name)
+            .return_(Person.alias("p").name)
         ),
         "p",
         "RETURN",
     ),
     (
         "issue-287-return-unbound-variable",
-        lambda: Query.match(Person(alias="p")).return_(Person(alias="q").name),
+        lambda: Query.match(Person.alias("p")).return_(Person.alias("q").name),
         "q",
         "RETURN",
     ),
     (
         "issue-287-distinct-with-order-by",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(name=Person("p").name, distinct=True)
-            .order_by(Person("p").age)
+            Query.match(Person.alias("p"))
+            .with_(name=Person.alias("p").name, distinct=True)
+            .order_by(Person.alias("p").age)
             .return_("name")
         ),
         "p",
@@ -102,10 +104,10 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "mutation-after-with-dropped-match-variable",
         lambda: (
-            Query.match(Person(alias="p"))
-            .match(Person(alias="q"))
-            .with_(name=Person("p").name)
-            .set(Person("q").age == 30)
+            Query.match(Person.alias("p"))
+            .match(Person.alias("q"))
+            .with_(name=Person.alias("p").name)
+            .set(Person.alias("q").age == 30)
             .return_("name")
         ),
         "q",
@@ -113,7 +115,11 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     ),
     (
         "with-replaces-scope-with-aliases-only",
-        lambda: Query.match(Person(alias="p")).with_(n=Person("p").name).return_(Person("p").name),
+        lambda: (
+            Query.match(Person.alias("p"))
+            .with_(n=Person.alias("p").name)
+            .return_(Person.alias("p").name)
+        ),
         "p",
         "RETURN",
     ),
@@ -121,8 +127,8 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
         "load-csv-name-dropped-by-with",
         lambda: (
             Query.load_csv("file:///tmp/people.csv", True, "row")
-            .match(Person(alias="p"))
-            .with_(Person(alias="p"))
+            .match(Person.alias("p"))
+            .with_(Person.alias("p"))
             .return_("row.name")
         ),
         "row",
@@ -131,9 +137,9 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "unwind-name-dropped-by-with",
         lambda: (
-            Query.match(Person(alias="p"))
+            Query.match(Person.alias("p"))
             .unwind("$batch", "item")
-            .with_(Person(alias="p"))
+            .with_(Person.alias("p"))
             .return_("item.name")
         ),
         "item",
@@ -142,9 +148,9 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "linear-filter-cannot-read-a-later-with-alias",
         lambda: (
-            Query.match(Person(alias="p"))
+            Query.match(Person.alias("p"))
             .linear_filter(col("n") > 0)
-            .with_(n=Person("p").name)
+            .with_(n=Person.alias("p").name)
             .return_(col("n"))
         ),
         "n",
@@ -153,10 +159,10 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "linear-filter-cannot-read-a-later-let",
         lambda: (
-            Query.match(Person(alias="p"))
+            Query.match(Person.alias("p"))
             .linear_filter(col("limit") > 0)
             .let_(limit=lit(1))
-            .return_(Person("p").name)
+            .return_(Person.alias("p").name)
         ),
         "limit",
         "linear FILTER",
@@ -164,8 +170,8 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "list-comprehension-variable-does-not-leak",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(items=list_comprehension("x", Person("p").city, None, ident("x")))
+            Query.match(Person.alias("p"))
+            .return_(items=list_comprehension("x", Person.alias("p").city, None, ident("x")))
             .order_by(ident("x"))
         ),
         "x",
@@ -174,11 +180,11 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "pattern-comprehension-variable-does-not-leak",
         lambda: (
-            Query.match(Person(alias="p"))
+            Query.match(Person.alias("p"))
             .return_(
                 friends=pattern_comprehension(
-                    path=Query.match(Person(alias="friend")),
-                    proj=Person("friend").name,
+                    path=Query.match(Person.alias("friend")),
+                    proj=Person.alias("friend").name,
                 )
             )
             .order_by(ident("friend"))
@@ -189,68 +195,78 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "exists-subquery-variable-does-not-leak",
         lambda: (
-            Query.match(Person(alias="p"))
-            .where(Query.exists(Query.match(Person(alias="q")).return_(Person("q").name)))
-            .match(Person(alias="r"))
+            Query.match(Person.alias("p"))
+            .where(Query.exists(Query.match(Person.alias("q")).return_(Person.alias("q").name)))
+            .match(Person.alias("r"))
             .where(col("q") == 1)
-            .return_(Person("p").name)
+            .return_(Person.alias("p").name)
         ),
         "q",
         "MATCH",
     ),
     (
         "field-projection",
-        lambda: Query.match(Person(alias="p")).return_(Person(alias="unknown").name),
+        lambda: Query.match(Person.alias("p")).return_(Person.alias("unknown").name),
         "unknown",
         "RETURN",
     ),
     (
         "aggregation-target",
-        lambda: Query.match(Person(alias="p")).return_(count=Person(alias="unknown").count()),
+        lambda: Query.match(Person.alias("p")).return_(count=Person.alias("unknown").count()),
         "unknown",
         "RETURN",
     ),
     (
         "match-where",
-        lambda: Query.match(Person(alias="p")).where(col("unknown") > 0).return_(Person("p").name),
+        lambda: (
+            Query.match(Person.alias("p")).where(col("unknown") > 0).return_(Person.alias("p").name)
+        ),
         "unknown",
         "MATCH",
     ),
     (
         "order-by-variable",
-        lambda: Query.match(Person(alias="p")).return_(Person("p").name).order_by(ident("unknown")),
+        lambda: (
+            Query.match(Person.alias("p"))
+            .return_(Person.alias("p").name)
+            .order_by(ident("unknown"))
+        ),
         "unknown",
         "root ORDER BY",
     ),
     (
         "set-target",
-        lambda: Query.match(Person(alias="p")).set(**{"unknown.age": 1}).return_(Person("p").name),
+        lambda: (
+            Query.match(Person.alias("p")).set(**{"unknown.age": 1}).return_(Person.alias("p").name)
+        ),
         "unknown",
         "mutation",
     ),
     (
         "delete-target",
-        lambda: Query.match(Person(alias="p")).delete("unknown").return_(Person("p").name),
+        lambda: Query.match(Person.alias("p")).delete("unknown").return_(Person.alias("p").name),
         "unknown",
         "mutation",
     ),
     (
         "remove-target",
-        lambda: Query.match(Person(alias="p")).remove("unknown.age").return_(Person("p").name),
+        lambda: (
+            Query.match(Person.alias("p")).remove("unknown.age").return_(Person.alias("p").name)
+        ),
         "unknown",
         "mutation",
     ),
     (
         "with-projection-cannot-read-an-unbound-name",
-        lambda: Query.match(Person(alias="p")).with_(n=Person(alias="q").name).return_(col("n")),
+        lambda: Query.match(Person.alias("p")).with_(n=Person.alias("q").name).return_(col("n")),
         "q",
         "WITH clause 1",
     ),
     (
         "with-where-unknown-name",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(n=Person("p").name)
+            Query.match(Person.alias("p"))
+            .with_(n=Person.alias("p").name)
             .where(col("missing") > 0)
             .return_(col("n"))
         ),
@@ -260,9 +276,9 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "distinct-with-where-sees-only-projected-names",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(n=Person("p").name, distinct=True)
-            .where(Person("p").age > 18)
+            Query.match(Person.alias("p"))
+            .with_(n=Person.alias("p").name, distinct=True)
+            .where(Person.alias("p").age > 18)
             .return_(col("n"))
         ),
         "p",
@@ -271,9 +287,9 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "aggregating-with-where-sees-only-projected-names",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(n=Person("p").name, total=Person("p").count())
-            .where(Person("p").age > 18)
+            Query.match(Person.alias("p"))
+            .with_(n=Person.alias("p").name, total=Person.alias("p").count())
+            .where(Person.alias("p").age > 18)
             .return_(col("n"))
         ),
         "p",
@@ -282,9 +298,9 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "aggregating-with-order-by-sees-only-projected-names",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(n=Person("p").name, total=Person("p").count())
-            .order_by(Person("p").age)
+            Query.match(Person.alias("p"))
+            .with_(n=Person.alias("p").name, total=Person.alias("p").count())
+            .order_by(Person.alias("p").age)
             .return_(col("n"))
         ),
         "p",
@@ -293,10 +309,10 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "clauses-after-with-see-only-projected-names",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(n=Person("p").name)
-            .where(Person("p").age > 18)
-            .return_(Person("p").age)
+            Query.match(Person.alias("p"))
+            .with_(n=Person.alias("p").name)
+            .where(Person.alias("p").age > 18)
+            .return_(Person.alias("p").age)
         ),
         "p",
         "RETURN",
@@ -304,9 +320,9 @@ INVALID_CASES: list[tuple[str, Callable[[], Query], str, str]] = [
     (
         "distinct-return-order-by-non-projected-expression",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(Person("p").name, distinct=True)
-            .order_by(Person("p").age)
+            Query.match(Person.alias("p"))
+            .return_(Person.alias("p").name, distinct=True)
+            .order_by(Person.alias("p").age)
         ),
         "p",
         "root ORDER BY",
@@ -334,9 +350,9 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
     (
         "issue-287-with-where-on-an-earlier-variable",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(name=Person("p").name)
-            .where(Person("p").age > 1)
+            Query.match(Person.alias("p"))
+            .with_(name=Person.alias("p").name)
+            .where(Person.alias("p").age > 1)
             .return_("name")
         ),
         "MATCH (p:Person) WITH p.name AS name WHERE p.age > $p0 RETURN name",
@@ -344,8 +360,8 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
     (
         "with-where-on-a-projected-alias",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(n=Person("p").name)
+            Query.match(Person.alias("p"))
+            .with_(n=Person.alias("p").name)
             .where(col("n") == "Alice")
             .return_(col("n"))
         ),
@@ -354,30 +370,32 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
     (
         "with-order-by-on-an-earlier-variable",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(n=Person("p").name)
-            .order_by(Person("p").age)
+            Query.match(Person.alias("p"))
+            .with_(n=Person.alias("p").name)
+            .order_by(Person.alias("p").age)
             .return_(col("n"))
         ),
         "MATCH (p:Person) WITH p.name AS n ORDER BY p.age ASC RETURN n",
     ),
     (
         "bare-variable-with-keeps-the-variable",
-        lambda: Query.match(Person(alias="p")).with_(Person("p")).return_(Person("p").name),
+        lambda: (
+            Query.match(Person.alias("p")).with_(Person.alias("p")).return_(Person.alias("p").name)
+        ),
         "MATCH (p:Person) WITH p RETURN p.name",
     ),
     (
         "raw-bare-variable-with-keeps-the-variable",
-        lambda: Query.match(Person(alias="p")).with_("p").return_(Person("p").name),
+        lambda: Query.match(Person.alias("p")).with_("p").return_(Person.alias("p").name),
         "MATCH (p:Person) WITH p RETURN p.name",
     ),
     (
         "mutation-after-with-accepts-a-projected-name",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(Person(alias="p"))
-            .set(Person("p").age == 30)
-            .return_(Person("p").name)
+            Query.match(Person.alias("p"))
+            .with_(Person.alias("p"))
+            .set(Person.alias("p").age == 30)
+            .return_(Person.alias("p").name)
         ),
         "MATCH (p:Person) WITH p SET p.age = $p0 RETURN p.name",
     ),
@@ -385,9 +403,9 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
         "with-projects-load-csv-and-unwind-names",
         lambda: (
             Query.load_csv("file:///tmp/people.csv", True, "row")
-            .match(Person(alias="p"))
+            .match(Person.alias("p"))
             .unwind("$batch", "item")
-            .with_(Person(alias="p"), "row", "item")
+            .with_(Person.alias("p"), "row", "item")
             .return_("row.name")
         ),
         "LOAD CSV WITH HEADERS FROM $p0 AS row UNWIND $batch AS item MATCH (p:Person) WITH p, row, item RETURN row.name",
@@ -395,26 +413,26 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
     (
         "linear-let-binds-from-its-own-entry-onward",
         lambda: (
-            Query.match(Person(alias="p"))
+            Query.match(Person.alias("p"))
             .let_(limit=lit(1))
             .linear_filter(col("limit") > 0)
-            .return_(Person("p").name)
+            .return_(Person.alias("p").name)
         ),
         "MATCH (p:Person) WITH *, $p0 AS limit WHERE limit > $p1 RETURN p.name",
     ),
     (
         "list-comprehension-variable-is-local",
-        lambda: Query.match(Person(alias="p")).return_(
-            items=list_comprehension("x", Person("p").city, None, ident("x"))
+        lambda: Query.match(Person.alias("p")).return_(
+            items=list_comprehension("x", Person.alias("p").city, None, ident("x"))
         ),
         "MATCH (p:Person) RETURN [x IN p.city | x] AS items",
     ),
     (
         "pattern-comprehension-variable-is-local",
-        lambda: Query.match(Person(alias="p")).return_(
+        lambda: Query.match(Person.alias("p")).return_(
             friends=pattern_comprehension(
-                path=Query.match(Person(alias="friend")),
-                proj=Person("friend").name,
+                path=Query.match(Person.alias("friend")),
+                proj=Person.alias("friend").name,
             )
         ),
         "MATCH (p:Person) RETURN [(friend:Person) | friend.name] AS friends",
@@ -422,21 +440,23 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
     (
         "exists-subquery-can-read-outer-variables",
         lambda: (
-            Query.match(Person(alias="p"))
+            Query.match(Person.alias("p"))
             .where(
                 Query.exists(
-                    Query.match(Person(alias="q")).where(Person("q").name == Person("p").name)
+                    Query.match(Person.alias("q")).where(
+                        Person.alias("q").name == Person.alias("p").name
+                    )
                 )
             )
-            .return_(Person("p").name)
+            .return_(Person.alias("p").name)
         ),
         "MATCH (p:Person) WHERE EXISTS { MATCH (q:Person) WHERE q.name = p.name } RETURN p.name",
     ),
     (
         "parameters-and-literals-are-always-in-scope",
         lambda: (
-            Query.match(Person(alias="p"))
-            .where(Person("p").age > param("min_age"))
+            Query.match(Person.alias("p"))
+            .where(Person.alias("p").age > param("min_age"))
             .return_(one=lit(1))
         ),
         "MATCH (p:Person) WHERE p.age > $min_age RETURN $p0 AS one",
@@ -444,43 +464,45 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
     (
         "root-order-by-sees-return-projection-aliases",
         lambda: (
-            Query.match(Person(alias="p")).return_(name=Person("p").name).order_by(ident("name"))
+            Query.match(Person.alias("p"))
+            .return_(name=Person.alias("p").name)
+            .order_by(ident("name"))
         ),
         "MATCH (p:Person) RETURN p.name AS name ORDER BY name ASC",
     ),
     (
         "distinct-return-order-by-accepts-a-projected-expression",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(Person("p").city, distinct=True)
-            .order_by(Person("p").city)
+            Query.match(Person.alias("p"))
+            .return_(Person.alias("p").city, distinct=True)
+            .order_by(Person.alias("p").city)
         ),
         "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.city ASC",
     ),
     (
         "aggregating-return-order-by-accepts-a-projected-expression",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(city=Person("p").city, count=Person("p").count())
-            .order_by(Person("p").city)
+            Query.match(Person.alias("p"))
+            .return_(city=Person.alias("p").city, count=Person.alias("p").count())
+            .order_by(Person.alias("p").city)
         ),
         "MATCH (p:Person) RETURN p.city AS city, COUNT(p) AS count ORDER BY p.city ASC",
     ),
     (
         "raw-projection-string-is-opaque",
-        lambda: Query.match(Person(alias="p")).return_("name AS n"),
+        lambda: Query.match(Person.alias("p")).return_("name AS n"),
         "MATCH (p:Person) RETURN name AS n",
     ),
     (
         "raw-identifier-function-argument-is-opaque",
-        lambda: Query.match(Person(alias="p")).return_(fn.nodes(ident("p_path")).as_("nodes")),
+        lambda: Query.match(Person.alias("p")).return_(fn.nodes(ident("p_path")).as_("nodes")),
         "MATCH (p:Person) RETURN nodes(p_path) AS nodes",
     ),
     (
         "aggregation-alias-is-in-root-order-by-scope",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(city=Person("p").city, count=Person("p").count())
+            Query.match(Person.alias("p"))
+            .return_(city=Person.alias("p").city, count=Person.alias("p").count())
             .order_by(ident("count"))
         ),
         "MATCH (p:Person) RETURN p.city AS city, COUNT(p) AS count ORDER BY count ASC",
@@ -501,9 +523,9 @@ def test_valid_fluent_scope(query_factory: Callable[[], Query], expected: str) -
 def test_with_projection_that_is_not_a_bare_variable_needs_an_alias() -> None:
     """The fluent alias rule is unchanged by the scope check."""
     with pytest.raises(VoyagerError) as exc_info:
-        Query.match(Person(alias="p")).with_(Person("p").name).return_(Person("p").name).compile(
-            "cypher"
-        )
+        Query.match(Person.alias("p")).with_(Person.alias("p").name).return_(
+            Person.alias("p").name
+        ).compile("cypher")
     error = exc_info.value
     assert error.code == "INVALID_CLAUSE"
     assert "needs an alias" in str(error)
@@ -512,7 +534,7 @@ def test_with_projection_that_is_not_a_bare_variable_needs_an_alias() -> None:
 def test_qualified_raw_strings_are_resolved() -> None:
     """A dotted raw string becomes an identifier reference and is checked."""
     assert_invalid(
-        Query.match(Person(alias="p")).return_("q.name"),
+        Query.match(Person.alias("p")).return_("q.name"),
         "q",
         "RETURN",
     )
@@ -520,7 +542,7 @@ def test_qualified_raw_strings_are_resolved() -> None:
 
 def test_issue_287_full_reproduction() -> None:
     """The three statements from issue #287 raise at compile time."""
-    p, q = Person(alias="p"), Person(alias="q")
+    p, q = Person.alias("p"), Person.alias("q")
     assert_invalid(Query.match(p).with_(name=p.name).return_(p.name), "p", "RETURN")
     assert_invalid(Query.match(p).return_(q.name), "q", "RETURN")
     assert_invalid(
@@ -532,7 +554,7 @@ def test_issue_287_full_reproduction() -> None:
 
 def test_issue_287_corrected_with_where_still_compiles() -> None:
     """`WITH ... WHERE` on an earlier variable is valid Cypher and still compiles."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = Query.match(p).with_(name=p.name).where(p.age > 1).return_("name").compile("cypher")
     assert compiled.statement == (
         "MATCH (p:Person) WITH p.name AS name WHERE p.age > $p0 RETURN name"
@@ -548,44 +570,44 @@ DISTINCT_ORDER_BY_CASES: list[tuple[str, Callable[[], Query], Any]] = [
     (
         "distinct-return-order-by-projected-field",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(Person("p").city, distinct=True)
-            .order_by(Person("p").city)
+            Query.match(Person.alias("p"))
+            .return_(Person.alias("p").city, distinct=True)
+            .order_by(Person.alias("p").city)
         ),
         "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.city ASC",
     ),
     (
         "distinct-return-order-by-projected-subexpression",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(Person("p").city, distinct=True)
-            .order_by(Person("p").city + 1)
+            Query.match(Person.alias("p"))
+            .return_(Person.alias("p").city, distinct=True)
+            .order_by(Person.alias("p").city + 1)
         ),
         "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.city + $p0 ASC",
     ),
     (
         "distinct-return-order-by-aliased-projected-field",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(city=Person("p").city, distinct=True)
-            .order_by(Person("p").city)
+            Query.match(Person.alias("p"))
+            .return_(city=Person.alias("p").city, distinct=True)
+            .order_by(Person.alias("p").city)
         ),
         "MATCH (p:Person) RETURN DISTINCT p.city AS city ORDER BY p.city ASC",
     ),
     (
         "distinct-return-order-by-unprojected-field",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(Person("p").city, distinct=True)
-            .order_by(Person("p").age)
+            Query.match(Person.alias("p"))
+            .return_(Person.alias("p").city, distinct=True)
+            .order_by(Person.alias("p").age)
         ),
         ("p", "root ORDER BY"),
     ),
     (
         "distinct-return-order-by-bare-variable-when-only-property-projected",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(Person("p").city, distinct=True)
+            Query.match(Person.alias("p"))
+            .return_(Person.alias("p").city, distinct=True)
             .order_by(ident("p"))
         ),
         ("p", "root ORDER BY"),
@@ -593,45 +615,45 @@ DISTINCT_ORDER_BY_CASES: list[tuple[str, Callable[[], Query], Any]] = [
     (
         "distinct-return-order-by-partly-unprojected-subexpression",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(Person("p").city, distinct=True)
-            .order_by(Person("p").city + Person("p").age)
+            Query.match(Person.alias("p"))
+            .return_(Person.alias("p").city, distinct=True)
+            .order_by(Person.alias("p").city + Person.alias("p").age)
         ),
         ("p", "root ORDER BY"),
     ),
     (
         "aggregating-return-order-by-projected-field",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(city=Person("p").city, count=Person("p").count())
-            .order_by(Person("p").city)
+            Query.match(Person.alias("p"))
+            .return_(city=Person.alias("p").city, count=Person.alias("p").count())
+            .order_by(Person.alias("p").city)
         ),
         "MATCH (p:Person) RETURN p.city AS city, COUNT(p) AS count ORDER BY p.city ASC",
     ),
     (
         "aggregating-return-order-by-repeated-aggregation",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(count=Person("p").count())
-            .order_by(fn.count(Person("p")))
+            Query.match(Person.alias("p"))
+            .return_(count=Person.alias("p").count())
+            .order_by(fn.count(Person.alias("p")))
         ),
         "MATCH (p:Person) RETURN COUNT(p) AS count ORDER BY count(p) ASC",
     ),
     (
         "aggregating-return-order-by-unprojected-field",
         lambda: (
-            Query.match(Person(alias="p"))
-            .return_(city=Person("p").city, count=Person("p").count())
-            .order_by(Person("p").age)
+            Query.match(Person.alias("p"))
+            .return_(city=Person.alias("p").city, count=Person.alias("p").count())
+            .order_by(Person.alias("p").age)
         ),
         ("p", "root ORDER BY"),
     ),
     (
         "distinct-with-order-by-projected-field",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(city=Person("p").city, distinct=True)
-            .order_by(Person("p").city)
+            Query.match(Person.alias("p"))
+            .with_(city=Person.alias("p").city, distinct=True)
+            .order_by(Person.alias("p").city)
             .return_("city")
         ),
         "MATCH (p:Person) WITH DISTINCT p.city AS city ORDER BY p.city ASC RETURN city",
@@ -639,9 +661,9 @@ DISTINCT_ORDER_BY_CASES: list[tuple[str, Callable[[], Query], Any]] = [
     (
         "aggregating-with-order-by-projected-field",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(city=Person("p").city, c=Person("p").count())
-            .order_by(Person("p").city)
+            Query.match(Person.alias("p"))
+            .with_(city=Person.alias("p").city, c=Person.alias("p").count())
+            .order_by(Person.alias("p").city)
             .return_("city", "c")
         ),
         "MATCH (p:Person) WITH p.city AS city, COUNT(p) AS c ORDER BY p.city ASC RETURN city, c",
@@ -649,9 +671,9 @@ DISTINCT_ORDER_BY_CASES: list[tuple[str, Callable[[], Query], Any]] = [
     (
         "distinct-with-where-projected-field",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(city=Person("p").city, distinct=True)
-            .where(Person("p").city.is_not_null())
+            Query.match(Person.alias("p"))
+            .with_(city=Person.alias("p").city, distinct=True)
+            .where(Person.alias("p").city.is_not_null())
             .return_("city")
         ),
         "MATCH (p:Person) WITH DISTINCT p.city AS city WHERE p.city IS NOT NULL RETURN city",
@@ -659,9 +681,9 @@ DISTINCT_ORDER_BY_CASES: list[tuple[str, Callable[[], Query], Any]] = [
     (
         "distinct-with-order-by-unprojected-field",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(city=Person("p").city, distinct=True)
-            .order_by(Person("p").age)
+            Query.match(Person.alias("p"))
+            .with_(city=Person.alias("p").city, distinct=True)
+            .order_by(Person.alias("p").age)
             .return_("city")
         ),
         ("p", "WITH clause 1 ORDER BY"),
@@ -669,9 +691,9 @@ DISTINCT_ORDER_BY_CASES: list[tuple[str, Callable[[], Query], Any]] = [
     (
         "distinct-with-where-unprojected-field",
         lambda: (
-            Query.match(Person(alias="p"))
-            .with_(city=Person("p").city, distinct=True)
-            .where(Person("p").age.is_not_null())
+            Query.match(Person.alias("p"))
+            .with_(city=Person.alias("p").city, distinct=True)
+            .where(Person.alias("p").age.is_not_null())
             .return_("city")
         ),
         ("p", "WITH clause 1 WHERE"),

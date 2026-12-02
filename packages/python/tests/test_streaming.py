@@ -131,7 +131,7 @@ async def test_async_mock_stream_context_await_and_rows() -> None:
     rows = [row async for row in stream.iter_rows()]
     assert len(rows) == 25
     assert rows[0] == {"i": 1, "s": "r1"}
-    await stream.aclose()
+    await stream.close()
     assert session.active_stream_count == 0
 
 
@@ -231,7 +231,7 @@ async def test_async_native_stream_cancel_then_reuse() -> None:
         assert not outcome or isinstance(outcome[0], (BaseException, AsyncResultStream))
         await asyncio.sleep(0)
         gc.collect()
-        await stream.aclose()
+        await stream.close()
         assert (await session.execute("RETURN 7")).all() == [{"n": 1}]
         assert session.active_stream_count == 0
     finally:

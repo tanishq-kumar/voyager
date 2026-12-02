@@ -31,6 +31,7 @@ except ImportError:
 
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     RelateBridge,
@@ -45,22 +46,22 @@ from voyager_ogm import (
 
 @node(label="Member")
 class Member(Node):
-    id: int = Field(primary_key=True)
-    username: str = Field(unique=True)
-    reputation: int = Field(default=100)
+    id: Mapped[int] = Field(primary_key=True)
+    username: Mapped[str] = Field(unique=True)
+    reputation: Mapped[int] = Field(default=100)
 
 
 @node(label="Community")
 class Community(Node):
-    id: int = Field(primary_key=True)
-    name: str = Field(unique=True)
-    topic: str = Field()
+    id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field(unique=True)
+    topic: Mapped[str] = Field()
 
 
 @relationship(type_name="JOINED")
 class Joined(Relationship):
-    role: str = Field(default="contributor")
-    since_year: int = Field(default=2024)
+    role: Mapped[str] = Field(default="contributor")
+    since_year: Mapped[int] = Field(default=2024)
 
 
 def main() -> None:
@@ -91,19 +92,19 @@ def main() -> None:
     # -------------------------------------------------------------------------
     print("--- [3] CRUD & Multi-Hop Query Execution ---")
     # Create nodes with parameterized properties using OGM Query
-    ada = Member(alias="ada", id=1, username="Ada", reputation=950)
-    alan = Member(alias="alan", id=2, username="Alan", reputation=880)
-    comm = Community(alias="c10", id=10, name="GraphAI", topic="Machine Learning")
+    ada = Member(id=1, username="Ada", reputation=950)
+    alan = Member(id=2, username="Alan", reputation=880)
+    comm = Community(id=10, name="GraphAI", topic="Machine Learning")
 
-    session.execute(Query.create(ada))
-    session.execute(Query.create(alan))
-    session.execute(Query.create(comm))
+    session.execute(Query.create(ada, variable="ada"))
+    session.execute(Query.create(alan, variable="alan"))
+    session.execute(Query.create(comm, variable="c10"))
 
     # Connect matched nodes via relationship patterns using OGM Query
-    m_match = Member(alias="m")
-    c_match = Community(alias="c")
-    j1 = Joined(alias="j1")
-    j2 = Joined(alias="j2")
+    m_match = Member.alias("m")
+    c_match = Community.alias("c")
+    j1 = Joined.alias("j1")
+    j2 = Joined.alias("j2")
 
     q_rel1 = (
         Query.match(m_match)
@@ -128,9 +129,9 @@ def main() -> None:
     session.execute(q_rel2)
 
     # Query with fluent OGM Builder
-    m = Member(alias="m")
-    c = Community(alias="c")
-    j = Joined(alias="j")
+    m = Member.alias("m")
+    c = Community.alias("c")
+    j = Joined.alias("j")
 
     q = (
         Query.match(m)
@@ -170,7 +171,7 @@ def main() -> None:
         f"Bulk ingested {res_bulk.total_records} members across {res_bulk.total_batches} batches in {res_bulk.duration_seconds:.5f}s."
     )
 
-    m_all = Member(alias="m")
+    m_all = Member.alias("m")
     total_count = (
         session.execute(Query.match(m_all).return_(total=func.count(m_all))).scalars().first()
     )

@@ -515,7 +515,7 @@ class AsyncResultStream:
 
         stream = await session.stream(query)
 
-    ``await stream.open()`` and ``await stream.aclose()`` are available for
+    ``await stream.open()`` and ``await stream.close()`` are available for
     manual lifecycle control.
     """
 
@@ -552,6 +552,7 @@ class AsyncResultStream:
         self._opened = False
         self._closed = False
         self._closed_by_session = False
+        self._reader_created = False
         self._is_native_async = False
         self._next_dicts: Callable[[], Any] | None = None
 
@@ -652,7 +653,7 @@ class AsyncResultStream:
     ) -> Literal[False]:
         """Closes the stream, never masking an exception raised by the body."""
         try:
-            await self.aclose()
+            await self.close()
         except BaseException:
             if exc_type is None:
                 raise
@@ -771,7 +772,56 @@ class AsyncResultStream:
                 return
             yield _format_chunk(chunk, self._as_format)
 
-    async def aclose(self) -> None:
+    async def to_arrow_reader(self) -> Any:
+        """Collects remaining batches asynchronously into a schema-locked ``pyarrow.RecordBatchReader``.
+
+        The schema is locked from the first batch (or the typed empty schema of
+        a zero-row stream). Incompatible mid-stream drift raises at the point the
+        offending batch is pulled.
+
+        Raises:
+            RuntimeError: If the Arrow reader was already requested once.
+        """
+        if self._reader_created:
+            raise RuntimeError(
+                "to_arrow_reader() may only be called once per stream: "
+                "the Apache Arrow C Data Interface enforces single-pass consumption"
+            )
+        self._reader_created = True
+        import pyarrow as pa
+
+        if self._source is None and not self._closed:
+            await self.open()
+        batches: list[Any] = []
+        schema: Any = None
+        try:
+            while True:
+                chunk = await self._next_chunk()
+                if chunk is None:
+                    break
+                batch = _chunk_to_record_batch(chunk)
+                if schema is None:
+                    schema = batch.schema
+                elif batch.schema != schema:
+                    try:
+                        table = pa.Table.from_batches([batch]).cast(schema)
+                    except Exception as exc:
+                        raise ValueError(
+                            "Stream schema drift for columns "
+                            f"{list(schema.names)}: locked {schema} but chunk "
+                            f"{batch.schema} cannot be cast; use as_format='dicts' "
+                            "or CAST(...) in the query"
+                        ) from exc
+                    batch = table.combine_chunks().to_batches()[0]
+                batches.append(batch)
+        finally:
+            await self.close()
+
+        if schema is None:
+            schema = pa.schema([(column, pa.null()) for column in self.columns])
+        return pa.RecordBatchReader.from_batches(schema, batches)
+
+    async def close(self) -> None:
         """Closes the stream, discarding any unread rows. Idempotent."""
         if self._closed:
             return
@@ -789,9 +839,13 @@ class AsyncResultStream:
             if self._opened:
                 self._release.release()
 
-    async def close(self) -> None:
-        """Alias for :meth:`aclose`."""
-        await self.aclose()
+    async def aclose(self) -> None:
+        """Closes the stream. Supported alias for :meth:`close`.
+
+        Kept as a first-class spelling so ``contextlib.aclosing(stream)`` works
+        without emitting a deprecation warning (``aclosing`` calls ``aclose``).
+        """
+        await self.close()
 
     def __del__(self) -> None:
         """Warns when a stream is garbage collected without being closed.
@@ -809,7 +863,7 @@ class AsyncResultStream:
         try:
             warnings.warn(
                 f"Unclosed {type(self).__name__} for statement {self._statement!r}; "
-                "use it as an async context manager or call aclose() to release the connection",
+                "use it as an async context manager or call close() to release the connection",
                 ResourceWarning,
                 stacklevel=2,
                 source=self,

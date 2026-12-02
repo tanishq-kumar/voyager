@@ -34,7 +34,7 @@ from voyager_ogm.expressions import (
     SubqueryExpr,
     UnaryExpr,
 )
-from voyager_ogm.models import AggregationExpr, BoundField, Field, Node, PredicateExpr
+from voyager_ogm.models import AggregationExpr, BoundField, Field, Mapped, Node, PredicateExpr
 from voyager_ogm.types import Point
 
 MISUSE_MESSAGE = "aggregations are only valid in WITH/RETURN projections"
@@ -45,12 +45,12 @@ class SpecExprPerson(Node):
 
     __labels__ = ["SpecExprPerson"]
 
-    name: str = Field()
-    age: int = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 def _person(alias: str = "p") -> SpecExprPerson:
-    return SpecExprPerson(alias=alias)
+    return SpecExprPerson.alias(alias)
 
 
 def _make_prop() -> Expression:

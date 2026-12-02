@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     NativeSchemaRegistry,
     Node,
     Query,
@@ -23,24 +24,24 @@ def _reset_aliases() -> None:
 
 class Film(Node):
     __label__ = "Movie"
-    title: str = Field()
+    title: Mapped[str] = Field()
 
 
 class Series(Node):
     __labels__ = ["Series", "Show"]
-    title: str = Field()
+    title: Mapped[str] = Field()
 
 
 class ConsistentBoth(Node):
     __label__ = "Movie"
     __labels__ = ["Movie", "Film"]
-    title: str = Field()
+    title: Mapped[str] = Field()
 
 
 @node("Director")
 class DecoratedFilm(Node):
     __label__ = "Movie"
-    title: str = Field()
+    title: Mapped[str] = Field()
 
 
 @node("Director")
@@ -57,17 +58,17 @@ class PlainFilm:
 
 class Directed(Relationship):
     __type__ = "DIRECTED"
-    year: int = Field()
+    year: Mapped[int] = Field()
 
 
 @relationship("PRODUCED")
 class Produced(Relationship):
     __type__ = "HELD"
-    year: int = Field()
+    year: Mapped[int] = Field()
 
 
 def test_label_alias_compiles_to_match() -> None:
-    film = Film(alias="f")
+    film = Film.alias("f")
     compiled = Query.match(film).return_(film.title).compile("cypher")
 
     assert "MATCH (f:Movie)" in compiled.statement
@@ -96,14 +97,14 @@ def test_conflicting_label_and_labels_raise_type_error() -> None:
         class Conflicting(Node):
             __label__ = "Movie"
             __labels__ = ["Film"]
-            title: str = Field()
+            title: Mapped[str] = Field()
 
 
 def test_decorator_label_wins_over_class_body_label() -> None:
     assert DecoratedFilm.__labels__ == ["Director"]
     assert DecoratedFilm._cached_label == "Director"
 
-    film = DecoratedFilm(alias="d")
+    film = DecoratedFilm.alias("d")
     compiled = Query.match(film).return_(film.title).compile("cypher")
     assert "MATCH (d:Director)" in compiled.statement
 
@@ -123,7 +124,7 @@ def test_matching_label_and_labels_are_both_honoured() -> None:
     assert ConsistentBoth._cached_labels == ["Movie", "Film"]
     assert ConsistentBoth._cached_label == "Movie"
 
-    film = ConsistentBoth(alias="c")
+    film = ConsistentBoth.alias("c")
     compiled = Query.match(film).return_(film.title).compile("cypher")
     assert "MATCH (c:Movie:Film)" in compiled.statement
 
@@ -133,7 +134,7 @@ def test_labels_form_is_unchanged() -> None:
     assert Series._cached_labels == ["Series", "Show"]
     assert Series._cached_label == "Series"
 
-    series = Series(alias="s")
+    series = Series.alias("s")
     compiled = Query.match(series).return_(series.title).compile("cypher")
     assert "MATCH (s:Series:Show)" in compiled.statement
 

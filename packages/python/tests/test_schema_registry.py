@@ -11,6 +11,7 @@ from conftest import is_port_open as _is_port_open
 from neo4j import GraphDatabase
 from voyager_ogm import (
     Field,
+    Mapped,
     NativeClient,
     NativeSchemaRegistry,
     Node,
@@ -405,14 +406,14 @@ def test_model_level_description_and_field_description_reflection() -> None:
     class DescribedReport(Node):
         __description__ = "Quarterly financial summary report"
         __labels__ = ["Report"]
-        report_id: str = Field(primary_key=True, description="Report identifier code")
-        summary: str = Field(index=True, description="Executive summary")
+        report_id: Mapped[str] = Field(primary_key=True, description="Report identifier code")
+        summary: Mapped[str] = Field(index=True, description="Executive summary")
 
     class DescribedMentions(Relationship, type_name="MENTIONS"):
         __description__ = "Mentions of entities inside reports"
         source_labels = ["Report"]
         target_labels = ["Entity"]
-        count: int = Field(default=1, description="Number of mentions")
+        count: Mapped[int] = Field(default=1, description="Number of mentions")
 
     local_reg = NativeSchemaRegistry()
     DescribedReport.register_schema(local_reg)
@@ -440,14 +441,14 @@ def test_ddl_and_query_compile_parity_for_described_vs_undescribed_models() -> N
 
     class PlainItem(Node):
         __labels__ = ["Item"]
-        item_id: str = Field(primary_key=True)
-        name: str = Field(index=True)
+        item_id: Mapped[str] = Field(primary_key=True)
+        name: Mapped[str] = Field(index=True)
 
     class DescribedItem(Node):
         __description__ = "Catalog item entity"
         __labels__ = ["Item"]
-        item_id: str = Field(primary_key=True, description="Primary item UUID")
-        name: str = Field(index=True, description="Item display name")
+        item_id: Mapped[str] = Field(primary_key=True, description="Primary item UUID")
+        name: Mapped[str] = Field(index=True, description="Item display name")
 
     reg_plain = NativeSchemaRegistry()
     PlainItem.register_schema(reg_plain)
@@ -460,8 +461,8 @@ def test_ddl_and_query_compile_parity_for_described_vs_undescribed_models() -> N
     assert ddl_plain == ddl_described
 
     # Query compilation parity
-    p = PlainItem(alias="n")
-    d = DescribedItem(alias="n")
+    p = PlainItem.alias("n")
+    d = DescribedItem.alias("n")
     q_plain = Query.match(p).where(p.name == "Widget").return_(p.name).compile("cypher")
     q_described = Query.match(d).where(d.name == "Widget").return_(d.name).compile("cypher")
 
@@ -556,14 +557,14 @@ def test_subclasses_do_not_inherit_parent_description() -> None:
 
     class ParentModel(Node):
         __description__ = "Parent entity description"
-        id: str = Field(primary_key=True)
+        id: Mapped[str] = Field(primary_key=True)
 
     class ChildWithoutDesc(ParentModel):
-        extra: str = Field(default="")
+        extra: Mapped[str] = Field(default="")
 
     class ChildWithDesc(ParentModel):
         __description__ = "Child entity description"
-        extra: str = Field(default="")
+        extra: Mapped[str] = Field(default="")
 
     reg = NativeSchemaRegistry()
     ParentModel.register_schema(reg)
@@ -591,21 +592,21 @@ def test_subclasses_do_not_inherit_parent_description() -> None:
 
 @node(label="LiveSchemaPerson")
 class LiveSchemaPerson(Node):
-    person_id: str = Field(primary_key=True)
-    name: str = Field(index=True)
-    age: int = Field()
+    person_id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field(index=True)
+    age: Mapped[int] = Field()
 
 
 @node(label="LiveSchemaProject")
 class LiveSchemaProject(Node):
-    project_id: str = Field(primary_key=True)
-    title: str = Field()
+    project_id: Mapped[str] = Field(primary_key=True)
+    title: Mapped[str] = Field()
 
 
 @relationship(type_name="LIVE_CONTRIBUTED")
 class LiveContributed(Relationship):
-    role: str = Field()
-    commits: int = Field()
+    role: Mapped[str] = Field()
+    commits: Mapped[int] = Field()
 
 
 @pytest.mark.live
@@ -672,19 +673,19 @@ def test_live_schema_registry_with_neo4j() -> None:
     assert registry.has_relationship("LiveContributed")
 
     # 2. Clean up previous test artifacts using QueryBuilder (no raw query strings!)
-    p_clean = LiveSchemaPerson(alias="p")
+    p_clean = LiveSchemaPerson.alias("p")
     clean_p_query = Query.match(p_clean).detach_delete(p_clean)
     session.execute(clean_p_query)
 
-    proj_clean = LiveSchemaProject(alias="proj")
+    proj_clean = LiveSchemaProject.alias("proj")
     clean_proj_query = Query.match(proj_clean).detach_delete(proj_clean)
     session.execute(clean_proj_query)
 
     try:
         # 3. Seed entities using Query.create(...) via models (no raw queries!)
-        p1 = LiveSchemaPerson(alias="p")
-        proj1 = LiveSchemaProject(alias="proj")
-        rel = LiveContributed(alias="r")
+        p1 = LiveSchemaPerson.alias("p")
+        proj1 = LiveSchemaProject.alias("proj")
+        rel = LiveContributed.alias("r")
 
         create_query = (
             Query.create(p1)

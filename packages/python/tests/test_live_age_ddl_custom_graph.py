@@ -15,6 +15,7 @@ from conftest import get_test_host, is_port_open
 from voyager_ogm import (
     Field,
     FullTextIndex,
+    Mapped,
     Node,
     Query,
     Session,
@@ -35,16 +36,16 @@ class ArticleDoc(Node):
     __fulltext_indexes__ = [
         FullTextIndex(["title", "body"], name="idx_articledoc_fts"),
     ]
-    id: int = Field(primary_key=True)
-    title: str = Field()
-    body: str = Field()
+    id: Mapped[int] = Field(primary_key=True)
+    title: Mapped[str] = Field()
+    body: Mapped[str] = Field()
 
 
 class VectorArticle(Node):
     __label__ = "VectorArticle"
-    id: int = Field(primary_key=True)
-    title: str = Field()
-    embedding: list[float] = VectorProperty(
+    id: Mapped[int] = Field(primary_key=True)
+    title: Mapped[str] = Field()
+    embedding: Mapped[list[float]] = VectorProperty(
         dimensions=4, similarity="cosine", index_name="idx_vector_article_emb"
     )
 
@@ -88,9 +89,10 @@ def test_live_age_custom_graph_fulltext_index_ddl() -> None:
         assert session.graph_name == graph_name
 
         # Create a node through session so AGE creates the label table "<graph>"."ArticleDoc"
-        doc = ArticleDoc("d")
+        doc = ArticleDoc.alias("d")
         q_create = Query.create(
-            ArticleDoc("d", id=1, title="Voyager OGM", body="Fast multi-backend graph library")
+            ArticleDoc(id=1, title="Voyager OGM", body="Fast multi-backend graph library"),
+            variable="d",
         ).return_(doc.id)
         res = session.execute(q_create)
         assert len(res) == 1
@@ -198,9 +200,10 @@ def test_live_age_custom_graph_vector_index_ddl() -> None:
         session = Session(bridge=bridge, dialect="age", graph_name=graph_name)
         assert session.graph_name == graph_name
 
-        v = VectorArticle("v")
+        v = VectorArticle.alias("v")
         q_create = Query.create(
-            VectorArticle("v", id=1, title="Embedding Doc", embedding=[0.1, 0.2, 0.3, 0.4])
+            VectorArticle(id=1, title="Embedding Doc", embedding=[0.1, 0.2, 0.3, 0.4]),
+            variable="v",
         ).return_(v.id)
         session.execute(q_create)
 

@@ -21,11 +21,11 @@ from typing import Any
 
 from voyager_ogm.models import (
     _BUILTIN_TYPES,
-    Field,
+    Mapped,
     Node,
     Relationship,
-    VectorProperty,
     _model_identity,
+    _VectorPropertyDescriptor,
 )
 from voyager_ogm.types import Point, to_iso_duration
 
@@ -90,7 +90,7 @@ def _to_json_value(value: Any) -> Any:
     return _NO_JSON
 
 
-def _static_default(field: Field[Any]) -> Any:
+def _static_default(field: Mapped[Any]) -> Any:
     """Returns the JSON form of a field's plain default, or ``_NO_JSON``.
 
     A ``default_factory`` is never called: it may be non-deterministic (for
@@ -130,7 +130,7 @@ def _registry_entry(model: type[Any]) -> dict[str, Any]:
     return registry.node_schemas()[0]
 
 
-def _export_property(attr: str, field: Field[Any], entry: Mapping[str, Any]) -> dict[str, Any]:
+def _export_property(attr: str, field: Mapped[Any], entry: Mapping[str, Any]) -> dict[str, Any]:
     prop: dict[str, Any] = {
         "name": entry["name"],
         "attribute": attr,
@@ -412,9 +412,9 @@ def _allow_null(schema: dict[str, Any]) -> dict[str, Any]:
     return schema
 
 
-def _property_json_schema(field: Field[Any]) -> dict[str, Any]:
+def _property_json_schema(field: Mapped[Any]) -> dict[str, Any]:
     schema = _type_schema(field.type_annotation)
-    if isinstance(field, VectorProperty):
+    if isinstance(field, _VectorPropertyDescriptor):
         schema.setdefault("minItems", field.dimensions)
         schema.setdefault("maxItems", field.dimensions)
     constraints = field.to_json_schema_constraints()

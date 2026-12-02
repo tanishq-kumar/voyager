@@ -27,6 +27,7 @@ from pathlib import Path
 import polars as pl
 from voyager_ogm import (
     Field,
+    Mapped,
     MockBridge,
     Node,
     Relationship,
@@ -39,16 +40,16 @@ from voyager_ogm import (
 
 @node(label="User")
 class User(Node):
-    id: int = Field(primary_key=True)
-    username: str = Field()
-    department: str = Field()
-    score: float = Field(default=0.0)
+    id: Mapped[int] = Field(primary_key=True)
+    username: Mapped[str] = Field()
+    department: Mapped[str] = Field()
+    score: Mapped[float] = Field(default=0.0)
 
 
 @relationship(type_name="COLLABORATES_WITH")
 class CollaboratesWith(Relationship):
-    project: str = Field()
-    hours: int = Field(default=10)
+    project: Mapped[str] = Field()
+    hours: Mapped[int] = Field(default=10)
 
 
 def main() -> None:

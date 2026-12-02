@@ -24,6 +24,7 @@ from conftest import get_test_host
 from voyager_ogm import (
     DuckDbBridge,
     Field,
+    Mapped,
     NativeClient,
     Node,
     Query,
@@ -52,38 +53,38 @@ CALLS_TYPE = "ZZ327_CALLS"
 
 @node(USER_LABEL)
 class Zz327User(Node):
-    uid: str = Field(primary_key=True)
-    email: str = Field(unique=True)
-    name: str = Field(index=True)
-    age: int = Field(default=0, nullable=False)
+    uid: Mapped[str] = Field(primary_key=True)
+    email: Mapped[str] = Field(unique=True)
+    name: Mapped[str] = Field(index=True)
+    age: Mapped[int] = Field(default=0, nullable=False)
 
 
 @node(ORDER_LABEL)
 class Zz327Order(Node):
-    oid: str = Field(primary_key=True)
-    total: float = Field(default=0.0, nullable=False)
+    oid: Mapped[str] = Field(primary_key=True)
+    total: Mapped[float] = Field(default=0.0, nullable=False)
 
 
 @node(HUMAN_LABEL)
 class Zz327Person(Node):
-    pid: str = Field(primary_key=True)
-    display_name: str = Field(nullable=False)
+    pid: Mapped[str] = Field(primary_key=True)
+    display_name: Mapped[str] = Field(nullable=False)
 
 
 @relationship(PLACES_TYPE, source_node=Zz327User, target_node=Zz327Order)
 class Zz327Places(Relationship):
-    placed_at: str = Field(nullable=False)
+    placed_at: Mapped[str] = Field(nullable=False)
 
 
 @relationship(KNOWS_TYPE, source_node=Zz327Person, target_node=Zz327Person)
 class Zz327Knows(Relationship):
-    since: int = Field(default=2020, nullable=False)
+    since: Mapped[int] = Field(default=2020, nullable=False)
 
 
 @relationship(CALLS_TYPE, source_node=Zz327Person, target_node=Zz327Person)
 class Zz327Calls(Relationship):
-    call_id: str = Field(primary_key=True)
-    duration: int = Field(default=60, nullable=False)
+    call_id: Mapped[str] = Field(primary_key=True)
+    duration: Mapped[int] = Field(default=60, nullable=False)
 
 
 MODELS: list[Any] = [Zz327User, Zz327Order, Zz327Person, Zz327Places, Zz327Knows, Zz327Calls]
@@ -170,7 +171,7 @@ def test_live_postgresql_19_full_pgq_schema_ddl(
     )
 
     # 3. Query inter-model relationship with SQL/PGQ
-    u, o = Zz327User("u1"), Zz327Order("o1")
+    u, o = Zz327User.alias("u1"), Zz327Order.alias("o1")
     order_q = (
         Query.match(u)
         .to(Zz327Places, var="pl")
@@ -183,7 +184,7 @@ def test_live_postgresql_19_full_pgq_schema_ddl(
     assert rows == [{"buyer": "Alice", "order_id": "o1", "amount": 99.5}]
 
     # 4. Query self-relationship with SQL/PGQ (parallel edges with surrogate key)
-    p1, p2 = Zz327Person("p1"), Zz327Person("p2")
+    p1, p2 = Zz327Person.alias("p1"), Zz327Person.alias("p2")
     knows_q = (
         Query.match(p1)
         .to(Zz327Knows, var="k")
@@ -302,7 +303,7 @@ def test_live_duckpgq_full_schema_ddl() -> None:
     bridge = DuckDbBridge(conn)
 
     # Query with DuckPGQ
-    u, o = Zz327User("u1"), Zz327Order("o1")
+    u, o = Zz327User.alias("u1"), Zz327Order.alias("o1")
     order_q = (
         Query.match(u)
         .to(Zz327Places, var="pl")
@@ -315,7 +316,7 @@ def test_live_duckpgq_full_schema_ddl() -> None:
     assert res == [{"buyer": "Alice", "order_id": "o1"}]
 
     # Query self-relationship with DuckPGQ (parallel edges with surrogate key)
-    p1, p2 = Zz327Person("p1"), Zz327Person("p2")
+    p1, p2 = Zz327Person.alias("p1"), Zz327Person.alias("p2")
     knows_q = (
         Query.match(p1)
         .to(Zz327Knows, var="k")

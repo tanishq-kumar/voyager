@@ -6,7 +6,7 @@ import os
 
 import pytest
 from conftest import get_test_host, is_port_open
-from voyager_ogm import Field, Node, Query, SchemaManager, Session, VectorProperty
+from voyager_ogm import Field, Mapped, Node, Query, SchemaManager, Session, VectorProperty
 from voyager_ogm.schema import SchemaRegistry
 from voyager_ogm.session import AsyncSession
 
@@ -65,8 +65,8 @@ class TestVectorModelReflectionAndDDL:
 
     def test_model_reflection(self) -> None:
         class ArticleNode(Node):
-            title: str = Field(unique=True)
-            embedding: list[float] = VectorProperty(
+            title: Mapped[str] = Field(unique=True)
+            embedding: Mapped[list[float]] = VectorProperty(
                 dimensions=1536, similarity="cosine", index_name="article_embed_idx"
             )
 
@@ -83,8 +83,8 @@ class TestVectorModelReflectionAndDDL:
 
     def test_neo4j_cypher_ddl_generation(self) -> None:
         class Document(Node):
-            title: str = Field(index=True)
-            vector: list[float] = VectorProperty(
+            title: Mapped[str] = Field(index=True)
+            vector: Mapped[list[float]] = VectorProperty(
                 dimensions=1536, similarity="cosine", index_name="doc_vec_idx"
             )
 
@@ -103,8 +103,8 @@ class TestVectorModelReflectionAndDDL:
 
     def test_falkordb_ddl_generation(self) -> None:
         class DocumentFalkor(Node):
-            text: str = Field(index=True)
-            vec: list[float] = VectorProperty(
+            text: Mapped[str] = Field(index=True)
+            vec: Mapped[list[float]] = VectorProperty(
                 dimensions=128, similarity="cosine", index_name="falkor_vec_idx"
             )
 
@@ -118,7 +118,7 @@ class TestVectorModelReflectionAndDDL:
 
         # FalkorDB natively supports inner product ('ip')
         class DocFalkorDot(Node):
-            vec: list[float] = VectorProperty(dimensions=128, similarity="dot")
+            vec: Mapped[list[float]] = VectorProperty(dimensions=128, similarity="dot")
 
         stmts_dot = SchemaManager.generate_index_ddl(DocFalkorDot, dialect="falkordb")
         vec_stmt_dot = next(s for s in stmts_dot if "VECTOR" in s)
@@ -138,8 +138,8 @@ class TestVectorModelReflectionAndDDL:
 
     def test_apache_age_and_postgres_ddl_generation(self) -> None:
         class ItemAge(Node):
-            title: str = Field(index=True)
-            feature: list[float] = VectorProperty(
+            title: Mapped[str] = Field(index=True)
+            feature: Mapped[list[float]] = VectorProperty(
                 dimensions=384, similarity="euclidean", index_name="item_feature_idx"
             )
 
@@ -181,8 +181,8 @@ class TestVectorModelReflectionAndDDL:
 
     def test_memgraph_ddl_generation(self) -> None:
         class DocumentMemgraph(Node):
-            title: str = Field(index=True)
-            embedding: list[float] = VectorProperty(
+            title: Mapped[str] = Field(index=True)
+            embedding: Mapped[list[float]] = VectorProperty(
                 dimensions=1536, similarity="cosine", index_name="mg_vec_idx"
             )
 
@@ -202,8 +202,8 @@ class TestVectorModelReflectionAndDDL:
 
     def test_duckdb_ddl_generation(self) -> None:
         class DocumentDuck(Node):
-            title: str = Field(index=True)
-            vec: list[float] = VectorProperty(
+            title: Mapped[str] = Field(index=True)
+            vec: Mapped[list[float]] = VectorProperty(
                 dimensions=256, similarity="cosine", index_name="duck_vec_idx"
             )
 
@@ -226,8 +226,8 @@ class TestVectorModelReflectionAndDDL:
 
     def test_auto_generated_index_name_when_omitted(self) -> None:
         class Chunk(Node):
-            content: str = Field()
-            embedding: list[float] = VectorProperty(dimensions=768)
+            content: Mapped[str] = Field()
+            embedding: Mapped[list[float]] = VectorProperty(dimensions=768)
 
         stmts = SchemaManager.generate_index_ddl(Chunk, dialect="cypher")
         vec_stmt = next(s for s in stmts if "VECTOR" in s)
@@ -238,7 +238,7 @@ class TestVectorModelReflectionAndDDL:
 
     def test_mixed_case_canonical_index_naming(self) -> None:
         class MyDoc(Node):
-            Embedding: list[float] = VectorProperty(dimensions=1536)
+            Embedding: Mapped[list[float]] = VectorProperty(dimensions=1536)
 
         # DDL uses canonical name index_mydoc_embedding
         stmts = SchemaManager.generate_index_ddl(MyDoc, dialect="cypher")
@@ -277,8 +277,8 @@ class TestVectorSearchQuery:
 
     def test_vector_search_with_model(self) -> None:
         class ArticleModel(Node):
-            headline: str = Field()
-            vec: list[float] = VectorProperty(dimensions=1536, index_name="art_vec_idx")
+            headline: Mapped[str] = Field()
+            vec: Mapped[list[float]] = VectorProperty(dimensions=1536, index_name="art_vec_idx")
 
         q = Query.vector_search(ArticleModel, [0.1, 0.2, 0.3], k=5)
         compiled = q.compile()
@@ -289,7 +289,7 @@ class TestVectorSearchQuery:
 
     def test_memgraph_vector_search_query(self) -> None:
         class MgItem(Node):
-            vec: list[float] = VectorProperty(dimensions=1536, index_name="mg_item_idx")
+            vec: Mapped[list[float]] = VectorProperty(dimensions=1536, index_name="mg_item_idx")
 
         q = Query.vector_search(MgItem, [0.1, 0.2], k=5, dialect="memgraph")
         compiled = q.compile()
@@ -335,8 +335,8 @@ class TestSessionSchemaLifecycle:
 
     def test_sync_session_apply_schema_and_vector_search(self) -> None:
         class Blog(Node):
-            slug: str = Field(unique=True)
-            embedding: list[float] = VectorProperty(dimensions=1536, index_name="blog_idx")
+            slug: Mapped[str] = Field(unique=True)
+            embedding: Mapped[list[float]] = VectorProperty(dimensions=1536, index_name="blog_idx")
 
         session = Session()
         applied = session.apply_schema(Blog)
@@ -350,8 +350,8 @@ class TestSessionSchemaLifecycle:
 
     def test_sync_session_apply_schema_all_models(self) -> None:
         class AutoRegistered(Node):
-            key: str = Field(unique=True)
-            embed: list[float] = VectorProperty(dimensions=512)
+            key: Mapped[str] = Field(unique=True)
+            embed: Mapped[list[float]] = VectorProperty(dimensions=512)
 
         session = Session()
         applied = session.apply_schema()
@@ -361,8 +361,10 @@ class TestSessionSchemaLifecycle:
     @pytest.mark.asyncio
     async def test_async_session_apply_schema_and_vector_search(self) -> None:
         class AsyncBlog(Node):
-            slug: str = Field(unique=True)
-            embedding: list[float] = VectorProperty(dimensions=768, index_name="async_blog_idx")
+            slug: Mapped[str] = Field(unique=True)
+            embedding: Mapped[list[float]] = VectorProperty(
+                dimensions=768, index_name="async_blog_idx"
+            )
 
         session = AsyncSession()
         applied = await session.apply_schema(AsyncBlog)
@@ -398,8 +400,8 @@ class TestLiveEngineVectorIntegration:
             session = Session(driver, dialect="cypher")
 
             class LiveArticle(Node):
-                title: str = Field(index=True)
-                embedding: list[float] = VectorProperty(
+                title: Mapped[str] = Field(index=True)
+                embedding: Mapped[list[float]] = VectorProperty(
                     dimensions=4, similarity="cosine", index_name="live_art_vec_idx"
                 )
 
@@ -445,8 +447,8 @@ class TestLiveEngineVectorIntegration:
         session = Session(g, dialect="falkordb")
 
         class FalkorLiveDoc(Node):
-            title: str = Field(index=True)
-            vector: list[float] = VectorProperty(
+            title: Mapped[str] = Field(index=True)
+            vector: Mapped[list[float]] = VectorProperty(
                 dimensions=128, similarity="cosine", index_name="falkor_doc_vec_idx"
             )
 
@@ -474,8 +476,8 @@ class TestLiveEngineVectorIntegration:
             session = Session(driver, dialect="memgraph")
 
             class LiveMgArticle(Node):
-                title: str = Field(index=True)
-                embedding: list[float] = VectorProperty(
+                title: Mapped[str] = Field(index=True)
+                embedding: Mapped[list[float]] = VectorProperty(
                     dimensions=4, similarity="cosine", index_name="live_mg_art_vec_idx"
                 )
 

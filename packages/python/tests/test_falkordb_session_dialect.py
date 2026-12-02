@@ -17,6 +17,7 @@ import pytest
 from voyager_ogm import (
     AsyncSession,
     Field,
+    Mapped,
     Node,
     Query,
     Session,
@@ -34,8 +35,8 @@ KNOWS_TYPE = "ZZ_BH_B7_KNOWS"
 
 class ZzBhB7Person(Node):
     __label__ = PERSON_LABEL
-    id: int = Field(primary_key=True)
-    name: str = Field(index=True)
+    id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field(index=True)
     age: int
 
 
@@ -66,29 +67,29 @@ def _mock_falkor_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 
 
 def _filter_query() -> Query:
-    p = ZzBhB7Person("p")
+    p = ZzBhB7Person.alias("p")
     return Query.match(p).where(p.age > 30).return_(a=p.name)
 
 
 def _traversal_query() -> Query:
-    p = ZzBhB7Person("p")
-    q = ZzBhB7Person("q")
+    p = ZzBhB7Person.alias("p")
+    q = ZzBhB7Person.alias("q")
     return Query.match(p).to(KNOWS_TYPE).node(q).return_(a=p.name, b=q.name)
 
 
 def _aggregate_query() -> Query:
-    p = ZzBhB7Person("p")
+    p = ZzBhB7Person.alias("p")
     return Query.match(p).return_(total=fn.count(p.id))
 
 
 def _write_query() -> Query:
-    p = ZzBhB7Person("p")
+    p = ZzBhB7Person.alias("p")
     return Query.match(p).where(p.id == 1).set(p.name == "Ada").return_(a=p.name)
 
 
 def _exists_query() -> Query:
-    p1 = ZzBhB7Person("p1")
-    p2 = ZzBhB7Person("p2")
+    p1 = ZzBhB7Person.alias("p1")
+    p2 = ZzBhB7Person.alias("p2")
     sub = Query.match(p1).to(KNOWS_TYPE).node(p2)
     return Query.match(p1).where(fn.exists(sub)).return_(a=p1.name)
 
@@ -198,7 +199,7 @@ def test_falkordb_query_matches_cypher_except_rejected_constructs(query: Any) ->
 
 
 def test_falkordb_query_warns_about_path_modes_like_cypher() -> None:
-    p = ZzBhB7Person("p")
+    p = ZzBhB7Person.alias("p")
     query = Query.match(p).path_mode("TRAIL").return_(a=p.name)
 
     with pytest.warns(UserWarning, match="does not support explicit path search modes"):

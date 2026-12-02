@@ -9,16 +9,16 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from voyager_ogm import AsyncSession, Field, Node, Session, node
+from voyager_ogm import AsyncSession, Field, Mapped, Node, Session, node
 
 
 @node(label="EmbeddedTxPerson")
 class EmbeddedTxPerson(Node):
     """Identity-mapped node used by the embedded transaction tests."""
 
-    id: str = Field(primary_key=True)
-    name: str = Field()
-    balance: float = Field(default=0.0)
+    id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    balance: Mapped[float] = Field(default=0.0)
 
 
 def _duckdb_session() -> tuple[Any, Session]:

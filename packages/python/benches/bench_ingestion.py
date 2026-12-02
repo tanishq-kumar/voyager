@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import polars as pl
-from voyager_ogm import Field, Node, Session, node
+from voyager_ogm import Field, Mapped, Node, Session, node
 
 
 @node("Person")
 class Person(Node):
-    id: Field[int] = Field()
-    name: Field[str] = Field()
-    age: Field[int] = Field()
+    id: Mapped[int] = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 def test_bench_100k_polars_bulk_plan_generation(benchmark):

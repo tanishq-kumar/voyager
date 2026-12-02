@@ -20,6 +20,7 @@ from __future__ import annotations
 from voyager_ogm import (
     DuckDbBridge,
     Field,
+    Mapped,
     MockBridge,
     Node,
     Query,
@@ -32,13 +33,13 @@ from voyager_ogm import (
 
 @node(label="Person")
 class Person(Node):
-    name: str = Field()
-    age: int = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 @node(label="User")
 class User(Node):
-    name: str = Field()
+    name: Mapped[str] = Field()
 
 
 def main() -> None:
@@ -80,10 +81,10 @@ def main() -> None:
 
         # Execute through Voyager Session and OGM Query builder
         session_relate = Session(bridge=relate_bridge, dialect="cypher")
-        charlie = Person(alias="p", name="Charlie", age=32)
-        session_relate.execute(Query.create(charlie))
+        charlie = Person(name="Charlie", age=32)
+        session_relate.execute(Query.create(charlie, variable="p"))
 
-        p_query = Person(alias="p")
+        p_query = Person.alias("p")
         res_relate = session_relate.execute(
             Query.match(p_query).return_(name=p_query.name, age=p_query.age)
         )
@@ -136,7 +137,7 @@ def main() -> None:
     print("--- [4] High-Level Session Integration ---")
     mock = MockBridge()
     session = Session(bridge=mock, dialect="cypher")
-    u = User(alias="u")
+    u = User.alias("u")
     session.execute(Query.match(u).return_(u.name))
     print(f"Session executed query recorded in mock history: {mock.executed_queries[-1][0]}")
 

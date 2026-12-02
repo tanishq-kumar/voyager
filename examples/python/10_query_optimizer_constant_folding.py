@@ -22,12 +22,12 @@ import sys
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from voyager_ogm import Field, Node, Query, Relationship, node, relationship
+from voyager_ogm import Field, Mapped, Node, Query, Relationship, node, relationship
 
 
 @node(label="User")
 class User(Node):
-    user_id: str = Field(primary_key=True)
+    user_id: Mapped[str] = Field(primary_key=True)
     name: str
     age: int
     base_quota: int
@@ -35,7 +35,7 @@ class User(Node):
 
 @node(label="Event")
 class Event(Node):
-    event_id: str = Field(primary_key=True)
+    event_id: Mapped[str] = Field(primary_key=True)
     duration_sec: int
 
 
@@ -47,9 +47,9 @@ class Performed(Relationship):
 def main():
     print("=== Voyager OGM: Compile-Time Constant Folding & Query Optimizer ===\n")
 
-    u = User("u")
-    e = Event("e")
-    p = Performed("p")
+    u = User.alias("u")
+    e = Event.alias("e")
+    p = Performed.alias("p")
 
     # -------------------------------------------------------------------------
     # 1. Complex Arithmetic Subtree Folding (Retention Window Formula)

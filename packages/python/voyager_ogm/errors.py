@@ -58,6 +58,7 @@ ERROR_CODES: frozenset[str] = frozenset(
         "SCHEMA_VALIDATION_ERROR",
         "FIELD_CONSTRAINT_ERROR",
         "DUCKDB_MULTISTATEMENT_PARAMS",
+        "INVALID_INPUT",
     }
 )
 
@@ -87,6 +88,28 @@ DIAGNOSTIC_CODES: frozenset[str] = ERROR_CODES | WARNING_CODES | CONFORMANCE_COD
 
 class VoyagerRuntimeError(VoyagerError, RuntimeError):
     """Voyager OGM runtime error carrying a structured error code."""
+
+
+class VoyagerInputValueError(VoyagerError, ValueError):
+    """Voyager OGM input validation error carrying a structured error code."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *args: Any,
+        code: str = "INVALID_INPUT",
+        context: dict[str, Any] | None = None,
+        docs_url: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            message,
+            *args,
+            code=code,
+            context=context,
+            docs_url=docs_url,
+            **kwargs,
+        )
 
 
 class SchemaValidationError(VoyagerError):
@@ -1046,6 +1069,7 @@ __all__ = [
     "SchemaValidationError",
     "VoyagerDriverWarning",
     "VoyagerError",
+    "VoyagerInputValueError",
     "VoyagerQueryWarning",
     "VoyagerRuntimeError",
     "VoyagerSchemaWarning",

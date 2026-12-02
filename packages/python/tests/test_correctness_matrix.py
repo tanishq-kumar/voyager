@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -24,25 +25,25 @@ def reset_aliases():
 
 @node(label=["Person", "Actor", "Producer"])
 class MultiLabelPerson(Node):
-    name: str = Field()
-    age: int = Field()
-    net_worth: float = Field()
-    is_active: bool = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
+    net_worth: Mapped[float] = Field()
+    is_active: Mapped[bool] = Field()
 
 
 @node(label="Movie")
 class Movie(Node):
-    title: str = Field()
-    budget: float = Field()
+    title: Mapped[str] = Field()
+    budget: Mapped[float] = Field()
 
 
 @relationship(type_name="PRODUCED")
 class Produced(Relationship):
-    share: float = Field()
+    share: Mapped[float] = Field()
 
 
 def test_invalid_dialect_compilation_raises_value_error():
-    p = MultiLabelPerson("p")
+    p = MultiLabelPerson.alias("p")
     query = Query.match(p).return_(p.name)
 
     with pytest.raises(ValueError, match="Unsupported query dialect"):
@@ -53,7 +54,7 @@ def test_invalid_dialect_compilation_raises_value_error():
 
 
 def test_multi_label_node_generation_and_compilation():
-    p = MultiLabelPerson("p")
+    p = MultiLabelPerson.alias("p")
     query = Query.match(p).where(p.age >= 30).return_(p.name)
 
     cypher = query.compile("cypher")
@@ -67,12 +68,12 @@ def test_multi_label_node_generation_and_compilation():
 
 def test_deep_20_hop_linear_path_compilation():
     query = Query.match()
-    first = MultiLabelPerson()
+    first = MultiLabelPerson.alias()
     query.node(first)
 
     for _ in range(20):
-        m = Movie()
-        rel = Produced()
+        m = Movie.alias()
+        rel = Produced.alias()
         query.to(rel).node(m)
 
     query.return_(first.name).limit(10)
@@ -85,7 +86,7 @@ def test_deep_20_hop_linear_path_compilation():
 
 
 def test_all_comparison_operators_correctness():
-    p = MultiLabelPerson("p")
+    p = MultiLabelPerson.alias("p")
 
     q1 = Query.match(p).where(p.age == 25).return_(p.name).compile("cypher")
     assert "WHERE p.age = $p0" in q1.statement and q1.parameters == {"p0": 25}
@@ -124,22 +125,22 @@ def test_arrow_and_polars_data_integrity_and_null_checks():
 
 @node(label="Person")
 class SingleLabelPerson(Node):
-    name: str = Field()
-    age: int = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 def test_sql_pgq_multi_hop_compilation_accuracy():
     # Multi-label node must be rejected under #286
-    p_multi = MultiLabelPerson("p")
-    m = Movie("m")
-    rel = Produced("r")
+    p_multi = MultiLabelPerson.alias("p")
+    m = Movie.alias("m")
+    rel = Produced.alias("r")
     with pytest.raises(ValueError, match="multiple labels"):
         Query.match(p_multi).to(rel).hops(1, 4).node(m).return_(p_multi.name).compile(
             "sql_pgq", graph_name="hollywood"
         )
 
     # Single-label node compiles correctly
-    p = SingleLabelPerson("p")
+    p = SingleLabelPerson.alias("p")
     query = (
         Query.match(p)
         .to(rel)

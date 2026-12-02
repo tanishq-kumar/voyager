@@ -12,7 +12,7 @@ Reproduction scenario:
 
 import pytest
 from conftest import get_test_host, is_port_open
-from voyager_ogm import Field, Node, Query, Session, create_bridge
+from voyager_ogm import Field, Mapped, Node, Query, Session, create_bridge
 
 HOST = get_test_host()
 
@@ -24,7 +24,7 @@ def _is_age_reachable(host: str = HOST, port: int = 5455) -> bool:
 
 class LivePerson(Node):
     __label__ = "LivePerson"
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
     role: str = "Member"
 
@@ -82,17 +82,19 @@ def test_live_age_custom_graph_name_isolation() -> None:
         assert session_default.graph_name == "age_graph"
 
         # 1. CREATE a node through session_prod
-        p = LivePerson("p")
-        q_create = Query.create(LivePerson("p", id=101, name="Alice", role="Admin")).return_(p.name)
+        p = LivePerson.alias("p")
+        q_create = Query.create(
+            LivePerson(id=101, name="Alice", role="Admin"), variable="p"
+        ).return_(p.name)
         res_create = session_prod.execute(q_create)
         assert len(res_create) == 1
         assert "Alice" in str(res_create[0]["name"])
 
         # 2. Read it back through session_prod (must be found)
         q_read_alice = (
-            Query.match(LivePerson("p"))
-            .where(LivePerson("p").name == "Alice")
-            .return_(LivePerson("p").name, LivePerson("p").role)
+            Query.match(LivePerson.alias("p"))
+            .where(LivePerson.alias("p").name == "Alice")
+            .return_(LivePerson.alias("p").name, LivePerson.alias("p").role)
         )
         res_prod = session_prod.execute(q_read_alice)
         assert len(res_prod) == 1
@@ -105,16 +107,16 @@ def test_live_age_custom_graph_name_isolation() -> None:
         # 4. Include a session.transaction() write on production_graph
         with session_prod.transaction():
             q_tx_create = Query.create(
-                LivePerson("p", id=102, name="Bob", role="Engineer")
+                LivePerson(id=102, name="Bob", role="Engineer"), variable="p"
             ).return_(p.name)
             res_tx = session_prod.execute(q_tx_create)
             assert len(res_tx) == 1
 
         # Read Bob back from production_graph (must be found)
         q_read_bob = (
-            Query.match(LivePerson("p"))
-            .where(LivePerson("p").name == "Bob")
-            .return_(LivePerson("p").name)
+            Query.match(LivePerson.alias("p"))
+            .where(LivePerson.alias("p").name == "Bob")
+            .return_(LivePerson.alias("p").name)
         )
         res_bob_prod = session_prod.execute(q_read_bob)
         assert len(res_bob_prod) == 1

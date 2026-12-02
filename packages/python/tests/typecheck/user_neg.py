@@ -1,0 +1,40 @@
+"""Negative type-check module for the documented Voyager OGM model API.
+
+Every line marked ``# expect-error`` must produce at least one error under both
+mypy and ty. ``scripts/check_types.py`` verifies each marker.
+"""
+
+from __future__ import annotations
+
+from voyager_ogm import Field, Mapped, Node, Query, VectorProperty
+
+
+class BadDefaults(Node):
+    age: Mapped[int] = Field(default="x")  # expect-error
+    tags: Mapped[list[str]] = Field(default_factory=dict)  # expect-error
+    both: Mapped[int] = Field(default=0, default_factory=int)  # expect-error
+    vector: Mapped[list[float]] = VectorProperty(dimensions=3, default="x")  # expect-error
+
+
+class Person(Node):
+    name: Mapped[str] = Field(primary_key=True)
+    age: Mapped[int] = Field(default=0)
+
+
+ok = Person(name="a", age=1)
+bad_arg_type = Person(name="a", age="x")  # expect-error
+bad_missing = Person()  # expect-error
+bad_unknown = Person(name="a", unknown_kw=1)  # expect-error
+bad_alias = Person("p")  # expect-error
+wrong_read: str = ok.age  # expect-error
+ok.age = "x"  # expect-error
+class_wrong = Person.age > "x"  # expect-error
+class_missing = Person.nonexistent  # expect-error
+
+p = Person.alias("p")
+assert p[Person.age] > "x"  # expect-error
+p_age_wrong: str = p[Person.age]  # expect-error
+q_ok = Query.match(p).where(p[Person.age] > 1)
+q_bad = Query.match(p).where(Person.age > "x")  # expect-error
+
+class_field_metadata = Person.age.primary_key  # expect-error

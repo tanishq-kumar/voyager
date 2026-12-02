@@ -21,6 +21,7 @@ import pprint
 
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -32,13 +33,13 @@ from voyager_ogm import (
 
 @node(labels=["Person"])
 class Person(Node):
-    name: str = Field(primary_key=True)
-    age: int = Field(default=30)
+    name: Mapped[str] = Field(primary_key=True)
+    age: Mapped[int] = Field(default=30)
 
 
 @node(labels=["Movie"])
 class Movie(Node):
-    title: str = Field(primary_key=True)
+    title: Mapped[str] = Field(primary_key=True)
 
 
 @relationship(type_name="DIRECTED")
@@ -51,8 +52,8 @@ def main() -> None:
     print("[Example 16] Query Spec Interchange & Cross-Language ABI")
     print("=" * 70)
 
-    p = Person(alias="d")
-    m = Movie(alias="m")
+    p = Person.alias("d")
+    m = Movie.alias("m")
 
     # 1. Individual expression specs can be derived via expr.to_spec()
     pred_spec = (p.age >= 40).to_spec()

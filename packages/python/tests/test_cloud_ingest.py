@@ -11,6 +11,7 @@ from voyager_ogm import (
     AsyncMockBridge,
     AsyncSession,
     Field,
+    Mapped,
     MockBridge,
     Node,
     Relationship,
@@ -31,14 +32,14 @@ from voyager_ogm import (
 
 @node("User")
 class User(Node):
-    id: Field[int] = Field()
-    name: Field[str] = Field()
-    age: Field[int] = Field()
+    id: Mapped[int] = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 @relationship("FRIENDS_WITH")
 class FriendsWith(Relationship):
-    since: Field[int] = Field()
+    since: Mapped[int] = Field()
 
 
 @pytest.fixture(autouse=True)

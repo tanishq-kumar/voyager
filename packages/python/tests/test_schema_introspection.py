@@ -5,14 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from voyager_ogm import Field, Node, VoyagerError, export_schema, introspect_schema, node
+from voyager_ogm import Field, Mapped, Node, VoyagerError, export_schema, introspect_schema, node
 from voyager_ogm.schema_export import DEFAULT_SAMPLE_SIZE, _introspection_uri
 
 
 @node("IntroUnitPerson")
 class IntroUnitPerson(Node):
-    pid: str = Field(primary_key=True)
-    email: str = Field(unique=True)
+    pid: Mapped[str] = Field(primary_key=True)
+    email: Mapped[str] = Field(unique=True)
 
 
 class _HasUri:

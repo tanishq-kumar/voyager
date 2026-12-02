@@ -52,7 +52,7 @@ def _reset():
 
 
 def _compile(dialect: str, method: str, value: Any) -> tuple[str, dict[str, Any]]:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p)
         .where(getattr(p.name, method)(value))

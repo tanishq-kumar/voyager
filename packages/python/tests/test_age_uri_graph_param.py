@@ -16,7 +16,16 @@ from unittest.mock import MagicMock
 
 import pytest
 from conftest import get_test_host
-from voyager_ogm import Field, NativeClient, Node, Query, Session, VoyagerError, create_bridge
+from voyager_ogm import (
+    Field,
+    Mapped,
+    NativeClient,
+    Node,
+    Query,
+    Session,
+    VoyagerError,
+    create_bridge,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -239,7 +248,7 @@ class UriGraphProbe(Node):
     """Node used to prove which Apache AGE graph received a write."""
 
     __label__ = "UriGraphProbe"
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
 
 
@@ -281,17 +290,17 @@ def test_live_uri_graph_param_targets_selected_graph(scheme: str, param: str) ->
         marker = f"probe-{uuid.uuid4().hex}"
         try:
             assert session.graph_name == graph
-            probe = UriGraphProbe("p")
+            probe = UriGraphProbe.alias("p")
             created = session.execute(
-                Query.create(UriGraphProbe("p", id=1, name=marker)).return_(probe.name)
+                Query.create(UriGraphProbe(id=1, name=marker), variable="p").return_(probe.name)
             )
             assert len(created) == 1
             assert marker in str(created[0]["name"])
 
             read = session.execute(
-                Query.match(UriGraphProbe("p"))
-                .where(UriGraphProbe("p").name == marker)
-                .return_(UriGraphProbe("p").name)
+                Query.match(UriGraphProbe.alias("p"))
+                .where(UriGraphProbe.alias("p").name == marker)
+                .return_(UriGraphProbe.alias("p").name)
             )
             assert len(read) == 1
             assert marker in str(read[0]["name"])

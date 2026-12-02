@@ -88,7 +88,7 @@ def test_fresh_connection_session_loads_duckpgq() -> None:
         ).fetchone()
         assert loaded == (True,)
 
-        person = Person(alias="p")
+        person = Person.alias("p")
         _assert_person_names(session.execute(Query.match(person).return_(name=person.name)).all())
     finally:
         con.close()
@@ -103,7 +103,7 @@ def test_duckdb_uri_session_loads_duckpgq() -> None:
         _seed_person_table(con)
         session.execute('CREATE PROPERTY GRAPH zz_uri_pg VERTEX TABLES (person LABEL "Person")')
 
-        person = Person(alias="p")
+        person = Person.alias("p")
         _assert_person_names(session.execute(Query.match(person).return_(name=person.name)).all())
     finally:
         session.close()
@@ -120,7 +120,7 @@ def test_connection_that_already_loaded_duckpgq_keeps_working() -> None:
         con.execute('CREATE PROPERTY GRAPH zz_prepared_pg VERTEX TABLES (person LABEL "Person")')
 
         session = Session(bridge=con, dialect="duckpgq", graph_name="zz_prepared_pg")
-        person = Person(alias="p")
+        person = Person.alias("p")
         _assert_person_names(session.execute(Query.match(person).return_(name=person.name)).all())
 
         loaded = con.execute(

@@ -1,7 +1,7 @@
 """Query Authoring Style Equivalence Conformance Suite.
 
 Verifies that all ergonomic query authoring approaches supported by Voyager OGM:
-1. Model Instance Chaining (p = Person("p"))
+1. Model Alias Proxy Chaining (p = Person.alias("p"))
 2. Class Reference Auto-Aliasing (Query.match(Person))
 3. Raw String & Label Array Chaining (Query.match("p", labels=["Person"]))
 4. Step-by-Step Memgraph / GQLAlchemy Chaining (Query.match().node(...).to(...).node(...))
@@ -68,32 +68,32 @@ def _reset():
 def test_single_node_query_styles_equivalence():
     """Verifies that all 5 authoring styles for single node match produce identical Cypher."""
     # Style 1: Model Instance with Bound Fields
-    p = Person(alias="p")
+    p = Person.alias("p")
     q1 = Query.match(p).where(p.age > 30).return_(p.name).order_by(p.age)
 
     # Style 2: Raw Identifier & Labels
     q2 = (
         Query.match("p", labels=["Person"])
-        .where(Person("p").age > 30)
-        .return_(Person("p").name)
-        .order_by(Person("p").age)
+        .where(Person.alias("p").age > 30)
+        .return_(Person.alias("p").name)
+        .order_by(Person.alias("p").age)
     )
 
     # Style 3: GQLAlchemy / Step-by-step empty match start
     q3 = (
         Query.match()
         .node(labels=["Person"], variable="p")
-        .where(Person("p").age > 30)
-        .return_(Person("p").name)
-        .order_by(Person("p").age)
+        .where(Person.alias("p").age > 30)
+        .return_(Person.alias("p").name)
+        .order_by(Person.alias("p").age)
     )
 
     # Style 4: Single-Call Helper (match_node)
     q4 = (
         Query.match_node("p", "Person")
-        .where(Person("p").age > 30)
-        .return_(Person("p").name)
-        .order_by(Person("p").age)
+        .where(Person.alias("p").age > 30)
+        .return_(Person.alias("p").name)
+        .order_by(Person.alias("p").age)
     )
 
     c1 = q1.compile("cypher")
@@ -123,12 +123,12 @@ def test_single_node_query_styles_equivalence():
 def test_multi_hop_traversal_styles_equivalence():
     """Verifies that all authoring styles for (a:Person)-[r:KNOWS]->(b:Person) match identically."""
     # Style 1: Model Instance Traversal
-    a = Person(alias="a")
-    b = Person(alias="b")
+    a = Person.alias("a")
+    b = Person.alias("b")
     q1 = Query.match(a).to(Knows, var="r").node(b).where(a.name == "Alice").return_(b.name)
 
     # Style 2: Relationship Class Instance
-    q2 = Query.match(a).to(Knows(alias="r")).node(b).where(a.name == "Alice").return_(b.name)
+    q2 = Query.match(a).to(Knows.alias("r")).node(b).where(a.name == "Alice").return_(b.name)
 
     # Style 3: Raw Edge Type String & Variable
     q3 = (
@@ -145,8 +145,8 @@ def test_multi_hop_traversal_styles_equivalence():
         .node(labels=["Person"], variable="a")
         .to(edge_type="KNOWS", variable="r")
         .node(labels=["Person"], variable="b")
-        .where(Person("a").name == "Alice")
-        .return_(Person("b").name)
+        .where(Person.alias("a").name == "Alice")
+        .return_(Person.alias("b").name)
     )
 
     c1 = q1.compile("cypher")
@@ -175,7 +175,7 @@ def test_multi_hop_traversal_styles_equivalence():
 
 def test_projection_and_aliasing_styles_equivalence():
     """Verifies positional, keyword, and expression projection styles."""
-    p = Person(alias="p")
+    p = Person.alias("p")
 
     # Style 1: Keyword arguments (full_name=p.name, user_age=p.age)
     q1 = Query.match(p).return_(full_name=p.name, user_age=p.age)
@@ -198,7 +198,7 @@ def test_projection_and_aliasing_styles_equivalence():
 def test_mutation_creation_styles_equivalence():
     """Verifies node and path creation across different builder styles."""
     # Style 1: Model Instance Creation
-    p = Person(alias="p")
+    p = Person.alias("p")
     q1 = Query.create(p)
 
     # Style 2: Step-by-step create chaining

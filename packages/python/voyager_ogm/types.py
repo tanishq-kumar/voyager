@@ -19,6 +19,7 @@ from voyager_ogm.expressions import (
     Expression,
     FunctionExpr,
     LiteralExpr,
+    _ExpressionBase,
     to_expression,
 )
 
@@ -646,7 +647,7 @@ class Point(Expression):
                 return self == coerced
             except Exception:
                 return False
-        if isinstance(other, Expression):
+        if isinstance(other, _ExpressionBase):
             return super().__eq__(other)
         return False
 
@@ -659,7 +660,7 @@ class Point(Expression):
             eq_res = self.__eq__(other)
             if isinstance(eq_res, bool):
                 return not eq_res
-        if isinstance(other, Expression):
+        if isinstance(other, _ExpressionBase):
             return super().__ne__(other)
         return True
 

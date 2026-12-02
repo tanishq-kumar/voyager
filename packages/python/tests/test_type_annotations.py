@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 import voyager_ogm
 from voyager_ogm import (
+    AliasProxy,
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -34,8 +36,8 @@ class Developer:
 # Mix of type annotations and explicit Field constraints
 @node(label="Software")
 class Project:
-    title: str = Field(unique=True)
-    stars: int = Field(default=0, index=True)
+    title: Mapped[str] = Field(unique=True)
+    stars: Mapped[int] = Field(default=0, index=True)
     active: bool = True
 
 
@@ -46,8 +48,8 @@ class ContributedTo:
 
 
 def test_pure_type_annotation_field_detection():
-    dev = Developer()
-    assert isinstance(dev, Node)
+    dev = Developer.alias()
+    assert isinstance(dev, AliasProxy)
     assert dev.alias == "_developer_0"
     assert dev.labels == ["Developer"]
 
@@ -77,9 +79,9 @@ def test_schema_reflection_metadata():
 
 
 def test_query_with_pure_type_annotated_models():
-    d = Developer()
-    p = Project()
-    c = ContributedTo()
+    d = Developer.alias()
+    p = Project.alias()
+    c = ContributedTo.alias()
 
     query = (
         Query.match(d)

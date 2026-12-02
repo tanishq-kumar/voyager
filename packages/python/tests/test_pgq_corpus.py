@@ -217,14 +217,14 @@ def test_pgq_corpus_inventory():
 
 def test_compile_graph_table_matching_query1():
     """Compiles graph_table_matching.test Query 1 using the Voyager Python SDK."""
-    s = Student(alias="s")
-    sch = School(alias="sch")
+    s = Student.alias("s")
+    sch = School.alias("sch")
     q = (
         Query.match(s)
         .where(s.age >= 20)
         .to(EnrolledIn, "e")
         .node(sch)
-        .return_(s_name=s.name, sch_name=sch.name, enroll_year=EnrolledIn("e").year)
+        .return_(s_name=s.name, sch_name=sch.name, enroll_year=EnrolledIn.alias("e").year)
         .order_by(s.name)
     )
     compiled = q.compile("sql_pgq", graph_name="university_pg")
@@ -240,8 +240,8 @@ def test_compile_graph_table_matching_query1():
 
 def test_compile_graph_table_matching_query2():
     """Compiles graph_table_matching.test Query 2 using the Voyager Python SDK."""
-    s = Student(alias="s")
-    sch = School(alias="sch")
+    s = Student.alias("s")
+    sch = School.alias("sch")
     q = (
         Query.match(s)
         .to(EnrolledIn, "e")
@@ -258,8 +258,8 @@ def test_compile_graph_table_matching_query2():
 
 def test_compile_variable_length_paths_query():
     """Compiles variable_length_paths.test Query using the Voyager Python SDK."""
-    p1 = Person(alias="p1")
-    p2 = Person(alias="p2")
+    p1 = Person.alias("p1")
+    p2 = Person.alias("p2")
     q = (
         Query.match(p1)
         .where(p1.name == "Alice")
@@ -282,7 +282,7 @@ def test_compile_variable_length_paths_query():
 
 def test_compile_aggregations_grouping_query():
     """Compiles aggregations_grouping.test Query using the Voyager Python SDK."""
-    e = Employee(alias="e")
+    e = Employee.alias("e")
     q = (
         Query.match(e)
         .return_(dept=e.department, emp_count=e.id.count(), avg_salary=e.salary.avg())

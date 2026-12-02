@@ -12,6 +12,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import polars as pl
 
+from voyager_ogm.errors import VoyagerInputValueError
 from voyager_ogm.ingestion import BulkIngestionPlan
 
 _PAGINATION_PARAMETER_PATTERN = re.compile(
@@ -629,8 +630,7 @@ def _validate_savepoint_name(name: str) -> str:
 _SAFE_GRAPH_NAME_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
 
-class _VoyagerInputValueError(ValueError):
-    """Internal marker subclass for Voyager-originated input validation ValueErrors."""
+_VoyagerInputValueError = VoyagerInputValueError
 
 
 def validate_graph_name(graph_name: str) -> str:
@@ -648,12 +648,13 @@ def validate_graph_name(graph_name: str) -> str:
         The validated graph name.
 
     Raises:
-        ValueError: If graph_name is not a valid identifier.
+        VoyagerInputValueError: If graph_name is not a valid identifier.
     """
     if not isinstance(graph_name, str) or not _SAFE_GRAPH_NAME_REGEX.match(graph_name):
-        raise _VoyagerInputValueError(
+        raise VoyagerInputValueError(
             f"Invalid graph name {graph_name!r}. Graph names must be valid alphanumeric/underscore "
-            "identifiers (1-63 characters, starting with an ASCII letter or underscore)."
+            "identifiers (1-63 characters, starting with an ASCII letter or underscore).",
+            code="INVALID_INPUT",
         )
     return graph_name
 

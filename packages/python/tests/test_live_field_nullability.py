@@ -10,7 +10,7 @@ import socket
 
 import pytest
 from conftest import get_test_host
-from voyager_ogm import Field, NativeClient, Node, SchemaManager, Session, node
+from voyager_ogm import Field, Mapped, NativeClient, Node, SchemaManager, Session, node
 
 pytestmark = pytest.mark.live
 
@@ -20,21 +20,21 @@ PID = os.getpid()
 
 @node("Zz332InferredOnly")
 class Zz332InferredOnly(Node):
-    name: str = Field(unique=True)
-    age: int = Field(index=True)
-    nickname: str | None = Field(default=None)
+    name: Mapped[str] = Field(unique=True)
+    age: Mapped[int] = Field(index=True)
+    nickname: Mapped[str | None] = Field(default=None)
 
 
 @node("Zz332MemgraphNode")
 class Zz332MemgraphNode(Node):
-    uid: str = Field(primary_key=True)
-    code: str = Field(nullable=False)
+    uid: Mapped[str] = Field(primary_key=True)
+    code: Mapped[str] = Field(nullable=False)
     note: str | None
 
 
 @node("Zz332PgNode")
 class Zz332PgNode(Node):
-    uid: str = Field(primary_key=True)
+    uid: Mapped[str] = Field(primary_key=True)
     name: str
     note: str | None
 

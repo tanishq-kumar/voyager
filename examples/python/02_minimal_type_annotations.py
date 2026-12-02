@@ -17,12 +17,12 @@ Run with:
 
 from __future__ import annotations
 
-from voyager_ogm import Query, node, relationship
+from voyager_ogm import Node, Query, Relationship, node, relationship
 
 
 # 1. Define graph entities using standard Python type annotations
 @node
-class Developer:
+class Developer(Node):
     name: str
     age: int
     skills: list[str]
@@ -30,14 +30,14 @@ class Developer:
 
 
 @node
-class Project:
+class Project(Node):
     title: str
     stars: int = 0
     license: str = "MIT"
 
 
 @relationship
-class ContributedTo:
+class ContributedTo(Relationship):
     commits: int
     role: str = "Maintainer"
 
@@ -45,10 +45,10 @@ class ContributedTo:
 def main() -> None:
     print("=== Voyager OGM (Python) - Approach 1: Minimal Decorators & Type Hints ===\n")
 
-    # 2. Instantiate entities (auto-aliased: _developer_0, _project_0, _contributedto_0)
-    dev = Developer()
-    proj = Project()
-    contrib = ContributedTo()
+    # 2. Create typed query aliases (auto-aliased: _developer_0, _project_0, _contributedto_0)
+    dev = Developer.alias()
+    proj = Project.alias()
+    contrib = ContributedTo.alias()
 
     print(f"Auto-generated alias for dev:  {dev.alias}")
     print(f"Auto-generated alias for proj: {proj.alias}")

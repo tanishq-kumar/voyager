@@ -11,7 +11,15 @@ import types
 from typing import Any
 
 import pytest
-from voyager_ogm import Field, NativeSchemaRegistry, Node, Query, Session, reset_alias_counters
+from voyager_ogm import (
+    Field,
+    Mapped,
+    NativeSchemaRegistry,
+    Node,
+    Query,
+    Session,
+    reset_alias_counters,
+)
 from voyager_ogm.bridge import MockBridge
 from voyager_ogm.models import _model_identity, get_primary_key_field
 
@@ -174,8 +182,8 @@ def test_python_delegates_key_policy_to_native(
     calls: list[tuple[str, tuple[Any, ...]]] = []
 
     class ModelWithNativeKey(Node):
-        native_key: str = Field()
-        other: str = Field()
+        native_key: Mapped[str] = Field()
+        other: Mapped[str] = Field()
 
     class FakeRegistry:
         def has_node(self, identity: str) -> bool:
@@ -223,14 +231,14 @@ def test_python_delegates_key_policy_to_native(
 
 def test_subclass_does_not_inherit_parent_cached_primary_key() -> None:
     class ParentModel(Node):
-        parent_id: str = Field(primary_key=True)
-        name: str = Field()
+        parent_id: Mapped[str] = Field(primary_key=True)
+        name: Mapped[str] = Field()
 
     assert get_primary_key_field(ParentModel) == "parent_id"
 
     class ChildModel(ParentModel):
-        parent_id: str = Field()
-        child_id: str = Field(primary_key=True)
+        parent_id: Mapped[str] = Field()
+        child_id: Mapped[str] = Field(primary_key=True)
 
     assert get_primary_key_field(ChildModel) == "child_id"
     assert get_primary_key_field(ParentModel) == "parent_id"
@@ -238,8 +246,8 @@ def test_subclass_does_not_inherit_parent_cached_primary_key() -> None:
 
 def test_reregistration_refreshes_cached_primary_key() -> None:
     class RekeyedModel(Node):
-        first: str = Field(primary_key=True)
-        second: str = Field()
+        first: Mapped[str] = Field(primary_key=True)
+        second: Mapped[str] = Field()
 
     assert get_primary_key_field(RekeyedModel) == "first"
 

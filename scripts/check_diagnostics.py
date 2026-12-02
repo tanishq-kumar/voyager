@@ -469,6 +469,7 @@ _BASE_ERROR_CTORS = frozenset(
         "SchemaValidationError",
         "FieldConstraintError",
         "VoyagerTransactionError",
+        "VoyagerInputValueError",
         "wrap_driver_error",
     }
 )
@@ -857,6 +858,8 @@ def _scan_python_ast_calls(
                 raised_errors.append((rel, node.lineno, "FIELD_CONSTRAINT_ERROR"))
             elif canonical == "VoyagerTransactionError":
                 raised_errors.append((rel, node.lineno, "TRANSACTION_ERROR"))
+            elif canonical == "VoyagerInputValueError":
+                raised_errors.append((rel, node.lineno, "INVALID_INPUT"))
         elif is_warnings_warn:
             cat_arg: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
             if cat_arg is None:

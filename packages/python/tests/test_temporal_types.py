@@ -25,7 +25,7 @@ from voyager_ogm.bridge import (
     MockBridge,
     _adapt_falkordb_parameters,
 )
-from voyager_ogm.models import Field, Node
+from voyager_ogm.models import Field, Mapped, Node
 from voyager_ogm.session import Session
 from voyager_ogm.types import (
     _hydrate_date,
@@ -40,7 +40,7 @@ from voyager_ogm.types import (
 class Event(Node):
     """Test entity model with temporal attributes."""
 
-    name: str = Field(primary_key=True)
+    name: Mapped[str] = Field(primary_key=True)
     event_date: datetime.date
     start_time: datetime.time
     created_at: datetime.datetime

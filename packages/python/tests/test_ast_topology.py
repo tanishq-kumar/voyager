@@ -13,6 +13,7 @@ from voyager_ogm import (
     ColumnMeta,
     CompiledQuery,
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -28,19 +29,19 @@ from voyager_ogm.viewer.extractor import (
 
 @node(label="Person")
 class Person(Node):
-    name: str = Field(primary_key=True)
-    age: int = Field(default=30)
+    name: Mapped[str] = Field(primary_key=True)
+    age: Mapped[int] = Field(default=30)
 
 
 @node(label="Movie")
 class Movie(Node):
-    title: str = Field(primary_key=True)
-    released: int = Field(default=2000)
+    title: Mapped[str] = Field(primary_key=True)
+    released: Mapped[int] = Field(default=2000)
 
 
 @relationship(type_name="ACTED_IN")
 class ActedIn(Relationship):
-    role: str = Field(default="Actor")
+    role: Mapped[str] = Field(default="Actor")
 
 
 @relationship(type_name="DIRECTED")
@@ -51,9 +52,9 @@ class Directed(Relationship):
 class TestNativeAstTopologyExtraction:
     def test_query_extract_topology_multi_hop(self):
         """Verifies direct Query.extract_topology() extraction from the native AST arena."""
-        p = Person(alias="p")
-        m = Movie(alias="m")
-        act = ActedIn(alias="a")
+        p = Person.alias("p")
+        m = Movie.alias("m")
+        act = ActedIn.alias("a")
 
         q = (
             Query.match(p)
@@ -93,11 +94,11 @@ class TestNativeAstTopologyExtraction:
 
     def test_branching_and_reused_node_topology(self):
         """Verifies deduplication of node instances when patterns branch or traverse."""
-        p = Person(alias="p")
-        m1 = Movie(alias="m1")
-        m2 = Movie(alias="m2")
-        a1 = ActedIn(alias="a1")
-        a2 = ActedIn(alias="a2")
+        p = Person.alias("p")
+        m1 = Movie.alias("m1")
+        m2 = Movie.alias("m2")
+        a1 = ActedIn.alias("a1")
+        a2 = ActedIn.alias("a2")
 
         q = Query.match(p).to(a1).node(m1).match(p).to(a2).node(m2).return_(p.name)
 
@@ -160,9 +161,9 @@ class TestRawQueryTopologyExtraction:
 class TestColumnMetaIntegration:
     def test_compiled_query_columns_metadata(self):
         """Verifies that Query.compile() populates ColumnMeta on CompiledQuery."""
-        p = Person(alias="p")
-        m = Movie(alias="m")
-        act = ActedIn(alias="a")
+        p = Person.alias("p")
+        m = Movie.alias("m")
+        act = ActedIn.alias("a")
 
         q = Query.match(p).to(act).node(m).return_(p.name, p.age, title_alias=m.title)
 
@@ -185,7 +186,7 @@ class TestColumnMetaIntegration:
 
     def test_compiled_query_multi_dialect_columns(self):
         """Verifies columns populated across Cypher, GQL, and SQL:PGQ emitters."""
-        p = Person(alias="p")
+        p = Person.alias("p")
         q = Query.match(p).return_(user_name=p.name)
 
         c_cypher = q.compile("cypher")
@@ -243,14 +244,14 @@ class TestTopologyAstStringParityCorpus:
         topo_str = extract_topology_from_query("MATCH (p:Person) RETURN p")
         assert topo_str["version"] == 1
 
-        p = Person(alias="p")
+        p = Person.alias("p")
         topo_ast = Query.match(p).return_(p.name).extract_topology()
         assert topo_ast["version"] == 1
 
     def test_parity_archetype_1_outgoing_with_where(self):
-        p = Person(alias="p")
-        m = Movie(alias="m")
-        act = ActedIn(alias="a")
+        p = Person.alias("p")
+        m = Movie.alias("m")
+        act = ActedIn.alias("a")
         q = (
             Query.match(p)
             .where(p.name == "Keanu")
@@ -265,9 +266,9 @@ class TestTopologyAstStringParityCorpus:
         _assert_topology_parity(topo_ast, topo_str)
 
     def test_parity_archetype_2_incoming(self):
-        p = Person(alias="p")
-        m = Movie(alias="m")
-        act = ActedIn(alias="a")
+        p = Person.alias("p")
+        m = Movie.alias("m")
+        act = ActedIn.alias("a")
         q = Query.match(m).from_(act).node(p).return_(m.title, p.name)
         topo_ast = q.extract_topology()
         compiled = q.compile("cypher")
@@ -275,11 +276,11 @@ class TestTopologyAstStringParityCorpus:
         _assert_topology_parity(topo_ast, topo_str)
 
     def test_parity_archetype_3_two_hop_traversal(self):
-        p1 = Person(alias="p1")
-        m = Movie(alias="m")
-        p2 = Person(alias="p2")
-        a1 = ActedIn(alias="a1")
-        d = Directed(alias="d")
+        p1 = Person.alias("p1")
+        m = Movie.alias("m")
+        p2 = Person.alias("p2")
+        a1 = ActedIn.alias("a1")
+        d = Directed.alias("d")
         q = Query.match(p1).to(a1).node(m).from_(d).node(p2).return_(p1.name, p2.name)
         topo_ast = q.extract_topology()
         compiled = q.compile("cypher")
@@ -287,11 +288,11 @@ class TestTopologyAstStringParityCorpus:
         _assert_topology_parity(topo_ast, topo_str)
 
     def test_parity_archetype_4_branching_paths(self):
-        p = Person(alias="p")
-        m1 = Movie(alias="m1")
-        m2 = Movie(alias="m2")
-        a1 = ActedIn(alias="a1")
-        a2 = ActedIn(alias="a2")
+        p = Person.alias("p")
+        m1 = Movie.alias("m1")
+        m2 = Movie.alias("m2")
+        a1 = ActedIn.alias("a1")
+        a2 = ActedIn.alias("a2")
         q = Query.match(p).to(a1).node(m1).match(p).to(a2).node(m2).return_(p.name)
         topo_ast = q.extract_topology()
         compiled = q.compile("cypher")
@@ -299,7 +300,7 @@ class TestTopologyAstStringParityCorpus:
         _assert_topology_parity(topo_ast, topo_str)
 
     def test_parity_archetype_5_standalone_node_with_predicates(self):
-        p = Person(alias="p")
+        p = Person.alias("p")
         q = Query.match(p).where(p.name == "Alice").return_(p.name)
         topo_ast = q.extract_topology()
         query_str = "MATCH (p:Person) WHERE p.name = 'Alice' RETURN p.name"

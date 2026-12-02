@@ -21,6 +21,7 @@ from voyager_ogm import (
     AsyncSession,
     Field,
     FieldConstraintError,
+    Mapped,
     Node,
     Relationship,
     SchemaValidationError,
@@ -51,7 +52,7 @@ class TestFieldConstraintErrorType:
 
     def test_error_attributes_and_message(self) -> None:
         class Person(Node):
-            age: int = Field(ge=0)
+            age: Mapped[int] = Field(ge=0)
 
         with pytest.raises(FieldConstraintError) as exc_info:
             Person(age=-5)
@@ -71,7 +72,7 @@ class TestPatternConstraint:
 
     def test_pattern_boundary_accept_and_reject(self) -> None:
         class User(Node):
-            email: str = Field(pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+            email: Mapped[str] = Field(pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
         # Accept exact fullmatch
         u = User(email="ada@example.com")
@@ -96,7 +97,7 @@ class TestPatternConstraint:
         regex = re.compile(r"^[A-Z]{3}-\d{3}$")
 
         class Code(Node):
-            code: str = Field(pattern=regex)
+            code: Mapped[str] = Field(pattern=regex)
 
         c = Code(code="ABC-123")
         assert c.get("code") == "ABC-123"
@@ -110,7 +111,7 @@ class TestNumericBoundsConstraints:
 
     def test_ge_boundary(self) -> None:
         class Account(Node):
-            balance: int = Field(ge=10)
+            balance: Mapped[int] = Field(ge=10)
 
         # Accept at boundary
         a10 = Account(balance=10)
@@ -128,7 +129,7 @@ class TestNumericBoundsConstraints:
 
     def test_gt_boundary(self) -> None:
         class Product(Node):
-            price: float = Field(gt=10.0)
+            price: Mapped[float] = Field(gt=10.0)
 
         # Reject at boundary
         with pytest.raises(FieldConstraintError) as exc:
@@ -146,7 +147,7 @@ class TestNumericBoundsConstraints:
 
     def test_le_boundary(self) -> None:
         class Rating(Node):
-            score: int = Field(le=5)
+            score: Mapped[int] = Field(le=5)
 
         # Accept at boundary
         r5 = Rating(score=5)
@@ -164,7 +165,7 @@ class TestNumericBoundsConstraints:
 
     def test_lt_boundary(self) -> None:
         class Discount(Node):
-            pct: float = Field(lt=1.0)
+            pct: Mapped[float] = Field(lt=1.0)
 
         # Reject at boundary
         with pytest.raises(FieldConstraintError) as exc:
@@ -184,7 +185,7 @@ class TestNumericBoundsConstraints:
         """Requirement 2: bool must not pass as an int for ge/gt/le/lt."""
 
         class Counter(Node):
-            count: int = Field(ge=0, le=5)
+            count: Mapped[int] = Field(ge=0, le=5)
 
         # Passing True or False directly must be rejected, not treated as 1 or 0
         with pytest.raises(FieldConstraintError) as exc_true:
@@ -208,7 +209,7 @@ class TestLengthConstraints:
 
     def test_string_length_boundaries(self) -> None:
         class Article(Node):
-            title: str = Field(min_length=3, max_length=5)
+            title: Mapped[str] = Field(min_length=3, max_length=5)
 
         # Accept at lower boundary
         a3 = Article(title="abc")
@@ -236,7 +237,7 @@ class TestLengthConstraints:
 
     def test_list_length_boundaries(self) -> None:
         class Team(Node):
-            members: list[str] = Field(min_length=1, max_length=3)
+            members: Mapped[list[str]] = Field(min_length=1, max_length=3)
 
         # Accept at lower boundary
         t1 = Team(members=["Alice"])
@@ -262,7 +263,7 @@ class TestChoicesConstraint:
 
     def test_choices_strings(self) -> None:
         class Ticket(Node):
-            status: str = Field(choices=["open", "in_progress", "closed"])
+            status: Mapped[str] = Field(choices=["open", "in_progress", "closed"])
 
         t = Ticket(status="open")
         assert t.get("status") == "open"
@@ -274,7 +275,7 @@ class TestChoicesConstraint:
 
     def test_choices_numbers(self) -> None:
         class Level(Node):
-            priority: int = Field(choices=[1, 2, 3])
+            priority: Mapped[int] = Field(choices=[1, 2, 3])
 
         lvl = Level(priority=2)
         assert lvl.get("priority") == 2
@@ -290,11 +291,11 @@ class TestNullableAndNoneHandling:
     def test_none_accepted_on_creation(self) -> None:
         class Item(Node):
             # nullable=False, with and without constraints
-            req_plain: str = Field(nullable=False)
-            req_constrained: int = Field(nullable=False, ge=10)
+            req_plain: Mapped[str] = Field(nullable=False)
+            req_constrained: Mapped[int] = Field(nullable=False, ge=10)
             # nullable=True, with and without constraints
-            opt_plain: str = Field(nullable=True)
-            opt_constrained: str = Field(nullable=True, pattern=r"^[A-Z]+$")
+            opt_plain: Mapped[str] = Field(nullable=True)
+            opt_constrained: Mapped[str] = Field(nullable=True, pattern=r"^[A-Z]+$")
 
         # None is accepted on creation for all fields
         item = Item(
@@ -310,10 +311,10 @@ class TestNullableAndNoneHandling:
 
     def test_none_accepted_on_assignment(self) -> None:
         class Item(Node):
-            req_plain: str = Field(nullable=False)
-            req_constrained: int = Field(nullable=False, ge=10)
-            opt_plain: str = Field(nullable=True)
-            opt_constrained: str = Field(nullable=True, pattern=r"^[A-Z]+$")
+            req_plain: Mapped[str] = Field(nullable=False)
+            req_constrained: Mapped[int] = Field(nullable=False, ge=10)
+            opt_plain: Mapped[str] = Field(nullable=True)
+            opt_constrained: Mapped[str] = Field(nullable=True, pattern=r"^[A-Z]+$")
 
         item = Item(
             req_plain="hello",
@@ -334,11 +335,11 @@ class TestNullableAndNoneHandling:
 
     def test_none_accepted_on_save_mock_bridge(self) -> None:
         class Item(Node):
-            item_id: str = Field(primary_key=True)
-            req_plain: str = Field(nullable=False)
-            req_constrained: int = Field(nullable=False, ge=10)
-            opt_plain: str = Field(nullable=True)
-            opt_constrained: str = Field(nullable=True, pattern=r"^[A-Z]+$")
+            item_id: Mapped[str] = Field(primary_key=True)
+            req_plain: Mapped[str] = Field(nullable=False)
+            req_constrained: Mapped[int] = Field(nullable=False, ge=10)
+            opt_plain: Mapped[str] = Field(nullable=True)
+            opt_constrained: Mapped[str] = Field(nullable=True, pattern=r"^[A-Z]+$")
 
         mock = MockBridge()
         session = Session(bridge=mock, enable_identity_map=True)
@@ -367,11 +368,11 @@ class TestNullableAndNoneHandling:
     @pytest.mark.asyncio
     async def test_none_accepted_on_async_save_mock_bridge(self) -> None:
         class Item(Node):
-            item_id: str = Field(primary_key=True)
-            req_plain: str = Field(nullable=False)
-            req_constrained: int = Field(nullable=False, ge=10)
-            opt_plain: str = Field(nullable=True)
-            opt_constrained: str = Field(nullable=True, pattern=r"^[A-Z]+$")
+            item_id: Mapped[str] = Field(primary_key=True)
+            req_plain: Mapped[str] = Field(nullable=False)
+            req_constrained: Mapped[int] = Field(nullable=False, ge=10)
+            opt_plain: Mapped[str] = Field(nullable=True)
+            opt_constrained: Mapped[str] = Field(nullable=True, pattern=r"^[A-Z]+$")
 
         async_mock = AsyncMockBridge()
         session = AsyncSession(bridge=async_mock, enable_identity_map=True)
@@ -390,11 +391,11 @@ class TestNullableAndNoneHandling:
 
     def test_none_accepted_on_session_flush(self) -> None:
         class Item(Node):
-            item_id: str = Field(primary_key=True)
-            req_plain: str = Field(nullable=False)
-            req_constrained: int = Field(nullable=False, ge=10)
-            opt_plain: str = Field(nullable=True)
-            opt_constrained: str = Field(nullable=True, pattern=r"^[A-Z]+$")
+            item_id: Mapped[str] = Field(primary_key=True)
+            req_plain: Mapped[str] = Field(nullable=False)
+            req_constrained: Mapped[int] = Field(nullable=False, ge=10)
+            opt_plain: Mapped[str] = Field(nullable=True)
+            opt_constrained: Mapped[str] = Field(nullable=True, pattern=r"^[A-Z]+$")
 
         mock = MockBridge()
         session = Session(bridge=mock, enable_identity_map=True)
@@ -423,7 +424,7 @@ class TestAttributeAssignmentValidation:
 
     def test_assignment_rejection_leaves_state_uncorrupted(self) -> None:
         class Person(Node):
-            age: int = Field(ge=0, le=120)
+            age: Mapped[int] = Field(ge=0, le=120)
 
         p = Person(age=30)
         p.clear_dirty()
@@ -447,8 +448,8 @@ class TestSaveAndFlushPaths:
 
     def test_node_save_validates_and_persists(self) -> None:
         class User(Node):
-            user_id: str = Field(primary_key=True)
-            age: int = Field(ge=0)
+            user_id: Mapped[str] = Field(primary_key=True)
+            age: Mapped[int] = Field(ge=0)
 
         mock = MockBridge()
         session = Session(bridge=mock, enable_identity_map=True)
@@ -463,8 +464,8 @@ class TestSaveAndFlushPaths:
 
     def test_node_save_rejects_invalid_dirty_fields(self) -> None:
         class User(Node):
-            user_id: str = Field(primary_key=True)
-            age: int = Field(ge=0)
+            user_id: Mapped[str] = Field(primary_key=True)
+            age: Mapped[int] = Field(ge=0)
 
         mock = MockBridge()
         session = Session(bridge=mock, enable_identity_map=True)
@@ -483,8 +484,8 @@ class TestSaveAndFlushPaths:
     @pytest.mark.asyncio
     async def test_node_async_save_validates(self) -> None:
         class User(Node):
-            user_id: str = Field(primary_key=True)
-            age: int = Field(ge=0)
+            user_id: Mapped[str] = Field(primary_key=True)
+            age: Mapped[int] = Field(ge=0)
 
         async_mock = AsyncMockBridge()
         session = AsyncSession(bridge=async_mock, enable_identity_map=True)
@@ -500,8 +501,8 @@ class TestSaveAndFlushPaths:
 
     def test_session_register_validates_node(self) -> None:
         class User(Node):
-            user_id: str = Field(primary_key=True)
-            age: int = Field(ge=0)
+            user_id: Mapped[str] = Field(primary_key=True)
+            age: Mapped[int] = Field(ge=0)
 
         session = Session(enable_identity_map=True)
         user = User(user_id="u2", age=10)
@@ -516,8 +517,8 @@ class TestSaveAndFlushPaths:
 
     def test_session_flush_validates_all_dirty_nodes(self) -> None:
         class User(Node):
-            user_id: str = Field(primary_key=True)
-            age: int = Field(ge=0)
+            user_id: Mapped[str] = Field(primary_key=True)
+            age: Mapped[int] = Field(ge=0)
 
         mock = MockBridge()
         session = Session(bridge=mock, enable_identity_map=True)
@@ -542,7 +543,7 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class BadPattern(Node):
-                code: str = Field(pattern=r"[unclosed-bracket")
+                code: Mapped[str] = Field(pattern=r"[unclosed-bracket")
 
         assert exc.value.constraint == "pattern"
 
@@ -550,7 +551,7 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class EmptyRange(Node):
-                val: int = Field(ge=10, le=5)
+                val: Mapped[int] = Field(ge=10, le=5)
 
         assert exc.value.constraint == "ge"
 
@@ -558,7 +559,7 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class EmptyRange(Node):
-                val: int = Field(ge=10, lt=10)
+                val: Mapped[int] = Field(ge=10, lt=10)
 
         assert exc.value.constraint == "ge"
 
@@ -566,7 +567,7 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class EmptyRange(Node):
-                val: int = Field(gt=10, le=10)
+                val: Mapped[int] = Field(gt=10, le=10)
 
         assert exc.value.constraint == "gt"
 
@@ -574,7 +575,7 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class EmptyRange(Node):
-                val: int = Field(gt=10, lt=10)
+                val: Mapped[int] = Field(gt=10, lt=10)
 
         assert exc.value.constraint == "gt"
 
@@ -582,7 +583,7 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class BadLength(Node):
-                name: str = Field(min_length=10, max_length=5)
+                name: Mapped[str] = Field(min_length=10, max_length=5)
 
         assert exc.value.constraint == "min_length"
 
@@ -590,14 +591,14 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class NegMin(Node):
-                name: str = Field(min_length=-1)
+                name: Mapped[str] = Field(min_length=-1)
 
         assert exc.value.constraint == "min_length"
 
         with pytest.raises(FieldConstraintError) as exc2:
 
             class NegMax(Node):
-                name: str = Field(max_length=-5)
+                name: Mapped[str] = Field(max_length=-5)
 
         assert exc2.value.constraint == "max_length"
 
@@ -605,7 +606,7 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class NoChoice(Node):
-                status: str = Field(choices=[])
+                status: Mapped[str] = Field(choices=[])
 
         assert exc.value.constraint == "choices"
 
@@ -613,7 +614,7 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class BadType(Node):
-                age: int = Field(pattern=r"^\d+$")
+                age: Mapped[int] = Field(pattern=r"^\d+$")
 
         assert exc.value.constraint == "pattern"
 
@@ -621,7 +622,7 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class BadType(Node):
-                name: str = Field(ge=0)
+                name: Mapped[str] = Field(ge=0)
 
         assert exc.value.constraint == "ge"
 
@@ -629,7 +630,7 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class BadType(Node):
-                is_active: bool = Field(ge=0)
+                is_active: Mapped[bool] = Field(ge=0)
 
         assert exc.value.constraint == "ge"
         assert "bool" in str(exc.value)
@@ -638,7 +639,7 @@ class TestDeclarationTimeErrors:
         with pytest.raises(FieldConstraintError) as exc:
 
             class BadType(Node):
-                age: int = Field(min_length=1)
+                age: Mapped[int] = Field(min_length=1)
 
         assert exc.value.constraint == "min_length"
 
@@ -647,7 +648,7 @@ class TestDeclarationTimeErrors:
 
             @node
             class BadDecorated:
-                age: int = Field(ge=10, le=2)
+                age: Mapped[int] = Field(ge=10, le=2)
 
 
 class TestRelationshipConstraints:
@@ -655,8 +656,8 @@ class TestRelationshipConstraints:
 
     def test_relationship_init_and_assignment_validation(self) -> None:
         class Authored(Relationship, type_name="AUTHORED"):
-            weight: float = Field(ge=0.0, le=1.0)
-            role: str = Field(choices=["lead", "contributor"])
+            weight: Mapped[float] = Field(ge=0.0, le=1.0)
+            role: Mapped[str] = Field(choices=["lead", "contributor"])
 
         # Accept valid
         rel = Authored(weight=0.5, role="lead")

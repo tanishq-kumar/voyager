@@ -107,6 +107,7 @@ ignore = [
 convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
+"packages/python/voyager_ogm/models.py" = ["N802"]  # Field/VectorProperty are public factory names
 "packages/python/tests/*" = ["D"]
 "packages/python/benches/*" = ["D"]
 "scripts/*" = ["D"]
@@ -122,6 +123,9 @@ markers = [
     "live: marks tests that require live external database containers (Neo4j, Memgraph, Apache AGE, FalkorDB)",
 ]
 addopts = "-m 'not live'"
+filterwarnings = [
+    "error:.*is deprecated for query aliasing.*:DeprecationWarning",
+]
 
 [dependency-groups]
 dev = [

@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Relationship,
     SchemaManager,
@@ -27,9 +28,9 @@ CYPHER_ALIASES = ("cypher", "opencypher", "neo4j")
 
 @node(label="ZzBh15User")
 class ZzBh15User(Node):
-    zz_id: str = Field(primary_key=True)
-    name: str = Field(index=True)
-    email: str = Field(unique=True)
+    zz_id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field(index=True)
+    email: Mapped[str] = Field(unique=True)
 
 
 @relationship(
@@ -38,13 +39,13 @@ class ZzBh15User(Node):
     target_node=ZzBh15User,
 )
 class ZzBh15Follows(Relationship):
-    since: int = Field()
+    since: Mapped[int] = Field()
 
 
 @node(label="ZzBh15Vector")
 class ZzBh15Vector(Node):
-    zz_id: str = Field(primary_key=True)
-    embedding: list[float] = VectorProperty(
+    zz_id: Mapped[str] = Field(primary_key=True)
+    embedding: Mapped[list[float]] = VectorProperty(
         dimensions=4, similarity="cosine", index_name="idx_zzbh15vector_embedding"
     )
 

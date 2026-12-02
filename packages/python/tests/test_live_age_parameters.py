@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 from conftest import get_test_host, is_port_open
-from voyager_ogm import Field, Node, Query, Session
+from voyager_ogm import Field, Mapped, Node, Query, Session
 
 pytestmark = pytest.mark.live
 
@@ -34,7 +34,7 @@ BACKENDS = ("auto", "native", "bridge")
 class ParamNode(Node):
     __label__ = "Fix222Param"
 
-    key: str = Field(primary_key=True)
+    key: Mapped[str] = Field(primary_key=True)
     name: str
     score: int = 0
 
@@ -42,7 +42,7 @@ class ParamNode(Node):
 class ParamBulkNode(Node):
     __label__ = "Fix222Bulk"
 
-    key: str = Field(primary_key=True)
+    key: Mapped[str] = Field(primary_key=True)
     name: str
     score: int = 0
 
@@ -50,7 +50,7 @@ class ParamBulkNode(Node):
 class ParamValueNode(Node):
     __label__ = "Fix222Value"
 
-    key: str = Field(primary_key=True)
+    key: Mapped[str] = Field(primary_key=True)
     text: str | None = None
     number: int = 0
     flag: bool = False
@@ -123,7 +123,7 @@ def _normalize(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _match_all(session: Session, model: type[Node]) -> list[dict[str, Any]]:
     """Returns every node of a model in a deterministic normalized form."""
-    node = model("n")
+    node = model.alias("n")
     records = session.execute(Query.match(node).return_(node.key, node.name, node.score)).records
     return sorted(_normalize(records), key=lambda item: str(item["key"]))
 
@@ -139,7 +139,7 @@ def _run_match_where(backend: str) -> list[dict[str, Any]]:
             session.execute(
                 Query.create(ParamNode(key=key, name=name, score=score)).return_(ParamNode.key)
             )
-        node = ParamNode("n")
+        node = ParamNode.alias("n")
         result = session.execute(
             Query.match(node).where(node.name == "Alice").return_(node.key, node.name, node.score)
         )
@@ -195,7 +195,7 @@ def _run_bulk_and_flush(backend: str) -> dict[str, Any]:
 def _run_transaction_rollback(backend: str) -> dict[str, int]:
     """Writes parameterized nodes in a transaction and rolls back via an error."""
     with _age_session(backend) as session:
-        node = ParamNode("n")
+        node = ParamNode.alias("n")
         try:
             with session.transaction():
                 session.execute(
@@ -243,7 +243,7 @@ def _run_special_values(backend: str) -> list[dict[str, Any]]:
             items=items,
         )
         assert session.execute(Query.create(created).return_(ParamValueNode.key))
-        node = ParamValueNode("n")
+        node = ParamValueNode.alias("n")
         result = session.execute(
             Query.match(node)
             .where(node.key == "v1")
@@ -268,7 +268,7 @@ def _run_null_value(backend: str) -> list[dict[str, Any]]:
     with _age_session(backend) as session:
         created = ParamValueNode(key="null1", text=None)
         assert session.execute(Query.create(created).return_(ParamValueNode.key))
-        node = ParamValueNode("n")
+        node = ParamValueNode.alias("n")
         result = session.execute(Query.match(node).where(node.key == "null1").return_(node.text))
         return _normalize(result.records)
 
@@ -280,7 +280,7 @@ def _run_injection_payload(backend: str) -> list[dict[str, Any]]:
         session.execute(
             Query.create(ParamNode(key="inj", name=payload, score=9)).return_(ParamNode.key)
         )
-        node = ParamNode("n")
+        node = ParamNode.alias("n")
         result = session.execute(
             Query.match(node).where(node.name == payload).return_(node.key, node.name)
         )

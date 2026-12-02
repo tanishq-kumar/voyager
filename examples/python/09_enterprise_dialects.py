@@ -21,11 +21,11 @@ Run with:
 
 from __future__ import annotations
 
-from voyager_ogm import Query, node, relationship
+from voyager_ogm import Node, Query, Relationship, node, relationship
 
 
 @node(label=["Person", "Engineer"])
-class Engineer:
+class Engineer(Node):
     name: str
     experience_years: int
 
@@ -35,19 +35,19 @@ class Engineer:
 # The compiler rejects multi-label node patterns for `sql_pgq`, so the same
 # entity is declared with a single label for that target.
 @node(label="Engineer")
-class SingleLabelEngineer:
+class SingleLabelEngineer(Node):
     name: str
     experience_years: int
 
 
 @node(label="Service")
-class Microservice:
+class Microservice(Node):
     name: str
     language: str
 
 
 @relationship(type_name="MAINTAINS")
-class Maintains:
+class Maintains(Relationship):
     on_call: bool = True
 
 
@@ -56,9 +56,9 @@ def main() -> None:
     print("[Level 5: Enterprise] Universal Multi-Dialect Compilation")
     print("=" * 65)
 
-    eng = Engineer("eng")
-    svc = Microservice("svc")
-    maint = Maintains("rel")
+    eng = Engineer.alias("eng")
+    svc = Microservice.alias("svc")
+    maint = Maintains.alias("rel")
 
     # Build the multi-label graph query once in Python. It compiles for dialects
     # whose node patterns can require more than one label.
@@ -86,7 +86,7 @@ def main() -> None:
     # The same traversal is rebuilt from the single-label model; using `query`
     # here raises UnsupportedFeature because `:Person:Engineer` is a label
     # conjunction that a GRAPH_TABLE node pattern cannot express.
-    pgq_eng = SingleLabelEngineer("eng")
+    pgq_eng = SingleLabelEngineer.alias("eng")
     pgq_query = (
         Query.match(pgq_eng)
         .to(maint)

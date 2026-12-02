@@ -12,15 +12,24 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from voyager_ogm import Field, Node, Relationship, SchemaManager, Session, node, relationship
+from voyager_ogm import (
+    Field,
+    Mapped,
+    Node,
+    Relationship,
+    SchemaManager,
+    Session,
+    node,
+    relationship,
+)
 
 pytest.importorskip("duckdb")
 
 
 @node(label="BulkPerson")
 class BulkPerson(Node):
-    pid: str = Field(primary_key=True)
-    name: str = Field()
+    pid: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
 
 
 @relationship(
@@ -29,7 +38,7 @@ class BulkPerson(Node):
     target_node=BulkPerson,
 )
 class BulkFollows(Relationship):
-    since: int = Field()
+    since: Mapped[int] = Field()
 
 
 def _connect() -> Any:

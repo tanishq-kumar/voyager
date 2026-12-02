@@ -17,7 +17,16 @@ from typing import Any
 
 import pytest
 from conftest import get_test_host
-from voyager_ogm import Field, Node, Relationship, SchemaManager, Session, node, relationship
+from voyager_ogm import (
+    Field,
+    Mapped,
+    Node,
+    Relationship,
+    SchemaManager,
+    Session,
+    node,
+    relationship,
+)
 
 pytestmark = pytest.mark.live
 
@@ -30,16 +39,16 @@ REL_TYPE = f"ZZ335_REL_{PID}"
 
 @node(LABEL)
 class Zz335MemgraphNode(Node):
-    item_id: str = Field(primary_key=True)
-    email: str = Field(unique=True)
-    code: str = Field(nullable=False)
-    note: str | None = Field(default=None)
+    item_id: Mapped[str] = Field(primary_key=True)
+    email: Mapped[str] = Field(unique=True)
+    code: Mapped[str] = Field(nullable=False)
+    note: Mapped[str | None] = Field(default=None)
 
 
 @relationship(REL_TYPE)
 class Zz335MemgraphRel(Relationship):
-    weight: float = Field(default=1.0)
-    req_val: str = Field(nullable=False)
+    weight: Mapped[float] = Field(default=1.0)
+    req_val: Mapped[str] = Field(nullable=False)
 
 
 def _reachable(port: int = 7688) -> bool:

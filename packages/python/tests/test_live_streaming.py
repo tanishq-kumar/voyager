@@ -191,7 +191,7 @@ async def test_live_async_stream_cancel_then_reuse(engine: str) -> None:
             await task
         await asyncio.sleep(0)
         gc.collect()
-        await stream.aclose()
+        await stream.close()
         assert (await session.execute(_ping_query(engine))).all() == [{"n": 1}]
         assert session.active_stream_count == 0
     finally:

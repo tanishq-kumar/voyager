@@ -186,7 +186,7 @@ def test_tck_match_and_where_permutations(
     expected_names: list[str],
 ):
     """TCK Permutations: MATCH (p:Person) WHERE <predicates> RETURN p.name."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     preds = pred_builder(p)
     q = Query.match(p).where(*preds).return_(p.name).order_by(p.name)
 
@@ -283,8 +283,8 @@ def test_tck_traversal_direction_and_hops_permutations(
     expected_targets: list[str],
 ):
     """TCK Permutations: MATCH (a:Person)-[r:KNOWS*min..max]->(b:Person) WHERE a.name = $name."""
-    a = Person(alias="a")
-    b = Person(alias="b")
+    a = Person.alias("a")
+    b = Person.alias("b")
 
     q = Query.match(a)
     if min_h == 1 and max_h == 1:
@@ -348,7 +348,7 @@ def test_tck_return_order_and_pagination_permutations(
     expected_values: list[str],
 ):
     """TCK Permutations: RETURN [DISTINCT] p.name/city ORDER BY ... [SKIP n] [LIMIT m]."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     target_field = p.city if order_col == "city" else p.name
     sort_field = p.city if order_col == "city" else p.age
 
@@ -397,7 +397,7 @@ def test_tck_aggregations_and_grouping_permutations(
     expected_records: list[dict[str, Any]],
 ):
     """TCK Permutations: RETURN [p.city AS city,] count(p) AS count [ORDER BY city ASC]."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p)
     if group_by:
         q = q.return_(city=p.city, count=p.count()).order_by(p.city)
@@ -422,22 +422,22 @@ def test_tck_aggregations_and_grouping_permutations(
     [
         (
             "create_node",
-            lambda: Query.create(Person(alias="p")),
+            lambda: Query.create(Person.alias("p")),
             "CREATE (p:Person)",
             {},
         ),
         (
             "create_path",
-            lambda: Query.create(Person(alias="a")).to(Knows(alias="r")).node(Person(alias="b")),
+            lambda: Query.create(Person.alias("a")).to(Knows.alias("r")).node(Person.alias("b")),
             "CREATE (a:Person)-[r:KNOWS]->(b:Person)",
             {},
         ),
         (
             "merge_upsert",
             lambda: (
-                Query.merge(Person(alias="p"))
-                .on_create_set(Person("p").name == "Eva")
-                .on_match_set(Person("p").age == 30)
+                Query.merge(Person.alias("p"))
+                .on_create_set(Person.alias("p").name == "Eva")
+                .on_match_set(Person.alias("p").age == 30)
             ),
             "MERGE (p:Person) ON CREATE SET p.name = $p0 ON MATCH SET p.age = $p1",
             {"p0": "Eva", "p1": 30},
@@ -445,9 +445,9 @@ def test_tck_aggregations_and_grouping_permutations(
         (
             "set_multi_props",
             lambda: (
-                Query.match(Person(alias="p"))
-                .where(Person("p").name == "Dan")
-                .set(Person("p").age == 45, Person("p").city == "Oxford")
+                Query.match(Person.alias("p"))
+                .where(Person.alias("p").name == "Dan")
+                .set(Person.alias("p").age == 45, Person.alias("p").city == "Oxford")
             ),
             "MATCH (p:Person) WHERE p.name = $p0 SET p.age = $p1, p.city = $p2",
             {"p0": "Dan", "p1": 45, "p2": "Oxford"},
@@ -455,9 +455,9 @@ def test_tck_aggregations_and_grouping_permutations(
         (
             "remove_property",
             lambda: (
-                Query.match(Person(alias="p"))
-                .where(Person("p").name == "Dan")
-                .remove(Person("p").city)
+                Query.match(Person.alias("p"))
+                .where(Person.alias("p").name == "Dan")
+                .remove(Person.alias("p").city)
             ),
             "MATCH (p:Person) WHERE p.name = $p0 REMOVE p.city",
             {"p0": "Dan"},
@@ -465,9 +465,9 @@ def test_tck_aggregations_and_grouping_permutations(
         (
             "detach_delete",
             lambda: (
-                Query.match(Person(alias="p"))
-                .where(Person("p").age < 18)
-                .detach_delete(Person("p"))
+                Query.match(Person.alias("p"))
+                .where(Person.alias("p").age < 18)
+                .detach_delete(Person.alias("p"))
             ),
             "MATCH (p:Person) WHERE p.age < $p0 DETACH DELETE p",
             {"p0": 18},
@@ -504,25 +504,25 @@ def test_tck_mutation_and_dml_permutations(
     ("action_fn", "expected_cypher", "expected_params"),
     [
         (
-            lambda: Query.unwind("batch", "row").create(Person(alias="p")),
+            lambda: Query.unwind("batch", "row").create(Person.alias("p")),
             "UNWIND $batch AS row CREATE (p:Person)",
             {},
         ),
         (
-            lambda: Query.unwind("payload_items", "item").create(Company(alias="c")),
+            lambda: Query.unwind("payload_items", "item").create(Company.alias("c")),
             "UNWIND $payload_items AS item CREATE (c:Company)",
             {},
         ),
         (
             lambda: Query.load_csv("file:///data.csv", with_headers=True, alias="row").create(
-                Person(alias="p")
+                Person.alias("p")
             ),
             "LOAD CSV WITH HEADERS FROM $p0 AS row CREATE (p:Person)",
             {"p0": "file:///data.csv"},
         ),
         (
             lambda: Query.load_csv("file:///raw.csv", with_headers=False, alias="line").create(
-                Person(alias="p")
+                Person.alias("p")
             ),
             "LOAD CSV FROM $p0 AS line CREATE (p:Person)",
             {"p0": "file:///raw.csv"},
@@ -560,8 +560,8 @@ def test_tck_bulk_and_procedure_permutations(
 
 def test_tck_optional_match_outer_join_null_semantics(neo4j_session: Session | None):
     """TCK: MATCH (a:Person) OPTIONAL MATCH (a)-[r:WORKS_AT]->(c:Company) RETURN a.name, c.name."""
-    a = Person(alias="a")
-    c = Company(alias="c")
+    a = Person.alias("a")
+    c = Company.alias("c")
     q = (
         Query.match(a)
         .optional_match(a)

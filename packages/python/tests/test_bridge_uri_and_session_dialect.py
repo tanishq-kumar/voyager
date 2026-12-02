@@ -13,6 +13,7 @@ from voyager_ogm import (
     AsyncSession,
     DuckDbBridge,
     Field,
+    Mapped,
     Neo4jBoltBridge,
     Node,
     PostgresBridge,
@@ -23,7 +24,7 @@ from voyager_ogm import (
 
 
 class _Person(Node):
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
     age: int
 
@@ -77,7 +78,7 @@ class _MockPgConnection:
 
 def test_age_modulo_percent_escaped_preserving_placeholder() -> None:
     """Modulo % inside $$ ... $$ is escaped to %% while trailing , %s stays intact."""
-    p = _Person("p")
+    p = _Person.alias("p")
     compiled = Query.match(p).return_(m=(p.age % 10)).compile("age", graph_name="g")
 
     conn = _MockPgConnection(fetchone_return=(1,))
@@ -110,7 +111,7 @@ def test_async_postgres_bridge_uses_same_age_percent_escaping() -> None:
     """AsyncPostgresBridge delegates statement formatting with the same AGE % escaping."""
     conn = _MockPgConnection(fetchone_return=(1,))
     async_bridge = AsyncPostgresBridge(conn)
-    p = _Person("p")
+    p = _Person.alias("p")
     compiled = Query.match(p).return_(m=(p.age % 7)).compile("age", graph_name="g")
 
     stmt, params = async_bridge.sync_bridge._format_pgq_statement(

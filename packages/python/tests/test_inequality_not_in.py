@@ -28,7 +28,7 @@ def _reset():
 
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_inequality_compiles_to_angle_brackets(dialect: str) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = Query.match(p).where(p.age != 30).return_(p.name).compile(dialect, graph_name="g")
     assert "p.age <> $p0" in compiled.statement
     assert "!=" not in compiled.statement
@@ -37,7 +37,7 @@ def test_inequality_compiles_to_angle_brackets(dialect: str) -> None:
 
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_not_in_compiles_to_negated_in(dialect: str) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p)
         .where(p.name.not_in(["Mallory", "Eve"]))

@@ -6,6 +6,7 @@ import pytest
 from conftest import get_test_host, is_port_open
 from voyager_ogm import (
     Field,
+    Mapped,
     Query,
     Relationship,
     Session,
@@ -19,7 +20,7 @@ from voyager_ogm.models import reset_alias_counters
 
 @node(label="Feat192Person")
 class Feat192Person:
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
 
 
@@ -48,14 +49,14 @@ class Feat192Merge(Relationship, type_name="FEAT192_MERGE"):
 
 
 class Feat192MergeKeyed(Relationship, type_name="FEAT192_MERGE_KEYED"):
-    key: str = Field(primary_key=True)
+    key: Mapped[str] = Field(primary_key=True)
     note: str
     score: int = 5
 
 
 @node(label="Feat192LivePerson")
 class Feat192LivePerson:
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
 
 
@@ -66,7 +67,7 @@ class Feat192LiveKnows:
 
 @relationship(type_name="FEAT192_LIVE_MERGE")
 class Feat192LiveMerge:
-    key: str = Field(primary_key=True)
+    key: Mapped[str] = Field(primary_key=True)
     note: str
 
 
@@ -76,7 +77,7 @@ def _reset_aliases() -> None:
 
 
 def _people() -> tuple[Feat192Person, Feat192Person]:
-    return Feat192Person(alias="a"), Feat192Person(alias="b")
+    return Feat192Person.alias("a"), Feat192Person.alias("b")
 
 
 def test_create_relationship_compiles_exact_statements_for_all_dialects() -> None:
@@ -122,7 +123,7 @@ def test_create_relationship_accepts_alias_strings_and_optional_variable() -> No
         .match("b", labels="Feat192Person")
         .create_relationship(
             "a",
-            Feat192Knows(alias="ignored", since=2024),
+            Feat192Knows(since=2024),
             "b",
             variable="r",
         )
@@ -139,10 +140,15 @@ def test_create_relationship_accepts_alias_strings_and_optional_variable() -> No
 
 def test_create_relationship_uses_explicit_instance_alias() -> None:
     a, b = _people()
-    rel = Feat192Knows(alias="r", since=2024)
+    rel = Feat192Knows(since=2024)
+    rel_q = Feat192Knows.alias("r")
 
     compiled = (
-        Query.match(a).match(b).create_relationship(a, rel, b).return_(rel.since).compile("cypher")
+        Query.match(a)
+        .match(b)
+        .create_relationship(a, rel, b, variable="r")
+        .return_(rel_q.since)
+        .compile("cypher")
     )
     assert compiled.statement == (
         "MATCH (a:Feat192Person) MATCH (b:Feat192Person) "
@@ -207,7 +213,7 @@ def test_merge_relationship_uses_key_policy_and_sets() -> None:
         .match(b)
         .merge_relationship(
             a,
-            Feat192Merge(alias="r", key="k1", note="n"),
+            Feat192Merge(key="k1", note="n"),
             b,
             variable="r",
         )
@@ -254,9 +260,9 @@ def test_merge_relationship_key_only_omits_auto_alias() -> None:
 
 def test_merge_relationship_uses_explicit_instance_alias_without_variable() -> None:
     a, b = _people()
-    rel = Feat192MergeKeyed(alias="r", key="k1", note="n")
+    rel = Feat192MergeKeyed(key="k1", note="n")
 
-    compiled = Query.match(a).match(b).merge_relationship(a, rel, b).compile("cypher")
+    compiled = Query.match(a).match(b).merge_relationship(a, rel, b, variable="r").compile("cypher")
     assert compiled.statement == (
         "MATCH (a:Feat192Person) MATCH (b:Feat192Person) "
         "MERGE (a)-[r:FEAT192_MERGE_KEYED {key: $p0}]->(b) "
@@ -300,34 +306,36 @@ def _is_port_open(port: int, host: str = HOST) -> bool:
 
 
 def _exercise_create_relationship(session: Session, since: int = 2024) -> None:
-    a = Feat192LivePerson(alias="a", id=192_001, name="Alice")
-    b = Feat192LivePerson(alias="b", id=192_002, name="Bob")
+    a = Feat192LivePerson(id=192_001, name="Alice")
+    a_q = Feat192LivePerson.alias("a")
+    b = Feat192LivePerson(id=192_002, name="Bob")
+    b_q = Feat192LivePerson.alias("b")
 
-    cleaner = Feat192LivePerson(alias="n")
+    cleaner = Feat192LivePerson.alias("n")
     session.execute(Query.match(cleaner).detach_delete(cleaner))
 
-    session.execute(Query.create(a))
-    session.execute(Query.create(b))
+    session.execute(Query.create(a, variable="a"))
+    session.execute(Query.create(b, variable="b"))
 
     relationship_instance = Feat192LiveKnows(since=since)
     session.execute(
-        Query.match(a)
-        .where(a.id == 192_001)
-        .match(b)
-        .where(b.id == 192_002)
-        .create_relationship(a, relationship_instance, b)
+        Query.match(a_q)
+        .where(a_q.id == 192_001)
+        .match(b_q)
+        .where(b_q.id == 192_002)
+        .create_relationship(a_q, relationship_instance, b_q)
     )
 
-    rel = Feat192LiveKnows(alias="r")
+    rel = Feat192LiveKnows.alias("r")
     rows = session.execute(
-        Query.match(a)
-        .where(a.id == 192_001)
+        Query.match(a_q)
+        .where(a_q.id == 192_001)
         .to(rel)
-        .node(b)
-        .where(b.id == 192_002)
+        .node(b_q)
+        .where(b_q.id == 192_002)
         .return_(
-            source=a.id,
-            target=b.id,
+            source=a_q.id,
+            target=b_q.id,
             rel_type=fn.type_(rel),
             since=rel.since,
         )
@@ -344,40 +352,42 @@ def _exercise_create_relationship(session: Session, since: int = 2024) -> None:
 
 
 def _exercise_merge_relationship_no_variable(session: Session) -> None:
-    a = Feat192LivePerson(alias="a", id=192_011, name="Alice")
-    b = Feat192LivePerson(alias="b", id=192_012, name="Bob")
+    a = Feat192LivePerson(id=192_011, name="Alice")
+    a_q = Feat192LivePerson.alias("a")
+    b = Feat192LivePerson(id=192_012, name="Bob")
+    b_q = Feat192LivePerson.alias("b")
 
-    cleaner = Feat192LivePerson(alias="n")
+    cleaner = Feat192LivePerson.alias("n")
     session.execute(Query.match(cleaner).detach_delete(cleaner))
 
-    session.execute(Query.create(a))
-    session.execute(Query.create(b))
+    session.execute(Query.create(a, variable="a"))
+    session.execute(Query.create(b, variable="b"))
 
     first = Feat192LiveMerge(key="k1", note="first")
     session.execute(
-        Query.match(a)
-        .where(a.id == 192_011)
-        .match(b)
-        .where(b.id == 192_012)
-        .merge_relationship(a, first, b)
+        Query.match(a_q)
+        .where(a_q.id == 192_011)
+        .match(b_q)
+        .where(b_q.id == 192_012)
+        .merge_relationship(a_q, first, b_q)
     )
 
     second = Feat192LiveMerge(key="k1", note="second")
     session.execute(
-        Query.match(a)
-        .where(a.id == 192_011)
-        .match(b)
-        .where(b.id == 192_012)
-        .merge_relationship(a, second, b)
+        Query.match(a_q)
+        .where(a_q.id == 192_011)
+        .match(b_q)
+        .where(b_q.id == 192_012)
+        .merge_relationship(a_q, second, b_q)
     )
 
-    rel = Feat192LiveMerge(alias="r")
+    rel = Feat192LiveMerge.alias("r")
     rows = session.execute(
-        Query.match(a)
-        .where(a.id == 192_011)
+        Query.match(a_q)
+        .where(a_q.id == 192_011)
         .to(rel)
-        .node(b)
-        .where(b.id == 192_012)
+        .node(b_q)
+        .where(b_q.id == 192_012)
         .return_(note=rel.note)
     )
 

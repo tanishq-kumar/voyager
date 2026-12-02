@@ -23,6 +23,7 @@ from voyager_ogm import (
     Field,
     HybridQuery,
     HybridSession,
+    Mapped,
     MockBridge,
     Node,
     PropertyGraph,
@@ -68,20 +69,20 @@ if HAS_SQLALCHEMY:
 
 @node(label="GraphUser")
 class GraphUser(Node):
-    user_id: int = Field(primary_key=True)
-    name: str = Field()
+    user_id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
 
 
 @node(label="Server")
 class Server(Node):
-    server_id: str = Field(primary_key=True)
-    hostname: str = Field()
-    region: str = Field()
+    server_id: Mapped[str] = Field(primary_key=True)
+    hostname: Mapped[str] = Field()
+    region: Mapped[str] = Field()
 
 
 @relationship(type_name="MANAGES")
 class Manages(Relationship):
-    role: str = Field()
+    role: Mapped[str] = Field()
 
 
 @pytest.fixture(autouse=True)
@@ -155,9 +156,9 @@ class TestSQLAlchemyHybridBridge:
             stmt = select(SQLUser).where(SQLUser.department == "Engineering")
 
             def build_graph_query(user_ids: list[int]):
-                u = GraphUser(alias="u")
-                m = Manages(alias="m")
-                s = Server(alias="s")
+                u = GraphUser.alias("u")
+                m = Manages.alias("m")
+                s = Server.alias("s")
                 return (
                     Query.match(u)
                     .to(m)
@@ -196,7 +197,7 @@ class TestSQLAlchemyHybridBridge:
         with sessionmaker(bind=sqlite_engine)() as sa_session:
             hybrid = HybridSession(sa_session, graph_session)
 
-            u = GraphUser(alias="u")
+            u = GraphUser.alias("u")
             g_query = Query.match(u).return_(user_id=u.user_id)
 
             df = hybrid.query_relational_from_graph(
@@ -226,7 +227,7 @@ class TestSQLAlchemyHybridBridge:
         with sessionmaker(bind=sqlite_engine)() as sa_session:
             hybrid = HybridSession(sa_session, graph_session)
 
-            u = GraphUser(alias="u")
+            u = GraphUser.alias("u")
             hq = (
                 HybridQuery()
                 .relational(select(SQLUser).where(SQLUser.tier == "Enterprise"), key=SQLUser.id)
@@ -258,7 +259,7 @@ class TestSQLAlchemyHybridBridge:
         with sessionmaker(bind=sqlite_engine)() as sa_session:
             hybrid = HybridSession(sa_session, graph_session)
 
-            u = GraphUser(alias="u")
+            u = GraphUser.alias("u")
             hq = (
                 HybridQuery()
                 .relational(select(SQLUser), key=SQLUser.id)
@@ -319,7 +320,7 @@ class TestSQLAlchemyHybridBridge:
                 stmt = select(SQLUser).where(SQLUser.department == "Engineering")
 
                 def build_graph(keys):
-                    u = GraphUser(alias="u")
+                    u = GraphUser.alias("u")
                     return Query.match(u).return_(id=u.user_id)
 
                 df = await async_hybrid.query_graph_from_relational(
@@ -352,7 +353,7 @@ class TestSQLAlchemyHybridBridge:
             assert df.is_empty()
 
             # 2. Empty graph query
-            u = GraphUser(alias="u")
+            u = GraphUser.alias("u")
             df_g = hybrid.query_relational_from_graph(
                 graph_query=Query.match(u).return_(u.user_id),
                 graph_key="user_id",
@@ -446,9 +447,9 @@ class TestSQLAlchemyHybridBridge:
 
     def test_graph_table_clause_compilation_and_select(self):
         """Verifies Pillar 2: graph_table() FromClause compiles into SQL:2023 GRAPH_TABLE in SQLAlchemy."""
-        u = GraphUser(alias="u")
-        f = Manages(alias="f")
-        friend = GraphUser(alias="friend")
+        u = GraphUser.alias("u")
+        f = Manages.alias("f")
+        friend = GraphUser.alias("friend")
 
         gt = graph_table(
             graph="enterprise_catalog",
@@ -531,10 +532,10 @@ class TestSQLAlchemyHybridBridge:
 
         @node(labels=["Person", "Employee"])
         class MultiLabelUser(Node):
-            user_id: int = Field(primary_key=True)
-            name: str = Field()
+            user_id: Mapped[int] = Field(primary_key=True)
+            name: Mapped[str] = Field()
 
-        u = MultiLabelUser(alias="p")
+        u = MultiLabelUser.alias("p")
         gt = graph_table(
             graph="enterprise_catalog",
             match=Query.match(u),

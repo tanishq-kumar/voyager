@@ -11,6 +11,7 @@ from voyager_ogm import (
     AsyncMockBridge,
     AsyncSession,
     Field,
+    Mapped,
     MockBridge,
     Node,
     QueryResult,
@@ -27,15 +28,15 @@ nx = pytest.importorskip("networkx")
 
 @node("Person")
 class Person(Node):
-    id: Field[int] = Field()
-    name: Field[str] = Field()
-    age: Field[int] = Field()
+    id: Mapped[int] = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 @relationship("KNOWS")
 class Knows(Relationship):
-    since: Field[int] = Field()
-    weight: Field[float] = Field()
+    since: Mapped[int] = Field()
+    weight: Mapped[float] = Field()
 
 
 @pytest.fixture(autouse=True)
@@ -237,7 +238,7 @@ def test_session_query_fluent_to_networkx():
         ]
     )
     session = Session(bridge=bridge, dialect="cypher")
-    p = Person("p")
+    p = Person.alias("p")
     graph = session.query(p).where(p.age > 21).to_networkx()
 
     assert graph.number_of_nodes() == 2
@@ -255,7 +256,7 @@ async def test_async_session_query_fluent_to_networkx():
         ]
     )
     session = AsyncSession(bridge=bridge, dialect="cypher")
-    p = Person("p")
+    p = Person.alias("p")
     graph = await session.query(p).where(p.age > 21).to_networkx()
 
     assert graph.number_of_nodes() == 1
@@ -342,7 +343,7 @@ def test_bound_query_chaining_methods():
     """Verify BoundQuery and AsyncBoundQuery shared base chaining preserves types and clauses."""
     bridge = MockBridge()
     session = Session(bridge=bridge, dialect="cypher")
-    p = Person("p")
+    p = Person.alias("p")
 
     bq = session.query(p).where(p.age > 21).limit(10).skip(5).order_by(p.id)
     assert bq.__class__.__name__ == "BoundQuery"

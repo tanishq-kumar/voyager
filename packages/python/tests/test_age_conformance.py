@@ -104,7 +104,7 @@ def _reset():
 )
 def test_age_operator_transpilations(expr_builder, expected_fragment, expected_params):
     """Verifies all Apache AGE predicate translations inside cypher table function."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     pred = expr_builder(p)
     q = Query.match(p).where(pred).return_(p.name)
     compiled = q.compile("apache_age", graph_name="age_graph")
@@ -121,9 +121,9 @@ def test_age_operator_transpilations(expr_builder, expected_fragment, expected_p
 
 def test_age_multi_hop_traversal_chain():
     """Apache AGE: Multi-hop traversal (a)-[:KNOWS]->(b)-[:WORKS_AT]->(c)."""
-    a = Person(alias="a")
-    b = Person(alias="b")
-    c = Company(alias="c")
+    a = Person.alias("a")
+    b = Person.alias("b")
+    c = Company.alias("c")
 
     q = (
         Query.match(a)
@@ -159,8 +159,8 @@ def test_age_multi_hop_traversal_chain():
 )
 def test_age_variable_length_paths(min_hops, max_hops, expected_var_hops):
     """Apache AGE: Variable-length path quantization *min..max."""
-    a = Person(alias="a")
-    b = Person(alias="b")
+    a = Person.alias("a")
+    b = Person.alias("b")
     q = Query.match(a).to(Knows).hops(min_hops, max_hops).node(b).return_(b.name)
     compiled = q.compile("apache_age", graph_name="age_graph")
 
@@ -170,13 +170,13 @@ def test_age_variable_length_paths(min_hops, max_hops, expected_var_hops):
 
 def test_age_undirected_and_incoming_traversals():
     """Apache AGE: Undirected and Incoming relationship traversals."""
-    a = Person(alias="a")
-    b = Person(alias="b")
+    a = Person.alias("a")
+    b = Person.alias("b")
     q_undir = Query.match(a).edge(Knows, "r").node(b).return_(b.name)
     c_undir = q_undir.compile("apache_age", graph_name="age_graph")
     assert "MATCH (a:Person)-[r:KNOWS]-(b:Person) RETURN b.name" in c_undir.statement
 
-    c = Company(alias="c")
+    c = Company.alias("c")
     q_inc = Query.match(c).from_(WorksAt, "r").node(a).return_(c.name, a.name)
     c_inc = q_inc.compile("apache_age", graph_name="age_graph")
     assert "MATCH (c:Company)<-[r:WORKS_AT]-(a:Person) RETURN c.name, a.name" in c_inc.statement
@@ -190,7 +190,7 @@ def test_age_undirected_and_incoming_traversals():
 
 def test_age_aggregations_and_grouping():
     """Apache AGE: Projections with COUNT, AVG, SUM, MIN, MAX, COLLECT."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = (
         Query.match(p)
         .return_(
@@ -225,7 +225,7 @@ def test_age_aggregations_and_grouping():
 
 def test_age_dml_mutations():
     """Apache AGE: Graph mutations wrapped inside cypher table function."""
-    p = Person(alias="p")
+    p = Person.alias("p")
 
     # CREATE
     q_create = Query.create(p)
@@ -308,8 +308,8 @@ def test_live_apache_age_database_execution():
         )
 
         # Compile query with Voyager
-        a = Person(alias="a")
-        b = Person(alias="b")
+        a = Person.alias("a")
+        b = Person.alias("b")
         q = (
             Query.match(a)
             .to(Knows, "r")

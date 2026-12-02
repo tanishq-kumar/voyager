@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal, Optional
 from jsonschema import Draft202012Validator
 from voyager_ogm import (
     Field,
+    Mapped,
     NativeSchemaRegistry,
     Node,
     Relationship,
@@ -21,22 +22,22 @@ class Zz332NullabilityMatrix(Node):
     optional_pipe: str | None
     optional_typing: Optional[str]  # noqa: UP045 - exercise the typing.Optional spelling
     optional_default_none: str | None = None
-    bare_field: str = Field()
-    explicit_true: str = Field(nullable=True)
-    explicit_false: str = Field(nullable=False)
-    conflict: str | None = Field(nullable=False)
-    pk: str = Field(primary_key=True)
+    bare_field: Mapped[str] = Field()
+    explicit_true: Mapped[str] = Field(nullable=True)
+    explicit_false: Mapped[str] = Field(nullable=False)
+    conflict: Mapped[str | None] = Field(nullable=False)
+    pk: Mapped[str] = Field(primary_key=True)
     any_value: Any
     unannotated = Field()
     annotated_optional: Annotated[str | None, "meta"]
     annotated_plain: Annotated[str, "meta"]
     literal_value: Literal["a", "b"]
     day: datetime.date
-    vector: list[float] = VectorProperty(dimensions=3)
+    vector: Mapped[list[float]] = VectorProperty(dimensions=3)
 
 
 class Zz332PkExplicitNullable(Node):
-    pk: str = Field(primary_key=True, nullable=True)
+    pk: Mapped[str] = Field(primary_key=True, nullable=True)
 
 
 class Zz332PoisonedAnnotations(Node):
@@ -58,10 +59,10 @@ class Zz332NullabilityOverride(Zz332NullabilityBase):
 
 
 class Zz332NullabilityDdl(Node):
-    pk: str = Field(primary_key=True)
+    pk: Mapped[str] = Field(primary_key=True)
     plain: str
     maybe: str | None
-    explicit_false: str = Field(nullable=False)
+    explicit_false: Mapped[str] = Field(nullable=False)
 
 
 class Zz332NullabilityRel(
@@ -72,7 +73,7 @@ class Zz332NullabilityRel(
 ):
     ref: str
     note: str | None
-    explicit_false: int = Field(nullable=False)
+    explicit_false: Mapped[int] = Field(nullable=False)
 
 
 def test_matrix_resolves_each_case() -> None:
@@ -269,7 +270,7 @@ def test_pre_inference_snapshot_restores_identical_constraint_ddl() -> None:
 
 def test_snapshot_without_explicit_nullability_keeps_old_bytes() -> None:
     class Zz332PlainSnapshot(Node):
-        pk: str = Field(primary_key=True)
+        pk: Mapped[str] = Field(primary_key=True)
         name: str
 
     registry = NativeSchemaRegistry()

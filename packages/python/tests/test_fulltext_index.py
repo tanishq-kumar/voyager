@@ -9,6 +9,7 @@ from conftest import get_test_host, is_port_open
 from voyager_ogm import (
     Field,
     FullTextIndex,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -69,8 +70,8 @@ class TestFullTextModelReflectionAndDDL:
             __fulltext_indexes__ = [
                 FullTextIndex(["title", "body"], name="doc_fulltext_idx", analyzer="english"),
             ]
-            title: str = Field()
-            body: str = Field()
+            title: Mapped[str] = Field()
+            body: Mapped[str] = Field()
 
         reg = SchemaRegistry.global_registry()
         node_spec = reg.get_node("DocumentNode")
@@ -87,7 +88,7 @@ class TestFullTextModelReflectionAndDDL:
             __fulltext_indexes__ = [
                 FullTextIndex("notes", name="review_notes_idx"),
             ]
-            notes: str = Field()
+            notes: Mapped[str] = Field()
 
         reg = SchemaRegistry.global_registry()
         rel_spec = reg.get_relationship("ReviewedRel")
@@ -101,8 +102,8 @@ class TestFullTextModelReflectionAndDDL:
     def test_tuple_fulltext_indexes_reflection_and_ddl(self) -> None:
         class TupleDoc(Node):
             __fulltext_indexes__ = (FullTextIndex(["title", "body"], name="tuple_doc_idx"),)
-            title: str = Field()
-            body: str = Field()
+            title: Mapped[str] = Field()
+            body: Mapped[str] = Field()
 
         reg = SchemaRegistry.global_registry()
         spec = reg.get_node("TupleDoc")
@@ -117,14 +118,14 @@ class TestFullTextModelReflectionAndDDL:
             __fulltext_indexes__ = [
                 FullTextIndex(["headline", "summary"]),
             ]
-            headline: str = Field()
-            summary: str = Field()
+            headline: Mapped[str] = Field()
+            summary: Mapped[str] = Field()
 
         class Authored(Relationship):
             __fulltext_indexes__ = [
                 FullTextIndex("comments"),
             ]
-            comments: str = Field()
+            comments: Mapped[str] = Field()
 
         # Node CREATE & DROP
         create_stmts = SchemaManager.generate_index_ddl(Article, dialect="cypher")
@@ -153,14 +154,14 @@ class TestFullTextModelReflectionAndDDL:
             __fulltext_indexes__ = [
                 FullTextIndex(["title", "content"], name="post_search_idx"),
             ]
-            title: str = Field()
-            content: str = Field()
+            title: Mapped[str] = Field()
+            content: Mapped[str] = Field()
 
         class Tagged(Relationship):
             __fulltext_indexes__ = [
                 FullTextIndex("context", name="tagged_context_idx"),
             ]
-            context: str = Field()
+            context: Mapped[str] = Field()
 
         # Node CREATE & DROP
         create_stmts = SchemaManager.generate_index_ddl(Post, dialect="memgraph")
@@ -184,14 +185,14 @@ class TestFullTextModelReflectionAndDDL:
             __fulltext_indexes__ = [
                 FullTextIndex(["name", "description"]),
             ]
-            name: str = Field()
-            description: str = Field()
+            name: Mapped[str] = Field()
+            description: Mapped[str] = Field()
 
         class Purchased(Relationship):
             __fulltext_indexes__ = [
                 FullTextIndex("notes"),
             ]
-            notes: str = Field()
+            notes: Mapped[str] = Field()
 
         # Node CREATE & DROP
         create_stmts = SchemaManager.generate_index_ddl(Product, dialect="falkordb")
@@ -221,9 +222,9 @@ class TestFullTextModelReflectionAndDDL:
             __fulltext_indexes__ = [
                 FullTextIndex(["title", "synopsis"]),
             ]
-            id: str = Field(primary_key=True)
-            title: str = Field()
-            synopsis: str = Field()
+            id: Mapped[str] = Field(primary_key=True)
+            title: Mapped[str] = Field()
+            synopsis: Mapped[str] = Field()
 
         create_stmts = SchemaManager.generate_index_ddl(Book, dialect="duckdb")
         assert any(
@@ -237,8 +238,8 @@ class TestFullTextModelReflectionAndDDL:
             __fulltext_indexes__ = [
                 FullTextIndex(["subject", "body"]),
             ]
-            subject: str = Field()
-            body: str = Field()
+            subject: Mapped[str] = Field()
+            body: Mapped[str] = Field()
 
         create_stmts = SchemaManager.generate_index_ddl(Message, dialect="age")
         assert any(
@@ -312,8 +313,8 @@ class TestFullTextSearchQuery:
     def test_fulltext_search_node_cypher(self) -> None:
         class DocModel(Node):
             __fulltext_indexes__ = [FullTextIndex(["title", "body"])]
-            title: str = Field()
-            body: str = Field()
+            title: Mapped[str] = Field()
+            body: Mapped[str] = Field()
 
         q = Query.fulltext_search(DocModel, "machine learning")
         compiled = q.compile()
@@ -326,7 +327,7 @@ class TestFullTextSearchQuery:
     def test_fulltext_search_relationship_cypher(self) -> None:
         class AuthoredRel(Relationship):
             __fulltext_indexes__ = [FullTextIndex("notes")]
-            notes: str = Field()
+            notes: Mapped[str] = Field()
 
         q = Query.fulltext_search(AuthoredRel, "peer review", yield_node="rel", yield_score="rank")
         compiled = q.compile()
@@ -342,7 +343,7 @@ class TestFullTextSearchQuery:
     def test_fulltext_search_node_memgraph(self) -> None:
         class MgArticle(Node):
             __fulltext_indexes__ = [FullTextIndex("content", name="mg_content_idx")]
-            content: str = Field()
+            content: Mapped[str] = Field()
 
         q = Query.fulltext_search(MgArticle, "graph algorithms", dialect="memgraph")
         compiled = q.compile()
@@ -355,7 +356,7 @@ class TestFullTextSearchQuery:
     def test_fulltext_search_relationship_memgraph(self) -> None:
         class MgEdge(Relationship):
             __fulltext_indexes__ = [FullTextIndex("summary", name="mg_edge_idx")]
-            summary: str = Field()
+            summary: Mapped[str] = Field()
 
         q = Query.fulltext_search(MgEdge, "transaction", yield_node="e", dialect="memgraph")
         compiled = q.compile()
@@ -371,8 +372,8 @@ class TestFullTextSearchQuery:
     def test_fulltext_search_node_falkordb(self) -> None:
         class FalkorItem(Node):
             __fulltext_indexes__ = [FullTextIndex(["name", "details"])]
-            name: str = Field()
-            details: str = Field()
+            name: Mapped[str] = Field()
+            details: Mapped[str] = Field()
 
         q = Query.fulltext_search(FalkorItem, "database engine", dialect="falkordb")
         compiled = q.compile()
@@ -386,7 +387,7 @@ class TestFullTextSearchQuery:
     def test_fulltext_search_relationship_falkordb(self) -> None:
         class FalkorRel(Relationship, type_="CONNECTED_TO"):
             __fulltext_indexes__ = [FullTextIndex("notes")]
-            notes: str = Field()
+            notes: Mapped[str] = Field()
 
         q = Query.fulltext_search(FalkorRel, "high-speed", dialect="falkordb")
         compiled = q.compile()
@@ -414,12 +415,12 @@ class TestFullTextSearchQuery:
     def test_memgraph_colon_query_field_adaptation(self) -> None:
         class MgArticle(Node):
             __fulltext_indexes__ = [FullTextIndex(["title", "content"], name="mg_content_idx")]
-            title: str = Field()
-            content: str = Field()
+            title: Mapped[str] = Field()
+            content: Mapped[str] = Field()
 
         class MgEdge(Relationship):
             __fulltext_indexes__ = [FullTextIndex("summary", name="mg_edge_idx")]
-            summary: str = Field()
+            summary: Mapped[str] = Field()
 
         # Node colon query -> text_search.search with data. namespace adaptation
         q_node = Query.fulltext_search(MgArticle, "title:algorithms", dialect="memgraph")
@@ -446,7 +447,7 @@ class TestFullTextSearchQuery:
             __fulltext_indexes__ = [
                 FullTextIndex(["meta.title", "plain_field"], name="special_idx")
             ]
-            plain_field: str = Field()
+            plain_field: Mapped[str] = Field()
 
         q_special = Query.fulltext_search(SpecialFieldDoc, "meta.title:test", dialect="memgraph")
         c_special = q_special.compile()
@@ -476,8 +477,8 @@ class TestDeveloperErgonomicsAliases:
 
         class ArticleWithAlias(Node):
             __fulltext_indexes__ = [TextIndex(["headline", "content"], name="article_alias_idx")]
-            headline: str = Field()
-            content: str = Field()
+            headline: Mapped[str] = Field()
+            content: Mapped[str] = Field()
 
         reg = SchemaRegistry.global_registry()
         node_spec = reg.get_node("ArticleWithAlias")
@@ -503,12 +504,12 @@ class TestDeveloperErgonomicsAliases:
     def test_node_and_relationship_model_search_entrypoints(self) -> None:
         class Paper(Node):
             __fulltext_indexes__ = [TextIndex(["abstract"], name="paper_abstract_idx")]
-            abstract: str = Field()
-            embedding: list[float] = VectorProperty(dimensions=128)
+            abstract: Mapped[str] = Field()
+            embedding: Mapped[list[float]] = VectorProperty(dimensions=128)
 
         class Cited(Relationship):
             __fulltext_indexes__ = [TextIndex(["context"], name="cited_context_idx")]
-            context: str = Field()
+            context: Mapped[str] = Field()
 
         # 1. Model text_search returns executable Query
         q_ft = Paper.text_search("deep learning")
@@ -541,9 +542,9 @@ class TestSessionFullTextLifecycle:
 
     def test_sync_session_apply_schema_and_fulltext_search(self) -> None:
         class ArticleBlog(Node):
-            slug: str = Field(unique=True)
-            title: str = Field()
-            body: str = Field()
+            slug: Mapped[str] = Field(unique=True)
+            title: Mapped[str] = Field()
+            body: Mapped[str] = Field()
             __fulltext_indexes__ = [FullTextIndex(["title", "body"], name="blog_ft_idx")]
 
         session = Session()
@@ -560,8 +561,8 @@ class TestSessionFullTextLifecycle:
     @pytest.mark.asyncio
     async def test_async_session_apply_schema_and_fulltext_search(self) -> None:
         class AsyncArticle(Node):
-            slug: str = Field(unique=True)
-            body: str = Field()
+            slug: Mapped[str] = Field(unique=True)
+            body: Mapped[str] = Field()
             __fulltext_indexes__ = [FullTextIndex("body", name="async_ft_idx")]
 
         session = AsyncSession()
@@ -599,12 +600,12 @@ class TestLiveEngineFullTextIntegration:
             session = Session(driver, dialect="cypher")
 
             class LiveNeoDoc(Node):
-                title: str = Field()
-                body: str = Field()
+                title: Mapped[str] = Field()
+                body: Mapped[str] = Field()
                 __fulltext_indexes__ = [TextIndex(["title", "body"], name="live_neo_doc_ft")]
 
             class LiveReviewedRel(Relationship):
-                comment: str = Field()
+                comment: Mapped[str] = Field()
                 __fulltext_indexes__ = [TextIndex(["comment"], name="live_neo_rev_ft")]
 
             try:
@@ -681,12 +682,12 @@ class TestLiveEngineFullTextIntegration:
             session = Session(driver, dialect="memgraph")
 
             class LiveMgDoc(Node):
-                title: str = Field()
-                summary: str = Field()
+                title: Mapped[str] = Field()
+                summary: Mapped[str] = Field()
                 __fulltext_indexes__ = [TextIndex(["title", "summary"], name="live_mg_doc_ft")]
 
             class LiveMgReviewedRel(Relationship):
-                comment: str = Field()
+                comment: Mapped[str] = Field()
                 __fulltext_indexes__ = [TextIndex(["comment"], name="live_mg_rev_ft")]
 
             try:
@@ -774,8 +775,8 @@ class TestLiveEngineFullTextIntegration:
         session = Session(g, dialect="falkordb")
 
         class LiveFalkorDoc(Node):
-            title: str = Field()
-            description: str = Field()
+            title: Mapped[str] = Field()
+            description: Mapped[str] = Field()
             __fulltext_indexes__ = [TextIndex(["title", "description"])]
 
         try:
@@ -831,12 +832,12 @@ class TestLiveEngineFullTextIntegration:
         session = Session(g, dialect="falkordb")
 
         class FalkorLifecycleItem(Node):
-            name: str = Field()
-            summary: str = Field()
+            name: Mapped[str] = Field()
+            summary: Mapped[str] = Field()
             __fulltext_indexes__ = [TextIndex(["name", "summary"])]
 
         class FalkorLifecycleRel(Relationship):
-            comment: str = Field()
+            comment: Mapped[str] = Field()
             __fulltext_indexes__ = [TextIndex(["comment"])]
 
         try:

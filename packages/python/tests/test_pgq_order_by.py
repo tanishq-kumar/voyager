@@ -94,7 +94,7 @@ HAS_DUCKPGQ = _has_duckpgq()
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_order_by_expression_compiles_inside_columns(dialect: str) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p).return_(p.name, p.age).order_by(p.age + 1).compile(dialect, graph_name=GRAPH)
     )
@@ -108,7 +108,7 @@ def test_order_by_expression_compiles_inside_columns(dialect: str) -> None:
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_order_by_non_returned_property_compiles_inside_columns(dialect: str) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = Query.match(p).return_(p.name).order_by(p.age).compile(dialect, graph_name=GRAPH)
     expected = (
         f'SELECT "name" FROM GRAPH_TABLE ({GRAPH} MATCH (p IS "{LABEL}") '
@@ -120,7 +120,7 @@ def test_order_by_non_returned_property_compiles_inside_columns(dialect: str) ->
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_order_by_returned_property_stays_select_star(dialect: str) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p).return_(p.name, p.age).order_by(p.age).compile(dialect, graph_name=GRAPH)
     )
@@ -134,7 +134,7 @@ def test_order_by_returned_property_stays_select_star(dialect: str) -> None:
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_order_by_multiple_mixed_keys_compiles(dialect: str) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p)
         .return_(p.name, p.city)
@@ -154,7 +154,7 @@ def test_order_by_multiple_mixed_keys_compiles(dialect: str) -> None:
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_order_by_duplicate_key_reuses_alias(dialect: str) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p)
         .return_(p.name)
@@ -171,7 +171,7 @@ def test_order_by_duplicate_key_reuses_alias(dialect: str) -> None:
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_order_by_distinct_with_non_returned_key_rejected(dialect: str) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     # The fluent scope check (#287) rejects this before the emitter where it is
     # present; without it the SQL/PGQ emitter raises UnsupportedFeature.
     with pytest.raises(
@@ -230,7 +230,7 @@ def duckpgq_bridge():
 
 @pytest.mark.skipif(not HAS_DUCKPGQ, reason="DuckPGQ extension is not available")
 def test_duckpgq_order_by_expression(duckpgq_bridge) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     # ASC: 25 (Bob, Charlie), 30 (Alice), 40 (Eve), None (David)
     compiled_asc = (
         Query.match(p)
@@ -261,7 +261,7 @@ def test_duckpgq_order_by_expression(duckpgq_bridge) -> None:
 
 @pytest.mark.skipif(not HAS_DUCKPGQ, reason="DuckPGQ extension is not available")
 def test_duckpgq_order_by_non_returned_property(duckpgq_bridge) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     # ASC: 25 (Bob, Charlie), 30 (Alice), 40 (Eve), None (David)
     compiled_asc = (
         Query.match(p)
@@ -289,7 +289,7 @@ def test_duckpgq_order_by_non_returned_property(duckpgq_bridge) -> None:
 
 @pytest.mark.skipif(not HAS_DUCKPGQ, reason="DuckPGQ extension is not available")
 def test_duckpgq_order_by_multiple_mixed_keys_and_pagination(duckpgq_bridge) -> None:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p)
         .return_(p.name, p.city)
@@ -382,7 +382,7 @@ class TestLivePostgres19AndNeo4jParity:
     def test_live_319_order_by_expression_parity(self, setup_and_teardown) -> None:
         pg_conn, neo_driver = setup_and_teardown
         bridge = PostgresBridge(pg_conn)
-        p = Person(alias="p")
+        p = Person.alias("p")
 
         # ASC
         compiled = (
@@ -425,7 +425,7 @@ class TestLivePostgres19AndNeo4jParity:
     def test_live_320_order_by_non_returned_property_parity(self, setup_and_teardown) -> None:
         pg_conn, neo_driver = setup_and_teardown
         bridge = PostgresBridge(pg_conn)
-        p = Person(alias="p")
+        p = Person.alias("p")
 
         # ASC
         compiled = (
@@ -466,7 +466,7 @@ class TestLivePostgres19AndNeo4jParity:
     def test_live_multiple_keys_and_skip_limit_parity(self, setup_and_teardown) -> None:
         pg_conn, neo_driver = setup_and_teardown
         bridge = PostgresBridge(pg_conn)
-        p = Person(alias="p")
+        p = Person.alias("p")
 
         compiled = (
             Query.match(p)
@@ -507,7 +507,7 @@ class TestLivePostgres19AndNeo4jParity:
         duck_bridge = DuckDbBridge(duck_conn)
 
         try:
-            p = Person(alias="p")
+            p = Person.alias("p")
 
             # 1. ASC without LIMIT (nulls last)
             q_asc = Query.match(p).return_(p.name, p.age).order_by(p.age).order_by(p.name)

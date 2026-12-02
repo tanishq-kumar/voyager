@@ -100,14 +100,14 @@ def _check_imports() -> None:
 
 def _check_query_compilation() -> None:
     """Defines a model and compiles a query for every supported dialect."""
-    from voyager_ogm import Field, Node, Query, node
+    from voyager_ogm import Field, Mapped, Node, Query, node
 
     @node(label="Person")
     class Person(Node):
-        name: str = Field(primary_key=True)
-        age: int = Field(default=0)
+        name: Mapped[str] = Field(primary_key=True)
+        age: Mapped[int] = Field(default=0)
 
-    person = Person(alias="p")
+    person = Person.alias("p")
     query = Query.match(person).where(person.age >= 18).return_(name=person.name, age=person.age)
 
     compiled = {

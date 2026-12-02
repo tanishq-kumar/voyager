@@ -12,6 +12,7 @@ from conftest import get_test_host
 from voyager_ogm import (
     AsyncSession,
     Field,
+    Mapped,
     Neo4jBoltBridge,
     Node,
     Point,
@@ -70,7 +71,7 @@ NEO4J_ONLINE = _is_neo4j_online()
 
 @node("LivePerson")
 class LivePerson(Node):
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
     age: int
 
@@ -110,7 +111,7 @@ def test_live_neo4j_sync_crud(clean_neo4j):
     session.execute("CREATE (p:LivePerson {id: 2, name: 'Bob', age: 25})")
 
     # 2. Query via Voyager Query Builder
-    p = LivePerson()
+    p = LivePerson.alias()
     query = Query.match(p).where(p.age >= 30).return_(p.alias)
     records = session.execute(query)
 
@@ -139,7 +140,7 @@ async def test_live_neo4j_async_crud(clean_neo4j):
         await session.execute("CREATE (p:LivePerson {id: 99, name: 'Trinity', age: 28})")
 
         # Query asynchronously
-        p = LivePerson()
+        p = LivePerson.alias()
         query = Query.match(p).where(p.name == "Trinity").return_(p.alias)
         records = await session.execute(query)
 
@@ -371,7 +372,7 @@ def test_live_neo4j_fluent_builder_with_clause_and_pagination(clean_neo4j):
         {"name": "David", "age": 25},
     ]
     unwind_q = Query.unwind("rows", "row").create(
-        Node("LivePerson", name="row.name", age="row.age")
+        Node(name="row.name", age="row.age"), variable="LivePerson"
     )
     assert unwind_q is not None
     # Direct cypher execution for seed
@@ -381,7 +382,7 @@ def test_live_neo4j_fluent_builder_with_clause_and_pagination(clean_neo4j):
     )
 
     # 2. Test WITH clause pipeline: MATCH -> WHERE -> WITH -> WHERE -> RETURN
-    p = LivePerson()
+    p = LivePerson.alias()
     query = (
         Query.match(p)
         .where(p.age >= 20)
@@ -395,7 +396,7 @@ def test_live_neo4j_fluent_builder_with_clause_and_pagination(clean_neo4j):
     assert names == ["Alice", "Charlie"]
 
     # 3. Test pagination: offset and limit
-    p2 = LivePerson()
+    p2 = LivePerson.alias()
     page_q = Query.match(p2).return_(p2.alias).order_by(p2.age).offset(1).limit(2)
     page_records = session.execute(page_q)
     page_names = [r[p2.alias]["name"] for r in page_records]
@@ -429,7 +430,7 @@ def test_live_neo4j_session_ping_and_parameters_merging(clean_neo4j):
     session.execute("CREATE (:LivePerson {id: 2, name: 'Bob', age: 20})")
 
     # 3. Query with runtime parameters merged
-    p = LivePerson()
+    p = LivePerson.alias()
     query = Query.match(p).where(p.age > 25).return_(p.name)
     res = query.execute(session, parameters={"extra_param": "test"})
     names = res.scalars().all()
@@ -485,7 +486,7 @@ def test_live_neo4j_bulk_create_relationships_string_descriptor(clean_neo4j):
 
 @node("LiveSimultaneousPerson")
 class LiveSimultaneousPerson(Node):
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
     age: int
 
@@ -509,7 +510,7 @@ async def test_live_neo4j_async_simultaneous_explain_and_profile():
                 "(:LiveSimultaneousPerson {id: 2, name: 'Bob', age: 25})"
             )
 
-            p = LiveSimultaneousPerson()
+            p = LiveSimultaneousPerson.alias()
 
             # Build explain query (Query.explain())
             q_explain = Query.match(p).where(p.age >= 20).return_(p.name).order_by(p.age).explain()
@@ -557,7 +558,7 @@ def test_live_neo4j_sync_simultaneous_explain_and_profile():
                 "(:LiveSimultaneousPerson {id: 2, name: 'Bob', age: 25})"
             )
 
-            p = LiveSimultaneousPerson()
+            p = LiveSimultaneousPerson.alias()
             q_explain = Query.match(p).where(p.age >= 20).return_(p.name).order_by(p.age).explain()
             q_profile = Query.match(p).where(p.age >= 20).return_(p.name).order_by(p.age).profile()
 
@@ -576,7 +577,7 @@ def test_live_neo4j_sync_simultaneous_explain_and_profile():
             assert len(names) == 2
             assert names == ["Bob", "Alice"]
         finally:
-            p_del = LiveSimultaneousPerson(alias="n")
+            p_del = LiveSimultaneousPerson.alias("n")
             session_setup.execute(Query.match(p_del).detach_delete(p_del))
     finally:
         driver.close()
@@ -603,8 +604,8 @@ def test_live_neo4j_gql_capabilities():
         session = Session(bridge=driver, dialect="cypher")
 
         # 1. Clean up before seeding
-        n_p = LiveGqlPerson(alias="n")
-        n_c = LiveGqlCompany(alias="c")
+        n_p = LiveGqlPerson.alias("n")
+        n_c = LiveGqlCompany.alias("c")
         session.execute(Query.match(n_p).detach_delete(n_p))
         session.execute(Query.match(n_c).detach_delete(n_c))
 
@@ -649,10 +650,10 @@ def test_live_neo4j_gql_capabilities():
 
             # Connect Alice to Acme
             q_rel = (
-                Query.match(LiveGqlPerson(alias="p"))
-                .where(LiveGqlPerson("p").name == "Alice Smith")
-                .match(LiveGqlCompany(alias="c"))
-                .where(LiveGqlCompany("c").name == "Acme Corp")
+                Query.match(LiveGqlPerson.alias("p"))
+                .where(LiveGqlPerson.alias("p").name == "Alice Smith")
+                .match(LiveGqlCompany.alias("c"))
+                .where(LiveGqlCompany.alias("c").name == "Acme Corp")
                 .create()
                 .node("p")
                 .to("LIVE_EMPLOYED_AT")
@@ -703,7 +704,7 @@ def test_live_neo4j_gql_capabilities():
             assert len(res_path_var.all()) == 1
 
             # 5. Linear LET and FILTER clauses, plus OFFSET
-            p = LiveGqlPerson(alias="p")
+            p = LiveGqlPerson.alias("p")
             q_linear = (
                 Query.match(p)
                 .let_(fullName=p.first_name + " " + p.last_name)
@@ -743,8 +744,8 @@ def test_live_neo4j_gql_capabilities():
 
 @node("LiveSpatialPlace")
 class LiveSpatialPlace(Node):
-    name: str = Field(primary_key=True)
-    location: Point = Field()
+    name: Mapped[str] = Field(primary_key=True)
+    location: Mapped[Point] = Field()
 
 
 @pytest.mark.skipif(not NEO4J_ONLINE, reason=f"Live Neo4j instance not online on {HOST}:7687")
@@ -770,7 +771,7 @@ def test_live_neo4j_geospatial_point_write_read_and_distance(clean_neo4j):
     assert res_bulk.total_records == 2
 
     # 2. Read back & verify hydration into voyager_ogm.Point
-    p = LiveSpatialPlace(alias="p")
+    p = LiveSpatialPlace.alias("p")
     q_read = Query.match(p).return_(p.name, p.location).order_by(p.name)
     records = session.execute(q_read).all()
     assert len(records) == 2

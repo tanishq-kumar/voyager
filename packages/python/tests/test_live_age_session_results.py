@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from conftest import get_test_host
 from spec_corpus_live_lib import canonicalize
-from voyager_ogm import Field, GraphNode, GraphPath, GraphRelationship, Node, Query, Session
+from voyager_ogm import Field, GraphNode, GraphPath, GraphRelationship, Mapped, Node, Query, Session
 
 pytestmark = pytest.mark.live
 
@@ -40,7 +40,7 @@ class AgeBuilderPerson(Node):
     """Model used to execute a query-builder statement on AGE."""
 
     __label__ = LABEL
-    name: str = Field(primary_key=True)
+    name: Mapped[str] = Field(primary_key=True)
 
 
 def _port_open(port: int) -> bool:
@@ -274,7 +274,7 @@ def test_live_age_native_setup_without_uri_parameters(age_graph: Any) -> None:
         raw = _cypher_query(f"MATCH (a:{LABEL} {{name: 'A'}}) RETURN a", {"a": "agtype"})
         assert session.execute(raw)[0]["a"]["name"] == "A"
 
-        person = AgeBuilderPerson("p")
+        person = AgeBuilderPerson.alias("p")
         compiled = Query.match(person).where(person.name == "A").return_(person.name)
         assert session.execute(compiled)[0]["name"] == "A"
 

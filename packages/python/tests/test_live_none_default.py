@@ -14,7 +14,7 @@ import socket
 
 import pytest
 from conftest import get_test_host
-from voyager_ogm import Field, NativeClient, Node, Query, Session, node
+from voyager_ogm import Field, Mapped, NativeClient, Node, Query, Session, node
 
 pytestmark = pytest.mark.live
 
@@ -25,9 +25,9 @@ LABEL = f"Zz333NoneDefault{PID}"
 
 @node(LABEL)
 class Zz333NoneDefaultLive(Node):
-    uid: str = Field(primary_key=True)
+    uid: Mapped[str] = Field(primary_key=True)
     nickname: str | None = None
-    extra: str | None = Field(default=None)
+    extra: Mapped[str | None] = Field(default=None)
     status: str = "new"
 
 

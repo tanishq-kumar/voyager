@@ -9,6 +9,7 @@ from voyager_ogm import (
     QUERY_SPEC_REVISION,
     QUERY_SPEC_VERSION,
     Field,
+    Mapped,
     Node,
     Query,
     VoyagerError,
@@ -29,7 +30,7 @@ class RevisionPerson(Node):
 
     __labels__ = ["RevisionPerson"]
 
-    name: str = Field()
+    name: Mapped[str] = Field()
 
 
 def test_spec_version_and_revision_constants_are_exposed() -> None:
@@ -116,7 +117,7 @@ def test_expression_to_spec_dict_emits_the_current_revision() -> None:
 
 def test_to_spec_dict_round_trips_through_compile_query_from_spec() -> None:
     """The exported revision is accepted and compiles to the same statement."""
-    p = RevisionPerson(alias="p")
+    p = RevisionPerson.alias("p")
     query = Query.match(p).where(p.name == "Alice").return_(p.name)
     spec = query.to_spec_dict()
 

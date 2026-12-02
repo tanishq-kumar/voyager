@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from conftest import get_test_host, is_port_open
-from voyager_ogm import AsyncSession, Field, Node, Query, Session, create_bridge
+from voyager_ogm import AsyncSession, Field, Mapped, Node, Query, Session, create_bridge
 
 pytestmark = pytest.mark.live
 
@@ -21,7 +21,7 @@ MEMGRAPH_PORT = 7688
 class ZzBhB3Person(Node):
     __label__ = "ZzBhB3Person"
 
-    id: int = Field(primary_key=True)
+    id: Mapped[int] = Field(primary_key=True)
     name: str
     age: int
 
@@ -44,10 +44,10 @@ def test_live_bh07_age_modulo_via_postgres_bridge() -> None:
             cur.execute("SELECT ag_catalog.create_graph(%s);", (graph,))
         session = Session(bridge=bridge)
         assert session.dialect == "age"
-        p_create = ZzBhB3Person("p", id=1, name="Alice", age=25)
-        session.execute(Query.create(p_create).return_(p_create.name))
+        p_create = ZzBhB3Person(id=1, name="Alice", age=25)
+        session.execute(Query.create(p_create, variable="p").return_(ZzBhB3Person.alias("p").name))
 
-        p = ZzBhB3Person("p")
+        p = ZzBhB3Person.alias("p")
         rows = session.execute(Query.match(p).return_(m=(p.age % 10))).records
         assert len(rows) == 1
         assert rows[0]["m"] == 5
@@ -74,9 +74,11 @@ def test_live_bh12_age_and_pg19_default_dialects() -> None:
             cur.execute("SELECT ag_catalog.create_graph(%s);", (age_graph,))
         age_session = Session(bridge=age_bridge)
         assert age_session.dialect == "age"
-        p_create = ZzBhB3Person("p", id=1, name="Alice", age=30)
-        age_session.execute(Query.create(p_create).return_(p_create.name))
-        p = ZzBhB3Person("p")
+        p_create = ZzBhB3Person(id=1, name="Alice", age=30)
+        age_session.execute(
+            Query.create(p_create, variable="p").return_(ZzBhB3Person.alias("p").name)
+        )
+        p = ZzBhB3Person.alias("p")
         res = age_session.execute(Query.match(p).return_(p.name)).records
         assert res == [{"name": "Alice"}]
     finally:
@@ -104,13 +106,13 @@ def test_live_bh12_age_and_pg19_default_dialects() -> None:
 
         class ZzPg19Node(Node):
             __label__ = pg_table
-            id: int = Field(primary_key=True)
+            id: Mapped[int] = Field(primary_key=True)
             name: str
             age: int
 
         pg_session = Session(bridge=pg_bridge, graph_name=pg_graph)
         assert pg_session.dialect == "sql_pgq"
-        n = ZzPg19Node("n")
+        n = ZzPg19Node.alias("n")
         pg_rows = pg_session.execute(Query.match(n).return_(n.name)).records
         assert pg_rows == [{"name": "Bob"}]
     finally:

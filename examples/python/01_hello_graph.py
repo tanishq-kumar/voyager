@@ -16,13 +16,13 @@ Run with:
 
 from __future__ import annotations
 
-from voyager_ogm import Query, node
+from voyager_ogm import Node, Query, node
 
 
 # Step 1: Define your graph node using standard Python type annotations.
-# Voyager automatically generates property descriptors and constructor auto-aliasing.
+# Voyager generates property descriptors and a typed alias entry point.
 @node
-class Person:
+class Person(Node):
     name: str
     age: int
     city: str = "New York"
@@ -33,10 +33,10 @@ def main() -> None:
     print("[Level 1: Beginner] Hello Graph!")
     print("=" * 65)
 
-    # Step 2: Create a node instance.
-    # It automatically gets a conflict-free query alias: `_person_0`.
-    p = Person()
-    print(f"1. Created Person node with automatic alias: '{p.alias}'\n")
+    # Step 2: Create a query alias for a Person node.
+    # It automatically gets a conflict-free alias: `_person_0`.
+    p = Person.alias()
+    print(f"1. Created Person query alias: '{p.alias}'\n")
 
     # Step 3: Write a natural, readable query.
     # You can use standard Python operators like >, <, ==, and .contains()!

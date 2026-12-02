@@ -109,7 +109,7 @@ def _reset():
 )
 def test_pgq_operator_transpilations(expr_builder, expected_fragment, expected_params):
     """Verifies all SQL:2023 PGQ WHERE predicate translations."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     pred = expr_builder(p)
     q = Query.match(p).where(pred).return_(p.name)
     compiled = q.compile("sql_pgq", graph_name="social_graph")
@@ -125,9 +125,9 @@ def test_pgq_operator_transpilations(expr_builder, expected_fragment, expected_p
 
 def test_pgq_multi_hop_chain_traversal():
     """SQL:2023 PGQ: (a)-[r1:KNOWS]->(b)-[r2:WORKS_AT]->(c)."""
-    a = Person(alias="a")
-    b = Person(alias="b")
-    c = Company(alias="c")
+    a = Person.alias("a")
+    b = Person.alias("b")
+    c = Company.alias("c")
 
     q = (
         Query.match(a)
@@ -163,8 +163,8 @@ def test_pgq_multi_hop_chain_traversal():
 )
 def test_pgq_quantified_path_repetition(min_hops, max_hops, expected_quantifier):
     """SQL:2023 PGQ: Quantified variable-length path hops {min, max}."""
-    a = Person(alias="a")
-    b = Person(alias="b")
+    a = Person.alias("a")
+    b = Person.alias("b")
     q = Query.match(a).to(Knows, "r").hops(min_hops, max_hops).node(b).return_(a.name, b.name)
     compiled = q.compile("sql_pgq", graph_name="g")
     assert expected_quantifier in compiled.statement
@@ -172,7 +172,7 @@ def test_pgq_quantified_path_repetition(min_hops, max_hops, expected_quantifier)
 
 def test_pgq_scalar_function_mappings():
     """SQL:2023 PGQ: Function mappings to standard ANSI SQL functions."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = Query.match(p).return_(
         lower_name=fn.to_lower(p.name),
         upper_city=fn.to_upper(p.city),
@@ -189,13 +189,13 @@ def test_pgq_scalar_function_mappings():
 
 def test_pgq_undirected_and_incoming_traversal():
     """SQL:2023 PGQ: Undirected (-[...] -) and Incoming (<-[...]-)."""
-    a = Person(alias="a")
-    b = Person(alias="b")
+    a = Person.alias("a")
+    b = Person.alias("b")
     q_undir = Query.match(a).edge(Knows, "r").node(b).return_(b.name)
     c_undir = q_undir.compile("sql_pgq", graph_name="g")
     assert '(a IS "Person") -[r IS "KNOWS"]- (b IS "Person")' in c_undir.statement
 
-    c = Company(alias="c")
+    c = Company.alias("c")
     q_inc = Query.match(c).from_(WorksAt, "r").node(a).return_(c.name, a.name)
     c_inc = q_inc.compile("sql_pgq", graph_name="g")
     assert '(c IS "Company") <-[r IS "WORKS_AT"]- (a IS "Person")' in c_inc.statement
@@ -208,7 +208,7 @@ def test_pgq_undirected_and_incoming_traversal():
 
 def test_pgq_aggregations_and_projections():
     """SQL:2023 PGQ: COUNT, AVG, SUM, MIN, MAX, ARRAY_AGG in grouped queries."""
-    p = Person(alias="p")
+    p = Person.alias("p")
     q = (
         Query.match(p)
         .return_(
@@ -342,9 +342,9 @@ def test_live_duckdb_relational_graph_schema_and_polars():
         );
     """)
 
-    p = Person(alias="p")
-    p2 = Person(alias="p2")
-    c = Company(alias="c")
+    p = Person.alias("p")
+    p2 = Person.alias("p2")
+    c = Company.alias("c")
 
     # Scenario 1: Single Node Match + WHERE Condition + Scalar Functions
     q_single = (

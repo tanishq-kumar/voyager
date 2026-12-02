@@ -12,6 +12,7 @@ from typing import Any
 
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     generate_synthetic_stream,
     node,
@@ -22,10 +23,10 @@ from voyager_ogm import (
 
 @node(label="Person")
 class Person(Node):
-    name: str = Field()
-    age: int = Field()
-    score: float = Field()
-    active: bool = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
+    score: Mapped[float] = Field()
+    active: Mapped[bool] = Field()
 
 
 # ============================================================
@@ -73,7 +74,7 @@ def test_bench_10k_nodes_pure_python_objects(benchmark: Any) -> None:
     def run():
         objects = []
         for i in range(10_000):
-            p = Person(alias=f"p_{i}")
+            p = Person.alias(f"p_{i}")
             p._values = {
                 "id": i,
                 "name": f"Person_{i}",

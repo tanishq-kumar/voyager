@@ -14,7 +14,14 @@ from typing import Any
 import pytest
 from conftest import get_test_host
 from conftest import is_port_open as _is_port_open
-from voyager_ogm import Field, Node, Query, compile_query_from_spec, node, reset_alias_counters
+from voyager_ogm import (
+    Field,
+    Node,
+    Query,
+    compile_query_from_spec,
+    node,
+    reset_alias_counters,
+)
 from voyager_ogm.bridge import DuckDbBridge, PostgresBridge
 from voyager_ogm.session import Session
 
@@ -82,7 +89,7 @@ def _in_literal(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
 
 
 def _in_parameter(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p)
         .where(p.name.in_(["Alice", "Bob"]))
@@ -100,7 +107,7 @@ def _not_in_literal(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
 
 
 def _not_in_parameter(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p)
         .where(p.name.not_in(["Alice", "Bob"]))
@@ -111,7 +118,7 @@ def _not_in_parameter(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
 
 
 def _not_over_in(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p)
         .where(~p.name.in_(["Alice", "Bob"]))
@@ -136,7 +143,7 @@ def _empty_not_in_literal(dialect: str, graph: str) -> tuple[str, dict[str, Any]
 
 
 def _empty_in_parameter(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p).where(p.name.in_([])).return_(p.name).compile(dialect, graph_name=graph)
     )
@@ -144,7 +151,7 @@ def _empty_in_parameter(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
 
 
 def _empty_not_in_parameter(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p).where(p.name.not_in([])).return_(p.name).compile(dialect, graph_name=graph)
     )
@@ -152,7 +159,7 @@ def _empty_not_in_parameter(dialect: str, graph: str) -> tuple[str, dict[str, An
 
 
 def _in_parameter_with_null(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p)
         .where(p.name.in_(["Alice", None]))
@@ -163,7 +170,7 @@ def _in_parameter_with_null(dialect: str, graph: str) -> tuple[str, dict[str, An
 
 
 def _not_in_parameter_with_null(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p)
         .where(p.name.not_in(["Alice", None]))
@@ -174,7 +181,7 @@ def _not_in_parameter_with_null(dialect: str, graph: str) -> tuple[str, dict[str
 
 
 def _xor(dialect: str, graph: str) -> tuple[str, dict[str, Any]]:
-    p = Person(alias="p")
+    p = Person.alias("p")
     compiled = (
         Query.match(p)
         .where((p.age > 30) ^ (p.city == "Paris"))

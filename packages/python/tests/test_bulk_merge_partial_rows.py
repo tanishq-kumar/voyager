@@ -15,6 +15,7 @@ from conftest import get_test_host
 from conftest import is_port_open as _port_open
 from voyager_ogm import (
     Field,
+    Mapped,
     MockBridge,
     Node,
     Session,
@@ -27,24 +28,24 @@ from voyager_ogm._voyager_rs import compile_bulk_merge as _rs_compile_bulk_merge
 
 @node("BulkNullAcct")
 class Acct(Node):
-    acc_no: str = Field(primary_key=True)
-    name: str = Field()
-    email: str = Field()
+    acc_no: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    email: Mapped[str] = Field()
 
 
 @node("BulkNullAcctLive205")
 class LiveAcct(Node):
-    acc_no: str = Field(primary_key=True)
-    name: str = Field()
-    email: str = Field()
+    acc_no: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    email: Mapped[str] = Field()
 
 
 @node("BulkNullGroupedAcct")
 class GroupedAcct(Node):
-    acc_no: str = Field(primary_key=True)
-    name: str = Field()
-    email: str = Field()
-    status: str = Field(default="PENDING")
+    acc_no: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    email: Mapped[str] = Field()
+    status: Mapped[str] = Field(default="PENDING")
 
 
 @pytest.fixture(autouse=True)

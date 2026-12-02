@@ -45,8 +45,8 @@ def _reject_aggregation(value: Any) -> None:
         raise VoyagerError(AGGREGATION_CONTEXT_MESSAGE, code="INVALID_CLAUSE")
 
 
-class Expression:
-    """Base class for all Voyager OGM AST expressions."""
+class _ExpressionBase:
+    """Shared base for Voyager OGM AST expressions and typed bound fields."""
 
     _native_expr: Any = None
 
@@ -180,18 +180,6 @@ class Expression:
             return BinaryExpr(self, "NOT IN", ListLiteralExpr([to_expression(x) for x in other]))
         return BinaryExpr(self, "NOT IN", to_expression(other))
 
-    def contains(self, substring: Any) -> BinaryExpr:
-        """Constructs a string `CONTAINS` predicate expression."""
-        return BinaryExpr(self, "CONTAINS", to_expression(substring))
-
-    def startswith(self, prefix: Any) -> BinaryExpr:
-        """Constructs a string `STARTS WITH` predicate expression."""
-        return BinaryExpr(self, "STARTS WITH", to_expression(prefix))
-
-    def endswith(self, suffix: Any) -> BinaryExpr:
-        """Constructs a string `ENDS WITH` predicate expression."""
-        return BinaryExpr(self, "ENDS WITH", to_expression(suffix))
-
     def regex(self, pattern: Any) -> BinaryExpr:
         """Constructs a regular expression `=~` matching predicate expression."""
         return BinaryExpr(self, "=~", to_expression(pattern))
@@ -225,6 +213,22 @@ class Expression:
     def distance_to(self, other: Any) -> FunctionExpr:
         """Computes spatial distance expression `point.distance(self, other)`."""
         return FunctionExpr("point.distance", [self, to_expression(other)])
+
+
+class Expression(_ExpressionBase):
+    """Base class for all Voyager OGM AST expressions."""
+
+    def contains(self, substring: Any) -> BinaryExpr:
+        """Constructs a string `CONTAINS` predicate expression."""
+        return BinaryExpr(self, "CONTAINS", to_expression(substring))
+
+    def startswith(self, prefix: Any) -> BinaryExpr:
+        """Constructs a string `STARTS WITH` predicate expression."""
+        return BinaryExpr(self, "STARTS WITH", to_expression(prefix))
+
+    def endswith(self, suffix: Any) -> BinaryExpr:
+        """Constructs a string `ENDS WITH` predicate expression."""
+        return BinaryExpr(self, "ENDS WITH", to_expression(suffix))
 
 
 class PropExpr(Expression):
@@ -351,7 +355,7 @@ class LiteralExpr(Expression):
 class ListLiteralExpr(Expression):
     """List literal of expression items: `[expr1, expr2, ...]`."""
 
-    def __init__(self, items: Sequence[Expression]) -> None:
+    def __init__(self, items: Sequence[_ExpressionBase]) -> None:
         for item in items:
             _reject_aggregation(item)
         self.items = list(items)
@@ -367,7 +371,7 @@ class ListLiteralExpr(Expression):
 class BinaryExpr(Expression):
     """Binary expression connecting two expressions with an operator: `left OP right`."""
 
-    def __init__(self, left: Expression, op: str, right: Expression) -> None:
+    def __init__(self, left: _ExpressionBase, op: str, right: _ExpressionBase) -> None:
         _reject_aggregation(left)
         _reject_aggregation(right)
         self.left = left
@@ -405,7 +409,7 @@ class BinaryExpr(Expression):
 class UnaryExpr(Expression):
     """Unary prefix or postfix expression: `NOT expr`, `-expr`, `expr IS NULL`."""
 
-    def __init__(self, op: str, operand: Expression) -> None:
+    def __init__(self, op: str, operand: _ExpressionBase) -> None:
         _reject_aggregation(operand)
         self.op = op
         self.operand = operand
@@ -431,7 +435,7 @@ class UnaryExpr(Expression):
 class FunctionExpr(Expression):
     """Function invocation expression: `func(arg1, arg2, ...)`."""
 
-    def __init__(self, name: str, args: Sequence[Expression]) -> None:
+    def __init__(self, name: str, args: Sequence[_ExpressionBase]) -> None:
         for arg in args:
             _reject_aggregation(arg)
         self.name = name
@@ -460,9 +464,9 @@ class CaseExpr(Expression):
 
     def __init__(
         self,
-        operand: Expression | None,
-        branches: Sequence[tuple[Expression, Expression]],
-        else_expr: Expression | None = None,
+        operand: _ExpressionBase | None,
+        branches: Sequence[tuple[_ExpressionBase, _ExpressionBase]],
+        else_expr: _ExpressionBase | None = None,
     ) -> None:
         _reject_aggregation(operand)
         for when, then in branches:
@@ -492,8 +496,8 @@ class CaseBuilder:
 
     def __init__(self, operand: Any | None = None) -> None:
         self._operand = to_expression(operand) if operand is not None else None
-        self._branches: list[tuple[Expression, Expression]] = []
-        self._else: Expression | None = None
+        self._branches: list[tuple[_ExpressionBase, _ExpressionBase]] = []
+        self._else: _ExpressionBase | None = None
 
     def when(self, condition: Any, result: Any) -> CaseBuilder:
         """Adds a `WHEN condition THEN result` branch."""
@@ -602,7 +606,7 @@ class SubqueryExpr(Expression):
 class AliasedExpr(Expression):
     """Expression with a projection alias: `expr AS alias`."""
 
-    def __init__(self, expr: Expression, alias: str) -> None:
+    def __init__(self, expr: _ExpressionBase, alias: str) -> None:
         self.expr = expr
         self.alias = alias
 

@@ -84,16 +84,16 @@ def test_model_constructor_auto_aliasing():
 
 
 def test_model_custom_aliasing():
-    p = Person(alias="actor")
-    m = Movie(alias="m")
+    p = Person.alias("actor")
+    m = Movie.alias("m")
 
     assert p.alias == "actor"
     assert m.alias == "m"
 
 
 def test_fluent_query_cypher_compilation():
-    p = Person()
-    m = Movie()
+    p = Person.alias()
+    m = Movie.alias()
 
     query = (
         Query.match(p)
@@ -118,8 +118,8 @@ def test_fluent_query_cypher_compilation():
 
 
 def test_fluent_query_sql_pgq_compilation():
-    p = Person("p")
-    m = Movie("m")
+    p = Person.alias("p")
+    m = Movie.alias("m")
 
     query = (
         Query.match(p)
@@ -143,8 +143,8 @@ def test_fluent_query_sql_pgq_compilation():
 
 
 def test_fluent_query_iso_gql_compilation():
-    p = Person("p")
-    m = Movie("m")
+    p = Person.alias("p")
+    m = Movie.alias("m")
 
     query = (
         Query.match(p)
@@ -163,7 +163,7 @@ def test_fluent_query_iso_gql_compilation():
 
 
 def test_string_contains_predicate():
-    p = Person("p")
+    p = Person.alias("p")
 
     query = Query.match(p).where(p.name.contains("Keanu")).return_(p.name)
 
@@ -181,7 +181,7 @@ def test_string_contains_predicate():
 
 
 def test_typo_safe_node_attribute_access():
-    p = Person("p")
+    p = Person.alias("p")
     # Declared fields work normally and are cached
     assert p.name is not None
     assert p.age is not None
@@ -205,7 +205,7 @@ def test_typo_safe_node_attribute_access():
 
 
 def test_typo_safe_relationship_attribute_access():
-    rel = ActedIn("r")
+    rel = ActedIn.alias("r")
     assert rel.role is not None
 
     with pytest.raises(
@@ -216,8 +216,8 @@ def test_typo_safe_relationship_attribute_access():
 
 def test_dynamic_node_allows_arbitrary_attributes():
     # Schema-less dynamic node instance has empty _schema_fields
-    raw_node = Node("n")
-    assert raw_node._schema_fields == {}
+    raw_node = Node.alias("n")
+    assert raw_node._model_cls._schema_fields == {}
     # Dynamic properties are synthesized into BoundField
     field = raw_node.custom_prop
     assert field.field_name == "custom_prop"
@@ -228,7 +228,7 @@ def test_schema_fields_inheritance_across_subclasses():
     class Employee(Person):
         department = Field()
 
-    emp = Employee("e")
+    emp = Employee.alias("e")
     # Inherited fields from Person
     assert emp.name is not None
     assert emp.age is not None
@@ -250,8 +250,8 @@ def test_schema_fields_inheritance_across_subclasses():
 
 
 def test_bound_field_hash_and_dict_set_usage():
-    p = Person("p")
-    u = User("u")
+    p = Person.alias("p")
+    u = User.alias("u")
 
     # BoundField can be added to sets and dict keys
     fields_set = {p.name, p.age}
@@ -278,8 +278,8 @@ def test_bound_field_hash_and_dict_set_usage():
 
 
 def test_predicate_and_field_boolean_truthiness_guard():
-    p = Person("p")
-    u = User("u")
+    p = Person.alias("p")
+    u = User.alias("u")
 
     # 1. Evaluating PredicateExpr in boolean context must raise TypeError
     pred = p.age == 25

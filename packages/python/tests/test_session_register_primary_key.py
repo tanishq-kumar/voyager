@@ -4,22 +4,22 @@ from __future__ import annotations
 
 import pytest
 from voyager_ogm.bridge import AsyncMockBridge, MockBridge
-from voyager_ogm.models import Field, Node
+from voyager_ogm.models import Field, Mapped, Node
 from voyager_ogm.session import AsyncSession, Session
 
 
 class User(Node):
     """Node whose primary key is not named 'id'."""
 
-    user_id: str = Field(primary_key=True)
-    username: str = Field()
+    user_id: Mapped[str] = Field(primary_key=True)
+    username: Mapped[str] = Field()
 
 
 class LegacyEntity(Node):
     """Node that declares no primary key but does declare an 'id' field."""
 
-    id: str = Field()
-    label: str = Field()
+    id: Mapped[str] = Field()
+    label: Mapped[str] = Field()
 
 
 class TestRegisterPrimaryKey:

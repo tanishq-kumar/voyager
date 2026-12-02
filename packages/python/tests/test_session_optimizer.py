@@ -30,15 +30,15 @@ from voyager_ogm import (
     get_config,
     reset_config,
 )
-from voyager_ogm.models import Field
+from voyager_ogm.models import Field, Mapped
 
 
 class User(Node):
     __primary_key__ = "id"
-    id: int = Field(primary_key=True)
-    name: str = Field()
-    city: str = Field()
-    age: int = Field()
+    id: Mapped[int] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    city: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 @pytest.fixture(autouse=True)
@@ -57,7 +57,7 @@ def test_session_level_optimizer_standard():
     assert session.optimize_enabled is True
     assert session.optimization_level == "standard"
 
-    u = User("u")
+    u = User.alias("u")
     query = Query.match(u).where(u.city == "Berlin").return_(u.name)
 
     # Execute through session — should automatically pushdown predicate into pattern
@@ -74,7 +74,7 @@ def test_session_level_optimizer_boolean_flag():
     assert session.optimize_enabled is True
     assert session.optimization_level == "standard"
 
-    u = User("u")
+    u = User.alias("u")
     query = Query.match(u).where(u.city == "Tokyo").return_(u.name)
     res = session.execute(query)
     assert res.statement == "MATCH (u:User {city: $p0}) RETURN u.name"
@@ -86,7 +86,7 @@ def test_session_level_optimizer_disabled():
     session_off = Session(bridge=mock, dialect="cypher", optimize=False)
     assert session_off.optimize_enabled is False
 
-    u = User("u")
+    u = User.alias("u")
     query = Query.match(u).where(u.city == "Berlin").return_(u.name)
 
     res = session_off.execute(query)
@@ -104,7 +104,7 @@ def test_session_execute_to_polars_with_optimizer():
     mock.queue_result([{"name": "Alice", "city": "Berlin"}])
     session = Session(bridge=mock, dialect="cypher", optimize="standard")
 
-    u = User("u")
+    u = User.alias("u")
     query = Query.match(u).where(u.city == "Berlin").return_(u.name)
     df = session.execute_to_polars(query)
 
@@ -119,7 +119,7 @@ def test_query_override_precedence_over_session():
     # Session defaults to optimize=True
     session = Session(bridge=mock, dialect="cypher", optimize="standard")
 
-    u = User("u")
+    u = User.alias("u")
     # 1. Query explicitly compiled with optimize=False
     query1 = Query.match(u).where(u.city == "Berlin").return_(u.name)
     compiled_unopt = query1.compile(optimize=False)
@@ -148,7 +148,7 @@ def test_global_application_configure():
     assert session.optimization_level == "standard"
     assert session.dialect == "iso_gql"
 
-    u = User("u")
+    u = User.alias("u")
     query = Query.match(u).where(u.city == "London").return_(u.name)
     res = session.execute(query)
     assert res.statement == "MATCH (u:User {city: $p0}) RETURN u.name"
@@ -168,7 +168,7 @@ async def test_async_session_level_optimizer():
     assert session.optimize_enabled is True
     assert session.optimization_level == "standard"
 
-    u = User("u")
+    u = User.alias("u")
     query = Query.match(u).where(u.city == "Paris").return_(u.name)
 
     res = await session.execute(query)

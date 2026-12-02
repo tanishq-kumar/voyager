@@ -18,24 +18,24 @@ from __future__ import annotations
 
 import json
 
-from voyager_ogm import Field, Node, Query, Relationship, node, relationship
+from voyager_ogm import Field, Mapped, Node, Query, Relationship, node, relationship
 
 
 @node(labels=["Person"])
 class Person(Node):
-    name: str = Field(primary_key=True)
-    city: str = Field(default="London")
+    name: Mapped[str] = Field(primary_key=True)
+    city: Mapped[str] = Field(default="London")
 
 
 @node(labels=["Movie"])
 class Movie(Node):
-    title: str = Field(primary_key=True)
-    released: int = Field(default=2000)
+    title: Mapped[str] = Field(primary_key=True)
+    released: Mapped[int] = Field(default=2000)
 
 
 @relationship(type_name="ACTED_IN")
 class ActedIn(Relationship):
-    role: str = Field(default="Lead")
+    role: Mapped[str] = Field(default="Lead")
 
 
 def main() -> None:
@@ -44,9 +44,9 @@ def main() -> None:
     print("=" * 70)
 
     # 1. Build a fluent query traversing Person -> ACTED_IN -> Movie
-    p = Person(alias="p")
-    m = Movie(alias="m")
-    act = ActedIn(alias="a")
+    p = Person.alias("p")
+    m = Movie.alias("m")
+    act = ActedIn.alias("a")
 
     q = (
         Query.match(p)

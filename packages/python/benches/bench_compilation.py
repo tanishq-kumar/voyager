@@ -15,6 +15,7 @@ from typing import Any
 
 from voyager_ogm import (
     Field,
+    Mapped,
     NativeQueryBuilder,
     Node,
     Query,
@@ -30,24 +31,24 @@ from voyager_ogm import (
 # ============================================================
 @node(label="Person")
 class Person(Node):
-    name: str = Field()
-    age: int = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 @relationship(type_name="KNOWS")
 class Knows(Relationship):
-    since: int = Field(default=2020)
+    since: Mapped[int] = Field(default=2020)
 
 
 @node(label="Movie")
 class Movie(Node):
-    title: str = Field()
-    released: int = Field()
+    title: Mapped[str] = Field()
+    released: Mapped[int] = Field()
 
 
 @relationship(type_name="ACTED_IN")
 class ActedIn(Relationship):
-    role: str = Field()
+    role: Mapped[str] = Field()
 
 
 # ============================================================
@@ -167,8 +168,8 @@ class PurePythonNodeSetStandIn:
 # ============================================================
 def test_bench_voyager_1hop_cypher_compilation(benchmark: Any) -> None:
     def run():
-        p = Person("p")
-        m = Movie("m")
+        p = Person.alias("p")
+        m = Movie.alias("m")
         query = (
             Query.match(p)
             .to(ActedIn, var="r")
@@ -212,11 +213,11 @@ def test_bench_voyager_10hop_cypher_compilation(benchmark: Any) -> None:
     def run():
         reset_alias_counters()
         q = Query.match()
-        start = Person()
+        start = Person.alias()
         q.node(start).where(start.age > 21)
 
         for _ in range(10):
-            nxt = Person()
+            nxt = Person.alias()
             q.to(Knows).node(nxt).where(nxt.age >= 18)
 
         q.return_(start.name).limit(50)

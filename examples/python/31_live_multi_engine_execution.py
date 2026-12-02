@@ -26,6 +26,7 @@ import socket
 
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -38,14 +39,14 @@ from voyager_ogm import (
 
 @node(label="Service")
 class Service(Node):
-    name: str = Field(primary_key=True)
-    language: str = Field()
-    latency_ms: float = Field(default=10.0)
+    name: Mapped[str] = Field(primary_key=True)
+    language: Mapped[str] = Field()
+    latency_ms: Mapped[float] = Field(default=10.0)
 
 
 @relationship(type_name="DEPENDS_ON")
 class DependsOn(Relationship):
-    protocol: str = Field(default="gRPC")
+    protocol: Mapped[str] = Field(default="gRPC")
 
 
 def is_port_open(host: str, port: int, timeout: float = 2.0) -> bool:
@@ -61,9 +62,9 @@ def main() -> None:
     print("=== Voyager OGM: Live Multi-Engine Database Execution ===\n")
     host = os.environ.get("VOYAGER_HOST", "127.0.0.1")
 
-    svc1 = Service(alias="s1", name="auth-service", language="Rust", latency_ms=4.2)
-    svc2 = Service(alias="s2", name="payment-service", language="Go", latency_ms=12.5)
-    dep = DependsOn(alias="d", protocol="gRPC")
+    svc1 = Service.alias("s1")
+    svc2 = Service.alias("s2")
+    dep = DependsOn.alias("d")
 
     # Build universal microservices dependency query
     q = (
@@ -83,13 +84,15 @@ def main() -> None:
     # -------------------------------------------------------------------------
     # 2. Universal Setup, Seed & Teardown Mutations via OGM Builder
     # -------------------------------------------------------------------------
-    svc_clean = Service(alias="n")
+    svc_clean = Service.alias("n")
     q_clean = Query.match(svc_clean).detach_delete(svc_clean)
 
-    s1_seed = Service(alias="s1", name="auth-service", language="Rust", latency_ms=4.2)
-    s2_seed = Service(alias="s2", name="payment-service", language="Go", latency_ms=12.5)
-    dep_seed = DependsOn(alias="d", protocol="gRPC")
-    q_seed = Query.create(s1_seed).to(dep_seed).node(s2_seed)
+    s1_seed = Service(name="auth-service", language="Rust", latency_ms=4.2)
+    s2_seed = Service(name="payment-service", language="Go", latency_ms=12.5)
+    dep_seed = DependsOn(protocol="gRPC")
+    q_seed = (
+        Query.create(s1_seed, variable="s1").to(dep_seed, variable="d").node(s2_seed, variable="s2")
+    )
 
     engines_tested = 0
 

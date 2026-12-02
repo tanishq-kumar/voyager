@@ -11,6 +11,7 @@ from __future__ import annotations
 import polars as pl
 from voyager_ogm import (
     Field,
+    Mapped,
     Node,
     Query,
     Relationship,
@@ -33,13 +34,13 @@ from voyager_ogm.viewer import (
 
 @node(label="Account")
 class Account(Node):
-    acc_no: str = Field(primary_key=True)
-    balance: float = Field(default=0.0)
+    acc_no: Mapped[str] = Field(primary_key=True)
+    balance: Mapped[float] = Field(default=0.0)
 
 
 @relationship(type_name="TRANSFERRED")
 class Transferred(Relationship):
-    amount: float = Field(default=0.0)
+    amount: Mapped[float] = Field(default=0.0)
 
 
 # ===========================================================================
@@ -78,7 +79,7 @@ class TestMarimoNotebookEnvironment:
 
     def test_marimo_ui_convenience_functions(self):
         """Verifies show() and explore() helpers in reactive cells."""
-        q = Query.match(Account(alias="a")).return_(acc=Account.acc_no)
+        q = Query.match(Account.alias("a")).return_(acc=Account.acc_no)
         viewer = show(q)
         assert isinstance(viewer, GraphViewer)
         assert viewer.query_statement != ""
@@ -141,9 +142,9 @@ class TestJupyterNotebookEnvironment:
 
     def test_jupyter_multi_dialect_query_compilation(self):
         """Verifies that query visualizer populates Cypher, GQL, and SQL:2023 PGQ statements."""
-        a = Account(alias="a")
-        b = Account(alias="b")
-        t = Transferred(alias="t")
+        a = Account.alias("a")
+        b = Account.alias("b")
+        t = Transferred.alias("t")
 
         q = (
             Query.match(a)
@@ -229,9 +230,9 @@ class TestVSCodeAndStandaloneEnvironment:
         """Verifies session.execute(query).show() end-to-end extraction across all environments."""
         session = Session()  # MockBridge default
 
-        a = Account(alias="a")
-        b = Account(alias="b")
-        t = Transferred(alias="t")
+        a = Account.alias("a")
+        b = Account.alias("b")
+        t = Transferred.alias("t")
         q = Query.match(a).to(t).node(b).return_(src=a.acc_no, tgt=b.acc_no, amt=t.amount)
 
         res = session.execute(q)

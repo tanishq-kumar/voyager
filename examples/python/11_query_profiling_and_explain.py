@@ -30,6 +30,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from voyager_ogm import (
     Field,
+    Mapped,
     MockBridge,
     Node,
     Query,
@@ -45,7 +46,7 @@ from voyager_ogm import (
 
 @node("User")
 class User(Node):
-    user_id: str = Field(primary_key=True)
+    user_id: Mapped[str] = Field(primary_key=True)
     name: str
     active: bool = True
     tier: str = "standard"
@@ -68,9 +69,9 @@ def is_port_open(host: str, port: int, timeout: float = 2.0) -> bool:
 def main():
     print("=== Voyager OGM: Query Profiling & Plan Explanation (Issue #54) ===\n")
 
-    u = User("u")
-    f = User("f")
-    r = FriendsWith("r")
+    u = User.alias("u")
+    f = User.alias("f")
+    r = FriendsWith.alias("r")
 
     # -------------------------------------------------------------------------
     # 1. Base Query Construction
@@ -187,15 +188,15 @@ def main():
             print(f"Connected to live Neo4j database on {host}:7687!")
 
             # 1. Clean up test nodes using OGM QueryBuilder
-            u_clean = User("u_clean")
+            u_clean = User.alias("u_clean")
             q_cleanup = Query.match(u_clean).detach_delete(u_clean)
             live_session.execute(q_cleanup)
 
             # 2. Seed test graph data using OGM models & QueryBuilder fluent mutations
-            u1 = User(alias="u1", user_id="u1", name="Alice", active=True, tier="enterprise")
-            u2 = User(alias="u2", user_id="u2", name="Bob", active=True, tier="enterprise")
-            r1 = FriendsWith(alias="r1", since=2024)
-            q_seed = Query.create(u1).to(r1).node(u2)
+            u1 = User(user_id="u1", name="Alice", active=True, tier="enterprise")
+            u2 = User(user_id="u2", name="Bob", active=True, tier="enterprise")
+            r1 = FriendsWith(since=2024)
+            q_seed = Query.create(u1, variable="u1").to(r1, variable="r1").node(u2, variable="u2")
             live_session.execute(q_seed)
 
             # 3. Execute live EXPLAIN

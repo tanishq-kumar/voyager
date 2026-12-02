@@ -19,30 +19,30 @@ Run with:
 
 from __future__ import annotations
 
-from voyager_ogm import Field, Node, Query, Relationship
+from voyager_ogm import Field, Mapped, Node, Query, Relationship
 
 
 # Pure inheritance from Node & Relationship base classes
 class Person(Node):
-    name: str = Field()
-    age: int = Field()
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field()
 
 
 class Movie(Node, label="Film"):
-    title: str = Field()
-    released: int = Field()
+    title: Mapped[str] = Field()
+    released: Mapped[int] = Field()
 
 
 class ActedIn(Relationship, type_name="ACTED_IN"):
-    role: str = Field()
+    role: Mapped[str] = Field()
 
 
 def main() -> None:
     print("=== Voyager OGM (Python) - Approach 3: Pure OOP Subclassing ===\n")
 
-    p = Person()
-    m = Movie()
-    acted = ActedIn()
+    p = Person.alias()
+    m = Movie.alias()
+    acted = ActedIn.alias()
 
     query = (
         Query.match(p)

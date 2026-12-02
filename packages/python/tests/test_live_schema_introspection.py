@@ -23,6 +23,7 @@ import pytest
 from conftest import get_test_host
 from voyager_ogm import (
     Field,
+    Mapped,
     NativeClient,
     Node,
     Query,
@@ -46,26 +47,26 @@ WORKS_AT = "IX_PY_WORKS_AT"
 
 @node(PERSON)
 class IxPyPerson(Node):
-    pid: str = Field(primary_key=True)
-    email: str | None = Field(unique=True)
-    name: str | None = Field(default=None, index=True)
+    pid: Mapped[str] = Field(primary_key=True)
+    email: Mapped[str | None] = Field(unique=True)
+    name: Mapped[str | None] = Field(default=None, index=True)
     age: int | None = 0
 
 
 @node(COMPANY)
 class IxPyCompany(Node):
-    cid: str = Field(primary_key=True)
-    name: str | None = Field(default=None, index=True)
+    cid: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str | None] = Field(default=None, index=True)
 
 
 @relationship(KNOWS, source_labels=[PERSON], target_labels=[PERSON])
 class IxPyKnows(Relationship):
-    since: int | None = Field(index=True)
+    since: Mapped[int | None] = Field(index=True)
 
 
 @relationship(WORKS_AT, source_labels=[PERSON], target_labels=[COMPANY])
 class IxPyWorksAt(Relationship):
-    since: int | None = Field()
+    since: Mapped[int | None] = Field()
 
 
 MODELS: list[Any] = [IxPyPerson, IxPyCompany, IxPyKnows, IxPyWorksAt]
@@ -378,7 +379,7 @@ def test_live_postgresql_19_matches_export_schema(
 
     # Query the generated graph with the SQL/PGQ emitter's output, including
     # the self-relationship and the relationship between the two models.
-    p1, p2, c1 = IxPyPerson("p1"), IxPyPerson("p2"), IxPyCompany("c1")
+    p1, p2, c1 = IxPyPerson.alias("p1"), IxPyPerson.alias("p2"), IxPyCompany.alias("c1")
     friend_query = (
         Query.match(p1)
         .to(IxPyKnows, var="k")
