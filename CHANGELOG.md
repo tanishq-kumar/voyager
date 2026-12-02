@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0-alpha.3] - 2026-12-02
+
+Third alpha of the 0.5 line. It adds pull-based result streaming across the native drivers and the Python SDK, a diagnostics registry with structured error and warning codes, and a round of OLTP performance and driver hardening work.
+
+Highlights of 0.5.0-alpha.3:
+- **Streaming**: `Session.stream()`, `AsyncSession.stream()` and `Transaction.stream()` pull results in chunks. Bolt uses `PULL {n}` / `DISCARD`, and PostgreSQL and Apache AGE use named portals. The next chunk is prefetched, and the default fetch size is 4,000 rows (#458, #473, #474, #476).
+- **Diagnostics**: `spec/diagnostics/registry.toml` is the single source of every error and warning code, checked in CI. `VoyagerError` gains `.severity`, `.context` and `.docs_url`. Warnings are typed `Voyager*Warning` classes that `silence_warning(code)` can silence. The CLI's `--format json` errors carry the code and severity (#483, #484, #486, #447).
+- **Values**: a single Rust value IR and recursive Arrow builder are shared by every native driver, and `voyager.*` metadata now reaches nested Arrow fields. Bridges return `voyager_ogm.Point` for spatial values, like the native backend does.
+- **Performance**: pooled connections are pinged only after 30 s idle and reused LIFO (#457). Native drivers have row-only and Arrow-only execution modes (#462). PostgreSQL reads are buffered, and prepared statements are cached per connection (#461). PyO3 hydration got faster (#459).
+- **Reliability and security**: native drivers reject or bound malformed server input, and SCRAM is hardened (#450). Async sessions keep transactions per task and share one fork-safe Tokio runtime (#456, #460). PostgreSQL URIs with `?graph=` are no longer treated as Apache AGE, and PGQ array DDL is typed (#490, #491).
+
+Breaking changes (details in the entries below):
+- `voyager_ogm::ErrorCode` (Rust) is `#[non_exhaustive]`, so exhaustive `match` statements need a wildcard arm (#486).
+- The Python Bolt and FalkorDB bridges return `voyager_ogm.Point` instead of raw driver spatial objects.
+- The default stream fetch size went from 1,000 to 4,000 rows (#473).
+- `PoolConfig::default()` no longer pings on every acquire (`test_on_acquire = false`). It checks idle connections after 30 s instead (#457).
+- Sessions default their dialect from the URI when `dialect=` is omitted: `falkordb` for FalkorDB/Redis, `age` for `age://`, `sql_pgq` for `postgresql://`.
+- Warning messages now start with a `[CODE]` prefix. The typed `Voyager*Warning` classes still subclass `UserWarning`, so existing filters keep working.
+
 ### Added
 - **DuckDB multi-statement parameter error (`#447`) and driver error context**: added `DUCKDB_MULTISTATEMENT_PARAMS` to `spec/diagnostics/registry.toml` and `DuckDbBridge` so multi-statement DuckDB queries with parameters outside the last statement raise a coded `VoyagerError` explaining the DuckDB limitation and workaround while preserving the original DuckDB exception as `__cause__`; added `extract_native_error_code()` and `wrap_driver_error()` in `voyager_ogm.errors`; and updated `voyager-pyo3` (`net_err_to_py`, `introspect_schema_json`) and `schema.py` to attach `.context["native_code"]` (SQLSTATE / Neo4j status code) and `__cause__` without leaking secrets.
 - **Diagnostics registry, CI gate, and structured error/warning hierarchy**: added `spec/diagnostics/registry.toml` as the single source of truth for all 32 Rust `ErrorCode` variants, Python schema validation error codes, and initial warning codes, enforced by `scripts/check_diagnostics.py` and `just diagnostics-check` (wired into `just ci`); added structured rustdoc (summary, cause, engines, fix, example) and `ErrorCode::cause_kind()` on all 32 Rust `ErrorCode` variants; extended `VoyagerError` in `voyager-pyo3` and `_voyager_rs.pyi` with `.severity`, `.context`, and `.docs_url` attributes; made `SchemaValidationError` and `FieldConstraintError` inherit from `VoyagerError`; added `voyager_ogm.errors` with `VoyagerWarning`, area subclasses (`VoyagerValueWarning`, `VoyagerSchemaWarning`, `VoyagerQueryWarning`, `VoyagerDriverWarning`, `VoyagerTxWarning`), `silence_warning(code)`, and exported `ERROR_CODES` / `WARNING_CODES` / `DIAGNOSTIC_CODES`; migrated all 4 ad-hoc `UserWarning` sites (`codecs.py`, `models.py`, `session.py`) to typed `Voyager*Warning` subclasses with `[CODE]` prefixes; and updated `voyager-cli --format json` error output to emit `{code, severity, message, cause_kind, context, docs_url}` on `stderr` (using `MISSING_CREDENTIALS` for missing CLI usernames or `--password-env` variables while keeping `INVALID_URI` for URI parse failures) while preserving exit codes `0–5`.
@@ -625,7 +644,9 @@ Breaking changes in the 0.4 line are marked **Breaking** in the sections below (
 
 
 
-[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.2...HEAD
+
+[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.3...HEAD
+[0.5.0-alpha.3]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.2...v0.5.0-alpha.3
 [0.5.0-alpha.2]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.1...v0.5.0-alpha.2
 [0.5.0-alpha.1]: https://github.com/tanishq-kumar/voyager/compare/v0.4.3...v0.5.0-alpha.1
 [0.4.3]: https://github.com/tanishq-kumar/voyager/compare/v0.4.2...v0.4.3
