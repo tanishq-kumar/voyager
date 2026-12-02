@@ -39,8 +39,13 @@ class TestIdentityMapBasics:
         p = Person(id="p1", name="Alice", age=30)
         registered = session.register(p)
         assert registered is p
+        # Lookups need the identity map, but an explicit registration is still
+        # flushed as a write on the default session.
         assert session.get_node(Person, "p1") is None
-        assert session.flush() == []
+        results = session.flush()
+        assert len(results) == 1
+        assert results[0].total_records == 1
+        assert p.dirty_fields == {}
 
     def test_opt_in_enabled(self) -> None:
         """When enabled, session tracks registered instances in Identity Map."""

@@ -22,6 +22,7 @@ from voyager_ogm._voyager_rs import (
 from voyager_ogm._voyager_rs import (
     compile_bulk_merge_create_only as _rs_compile_bulk_merge,
 )
+from voyager_ogm.errors import VoyagerError
 from voyager_ogm.types import serialize_param_value
 
 if TYPE_CHECKING:
@@ -95,16 +96,119 @@ def chunk_dataframe(df: Any, batch_size: int = 50_000) -> Iterator[list[dict[str
     raise TypeError(msg)
 
 
+def _field_name_maps(fields: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+    """Returns attribute-to-database and database-to-attribute field name maps.
+
+    Args:
+        fields: Declared field descriptors keyed by attribute name.
+
+    Returns:
+        A pair of mappings. The first maps every attribute name to its database
+        property name; the second maps every database property name back to its
+        attribute name.
+    """
+    attr_to_db: dict[str, str] = {}
+    db_to_attr: dict[str, str] = {}
+    for attr_name, field in fields.items():
+        db_name = getattr(field, "name", None) or attr_name
+        attr_to_db[attr_name] = db_name
+        db_to_attr.setdefault(db_name, attr_name)
+    return attr_to_db, db_to_attr
+
+
+def _normalise_record_keys(
+    record: dict[str, Any],
+    attr_to_db: dict[str, str],
+    db_to_attr: dict[str, str],
+) -> dict[str, Any]:
+    """Keys a bulk input record by model attribute name.
+
+    A row may name a field by its Python attribute or by its database property
+    name (``Field(name=...)``); both become the attribute name so defaults and
+    per-record bookkeeping see one canonical key. Supplying both names for the
+    same field is ambiguous and raises ``INVALID_INPUT``.
+
+    Args:
+        record: One caller-supplied input row.
+        attr_to_db: Attribute-to-database property map.
+        db_to_attr: Database-to-attribute property map.
+
+    Returns:
+        A new record whose known field keys are attribute names.
+    """
+    normalised: dict[str, Any] = {}
+    sources: dict[str, str] = {}
+    for key, value in record.items():
+        if key in attr_to_db:
+            attr = key
+        elif key in db_to_attr:
+            attr = db_to_attr[key]
+        else:
+            attr = key
+        previous = sources.get(attr)
+        if previous is not None and previous != key:
+            db_name = attr_to_db.get(attr, attr)
+            raise VoyagerError(
+                f"Bulk input row supplies both '{previous}' and '{key}' for field "
+                f"'{attr}' (database name '{db_name}'). Use the attribute name or "
+                "the database name, not both.",
+                code="INVALID_INPUT",
+            )
+        sources[attr] = key
+        normalised[attr] = value
+    return normalised
+
+
+def _records_to_database_names(
+    batches: list[list[dict[str, Any]]],
+    attr_to_db: dict[str, str],
+) -> list[list[dict[str, Any]]]:
+    """Returns batches whose known field keys use database property names."""
+    if not attr_to_db:
+        return batches
+    return [
+        [{attr_to_db.get(key, key): value for key, value in record.items()} for record in chunk]
+        for chunk in batches
+    ]
+
+
+def _normalise_key_field(
+    key_field: str,
+    attr_to_db: dict[str, str],
+    db_to_attr: dict[str, str],
+) -> tuple[str, str]:
+    """Resolves a key field given by either its attribute or database name.
+
+    Args:
+        key_field: Caller-supplied key property name.
+        attr_to_db: Attribute-to-database property map.
+        db_to_attr: Database-to-attribute property map.
+
+    Returns:
+        The key as an attribute name plus the key as a database property name.
+    """
+    if key_field in db_to_attr:
+        return db_to_attr[key_field], key_field
+    if key_field in attr_to_db:
+        return key_field, attr_to_db[key_field]
+    return key_field, key_field
+
+
 def _prepare_batch_records(
     raw_batches: Iterable[list[dict[str, Any]]],
     fields: dict[str, Any],
     defaulted_fields: Sequence[set[str]] | None = None,
+    rename_fields: dict[str, Any] | None = None,
 ) -> list[list[tuple[dict[str, Any], frozenset[str]]]]:
     """Materialises serialized records with defaults and per-record create-only fields.
 
     Records are copied before defaults are applied so caller-owned dictionaries
-    are never mutated. Defaults are applied through the same model-level helper
-    used by instance construction, keeping one source of truth.
+    are never mutated. Input keys may use either the Python attribute name or the
+    database property name of a field; they are keyed by attribute name here so
+    defaults and create-only bookkeeping share one vocabulary. Plan builders map
+    the finished records back to database property names before execution.
+    Defaults are applied through the same model-level helper used by instance
+    construction, keeping one source of truth.
 
     A ``None`` default is a real default (#333), but graph engines remove a
     property when it is assigned null, so a value that came only from a ``None``
@@ -114,9 +218,13 @@ def _prepare_batch_records(
 
     Args:
         raw_batches: Chunked input records.
-        fields: Declared field descriptors for the target model.
+        fields: Declared field descriptors that receive defaults.
         defaulted_fields: Optional per-record sets naming values that were
             already filled from a default (for example, by an entity instance).
+        rename_fields: Field descriptors used to recognise both names for an
+            input key. Defaults to ``fields``; merge plans pass every model
+            field so the key field is recognised even though it receives no
+            default.
 
     Returns:
         One list per input chunk. Each entry pairs the serialized record with
@@ -124,17 +232,25 @@ def _prepare_batch_records(
     """
     from voyager_ogm.models import _apply_field_defaults
 
+    rename_fields = fields if rename_fields is None else rename_fields
+    attr_to_db, db_to_attr = _field_name_maps(rename_fields)
     markers = iter(defaulted_fields) if defaulted_fields is not None else None
     prepared: list[list[tuple[dict[str, Any], frozenset[str]]]] = []
     for chunk in raw_batches:
         batch: list[tuple[dict[str, Any], frozenset[str]]] = []
         for record in chunk:
-            enriched = dict(record)
+            enriched = (
+                _normalise_record_keys(dict(record), attr_to_db, db_to_attr)
+                if rename_fields
+                else dict(record)
+            )
             filled = _apply_field_defaults(enriched, fields) if fields else set()
             marker = next(markers, None) if markers is not None else None
             create_only = set(filled)
             if marker:
-                create_only.update(k for k in marker if k in enriched)
+                create_only.update(
+                    db_to_attr.get(k, k) for k in marker if db_to_attr.get(k, k) in enriched
+                )
             for name in list(create_only):
                 if enriched.get(name) is None:
                     del enriched[name]
@@ -148,21 +264,27 @@ def _prepare_batches(
     raw_batches: Iterable[list[dict[str, Any]]],
     fields: dict[str, Any],
     defaulted_fields: Sequence[set[str]] | None = None,
+    rename_fields: dict[str, Any] | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Materialises serialized batches, filling declared field defaults.
 
     Args:
         raw_batches: Chunked input records.
-        fields: Declared field descriptors for the target model.
+        fields: Declared field descriptors that receive defaults.
         defaulted_fields: Optional per-record sets naming values that were
             already filled from a default (for example, by an entity instance).
+        rename_fields: Field descriptors used to recognise both names for an
+            input key. Defaults to ``fields``.
 
     Returns:
-        The serialized batches, preserving the input chunk boundaries.
+        The serialized batches, keyed by attribute name, preserving the input
+        chunk boundaries.
     """
     return [
         [record for record, _ in chunk]
-        for chunk in _prepare_batch_records(raw_batches, fields, defaulted_fields)
+        for chunk in _prepare_batch_records(
+            raw_batches, fields, defaulted_fields, rename_fields=rename_fields
+        )
     ]
 
 
@@ -301,6 +423,7 @@ def create_bulk_create_plan(
     labels = getattr(model, "__labels__", [model.__name__])
     label = labels[0] if labels else model.__name__
     fields = getattr(model, "_schema_fields", getattr(model, "__fields__", {}))
+    attr_to_db, _ = _field_name_maps(fields)
 
     raw_batches = list(chunk_dataframe(data, batch_size=batch_size))
     batches = _prepare_batches(raw_batches, fields)
@@ -310,6 +433,7 @@ def create_bulk_create_plan(
     if not properties and batches and batches[0]:
         properties = list(batches[0][0].keys())
     _prune_bulk_create_records(batches, fields, properties)
+    properties = [attr_to_db.get(name, name) for name in properties]
 
     compiled = _rs_compile_bulk_create(
         label=label,
@@ -326,7 +450,7 @@ def create_bulk_create_plan(
         total_records=total_records,
         batch_size=batch_size,
         dialect=dialect,
-        batches_data=batches,
+        batches_data=_records_to_database_names(batches, attr_to_db),
         batch_statements=[statement] * len(batches),
     )
 
@@ -369,8 +493,10 @@ def create_bulk_merge_plan(
 
     Args:
         model: The Voyager OGM Node class.
-        key_field: The unique identifier field name to match on.
-        data: Records or DataFrame to upsert.
+        key_field: The unique identifier field name to match on, given by Python
+            attribute name or database property name.
+        data: Records or DataFrame to upsert. Record keys may use either the
+            Python attribute name or the database property name of a field.
         batch_size: Number of entities per batch transaction within each group.
         dialect: Target graph query dialect ('cypher', 'iso_gql').
         graph_name: Optional graph name for Apache AGE or SQL:2023 PGQ.
@@ -384,13 +510,17 @@ def create_bulk_merge_plan(
     labels = getattr(model, "__labels__", [model.__name__])
     label = labels[0] if labels else model.__name__
     fields = getattr(model, "_schema_fields", getattr(model, "__fields__", {}))
-    merge_fields = {k: v for k, v in fields.items() if k != key_field}
+    attr_to_db, db_to_attr = _field_name_maps(fields)
+    key_attr, key_db = _normalise_key_field(key_field, attr_to_db, db_to_attr)
+    merge_fields = {k: v for k, v in fields.items() if k != key_attr}
     merge_field_names = frozenset(merge_fields)
 
     raw_batches = list(chunk_dataframe(data, batch_size=batch_size))
     prepared = [
         (record, create_only & merge_field_names)
-        for chunk in _prepare_batch_records(raw_batches, merge_fields, defaulted_fields)
+        for chunk in _prepare_batch_records(
+            raw_batches, merge_fields, defaulted_fields, rename_fields=fields
+        )
         for record, create_only in chunk
     ]
 
@@ -398,12 +528,12 @@ def create_bulk_merge_plan(
         known_names = merge_field_names
     else:
         known_names = frozenset(
-            name for record, _ in prepared for name in record if name != key_field
+            name for record, _ in prepared for name in record if name != key_attr
         )
 
     grouped: dict[tuple[frozenset[str], frozenset[str]], list[dict[str, Any]]] = {}
     for record, create_only in prepared:
-        supplied = frozenset(name for name in record if name != key_field and name in known_names)
+        supplied = frozenset(name for name in record if name != key_attr and name in known_names)
         defaulted = frozenset(create_only & supplied)
         grouped.setdefault((supplied, defaulted), []).append(record)
 
@@ -413,13 +543,15 @@ def create_bulk_merge_plan(
         if merge_field_names:
             ordered = [name for name in merge_fields if name in supplied]
         else:
-            ordered = [name for name in records[0] if name != key_field and name in supplied]
-        properties = [name for name in ordered if name not in defaulted]
-        create_only_properties = [name for name in ordered if name in defaulted]
+            ordered = [name for name in records[0] if name != key_attr and name in supplied]
+        properties = [attr_to_db.get(name, name) for name in ordered if name not in defaulted]
+        create_only_properties = [
+            attr_to_db.get(name, name) for name in ordered if name in defaulted
+        ]
 
         compiled = _rs_compile_bulk_merge(
             label=label,
-            key_property=key_field,
+            key_property=key_db,
             properties=properties,
             create_only_properties=create_only_properties,
             dialect=dialect,
@@ -436,8 +568,8 @@ def create_bulk_merge_plan(
     else:
         compiled = _rs_compile_bulk_merge(
             label=label,
-            key_property=key_field,
-            properties=list(merge_fields),
+            key_property=key_db,
+            properties=[attr_to_db.get(name, name) for name in merge_fields],
             create_only_properties=[],
             dialect=dialect,
             graph_name=graph_name,
@@ -449,7 +581,7 @@ def create_bulk_merge_plan(
         total_records=total_records,
         batch_size=batch_size,
         dialect=dialect,
-        batches_data=batches,
+        batches_data=_records_to_database_names(batches, attr_to_db),
         batch_statements=batch_statements,
     )
 
@@ -500,6 +632,7 @@ def create_bulk_create_rel_plan(
         if not isinstance(rel_model, str)
         else {}
     )
+    attr_to_db, _ = _field_name_maps(rel_fields)
 
     raw_batches = list(chunk_dataframe(data, batch_size=batch_size))
     batches = _prepare_batches(raw_batches, rel_fields)
@@ -516,11 +649,11 @@ def create_bulk_create_rel_plan(
             )
 
     if properties is not None:
-        props = list(properties)
+        props = [attr_to_db.get(name, name) for name in properties]
     elif isinstance(rel_model, str):
         if batches and batches[0]:
             skip_keys = {expected_from, expected_to}
-            props = [k for k in batches[0][0].keys() if k not in skip_keys]
+            props = [attr_to_db.get(k, k) for k in batches[0][0].keys() if k not in skip_keys]
         else:
             props = []
     else:
@@ -530,6 +663,7 @@ def create_bulk_create_rel_plan(
             skip_keys = {expected_from, expected_to}
             props = [k for k in batches[0][0].keys() if k not in skip_keys]
         _prune_bulk_create_records(batches, fields, props)
+        props = [attr_to_db.get(name, name) for name in props]
 
     compiled = _rs_compile_bulk_create_rel(
         rel_type=rel_type,
@@ -550,7 +684,7 @@ def create_bulk_create_rel_plan(
         total_records=total_records,
         batch_size=batch_size,
         dialect=dialect,
-        batches_data=batches,
+        batches_data=_records_to_database_names(batches, attr_to_db),
         batch_statements=[statement] * len(batches),
     )
 

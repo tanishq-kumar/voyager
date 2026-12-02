@@ -1196,6 +1196,12 @@ class _SessionBase:
         self._identity_map: weakref.WeakValueDictionary[tuple[type[Any], Any], Any] = (
             weakref.WeakValueDictionary()
         )
+        # Explicit register() calls stay flushable even when the opt-in identity
+        # map is disabled. This registry supports writes only and holds strong
+        # references until flush/close/clear, so a temporarily constructed
+        # entity that is not assigned by the caller still reaches the database.
+        # Lookups and instance deduplication still require the identity map.
+        self._flush_registrations: dict[tuple[type[Any], Any], Any] = {}
         self._pending_relationships: list[Any] = []
         self._last_relationship_results: list[ExecutionResult] = []
         self._is_async = is_async
@@ -1817,24 +1823,31 @@ class _SessionBase:
     def register(
         self, node: _ModelT, key_field: str | None = None, is_clean: bool = False
     ) -> _ModelT:
-        """Registers a node instance with this session's Identity Map.
+        """Registers a node instance so :meth:`flush` can write it.
+
+        Registration is an explicit request and is kept even when the opt-in
+        identity map is disabled: :meth:`flush` still writes a registered new or
+        modified entity with a database MERGE. Only lookups and instance
+        deduplication through :meth:`get` / :meth:`get_node` require
+        ``enable_identity_map=True``.
+
+        To create entities without registering first, use ``Query.create(...)``
+        or :meth:`bulk_create` / :meth:`bulk_upsert`.
 
         Args:
             node: Node instance to track.
-            key_field: Unique primary key property name. Defaults to the model's
-                declared `Field(primary_key=True)`, falling back to 'id'.
+            key_field: Unique primary key property name, given by attribute or
+                database property name. Defaults to the model's declared
+                `Field(primary_key=True)`, falling back to 'id'.
             is_clean: Whether to clear dirty fields before registering.
 
         Returns:
-            The registered instance, an existing tracked instance with the same
-            identity, or the node unchanged when tracking is disabled.
+            The registered instance, or an existing tracked instance with the
+            same identity when the identity map is enabled.
         """
         node_obj: Any = node
         if hasattr(node_obj, "_validate_for_save"):
             node_obj._validate_for_save()
-
-        if not self._enable_identity_map:
-            return node
 
         if is_clean and hasattr(node_obj, "clear_dirty"):
             node_obj.clear_dirty()
@@ -1849,18 +1862,21 @@ class _SessionBase:
             return node
 
         map_key = (type(node_obj), key_val)
-        existing = self._identity_map.get(map_key)
-        if existing is not None and existing is not node_obj:
-            if hasattr(node_obj, "dirty_fields"):
-                for k, v in node_obj.dirty_fields.items():
-                    setattr(existing, k, v)
-            if is_clean and hasattr(existing, "clear_dirty"):
-                existing.clear_dirty()
-            if hasattr(existing, "_attach_session"):
-                existing._attach_session(self)
-            return cast(_ModelT, existing)
+        if self._enable_identity_map:
+            existing = self._identity_map.get(map_key)
+            if existing is not None and existing is not node_obj:
+                if hasattr(node_obj, "dirty_fields"):
+                    for k, v in node_obj.dirty_fields.items():
+                        setattr(existing, k, v)
+                if is_clean and hasattr(existing, "clear_dirty"):
+                    existing.clear_dirty()
+                if hasattr(existing, "_attach_session"):
+                    existing._attach_session(self)
+                return cast(_ModelT, existing)
+            self._identity_map[map_key] = node_obj
+        else:
+            self._flush_registrations[map_key] = node_obj
 
-        self._identity_map[map_key] = node_obj
         if hasattr(node_obj, "_attach_session"):
             node_obj._attach_session(self)
         return node
@@ -1909,8 +1925,9 @@ class _SessionBase:
         return self.get_node(model, key=key, **kwargs)
 
     def clear(self) -> None:
-        """Clears all tracked entities from the Identity Map."""
+        """Clears all tracked entities from the Identity Map and flush registry."""
         self._identity_map.clear()
+        self._flush_registrations.clear()
 
     def unit_of_work(self) -> UnitOfWork:
         """Creates an in-memory Unit of Work bound to this session.
@@ -1937,17 +1954,26 @@ class _SessionBase:
     def _prepare_flush_batches(
         self, key_field: str | None = None
     ) -> list[tuple[type[Any], list[Any], BulkIngestionPlan]]:
-        """Prepares grouped bulk upsert plans for all dirty entities in the identity map.
+        """Prepares grouped bulk upsert plans for all dirty registered entities.
+
+        Includes entities tracked by the identity map and entities explicitly
+        registered while the identity map is disabled. New entities with dirty
+        fields are written with a database MERGE, so ``register()`` followed by
+        ``flush()`` creates them.
 
         Args:
             key_field: Explicit key property name applied to every model, or None
                 to use each model's declared primary key (falling back to 'id').
         """
-        if not self._enable_identity_map or not self._identity_map:
+        tracked: dict[tuple[type[Any], Any], Any] = {}
+        if self._enable_identity_map:
+            tracked.update(self._identity_map)
+        tracked.update(self._flush_registrations)
+        if not tracked:
             return []
 
         dirty_by_model: dict[type[Any], list[Any]] = defaultdict(list)
-        for (_, _), node in list(self._identity_map.items()):
+        for node in tracked.values():
             if hasattr(node, "dirty_fields") and node.dirty_fields:
                 dirty_by_model[type(node)].append(node)
 
@@ -1959,6 +1985,9 @@ class _SessionBase:
             resolved_key_field = self._resolve_key_field(model_cls, key_field)
             batch_data: list[dict[str, Any]] = []
             defaulted_records: list[set[str]] = []
+            from voyager_ogm.models import _attr_name_for_property
+
+            primary_attr = _attr_name_for_property(model_cls, resolved_key_field)
             for n in nodes:
                 record = {k: serialize_param_value(v) for k, v in n.dirty_fields.items()}
                 primary_val = (
@@ -1966,7 +1995,11 @@ class _SessionBase:
                     if hasattr(n, "get")
                     else getattr(n, resolved_key_field, None)
                 )
-                if primary_val is not None:
+                if (
+                    primary_val is not None
+                    and primary_attr not in record
+                    and resolved_key_field not in record
+                ):
                     record[resolved_key_field] = serialize_param_value(primary_val)
                 batch_data.append(record)
                 defaulted_records.append(
@@ -2785,7 +2818,7 @@ class Session(_SessionBase):
             mode=mode,
             key_field=key_field,
             batch_size=batch_size,
-            dialect=self.dialect,
+            dialect=self._bulk_dialect(None),
             graph_name=self._graph_name,
             storage_options=storage_options,
             **kwargs,
@@ -2828,7 +2861,7 @@ class Session(_SessionBase):
             mode=mode,
             key_field=key_field,
             batch_size=batch_size,
-            dialect=self.dialect,
+            dialect=self._bulk_dialect(None),
             graph_name=self._graph_name,
             storage_options=storage_options,
             **kwargs,
@@ -2877,7 +2910,7 @@ class Session(_SessionBase):
             to_label=to_label,
             to_key=to_key,
             batch_size=batch_size,
-            dialect=self.dialect,
+            dialect=self._bulk_dialect(None),
             graph_name=self._graph_name,
             properties=properties,
             from_source_field=from_source_field,
@@ -2935,7 +2968,7 @@ class Session(_SessionBase):
             to_label=to_label,
             to_key=to_key,
             batch_size=batch_size,
-            dialect=self.dialect,
+            dialect=self._bulk_dialect(None),
             graph_name=self._graph_name,
             properties=properties,
             from_source_field=from_source_field,
@@ -2946,11 +2979,20 @@ class Session(_SessionBase):
         return self.run_bulk(plan)
 
     def flush(self, key_field: str | None = None) -> list[BulkExecutionResult]:
-        """Flushes dirty entities and staged relationship operations.
+        """Flushes dirty registered entities and staged relationship operations.
+
+        Registered new entities and modified entities are written with a
+        database MERGE; renamed fields use their database property name. The
+        identity map only controls lookups and instance deduplication, so
+        ``register()`` followed by ``flush()`` writes even on a session created
+        without ``enable_identity_map``. To create entities without registering
+        first, use ``Query.create(...)`` or :meth:`bulk_create` /
+        :meth:`bulk_upsert`.
 
         Args:
-            key_field: Explicit key property name applied to every model, or None
-                to use each model's declared primary key (falling back to 'id').
+            key_field: Explicit key property name, given by attribute or database
+                property name, applied to every model; None uses each model's
+                declared primary key (falling back to 'id').
 
         Returns:
             One BulkExecutionResult per model batch that was executed.
@@ -2965,6 +3007,7 @@ class Session(_SessionBase):
             for n in nodes:
                 if hasattr(n, "clear_dirty"):
                     n.clear_dirty()
+        self._flush_registrations.clear()
         self._last_relationship_results = []
         if self._pending_relationships:
             from voyager_ogm.relationships import flush_pending_relationships
@@ -3822,7 +3865,7 @@ class AsyncSession(_SessionBase):
             mode=mode,
             key_field=key_field,
             batch_size=batch_size,
-            dialect=self.dialect,
+            dialect=self._bulk_dialect(None),
             graph_name=self._graph_name,
             storage_options=storage_options,
             **kwargs,
@@ -3865,7 +3908,7 @@ class AsyncSession(_SessionBase):
             mode=mode,
             key_field=key_field,
             batch_size=batch_size,
-            dialect=self.dialect,
+            dialect=self._bulk_dialect(None),
             graph_name=self._graph_name,
             storage_options=storage_options,
             **kwargs,
@@ -3914,7 +3957,7 @@ class AsyncSession(_SessionBase):
             to_label=to_label,
             to_key=to_key,
             batch_size=batch_size,
-            dialect=self.dialect,
+            dialect=self._bulk_dialect(None),
             graph_name=self._graph_name,
             properties=properties,
             from_source_field=from_source_field,
@@ -3972,7 +4015,7 @@ class AsyncSession(_SessionBase):
             to_label=to_label,
             to_key=to_key,
             batch_size=batch_size,
-            dialect=self.dialect,
+            dialect=self._bulk_dialect(None),
             graph_name=self._graph_name,
             properties=properties,
             from_source_field=from_source_field,
@@ -3983,11 +4026,20 @@ class AsyncSession(_SessionBase):
         return await self.run_bulk(plan)
 
     async def flush(self, key_field: str | None = None) -> list[BulkExecutionResult]:
-        """Asynchronously flushes dirty entities and staged relationship operations.
+        """Asynchronously flushes dirty registered entities and staged relationships.
+
+        Registered new entities and modified entities are written with a
+        database MERGE; renamed fields use their database property name. The
+        identity map only controls lookups and instance deduplication, so
+        ``register()`` followed by ``flush()`` writes even on a session created
+        without ``enable_identity_map``. To create entities without registering
+        first, use ``Query.create(...)`` or :meth:`bulk_create` /
+        :meth:`bulk_upsert`.
 
         Args:
-            key_field: Explicit key property name applied to every model, or None
-                to use each model's declared primary key (falling back to 'id').
+            key_field: Explicit key property name, given by attribute or database
+                property name, applied to every model; None uses each model's
+                declared primary key (falling back to 'id').
 
         Returns:
             One BulkExecutionResult per model batch that was executed.
@@ -4002,6 +4054,7 @@ class AsyncSession(_SessionBase):
             for n in nodes:
                 if hasattr(n, "clear_dirty"):
                     n.clear_dirty()
+        self._flush_registrations.clear()
         self._last_relationship_results = []
         if self._pending_relationships:
             from voyager_ogm.relationships import async_flush_pending_relationships
