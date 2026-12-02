@@ -203,17 +203,59 @@ def test_neo4j_live_result_types_nested_entities_arrow_polars() -> None:
         assert df.schema["b"] == pl.Binary
         assert df.schema["d_list"] == pl.List(pl.Date)
 
-        # Fallback: sub-microsecond nanosecond precision & mixed zone column
+        # Fallback: sub-microsecond precision, fixed offsets, named zones, and local datetime.
         fb_q = (
             "RETURN datetime({year: 2024, month: 1, day: 2, hour: 3, minute: 4, second: 5, "
-            "nanosecond: 123456789, timezone: 'UTC'}) AS sub_ns, "
+            "nanosecond: 123456789, timezone: '+00:00'}) AS offset_utc, "
+            "datetime({year: 2024, month: 1, day: 2, hour: 3, minute: 4, second: 5, "
+            "nanosecond: 123456789, timezone: '+05:30'}) AS offset_plus, "
+            "datetime({year: 2024, month: 1, day: 2, hour: 3, minute: 4, second: 5, "
+            "nanosecond: 123456789, timezone: 'UTC'}) AS zone_utc, "
+            "datetime({year: 2024, month: 7, day: 2, hour: 3, minute: 4, second: 5, "
+            "nanosecond: 123456789, timezone: 'Europe/Berlin'}) AS zone_berlin, "
+            "localdatetime({year: 2024, month: 1, day: 2, hour: 3, minute: 4, second: 5, "
+            "nanosecond: 123456789}) AS local_dt, "
             "date('2024-01-02') AS ok_d"
         )
+        expected_fb = {
+            "offset_utc": "2024-01-02T03:04:05.123456789+00:00[UTC]",
+            "offset_plus": "2024-01-02T03:04:05.123456789+05:30",
+            "zone_utc": "2024-01-02T03:04:05.123456789+00:00[UTC]",
+            "zone_berlin": "2024-07-02T03:04:05.123456789+02:00[Europe/Berlin]",
+            "local_dt": "2024-01-02T03:04:05.123456789",
+            "ok_d": datetime.date(2024, 1, 2),
+        }
         fb_row = native.execute(fb_q).first()
         b_fb_row = bridge.execute(fb_q).first()
-        assert fb_row == b_fb_row
-        assert fb_row is not None and isinstance(fb_row["sub_ns"], str)
-        assert "123456789" in fb_row["sub_ns"] and fb_row["ok_d"] == datetime.date(2024, 1, 2)
+        assert fb_row == b_fb_row == expected_fb
+
+        # A fixed non-UTC offset cannot use an Arrow timestamp, so Arrow and
+        # Polars keep the same canonical text together with its type metadata.
+        fb_arrow = native.execute_to_arrow(fb_q)
+        assert fb_arrow.schema.field("offset_plus").type == pa.string()
+        assert fb_arrow.schema.field("offset_plus").metadata.get(b"voyager.type") == b"datetime_tz"
+        assert fb_arrow.column("offset_plus")[0].as_py() == expected_fb["offset_plus"]
+        fb_df = native.execute_to_polars(fb_q)
+        b_fb_df = bridge.execute_to_polars(fb_q)
+        assert fb_df["offset_plus"][0] == expected_fb["offset_plus"]
+        assert b_fb_df["offset_plus"][0] == expected_fb["offset_plus"]
+
+        # Mixed named zones force the text fallback for the whole column.
+        mixed_q = (
+            "UNWIND ["
+            "datetime({year: 2024, month: 1, day: 2, hour: 3, minute: 4, second: 5, "
+            "nanosecond: 123456789, timezone: 'UTC'}), "
+            "datetime({year: 2024, month: 7, day: 2, hour: 3, minute: 4, second: 5, "
+            "nanosecond: 123456789, timezone: 'Europe/Berlin'})"
+            "] AS dt RETURN dt"
+        )
+        mixed_expected = [expected_fb["zone_utc"], expected_fb["zone_berlin"]]
+        mixed_arrow = native.execute_to_arrow(mixed_q)
+        assert mixed_arrow.schema.field("dt").type == pa.string()
+        assert mixed_arrow.schema.field("dt").metadata.get(b"voyager.type") == b"datetime_tz"
+        assert mixed_arrow.column("dt").to_pylist() == mixed_expected
+        assert native.execute_to_polars(mixed_q)["dt"].to_list() == mixed_expected
+        assert bridge.execute_to_polars(mixed_q)["dt"].to_list() == mixed_expected
 
         # Point param + NaN/Inf param parity (top-level, nested, Arrow Struct, Polars Struct)
         pt = Point(latitude=52.52, longitude=13.405)

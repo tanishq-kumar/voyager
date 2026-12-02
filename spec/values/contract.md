@@ -105,6 +105,19 @@ heterogeneous container).
   value is aware in that zone. When it carries `UTC`, the returned value is
   aware in UTC. A text fallback is parsed back into an aware value from its ISO
   offset, exactly once.
+- A datetime that cannot round-trip through a Python `datetime` (sub-microsecond
+  nanoseconds, a year outside `1..=9999`, or an unknown zone) is returned as
+  text. The canonical text is ISO 8601 with a numeric UTC offset, plus a
+  `[Zone/Name]` suffix when the value carries a named zone. A zero UTC offset
+  is treated as the named `UTC` zone because the Bolt bridge cannot tell
+  `+00:00` from `UTC`: `2024-01-02T03:04:05.123456789+00:00[UTC]`,
+  `2024-01-02T03:04:05.123456789+05:30` for a non-zero fixed offset,
+  `2024-07-02T03:04:05.123456789+02:00[Europe/Berlin]` for a named zone at that
+  instant, and `2024-01-02T03:04:05.123456789` for a local datetime with no
+  zone. An unresolvable zone keeps the driver's ISO text plus its
+  `[Zone/Name]` suffix because no numeric offset is available. The native
+  drivers, every bridge, and the Arrow/Polars text fallback all emit this same
+  form whenever the zone resolves.
 
 ### Spatial rules
 
@@ -223,8 +236,8 @@ payload is deterministic:
    guess.
 4. `datetime.date`, naive `datetime.time`, naive `datetime.datetime`, offset
    time, offset datetime, and zoned datetime become ISO 8601 strings. Offset
-   and zoned datetimes keep their offset; a named zone may keep its zone
-   identifier in the ISO text.
+   and zoned datetimes use the canonical text form from the temporal rules:
+   a numeric offset, plus `[Zone/Name]` only for a named zone.
 5. `voyager_ogm.Duration` becomes an ISO 8601 duration string.
 6. `voyager_ogm.Point` becomes `{"srid": ..., "x": ..., "y": ...[, "z": ...]}`.
 7. A list becomes a JSON array and a map becomes a JSON object, with every

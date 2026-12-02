@@ -233,6 +233,56 @@ def test_convert_driver_value_temporals_relativedelta_and_fallbacks() -> None:
         2024, 1, 2, 3, 4, 5, 123_456_789, iso="2024-01-02T03:04:05.123456789"
     )
     assert convert_driver_value(sub_us_dt) == "2024-01-02T03:04:05.123456789"
+    sub_us_offset = _FakeNeo4jDateTime(
+        2024,
+        1,
+        2,
+        3,
+        4,
+        5,
+        123_456_789,
+        tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)),
+        iso="2024-01-02T03:04:05.123456789+05:30",
+    )
+    assert convert_driver_value(sub_us_offset) == "2024-01-02T03:04:05.123456789+05:30"
+    sub_us_fixed_utc = _FakeNeo4jDateTime(
+        2024,
+        1,
+        2,
+        3,
+        4,
+        5,
+        123_456_789,
+        tzinfo=datetime.UTC,
+        iso="2024-01-02T03:04:05.123456789+00:00",
+    )
+    assert convert_driver_value(sub_us_fixed_utc) == "2024-01-02T03:04:05.123456789+00:00[UTC]"
+    sub_us_utc = _FakeNeo4jDateTime(
+        2024,
+        1,
+        2,
+        3,
+        4,
+        5,
+        123_456_789,
+        tzinfo=zoneinfo.ZoneInfo("UTC"),
+        iso="2024-01-02T03:04:05.123456789+00:00",
+    )
+    assert convert_driver_value(sub_us_utc) == "2024-01-02T03:04:05.123456789+00:00[UTC]"
+    sub_us_berlin = _FakeNeo4jDateTime(
+        2024,
+        7,
+        2,
+        3,
+        4,
+        5,
+        123_456_789,
+        tzinfo=zoneinfo.ZoneInfo("Europe/Berlin"),
+        iso="2024-07-02T03:04:05.123456789+02:00",
+    )
+    assert (
+        convert_driver_value(sub_us_berlin) == "2024-07-02T03:04:05.123456789+02:00[Europe/Berlin]"
+    )
     bad_year = _FakeNeo4jDate(0, 1, 1)
     assert convert_driver_value(bad_year) == "0000-01-01"
     bad_zone = _FakeNeo4jDateTime(

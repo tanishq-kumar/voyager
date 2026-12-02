@@ -48,47 +48,54 @@ pub struct ResultDateTime {
 
 impl ResultDateTime {
     /// Formats this datetime as an ISO-8601 string, resolving legacy local zone offsets when possible.
+    ///
+    /// The text always carries a numeric UTC offset and appends `[Zone/Name]` only when the
+    /// value has a named IANA zone, for example `2024-01-02T03:04:05.123456789+00:00[UTC]`.
+    /// A zero UTC offset is treated as named `UTC` because the Bolt bridge cannot distinguish
+    /// `+00:00` from `UTC`. A local datetime has no offset and no zone suffix.
     pub fn to_iso_string(&self) -> String {
-        match &self.tz {
+        let (base_seconds, offset_seconds, zone): (i64, i64, Option<&str>) = match &self.tz {
             ResultTimezone::Offset(off) => {
-                let wall_secs = self.seconds.saturating_add(*off as i64);
-                let days = wall_secs.div_euclid(86_400);
-                let secs_of_day = wall_secs.rem_euclid(86_400);
-                let (y, m, d) = days_to_ymd(days);
-                let h = (secs_of_day / 3_600) as u32;
-                let min = ((secs_of_day % 3_600) / 60) as u32;
-                let sec = (secs_of_day % 60) as u32;
-                let offset = format_tz_offset(*off as i64);
-                let time_part =
-                    format_time_string(h, min, sec, self.nanoseconds as u32, Some(&offset));
-                format!("{y:04}-{m:02}-{d:02}T{time_part}")
+                let zone = if *off == 0 { Some("UTC") } else { None };
+                (self.seconds, *off as i64, zone)
             }
             ResultTimezone::Zone { id, is_local } => {
-                if *is_local
-                    && let Some((_, offset_secs)) =
-                        crate::value::arrow::resolve_local_datetime_utc(self.seconds, id)
-                {
-                    let days = self.seconds.div_euclid(86_400);
-                    let secs_of_day = self.seconds.rem_euclid(86_400);
-                    let (y, m, d) = days_to_ymd(days);
-                    let h = (secs_of_day / 3_600) as u32;
-                    let min = ((secs_of_day % 3_600) / 60) as u32;
-                    let sec = (secs_of_day % 60) as u32;
-                    let offset = format_tz_offset(offset_secs);
-                    let time_part =
-                        format_time_string(h, min, sec, self.nanoseconds as u32, Some(&offset));
-                    return format!("{y:04}-{m:02}-{d:02}T{time_part}[{id}]");
+                let resolved = if *is_local {
+                    crate::value::arrow::resolve_local_datetime_utc(self.seconds, id)
+                } else {
+                    crate::value::arrow::resolve_utc_offset(self.seconds, id)
+                        .map(|offset| (self.seconds, offset))
+                };
+                match resolved {
+                    Some((utc_seconds, offset)) => (utc_seconds, offset, Some(id.as_ref())),
+                    None => {
+                        // Unresolvable zone: keep the previous UTC/zone marker form.
+                        let days = self.seconds.div_euclid(86_400);
+                        let secs_of_day = self.seconds.rem_euclid(86_400);
+                        let (y, m, d) = days_to_ymd(days);
+                        let h = (secs_of_day / 3_600) as u32;
+                        let min = ((secs_of_day % 3_600) / 60) as u32;
+                        let sec = (secs_of_day % 60) as u32;
+                        let tz_marker = if *is_local { None } else { Some("Z") };
+                        let time_part =
+                            format_time_string(h, min, sec, self.nanoseconds as u32, tz_marker);
+                        return format!("{y:04}-{m:02}-{d:02}T{time_part}[{id}]");
+                    }
                 }
-                let days = self.seconds.div_euclid(86_400);
-                let secs_of_day = self.seconds.rem_euclid(86_400);
-                let (y, m, d) = days_to_ymd(days);
-                let h = (secs_of_day / 3_600) as u32;
-                let min = ((secs_of_day % 3_600) / 60) as u32;
-                let sec = (secs_of_day % 60) as u32;
-                let tz_marker = if *is_local { None } else { Some("Z") };
-                let time_part = format_time_string(h, min, sec, self.nanoseconds as u32, tz_marker);
-                format!("{y:04}-{m:02}-{d:02}T{time_part}[{id}]")
             }
+        };
+        let wall_secs = base_seconds.saturating_add(offset_seconds);
+        let days = wall_secs.div_euclid(86_400);
+        let secs_of_day = wall_secs.rem_euclid(86_400);
+        let (y, m, d) = days_to_ymd(days);
+        let h = (secs_of_day / 3_600) as u32;
+        let min = ((secs_of_day % 3_600) / 60) as u32;
+        let sec = (secs_of_day % 60) as u32;
+        let offset = format_tz_offset(offset_seconds);
+        let time_part = format_time_string(h, min, sec, self.nanoseconds as u32, Some(&offset));
+        match zone {
+            Some(id) => format!("{y:04}-{m:02}-{d:02}T{time_part}[{id}]"),
+            None => format!("{y:04}-{m:02}-{d:02}T{time_part}"),
         }
     }
 }
@@ -1235,5 +1242,75 @@ mod tests {
         for case in &cases {
             assert_canonical_json_identical(case);
         }
+    }
+
+    fn zoned_datetime(seconds: i64, nanoseconds: i64, id: &str, is_local: bool) -> ResultDateTime {
+        ResultDateTime {
+            seconds,
+            nanoseconds,
+            tz: ResultTimezone::Zone {
+                id: Arc::from(id),
+                is_local,
+            },
+        }
+    }
+
+    #[test]
+    fn datetime_iso_string_uses_numeric_offset_and_named_zone_suffix() {
+        // A zero UTC offset is normalized to the named UTC zone.
+        let utc_offset = ResultDateTime {
+            seconds: 1_704_164_645,
+            nanoseconds: 123_456_789,
+            tz: ResultTimezone::Offset(0),
+        };
+        assert_eq!(
+            utc_offset.to_iso_string(),
+            "2024-01-02T03:04:05.123456789+00:00[UTC]"
+        );
+
+        // Non-UTC fixed offset.
+        let plus_0530 = ResultDateTime {
+            seconds: 1_704_144_845,
+            nanoseconds: 123_456_789,
+            tz: ResultTimezone::Offset(19_800),
+        };
+        assert_eq!(
+            plus_0530.to_iso_string(),
+            "2024-01-02T03:04:05.123456789+05:30"
+        );
+
+        // Named UTC zone.
+        let zone_utc = zoned_datetime(1_704_164_645, 123_456_789, "UTC", false);
+        assert_eq!(
+            zone_utc.to_iso_string(),
+            "2024-01-02T03:04:05.123456789+00:00[UTC]"
+        );
+
+        // Named zone at a DST instant (Europe/Berlin summer, UTC+2).
+        let zone_berlin_dst = zoned_datetime(1_719_882_245, 123_456_789, "Europe/Berlin", false);
+        assert_eq!(
+            zone_berlin_dst.to_iso_string(),
+            "2024-07-02T03:04:05.123456789+02:00[Europe/Berlin]"
+        );
+
+        // Same named zone outside DST (UTC+1).
+        let zone_berlin_winter = zoned_datetime(1_704_161_045, 123_456_789, "Europe/Berlin", false);
+        assert_eq!(
+            zone_berlin_winter.to_iso_string(),
+            "2024-01-02T03:04:05.123456789+01:00[Europe/Berlin]"
+        );
+
+        // Legacy Bolt v4 local wall-clock seconds resolve through the zone offset.
+        let legacy_local = zoned_datetime(1_704_164_645, 123_456_789, "Europe/Berlin", true);
+        assert_eq!(
+            legacy_local.to_iso_string(),
+            "2024-01-02T03:04:05.123456789+01:00[Europe/Berlin]"
+        );
+
+        // Local datetime: no offset, no zone suffix.
+        assert_eq!(
+            ResultValue::format_local_datetime(1_704_164_645, 123_456_789),
+            "2024-01-02T03:04:05.123456789"
+        );
     }
 }

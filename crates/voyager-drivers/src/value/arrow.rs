@@ -161,6 +161,15 @@ pub(crate) fn resolve_local_datetime_utc(local_seconds: i64, zone_id: &str) -> O
     Some((resolved_utc, offset))
 }
 
+/// Resolves the UTC offset in seconds for an instant expressed as UTC epoch seconds.
+///
+/// Uses Arrow's `chrono-tz` database so the offset is DST-correct for named zones.
+pub(crate) fn resolve_utc_offset(utc_seconds: i64, zone_id: &str) -> Option<i64> {
+    let tz: Tz = zone_id.parse().ok()?;
+    let local_seconds = local_wall_secs_for_utc(utc_seconds, tz)?;
+    local_seconds.checked_sub(utc_seconds)
+}
+
 fn timestamp_micros(seconds: i64, nanoseconds: i64) -> Option<i64> {
     if nanoseconds % 1_000 != 0 {
         return None;
