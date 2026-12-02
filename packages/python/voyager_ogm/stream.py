@@ -78,7 +78,11 @@ def _chunk_to_dicts(chunk: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _empty_batch(columns: Sequence[str], schema: Any = None) -> Any:
+_MAX_BRIDGE_PROBE_BATCHES = 64
+_MAX_BRIDGE_PROBE_ROWS = 65_536
+
+
+def _empty_batch(columns: Sequence[str], schema: Any = None, *, column_hints: Any = None) -> Any:
     """Builds a zero-row ``pyarrow.RecordBatch`` for an empty result."""
     import pyarrow as pa
 
@@ -86,9 +90,88 @@ def _empty_batch(columns: Sequence[str], schema: Any = None) -> Any:
         return pa.RecordBatch.from_arrays(
             [pa.array([], type=field.type) for field in schema], schema=schema
         )
-    return pa.RecordBatch.from_arrays(
-        [pa.array([], type=pa.null()) for _ in columns], names=list(columns)
+    if not columns:
+        return pa.RecordBatch.from_arrays([], names=[])
+    from voyager_ogm._arrow_builder import records_to_record_batch
+
+    return records_to_record_batch([], columns=columns, column_hints=column_hints)
+
+
+def _is_unresolved_null_field(field: Any, array: Any) -> bool:
+    """Returns whether ``field`` is an all-null column whose type should defer to later batches."""
+    import pyarrow as pa
+
+    if pa.types.is_null(field.type):
+        return True
+    return bool(
+        pa.types.is_string(field.type) and not field.metadata and array.null_count == len(array)
     )
+
+
+def _widen_probe_field(current: Any, candidate: Any) -> Any:
+    """Widens ``current`` with non-null ``candidate`` when compatible (numeric or decimal scale)."""
+    import pyarrow as pa
+
+    if current.type == candidate.type and current.metadata == candidate.metadata:
+        return current
+    if (pa.types.is_integer(current.type) and pa.types.is_floating(candidate.type)) or (
+        pa.types.is_floating(current.type) and pa.types.is_integer(candidate.type)
+    ):
+        return pa.field(current.name, pa.float64(), nullable=True)
+    if (
+        pa.types.is_decimal(current.type)
+        and pa.types.is_decimal(candidate.type)
+        and current.type.precision == candidate.type.precision
+    ):
+        return pa.field(
+            current.name,
+            pa.decimal128(
+                current.type.precision,
+                max(current.type.scale, candidate.type.scale),
+            ),
+            nullable=True,
+        )
+    return current
+
+
+def _reconcile_batch_to_schema(batch: Any, target_schema: Any) -> Any:
+    """Casts or null-fills ``batch`` so its schema matches ``target_schema``."""
+    import pyarrow as pa
+
+    if batch.schema == target_schema:
+        return batch
+    if list(batch.schema.names) != list(target_schema.names):
+        raise ValueError(
+            "Stream schema drift for columns "
+            f"{list(target_schema.names)}: locked {target_schema} but chunk "
+            f"{batch.schema} has different column names; use as_format='dicts' "
+            "or CAST(...) in the query"
+        )
+    arrays: list[Any] = []
+    num_rows = batch.num_rows
+    for idx, target_field in enumerate(target_schema):
+        col = batch.column(idx)
+        src_field = batch.schema.field(idx)
+        if src_field.type == target_field.type and src_field.metadata == target_field.metadata:
+            arrays.append(col)
+            continue
+        if col.null_count == num_rows:
+            arrays.append(pa.nulls(num_rows, type=target_field.type))
+            continue
+        try:
+            casted = pa.Table.from_arrays(
+                [col],
+                schema=pa.schema([pa.field(target_field.name, src_field.type)]),
+            ).cast(pa.schema([target_field]))
+            arrays.append(casted.column(0).combine_chunks())
+        except Exception as exc:
+            raise ValueError(
+                "Stream schema drift for columns "
+                f"{list(target_schema.names)}: locked {target_schema} but chunk "
+                f"{batch.schema} cannot be cast; use as_format='dicts' "
+                "or CAST(...) in the query"
+            ) from exc
+    return pa.RecordBatch.from_arrays(arrays, schema=target_schema)
 
 
 def _chunk_to_record_batch(chunk: Any) -> Any:
@@ -110,11 +193,17 @@ def _chunk_to_record_batch(chunk: Any) -> Any:
 
 def _chunk_to_polars(chunk: Any) -> Any:
     """Converts one raw chunk into a ``polars.DataFrame``."""
-    import polars as pl
+    import pyarrow as pa
+
+    from voyager_ogm.codecs import arrow_table_to_polars
 
     to_batch = getattr(chunk, "to_record_batch", None)
     if callable(to_batch):
-        return pl.DataFrame(to_batch())
+        return arrow_table_to_polars(pa.Table.from_batches([to_batch()]))
+    if isinstance(chunk, pa.RecordBatch):
+        return arrow_table_to_polars(pa.Table.from_batches([chunk]))
+    import polars as pl
+
     return pl.DataFrame(chunk)
 
 
@@ -422,36 +511,59 @@ class ResultStream:
 
         import pyarrow as pa
 
-        first = self._next_chunk()
-        if first is None:
-            return pa.RecordBatchReader.from_batches(
-                pa.schema([(column, pa.null()) for column in self.columns]), []
-            )
-        first_batch = _chunk_to_record_batch(first)
-        schema = first_batch.schema
+        column_hints = getattr(source, "column_hints", None)
+        try:
+            first = self._next_chunk()
+            if first is None:
+                empty_schema = _empty_batch(self.columns, column_hints=column_hints).schema
+                return pa.RecordBatchReader.from_batches(empty_schema, [])
+            first_batch = _chunk_to_record_batch(first)
+            fields = list(first_batch.schema)
+            unresolved = {
+                idx
+                for idx, field in enumerate(fields)
+                if _is_unresolved_null_field(field, first_batch.column(idx))
+            }
+            buffered: list[Any] = [first_batch]
+            total_rows = first_batch.num_rows
+            while (
+                unresolved
+                and len(buffered) < _MAX_BRIDGE_PROBE_BATCHES
+                and total_rows < _MAX_BRIDGE_PROBE_ROWS
+            ):
+                nxt = self._next_chunk()
+                if nxt is None:
+                    break
+                nxt_batch = _chunk_to_record_batch(nxt)
+                buffered.append(nxt_batch)
+                total_rows += nxt_batch.num_rows
+                if list(nxt_batch.schema.names) != [f.name for f in fields]:
+                    continue
+                for idx in range(len(fields)):
+                    nxt_field = nxt_batch.schema.field(idx)
+                    if not _is_unresolved_null_field(nxt_field, nxt_batch.column(idx)):
+                        if idx in unresolved:
+                            fields[idx] = nxt_field
+                            unresolved.discard(idx)
+                        else:
+                            fields[idx] = _widen_probe_field(fields[idx], nxt_field)
+            schema = pa.schema(fields)
+            reconciled_head = [_reconcile_batch_to_schema(batch, schema) for batch in buffered]
+        except BaseException:
+            try:
+                self.close()
+            except BaseException:
+                pass
+            raise
 
         def bridge_batches() -> Iterator[Any]:
             try:
-                yield first_batch
+                yield from reconciled_head
                 while True:
                     chunk = self._next_chunk()
                     if chunk is None:
                         return
-                    batch = _chunk_to_record_batch(chunk)
-                    if batch.schema != schema:
-                        import pyarrow as pa
-
-                        try:
-                            table = pa.Table.from_batches([batch]).cast(schema)
-                        except Exception as exc:
-                            raise ValueError(
-                                "Stream schema drift for columns "
-                                f"{list(schema.names)}: locked {schema} but chunk "
-                                f"{batch.schema} cannot be cast; use as_format='dicts' "
-                                "or CAST(...) in the query"
-                            ) from exc
-                        batch = table.combine_chunks().to_batches()[0]
-                    yield batch
+                    yield _reconcile_batch_to_schema(_chunk_to_record_batch(chunk), schema)
             finally:
                 try:
                     self.close()

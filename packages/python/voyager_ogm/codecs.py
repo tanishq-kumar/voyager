@@ -14,6 +14,19 @@ from typing import Any
 
 import polars as pl
 
+from voyager_ogm._arrow_builder import (
+    AgeColumnHint,
+    ArrowColumnHint,
+    JsonColumnHint,
+    PgArrayHint,
+    PgDecimalHint,
+    PgDecimalTextHint,
+    PgEmptyTypedHint,
+    PgLocalTimeUsHint,
+    pg_column_hints_from_description,
+    records_to_arrow,
+    records_to_record_batch,
+)
 from voyager_ogm._voyager_rs import (
     ARROW_EXTENSION_NAME,
     ARROW_UUID_EXTENSION,
@@ -22,7 +35,6 @@ from voyager_ogm._voyager_rs import (
     VOYAGER_META_ENCODING,
     VOYAGER_META_TYPE,
 )
-from voyager_ogm.entities import serialize_records_for_arrow
 from voyager_ogm.errors import VoyagerValueWarning, emit_warning
 from voyager_ogm.types import Duration, Json, Point, coerce_point_value
 
@@ -491,13 +503,7 @@ def arrow_table_to_polars(table: Any) -> pl.DataFrame:
 
 def records_to_polars(raw_records: Sequence[dict[str, Any]]) -> pl.DataFrame:
     """Converts bridge records (preserving empty-result ``.columns``) to a Polars DataFrame."""
-    columns = getattr(raw_records, "columns", None)
-    records = serialize_records_for_arrow(list(raw_records))
-    if records:
-        return pl.DataFrame(records)
-    if columns:
-        return pl.DataFrame(schema=list(columns))
-    return pl.DataFrame()
+    return arrow_table_to_polars(records_to_arrow(raw_records))
 
 
 def field_metadata(field: Any) -> dict[str, str]:
@@ -593,3 +599,44 @@ def point_param_map(value: Any) -> dict[str, Any] | None:
     """Returns the openCypher point map used to bind a spatial parameter."""
     point = coerce_point(value)
     return point.to_cypher_dict() if point is not None else None
+
+
+__all__ = [
+    "AgeColumnHint",
+    "ArrowColumnHint",
+    "JsonColumnHint",
+    "PgArrayHint",
+    "PgDecimalHint",
+    "PgDecimalTextHint",
+    "PgEmptyTypedHint",
+    "PgLocalTimeUsHint",
+    "arrow_table_to_polars",
+    "arrow_type_without_unions",
+    "coerce_point",
+    "column_without_unions",
+    "convert_unions",
+    "field_metadata",
+    "has_month_day_nano_interval",
+    "has_union",
+    "has_uuid_extension",
+    "is_json_encoded",
+    "is_month_day_nano_interval",
+    "mdn_column_to_arrow",
+    "mdn_to_duration",
+    "normalize_uuid",
+    "pg_column_hints_from_description",
+    "point_coordinate_dict",
+    "point_param_map",
+    "records_to_arrow",
+    "records_to_polars",
+    "records_to_record_batch",
+    "strip_json_markers",
+    "union_field_names",
+    "union_tag_name",
+    "union_tag_name_for_type",
+    "union_to_struct",
+    "unwrap_json_marker",
+    "uuid_bytes",
+    "voyager_type_of",
+    "zoneinfo_key",
+]
