@@ -6,7 +6,7 @@
 //! [`voyager_drivers::ParamValue`] for query inputs.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -16,7 +16,7 @@ use pyo3::types::{
 };
 
 use voyager_drivers::value::result::{
-    ResultNode, ResultPath, ResultRelationship, ResultTimezone, ResultValue,
+    ResultDateTime, ResultNode, ResultPath, ResultRelationship, ResultTimezone, ResultValue,
 };
 use voyager_drivers::value::{
     ARROW_EXTENSION_NAME, ARROW_UUID_EXTENSION, META_ENCODING_JSON, META_TYPE_DATE,
@@ -1570,22 +1570,18 @@ fn extract_timestamp_to_py<'py>(
         }
     });
     epoch_nanos_to_py_datetime(py, secs, nanos, tz, || match tz_opt {
-        None => voyager_drivers::bolt::packstream::BoltLocalDateTime {
+        None => ResultValue::format_local_datetime(secs, nanos as u32),
+        Some(z) => ResultDateTime {
             seconds: secs,
             nanoseconds: nanos,
-        }
-        .to_iso_string(),
-        Some("UTC") => voyager_drivers::bolt::packstream::BoltDateTime {
-            seconds: secs,
-            nanoseconds: nanos,
-            tz_offset_seconds: 0,
-        }
-        .to_iso_string(),
-        Some(z) => voyager_drivers::bolt::packstream::BoltDateTimeZoneId {
-            seconds: secs,
-            nanoseconds: nanos,
-            zone_id: z.to_string(),
-            is_local: false,
+            tz: if z == "UTC" {
+                ResultTimezone::Offset(0)
+            } else {
+                ResultTimezone::Zone {
+                    id: Arc::from(z),
+                    is_local: false,
+                }
+            },
         }
         .to_iso_string(),
     })

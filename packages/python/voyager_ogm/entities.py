@@ -461,6 +461,31 @@ def _extract_properties(obj: Any) -> dict[str, Any]:
     return {}
 
 
+def _format_neo4j_datetime_iso(value: Any) -> str:
+    """Formats a driver datetime with a numeric offset and an optional ``[Zone/Name]`` suffix.
+
+    ``neo4j.time.DateTime.iso_format`` emits the numeric UTC offset but drops
+    the named zone. A value too precise for :class:`datetime.datetime` must
+    fall back to text, so this keeps the exact nanoseconds and re-attaches the
+    zone identifier to match the native driver's fallback form. A zero UTC
+    offset is labeled `UTC` because the driver cannot distinguish `+00:00`
+    from `UTC`.
+    """
+    text = str(value.iso_format())
+    tzinfo = getattr(value, "tzinfo", None)
+    zone_name = getattr(tzinfo, "zone", None) or getattr(tzinfo, "key", None)
+    if not isinstance(zone_name, str) or not zone_name:
+        try:
+            offset = value.utcoffset()
+        except Exception:
+            offset = None
+        if offset != datetime.timedelta(0):
+            return text
+        zone_name = "UTC"
+    base, _, _ = text.partition("[")
+    return f"{base}[{zone_name}]"
+
+
 def _convert_neo4j_temporal(value: Any) -> Any:
     """Converts ``neo4j.time.*`` objects to stdlib ``datetime`` or :class:`Duration`.
 
@@ -496,7 +521,7 @@ def _convert_neo4j_temporal(value: Any) -> Any:
         year = value.year
         nanos = int(getattr(value, "nanosecond", 0))
         if not (1 <= year <= 9999) or nanos % 1_000 != 0:
-            return str(value.iso_format())
+            return _format_neo4j_datetime_iso(value)
         tzinfo = getattr(value, "tzinfo", None)
         if tzinfo is None:
             return datetime.datetime(
@@ -531,7 +556,7 @@ def _convert_neo4j_temporal(value: Any) -> Any:
                     tzinfo=zi,
                 )
             except Exception:
-                return str(value.iso_format())
+                return _format_neo4j_datetime_iso(value)
         if isinstance(offset, datetime.timedelta) and abs(offset) < datetime.timedelta(days=1):
             tz = datetime.UTC if offset == datetime.timedelta(0) else datetime.timezone(offset)
             return datetime.datetime(
@@ -544,7 +569,7 @@ def _convert_neo4j_temporal(value: Any) -> Any:
                 nanos // 1_000,
                 tzinfo=tz,
             )
-        return str(value.iso_format())
+        return _format_neo4j_datetime_iso(value)
 
     if type_name == "Duration":
         return Duration(
