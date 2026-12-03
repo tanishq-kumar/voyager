@@ -136,3 +136,40 @@ def test_live_postgres19_and_age_raise_notice_produces_notification() -> None:
             age_res = age_session.execute(notice_sql)
             assert len(age_res.summary.notifications) == 1
             assert "zz_drv399_live_notice 42" in age_res.summary.notifications[0].description
+
+
+def test_live_neo4j_and_pg19_bridge_stream_capture_notifications() -> None:
+    """Streaming on Neo4jBoltBridge and PostgresBridge captures summary notifications/notices."""
+    _require(NEO4J_PORT, "Neo4j")
+    query = "EXPLAIN MATCH (a:ZzDrv525MissingA), (b:ZzDrv525MissingB) RETURN id(a) AS aid, b"
+    with neo4j.GraphDatabase.driver(
+        f"bolt://{HOST}:{NEO4J_PORT}", auth=("neo4j", "voyagerpass123")
+    ) as drv:
+        with Session(bridge=Neo4jBoltBridge(drv), dialect="cypher") as bridge_session:
+            with bridge_session.stream(query, fetch_size=10) as stream:
+                _ = list(stream)
+            assert stream.summary is not None
+            assert len(stream.summary.notifications) >= 1
+
+    _require(PG19_PORT, "PostgreSQL 19")
+    with psycopg.connect(PG19_URI, autocommit=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "CREATE OR REPLACE FUNCTION pg_temp.zz_drv525_emit_notice(v int) "
+                "RETURNS int LANGUAGE plpgsql AS $$ "
+                "BEGIN RAISE NOTICE 'zz_drv525_stream_notice %', v; RETURN v; END; $$;"
+            )
+        conn.commit()
+        with Session(bridge=PostgresBridge(conn), dialect="sql_pgq") as pg_sess:
+            with pg_sess.transaction() as tx:
+                with tx.stream(
+                    "SELECT pg_temp.zz_drv525_emit_notice(i) AS v FROM generate_series(1, 2) AS i",
+                    fetch_size=1,
+                ) as pg_stream:
+                    rows = [row for batch in pg_stream for row in batch]
+                assert rows == [{"v": 1}, {"v": 2}]
+                assert pg_stream.summary is not None
+                assert any(
+                    "zz_drv525_stream_notice" in n.description
+                    for n in pg_stream.summary.notifications
+                ), pg_stream.summary.notifications

@@ -447,7 +447,13 @@ class DuckDbArrowStream:
 
 
 class DuckDbBridge:
-    """Synchronous DuckDB driver bridge with zero-copy Polars / Arrow output."""
+    """Synchronous DuckDB driver bridge with zero-copy Polars / Arrow output.
+
+    Note:
+        This bridge has no out-of-band query cancellation hook; use buffered
+        stream cancellation or the native backend where supported. Calling
+        ``Session.cancel()`` without an active stream emits a warning.
+    """
 
     def __init__(
         self,

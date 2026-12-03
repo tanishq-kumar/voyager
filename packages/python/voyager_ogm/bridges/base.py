@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import math
 import operator
 import re
@@ -545,6 +546,16 @@ class BridgeStream:
         self._close_callback = close_callback
         self._gc_callback = gc_callback
         self._closed = False
+        self._summary: QuerySummary | None = None
+
+    @property
+    def summary(self) -> QuerySummary | None:
+        """Execution summary and notifications once collected, or ``None``."""
+        return self._summary
+
+    def _set_summary(self, summary: QuerySummary | None) -> None:
+        """Attaches or updates the stream's execution summary."""
+        self._summary = summary
 
     @property
     def columns(self) -> list[str]:
@@ -608,6 +619,7 @@ class BufferedBridgeStream(BridgeStream):
         is_server_streaming: bool = False,
         close_callback: Callable[[], Any] | None = None,
         gc_callback: Callable[[], Any] | None = None,
+        summary: QuerySummary | None = None,
     ) -> None:
         """Initializes a buffered stream over ``records``.
 
@@ -619,6 +631,7 @@ class BufferedBridgeStream(BridgeStream):
             is_server_streaming: Always ``False`` for buffered slicing.
             close_callback: Cleanup run on exhaustion or explicit close.
             gc_callback: Non-blocking local cleanup run when the stream is dropped.
+            summary: Optional execution summary from the underlying result.
         """
         super().__init__(
             columns=columns,
@@ -630,6 +643,7 @@ class BufferedBridgeStream(BridgeStream):
         self._records = list(records)
         self._fetch_size = max(1, int(fetch_size))
         self._offset = 0
+        self._summary = summary
 
     @classmethod
     def from_records(
@@ -665,6 +679,7 @@ class BufferedBridgeStream(BridgeStream):
             is_server_streaming=is_server_streaming,
             close_callback=close_callback,
             gc_callback=gc_callback,
+            summary=getattr(records, "summary", None),
         )
 
     def next_batch(self) -> BridgeStreamChunk | None:
@@ -757,6 +772,16 @@ class AsyncBridgeStream:
         self._close_callback = close_callback
         self._gc_callback = gc_callback
         self._closed = False
+        self._summary: QuerySummary | None = None
+
+    @property
+    def summary(self) -> QuerySummary | None:
+        """Execution summary and notifications once collected, or ``None``."""
+        return self._summary
+
+    def _set_summary(self, summary: QuerySummary | None) -> None:
+        """Attaches or updates the stream's execution summary."""
+        self._summary = summary
 
     @property
     def columns(self) -> list[str]:
@@ -851,6 +876,11 @@ class SyncBridgeStreamAsAsync:
     def is_closed(self) -> bool:
         """Whether the wrapped stream is exhausted or explicitly closed."""
         return self._stream.is_closed
+
+    @property
+    def summary(self) -> Any:
+        """Execution summary and notifications exposed by the wrapped stream, if any."""
+        return getattr(self._stream, "summary", None)
 
     async def next_batch(self) -> BridgeStreamChunk | None:
         """Pulls the next chunk, optionally on a worker thread."""
@@ -991,6 +1021,34 @@ def _validate_savepoint_name(name: str) -> str:
     if not all(ch.isalnum() or ch == "_" for ch in name):
         raise ValueError(f"Invalid savepoint name {name!r}")
     return name
+
+
+_notification_logger = logging.getLogger("voyager_ogm.notifications")
+
+
+def _log_query_notifications(summary: Any) -> None:
+    """Routes server query notifications and PostgreSQL notices through Python logging.
+
+    Uses ``voyager_ogm.notifications`` rather than ``warnings.warn`` so routine
+    server-side ``INFORMATION`` / ``NOTICE`` messages do not trigger
+    ``VoyagerDriverWarning`` or fail ``-W error`` callers while remaining
+    observable via standard Python logging and ``ExecutionResult.summary.notifications``.
+    """
+    notifications = getattr(summary, "notifications", None)
+    if not notifications:
+        return
+    for notif in notifications:
+        sev = str(getattr(notif, "severity", "") or "").upper()
+        code = getattr(notif, "code", "") or ""
+        title = getattr(notif, "title", "") or ""
+        desc = getattr(notif, "description", "") or ""
+        msg = f"[{code}] {title}: {desc}" if title and desc else f"[{code}] {desc or title}"
+        if sev == "WARNING":
+            _notification_logger.warning("%s", msg)
+        elif sev in ("DEBUG", "LOG"):
+            _notification_logger.debug("%s", msg)
+        else:
+            _notification_logger.info("%s", msg)
 
 
 _SAFE_GRAPH_NAME_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")

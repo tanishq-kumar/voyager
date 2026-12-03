@@ -60,25 +60,80 @@ class SummaryPlugin:
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
+    valid_lanes = (*corpus.LANES, "all")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "expression",
+        "positionals",
         nargs="*",
-        help="pytest -k expression selecting engines (default: all engines)",
+        help=(
+            f"optional [engine_expr] [lane] positional arguments (lane: {', '.join(valid_lanes)})"
+        ),
     )
     parser.add_argument(
         "--lane",
-        default=os.environ.get(LANE_ENV) or corpus.DEFAULT_LANE,
-        choices=(*corpus.LANES, "all"),
+        default=None,
         help="execution lane (default: official)",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="remove leftover __corpus_254 corpus nodes/graphs without touching unmarked data",
+    )
+    args = parser.parse_args(argv)
+
+    if args.lane is not None and args.lane not in valid_lanes:
+        parser.error(f"invalid --lane {args.lane!r}; expected one of: {', '.join(valid_lanes)}")
+
+    positionals = list(args.positionals)
+    if len(positionals) > 2:
+        parser.error(
+            "expected at most 2 positional arguments ([engine_expr] [lane]), "
+            f"got {len(positionals)}: {' '.join(positionals)}"
+        )
+
+    positional_lane: str | None = None
+    if len(positionals) == 2:
+        args.expression = [positionals[0]]
+        positional_lane = positionals[1]
+        if positional_lane not in valid_lanes:
+            parser.error(
+                f"invalid positional lane {positional_lane!r}; expected one of: {', '.join(valid_lanes)}"
+            )
+    elif len(positionals) == 1:
+        only = positionals[0]
+        if only in corpus.LANES:
+            args.expression = []
+            positional_lane = only
+        else:
+            args.expression = [only]
+    else:
+        args.expression = []
+
+    if positional_lane is not None and args.lane is not None and args.lane != positional_lane:
+        parser.error(
+            f"conflicting lanes specified: positional {positional_lane!r} vs --lane {args.lane!r}"
+        )
+
+    env_lane = os.environ.get(LANE_ENV)
+    if env_lane and env_lane not in valid_lanes:
+        parser.error(f"invalid {LANE_ENV}={env_lane!r}; expected one of: {', '.join(valid_lanes)}")
+
+    args.lane = positional_lane or args.lane or env_lane or corpus.DEFAULT_LANE
+    return args
 
 
 def main(argv: list[str]) -> int:
+    options = _parse_args(argv)
+    if options.clean:
+        raw_targets = [tok for tok in options.expression if tok and tok not in (".", "all")]
+        selected: list[str] | None = raw_targets if raw_targets else None
+        summary = corpus.cleanup_corpus_markers(selected)
+        for engine, count in summary.items():
+            print(f"{engine}: removed={count}")
+        return 0
+
     import pytest
 
-    options = _parse_args(argv)
     expression = " or ".join(arg for arg in options.expression if arg and arg not in (".", "all"))
     args = [str(TEST_FILE), "-v", "-m", "live", "-p", "no:cacheprovider"]
     if expression:

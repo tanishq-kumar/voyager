@@ -171,7 +171,13 @@ class MockTransaction:
 
 
 class MockBridge:
-    """In-memory Mock Bridge for zero-network testing and query inspection."""
+    """In-memory Mock Bridge for zero-network testing and query inspection.
+
+    Note:
+        This bridge simulates results in-memory and has no out-of-band query
+        cancellation hook; ``Session.cancel()`` emits a warning unless an
+        open stream is cancelled.
+    """
 
     def __init__(self, graph_name: str | None = None) -> None:
         if graph_name is not None:

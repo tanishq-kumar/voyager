@@ -414,6 +414,73 @@ class PostgresBridge:
             dialect if dialect is not None else ("age" if is_age_initialized else "sql_pgq")
         )
         self._agtype_oid = _postgres_agtype_oid(self.conn) if is_age_initialized else None
+        self._cancel_lock = threading.Lock()
+        self._active_cancel_events: list[threading.Event] = []
+
+    @contextmanager
+    def _track_cancel(self, timeout: float | None) -> Generator[threading.Event, None, None]:
+        """Tracks an in-flight psycopg operation so `cancel()` can abort it cleanly."""
+        cancel_ev = threading.Event()
+        with self._cancel_lock:
+            self._active_cancel_events.append(cancel_ev)
+        engine = self._pg_engine_name()
+        try:
+            with _pg_cancel_timer(self.conn, timeout, engine):
+                yield cancel_ev
+        except Exception as exc:
+            if cancel_ev.is_set() and getattr(exc, "code", None) not in ("TIMEOUT", "CANCELLED"):
+                raise wrap_driver_error(
+                    exc, code="CANCELLED", engine=engine, backend="bridge"
+                ) from exc
+            raise
+        finally:
+            with self._cancel_lock:
+                try:
+                    self._active_cancel_events.remove(cancel_ev)
+                except ValueError:
+                    pass
+
+    def cancel(self) -> bool:
+        """Signals cancellation to active psycopg operations on this bridge's connection."""
+        with self._cancel_lock:
+            events = list(self._active_cancel_events)
+        if not events:
+            return False
+        for ev in events:
+            ev.set()
+        cancel_fn = getattr(self.conn, "cancel", None)
+        if not callable(cancel_fn):
+            return False
+        cancel_fn()
+        return True
+
+    @contextmanager
+    def _collect_notices(
+        self, connection: Any, notices: list[QueryNotification]
+    ) -> Generator[None, None, None]:
+        """Captures PostgreSQL NOTICE diagnostics emitted during cursor execution."""
+        add_handler = getattr(connection, "add_notice_handler", None)
+        remove_handler = getattr(connection, "remove_notice_handler", None)
+        notice_handler = (
+            (lambda diag: notices.append(self._pg_notice_to_notification(diag)))
+            if callable(add_handler) and callable(remove_handler)
+            else None
+        )
+        legacy_notices = getattr(connection, "notices", None)
+        legacy_start = len(legacy_notices) if isinstance(legacy_notices, list) else 0
+        if notice_handler is not None and callable(add_handler):
+            add_handler(notice_handler)
+        try:
+            yield
+            if notice_handler is None and isinstance(legacy_notices, list):
+                for raw_notice in legacy_notices[legacy_start:]:
+                    notices.append(self._pg_notice_to_notification(raw_notice))
+        finally:
+            if notice_handler is not None and callable(remove_handler):
+                try:
+                    remove_handler(notice_handler)
+                except Exception:
+                    pass
 
     def _decode_row(
         self, cursor: Any, row: Sequence[Any], *, convert_timedelta: bool = False
@@ -529,47 +596,26 @@ class PostgresBridge:
         """Executes a formatted statement on a psycopg cursor and decodes AGE/interval columns."""
         has_adapters = _configure_pg_adapters(cursor)
         notices: list[QueryNotification] = []
-        add_handler = getattr(self.conn, "add_notice_handler", None)
-        remove_handler = getattr(self.conn, "remove_notice_handler", None)
-        notice_handler = (
-            (lambda diag: notices.append(self._pg_notice_to_notification(diag)))
-            if callable(add_handler) and callable(remove_handler)
-            else None
-        )
-        legacy_notices = getattr(self.conn, "notices", None)
-        legacy_start = len(legacy_notices) if isinstance(legacy_notices, list) else 0
-        if notice_handler is not None and callable(add_handler):
-            add_handler(notice_handler)
-        try:
-            with _pg_cancel_timer(self.conn, timeout, self._pg_engine_name()):
-                cursor.execute(stmt, params or None)
-                if notice_handler is None and isinstance(legacy_notices, list):
-                    for raw_notice in legacy_notices[legacy_start:]:
-                        notices.append(self._pg_notice_to_notification(raw_notice))
-                summary = QuerySummary(notifications=tuple(notices)) if notices else None
-                if cursor.description:
-                    cols = [str(d[0]) for d in cursor.description]
-                    hints = pg_column_hints_from_description(
-                        cursor.description, agtype_oid=self._agtype_oid, streaming=False
-                    )
-                    rows = cursor.fetchall()
-                    decoded = [
-                        self._decode_row(cursor, row, convert_timedelta=not has_adapters)
-                        for row in rows
-                    ]
-                    return BridgeResult(
-                        [dict(zip(cols, row, strict=False)) for row in decoded],
-                        columns=cols,
-                        column_hints=hints,
-                        summary=summary,
-                    )
-            return BridgeResult([], columns=(), summary=summary)
-        finally:
-            if notice_handler is not None and callable(remove_handler):
-                try:
-                    remove_handler(notice_handler)
-                except Exception:
-                    pass
+        with self._collect_notices(self.conn, notices), self._track_cancel(timeout):
+            cursor.execute(stmt, params or None)
+            summary = QuerySummary(notifications=tuple(notices)) if notices else None
+            if cursor.description:
+                cols = [str(d[0]) for d in cursor.description]
+                hints = pg_column_hints_from_description(
+                    cursor.description, agtype_oid=self._agtype_oid, streaming=False
+                )
+                rows = cursor.fetchall()
+                decoded = [
+                    self._decode_row(cursor, row, convert_timedelta=not has_adapters)
+                    for row in rows
+                ]
+                return BridgeResult(
+                    [dict(zip(cols, row, strict=False)) for row in decoded],
+                    columns=cols,
+                    column_hints=hints,
+                    summary=summary,
+                )
+        return BridgeResult([], columns=(), summary=summary)
 
     def _pg_engine_name(self) -> str:
         dialect = (getattr(self, "dialect", None) or "").lower()
@@ -666,10 +712,16 @@ class PostgresBridge:
         stmt, params = self._format_pgq_statement(statement, parameters)
         cursor = connection.cursor(name=f"voyager_cur_{next(_STREAM_CURSOR_IDS)}", scrollable=False)
         cursor.itersize = fetch_size
-        engine = self._pg_engine_name()
+        notices: list[QueryNotification] = []
+        stream_ref: list[GeneratorBridgeStream] = []
+
+        def _sync_summary() -> None:
+            if stream_ref and notices:
+                stream_ref[0]._set_summary(QuerySummary(notifications=tuple(notices)))
+
         try:
             has_adapters = _configure_pg_adapters(cursor)
-            with _pg_cancel_timer(connection, timeout, engine):
+            with self._collect_notices(connection, notices), self._track_cancel(timeout):
                 cursor.execute(stmt, params or None)
             columns = [str(item[0]) for item in cursor.description] if cursor.description else []
             column_hints = pg_column_hints_from_description(
@@ -680,29 +732,33 @@ class PostgresBridge:
             raise
 
         def _chunks() -> Any:
-            while True:
-                with _pg_cancel_timer(connection, timeout, engine):
-                    rows = cursor.fetchmany(fetch_size)
-                if not rows:
-                    return
-                decoded = [
-                    self._decode_row(cursor, row, convert_timedelta=not has_adapters)
-                    for row in rows
-                ]
-                yield BridgeStreamChunk(
-                    [dict(zip(columns, row, strict=False)) for row in decoded],
-                    columns=columns,
-                    column_hints=column_hints,
-                )
+            try:
+                while True:
+                    with self._collect_notices(connection, notices), self._track_cancel(timeout):
+                        rows = cursor.fetchmany(fetch_size)
+                    if not rows:
+                        return
+                    decoded = [
+                        self._decode_row(cursor, row, convert_timedelta=not has_adapters)
+                        for row in rows
+                    ]
+                    yield BridgeStreamChunk(
+                        [dict(zip(columns, row, strict=False)) for row in decoded],
+                        columns=columns,
+                        column_hints=column_hints,
+                    )
+            finally:
+                _sync_summary()
 
         def _close() -> None:
             try:
+                _sync_summary()
                 cursor.close()
             finally:
                 if on_close is not None:
                     on_close()
 
-        return GeneratorBridgeStream(
+        stream = GeneratorBridgeStream(
             _chunks(),
             columns=columns,
             column_hints=column_hints,
@@ -710,6 +766,9 @@ class PostgresBridge:
             close_callback=_close,
             gc_callback=on_close,
         )
+        stream_ref.append(stream)
+        _sync_summary()
+        return stream
 
     def stream(
         self,
@@ -900,6 +959,12 @@ class PostgresBridgeTransaction:
     def supports_savepoints(self) -> bool:
         """PostgreSQL/AGE supports real savepoints."""
         return True
+
+    def cancel(self) -> bool:
+        """Signals cancellation to active operations on this transaction's connection."""
+        if not self.is_active:
+            return False
+        return self._bridge.cancel()
 
     def _mark_failed(self) -> None:
         """Marks the transaction aborted after a statement/driver error."""
@@ -1374,6 +1439,10 @@ class AsyncPostgresBridge:
         """Closes connection asynchronously."""
         await asyncio.to_thread(self.sync_bridge.close)
 
+    def cancel(self) -> bool:
+        """Signals cancellation to active psycopg operations via `Connection.cancel()`."""
+        return self.sync_bridge.cancel()
+
 
 class AsyncPostgresBridgeTransaction:
     """Asynchronous wrapper around a synchronous PostgreSQL/AGE transaction."""
@@ -1396,6 +1465,10 @@ class AsyncPostgresBridgeTransaction:
     def supports_savepoints(self) -> bool:
         """PostgreSQL/AGE supports real savepoints."""
         return True
+
+    def cancel(self) -> bool:
+        """Signals cancellation to active operations on this transaction's connection."""
+        return self._sync.cancel()
 
     async def execute(
         self,

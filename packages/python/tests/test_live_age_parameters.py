@@ -396,3 +396,24 @@ def test_live_age_sql_parameter_binding(backend: str) -> None:
     assert result == [{"id": 1, "name": payload}]
     if backend != "bridge":
         assert result == _run_sql_parameters("bridge")
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_live_age_int_property_matches_float_equality_query_and_compiled(backend: str) -> None:
+    """Stored int {n: 1} matches p.n == 1.0 for both Query and CompiledQuery on AGE."""
+
+    class ZzDrv525Num(Node):
+        __label__ = "ZzDrv525Num"
+        n: Mapped[int] = Field(default=0)
+
+    with _age_session(backend) as session:
+        graph = session._graph_name
+        assert graph is not None
+        session.execute(
+            f"SELECT * FROM cypher('{graph}', $$ CREATE (:ZzDrv525Num {{n: 1}}) $$) AS (v agtype)"
+        )
+        p = ZzDrv525Num.alias("p")
+        q = Query.match(p).where(p.n == 1.0).return_(p.n)
+        assert _normalize(session.execute(q).all()) == [{"n": 1}]
+        compiled = q.compile("age", graph_name=graph)
+        assert _normalize(session.execute(compiled).all()) == [{"n": 1}]

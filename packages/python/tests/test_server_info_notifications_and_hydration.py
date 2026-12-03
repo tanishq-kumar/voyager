@@ -516,3 +516,131 @@ async def test_async_session_server_info_across_bridges() -> None:
     assert await async_falkor.server_info() == ServerInfo(
         product="FalkorDB", version="8.10.2", protocol_version="RESP3"
     )
+
+
+def test_bridge_stream_captures_summary_notifications_and_logs_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Neo4jBoltBridge and PostgresBridge streams populate summary notifications and log once."""
+    import logging
+
+    from voyager_ogm import PostgresBridge
+    from voyager_ogm.bridges.base import QuerySummary
+    from voyager_ogm.bridges.neo4j import Neo4jBoltBridge
+
+    class _FakeNeo4jResult:
+        def __init__(self) -> None:
+            self._consumed = False
+
+        def keys(self) -> list[str]:
+            return ["n"]
+
+        def __iter__(self) -> Any:
+            yield {"n": 1}
+
+        def consume(self) -> Any:
+            return SimpleNamespace(
+                counters=SimpleNamespace(
+                    nodes_created=0,
+                    nodes_deleted=0,
+                    relationships_created=0,
+                    relationships_deleted=0,
+                    properties_set=0,
+                    labels_added=0,
+                    labels_removed=0,
+                    indexes_added=0,
+                    indexes_removed=0,
+                    constraints_added=0,
+                    constraints_removed=0,
+                ),
+                result_available_after=1,
+                result_consumed_after=2,
+                notifications=[
+                    {
+                        "code": "Neo.ClientNotification.Statement.UnknownLabelWarning",
+                        "title": "Unknown label",
+                        "description": "The label 'Missing' does not exist",
+                        "severity": "WARNING",
+                    }
+                ],
+                gql_status_objects=None,
+            )
+
+    class _FakeNeo4jDriver:
+        def session(self, **_kw: Any) -> Any:
+            result = _FakeNeo4jResult()
+            return SimpleNamespace(
+                run=lambda *_a, **_k: result,
+                close=lambda: None,
+            )
+
+    with caplog.at_level(logging.INFO, logger="voyager_ogm.notifications"):
+        with Session(bridge=Neo4jBoltBridge(_FakeNeo4jDriver()), dialect="cypher") as session:
+            with session.stream("MATCH (n:Missing) RETURN n", fetch_size=10) as stream:
+                rows = [row for batch in stream for row in batch]
+            assert rows == [{"n": {"n": 1}}] or len(rows) == 1
+            assert isinstance(stream.summary, QuerySummary)
+            assert len(stream.summary.notifications) == 1
+            assert (
+                stream.summary.notifications[0].code
+                == "Neo.ClientNotification.Statement.UnknownLabelWarning"
+            )
+    assert sum("Unknown label" in rec.message for rec in caplog.records) == 1
+
+    caplog.clear()
+
+    class _FakePgCursor:
+        def __init__(self, notices_cb: Any) -> None:
+            self.description = [("n", 23)]
+            self.itersize = 10
+            self._notices_cb = notices_cb
+            self._done = False
+
+        def execute(self, _stmt: str, _params: Any = None) -> None:
+            if callable(self._notices_cb):
+                self._notices_cb(
+                    SimpleNamespace(
+                        sqlstate="00000",
+                        severity="NOTICE",
+                        message_primary="zz_drv525 stream notice",
+                    )
+                )
+
+        def fetchmany(self, _n: int) -> list[tuple[int]]:
+            if self._done:
+                return []
+            self._done = True
+            return [(1,)]
+
+        def close(self) -> None:
+            return None
+
+    class _FakePgConn:
+        def __init__(self) -> None:
+            self._handlers: list[Any] = []
+            self.info = SimpleNamespace(
+                transaction_status=SimpleNamespace(name="INTRANS"),
+                parameter_status=lambda _k: None,
+            )
+
+        def add_notice_handler(self, cb: Any) -> None:
+            self._handlers.append(cb)
+
+        def remove_notice_handler(self, cb: Any) -> None:
+            if cb in self._handlers:
+                self._handlers.remove(cb)
+
+        def cursor(self, **_kw: Any) -> _FakePgCursor:
+            return _FakePgCursor(lambda d: [h(d) for h in list(self._handlers)])
+
+        def cancel(self) -> None:
+            return None
+
+    with caplog.at_level(logging.INFO, logger="voyager_ogm.notifications"):
+        with Session(bridge=PostgresBridge(_FakePgConn()), dialect="sql_pgq") as pg_sess:
+            with pg_sess.stream("SELECT 1 AS n", fetch_size=10) as pg_stream:
+                assert list(pg_stream) == [[{"n": 1}]]
+            assert pg_stream.summary is not None
+            assert len(pg_stream.summary.notifications) == 1
+            assert pg_stream.summary.notifications[0].description == "zz_drv525 stream notice"
+    assert sum("zz_drv525 stream notice" in rec.message for rec in caplog.records) == 1

@@ -403,6 +403,61 @@ impl QueryResult {
     }
 }
 
+/// Validates [`ExecuteOptions`] for backends that rely on the default
+/// [`AsyncConnection::execute_with_options`] / `begin_transaction_with_options`
+/// implementations (such as in-process mock or embedded backends).
+///
+/// Semantic options whose silent omission would change query target or causal
+/// consistency (`database`, `bookmarks`) fail with [`NetError::UnsupportedOption`],
+/// while non-semantic options (`timeout`, `tx_metadata`) emit [`DriverWarning`]s
+/// with code `DRIVER_OPTION_IGNORED`.
+pub(crate) fn validate_default_execute_options(
+    engine: &str,
+    options: &ExecuteOptions,
+) -> Result<Vec<DriverWarning>> {
+    options.validate()?;
+    if options
+        .cancel
+        .as_ref()
+        .is_some_and(CancelHandle::is_cancelled)
+    {
+        return Err(NetError::Cancelled(
+            "Operation cancelled before dispatch".to_string(),
+        ));
+    }
+
+    let mut warnings = Vec::new();
+    if options.database.is_some() {
+        return Err(NetError::UnsupportedOption(format!(
+            "{engine} does not support per-call 'database' routing"
+        )));
+    }
+    if options.bookmarks.is_some() {
+        return Err(NetError::UnsupportedOption(format!(
+            "{engine} does not support causal consistency bookmarks"
+        )));
+    }
+    if options.timeout.is_some() {
+        warnings.push(DriverWarning::option_ignored(
+            "timeout",
+            engine,
+            format!("{engine} backend does not enforce per-call timeouts"),
+        ));
+    }
+    if options
+        .tx_metadata
+        .as_ref()
+        .is_some_and(|meta| !meta.is_empty())
+    {
+        warnings.push(DriverWarning::option_ignored(
+            "tx_metadata",
+            engine,
+            format!("{engine} backend has no per-call transaction metadata support"),
+        ));
+    }
+    Ok(warnings)
+}
+
 /// Abstract asynchronous physical connection to a database.
 #[async_trait]
 pub trait AsyncConnection: Send + Sync {
@@ -433,17 +488,17 @@ pub trait AsyncConnection: Send + Sync {
         mode: ResultMode,
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
-        options.validate()?;
-        if options
-            .cancel
-            .as_ref()
-            .is_some_and(CancelHandle::is_cancelled)
-        {
-            return Err(NetError::Cancelled(
-                "Query cancelled before execution".to_string(),
-            ));
+        let warnings = validate_default_execute_options(self.engine_name(), options)?;
+        let mut result = self.execute_with_mode(query, params, mode).await?;
+        if !warnings.is_empty() {
+            result.warnings.extend(warnings);
         }
-        self.execute_with_mode(query, params, mode).await
+        Ok(result)
+    }
+
+    /// Returns a short lowercase engine identifier used in option diagnostics.
+    fn engine_name(&self) -> &'static str {
+        "generic"
     }
 
     /// Sends a lightweight liveness probe / ping to verify socket connectivity.
@@ -521,18 +576,9 @@ pub trait AsyncConnection: Send + Sync {
         &mut self,
         options: &ExecuteOptions,
     ) -> Result<Vec<DriverWarning>> {
-        options.validate()?;
-        if options
-            .cancel
-            .as_ref()
-            .is_some_and(CancelHandle::is_cancelled)
-        {
-            return Err(NetError::Cancelled(
-                "Transaction begin cancelled before execution".to_string(),
-            ));
-        }
+        let warnings = validate_default_execute_options(self.engine_name(), options)?;
         self.begin_transaction().await?;
-        Ok(Vec::new())
+        Ok(warnings)
     }
 
     /// Commits the explicit database transaction currently open on this connection.
@@ -724,6 +770,10 @@ impl AsyncConnection for Box<dyn AsyncConnection> {
         (**self)
             .execute_with_options(query, params, mode, options)
             .await
+    }
+
+    fn engine_name(&self) -> &'static str {
+        (**self).engine_name()
     }
 
     async fn ping(&mut self) -> Result<()> {

@@ -176,4 +176,5 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("UNDIRECTED_TRAVERSAL", "user"),
     ("RUNTIME_PARAM_KEY_COLLISION", "user"),
     ("DRIVER_OPTION_IGNORED", "engine"),
+    ("BRIDGE_CANCEL_UNSUPPORTED", "engine"),
 ];

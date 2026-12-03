@@ -320,3 +320,94 @@ def test_live_falkordb_timeout_does_not_poison_connection() -> None:
             redis.Redis(host=HOST, port=FALKOR_PORT).execute_command("GRAPH.DELETE", graph)
         except Exception:
             pass
+
+
+def test_live_postgres_and_age_bridge_cancel_and_reuse_connection() -> None:
+    """PostgresBridge cancels active PG19/AGE queries and transactions via Connection.cancel()."""
+    import psycopg
+    from voyager_ogm import PostgresBridge
+
+    _require(PG19_PORT, "PostgreSQL 19")
+    with psycopg.connect(PG19_URI, autocommit=True) as conn:
+        with Session(bridge=PostgresBridge(conn), dialect="sql_pgq") as session:
+            outcome: dict[str, object] = {}
+
+            def _run_slow() -> None:
+                try:
+                    session.execute("SELECT pg_sleep(5)")
+                    outcome["status"] = "completed"
+                except Exception as exc:
+                    outcome["status"] = _code(exc)
+
+            t = threading.Thread(target=_run_slow)
+            t.start()
+            time.sleep(0.2)
+            assert session.cancel() is True
+            t.join(timeout=10)
+            assert outcome["status"] == "CANCELLED", outcome
+            assert session.execute("SELECT 1 AS n").all() == [{"n": 1}]
+
+            # Active transaction cancellation via bridge transaction cancel hook.
+            outcome.clear()
+            with session.transaction() as tx:
+
+                def _run_tx_slow() -> None:
+                    try:
+                        tx.execute("SELECT pg_sleep(5)")
+                        outcome["tx_status"] = "completed"
+                    except Exception as exc:
+                        outcome["tx_status"] = _code(exc)
+
+                t_tx = threading.Thread(target=_run_tx_slow)
+                t_tx.start()
+                time.sleep(0.2)
+                assert session.cancel() is True
+                t_tx.join(timeout=10)
+                assert outcome["tx_status"] == "CANCELLED", outcome
+                tx.rollback()
+            assert session.execute("SELECT 2 AS n").all() == [{"n": 2}]
+
+
+def test_live_neo4j_bridge_cancel_warns_unsupported() -> None:
+    """Neo4jBoltBridge documents native-only cancel and Session.cancel() warns clearly."""
+    import neo4j
+    from voyager_ogm import Neo4jBoltBridge
+    from voyager_ogm.errors import VoyagerDriverWarning
+
+    _require(NEO4J_PORT, "Neo4j")
+    with neo4j.GraphDatabase.driver(
+        f"bolt://{HOST}:{NEO4J_PORT}", auth=("neo4j", "voyagerpass123")
+    ) as drv:
+        with Session(bridge=Neo4jBoltBridge(drv), dialect="cypher") as session:
+            with pytest.warns(VoyagerDriverWarning, match="BRIDGE_CANCEL_UNSUPPORTED"):
+                assert session.cancel() is False
+
+
+def test_live_falkordb_cancel_handle_closes_socket_and_recovers() -> None:
+    """Mid-flight FalkorDB cancel closes the RESP socket and the pool recovers cleanly."""
+    _require(FALKOR_PORT, "FalkorDB")
+    graph = f"zz_drv525_cancel_{uuid.uuid4().hex[:8]}"
+    client = NativeClient(f"falkordb://{HOST}:{FALKOR_PORT}/{graph}", min_idle=1, max_size=1)
+    try:
+        assert client.execute_sync("RETURN 1 AS n").to_dicts() == [{"n": 1}]
+        handle = CancelHandle()
+
+        def _trigger() -> None:
+            time.sleep(0.15)
+            handle.cancel()
+
+        t = threading.Thread(target=_trigger)
+        t.start()
+        with pytest.raises(VoyagerError) as exc_info:
+            client.execute_sync("UNWIND range(1, 100000000) AS x RETURN count(x)", cancel=handle)
+        t.join(timeout=10)
+        assert _code(exc_info.value) == "CANCELLED", exc_info.value
+        assert client.execute_sync("RETURN 2 AS n").to_dicts() == [{"n": 2}]
+    finally:
+        client.close()
+        try:
+            import redis
+
+            redis.Redis(host=HOST, port=FALKOR_PORT).execute_command("GRAPH.DELETE", graph)
+        except Exception:
+            pass

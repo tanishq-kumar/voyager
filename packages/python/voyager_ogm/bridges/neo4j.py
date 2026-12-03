@@ -518,7 +518,13 @@ def _resolve_bolt_engine(engine: str | None = None, dialect: str | None = None) 
 
 
 class Neo4jBoltBridge:
-    """Synchronous Neo4j / Memgraph Bolt protocol driver bridge."""
+    """Synchronous Neo4j / Memgraph Bolt protocol driver bridge.
+
+    Note:
+        The synchronous ``neo4j`` Python driver has no cross-thread query
+        cancellation hook. For mid-flight query cancellation across threads,
+        use ``backend="native"`` (or ``backend="auto"``) instead of this bridge.
+    """
 
     def __init__(
         self,
@@ -615,7 +621,12 @@ class Neo4jBoltBridge:
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
     ) -> GeneratorBridgeStream:
-        """Opens a pull-based server-side Bolt stream over a leased driver session."""
+        """Opens a pull-based server-side Bolt stream over a leased driver session.
+
+        Trailing ``ResultSummary`` metrics and notifications are attached to
+        ``stream.summary`` once the stream is exhausted or closed. On Neo4j,
+        ``timeout`` bounds the server-side transaction lifetime of the stream.
+        """
         validate_pagination_parameters(statement, parameters)
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
@@ -645,6 +656,15 @@ class Neo4jBoltBridge:
 
         columns = _bolt_result_keys(result)
         engine = self._engine_name()
+        consumed_summary = [False]
+
+        def _capture_summary() -> None:
+            if consumed_summary[0]:
+                return
+            consumed_summary[0] = True
+            consume_fn = getattr(result, "consume", None)
+            if callable(consume_fn):
+                stream_obj._set_summary(_neo4j_summary_to_voyager(consume_fn()))
 
         def _chunks() -> Any:
             buffer: list[dict[str, Any]] = []
@@ -656,6 +676,7 @@ class Neo4jBoltBridge:
                         buffer = []
                 if buffer:
                     yield BridgeStreamChunk(buffer, columns=columns)
+                _capture_summary()
             except Exception as exc:
                 if to is not None and _is_bolt_timeout_exception(exc):
                     raise wrap_driver_error(
@@ -663,12 +684,19 @@ class Neo4jBoltBridge:
                     ) from exc
                 raise
 
-        return GeneratorBridgeStream(
+        def _close() -> None:
+            try:
+                _capture_summary()
+            finally:
+                session.close()
+
+        stream_obj = GeneratorBridgeStream(
             _chunks(),
             columns=columns,
             is_server_streaming=True,
-            close_callback=session.close,
+            close_callback=_close,
         )
+        return stream_obj
 
     def execute_to_arrow(
         self,
@@ -981,6 +1009,15 @@ class Neo4jBoltTransaction:
             self._mark_failed()
             raise
         columns = _bolt_result_keys(result)
+        consumed_summary = [False]
+
+        def _capture_summary() -> None:
+            if consumed_summary[0]:
+                return
+            consumed_summary[0] = True
+            consume_fn = getattr(result, "consume", None)
+            if callable(consume_fn):
+                stream._set_summary(_neo4j_summary_to_voyager(consume_fn()))
 
         def _chunks() -> Any:
             buffer: list[dict[str, Any]] = []
@@ -991,10 +1028,11 @@ class Neo4jBoltTransaction:
                     buffer = []
             if buffer:
                 yield BridgeStreamChunk(buffer, columns=columns)
+            _capture_summary()
 
         def _close() -> None:
             try:
-                result.consume()
+                _capture_summary()
             finally:
                 self._clear_open_stream()
 
@@ -1303,7 +1341,11 @@ class AsyncNeo4jBoltBridge:
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
     ) -> AsyncBridgeStream:
-        """Opens a pull-based server-side Bolt stream on an async driver session."""
+        """Opens a pull-based server-side Bolt stream on an async driver session.
+
+        Trailing ``ResultSummary`` metrics and notifications are attached to
+        ``stream.summary`` once exhausted or closed.
+        """
         validate_pagination_parameters(statement, parameters)
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
@@ -1336,6 +1378,16 @@ class AsyncNeo4jBoltBridge:
             raise
 
         columns = tuple(str(key) for key in keys)
+        consumed_summary = [False]
+
+        async def _capture_summary() -> None:
+            if consumed_summary[0]:
+                return
+            consumed_summary[0] = True
+            consume_fn = getattr(result, "consume", None)
+            if callable(consume_fn):
+                summary_raw = await _await_if_needed(consume_fn())
+                stream_obj._set_summary(_neo4j_summary_to_voyager(summary_raw))
 
         async def _chunks() -> Any:
             buffer: list[dict[str, Any]] = []
@@ -1355,6 +1407,7 @@ class AsyncNeo4jBoltBridge:
                             buffer = []
                 if buffer:
                     yield BridgeStreamChunk(buffer, columns=columns)
+                await _capture_summary()
             except Exception as exc:
                 if to is not None and _is_bolt_timeout_exception(exc):
                     raise wrap_driver_error(
@@ -1362,12 +1415,19 @@ class AsyncNeo4jBoltBridge:
                     ) from exc
                 raise
 
-        return AsyncBridgeStream(
+        async def _close() -> None:
+            try:
+                await _capture_summary()
+            finally:
+                await _await_if_needed(session.close())
+
+        stream_obj = AsyncBridgeStream(
             _chunks(),
             columns=columns,
             is_server_streaming=True,
-            close_callback=session.close,
+            close_callback=_close,
         )
+        return stream_obj
 
     async def execute_to_arrow(
         self,
@@ -1598,6 +1658,20 @@ class AsyncNeo4jBoltTransaction:
         """Bolt transactions have no savepoints."""
         return False
 
+    def cancel(self) -> bool:
+        """Cancels the async driver transaction via ``AsyncTransaction.cancel()`` if active."""
+        if self._state != "ACTIVE":
+            return False
+        cancel_fn = getattr(self._tx, "cancel", None)
+        if not callable(cancel_fn):
+            return False
+        try:
+            cancel_fn()
+            self._state = "FAILED"
+            return True
+        except Exception:
+            return False
+
     def _mark_failed(self) -> None:
         """Marks the transaction aborted after a statement/driver error."""
         self._state = "FAILED"
@@ -1698,6 +1772,16 @@ class AsyncNeo4jBoltTransaction:
             self._mark_failed()
             raise
         columns = tuple(str(key) for key in keys)
+        consumed_summary = [False]
+
+        async def _capture_summary() -> None:
+            if consumed_summary[0]:
+                return
+            consumed_summary[0] = True
+            consume_fn = getattr(result, "consume", None)
+            if callable(consume_fn):
+                summary_raw = await _await_if_needed(consume_fn())
+                stream._set_summary(_neo4j_summary_to_voyager(summary_raw))
 
         async def _chunks() -> Any:
             buffer: list[dict[str, Any]] = []
@@ -1716,11 +1800,11 @@ class AsyncNeo4jBoltTransaction:
                         buffer = []
             if buffer:
                 yield BridgeStreamChunk(buffer, columns=columns)
+            await _capture_summary()
 
         async def _close() -> None:
             try:
-                if hasattr(result, "consume"):
-                    await _await_if_needed(result.consume())
+                await _capture_summary()
             finally:
                 self._clear_open_stream()
 

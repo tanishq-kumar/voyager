@@ -711,3 +711,18 @@ example = """
 import voyager_ogm
 voyager_ogm.silence_warning("DRIVER_OPTION_IGNORED")
 """
+
+[[diagnostic]]
+code = "BRIDGE_CANCEL_UNSUPPORTED"
+severity = "warning"
+area = "driver"
+cause_kind = "engine"
+raised_as = "warning"
+summary = "In-flight query cancellation is not supported by this Python driver bridge."
+why = "Official Python driver bridges other than PostgresBridge cannot interrupt an already-running statement across threads (Neo4j sync driver, FalkorDB, DuckDB, Relate, and Mock), so Session.cancel() only cancels native handles or future stream pulls."
+fix = "Use backend='native' (or backend='auto') for mid-flight query cancellation across threads, pass timeout= to cap query duration, or use PostgresBridge where Connection.cancel() is supported."
+engines = ["all"]
+example = """
+session = Session(uri, backend="native")
+session.cancel()
+"""

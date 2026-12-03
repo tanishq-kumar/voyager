@@ -309,3 +309,27 @@ def test_live_age_cancel_option_reuses_connection() -> None:
     finally:
         session.close()
         gc.collect()
+
+
+@pytest.mark.parametrize(
+    ("label", "port", "uri", "dialect", "same_db"),
+    [
+        ("neo4j", NEO4J_PORT, NEO4J_URI, "cypher", "neo4j"),
+        ("memgraph", MEMGRAPH_PORT, MEMGRAPH_URI, "memgraph", "memgraph"),
+    ],
+)
+def test_live_bolt_transaction_allows_same_database_and_rejects_mismatch(
+    label: str, port: int, uri: str, dialect: str, same_db: str
+) -> None:
+    """Inside a Bolt transaction, passing the same database succeeds and mismatched rejects."""
+    _require(port, label)
+    with Session(uri, dialect=dialect, backend="native", pool_size=1) as session:
+        with session.transaction(database=same_db) as tx:
+            assert tx.execute("RETURN 1 AS n", database=same_db).all() == [{"n": 1}]
+            assert session.execute("RETURN 2 AS n", database=same_db).all() == [{"n": 2}]
+        with session.transaction(database=same_db) as tx2:
+            with pytest.raises(VoyagerError) as exc_info:
+                tx2.execute("RETURN 3 AS n", database="zz_drv525_other_db")
+            assert _code(exc_info.value) == "UNSUPPORTED_OPTION", exc_info.value
+            tx2.rollback()
+        assert session.execute("RETURN 4 AS n").all() == [{"n": 4}]
