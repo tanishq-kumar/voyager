@@ -560,13 +560,149 @@ fn test_unsupported_constraint_ddl_error() {
     let rel = create_test_rel_schema();
 
     assert!(voyager_ogm::emit_node_constraint_ddl(&node, "age", false).is_err());
-    assert!(voyager_ogm::emit_node_constraint_ddl(&node, "falkordb", false).is_err());
     assert!(voyager_ogm::emit_rel_constraint_ddl(&rel, "age", false).is_err());
-    assert!(voyager_ogm::emit_rel_constraint_ddl(&rel, "falkordb", false).is_err());
     assert!(voyager_ogm::emit_node_drop_constraint_ddl(&node, "age", false).is_err());
-    assert!(voyager_ogm::emit_node_drop_constraint_ddl(&node, "falkordb", false).is_err());
     assert!(voyager_ogm::emit_rel_drop_constraint_ddl(&rel, "age", false).is_err());
-    assert!(voyager_ogm::emit_rel_drop_constraint_ddl(&rel, "falkordb", false).is_err());
+}
+
+#[test]
+fn test_falkordb_constraint_ddl_and_drop() {
+    let mut inferred_non_null = FieldDescriptor::new("nickname", FieldType::String);
+    inferred_non_null.nullable = false;
+
+    let node = NodeSchema::new("User", vec!["User".to_string()])
+        .with_field(FieldDescriptor::new("user_id", FieldType::String).primary_key())
+        .with_field(FieldDescriptor::new("email", FieldType::String).unique())
+        .with_field(FieldDescriptor::new("org", FieldType::String).nullable(false))
+        .with_field(inferred_non_null)
+        .with_field(FieldDescriptor::new("age", FieldType::Int64).indexed());
+
+    // Default graph name is voyager_graph; supporting index precedes UNIQUE, and
+    // only primary_key and explicit nullable=false emit MANDATORY.
+    let node_create = emit_node_constraint_ddl(&node, "falkordb", false).unwrap();
+    assert_eq!(
+        node_create,
+        vec![
+            "CREATE INDEX FOR (n:User) ON (n.email)",
+            "GRAPH.CONSTRAINT CREATE voyager_graph UNIQUE NODE User PROPERTIES 1 email",
+            "GRAPH.CONSTRAINT CREATE voyager_graph MANDATORY NODE User PROPERTIES 1 org",
+            "CREATE INDEX FOR (n:User) ON (n.user_id)",
+            "GRAPH.CONSTRAINT CREATE voyager_graph UNIQUE NODE User PROPERTIES 1 user_id",
+            "GRAPH.CONSTRAINT CREATE voyager_graph MANDATORY NODE User PROPERTIES 1 user_id",
+        ]
+    );
+
+    // Custom graph name via *_with_graph and alias "falkor".
+    let node_custom = voyager_ogm::emit_node_constraint_ddl_with_graph(
+        &node,
+        "falkor",
+        false,
+        Some("zz_ddl336_g"),
+    )
+    .unwrap();
+    assert_eq!(
+        node_custom,
+        vec![
+            "CREATE INDEX FOR (n:User) ON (n.email)",
+            "GRAPH.CONSTRAINT CREATE zz_ddl336_g UNIQUE NODE User PROPERTIES 1 email",
+            "GRAPH.CONSTRAINT CREATE zz_ddl336_g MANDATORY NODE User PROPERTIES 1 org",
+            "CREATE INDEX FOR (n:User) ON (n.user_id)",
+            "GRAPH.CONSTRAINT CREATE zz_ddl336_g UNIQUE NODE User PROPERTIES 1 user_id",
+            "GRAPH.CONSTRAINT CREATE zz_ddl336_g MANDATORY NODE User PROPERTIES 1 user_id",
+        ]
+    );
+
+    // Drops emit constraint before supporting index.
+    let node_drop = voyager_ogm::emit_node_drop_constraint_ddl_with_graph(
+        &node,
+        "falkordb",
+        false,
+        Some("zz_ddl336_g"),
+    )
+    .unwrap();
+    assert_eq!(
+        node_drop,
+        vec![
+            "GRAPH.CONSTRAINT DROP zz_ddl336_g UNIQUE NODE User PROPERTIES 1 email",
+            "DROP INDEX FOR (n:User) ON (n.email)",
+            "GRAPH.CONSTRAINT DROP zz_ddl336_g MANDATORY NODE User PROPERTIES 1 org",
+            "GRAPH.CONSTRAINT DROP zz_ddl336_g UNIQUE NODE User PROPERTIES 1 user_id",
+            "DROP INDEX FOR (n:User) ON (n.user_id)",
+            "GRAPH.CONSTRAINT DROP zz_ddl336_g MANDATORY NODE User PROPERTIES 1 user_id",
+        ]
+    );
+
+    // Relationship constraints and drops.
+    let rel = RelationshipSchema::new("Transfer", "TRANSFER")
+        .with_endpoints(vec!["User".to_string()], vec!["User".to_string()])
+        .with_field(FieldDescriptor::new("code", FieldType::String).unique())
+        .with_field(FieldDescriptor::new("amount", FieldType::Float64).nullable(false))
+        .with_field(FieldDescriptor::new("note", FieldType::String).indexed());
+
+    let rel_create = voyager_ogm::emit_rel_constraint_ddl_with_graph(
+        &rel,
+        "falkordb",
+        false,
+        Some("zz_ddl336_g"),
+    )
+    .unwrap();
+    assert_eq!(
+        rel_create,
+        vec![
+            "GRAPH.CONSTRAINT CREATE zz_ddl336_g MANDATORY RELATIONSHIP TRANSFER PROPERTIES 1 amount",
+            "CREATE INDEX FOR ()-[r:TRANSFER]-() ON (r.code)",
+            "GRAPH.CONSTRAINT CREATE zz_ddl336_g UNIQUE RELATIONSHIP TRANSFER PROPERTIES 1 code",
+        ]
+    );
+
+    let rel_drop = voyager_ogm::emit_rel_drop_constraint_ddl_with_graph(
+        &rel,
+        "falkordb",
+        false,
+        Some("zz_ddl336_g"),
+    )
+    .unwrap();
+    assert_eq!(
+        rel_drop,
+        vec![
+            "GRAPH.CONSTRAINT DROP zz_ddl336_g MANDATORY RELATIONSHIP TRANSFER PROPERTIES 1 amount",
+            "GRAPH.CONSTRAINT DROP zz_ddl336_g UNIQUE RELATIONSHIP TRANSFER PROPERTIES 1 code",
+            "DROP INDEX FOR ()-[r:TRANSFER]-() ON (r.code)",
+        ]
+    );
+
+    // SchemaRegistry delegates identically.
+    let reg = SchemaRegistry::new();
+    reg.register_node(node).unwrap();
+    reg.register_relationship(rel).unwrap();
+    let reg_create = reg
+        .generate_constraint_ddl_with_graph("falkordb", None, false, Some("zz_ddl336_g"))
+        .unwrap();
+    assert_eq!(reg_create, [node_custom, rel_create].concat(),);
+    let reg_drop = reg
+        .generate_drop_constraint_ddl_with_graph("falkordb", None, false, Some("zz_ddl336_g"))
+        .unwrap();
+    assert_eq!(reg_drop, [node_drop, rel_drop].concat(),);
+
+    // Whitespace or empty graph names are rejected.
+    assert!(
+        voyager_ogm::emit_node_constraint_ddl_with_graph(
+            &create_test_node_schema(),
+            "falkordb",
+            false,
+            Some("bad graph"),
+        )
+        .is_err()
+    );
+    assert!(
+        voyager_ogm::emit_node_constraint_ddl_with_graph(
+            &create_test_node_schema(),
+            "falkordb",
+            false,
+            Some(""),
+        )
+        .is_err()
+    );
 }
 
 #[test]

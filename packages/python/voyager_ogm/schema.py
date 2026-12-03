@@ -125,6 +125,10 @@ def _is_idempotent_ddl_error(exc: BaseException, dialect: str, is_drop: bool = F
                 "there is an existing",
             )
         )
+    if dialect_norm in _FALKORDB_DIALECTS:
+        if is_drop:
+            return any(p in msg for p in ("no such constraint", "no such index", "does not exist"))
+        return any(p in msg for p in ("constraint already exists", "already indexed"))
     return False
 
 
@@ -662,14 +666,6 @@ class SchemaManager:
                 f"For {dialect.upper()} (SQL:2023 PGQ), use SchemaManager.{action} "
                 f"or SchemaManager.{gen_action}."
             )
-        if dialect in _FALKORDB_DIALECTS:
-            cmd = "GRAPH.CONSTRAINT DROP" if is_drop else "GRAPH.CONSTRAINT CREATE"
-            raise NotImplementedError(
-                f"FalkorDB does not support openCypher '{verb}' queries"
-                f"{'' if is_drop else ' in GRAPH.QUERY'}. "
-                f"{'Drop constraints' if is_drop else 'Constraints in FalkorDB must be created'} "
-                f"via native Redis commands ('{cmd}')."
-            )
         if dialect in _AGE_DIALECTS:
             raise NotImplementedError(
                 f"Apache AGE does not support Cypher '{verb}' queries. "
@@ -784,13 +780,15 @@ class SchemaManager:
 
         Supports multi-dialect generation via native Rust emitters:
         - 'cypher': openCypher / Neo4j UNIQUE, NOT NULL, and Property Type constraints
+        - 'memgraph': Memgraph UNIQUE and EXISTS constraints
+        - 'falkordb': FalkorDB supporting range indexes and GRAPH.CONSTRAINT CREATE commands
         - 'postgres' / 'duckdb' / 'pgq': standard SQL UNIQUE table constraints
 
         Args:
             *models: Node and Relationship model classes, schema dicts, or registered model names.
-            dialect: Target dialect ('cypher', 'postgres', etc.). Defaults to 'cypher'.
+            dialect: Target dialect ('cypher', 'memgraph', 'falkordb', 'postgres', etc.). Defaults to 'cypher'.
             include_type_constraints: Whether to include Property Type constraints (:: STRING).
-            graph_name: Optional Apache AGE graph schema target.
+            graph_name: Optional target graph name (used for FalkorDB and Apache AGE).
 
         Returns:
             List of executable CREATE CONSTRAINT statement strings.
@@ -1225,8 +1223,18 @@ class SchemaManager:
         Raises:
             NotImplementedError: If the session dialect does not support openCypher constraint DDL.
         """
-        cls._validate_cypher_dialect(session, "create_all")
         dialect = getattr(session, "dialect", getattr(session, "_dialect", "cypher"))
+        if dialect.strip().lower() in _FALKORDB_DIALECTS:
+            if not models:
+                return []
+            target_graph = getattr(session, "graph_name", getattr(session, "_graph_name", None))
+            return cls.apply_schema(
+                session,
+                *models,
+                include_type_constraints=include_type_constraints,
+                graph_name=target_graph,
+            )
+        cls._validate_cypher_dialect(session, "create_all")
         applied: list[str] = []
         for model in models:
             for stmt in cls.generate_ddl(
@@ -1260,8 +1268,20 @@ class SchemaManager:
         Raises:
             NotImplementedError: If the session dialect does not support openCypher DROP constraint DDL.
         """
-        cls._validate_cypher_dialect(session, "drop_all")
         dialect = getattr(session, "dialect", getattr(session, "_dialect", "cypher"))
+        if dialect.strip().lower() in _FALKORDB_DIALECTS:
+            if not models:
+                return []
+            target_graph = getattr(session, "graph_name", getattr(session, "_graph_name", None))
+            falkor_dropped = cls.drop_constraints(
+                session,
+                *models,
+                include_type_constraints=include_type_constraints,
+                graph_name=target_graph,
+            )
+            falkor_dropped.extend(cls.drop_indexes(session, *models, graph_name=target_graph))
+            return falkor_dropped
+        cls._validate_cypher_dialect(session, "drop_all")
         dropped: list[str] = []
         for model in models:
             for stmt in cls.generate_drop_ddl(

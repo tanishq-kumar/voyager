@@ -223,6 +223,26 @@ pub const SEMANTIC_PATTERNS: &[SemanticPattern] = &[
         pattern: "no such index",
         code: ErrorCode::SchemaError,
     },
+    SemanticPattern {
+        pattern: "constraint already exists",
+        code: ErrorCode::SchemaError,
+    },
+    SemanticPattern {
+        pattern: "no such constraint",
+        code: ErrorCode::SchemaError,
+    },
+    SemanticPattern {
+        pattern: "missing supporting exact-match index",
+        code: ErrorCode::SchemaError,
+    },
+    SemanticPattern {
+        pattern: "unique constraint violation",
+        code: ErrorCode::PropertyTypeMismatch,
+    },
+    SemanticPattern {
+        pattern: "mandatory constraint violation",
+        code: ErrorCode::PropertyTypeMismatch,
+    },
 ];
 
 /// Finds the first matching semantic pattern in an error message.
