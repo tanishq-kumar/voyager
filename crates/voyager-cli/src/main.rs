@@ -989,7 +989,7 @@ fn missing_feature(parsed: &ParsedUri) -> Failure {
 
 #[cfg(feature = "bolt")]
 async fn probe_bolt(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
-    use voyager_drivers::{AsyncConnection, BoltConnection, ConnectionConfig};
+    use voyager_drivers::{BoltConnection, ConnectionConfig};
 
     let mut config = ConnectionConfig::from_uri(parsed.raw.clone());
     config.auth = parsed.auth.clone();
@@ -999,22 +999,7 @@ async fn probe_bolt(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     let mut connection = BoltConnection::connect(&config)
         .await
         .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
-    let protocol_version = connection.version();
-    let tls = tls_label(connection.is_tls());
-    let server_version = connection.server_agent().map(str::to_string);
-    let latency = measure_ping(&mut connection).await?;
-    let _ = connection.close().await;
-
-    Ok(ProbeReport {
-        protocol: format!(
-            "Bolt v{}.{}{tls}",
-            protocol_version.major, protocol_version.minor
-        ),
-        server_version,
-        latency,
-        dialect: "cypher",
-        warnings: Vec::new(),
-    })
+    build_generic_probe_report(parsed, &mut connection, "cypher", Vec::new()).await
 }
 
 #[cfg(feature = "postgres")]
@@ -1024,17 +1009,11 @@ fn postgres_probe_dialect(parsed: &ParsedUri) -> &'static str {
 
 #[cfg(feature = "postgres")]
 async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
-    use voyager_drivers::{AsyncConnection, PostgresConnection};
+    use voyager_drivers::PostgresConnection;
 
     let mut connection = PostgresConnection::connect(parsed)
         .await
         .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
-    let server_version = connection
-        .server_parameters()
-        .get("server_version")
-        .cloned();
-    let tls = tls_label(connection.is_tls());
-    let latency = measure_ping(&mut connection).await?;
 
     let dialect = postgres_probe_dialect(parsed);
     let uses_age = dialect == "age";
@@ -1055,59 +1034,51 @@ async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
             }
         }
     }
+    build_generic_probe_report(parsed, &mut connection, dialect, warnings).await
+}
+
+#[cfg(feature = "redis")]
+async fn probe_redis(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
+    use voyager_drivers::RedisConnection;
+
+    let mut connection = RedisConnection::connect(parsed)
+        .await
+        .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
+    build_generic_probe_report(parsed, &mut connection, "cypher", Vec::new()).await
+}
+
+#[cfg(any(feature = "bolt", feature = "postgres", feature = "redis"))]
+async fn build_generic_probe_report(
+    parsed: &ParsedUri,
+    connection: &mut impl voyager_drivers::AsyncConnection,
+    dialect: &'static str,
+    warnings: Vec<String>,
+) -> Result<ProbeReport, Failure> {
+    let info = connection.server_info();
+    let tls = tls_label(connection.is_tls());
+    let protocol = match parsed.protocol {
+        DatabaseProtocol::Bolt => format!(
+            "Bolt v{}{tls}",
+            info.protocol_version.as_deref().unwrap_or("?")
+        ),
+        DatabaseProtocol::Postgres => format!("PostgreSQL wire{tls}"),
+        DatabaseProtocol::Redis => format!(
+            "Redis/{}{tls}",
+            info.protocol_version.as_deref().unwrap_or("RESP2")
+        ),
+        DatabaseProtocol::DuckDb => "DuckDB".to_string(),
+    };
+    let server_version = info.agent.or(info.version);
+    let latency = measure_ping(connection).await?;
     let _ = connection.close().await;
 
     Ok(ProbeReport {
-        protocol: format!("PostgreSQL wire{tls}"),
+        protocol,
         server_version,
         latency,
         dialect,
         warnings,
     })
-}
-
-#[cfg(feature = "redis")]
-async fn probe_redis(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
-    use voyager_drivers::{AsyncConnection, RedisConnection};
-
-    let mut connection = RedisConnection::connect(parsed)
-        .await
-        .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
-    let resp_label = if connection.is_resp3() {
-        "Redis/RESP3"
-    } else {
-        "Redis/RESP2"
-    };
-    let server_version = redis_server_version(connection.server_info());
-    let tls = tls_label(connection.is_tls());
-    let latency = measure_ping(&mut connection).await?;
-    let _ = connection.close().await;
-
-    Ok(ProbeReport {
-        protocol: format!("{resp_label}{tls}"),
-        server_version,
-        latency,
-        dialect: "cypher",
-        warnings: Vec::new(),
-    })
-}
-
-#[cfg(feature = "redis")]
-fn redis_server_version(info: &HashMap<String, voyager_drivers::RespValue>) -> Option<String> {
-    for key in [
-        "falkor_version",
-        "redis_version",
-        "version",
-        "server_version",
-    ] {
-        if let Some(value) = info.get(key) {
-            let value = value.to_string_lossy();
-            if !value.is_empty() {
-                return Some(value);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(any(feature = "bolt", feature = "postgres", feature = "redis"))]

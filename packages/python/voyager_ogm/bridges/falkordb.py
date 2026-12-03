@@ -16,6 +16,8 @@ from voyager_ogm.bridges.base import (
     BridgeResult,
     BufferedBridgeStream,
     BulkExecutionResult,
+    QuerySummary,
+    ServerInfo,
     SyncBridgeStreamAsAsync,
     apply_bridge_options,
     validate_pagination_parameters,
@@ -96,6 +98,39 @@ def _strip_falkordb_utc(value: Any) -> Any:
     if isinstance(value, dict):
         return {k: _strip_falkordb_utc(v) for k, v in value.items()}
     return value
+
+
+def _falkor_summary(res: Any) -> QuerySummary | None:
+    """Extracts execution counters and timing from a FalkorDB QueryResult."""
+    stats = getattr(res, "statistics", None)
+    if not isinstance(stats, Mapping):
+        return None
+
+    def _int_stat(key: str) -> int:
+        val = stats.get(key, 0)
+        if isinstance(val, bool):
+            return 0
+        if isinstance(val, (int, float)):
+            return max(0, int(val))
+        return 0
+
+    exec_raw = stats.get("internal_execution_time", 0.0)
+    exec_ms = (
+        max(0, round(float(exec_raw)))
+        if isinstance(exec_raw, (int, float)) and not isinstance(exec_raw, bool)
+        else 0
+    )
+    return QuerySummary(
+        nodes_created=_int_stat("Nodes created"),
+        nodes_deleted=_int_stat("Nodes deleted"),
+        relationships_created=_int_stat("Relationships created"),
+        relationships_deleted=_int_stat("Relationships deleted"),
+        properties_set=_int_stat("Properties set"),
+        labels_added=_int_stat("Labels added"),
+        indexes_added=_int_stat("Indices created"),
+        execution_time_ms=exec_ms,
+        notifications=(),
+    )
 
 
 def _adapt_falkordb_parameters(params: dict[str, Any]) -> dict[str, Any]:
@@ -335,14 +370,15 @@ class FalkorDBBridge:
             raise
 
         if not hasattr(res, "header") or not res.header:
-            return BridgeResult([], columns=())
+            return BridgeResult([], columns=(), summary=_falkor_summary(res))
 
         col_names = [
             str(h[1]) if isinstance(h, (list, tuple)) and len(h) > 1 else str(h) for h in res.header
         ]
         result_set = getattr(res, "result_set", None)
+        summary = _falkor_summary(res)
         if not result_set:
-            return BridgeResult([], columns=col_names)
+            return BridgeResult([], columns=col_names, summary=summary)
 
         records: list[dict[str, Any]] = []
         for row in result_set:
@@ -350,7 +386,7 @@ class FalkorDBBridge:
             for col, val in zip(col_names, row, strict=False):
                 rec[col] = _strip_falkordb_utc(convert_driver_value(val))
             records.append(rec)
-        return BridgeResult(records, columns=col_names)
+        return BridgeResult(records, columns=col_names, summary=summary)
 
     def _resolve_command_executor(self) -> Any:
         """Returns a callable accepting Redis command tokens for ``GRAPH.CONSTRAINT``."""
@@ -610,6 +646,39 @@ class FalkorDBBridge:
         except Exception:
             return False
 
+    def server_info(self) -> ServerInfo:
+        """Returns FalkorDB server product, version, and RESP protocol metadata."""
+        client = getattr(self, "client", None)
+        conn = getattr(client, "connection", None) if client is not None else None
+        version: str | None = None
+        protocol_version: str | None = None
+        if conn is not None:
+            info_fn = getattr(conn, "info", None)
+            if callable(info_fn):
+                try:
+                    info = info_fn("server")
+                    if isinstance(info, Mapping):
+                        for key in ("falkor_version", "redis_version", "version", "server_version"):
+                            val = info.get(key)
+                            if isinstance(val, (str, bytes)):
+                                text = val.decode() if isinstance(val, bytes) else val
+                                if text:
+                                    version = text
+                                    break
+                except Exception:
+                    pass
+            proto = getattr(getattr(conn, "connection_pool", None), "connection_kwargs", {}).get(
+                "protocol"
+            )
+            if proto in (2, 3, "2", "3"):
+                protocol_version = f"RESP{proto}"
+        return ServerInfo(
+            product="FalkorDB",
+            version=version,
+            protocol_version=protocol_version,
+            agent=None,
+        )
+
     def close(self) -> None:
         """Closes FalkorDB connection."""
         if self.client and hasattr(self.client, "close"):
@@ -769,6 +838,10 @@ class AsyncFalkorDBBridge:
     async def ping(self) -> bool:
         """Pings FalkorDB asynchronously to verify connection liveness."""
         return await asyncio.to_thread(self.sync_bridge.ping)
+
+    async def server_info(self) -> ServerInfo:
+        """Asynchronously returns FalkorDB server info."""
+        return await asyncio.to_thread(self.sync_bridge.server_info)
 
     async def close(self) -> None:
         """Closes FalkorDB connection asynchronously."""

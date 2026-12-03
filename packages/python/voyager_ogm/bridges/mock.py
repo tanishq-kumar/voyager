@@ -12,6 +12,7 @@ from voyager_ogm.bridges.base import (
     BridgeResult,
     BufferedBridgeStream,
     BulkExecutionResult,
+    ServerInfo,
     SyncBridgeStreamAsAsync,
     _infer_record_columns,
     _validate_savepoint_name,
@@ -335,6 +336,10 @@ class MockBridge:
         """Pings the mock bridge."""
         return True
 
+    def server_info(self) -> ServerInfo:
+        """Returns mock engine metadata."""
+        return ServerInfo(product="Mock", version=None, protocol_version=None, agent=None)
+
     def close(self) -> None:
         """Closes the bridge."""
         pass
@@ -525,6 +530,10 @@ class AsyncMockBridge:
     async def ping(self) -> bool:
         """Pings the async mock bridge."""
         return True
+
+    async def server_info(self) -> ServerInfo:
+        """Asynchronously returns mock engine metadata."""
+        return ServerInfo(product="Mock", version=None, protocol_version=None, agent=None)
 
     async def close(self) -> None:
         """Closes bridge."""

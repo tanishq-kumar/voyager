@@ -13,6 +13,9 @@ from voyager_ogm._voyager_rs import (
     NativeQueryBuilder,
     NativeQueryResult,
     NativeSchemaRegistry,
+    NotificationPosition,
+    QueryNotification,
+    ServerInfo,
     VoyagerError,
     VoyagerTransactionError,
     compile_query_from_spec,
@@ -41,6 +44,7 @@ from voyager_ogm.bridge import (
     register_bridge,
     validate_graph_name,
 )
+from voyager_ogm.bridges.base import QuerySummary
 from voyager_ogm.config import VoyagerConfig, configure, get_config, reset_config
 from voyager_ogm.entities import GraphNode, GraphPath, GraphRelationship, json_default
 from voyager_ogm.errors import (
@@ -300,6 +304,7 @@ __all__ = [
     "NativeSchemaRegistry",
     "Neo4jBoltBridge",
     "Node",
+    "NotificationPosition",
     "ParamExpr",
     "Path",
     "Point",
@@ -312,7 +317,9 @@ __all__ = [
     "QUERY_SPEC_REVISION",
     "QUERY_SPEC_VERSION",
     "Query",
+    "QueryNotification",
     "QueryResult",
+    "QuerySummary",
     "RelateBridge",
     "Relationship",
     "RelationshipDescriptor",
@@ -326,6 +333,7 @@ __all__ = [
     "SchemaManager",
     "SchemaRegistry",
     "SchemaValidationError",
+    "ServerInfo",
     "Session",
     "SessionHealth",
     "SPEC_VERSION",

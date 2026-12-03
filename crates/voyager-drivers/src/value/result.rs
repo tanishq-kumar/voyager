@@ -443,6 +443,10 @@ pub enum ResultValue {
 // Hard architectural gate: keep ResultValue lean (<= 32 bytes) to prevent enum bloat.
 const _: () = assert!(std::mem::size_of::<ResultValue>() <= 32);
 
+/// Shared graph value representation decoded by every native engine (`Bolt`, `PostgreSQL`,
+/// `Apache AGE`, and `FalkorDB`) and consumed directly by PyO3 row hydration and the Arrow builder.
+pub type GraphValue = ResultValue;
+
 impl ResultValue {
     /// Returns `true` if this value is [`ResultValue::Null`].
     pub fn is_null(&self) -> bool {

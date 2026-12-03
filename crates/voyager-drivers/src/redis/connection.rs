@@ -10,6 +10,7 @@ use crate::cancel::CancelHandle;
 use crate::config::Auth;
 use crate::engine::{
     AsyncConnection, DriverWarning, ExecuteOptions, QueryResult, QuerySummary, ResultMode,
+    ServerInfo,
 };
 use crate::error::{NetError, Result};
 use crate::params::ParamValue;
@@ -1109,6 +1110,86 @@ impl AsyncConnection for RedisConnection {
         self.is_valid
     }
 
+    fn protocol_version(&self) -> Option<String> {
+        Some(if self.is_resp3 { "RESP3" } else { "RESP2" }.to_string())
+    }
+
+    fn server_info(&self) -> ServerInfo {
+        let protocol_version = Some(if self.is_resp3 { "RESP3" } else { "RESP2" }.to_string());
+        let mut falkor_module_ver: Option<String> = None;
+        let mut has_graph_module = false;
+        if let Some(RespValue::Array(Some(modules))) = self.server_info.get("modules") {
+            for item in modules {
+                let pairs: Vec<(&RespValue, &RespValue)> = match item {
+                    RespValue::Map(p) => p.iter().map(|(k, v)| (k, v)).collect(),
+                    RespValue::Array(Some(items)) => items
+                        .chunks(2)
+                        .filter_map(|c| (c.len() == 2).then_some((&c[0], &c[1])))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let mut is_graph = false;
+                let mut ver_str: Option<String> = None;
+                for (k, v) in pairs {
+                    let key = k.to_string_lossy();
+                    if key == "name" && v.to_string_lossy() == "graph" {
+                        is_graph = true;
+                    } else if key == "ver" {
+                        let s = v.to_string_lossy();
+                        if !s.is_empty() {
+                            ver_str = Some(s);
+                        }
+                    }
+                }
+                if is_graph {
+                    has_graph_module = true;
+                    falkor_module_ver = ver_str;
+                    break;
+                }
+            }
+        }
+        let raw_version = [
+            "falkor_version",
+            "version",
+            "redis_version",
+            "server_version",
+        ]
+        .iter()
+        .find_map(|key| self.server_info.get(*key))
+        .map(RespValue::to_string_lossy)
+        .filter(|v| !v.is_empty())
+        .or(falkor_module_ver);
+        let server_name = self
+            .server_info
+            .get("server")
+            .map(RespValue::to_string_lossy)
+            .filter(|s| !s.is_empty());
+        let raw_lower = self.uri.raw.to_ascii_lowercase();
+        let product = if has_graph_module
+            || self.server_info.contains_key("falkor_version")
+            || raw_lower.starts_with("falkordb://")
+            || raw_lower.starts_with("falkordbs://")
+        {
+            Some("FalkorDB".to_string())
+        } else {
+            server_name.map(|s| match s.as_str() {
+                "redis" => "Redis".to_string(),
+                "valkey" => "Valkey".to_string(),
+                _ => s,
+            })
+        };
+        ServerInfo {
+            product,
+            version: raw_version,
+            protocol_version,
+            agent: None,
+        }
+    }
+
+    fn is_tls(&self) -> bool {
+        self.stream.is_tls()
+    }
+
     fn is_locally_alive(&self) -> bool {
         self.is_valid
             && self.buffer.is_empty()
@@ -1152,5 +1233,61 @@ impl AsyncConnection for RedisConnection {
 
     async fn rollback_transaction(&mut self) -> Result<()> {
         Err(falkordb_transaction_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn server_info_detects_falkordb_from_modules() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _server = listener.accept().await.unwrap().0;
+
+        let std_client = client.into_std().unwrap();
+        let probe = std_client.try_clone().unwrap();
+        let stream = tokio::net::TcpStream::from_std(std_client).unwrap();
+        let mut server_info = HashMap::new();
+        server_info.insert(
+            "server".to_string(),
+            RespValue::BulkString(Some(b"redis".to_vec())),
+        );
+        server_info.insert(
+            "version".to_string(),
+            RespValue::BulkString(Some(b"8.10.2".to_vec())),
+        );
+        server_info.insert(
+            "modules".to_string(),
+            RespValue::Array(Some(vec![RespValue::Map(vec![
+                (
+                    RespValue::BulkString(Some(b"name".to_vec())),
+                    RespValue::BulkString(Some(b"graph".to_vec())),
+                ),
+                (
+                    RespValue::BulkString(Some(b"ver".to_vec())),
+                    RespValue::Integer(60004),
+                ),
+            ])])),
+        );
+        let conn = RedisConnection {
+            stream: NetStream::Plain(stream),
+            socket_probe: Some(probe),
+            buffer: BytesMut::new(),
+            uri: ParsedUri::parse(&format!("redis://127.0.0.1:{}", addr.port())).unwrap(),
+            is_valid: true,
+            is_resp3: true,
+            in_transaction: false,
+            default_graph: "voyager_graph".to_string(),
+            server_info,
+            query_timeout: None,
+            graph_schemas: HashMap::new(),
+        };
+        let info = AsyncConnection::server_info(&conn);
+        assert_eq!(info.product.as_deref(), Some("FalkorDB"));
+        assert_eq!(info.version.as_deref(), Some("8.10.2"));
+        assert_eq!(info.protocol_version.as_deref(), Some("RESP3"));
     }
 }

@@ -19,8 +19,8 @@ pub use param::{
     literal_map_to_driver_params,
 };
 pub use result::{
-    ResultDateTime, ResultMap, ResultNode, ResultPath, ResultRelationship, ResultStructure,
-    ResultTimezone, ResultTypedText, ResultUnboundRelationship, ResultValue,
+    GraphValue, ResultDateTime, ResultMap, ResultNode, ResultPath, ResultRelationship,
+    ResultStructure, ResultTimezone, ResultTypedText, ResultUnboundRelationship, ResultValue,
 };
 
 /// Arrow field metadata key carrying the canonical Voyager value type.

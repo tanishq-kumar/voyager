@@ -145,6 +145,49 @@ pub enum ResultMode {
     Rows,
 }
 
+/// Server product, version, and wire protocol metadata reported by a connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerInfo {
+    /// Server product or engine name (for example `"Neo4j"`, `"Memgraph"`, `"PostgreSQL"`, `"Apache AGE"`, `"FalkorDB"`).
+    pub product: Option<String>,
+    /// Server version string (for example `"5.26.33"`, `"19.0"`, `"4.4.0"`).
+    pub version: Option<String>,
+    /// Negotiated wire protocol version (for example `"5.4"`, `"3.0"`, `"RESP3"`).
+    pub protocol_version: Option<String>,
+    /// Raw server agent or banner string reported during handshake, when available.
+    pub agent: Option<String>,
+}
+
+/// Source query position attached to a server notification or notice.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationPosition {
+    /// 0-based character offset in the query string, if reported.
+    pub offset: Option<u64>,
+    /// 1-based line number in the query string, if reported.
+    pub line: Option<u64>,
+    /// 1-based column number in the query string, if reported.
+    pub column: Option<u64>,
+}
+
+/// Non-fatal notification, GQL status warning/info, or PostgreSQL `NOTICE` returned with a query.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryNotification {
+    /// Engine-native notification, GQL status, or SQLSTATE code.
+    pub code: String,
+    /// Short notification title or severity summary.
+    pub title: String,
+    /// Detailed human-readable notification or notice description.
+    pub description: String,
+    /// Severity string (for example `"WARNING"`, `"INFORMATION"`, `"NOTICE"`).
+    pub severity: String,
+    /// Optional query source position where the notification applies.
+    pub position: Option<NotificationPosition>,
+    /// Optional classification/category (for example `"DEPRECATION"`, `"PERFORMANCE"`).
+    pub category: Option<String>,
+    /// Optional GQL status code (for example `"01N50"`, `"03N90"`).
+    pub gql_status: Option<String>,
+}
+
 /// Execution summary metrics and mutation counters returned after query execution.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuerySummary {
@@ -168,6 +211,8 @@ pub struct QuerySummary {
     pub constraints_added: u64,
     /// Total server-side query planning and execution duration in milliseconds.
     pub execution_time_ms: u64,
+    /// Non-fatal server notifications, GQL status notices, or PostgreSQL `NOTICE` messages.
+    pub notifications: Vec<QueryNotification>,
 }
 
 impl QuerySummary {
@@ -433,6 +478,19 @@ pub trait AsyncConnection: Send + Sync {
         None
     }
 
+    /// Returns server product, version, and negotiated wire protocol metadata, if available.
+    fn server_info(&self) -> ServerInfo {
+        ServerInfo {
+            protocol_version: self.protocol_version(),
+            ..Default::default()
+        }
+    }
+
+    /// Returns `true` when the underlying transport uses TLS encryption.
+    fn is_tls(&self) -> bool {
+        false
+    }
+
     /// Returns `true` if the connection is currently inside an explicit transaction block.
     fn is_in_transaction(&self) -> bool;
 
@@ -690,6 +748,14 @@ impl AsyncConnection for Box<dyn AsyncConnection> {
 
     fn protocol_version(&self) -> Option<String> {
         (**self).protocol_version()
+    }
+
+    fn server_info(&self) -> ServerInfo {
+        (**self).server_info()
+    }
+
+    fn is_tls(&self) -> bool {
+        (**self).is_tls()
     }
 
     fn is_in_transaction(&self) -> bool {
