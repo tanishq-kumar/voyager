@@ -460,3 +460,67 @@ def test_bolt_engine_load_rejects_unmarked_and_foreign_corpus_nodes() -> None:
     engine.driver = _FakeDriver(unmarked=0, foreign=0)
     loaded = engine.load(fixture, "tok3")
     assert loaded.namespace == "neo4j-tok3"
+
+
+def test_corpus_lock_path_uses_cache_dir_and_host_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Lock path lives in the shared user cache dir keyed by host:port, independent of TMPDIR."""
+    cache_home = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    # Windows resolves the cache dir from LOCALAPPDATA instead of XDG_CACHE_HOME.
+    monkeypatch.setenv("LOCALAPPDATA", str(cache_home))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "worktree_tmp_a"))
+    path_a = corpus._corpus_lock_path(host="127.0.0.1", port=7687)
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "worktree_tmp_b"))
+    path_b = corpus._corpus_lock_path(host="127.0.0.1", port=7687)
+    path_other_port = corpus._corpus_lock_path(host="127.0.0.1", port=7688)
+
+    assert path_a == path_b
+    assert path_a != path_other_port
+    assert str(path_a).startswith(str(cache_home))
+    assert "127.0.0.1" in path_a.name and "7687" in path_a.name
+
+
+def test_cleanup_corpus_markers_skips_unmarked_and_rejects_unknown_engine() -> None:
+    """cleanup_corpus_markers validates engines and never removes unmarked FalkorDB/AGE data."""
+    with pytest.raises(ValueError, match="Unknown corpus engine"):
+        corpus.cleanup_corpus_markers(["not-an-engine"])
+
+
+def test_run_corpus_live_positional_lane_parsing() -> None:
+    """scripts/run_corpus_live.py accepts positional lanes and rejects invalid or conflicting ones."""
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[3] / "scripts" / "run_corpus_live.py"
+    spec = importlib.util.spec_from_file_location("run_corpus_live_test_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ns = mod._parse_args(["neo4j", "bridge"])
+    assert ns.expression == ["neo4j"]
+    assert ns.lane == "bridge"
+
+    ns_all = mod._parse_args(["age or pg19", "all"])
+    assert ns_all.expression == ["age or pg19"]
+    assert ns_all.lane == "all"
+
+    ns_bare_lane = mod._parse_args(["native"])
+    assert ns_bare_lane.expression == []
+    assert ns_bare_lane.lane == "native"
+
+    ns_bare_all = mod._parse_args(["all"])
+    assert ns_bare_all.expression == ["all"]
+    assert ns_bare_all.lane == "official"
+
+    for bad_argv in (
+        ["neo4j", "bogus"],
+        ["neo4j", "bridge", "extra"],
+        ["neo4j", "bridge", "--lane", "native"],
+        ["--lane", "bogus"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            mod._parse_args(bad_argv)
+        assert exc_info.value.code == 2

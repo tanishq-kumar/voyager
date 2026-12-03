@@ -231,6 +231,8 @@ pub struct BoltConnection<S: AsyncRead + AsyncWrite + Unpin + Send + Sync = NetS
     utc_patched: bool,
     /// Database selected in the URI or connection config, sent in `RUN` and `BEGIN` on Bolt 4.0+.
     database: Option<String>,
+    /// Database bound to the active explicit transaction, if one is open.
+    tx_database: Option<String>,
     is_valid: bool,
     is_tls: bool,
     in_transaction: bool,
@@ -371,6 +373,7 @@ impl BoltConnection<NetStream> {
             version,
             utc_patched: false,
             database: db.map(str::to_string),
+            tx_database: None,
             is_valid: true,
             is_tls,
             in_transaction: false,
@@ -520,6 +523,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             version,
             utc_patched: false,
             database: None,
+            tx_database: None,
             is_valid: true,
             is_tls: false,
             in_transaction: false,
@@ -997,10 +1001,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 )));
             }
             if self.in_transaction && !allow_tx_controls {
-                return Err(NetError::UnsupportedOption(
-                    "Per-call 'database' cannot be changed inside an active Bolt transaction"
-                        .to_string(),
-                ));
+                let active_db = self
+                    .tx_database
+                    .as_deref()
+                    .or(self.database.as_deref())
+                    .or_else(|| self.is_memgraph().then_some("memgraph"));
+                if active_db != Some(db.as_str()) {
+                    return Err(NetError::UnsupportedOption(
+                        "Per-call 'database' cannot be changed inside an active Bolt transaction"
+                            .to_string(),
+                    ));
+                }
             }
             if self.is_memgraph() && db != "memgraph" {
                 return Err(NetError::UnsupportedOption(format!(
@@ -1109,6 +1120,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             Ok(Ok(true)) => {
                 self.pending_reset = false;
                 self.in_transaction = false;
+                self.tx_database = None;
                 self.is_valid = true;
                 if self.frame_buf.capacity() > MAX_RETAINED_WRITE_BUF_CAPACITY {
                     self.frame_buf = Vec::new();
@@ -1116,6 +1128,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
             _ => {
                 self.pending_reset = false;
+                self.tx_database = None;
                 self.is_valid = false;
             }
         }
@@ -1147,6 +1160,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         } else {
             None
         };
+        let resolved_tx_db = db.map(str::to_string);
         let tx_timeout_ms = effective_timeout.and_then(ExecuteOptions::duration_to_ms_ceil);
         let extra = BoltRunExtra {
             db,
@@ -1167,7 +1181,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             cancel,
             effective_timeout,
             "Bolt transaction begin",
-            self.begin_tx_encoded_io(&mut wire_state)
+            self.begin_tx_encoded_io(&mut wire_state, resolved_tx_db)
         );
         match outcome {
             Ok(res) => res.map(|()| warnings),
@@ -1175,7 +1189,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         }
     }
 
-    async fn begin_tx_encoded_io(&mut self, wire_state: &mut BoltWireCancelState) -> Result<()> {
+    async fn begin_tx_encoded_io(
+        &mut self,
+        wire_state: &mut BoltWireCancelState,
+        tx_database: Option<String>,
+    ) -> Result<()> {
         let initial_reset = usize::from(self.pending_reset);
         self.is_valid = false;
         wire_state.write_started = true;
@@ -1193,6 +1211,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match resp {
             BoltResponse::Success { .. } => {
                 self.in_transaction = true;
+                self.tx_database = tx_database;
                 self.is_valid = true;
                 Ok(())
             }
@@ -1250,6 +1269,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match resp {
             BoltResponse::Success { .. } => {
                 self.in_transaction = true;
+                self.tx_database = database.or(self.database.as_deref()).map(str::to_string);
                 self.is_valid = true;
                 Ok(())
             }
@@ -1287,6 +1307,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match resp {
             BoltResponse::Success { metadata } => {
                 self.in_transaction = false;
+                self.tx_database = None;
                 self.is_valid = true;
                 if let Some(BoltValue::String(bm)) = metadata.get("bookmark") {
                     self.last_bookmark = Some(bm.clone());
@@ -1299,6 +1320,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
             BoltResponse::Failure { metadata } => {
                 self.in_transaction = false;
+                self.tx_database = None;
                 let code = metadata
                     .get("code")
                     .and_then(|v| v.as_str())
@@ -1312,6 +1334,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
             other => {
                 self.in_transaction = false;
+                self.tx_database = None;
                 Err(NetError::ProtocolError(format!(
                     "Unexpected COMMIT response: {:?}",
                     other
@@ -1335,11 +1358,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match resp {
             BoltResponse::Success { .. } => {
                 self.in_transaction = false;
+                self.tx_database = None;
                 self.is_valid = true;
                 Ok(())
             }
             BoltResponse::Failure { metadata } => {
                 self.in_transaction = false;
+                self.tx_database = None;
                 let code = metadata
                     .get("code")
                     .and_then(|v| v.as_str())
@@ -1353,6 +1378,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
             other => {
                 self.in_transaction = false;
+                self.tx_database = None;
                 Err(NetError::ProtocolError(format!(
                     "Unexpected ROLLBACK response: {:?}",
                     other
@@ -1641,6 +1667,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         self.send_request(&BoltRequest::Reset).await?;
         self.pending_reset = true;
         self.in_transaction = false;
+        self.tx_database = None;
         self.is_valid = true;
         Ok(())
     }
@@ -1661,6 +1688,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match resp {
             BoltResponse::Success { .. } => {
                 self.in_transaction = false;
+                self.tx_database = None;
                 Ok(())
             }
             BoltResponse::Failure { metadata } => {
@@ -1696,6 +1724,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match resp {
             BoltResponse::Success { .. } => {
                 self.in_transaction = false;
+                self.tx_database = None;
                 self.is_valid = true;
                 Ok(())
             }
@@ -2584,5 +2613,59 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncConnection for BoltCo
 
     async fn rollback_transaction(&mut self) -> Result<()> {
         self.rollback_tx().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn validate_execute_options_allows_equal_database_inside_tx_and_rejects_mismatch() {
+        let (client_io, _server_io) = tokio::io::duplex(64);
+        let mut conn = BoltConnection::from_stream(client_io, BoltVersion { major: 5, minor: 4 });
+        conn.database = Some("neo4j".to_string());
+        conn.in_transaction = true;
+        conn.tx_database = Some("analytics".to_string());
+
+        let same_db = ExecuteOptions {
+            database: Some("analytics".to_string()),
+            ..Default::default()
+        };
+        let warnings = conn.validate_execute_options(&same_db, false).unwrap();
+        assert!(warnings.is_empty());
+
+        let diff_db = ExecuteOptions {
+            database: Some("neo4j".to_string()),
+            ..Default::default()
+        };
+        let err = conn.validate_execute_options(&diff_db, false).unwrap_err();
+        assert!(matches!(err, NetError::UnsupportedOption(_)));
+
+        // When tx_database matches connection default, equal database is also allowed.
+        conn.tx_database = None;
+        let conn_db = ExecuteOptions {
+            database: Some("neo4j".to_string()),
+            ..Default::default()
+        };
+        assert!(conn.validate_execute_options(&conn_db, false).is_ok());
+
+        // Memgraph accepts "memgraph" and rejects others.
+        conn.database = None;
+        conn.tx_database = None;
+        conn.server_agent = Some("Memgraph/2.20.0".to_string());
+        let mg_db = ExecuteOptions {
+            database: Some("memgraph".to_string()),
+            ..Default::default()
+        };
+        assert!(conn.validate_execute_options(&mg_db, false).is_ok());
+        let other_db = ExecuteOptions {
+            database: Some("other".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            conn.validate_execute_options(&other_db, false),
+            Err(NetError::UnsupportedOption(_))
+        ));
     }
 }

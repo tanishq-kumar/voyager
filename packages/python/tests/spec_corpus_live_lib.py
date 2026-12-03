@@ -21,7 +21,7 @@ import json
 import os
 import re
 import socket
-import tempfile
+import sys
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
@@ -1556,10 +1556,32 @@ def new_token() -> str:
 _ACTIVE_CORPUS_LOCKS: dict[Path, tuple[Any, int]] = {}
 
 
-def _corpus_lock_path(host: str | None = None, lock_dir: Path | None = None) -> Path:
+def _default_corpus_lock_dir() -> Path:
+    """Return a shared per-user cache directory consistent across git worktrees."""
+    if sys.platform == "win32":
+        base_str = os.environ.get("LOCALAPPDATA")
+        base = Path(base_str) if base_str else Path.home() / "AppData" / "Local"
+    elif sys.platform == "darwin":
+        base_str = os.environ.get("XDG_CACHE_HOME")
+        base = Path(base_str) if base_str else Path.home() / "Library" / "Caches"
+    else:
+        base_str = os.environ.get("XDG_CACHE_HOME")
+        base = Path(base_str) if base_str else Path.home() / ".cache"
+    return base / "voyager" / "locks"
+
+
+def _corpus_lock_path(
+    host: str | None = None,
+    port: int | str | None = None,
+    lock_dir: Path | None = None,
+) -> Path:
     target = (host or test_host()).strip() or "localhost"
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", target)
-    base = lock_dir if lock_dir is not None else Path(tempfile.gettempdir())
+    if port is None:
+        port_key = "-".join(str(engine_endpoint(engine)[1]) for engine in ENGINES)
+    else:
+        port_key = str(port).strip() or "default"
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{target}:{port_key}")
+    base = lock_dir if lock_dir is not None else _default_corpus_lock_dir()
     return base / f"voyager-corpus-live-{safe}.lock"
 
 
@@ -1567,16 +1589,17 @@ def _corpus_lock_path(host: str | None = None, lock_dir: Path | None = None) -> 
 def live_corpus_lock(
     host: str | None = None,
     *,
+    port: int | str | None = None,
     lock_dir: Path | None = None,
 ) -> Iterator[Path]:
     """Acquire an exclusive non-blocking process lock for live corpus runs.
 
-    Neo4j Community and Memgraph expose a single shared database, and several
-    corpus scenarios match across the whole graph (for example ``MATCH (n)``).
-    This lock ensures overlapping local corpus runs fail immediately instead
-    of corrupting each other's fixture data.  Re-entrant within one process.
+    Stored under the per-user cache directory and keyed by ``host:port`` so
+    separate git worktrees (with distinct temporary directories) coordinate
+    before writing to shared single-database engines.  Re-entrant within one
+    process.
     """
-    lock_path = _corpus_lock_path(host=host, lock_dir=lock_dir)
+    lock_path = _corpus_lock_path(host=host, port=port, lock_dir=lock_dir)
     if lock_path in _ACTIVE_CORPUS_LOCKS:
         handle, count = _ACTIVE_CORPUS_LOCKS[lock_path]
         _ACTIVE_CORPUS_LOCKS[lock_path] = (handle, count + 1)
@@ -1787,3 +1810,113 @@ def record_scenario_rows(
     if scenario.get("rows") != "ordered":
         rows = sorted(rows, key=_render_row)
     return {"columns": execution.columns, "rows": rows}
+
+
+def _clean_bolt_corpus_nodes(engine: str) -> int:
+    """Delete only ``__corpus_254``-marked nodes on Neo4j or Memgraph."""
+    adapter = BoltEngine(engine)
+    try:
+        with adapter.driver.session() as sess:
+            row = sess.run(
+                f"MATCH (n) WHERE n.{MARKER_KEY} IS NOT NULL RETURN count(n) AS c"
+            ).single()
+            count = int(row["c"]) if row else 0
+            if count:
+                sess.run(f"MATCH (n) WHERE n.{MARKER_KEY} IS NOT NULL DETACH DELETE n").consume()
+            return count
+    finally:
+        adapter.close()
+
+
+def _clean_falkordb_corpus_graphs() -> int:
+    """Drop ``voyager_corpus_*`` FalkorDB graphs that contain no unmarked nodes."""
+    adapter = FalkorDBEngine()
+    removed = 0
+    try:
+        for graph_name in adapter.client.list_graphs():
+            name = graph_name.decode("utf-8") if isinstance(graph_name, bytes) else str(graph_name)
+            if not name.startswith("voyager_corpus_"):
+                continue
+            graph = adapter.client.select_graph(name)
+            res = graph.query(f"MATCH (n) WHERE n.{MARKER_KEY} IS NULL RETURN count(n)")
+            unmarked = int(res.result_set[0][0]) if getattr(res, "result_set", None) else 0
+            if unmarked == 0:
+                graph.delete()
+                removed += 1
+        return removed
+    finally:
+        adapter.close()
+
+
+def _clean_age_corpus_graphs() -> int:
+    """Drop ``voyager_corpus_*`` Apache AGE graphs that contain no unmarked vertices."""
+    adapter = AgeEngine()
+    removed = 0
+    try:
+        names = [
+            str(row[0])
+            for row in adapter._sql(
+                "SELECT name FROM ag_catalog.ag_graph WHERE name LIKE %s ESCAPE '\\'",
+                ("voyager_corpus\\_%",),
+            )
+        ]
+        for name in names:
+            rows = adapter._sql(
+                f"SELECT * FROM cypher('{name}', $$ MATCH (n) WHERE n.{MARKER_KEY} IS NULL RETURN count(n) $$) AS (c agtype)"
+            )
+            unmarked = int(decode_agtype(rows[0][0])) if rows else 0
+            if unmarked == 0:
+                adapter._sql(f"SELECT drop_graph('{name}', true)")
+                removed += 1
+        return removed
+    finally:
+        adapter.close()
+
+
+def _clean_pg19_corpus_schemas() -> int:
+    """Drop ``voyager_corpus_*`` schemas on PostgreSQL 19."""
+    adapter = PG19Engine()
+    removed = 0
+    try:
+        with adapter.conn.cursor() as cur:
+            cur.execute(
+                "SELECT schema_name FROM information_schema.schemata "
+                "WHERE schema_name LIKE %s ESCAPE '\\'",
+                ("voyager_corpus\\_%",),
+            )
+            schemas = [str(row[0]) for row in cur.fetchall()]
+            for schema in schemas:
+                cur.execute(f"DROP SCHEMA IF EXISTS {_sql_ident(schema)} CASCADE")
+                removed += 1
+        return removed
+    finally:
+        adapter.close()
+
+
+def cleanup_corpus_markers(engines: Sequence[str] | None = None) -> dict[str, int | str]:
+    """Remove leftover ``__corpus_254`` corpus state without touching unmarked data.
+
+    Returns a mapping from engine name to the count of removed marked nodes
+    (Neo4j/Memgraph), marked corpus graphs (FalkorDB/AGE), or corpus schemas
+    (PostgreSQL 19), or ``"unavailable"`` when the endpoint is unreachable.
+    """
+    targets = list(ENGINES if engines is None else engines)
+    summary: dict[str, int | str] = {}
+    cleaners = {
+        "neo4j": lambda: _clean_bolt_corpus_nodes("neo4j"),
+        "memgraph": lambda: _clean_bolt_corpus_nodes("memgraph"),
+        "falkordb": _clean_falkordb_corpus_graphs,
+        "age": _clean_age_corpus_graphs,
+        "pg19": _clean_pg19_corpus_schemas,
+    }
+    for engine in targets:
+        cleaner = cleaners.get(engine)
+        if cleaner is None:
+            raise ValueError(
+                f"Unknown corpus engine {engine!r}; expected one of {', '.join(ENGINES)}"
+            )
+        try:
+            summary[engine] = cleaner()
+        except EngineUnavailableError:
+            summary[engine] = "unavailable"
+    return summary

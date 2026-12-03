@@ -130,7 +130,11 @@ corpus-update:
 # Run the live corpus checks on one engine (neo4j, memgraph, falkordb, age, pg19) or all engines,
 # through one lane (official, bridge, native) or all lanes
 corpus-live engine="." lane="official":
-    uv run --no-sync python scripts/run_corpus_live.py {{engine}} --lane {{lane}}
+    uv run --no-sync python scripts/run_corpus_live.py {{engine}} {{lane}}
+
+# Remove leftover __corpus_254 markers, graphs, and corpus schemas on shared live engines safely
+corpus-clean engine="all":
+    uv run --no-sync python scripts/run_corpus_live.py --clean {{engine}}
 
 # Record rows.json for one or more scenarios from the reference engine (Neo4j); all scenarios when omitted
 corpus-record-rows *scenario:

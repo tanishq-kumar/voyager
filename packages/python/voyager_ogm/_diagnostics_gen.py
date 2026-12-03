@@ -58,6 +58,7 @@ WARNING_CODES: frozenset[str] = frozenset(
         "UNIT_OF_WORK_IDENTITY_MAP_DISABLED",
         "RUNTIME_PARAM_KEY_COLLISION",
         "DRIVER_OPTION_IGNORED",
+        "BRIDGE_CANCEL_UNSUPPORTED",
     }
 )
 

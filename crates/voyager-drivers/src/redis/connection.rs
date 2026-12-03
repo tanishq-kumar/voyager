@@ -22,6 +22,15 @@ use crate::tls::{NetStream, TlsOptions, TlsVerification};
 use crate::uri::ParsedUri;
 
 /// Connection to a Redis / FalkorDB server implementing [`AsyncConnection`].
+///
+/// # Cancellation and timeouts
+///
+/// RESP has no out-of-band query cancellation message: cancelling a running
+/// FalkorDB query mid-read via [`CancelHandle`] invalidates and closes the
+/// underlying socket so the pool opens a fresh connection on the next acquire.
+/// To enforce a time limit while keeping the pooled socket reusable, prefer
+/// passing a per-call or per-session `timeout`, which sends server-side
+/// `TIMEOUT <ms>` on `GRAPH.QUERY` and `GRAPH.RO_QUERY`.
 pub struct RedisConnection {
     stream: NetStream,
     socket_probe: Option<std::net::TcpStream>,
@@ -1289,5 +1298,70 @@ mod tests {
         assert_eq!(info.product.as_deref(), Some("FalkorDB"));
         assert_eq!(info.version.as_deref(), Some("8.10.2"));
         assert_eq!(info.protocol_version.as_deref(), Some("RESP3"));
+    }
+
+    #[tokio::test]
+    async fn mid_flight_cancel_closes_socket_instead_of_poisoning() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut server = listener.accept().await.unwrap().0;
+
+        // Keep the server side open without replying so the read stalls until cancelled.
+        let server_task = tokio::spawn(async move {
+            let mut drain = [0u8; 256];
+            while let Ok(n) = server.read(&mut drain).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let std_client = client.into_std().unwrap();
+        let probe = std_client.try_clone().unwrap();
+        let stream = tokio::net::TcpStream::from_std(std_client).unwrap();
+        let mut conn = RedisConnection {
+            stream: NetStream::Plain(stream),
+            socket_probe: Some(probe),
+            buffer: BytesMut::new(),
+            uri: ParsedUri::parse(&format!("falkordb://127.0.0.1:{}/zz_cancel", addr.port()))
+                .unwrap(),
+            is_valid: true,
+            is_resp3: true,
+            in_transaction: false,
+            default_graph: "zz_cancel".to_string(),
+            server_info: HashMap::new(),
+            query_timeout: None,
+            graph_schemas: HashMap::new(),
+        };
+
+        let cancel = CancelHandle::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_trigger.cancel();
+        });
+
+        let opts = ExecuteOptions {
+            cancel: Some(cancel),
+            ..Default::default()
+        };
+        let err = conn
+            .execute_with_options(
+                "RETURN 1 AS n",
+                &HashMap::new(),
+                crate::engine::ResultMode::Rows,
+                &opts,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NetError::Cancelled(_)));
+        assert!(!conn.is_valid());
+        assert!(!conn.is_locally_alive());
+
+        drop(conn);
+        let _ = server_task.await;
     }
 }
