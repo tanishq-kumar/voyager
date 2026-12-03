@@ -10,6 +10,7 @@
 #![warn(missing_docs)]
 
 pub mod bolt;
+pub mod cancel;
 pub mod circuit;
 pub mod client;
 pub mod config;
@@ -41,6 +42,7 @@ pub use bolt::{
     bolt_node_to_canonical_json, bolt_path_to_canonical_json, bolt_relationship_to_canonical_json,
     bolt_value_to_canonical_json, build_bolt_record_batch,
 };
+pub use cancel::CancelHandle;
 pub use circuit::{
     BackendRoute, CircuitConfig, CircuitRouter, CircuitSnapshot, CircuitState, ErrorClassification,
     classify_error, classify_net_error, is_semantic_error,
@@ -48,8 +50,8 @@ pub use circuit::{
 pub use client::{ConnectOptions, NativeClient, connect_any, connect_any_with_options};
 pub use config::{Auth, ConnectionConfig, PoolConfig, TlsMode};
 pub use engine::{
-    AsyncConnection, AsyncEngine, AsyncTransaction, ConnectionFactory, FnConnectionFactory,
-    QueryResult, QuerySummary, ResultMode,
+    AsyncConnection, AsyncEngine, AsyncTransaction, ConnectionFactory, DriverWarning,
+    ExecuteOptions, FnConnectionFactory, QueryResult, QuerySummary, ResultMode,
 };
 pub use error::{NetError, Result};
 pub use introspect::{GraphSchema, IntrospectOptions, introspect};

@@ -1170,7 +1170,9 @@ async fn test_live_postgres19_native_transaction_rollback_after_query_timeout() 
         .await
         .expect("rollback after query_timeout must succeed");
     assert_eq!(tx.state(), NativeTransactionState::RolledBack);
-    assert_eq!(pool.total_count(), 0);
+    // Cancelling the timed-out statement sends a CancelRequest and drains to
+    // ReadyForQuery, so the connection is recovered and returned to the pool.
+    assert_eq!(pool.total_count(), 1);
     drop(tx);
 
     let mut follow_conn = pool.acquire().await.unwrap();

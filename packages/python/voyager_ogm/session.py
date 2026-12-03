@@ -37,6 +37,7 @@ from voyager_ogm.bridge import (
     validate_graph_name,
     validate_pagination_parameters,
 )
+from voyager_ogm.bridges.base import call_with_supported_options, validate_call_options
 from voyager_ogm.codecs import arrow_table_to_polars
 from voyager_ogm.config import get_config
 from voyager_ogm.errors import (
@@ -74,6 +75,7 @@ from voyager_ogm.stream import (
     DEFAULT_STREAM_FETCH_SIZE,
     AsyncResultStream,
     ResultStream,
+    _bridge_engine_name,
     _validate_stream_format,
     open_async_bridge_stream,
     open_bridge_stream,
@@ -324,12 +326,14 @@ class ExecutionResult(list[dict[str, Any]]):
         summary: Any = None,
         columns: Sequence[str] | None = None,
         column_hints: Any = None,
+        last_bookmark: str | None = None,
     ) -> None:
         self._stream = stream
         self._summary = summary
         self._statement = statement
         self._query = query
         self._dialect = dialect
+        self._last_bookmark = last_bookmark
         self._nodes: list[dict[str, Any]] | None = None
         self._edges: list[dict[str, Any]] | None = None
         self._cached_df: pl.DataFrame | None = None
@@ -464,6 +468,11 @@ class ExecutionResult(list[dict[str, Any]]):
     def dialect(self) -> str:
         """The active query dialect for this result."""
         return self._dialect
+
+    @property
+    def last_bookmark(self) -> str | None:
+        """Causal bookmark returned by the server for this execution, when available."""
+        return self._last_bookmark
 
     @property
     def columns(self) -> tuple[str, ...]:
@@ -827,6 +836,8 @@ _NON_TRANSPORT_ERROR_CODES: frozenset[str] = frozenset(
         "RECURSION_DEPTH_EXCEEDED",
         "FORKED_PROCESS_HANDLE",
         "POOL_EXHAUSTED",
+        "CANCELLED",
+        "UNSUPPORTED_OPTION",
     }
 )
 
@@ -1036,7 +1047,21 @@ class _SessionBase:
         fallback: str | None = None,
         graph_name: str | None = None,
         install_duckpgq: bool = False,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> None:
+        default_db, default_timeout, default_meta, default_bookmarks = validate_call_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        self._default_database = default_db
+        self._default_timeout = default_timeout
+        self._default_tx_metadata = default_meta
+        self._default_bookmarks = default_bookmarks
         cfg = get_config()
         uri_dialect = (
             _default_dialect_for_uri(bridge)
@@ -1216,6 +1241,8 @@ class _SessionBase:
         ] = weakref.WeakKeyDictionary()
         self._async_begin_locks_guard = threading.Lock()
         self._creator_task_txs: dict[int, weakref.ref[Any]] = {}
+        self._active_cancels: list[Any] = []
+        self._active_cancels_lock = threading.Lock()
 
         self._is_explicit_mock = (
             bridge is None
@@ -1339,6 +1366,7 @@ class _SessionBase:
         stream = getattr(result, "stream", None)
         stream_cols = getattr(stream, "columns", None)
         columns = stream_cols if stream_cols is not None else getattr(result, "columns", None)
+        last_bookmark = getattr(result, "last_bookmark", None)
         if bool(getattr(result, "has_age_columns", False)):
             dicts = result.to_dicts()
             age_hints = (
@@ -1352,6 +1380,7 @@ class _SessionBase:
                 summary=getattr(result, "summary", None),
                 columns=columns,
                 column_hints=age_hints,
+                last_bookmark=last_bookmark,
             )
         return ExecutionResult(
             records=None,
@@ -1361,6 +1390,7 @@ class _SessionBase:
             stream=stream,
             summary=getattr(result, "summary", None),
             columns=columns,
+            last_bookmark=last_bookmark,
         )
 
     @property
@@ -1618,6 +1648,136 @@ class _SessionBase:
         with self._stream_count_lock:
             return list(self._open_streams)
 
+    def _resolve_call_options(
+        self,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> tuple[str | None, float | None, dict[str, Any] | None, tuple[str, ...] | None]:
+        """Merges per-call execution options with session defaults and validates values."""
+        db_val = database if database is not None else self._default_database
+        to_val = timeout if timeout is not None else self._default_timeout
+        meta_val = tx_metadata if tx_metadata is not None else self._default_tx_metadata
+        bms_val = bookmarks if bookmarks is not None else self._default_bookmarks
+        return validate_call_options(
+            database=db_val,
+            timeout=to_val,
+            tx_metadata=meta_val,
+            bookmarks=bms_val,
+        )
+
+    def _new_native_cancel(self) -> Any:
+        """Allocates and tracks a native `CancelHandle` if using `_voyager_rs`."""
+        try:
+            from voyager_ogm._voyager_rs import CancelHandle
+
+            handle = CancelHandle()
+        except Exception:
+            return None
+        with self._active_cancels_lock:
+            self._active_cancels.append(handle)
+        return handle
+
+    def _release_native_cancel(self, handle: Any) -> None:
+        """Removes a tracked `CancelHandle` after completion or cancellation."""
+        if handle is None:
+            return
+        with self._active_cancels_lock:
+            self._active_cancels = [h for h in self._active_cancels if h is not handle]
+
+    def _native_option_kwargs(
+        self,
+        fn: Any,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: Any = None,
+    ) -> dict[str, Any]:
+        """Builds native client keyword arguments, omitting unsupported ones on mock stubs."""
+        kwargs: dict[str, Any] = {}
+        if database is not None:
+            kwargs["database"] = database
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        if tx_metadata is not None:
+            kwargs["tx_metadata"] = dict(tx_metadata)
+        if bookmarks is not None:
+            kwargs["bookmarks"] = list(bookmarks)
+        if cancel is not None:
+            is_rs = getattr(type(self._native_client), "__module__", "").startswith(
+                "voyager_ogm._voyager_rs"
+            )
+            if is_rs:
+                kwargs["cancel"] = cancel
+            else:
+                try:
+                    sig = inspect.signature(fn)
+                    if "cancel" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        kwargs["cancel"] = cancel
+                except (TypeError, ValueError):
+                    pass
+        return kwargs
+
+    @property
+    def database(self) -> str | None:
+        """Default target database configured on this session, when any."""
+        return self._default_database
+
+    @property
+    def timeout(self) -> float | None:
+        """Default per-call query timeout in seconds configured on this session, when any."""
+        return self._default_timeout
+
+    @property
+    def tx_metadata(self) -> dict[str, Any] | None:
+        """Copy of the default transaction metadata mapping configured on this session."""
+        return dict(self._default_tx_metadata) if self._default_tx_metadata is not None else None
+
+    @property
+    def bookmarks(self) -> tuple[str, ...] | None:
+        """Default causal bookmarks configured on this session, when any."""
+        return self._default_bookmarks
+
+    def cancel(self) -> bool:
+        """Cooperatively cancels active native operations, open streams, or active transactions.
+
+        Returns:
+            ``True`` if any in-flight handle signaled cancellation, ``False`` otherwise.
+        """
+        triggered = False
+        with self._active_cancels_lock:
+            handles = list(self._active_cancels)
+        for handle in handles:
+            cancel_fn = getattr(handle, "cancel", None)
+            if callable(cancel_fn) and cancel_fn():
+                triggered = True
+
+        active_tx = self._active_transaction
+        if active_tx is not None:
+            tx_cancel = getattr(active_tx, "cancel", None)
+            if callable(tx_cancel) and tx_cancel():
+                triggered = True
+
+        for ref in list(self._creator_task_txs.values()):
+            tx = ref()
+            if tx is not None and not getattr(tx, "_released", False):
+                tx_cancel = getattr(tx, "cancel", None)
+                if callable(tx_cancel) and tx_cancel():
+                    triggered = True
+
+        for stream in self._drain_open_streams_snapshot():
+            if not getattr(stream, "is_closed", True):
+                stream_cancel = getattr(stream, "cancel", None)
+                if callable(stream_cancel) and stream_cancel():
+                    triggered = True
+        return triggered
+
     def _get_async_begin_lock(self) -> asyncio.Lock:
         """Returns the per-event-loop lock serializing AsyncTransaction.begin()."""
         loop = asyncio.get_running_loop()
@@ -1701,7 +1861,11 @@ class _SessionBase:
         return err
 
     def _handle_native_exception(
-        self, exc: Exception, *, operation: str = "execution"
+        self,
+        exc: Exception,
+        *,
+        operation: str = "execution",
+        explicit_timeout: bool = False,
     ) -> tuple[VoyagerError | RuntimeError | None, bool]:
         """Handles a native execution error, returning ``(deferred_err, should_reraise)``.
 
@@ -1713,6 +1877,12 @@ class _SessionBase:
         pool_exhausted = self._enrich_pool_exhausted(exc)
         if pool_exhausted is not None:
             return pool_exhausted, False
+        if (
+            explicit_timeout
+            and isinstance(exc, VoyagerError)
+            and getattr(exc, "code", None) == "TIMEOUT"
+        ):
+            return None, True
         if self._requested_backend == "native" or _is_query_semantic_error(exc):
             return None, True
         if isinstance(self._bridge, (MockBridge, AsyncMockBridge)) and not self._is_explicit_mock:
@@ -2322,6 +2492,10 @@ class Session(_SessionBase):
         fallback: str | None = None,
         graph_name: str | None = None,
         install_duckpgq: bool = False,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> None:
         """Initializes a new Voyager Session.
 
@@ -2356,6 +2530,10 @@ class Session(_SessionBase):
                 without it a missing extension raises an error naming
                 ``INSTALL duckpgq FROM community;``.
                 A connection that already ran ``LOAD duckpgq;`` is left untouched.
+            database: Optional default target database name for session operations.
+            timeout: Optional default per-call timeout in seconds.
+            tx_metadata: Optional default transaction metadata mapping.
+            bookmarks: Optional default causal consistency bookmarks.
         """
         super().__init__(
             bridge=bridge,
@@ -2372,6 +2550,10 @@ class Session(_SessionBase):
             fallback=fallback,
             graph_name=graph_name,
             install_duckpgq=install_duckpgq,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
         )
 
     @property
@@ -2390,7 +2572,14 @@ class Session(_SessionBase):
         """
         return BoundQuery(self, target_or_query)
 
-    def transaction(self) -> Transaction:
+    def transaction(
+        self,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> Transaction:
         """Begins a real database transaction on the session's selected backend.
 
         Every execution path (``execute``, ``execute_to_polars``,
@@ -2398,54 +2587,116 @@ class Session(_SessionBase):
         transaction is active is routed through it. A clean context exit commits;
         an exception rolls back and re-raises.
 
+        Args:
+            database: Optional target database override for the transaction.
+            timeout: Optional transaction timeout in seconds.
+            tx_metadata: Optional metadata dictionary attached to the transaction.
+            bookmarks: Optional causal bookmarks waited upon before starting.
+
         Returns:
             An active real database Transaction.
 
         Raises:
             RuntimeError: If a transaction is already active on this session.
         """
-        return Transaction(self)
+        return Transaction(
+            self,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
     def _execute_on_transaction_sync(
         self,
         tx: Transaction,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
     ) -> ExecutionResult:
         """Executes a query directly on the given synchronous transaction."""
         stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
-        return self._format_tx_result(tx, tx._execute_sync(stmt, params), stmt, q_obj)
+        return self._format_tx_result(
+            tx,
+            tx._execute_sync(
+                stmt,
+                params,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            ),
+            stmt,
+            q_obj,
+        )
 
     def _execute_to_polars_on_transaction_sync(
         self,
         tx: Transaction,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
     ) -> pl.DataFrame:
         """Executes a query directly on the given transaction and returns Polars."""
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
-        return tx._execute_to_polars_sync(stmt, params)
+        return tx._execute_to_polars_sync(
+            stmt,
+            params,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
     def _execute_to_arrow_on_transaction_sync(
         self,
         tx: Transaction,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
     ) -> pa.Table:
         """Executes a query directly on the given transaction and returns Arrow."""
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
-        return tx._execute_to_arrow_sync(stmt, params)
+        return tx._execute_to_arrow_sync(
+            stmt,
+            params,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
     def execute(
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> ExecutionResult:
         """Executes a Query object, CompiledQuery, or raw statement through the bridge.
 
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw query statement string.
             parameters: Query parameters dictionary (if statement is a string).
+            database: Optional target database override for this execution.
+            timeout: Optional execution timeout in seconds for this call.
+            tx_metadata: Optional metadata dictionary for this call.
+            bookmarks: Optional causal bookmarks waited upon by this call.
 
         Returns:
             ExecutionResult containing rows, SQLAlchemy mappings/scalars access, and graph entity extraction.
@@ -2454,7 +2705,33 @@ class Session(_SessionBase):
 
         active = self._active_transaction
         if active is not None:
-            return self._format_tx_result(active, active._execute_sync(stmt, params), stmt, q_obj)
+            db, to, meta, bms = validate_call_options(
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+            eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
+            return self._format_tx_result(
+                active,
+                active._execute_sync(
+                    stmt,
+                    params,
+                    database=db,
+                    timeout=eff_to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                ),
+                stmt,
+                q_obj,
+            )
+
+        db, to, meta, bms = self._resolve_call_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
         should_try_native = (
             self._native_client is not None
@@ -2464,31 +2741,66 @@ class Session(_SessionBase):
 
         if should_try_native:
             deferred_err: VoyagerError | RuntimeError | None = None
+            cancel_handle = self._new_native_cancel()
             try:
-                native_res = self._native_client.execute_sync(stmt, params)
+                opt_kwargs = self._native_option_kwargs(
+                    self._native_client.execute_sync,
+                    database=db,
+                    timeout=to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                    cancel=cancel_handle,
+                )
+                native_res = (
+                    self._native_client.execute_sync(stmt, params, **opt_kwargs)
+                    if opt_kwargs
+                    else self._native_client.execute_sync(stmt, params)
+                )
                 self._record_native_success()
                 return self._native_execution_result(native_res, stmt, q_obj)
             except Exception as e:
-                deferred_err, should_reraise = self._handle_native_exception(e)
+                deferred_err, should_reraise = self._handle_native_exception(
+                    e, explicit_timeout=(to is not None)
+                )
                 if should_reraise:
                     raise
+            finally:
+                self._release_native_cancel(cancel_handle)
             if deferred_err is not None:
                 raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.execute() fallback")
         self._ensure_bridge_not_in_tx()
-        raw_records = self._call_wrapped_fallback(bridge, lambda: bridge.execute(stmt, params))
+        raw_records = self._call_wrapped_fallback(
+            bridge,
+            lambda: call_with_supported_options(
+                bridge.execute,
+                stmt,
+                params,
+                engine=_bridge_engine_name(bridge),
+                database=db,
+                timeout=to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            ),
+        )
         return ExecutionResult(
             records=raw_records,
             statement=stmt,
             query=q_obj,
             dialect=self._dialect,
+            last_bookmark=getattr(raw_records, "last_bookmark", None),
         )
 
     def execute_to_polars(
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """Executes a query and streams results directly into a Polars DataFrame.
 
@@ -2498,6 +2810,10 @@ class Session(_SessionBase):
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw query statement string.
             parameters: Query parameters dictionary (if statement is a string).
+            database: Optional target database override for this execution.
+            timeout: Optional execution timeout in seconds for this call.
+            tx_metadata: Optional metadata dictionary for this call.
+            bookmarks: Optional causal bookmarks waited upon by this call.
 
         Returns:
             Columnar Polars DataFrame containing the result records.
@@ -2506,7 +2822,28 @@ class Session(_SessionBase):
 
         active = self._active_transaction
         if active is not None:
-            return active._execute_to_polars_sync(stmt, params)
+            db, to, meta, bms = validate_call_options(
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+            eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
+            return active._execute_to_polars_sync(
+                stmt,
+                params,
+                database=db,
+                timeout=eff_to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
+
+        db, to, meta, bms = self._resolve_call_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
         should_try_native = (
             self._native_client is not None
@@ -2516,29 +2853,75 @@ class Session(_SessionBase):
 
         if should_try_native:
             deferred_err: VoyagerError | RuntimeError | None = None
+            cancel_handle = self._new_native_cancel()
             try:
                 arrow_execute = getattr(self._native_client, "execute_arrow_sync", None)
                 if callable(arrow_execute):
-                    native_res = arrow_execute(stmt, params)
+                    opt_kwargs = self._native_option_kwargs(
+                        arrow_execute,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                        cancel=cancel_handle,
+                    )
+                    native_res = (
+                        arrow_execute(stmt, params, **opt_kwargs)
+                        if opt_kwargs
+                        else arrow_execute(stmt, params)
+                    )
                 else:
-                    native_res = self._native_client.execute_sync(stmt, params)
+                    opt_kwargs = self._native_option_kwargs(
+                        self._native_client.execute_sync,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                        cancel=cancel_handle,
+                    )
+                    native_res = (
+                        self._native_client.execute_sync(stmt, params, **opt_kwargs)
+                        if opt_kwargs
+                        else self._native_client.execute_sync(stmt, params)
+                    )
                 self._record_native_success()
                 return _stream_to_polars(native_res.stream)
             except Exception as e:
-                deferred_err, should_reraise = self._handle_native_exception(e)
+                deferred_err, should_reraise = self._handle_native_exception(
+                    e, explicit_timeout=(to is not None)
+                )
                 if should_reraise:
                     raise
+            finally:
+                self._release_native_cancel(cancel_handle)
             if deferred_err is not None:
                 raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("Session.execute_to_polars() fallback")
         self._ensure_bridge_not_in_tx()
-        return self._call_wrapped_fallback(bridge, lambda: bridge.execute_to_polars(stmt, params))
+        return self._call_wrapped_fallback(
+            bridge,
+            lambda: call_with_supported_options(
+                bridge.execute_to_polars,
+                stmt,
+                params,
+                engine=_bridge_engine_name(bridge),
+                database=db,
+                timeout=to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            ),
+        )
 
     def execute_to_arrow(
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pa.Table:
         """Executes a query and exports results directly into an Apache Arrow Table.
 
@@ -2548,6 +2931,10 @@ class Session(_SessionBase):
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw query statement string.
             parameters: Query parameters dictionary (if statement is a string).
+            database: Optional target database override for this execution.
+            timeout: Optional execution timeout in seconds for this call.
+            tx_metadata: Optional metadata dictionary for this call.
+            bookmarks: Optional causal bookmarks waited upon by this call.
 
         Returns:
             PyArrow Table containing the result records.
@@ -2556,7 +2943,28 @@ class Session(_SessionBase):
 
         active = self._active_transaction
         if active is not None:
-            return active._execute_to_arrow_sync(stmt, params)
+            db, to, meta, bms = validate_call_options(
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+            eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
+            return active._execute_to_arrow_sync(
+                stmt,
+                params,
+                database=db,
+                timeout=eff_to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
+
+        db, to, meta, bms = self._resolve_call_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
         should_try_native = (
             self._native_client is not None
@@ -2566,18 +2974,47 @@ class Session(_SessionBase):
 
         if should_try_native:
             deferred_err = None
+            cancel_handle = self._new_native_cancel()
             try:
                 arrow_execute = getattr(self._native_client, "execute_arrow_sync", None)
                 if callable(arrow_execute):
-                    native_res = arrow_execute(stmt, params)
+                    opt_kwargs = self._native_option_kwargs(
+                        arrow_execute,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                        cancel=cancel_handle,
+                    )
+                    native_res = (
+                        arrow_execute(stmt, params, **opt_kwargs)
+                        if opt_kwargs
+                        else arrow_execute(stmt, params)
+                    )
                 else:
-                    native_res = self._native_client.execute_sync(stmt, params)
+                    opt_kwargs = self._native_option_kwargs(
+                        self._native_client.execute_sync,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                        cancel=cancel_handle,
+                    )
+                    native_res = (
+                        self._native_client.execute_sync(stmt, params, **opt_kwargs)
+                        if opt_kwargs
+                        else self._native_client.execute_sync(stmt, params)
+                    )
                 self._record_native_success()
                 return _stream_to_arrow(native_res.stream)
             except Exception as e:
-                deferred_err, should_reraise = self._handle_native_exception(e)
+                deferred_err, should_reraise = self._handle_native_exception(
+                    e, explicit_timeout=(to is not None)
+                )
                 if should_reraise:
                     raise
+            finally:
+                self._release_native_cancel(cancel_handle)
             if deferred_err is not None:
                 raise deferred_err from deferred_err.__cause__
 
@@ -2585,8 +3022,27 @@ class Session(_SessionBase):
         self._ensure_bridge_not_in_tx()
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
         if callable(arrow_execute):
-            return self._call_wrapped_fallback(bridge, lambda: arrow_execute(stmt, params))
-        res = self.execute(query_or_statement, parameters)
+            return self._call_wrapped_fallback(
+                bridge,
+                lambda: call_with_supported_options(
+                    arrow_execute,
+                    stmt,
+                    params,
+                    engine=_bridge_engine_name(bridge),
+                    database=db,
+                    timeout=to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                ),
+            )
+        res = self.execute(
+            query_or_statement,
+            parameters,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
         return res.to_arrow()
 
     def stream(
@@ -2596,6 +3052,10 @@ class Session(_SessionBase):
         *,
         fetch_size: int = DEFAULT_STREAM_FETCH_SIZE,
         as_format: str = "dicts",
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> ResultStream:
         """Streams a query with a bounded ``fetch_size``-row buffer.
 
@@ -2616,8 +3076,12 @@ class Session(_SessionBase):
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw statement string.
             parameters: Query parameters dictionary (if statement is a string).
-            fetch_size: Maximum rows per batch (default 1,000).
+            fetch_size: Maximum rows per batch (default 4,000).
             as_format: Batch format: ``"dicts"``, ``"arrow"``, or ``"polars"``.
+            database: Optional target database override for this stream.
+            timeout: Optional timeout in seconds for opening and pulling chunks.
+            tx_metadata: Optional metadata dictionary for this stream.
+            bookmarks: Optional causal bookmarks waited upon before streaming.
 
         Returns:
             A :class:`~voyager_ogm.stream.ResultStream` of batches.
@@ -2632,7 +3096,30 @@ class Session(_SessionBase):
 
         active = self._active_transaction
         if active is not None:
-            return active._stream_prepared(stmt, params, fetch_size=fetch_size, as_format=as_format)
+            db, to, meta, bms = validate_call_options(
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+            eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
+            return active._stream_prepared(
+                stmt,
+                params,
+                fetch_size=fetch_size,
+                as_format=as_format,
+                database=db,
+                timeout=eff_to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
+
+        db, to, meta, bms = self._resolve_call_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
         should_try_native = (
             self._native_client is not None
@@ -2643,22 +3130,46 @@ class Session(_SessionBase):
         if should_try_native:
             deferred_err = None
             try:
-                native_stream = self._native_client.stream_sync(stmt, params, fetch_size)
+                opt_kwargs = self._native_option_kwargs(
+                    self._native_client.stream_sync,
+                    database=db,
+                    timeout=to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                )
+                native_stream = (
+                    self._native_client.stream_sync(stmt, params, fetch_size, **opt_kwargs)
+                    if opt_kwargs
+                    else self._native_client.stream_sync(stmt, params, fetch_size)
+                )
             except Exception as e:
-                deferred_err, should_reraise = self._handle_native_exception(e, operation="stream")
+                deferred_err, should_reraise = self._handle_native_exception(
+                    e,
+                    operation="stream",
+                    explicit_timeout=(to is not None),
+                )
                 if should_reraise:
                     raise
             else:
                 self._record_native_success()
+                has_explicit_timeout = to is not None
+
+                def _on_sync_stream_error(exc: Exception) -> None:
+                    if (
+                        has_explicit_timeout
+                        and isinstance(exc, VoyagerError)
+                        and getattr(exc, "code", None) == "TIMEOUT"
+                    ):
+                        return
+                    self._record_native_failure(exc)
+
                 stream = ResultStream(
                     native_stream,
                     statement=stmt,
                     dialect=self._dialect,
                     as_format=as_format,
                     on_release=self._end_stream,
-                    on_error=(
-                        self._record_native_failure if self._requested_backend == "auto" else None
-                    ),
+                    on_error=(_on_sync_stream_error if self._requested_backend == "auto" else None),
                 )
                 self._begin_stream()
                 return self._track_stream(stream)
@@ -2668,7 +3179,17 @@ class Session(_SessionBase):
         bridge = self._require_bridge("Session.stream() fallback")
         self._ensure_bridge_not_in_tx()
         source = self._call_wrapped_fallback(
-            bridge, lambda: open_bridge_stream(bridge, stmt, params, fetch_size)
+            bridge,
+            lambda: open_bridge_stream(
+                bridge,
+                stmt,
+                params,
+                fetch_size,
+                database=db,
+                timeout=to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            ),
         )
         stream = ResultStream(
             source,
@@ -3357,6 +3878,10 @@ class AsyncSession(_SessionBase):
         fallback: str | None = None,
         graph_name: str | None = None,
         install_duckpgq: bool = False,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> None:
         """Initializes a new asynchronous Voyager Session.
 
@@ -3389,6 +3914,10 @@ class AsyncSession(_SessionBase):
                 without it a missing extension raises an error naming
                 ``INSTALL duckpgq FROM community;``.
                 A connection that already ran ``LOAD duckpgq;`` is left untouched.
+            database: Optional default target database name for session operations.
+            timeout: Optional default per-call timeout in seconds.
+            tx_metadata: Optional default transaction metadata mapping.
+            bookmarks: Optional default causal consistency bookmarks.
         """
         super().__init__(
             bridge=bridge,
@@ -3405,6 +3934,10 @@ class AsyncSession(_SessionBase):
             fallback=fallback,
             graph_name=graph_name,
             install_duckpgq=install_duckpgq,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
         )
 
     @property
@@ -3423,11 +3956,24 @@ class AsyncSession(_SessionBase):
         """
         return AsyncBoundQuery(self, target_or_query)
 
-    def transaction(self) -> AsyncTransaction:
+    def transaction(
+        self,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> AsyncTransaction:
         """Creates a real async database transaction for this session.
 
         Use ``async with session.transaction() as tx:``. The transaction begins on
         entry; every execution path issued while it is active is routed through it.
+
+        Args:
+            database: Optional target database override for the transaction.
+            timeout: Optional transaction timeout in seconds.
+            tx_metadata: Optional metadata dictionary attached to the transaction.
+            bookmarks: Optional causal bookmarks waited upon before starting.
 
         Returns:
             A pending AsyncTransaction.
@@ -3435,17 +3981,35 @@ class AsyncSession(_SessionBase):
         Raises:
             RuntimeError: If a transaction is already active on this session.
         """
-        return AsyncTransaction(self)
+        return AsyncTransaction(
+            self,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
     async def _execute_on_transaction(
         self,
         tx: AsyncTransaction,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
     ) -> ExecutionResult:
         """Executes a query directly on the given asynchronous transaction."""
         stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
-        tx_result = await tx._execute(stmt, params)
+        tx_result = await tx._execute(
+            stmt,
+            params,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
         return self._format_tx_result(tx, tx_result, stmt, q_obj)
 
     async def _execute_to_polars_on_transaction(
@@ -3453,31 +4017,64 @@ class AsyncSession(_SessionBase):
         tx: AsyncTransaction,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
     ) -> pl.DataFrame:
         """Executes a query directly on the given async transaction and returns Polars."""
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
-        return await tx._execute_to_polars(stmt, params)
+        return await tx._execute_to_polars(
+            stmt,
+            params,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
     async def _execute_to_arrow_on_transaction(
         self,
         tx: AsyncTransaction,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
     ) -> pa.Table:
         """Executes a query directly on the given async transaction and returns Arrow."""
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
-        return await tx._execute_to_arrow(stmt, params)
+        return await tx._execute_to_arrow(
+            stmt,
+            params,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
     async def execute(
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> ExecutionResult:
         """Asynchronously executes a Query object, CompiledQuery, or raw statement string.
 
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw query statement string.
             parameters: Query parameters dictionary (if statement is a string).
+            database: Optional target database override for this execution.
+            timeout: Optional execution timeout in seconds for this call.
+            tx_metadata: Optional metadata dictionary for this call.
+            bookmarks: Optional causal bookmarks waited upon by this call.
 
         Returns:
             ExecutionResult containing rows, SQLAlchemy mappings/scalars access, and graph entity extraction.
@@ -3486,8 +4083,29 @@ class AsyncSession(_SessionBase):
 
         active = self._active_transaction
         if active is not None:
-            tx_result = await active._execute(stmt, params)
+            db, to, meta, bms = validate_call_options(
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+            eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
+            tx_result = await active._execute(
+                stmt,
+                params,
+                database=db,
+                timeout=eff_to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
             return self._format_tx_result(active, tx_result, stmt, q_obj)
+
+        db, to, meta, bms = self._resolve_call_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
         should_try_native = (
             self._native_client is not None
@@ -3497,27 +4115,55 @@ class AsyncSession(_SessionBase):
 
         if should_try_native:
             deferred_err: VoyagerError | RuntimeError | None = None
+            cancel_handle = self._new_native_cancel()
             try:
-                native_res = await self._native_client.execute(stmt, params)
+                opt_kwargs = self._native_option_kwargs(
+                    self._native_client.execute,
+                    database=db,
+                    timeout=to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                    cancel=cancel_handle,
+                )
+                native_res = await (
+                    self._native_client.execute(stmt, params, **opt_kwargs)
+                    if opt_kwargs
+                    else self._native_client.execute(stmt, params)
+                )
                 self._record_native_success()
                 return self._native_execution_result(native_res, stmt, q_obj)
             except Exception as e:
-                deferred_err, should_reraise = self._handle_native_exception(e)
+                deferred_err, should_reraise = self._handle_native_exception(
+                    e, explicit_timeout=(to is not None)
+                )
                 if should_reraise:
                     raise
+            finally:
+                self._release_native_cancel(cancel_handle)
             if deferred_err is not None:
                 raise deferred_err from deferred_err.__cause__
 
         bridge = self._require_bridge("AsyncSession.execute() fallback")
         self._ensure_bridge_not_in_tx()
         raw_records = await self._acall_wrapped_fallback(
-            bridge, lambda: bridge.execute(stmt, params)
+            bridge,
+            lambda: call_with_supported_options(
+                bridge.execute,
+                stmt,
+                params,
+                engine=_bridge_engine_name(bridge),
+                database=db,
+                timeout=to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            ),
         )
         return ExecutionResult(
             records=raw_records,
             statement=stmt,
             query=q_obj,
             dialect=self._dialect,
+            last_bookmark=getattr(raw_records, "last_bookmark", None),
         )
 
     @_mark_coroutine_function
@@ -3525,6 +4171,11 @@ class AsyncSession(_SessionBase):
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> Coroutine[Any, Any, pl.DataFrame]:
         """Asynchronously executes a query and streams results into a Polars DataFrame.
 
@@ -3534,6 +4185,10 @@ class AsyncSession(_SessionBase):
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw query statement string.
             parameters: Query parameters dictionary (if statement is a string).
+            database: Optional target database override for this execution.
+            timeout: Optional execution timeout in seconds for this call.
+            tx_metadata: Optional metadata dictionary for this call.
+            bookmarks: Optional causal bookmarks waited upon by this call.
 
         Returns:
             Columnar Polars DataFrame containing the result records.
@@ -3546,7 +4201,28 @@ class AsyncSession(_SessionBase):
 
                 active = self._active_transaction
                 if active is not None:
-                    return await active._execute_to_polars(stmt, params)
+                    db, to, meta, bms = validate_call_options(
+                        database=database,
+                        timeout=timeout,
+                        tx_metadata=tx_metadata,
+                        bookmarks=bookmarks,
+                    )
+                    eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
+                    return await active._execute_to_polars(
+                        stmt,
+                        params,
+                        database=db,
+                        timeout=eff_to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                    )
+
+                db, to, meta, bms = self._resolve_call_options(
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                )
 
                 should_try_native = (
                     self._native_client is not None
@@ -3556,25 +4232,64 @@ class AsyncSession(_SessionBase):
 
                 if should_try_native:
                     deferred_err: VoyagerError | RuntimeError | None = None
+                    cancel_handle = self._new_native_cancel()
                     try:
                         arrow_execute = getattr(self._native_client, "execute_arrow", None)
                         if callable(arrow_execute):
-                            native_res = await arrow_execute(stmt, params)
+                            opt_kwargs = self._native_option_kwargs(
+                                arrow_execute,
+                                database=db,
+                                timeout=to,
+                                tx_metadata=meta,
+                                bookmarks=bms,
+                                cancel=cancel_handle,
+                            )
+                            native_res = await (
+                                arrow_execute(stmt, params, **opt_kwargs)
+                                if opt_kwargs
+                                else arrow_execute(stmt, params)
+                            )
                         else:
-                            native_res = await self._native_client.execute(stmt, params)
+                            opt_kwargs = self._native_option_kwargs(
+                                self._native_client.execute,
+                                database=db,
+                                timeout=to,
+                                tx_metadata=meta,
+                                bookmarks=bms,
+                                cancel=cancel_handle,
+                            )
+                            native_res = await (
+                                self._native_client.execute(stmt, params, **opt_kwargs)
+                                if opt_kwargs
+                                else self._native_client.execute(stmt, params)
+                            )
                         self._record_native_success()
                         return _stream_to_polars(native_res.stream)
                     except Exception as e:
-                        deferred_err, should_reraise = self._handle_native_exception(e)
+                        deferred_err, should_reraise = self._handle_native_exception(
+                            e, explicit_timeout=(to is not None)
+                        )
                         if should_reraise:
                             raise
+                    finally:
+                        self._release_native_cancel(cancel_handle)
                     if deferred_err is not None:
                         raise deferred_err from deferred_err.__cause__
 
                 bridge = self._require_bridge("AsyncSession.execute_to_polars() fallback")
                 self._ensure_bridge_not_in_tx()
                 return await self._acall_wrapped_fallback(
-                    bridge, lambda: bridge.execute_to_polars(stmt, params)
+                    bridge,
+                    lambda: call_with_supported_options(
+                        bridge.execute_to_polars,
+                        stmt,
+                        params,
+                        engine=_bridge_engine_name(bridge),
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                    ),
                 )
 
         return _run()
@@ -3583,6 +4298,11 @@ class AsyncSession(_SessionBase):
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pa.Table:
         """Asynchronously executes a query and exports results directly into an Apache Arrow Table.
 
@@ -3592,6 +4312,10 @@ class AsyncSession(_SessionBase):
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw query statement string.
             parameters: Query parameters dictionary (if statement is a string).
+            database: Optional target database override for this execution.
+            timeout: Optional execution timeout in seconds for this call.
+            tx_metadata: Optional metadata dictionary for this call.
+            bookmarks: Optional causal bookmarks waited upon by this call.
 
         Returns:
             PyArrow Table containing the result records.
@@ -3600,7 +4324,28 @@ class AsyncSession(_SessionBase):
 
         active = self._active_transaction
         if active is not None:
-            return await active._execute_to_arrow(stmt, params)
+            db, to, meta, bms = validate_call_options(
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+            eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
+            return await active._execute_to_arrow(
+                stmt,
+                params,
+                database=db,
+                timeout=eff_to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
+
+        db, to, meta, bms = self._resolve_call_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
         should_try_native = (
             self._native_client is not None
@@ -3610,18 +4355,47 @@ class AsyncSession(_SessionBase):
 
         if should_try_native:
             deferred_err = None
+            cancel_handle = self._new_native_cancel()
             try:
                 arrow_execute = getattr(self._native_client, "execute_arrow", None)
                 if callable(arrow_execute):
-                    native_res = await arrow_execute(stmt, params)
+                    opt_kwargs = self._native_option_kwargs(
+                        arrow_execute,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                        cancel=cancel_handle,
+                    )
+                    native_res = await (
+                        arrow_execute(stmt, params, **opt_kwargs)
+                        if opt_kwargs
+                        else arrow_execute(stmt, params)
+                    )
                 else:
-                    native_res = await self._native_client.execute(stmt, params)
+                    opt_kwargs = self._native_option_kwargs(
+                        self._native_client.execute,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                        cancel=cancel_handle,
+                    )
+                    native_res = await (
+                        self._native_client.execute(stmt, params, **opt_kwargs)
+                        if opt_kwargs
+                        else self._native_client.execute(stmt, params)
+                    )
                 self._record_native_success()
                 return _stream_to_arrow(native_res.stream)
             except Exception as e:
-                deferred_err, should_reraise = self._handle_native_exception(e)
+                deferred_err, should_reraise = self._handle_native_exception(
+                    e, explicit_timeout=(to is not None)
+                )
                 if should_reraise:
                     raise
+            finally:
+                self._release_native_cancel(cancel_handle)
             if deferred_err is not None:
                 raise deferred_err from deferred_err.__cause__
 
@@ -3629,8 +4403,27 @@ class AsyncSession(_SessionBase):
         self._ensure_bridge_not_in_tx()
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
         if callable(arrow_execute):
-            return await self._acall_wrapped_fallback(bridge, lambda: arrow_execute(stmt, params))
-        res = await self.execute(query_or_statement, parameters)
+            return await self._acall_wrapped_fallback(
+                bridge,
+                lambda: call_with_supported_options(
+                    arrow_execute,
+                    stmt,
+                    params,
+                    engine=_bridge_engine_name(bridge),
+                    database=db,
+                    timeout=to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                ),
+            )
+        res = await self.execute(
+            query_or_statement,
+            parameters,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
         return res.to_arrow()
 
     def stream(
@@ -3640,6 +4433,10 @@ class AsyncSession(_SessionBase):
         *,
         fetch_size: int = DEFAULT_STREAM_FETCH_SIZE,
         as_format: str = "dicts",
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> AsyncResultStream:
         """Streams a query with a bounded ``fetch_size``-row buffer.
 
@@ -3655,8 +4452,12 @@ class AsyncSession(_SessionBase):
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw statement string.
             parameters: Query parameters dictionary (if statement is a string).
-            fetch_size: Maximum rows per batch (default 1,000).
+            fetch_size: Maximum rows per batch (default 4,000).
             as_format: Batch format: ``"dicts"``, ``"arrow"``, or ``"polars"``.
+            database: Optional target database override for this stream.
+            timeout: Optional timeout in seconds for opening and pulling chunks.
+            tx_metadata: Optional metadata dictionary for this stream.
+            bookmarks: Optional causal bookmarks waited upon before streaming.
 
         Returns:
             A lazy :class:`~voyager_ogm.stream.AsyncResultStream` of batches.
@@ -3671,9 +4472,33 @@ class AsyncSession(_SessionBase):
 
         active = self._active_transaction
         if active is not None:
-            return active._stream_prepared(stmt, params, fetch_size=fetch_size, as_format=as_format)
+            db, to, meta, bms = validate_call_options(
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+            eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
+            return active._stream_prepared(
+                stmt,
+                params,
+                fetch_size=fetch_size,
+                as_format=as_format,
+                database=db,
+                timeout=eff_to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
+
+        db, to, meta, bms = self._resolve_call_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
         opened_native = False
+        open_cancel = self._new_native_cancel()
 
         async def opener() -> Any:
             nonlocal opened_native
@@ -3685,10 +4510,24 @@ class AsyncSession(_SessionBase):
             if should_try_native:
                 deferred_err: VoyagerError | RuntimeError | None = None
                 try:
-                    native_stream = await self._native_client.stream(stmt, params, fetch_size)
+                    opt_kwargs = self._native_option_kwargs(
+                        self._native_client.stream,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                        cancel=open_cancel,
+                    )
+                    native_stream = await (
+                        self._native_client.stream(stmt, params, fetch_size, **opt_kwargs)
+                        if opt_kwargs
+                        else self._native_client.stream(stmt, params, fetch_size)
+                    )
                 except Exception as e:
                     deferred_err, should_reraise = self._handle_native_exception(
-                        e, operation="stream"
+                        e,
+                        operation="stream",
+                        explicit_timeout=(to is not None),
                     )
                     if should_reraise:
                         raise
@@ -3696,19 +4535,48 @@ class AsyncSession(_SessionBase):
                     opened_native = True
                     self._record_native_success()
                     return native_stream
+                finally:
+                    self._release_native_cancel(open_cancel)
                 if deferred_err is not None:
                     raise deferred_err from deferred_err.__cause__
 
+            self._release_native_cancel(open_cancel)
             bridge = self._require_bridge("AsyncSession.stream() fallback")
             self._ensure_bridge_not_in_tx()
             opened_native = False
             return await self._acall_wrapped_fallback(
-                bridge, lambda: open_async_bridge_stream(bridge, stmt, params, fetch_size)
+                bridge,
+                lambda: open_async_bridge_stream(
+                    bridge,
+                    stmt,
+                    params,
+                    fetch_size,
+                    database=db,
+                    timeout=to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                ),
             )
 
+        has_explicit_timeout = to is not None
+
         def _on_native_stream_error(exc: Exception) -> None:
+            if (
+                has_explicit_timeout
+                and isinstance(exc, VoyagerError)
+                and getattr(exc, "code", None) == "TIMEOUT"
+            ):
+                return
             if opened_native and self._requested_backend == "auto":
                 self._record_native_failure(exc)
+
+        def _on_stream_cancel() -> None:
+            if open_cancel is not None:
+                open_cancel.cancel()
+
+        def _on_stream_release() -> None:
+            self._release_native_cancel(open_cancel)
+            self._end_stream()
 
         stream = AsyncResultStream(
             opener,
@@ -3716,8 +4584,9 @@ class AsyncSession(_SessionBase):
             dialect=self._dialect,
             as_format=as_format,
             on_open=self._begin_stream,
-            on_release=self._end_stream,
+            on_release=_on_stream_release,
             on_error=(_on_native_stream_error if self._requested_backend == "auto" else None),
+            on_cancel=_on_stream_cancel,
         )
         return self._track_stream(stream)
 

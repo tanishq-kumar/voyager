@@ -122,6 +122,7 @@ const PYTHON_ONLY_CAUSE_KINDS: &[(&str, &str)] = &[
     ("UNRESOLVED_TYPE_ANNOTATION", "user"),
     ("UNIT_OF_WORK_IDENTITY_MAP_DISABLED", "user"),
     ("RUNTIME_PARAM_KEY_COLLISION", "user"),
+    ("DRIVER_OPTION_IGNORED", "engine"),
     ("UNDIRECTED_TRAVERSAL", "user"),
 ];
 
@@ -195,6 +196,145 @@ fn make_voyager_err_with_context(
 
 pub(crate) fn make_voyager_err(code: voyager_ogm::ErrorCode, msg: impl Into<String>) -> PyErr {
     make_voyager_err_with_context(code, msg, None, None)
+}
+
+fn make_input_value_err(msg: impl Into<String>) -> PyErr {
+    let msg_str = msg.into();
+    Python::attach(|py| {
+        py.import("voyager_ogm.errors")
+            .and_then(|m| m.getattr("VoyagerInputValueError"))
+            .and_then(|cls| cls.call1((msg_str.as_str(),)))
+            .map(PyErr::from_value)
+            .unwrap_or_else(|_| PyValueError::new_err(msg_str))
+    })
+}
+
+fn emit_driver_warnings(
+    py: Python<'_>,
+    warnings: &[voyager_drivers::DriverWarning],
+) -> PyResult<()> {
+    if warnings.is_empty() {
+        return Ok(());
+    }
+    let errors_mod = py.import("voyager_ogm.errors")?;
+    let emit_fn = errors_mod.getattr("emit_driver_option_ignored_warning")?;
+    for warning in warnings {
+        if warning.code == "DRIVER_OPTION_IGNORED" {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("reason", &warning.detail)?;
+            emit_fn.call((&warning.option, &warning.engine), Some(&kwargs))?;
+        }
+    }
+    Ok(())
+}
+
+/// Thread-safe cooperative cancellation handle for native queries, streams, and transactions.
+#[pyclass(name = "CancelHandle", from_py_object)]
+#[derive(Clone)]
+pub struct PyCancelHandle {
+    inner: voyager_drivers::CancelHandle,
+}
+
+#[pymethods]
+impl PyCancelHandle {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: voyager_drivers::CancelHandle::new(),
+        }
+    }
+
+    /// Triggers cancellation and wakes any waiting async query or stream.
+    fn cancel(&self) -> bool {
+        self.inner.cancel()
+    }
+
+    /// Returns `true` if cancellation has been requested.
+    #[getter]
+    fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}
+
+fn build_execute_options<'py>(
+    database: Option<String>,
+    timeout: Option<f64>,
+    tx_metadata: Option<Bound<'py, PyDict>>,
+    bookmarks: Option<Bound<'py, PyAny>>,
+    cancel: Option<PyCancelHandle>,
+) -> PyResult<voyager_drivers::ExecuteOptions> {
+    let mut opts = voyager_drivers::ExecuteOptions::new();
+    opts.database = database;
+    if let Some(secs) = timeout {
+        if !secs.is_finite() || secs <= 0.0 {
+            return Err(make_input_value_err(
+                "timeout must be a positive finite number of seconds or None",
+            ));
+        }
+        let duration = std::time::Duration::try_from_secs_f64(secs)
+            .map_err(|_| make_input_value_err("timeout value is out of range"))?;
+        if duration.is_zero() {
+            return Err(make_input_value_err(
+                "timeout must be a positive finite number of seconds or None",
+            ));
+        }
+        opts.timeout = Some(duration);
+    }
+    if let Some(meta_dict) = tx_metadata {
+        opts.tx_metadata = Some(py_dict_to_params(Some(meta_dict))?);
+    }
+    if let Some(bm_any) = bookmarks {
+        if bm_any.is_instance_of::<PyString>() || bm_any.is_instance_of::<pyo3::types::PyBytes>() {
+            return Err(make_input_value_err(
+                "bookmarks must be a sequence of strings, not str or bytes",
+            ));
+        }
+        let mut bm_vec = Vec::new();
+        for item in bm_any.try_iter()? {
+            let item = item?;
+            let s = item
+                .extract::<String>()
+                .map_err(|_| make_input_value_err("each bookmark must be a string"))?;
+            bm_vec.push(s);
+        }
+        opts.bookmarks = Some(bm_vec);
+    }
+    if let Some(ch) = cancel {
+        opts.cancel = Some(ch.inner);
+    }
+    Ok(opts)
+}
+
+fn execute_options_from_kwargs<'py>(
+    kwargs: Option<Bound<'py, PyDict>>,
+) -> PyResult<voyager_drivers::ExecuteOptions> {
+    let mut database = None;
+    let mut timeout = None;
+    let mut tx_metadata = None;
+    let mut bookmarks = None;
+    let mut cancel = None;
+    if let Some(dict) = kwargs {
+        for (key, value) in dict.iter() {
+            match key.extract::<&str>()? {
+                "database" => database = value.extract::<Option<String>>()?,
+                "timeout" => timeout = value.extract::<Option<f64>>()?,
+                "tx_metadata" => tx_metadata = value.extract::<Option<Bound<'py, PyDict>>>()?,
+                "bookmarks" => bookmarks = value.extract::<Option<Bound<'py, PyAny>>>()?,
+                "cancel" => {
+                    cancel = value
+                        .extract::<Option<PyRef<'py, PyCancelHandle>>>()
+                        .map(|opt| opt.map(|handle| handle.clone()))?
+                }
+                other => {
+                    return Err(PyTypeError::new_err(format!(
+                        "unexpected execution option '{other}'; supported options are \
+                         database, timeout, tx_metadata, bookmarks, cancel"
+                    )));
+                }
+            }
+        }
+    }
+    build_execute_options(database, timeout, tx_metadata, bookmarks, cancel)
 }
 
 fn make_native_transaction_err(msg: impl Into<String>) -> PyErr {
@@ -3966,6 +4106,7 @@ pub struct PyNativeQueryResult {
     columns: Vec<String>,
     summary: voyager_drivers::QuerySummary,
     age_columns: Vec<bool>,
+    last_bookmark: Option<String>,
 }
 
 #[pymethods]
@@ -4036,6 +4177,12 @@ impl PyNativeQueryResult {
         self.age_columns.iter().any(|is_age| *is_age)
     }
 
+    /// Most recent causal consistency bookmark returned by the server, if any.
+    #[getter]
+    fn last_bookmark(&self) -> Option<String> {
+        self.last_bookmark.clone()
+    }
+
     /// Access to the underlying ArrowStream.
     #[getter]
     fn stream(&self) -> PyArrowStream {
@@ -4097,6 +4244,7 @@ fn query_result_to_py(query_result: voyager_drivers::QueryResult) -> PyResult<Py
     let columns = query_result.columns.clone();
     let summary = query_result.summary.clone();
     let age_columns = query_result.age_columns.clone();
+    let last_bookmark = query_result.last_bookmark.clone();
     let rows = query_result.result_rows.unwrap_or_default();
     let column_hints = query_result.column_hints;
 
@@ -4105,6 +4253,7 @@ fn query_result_to_py(query_result: voyager_drivers::QueryResult) -> PyResult<Py
         columns,
         summary,
         age_columns,
+        last_bookmark,
     })
 }
 
@@ -4117,6 +4266,7 @@ fn query_result_to_py_arrow(
     let columns = query_result.columns.clone();
     let summary = query_result.summary.clone();
     let age_columns = query_result.age_columns.clone();
+    let last_bookmark = query_result.last_bookmark.clone();
     let batch = query_result
         .into_single_batch()
         .map_err(|e| PyValueError::new_err(e.to_string()))?
@@ -4127,6 +4277,7 @@ fn query_result_to_py_arrow(
         columns,
         summary,
         age_columns,
+        last_bookmark,
     })
 }
 
@@ -4346,23 +4497,29 @@ impl PyNativeClient {
     ///
     /// Returns a row-backed result: decoded [`voyager_drivers::ResultValue`] rows
     /// without building an Apache Arrow `RecordBatch`.
-    #[pyo3(signature = (query, params=None))]
+    #[pyo3(signature = (query, params=None, **options))]
     fn execute_sync<'py>(
         &self,
         py: Python<'py>,
         query: String,
         params: Option<Bound<'py, PyDict>>,
+        options: Option<Bound<'py, PyDict>>,
     ) -> PyResult<PyNativeQueryResult> {
         ensure_same_process(self.creator_pid, "NativeClient")?;
         let params_map = py_dict_to_params(params)?;
+        let exec_opts = execute_options_from_kwargs(options)?;
         let client = self.client.clone();
         let query_result = py
             .detach(|| {
-                get_tokio_runtime()
-                    .block_on(async move { client.execute_rows(&query, &params_map).await })
+                get_tokio_runtime().block_on(async move {
+                    client
+                        .execute_rows_with_options(&query, &params_map, &exec_opts)
+                        .await
+                })
             })
             .map_err(net_err_to_py)?;
 
+        emit_driver_warnings(py, &query_result.warnings)?;
         query_result_to_py(query_result)
     }
 
@@ -4370,114 +4527,141 @@ impl PyNativeClient {
     ///
     /// Retains no `result_rows`/`bolt_rows`; used by `execute_to_arrow()` and
     /// `execute_to_polars()`.
-    #[pyo3(signature = (query, params=None))]
+    #[pyo3(signature = (query, params=None, **options))]
     fn execute_arrow_sync<'py>(
         &self,
         py: Python<'py>,
         query: String,
         params: Option<Bound<'py, PyDict>>,
+        options: Option<Bound<'py, PyDict>>,
     ) -> PyResult<PyNativeQueryResult> {
         ensure_same_process(self.creator_pid, "NativeClient")?;
         let params_map = py_dict_to_params(params)?;
+        let exec_opts = execute_options_from_kwargs(options)?;
         let client = self.client.clone();
         let query_result = py
             .detach(|| {
-                get_tokio_runtime()
-                    .block_on(async move { client.execute_arrow(&query, &params_map).await })
+                get_tokio_runtime().block_on(async move {
+                    client
+                        .execute_arrow_with_options(&query, &params_map, &exec_opts)
+                        .await
+                })
             })
             .map_err(net_err_to_py)?;
 
+        emit_driver_warnings(py, &query_result.warnings)?;
         query_result_to_py_arrow(query_result)
     }
 
     /// Asynchronously executes a query returning a Python asyncio Future.
-    #[pyo3(signature = (query, params=None))]
+    #[pyo3(signature = (query, params=None, **options))]
     fn execute<'py>(
         &self,
         py: Python<'py>,
         query: String,
         params: Option<Bound<'py, PyDict>>,
+        options: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         ensure_same_process(self.creator_pid, "NativeClient")?;
         let params_map = py_dict_to_params(params)?;
+        let exec_opts = execute_options_from_kwargs(options)?;
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
             let query_result = client
-                .execute_rows(&query, &params_map)
+                .execute_rows_with_options(&query, &params_map, &exec_opts)
                 .await
                 .map_err(net_err_to_py)?;
-
+            if !query_result.warnings.is_empty() {
+                Python::attach(|py| emit_driver_warnings(py, &query_result.warnings))?;
+            }
             query_result_to_py(query_result)
         })
     }
 
     /// Asynchronously executes a query returning canonical Arrow only.
-    #[pyo3(signature = (query, params=None))]
+    #[pyo3(signature = (query, params=None, **options))]
     fn execute_arrow<'py>(
         &self,
         py: Python<'py>,
         query: String,
         params: Option<Bound<'py, PyDict>>,
+        options: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         ensure_same_process(self.creator_pid, "NativeClient")?;
         let params_map = py_dict_to_params(params)?;
+        let exec_opts = execute_options_from_kwargs(options)?;
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
             let query_result = client
-                .execute_arrow(&query, &params_map)
+                .execute_arrow_with_options(&query, &params_map, &exec_opts)
                 .await
                 .map_err(net_err_to_py)?;
-
+            if !query_result.warnings.is_empty() {
+                Python::attach(|py| emit_driver_warnings(py, &query_result.warnings))?;
+            }
             query_result_to_py_arrow(query_result)
         })
     }
 
     /// Synchronously opens a pull-based result stream over a pooled connection.
-    #[pyo3(signature = (query, params=None, fetch_size=4_000))]
+    #[pyo3(signature = (query, params=None, fetch_size=4_000, **options))]
     fn stream_sync<'py>(
         &self,
         py: Python<'py>,
         query: String,
         params: Option<Bound<'py, PyDict>>,
         fetch_size: usize,
+        options: Option<Bound<'py, PyDict>>,
     ) -> PyResult<PyNativeResultStream> {
         ensure_same_process(self.creator_pid, "NativeClient")?;
         if fetch_size == 0 {
             return Err(PyValueError::new_err("fetch_size must be at least 1"));
         }
         let params_map = py_dict_to_params(params)?;
+        let exec_opts = execute_options_from_kwargs(options)?;
         let client = self.client.clone();
         let options = voyager_drivers::StreamOptions::new(fetch_size);
-        let stream = py
+        let mut stream = py
             .detach(|| {
-                get_tokio_runtime()
-                    .block_on(async move { client.stream(&query, &params_map, options).await })
+                get_tokio_runtime().block_on(async move {
+                    client
+                        .stream_with_options(&query, &params_map, options, &exec_opts)
+                        .await
+                })
             })
             .map_err(net_err_to_py)?;
+        let warnings = stream.take_warnings();
+        emit_driver_warnings(py, &warnings)?;
         Ok(PyNativeResultStream::from_standalone(stream))
     }
 
     /// Asynchronously opens a pull-based result stream over a pooled connection.
-    #[pyo3(signature = (query, params=None, fetch_size=4_000))]
+    #[pyo3(signature = (query, params=None, fetch_size=4_000, **options))]
     fn stream<'py>(
         &self,
         py: Python<'py>,
         query: String,
         params: Option<Bound<'py, PyDict>>,
         fetch_size: usize,
+        options: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         ensure_same_process(self.creator_pid, "NativeClient")?;
         if fetch_size == 0 {
             return Err(PyValueError::new_err("fetch_size must be at least 1"));
         }
         let params_map = py_dict_to_params(params)?;
+        let exec_opts = execute_options_from_kwargs(options)?;
         let client = self.client.clone();
         let options = voyager_drivers::StreamOptions::new(fetch_size);
         tokio_future_into_py(py, async move {
-            let stream = client
-                .stream(&query, &params_map, options)
+            let mut stream = client
+                .stream_with_options(&query, &params_map, options, &exec_opts)
                 .await
                 .map_err(net_err_to_py)?;
+            let warnings = stream.take_warnings();
+            if !warnings.is_empty() {
+                Python::attach(|py| emit_driver_warnings(py, &warnings))?;
+            }
             Ok(PyNativeResultStream::from_standalone(stream))
         })
     }
@@ -4522,23 +4706,46 @@ impl PyNativeClient {
     }
 
     /// Synchronously leases one pooled connection and begins a native transaction.
-    fn begin_transaction_sync(&self, py: Python<'_>) -> PyResult<PyNativeTransaction> {
+    #[pyo3(signature = (**options))]
+    fn begin_transaction_sync<'py>(
+        &self,
+        py: Python<'py>,
+        options: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<PyNativeTransaction> {
         ensure_same_process(self.creator_pid, "NativeClient")?;
+        let exec_opts = execute_options_from_kwargs(options)?;
         let client = self.client.clone();
-        let tx = py
+        let mut tx = py
             .detach(|| {
-                get_tokio_runtime().block_on(async move { client.begin_transaction().await })
+                get_tokio_runtime().block_on(async move {
+                    client.begin_transaction_with_options(&exec_opts).await
+                })
             })
             .map_err(net_err_to_py)?;
+        let warnings = tx.take_warnings();
+        emit_driver_warnings(py, &warnings)?;
         Ok(PyNativeTransaction::from_handle(tx))
     }
 
     /// Asynchronously leases one pooled connection and begins a native transaction.
-    fn begin_transaction<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature = (**options))]
+    fn begin_transaction<'py>(
+        &self,
+        py: Python<'py>,
+        options: Option<Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         ensure_same_process(self.creator_pid, "NativeClient")?;
+        let exec_opts = execute_options_from_kwargs(options)?;
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
-            let tx = client.begin_transaction().await.map_err(net_err_to_py)?;
+            let mut tx = client
+                .begin_transaction_with_options(&exec_opts)
+                .await
+                .map_err(net_err_to_py)?;
+            let warnings = tx.take_warnings();
+            if !warnings.is_empty() {
+                Python::attach(|py| emit_driver_warnings(py, &warnings))?;
+            }
             Ok(PyNativeTransaction::from_handle(tx))
         })
     }
@@ -4635,16 +4842,21 @@ pub struct PyNativeTransaction {
     inner: Arc<parking_lot::Mutex<Option<NativeTransactionHandle>>>,
     state: Arc<AtomicU8>,
     supports_savepoints: bool,
+    last_bookmark: Arc<parking_lot::Mutex<Option<String>>>,
+    active_cancel: Arc<parking_lot::Mutex<Option<voyager_drivers::CancelHandle>>>,
     creator_pid: u32,
 }
 
 impl PyNativeTransaction {
     fn from_handle(tx: NativeTransactionHandle) -> Self {
         let supports_savepoints = tx.supports_savepoints();
+        let last_bookmark = tx.last_bookmark().map(str::to_string);
         Self {
             inner: Arc::new(parking_lot::Mutex::new(Some(tx))),
             state: Arc::new(AtomicU8::new(TX_STATE_ACTIVE)),
             supports_savepoints,
+            last_bookmark: Arc::new(parking_lot::Mutex::new(last_bookmark)),
+            active_cancel: Arc::new(parking_lot::Mutex::new(None)),
             creator_pid: std::process::id(),
         }
     }
@@ -4730,122 +4942,224 @@ impl PyNativeTransaction {
             .is_some_and(|tx| tx.has_open_stream())
     }
 
+    /// Most recent causal consistency bookmark observed on this transaction, if any.
+    #[getter]
+    fn last_bookmark(&self) -> Option<String> {
+        self.last_bookmark.lock().clone()
+    }
+
+    /// Cancels any currently running statement or stream on this transaction.
+    fn cancel(&self) -> bool {
+        if let Some(ref handle) = *self.active_cancel.lock() {
+            handle.cancel()
+        } else {
+            false
+        }
+    }
+
     /// Synchronously executes a statement inside the transaction.
     ///
     /// Returns a row-backed result without building an untransported Arrow batch.
-    #[pyo3(signature = (query, params=None))]
+    #[pyo3(signature = (query, params=None, **options))]
     fn execute_sync(
         &self,
         py: Python<'_>,
         query: String,
         params: Option<Bound<'_, PyDict>>,
+        options: Option<Bound<'_, PyDict>>,
     ) -> PyResult<PyNativeQueryResult> {
         ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         let params_map = py_dict_to_params(params)?;
-        let mut tx = self.take()?;
+        let mut exec_opts = execute_options_from_kwargs(options)?;
+        let op_cancel = exec_opts
+            .cancel
+            .clone()
+            .unwrap_or_else(voyager_drivers::CancelHandle::new);
+        exec_opts.cancel = Some(op_cancel.clone());
+        *self.active_cancel.lock() = Some(op_cancel);
+        let mut tx = match self.take() {
+            Ok(tx) => tx,
+            Err(e) => {
+                *self.active_cancel.lock() = None;
+                return Err(e);
+            }
+        };
         let (tx, result) = py.detach(|| {
-            let result =
-                get_tokio_runtime().block_on(async { tx.execute_rows(&query, &params_map).await });
+            let result = get_tokio_runtime().block_on(async {
+                tx.execute_rows_with_options(&query, &params_map, &exec_opts)
+                    .await
+            });
             (tx, result)
         });
+        *self.active_cancel.lock() = None;
+        if let Some(bm) = tx.last_bookmark() {
+            *self.last_bookmark.lock() = Some(bm.to_string());
+        }
         self.sync_state_from_handle(&tx);
         self.put(tx);
-        query_result_to_py(result.map_err(net_err_to_py)?)
+        let query_result = result.map_err(net_err_to_py)?;
+        emit_driver_warnings(py, &query_result.warnings)?;
+        query_result_to_py(query_result)
     }
 
     /// Synchronously executes a statement inside the transaction returning Arrow only.
-    #[pyo3(signature = (query, params=None))]
+    #[pyo3(signature = (query, params=None, **options))]
     fn execute_arrow_sync(
         &self,
         py: Python<'_>,
         query: String,
         params: Option<Bound<'_, PyDict>>,
+        options: Option<Bound<'_, PyDict>>,
     ) -> PyResult<PyNativeQueryResult> {
         ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         let params_map = py_dict_to_params(params)?;
-        let mut tx = self.take()?;
+        let mut exec_opts = execute_options_from_kwargs(options)?;
+        let op_cancel = exec_opts
+            .cancel
+            .clone()
+            .unwrap_or_else(voyager_drivers::CancelHandle::new);
+        exec_opts.cancel = Some(op_cancel.clone());
+        *self.active_cancel.lock() = Some(op_cancel);
+        let mut tx = match self.take() {
+            Ok(tx) => tx,
+            Err(e) => {
+                *self.active_cancel.lock() = None;
+                return Err(e);
+            }
+        };
         let (tx, result) = py.detach(|| {
-            let result =
-                get_tokio_runtime().block_on(async { tx.execute_arrow(&query, &params_map).await });
+            let result = get_tokio_runtime().block_on(async {
+                tx.execute_arrow_with_options(&query, &params_map, &exec_opts)
+                    .await
+            });
             (tx, result)
         });
+        *self.active_cancel.lock() = None;
+        if let Some(bm) = tx.last_bookmark() {
+            *self.last_bookmark.lock() = Some(bm.to_string());
+        }
         self.sync_state_from_handle(&tx);
         self.put(tx);
-        query_result_to_py_arrow(result.map_err(net_err_to_py)?)
+        let query_result = result.map_err(net_err_to_py)?;
+        emit_driver_warnings(py, &query_result.warnings)?;
+        query_result_to_py_arrow(query_result)
     }
 
     /// Asynchronously executes a statement inside the transaction.
-    #[pyo3(signature = (query, params=None))]
+    #[pyo3(signature = (query, params=None, **options))]
     fn execute<'py>(
         &self,
         py: Python<'py>,
         query: String,
         params: Option<Bound<'py, PyDict>>,
+        options: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         let params_map = py_dict_to_params(params)?;
+        let mut exec_opts = execute_options_from_kwargs(options)?;
+        let op_cancel = exec_opts
+            .cancel
+            .clone()
+            .unwrap_or_else(voyager_drivers::CancelHandle::new);
+        exec_opts.cancel = Some(op_cancel.clone());
+        *self.active_cancel.lock() = Some(op_cancel);
         let inner = self.inner.clone();
         let state = self.state.clone();
+        let last_bookmark = self.last_bookmark.clone();
+        let active_cancel = self.active_cancel.clone();
         tokio_future_into_py(py, async move {
             let mut guard = TxFutureGuard::new(inner.clone(), state.clone());
             let mut tx = match inner.lock().take() {
                 Some(tx) => tx,
                 None => {
+                    *active_cancel.lock() = None;
                     guard.disarm();
                     return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
-            let result = tx.execute_rows(&query, &params_map).await;
+            let result = tx
+                .execute_rows_with_options(&query, &params_map, &exec_opts)
+                .await;
+            *active_cancel.lock() = None;
+            if let Some(bm) = tx.last_bookmark() {
+                *last_bookmark.lock() = Some(bm.to_string());
+            }
             let tx_state = tx.state();
             *inner.lock() = Some(tx);
             state.store(native_transaction_state_code(tx_state), Ordering::Release);
             guard.disarm();
-            query_result_to_py(result.map_err(net_err_to_py)?)
+            let query_result = result.map_err(net_err_to_py)?;
+            if !query_result.warnings.is_empty() {
+                Python::attach(|py| emit_driver_warnings(py, &query_result.warnings))?;
+            }
+            query_result_to_py(query_result)
         })
     }
 
     /// Asynchronously executes a statement inside the transaction returning Arrow only.
-    #[pyo3(signature = (query, params=None))]
+    #[pyo3(signature = (query, params=None, **options))]
     fn execute_arrow<'py>(
         &self,
         py: Python<'py>,
         query: String,
         params: Option<Bound<'py, PyDict>>,
+        options: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         ensure_same_process(self.creator_pid, "NativeTransaction")?;
         self.ensure_active()?;
         let params_map = py_dict_to_params(params)?;
+        let mut exec_opts = execute_options_from_kwargs(options)?;
+        let op_cancel = exec_opts
+            .cancel
+            .clone()
+            .unwrap_or_else(voyager_drivers::CancelHandle::new);
+        exec_opts.cancel = Some(op_cancel.clone());
+        *self.active_cancel.lock() = Some(op_cancel);
         let inner = self.inner.clone();
         let state = self.state.clone();
+        let last_bookmark = self.last_bookmark.clone();
+        let active_cancel = self.active_cancel.clone();
         tokio_future_into_py(py, async move {
             let mut guard = TxFutureGuard::new(inner.clone(), state.clone());
             let mut tx = match inner.lock().take() {
                 Some(tx) => tx,
                 None => {
+                    *active_cancel.lock() = None;
                     guard.disarm();
                     return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
-            let result = tx.execute_arrow(&query, &params_map).await;
+            let result = tx
+                .execute_arrow_with_options(&query, &params_map, &exec_opts)
+                .await;
+            *active_cancel.lock() = None;
+            if let Some(bm) = tx.last_bookmark() {
+                *last_bookmark.lock() = Some(bm.to_string());
+            }
             let tx_state = tx.state();
             *inner.lock() = Some(tx);
             state.store(native_transaction_state_code(tx_state), Ordering::Release);
             guard.disarm();
-            query_result_to_py_arrow(result.map_err(net_err_to_py)?)
+            let query_result = result.map_err(net_err_to_py)?;
+            if !query_result.warnings.is_empty() {
+                Python::attach(|py| emit_driver_warnings(py, &query_result.warnings))?;
+            }
+            query_result_to_py_arrow(query_result)
         })
     }
 
     /// Synchronously opens a pull-based result stream inside this transaction.
-    #[pyo3(signature = (query, params=None, fetch_size=4_000))]
+    #[pyo3(signature = (query, params=None, fetch_size=4_000, **options))]
     fn stream_sync(
         &self,
         py: Python<'_>,
         query: String,
         params: Option<Bound<'_, PyDict>>,
         fetch_size: usize,
+        options: Option<Bound<'_, PyDict>>,
     ) -> PyResult<PyNativeResultStream> {
         ensure_same_process(self.creator_pid, "NativeTransaction")?;
         if fetch_size == 0 {
@@ -4853,31 +5167,56 @@ impl PyNativeTransaction {
         }
         self.ensure_active()?;
         let params_map = py_dict_to_params(params)?;
+        let mut exec_opts = execute_options_from_kwargs(options)?;
+        let stream_cancel = exec_opts
+            .cancel
+            .clone()
+            .unwrap_or_else(voyager_drivers::CancelHandle::new);
+        exec_opts.cancel = Some(stream_cancel.clone());
+        *self.active_cancel.lock() = Some(stream_cancel.clone());
         let options = voyager_drivers::StreamOptions::new(fetch_size);
-        let mut tx = self.take()?;
+        let mut tx = match self.take() {
+            Ok(tx) => tx,
+            Err(e) => {
+                *self.active_cancel.lock() = None;
+                return Err(e);
+            }
+        };
         let (tx, result) = py.detach(|| {
-            let result = get_tokio_runtime()
-                .block_on(async { tx.open_stream_cursor(&query, &params_map, &options).await });
+            let result = get_tokio_runtime().block_on(async {
+                tx.open_stream_cursor_with_options(&query, &params_map, &options, &exec_opts)
+                    .await
+            });
             (tx, result)
         });
         self.sync_state_from_handle(&tx);
         self.put(tx);
-        let cursor = result.map_err(net_err_to_py)?;
+        let (cursor, warnings) = match result {
+            Ok(pair) => pair,
+            Err(e) => {
+                *self.active_cancel.lock() = None;
+                return Err(net_err_to_py(e));
+            }
+        };
+        emit_driver_warnings(py, &warnings)?;
         Ok(PyNativeResultStream::from_transaction(
             self.inner.clone(),
             self.state.clone(),
             cursor,
+            stream_cancel,
+            Some(self.active_cancel.clone()),
         ))
     }
 
     /// Asynchronously opens a pull-based result stream inside this transaction.
-    #[pyo3(signature = (query, params=None, fetch_size=4_000))]
+    #[pyo3(signature = (query, params=None, fetch_size=4_000, **options))]
     fn stream<'py>(
         &self,
         py: Python<'py>,
         query: String,
         params: Option<Bound<'py, PyDict>>,
         fetch_size: usize,
+        options: Option<Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         ensure_same_process(self.creator_pid, "NativeTransaction")?;
         if fetch_size == 0 {
@@ -4885,25 +5224,51 @@ impl PyNativeTransaction {
         }
         self.ensure_active()?;
         let params_map = py_dict_to_params(params)?;
+        let mut exec_opts = execute_options_from_kwargs(options)?;
+        let stream_cancel = exec_opts
+            .cancel
+            .clone()
+            .unwrap_or_else(voyager_drivers::CancelHandle::new);
+        exec_opts.cancel = Some(stream_cancel.clone());
+        *self.active_cancel.lock() = Some(stream_cancel.clone());
         let options = voyager_drivers::StreamOptions::new(fetch_size);
         let inner = self.inner.clone();
         let state = self.state.clone();
+        let active_cancel = self.active_cancel.clone();
         tokio_future_into_py(py, async move {
             let mut guard = TxFutureGuard::new(inner.clone(), state.clone());
             let mut tx = match inner.lock().take() {
                 Some(tx) => tx,
                 None => {
+                    *active_cancel.lock() = None;
                     guard.disarm();
                     return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
-            let result = tx.open_stream_cursor(&query, &params_map, &options).await;
+            let result = tx
+                .open_stream_cursor_with_options(&query, &params_map, &options, &exec_opts)
+                .await;
             let tx_state = tx.state();
             *inner.lock() = Some(tx);
             state.store(native_transaction_state_code(tx_state), Ordering::Release);
             guard.disarm();
-            let cursor = result.map_err(net_err_to_py)?;
-            Ok(PyNativeResultStream::from_transaction(inner, state, cursor))
+            let (cursor, warnings) = match result {
+                Ok(pair) => pair,
+                Err(e) => {
+                    *active_cancel.lock() = None;
+                    return Err(net_err_to_py(e));
+                }
+            };
+            if !warnings.is_empty() {
+                Python::attach(|py| emit_driver_warnings(py, &warnings))?;
+            }
+            Ok(PyNativeResultStream::from_transaction(
+                inner,
+                state,
+                cursor,
+                stream_cancel,
+                Some(active_cancel),
+            ))
         })
     }
 
@@ -4916,6 +5281,9 @@ impl PyNativeTransaction {
             let result = get_tokio_runtime().block_on(async { tx.commit().await });
             (tx, result)
         });
+        if let Some(bm) = tx.last_bookmark() {
+            *self.last_bookmark.lock() = Some(bm.to_string());
+        }
         match result {
             Ok(_) => {
                 self.state.store(TX_STATE_COMMITTED, Ordering::Release);
@@ -4935,6 +5303,7 @@ impl PyNativeTransaction {
         self.ensure_active()?;
         let inner = self.inner.clone();
         let state = self.state.clone();
+        let last_bookmark = self.last_bookmark.clone();
         tokio_future_into_py(py, async move {
             let mut guard = TxFutureGuard::new(inner.clone(), state.clone());
             let mut tx = match inner.lock().take() {
@@ -4944,7 +5313,11 @@ impl PyNativeTransaction {
                     return Err(make_native_transaction_err("Transaction is not active"));
                 }
             };
-            match tx.commit().await {
+            let commit_res = tx.commit().await;
+            if let Some(bm) = tx.last_bookmark() {
+                *last_bookmark.lock() = Some(bm.to_string());
+            }
+            match commit_res {
                 Ok(_) => {
                     state.store(TX_STATE_COMMITTED, Ordering::Release);
                     guard.disarm();
@@ -5152,6 +5525,8 @@ enum NativeStreamOwner {
         tx_inner: Arc<parking_lot::Mutex<Option<NativeTransactionHandle>>>,
         tx_state: Arc<AtomicU8>,
         cursor: voyager_drivers::StreamCursor,
+        cancel_handle: voyager_drivers::CancelHandle,
+        tx_active_cancel: Option<Arc<parking_lot::Mutex<Option<voyager_drivers::CancelHandle>>>>,
     },
 }
 
@@ -5162,24 +5537,40 @@ impl NativeStreamOwner {
             Self::Transaction { cursor, .. } => cursor.summary(),
         }
     }
+
+    fn clear_tx_active_cancel(&self) {
+        if let Self::Transaction {
+            tx_active_cancel: Some(slot),
+            ..
+        } = self
+        {
+            *slot.lock() = None;
+        }
+    }
 }
 
 impl Drop for NativeStreamOwner {
     fn drop(&mut self) {
+        self.clear_tx_active_cancel();
         if let Self::Transaction {
             tx_inner,
             tx_state,
             cursor,
+            cancel_handle,
+            ..
         } = self
-            && let Some(tx) = tx_inner.lock().as_mut()
-            && tx.has_open_stream()
         {
-            if !cursor.is_wire_clean() {
-                tx.abort_stream_on_drop();
-            } else {
-                tx.clear_clean_stream(cursor);
+            cancel_handle.cancel();
+            if let Some(tx) = tx_inner.lock().as_mut()
+                && tx.has_open_stream()
+            {
+                if !cursor.is_wire_clean() {
+                    tx.abort_stream_on_drop();
+                } else {
+                    tx.clear_clean_stream(cursor);
+                }
+                tx_state.store(native_transaction_state_code(tx.state()), Ordering::Release);
             }
-            tx_state.store(native_transaction_state_code(tx.state()), Ordering::Release);
         }
     }
 }
@@ -5275,12 +5666,16 @@ async fn pull_next_chunk_async(
             tx_inner,
             tx_state,
             cursor,
+            cancel_handle,
+            ..
         } => {
             let taken_tx = tx_inner.lock().take();
             match taken_tx {
                 Some(mut tx) => {
                     let mut tx_guard = TxFutureGuard::new(tx_inner.clone(), tx_state.clone());
-                    let res = tx.next_stream_chunk(cursor).await;
+                    let res = tx
+                        .next_stream_chunk_with_cancel(cursor, Some(cancel_handle))
+                        .await;
                     let new_tx_state = tx.state();
                     *tx_inner.lock() = Some(tx);
                     tx_state.store(
@@ -5315,6 +5710,7 @@ async fn pull_next_chunk_async(
             Ok(Some(chunk))
         }
         Ok(None) => {
+            owner.clear_tx_active_cancel();
             state.store(STREAM_STATE_EXHAUSTED, Ordering::Release);
             drop(owner);
             Ok(None)
@@ -5323,9 +5719,11 @@ async fn pull_next_chunk_async(
             if keep_owner_on_busy {
                 *inner.lock() = Some(owner);
             } else if state.load(Ordering::Acquire) == STREAM_STATE_ACTIVE {
+                owner.clear_tx_active_cancel();
                 state.store(STREAM_STATE_FAILED, Ordering::Release);
                 drop(owner);
             } else {
+                owner.clear_tx_active_cancel();
                 drop(owner);
             }
             Err(err)
@@ -5353,12 +5751,16 @@ async fn close_stream_async(
             tx_inner,
             tx_state,
             cursor,
+            cancel_handle,
+            ..
         } => {
             let taken_tx = tx_inner.lock().take();
             match taken_tx {
                 Some(mut tx) => {
                     let mut tx_guard = TxFutureGuard::new(tx_inner.clone(), tx_state.clone());
-                    let res = tx.close_stream_cursor(cursor).await;
+                    let res = tx
+                        .close_stream_cursor_with_cancel(cursor, Some(cancel_handle))
+                        .await;
                     let new_tx_state = tx.state();
                     *tx_inner.lock() = Some(tx);
                     tx_state.store(
@@ -5550,6 +5952,7 @@ pub struct PyNativeResultStream {
     summary: Arc<parking_lot::Mutex<voyager_drivers::QuerySummary>>,
     consumed: Arc<AtomicBool>,
     locked_arrow_schema: Arc<parking_lot::Mutex<Option<Arc<arrow_schema::Schema>>>>,
+    cancel_handle: voyager_drivers::CancelHandle,
     creator_pid: u32,
 }
 
@@ -5562,6 +5965,7 @@ impl PyNativeResultStream {
             Arc::from(stream.column_hints());
         let is_server_streaming = stream.is_server_streaming();
         let summary = stream.summary().clone();
+        let cancel_handle = stream.cancel_handle();
         Self {
             inner: Arc::new(parking_lot::Mutex::new(Some(
                 NativeStreamOwner::Standalone(stream),
@@ -5573,6 +5977,7 @@ impl PyNativeResultStream {
             summary: Arc::new(parking_lot::Mutex::new(summary)),
             consumed: Arc::new(AtomicBool::new(false)),
             locked_arrow_schema: Arc::new(parking_lot::Mutex::new(None)),
+            cancel_handle,
             creator_pid: std::process::id(),
         }
     }
@@ -5581,6 +5986,8 @@ impl PyNativeResultStream {
         tx_inner: Arc<parking_lot::Mutex<Option<NativeTransactionHandle>>>,
         tx_state: Arc<AtomicU8>,
         cursor: voyager_drivers::StreamCursor,
+        cancel_handle: voyager_drivers::CancelHandle,
+        tx_active_cancel: Option<Arc<parking_lot::Mutex<Option<voyager_drivers::CancelHandle>>>>,
     ) -> Self {
         let columns = cursor.columns().clone();
         let column_hints = cursor.column_hints().clone();
@@ -5592,6 +5999,8 @@ impl PyNativeResultStream {
                     tx_inner,
                     tx_state,
                     cursor,
+                    cancel_handle: cancel_handle.clone(),
+                    tx_active_cancel,
                 },
             ))),
             state: Arc::new(AtomicU8::new(STREAM_STATE_ACTIVE)),
@@ -5601,6 +6010,7 @@ impl PyNativeResultStream {
             summary: Arc::new(parking_lot::Mutex::new(summary)),
             consumed: Arc::new(AtomicBool::new(false)),
             locked_arrow_schema: Arc::new(parking_lot::Mutex::new(None)),
+            cancel_handle,
             creator_pid: std::process::id(),
         }
     }
@@ -5645,6 +6055,25 @@ impl PyNativeResultStream {
     #[getter]
     fn is_consumed(&self) -> bool {
         self.consumed.load(Ordering::SeqCst)
+    }
+
+    /// Cooperative `CancelHandle` bound to this stream.
+    #[getter]
+    fn cancel_handle(&self) -> PyCancelHandle {
+        PyCancelHandle {
+            inner: self.cancel_handle.clone(),
+        }
+    }
+
+    /// Signals cancellation for any active or pending pull on this stream.
+    fn cancel(&self) -> bool {
+        self.cancel_handle.cancel()
+    }
+
+    /// Returns `true` if cancellation has been triggered on this stream.
+    #[getter]
+    fn is_cancelled(&self) -> bool {
+        self.cancel_handle.is_cancelled()
     }
 
     /// Number of graph nodes created by the query.
@@ -8349,6 +8778,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyArrowStream>()?;
     m.add_class::<PyNativeQueryResult>()?;
     m.add_class::<PyNativeResultStream>()?;
+    m.add_class::<PyCancelHandle>()?;
     m.add_class::<PyNativeClient>()?;
     m.add_class::<PyNativeTransaction>()?;
     m.add_class::<PyNativeCircuitRouter>()?;
@@ -8451,6 +8881,7 @@ mod tests {
             columns: vec!["n".to_string(), "age".to_string()],
             summary: voyager_drivers::QuerySummary::empty(),
             age_columns: vec![false, true],
+            last_bookmark: None,
         };
         assert!(result.has_age_columns());
     }
@@ -8463,6 +8894,7 @@ mod tests {
             columns: vec!["n".to_string()],
             summary: voyager_drivers::QuerySummary::empty(),
             age_columns: Vec::new(),
+            last_bookmark: None,
         };
         assert!(!result.has_age_columns());
     }

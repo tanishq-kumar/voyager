@@ -13,10 +13,11 @@ import asyncio
 import inspect
 import threading
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from typing import TYPE_CHECKING, Any
 
 from voyager_ogm.bridge import BulkExecutionResult
+from voyager_ogm.bridges.base import call_with_supported_options, validate_call_options
 from voyager_ogm.errors import (
     _mark_coroutine_function,
     _transaction_error,
@@ -27,6 +28,7 @@ from voyager_ogm.stream import (
     DEFAULT_STREAM_FETCH_SIZE,
     AsyncResultStream,
     ResultStream,
+    _bridge_engine_name,
     _validate_stream_format,
 )
 from voyager_ogm.unit_of_work import UnitOfWork
@@ -37,6 +39,50 @@ if TYPE_CHECKING:
 __all__ = ["AsyncSavepointContext", "AsyncTransaction", "Transaction", "TransactionSavepoint"]
 
 _ABORTED_MESSAGE = "transaction is aborted; roll back before executing more statements"
+
+
+def _resolve_begin_options(
+    session: Any,
+    database: str | None,
+    timeout: float | None,
+    tx_metadata: Any,
+    bookmarks: Any,
+) -> tuple[str | None, float | None, dict[str, Any] | None, tuple[str, ...] | None]:
+    """Resolves transaction begin options against session-level defaults."""
+    resolver = getattr(session, "_resolve_call_options", None)
+    if callable(resolver):
+        return resolver(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+    return validate_call_options(
+        database=database,
+        timeout=timeout,
+        tx_metadata=tx_metadata,
+        bookmarks=bookmarks,
+    )
+
+
+def _non_none_option_kwargs(
+    *,
+    database: str | None = None,
+    timeout: float | None = None,
+    tx_metadata: dict[str, Any] | None = None,
+    bookmarks: Sequence[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Builds keyword args containing only non-None execution options."""
+    opts: dict[str, Any] = {}
+    if database is not None:
+        opts["database"] = database
+    if timeout is not None:
+        opts["timeout"] = timeout
+    if tx_metadata is not None:
+        opts["tx_metadata"] = dict(tx_metadata)
+    if bookmarks is not None:
+        opts["bookmarks"] = list(bookmarks)
+    return opts
 
 
 def _select_route(session: Any) -> str:
@@ -142,11 +188,23 @@ class Transaction:
         backend: Backend selected at begin ('native' or 'bridge').
     """
 
-    def __init__(self, session: Any) -> None:
+    def __init__(
+        self,
+        session: Any,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Any = None,
+        bookmarks: Any = None,
+    ) -> None:
         """Begins a database transaction on the session's selected backend.
 
         Args:
             session: Session that will own and route statements through this transaction.
+            database: Optional target database override for this transaction.
+            timeout: Optional timeout in seconds for the transaction / its queries.
+            tx_metadata: Optional metadata dictionary attached to the transaction.
+            bookmarks: Optional causal bookmarks waited upon before starting.
         """
         self._session = session
         self._driver_tx: Any = None
@@ -155,6 +213,12 @@ class Transaction:
         self._begun = False
         self._released = False
         self._lock = threading.Lock()
+        self._database = database
+        self._timeout = timeout
+        self._tx_metadata = tx_metadata
+        self._bookmarks = bookmarks
+        self._effective_timeout: float | None = None
+        self._last_bookmark: str | None = None
         self.begin()
 
     def begin(self) -> Transaction:
@@ -176,6 +240,17 @@ class Transaction:
                     backend=self._route,
                 )
             _check_no_active_transaction(self._session)
+            db, to, meta, bms = _resolve_begin_options(
+                self._session,
+                self._database,
+                self._timeout,
+                self._tx_metadata,
+                self._bookmarks,
+            )
+            self._effective_timeout = to
+            opt_kwargs = _non_none_option_kwargs(
+                database=db, timeout=to, tx_metadata=meta, bookmarks=bms
+            )
             route = _select_route(self._session)
             bridge = getattr(self._session, "_bridge", None)
             is_single_bridge = (
@@ -187,11 +262,12 @@ class Transaction:
                 begin = getattr(self._session._native_client, "begin_transaction_sync", None)
                 if not callable(begin):
                     raise _begin_error(self._session, route, bridge)
-                self._driver_tx = begin()
+                self._driver_tx = begin(**opt_kwargs) if opt_kwargs else begin()
             else:
                 begin = getattr(bridge, "begin_transaction", None)
                 if not callable(begin):
                     raise _begin_error(self._session, route, bridge)
+                engine = _bridge_engine_name(bridge)
                 if is_single_bridge:
                     with self._session._bridge_tx_lock:
                         owner = self._session._bridge_tx_owner
@@ -200,10 +276,24 @@ class Transaction:
                                 "Session bridge connection is currently held by an active transaction in another thread or task",
                                 backend="bridge",
                             )
-                        self._driver_tx = begin()
+                        self._driver_tx = call_with_supported_options(
+                            begin,
+                            engine=engine,
+                            database=db,
+                            timeout=to,
+                            tx_metadata=meta,
+                            bookmarks=bms,
+                        )
                         self._session._bridge_tx_owner = self
                 else:
-                    self._driver_tx = begin()
+                    self._driver_tx = call_with_supported_options(
+                        begin,
+                        engine=engine,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                    )
 
             self._route = route
             if getattr(self._session, "identity_map_enabled", False):
@@ -247,40 +337,126 @@ class Transaction:
         if self.state not in ("ACTIVE", "FAILED"):
             raise _transaction_error("Transaction is not active", backend=self._route)
 
-    def execute(self, query_or_statement: Any, parameters: dict[str, Any] | None = None) -> Any:
+    @property
+    def last_bookmark(self) -> str | None:
+        """Most recent causal bookmark associated with this transaction, when available."""
+        if self._driver_tx is not None:
+            bm = getattr(self._driver_tx, "last_bookmark", None)
+            if isinstance(bm, str) and bm:
+                return bm
+        return self._last_bookmark
+
+    def cancel(self) -> bool:
+        """Requests cooperative cancellation of an in-flight operation in this transaction.
+
+        Returns:
+            ``True`` if cancellation was signaled, ``False`` if the transaction is
+            already completed or the underlying driver transaction has no cancel hook.
+        """
+        if self._released or self._driver_tx is None:
+            return False
+        cancel_fn = getattr(self._driver_tx, "cancel", None)
+        if callable(cancel_fn):
+            return bool(cancel_fn())
+        return False
+
+    def execute(
+        self,
+        query_or_statement: Any,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Any = None,
+        bookmarks: Any = None,
+    ) -> Any:
         """Executes a query through this transaction.
 
         Args:
             query_or_statement: Query, CompiledQuery, or raw statement string.
             parameters: Query parameters for a raw statement.
+            database: Optional database override (rejected inside active transactions).
+            timeout: Optional per-statement timeout in seconds.
+            tx_metadata: Optional metadata override.
+            bookmarks: Optional bookmarks override.
 
         Returns:
             The session execution result.
         """
         self._ensure_can_execute()
+        db, to, meta, bms = validate_call_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
+        effective_timeout = to if to is not None else self._effective_timeout
         direct = getattr(self._session, "_execute_on_transaction_sync", None)
         if callable(direct):
-            return direct(self, query_or_statement, parameters)
+            return direct(
+                self,
+                query_or_statement,
+                parameters,
+                database=db,
+                timeout=effective_timeout,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
         return self._session.execute(query_or_statement, parameters)
 
     def execute_to_polars(
-        self, query_or_statement: Any, parameters: dict[str, Any] | None = None
+        self,
+        query_or_statement: Any,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Any = None,
+        bookmarks: Any = None,
     ) -> Any:
         """Executes a query through this transaction and returns a Polars DataFrame."""
         self._ensure_can_execute()
+        db, to, meta, bms = validate_call_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
+        effective_timeout = to if to is not None else self._effective_timeout
         direct = getattr(self._session, "_execute_to_polars_on_transaction_sync", None)
         if callable(direct):
-            return direct(self, query_or_statement, parameters)
+            return direct(
+                self,
+                query_or_statement,
+                parameters,
+                database=db,
+                timeout=effective_timeout,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
         return self._session.execute_to_polars(query_or_statement, parameters)
 
     def execute_to_arrow(
-        self, query_or_statement: Any, parameters: dict[str, Any] | None = None
+        self,
+        query_or_statement: Any,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Any = None,
+        bookmarks: Any = None,
     ) -> Any:
         """Executes a query through this transaction and returns an Arrow Table."""
         self._ensure_can_execute()
+        db, to, meta, bms = validate_call_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
+        effective_timeout = to if to is not None else self._effective_timeout
         direct = getattr(self._session, "_execute_to_arrow_on_transaction_sync", None)
         if callable(direct):
-            return direct(self, query_or_statement, parameters)
+            return direct(
+                self,
+                query_or_statement,
+                parameters,
+                database=db,
+                timeout=effective_timeout,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
         return self._session.execute_to_arrow(query_or_statement, parameters)
 
     def stream(
@@ -290,6 +466,10 @@ class Transaction:
         *,
         fetch_size: int = DEFAULT_STREAM_FETCH_SIZE,
         as_format: str = "dicts",
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Any = None,
+        bookmarks: Any = None,
     ) -> ResultStream:
         """Opens a pull-based stream on this transaction's connection.
 
@@ -300,8 +480,12 @@ class Transaction:
         Args:
             query_or_statement: Query, CompiledQuery, or raw statement string.
             parameters: Query parameters for a raw statement.
-            fetch_size: Maximum rows per batch (default 1,000).
+            fetch_size: Maximum rows per batch (default 4,000).
             as_format: Batch format: ``"dicts"``, ``"arrow"``, or ``"polars"``.
+            database: Optional database override.
+            timeout: Optional per-chunk / query timeout in seconds.
+            tx_metadata: Optional metadata override.
+            bookmarks: Optional bookmarks override.
 
         Returns:
             A :class:`~voyager_ogm.stream.ResultStream` of batches.
@@ -310,8 +494,21 @@ class Transaction:
             raise ValueError("fetch_size must be at least 1")
         _validate_stream_format(as_format)
         self._ensure_can_execute()
+        db, to, meta, bms = validate_call_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
+        effective_timeout = to if to is not None else self._effective_timeout
         stmt, params, _ = self._session._prepare_statement(query_or_statement, parameters)
-        return self._stream_prepared(stmt, params, fetch_size=fetch_size, as_format=as_format)
+        return self._stream_prepared(
+            stmt,
+            params,
+            fetch_size=fetch_size,
+            as_format=as_format,
+            database=db,
+            timeout=effective_timeout,
+            tx_metadata=meta,
+            bookmarks=bms,
+        )
 
     def _stream_prepared(
         self,
@@ -320,11 +517,25 @@ class Transaction:
         *,
         fetch_size: int,
         as_format: str,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
     ) -> ResultStream:
         """Opens a stream for an already-prepared statement and parameters."""
         self._ensure_can_execute()
+        opt_kwargs = _non_none_option_kwargs(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
         if self.backend == "native":
-            source = self._driver_tx.stream_sync(statement, parameters, fetch_size)
+            source = (
+                self._driver_tx.stream_sync(statement, parameters, fetch_size, **opt_kwargs)
+                if opt_kwargs
+                else self._driver_tx.stream_sync(statement, parameters, fetch_size)
+            )
         else:
             stream = getattr(self._driver_tx, "stream", None)
             if not callable(stream):
@@ -332,7 +543,18 @@ class Transaction:
                     f"{type(self._driver_tx).__name__} does not support streaming; "
                     "use a native backend, DuckDB, PostgreSQL/AGE, or Neo4j/Memgraph"
                 )
-            source = stream(statement, parameters, fetch_size)
+            source = call_with_supported_options(
+                stream,
+                statement,
+                parameters,
+                fetch_size,
+                engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+                in_transaction=True,
+            )
         stream_obj = ResultStream(
             source,
             statement=statement,
@@ -352,48 +574,144 @@ class Transaction:
             track(stream_obj)
         return stream_obj
 
-    def _execute_sync(self, statement: str, parameters: dict[str, Any] | None) -> Any:
+    def _execute_sync(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
+    ) -> Any:
         """Executes a statement through the selected backend transaction."""
         with self._lock:
             self._ensure_can_execute()
+            opt_kwargs = _non_none_option_kwargs(
+                database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+            )
             if self.backend == "native":
-                return self._driver_tx.execute_sync(statement, parameters)
-            return self._driver_tx.execute(statement, parameters)
+                return (
+                    self._driver_tx.execute_sync(statement, parameters, **opt_kwargs)
+                    if opt_kwargs
+                    else self._driver_tx.execute_sync(statement, parameters)
+                )
+            return call_with_supported_options(
+                self._driver_tx.execute,
+                statement,
+                parameters,
+                engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+                in_transaction=True,
+            )
 
-    def _execute_to_polars_sync(self, statement: str, parameters: dict[str, Any] | None) -> Any:
+    def _execute_to_polars_sync(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
+    ) -> Any:
         """Executes a statement and returns a Polars DataFrame."""
         with self._lock:
             self._ensure_can_execute()
+            opt_kwargs = _non_none_option_kwargs(
+                database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+            )
             if self.backend == "native":
                 from voyager_ogm.session import _stream_to_polars
 
                 arrow_execute = getattr(self._driver_tx, "execute_arrow_sync", None)
                 if callable(arrow_execute):
-                    result = arrow_execute(statement, parameters)
+                    result = (
+                        arrow_execute(statement, parameters, **opt_kwargs)
+                        if opt_kwargs
+                        else arrow_execute(statement, parameters)
+                    )
                 else:
-                    result = self._driver_tx.execute_sync(statement, parameters)
+                    result = (
+                        self._driver_tx.execute_sync(statement, parameters, **opt_kwargs)
+                        if opt_kwargs
+                        else self._driver_tx.execute_sync(statement, parameters)
+                    )
                 return _stream_to_polars(result.stream)
-            return self._driver_tx.execute_to_polars(statement, parameters)
+            return call_with_supported_options(
+                self._driver_tx.execute_to_polars,
+                statement,
+                parameters,
+                engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+                in_transaction=True,
+            )
 
-    def _execute_to_arrow_sync(self, statement: str, parameters: dict[str, Any] | None) -> Any:
+    def _execute_to_arrow_sync(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
+    ) -> Any:
         """Executes a statement and returns an Arrow Table."""
         with self._lock:
             self._ensure_can_execute()
+            opt_kwargs = _non_none_option_kwargs(
+                database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+            )
             if self.backend == "native":
                 from voyager_ogm.session import _stream_to_arrow
 
                 arrow_execute = getattr(self._driver_tx, "execute_arrow_sync", None)
                 if callable(arrow_execute):
-                    result = arrow_execute(statement, parameters)
+                    result = (
+                        arrow_execute(statement, parameters, **opt_kwargs)
+                        if opt_kwargs
+                        else arrow_execute(statement, parameters)
+                    )
                 else:
-                    result = self._driver_tx.execute_sync(statement, parameters)
+                    result = (
+                        self._driver_tx.execute_sync(statement, parameters, **opt_kwargs)
+                        if opt_kwargs
+                        else self._driver_tx.execute_sync(statement, parameters)
+                    )
                 return _stream_to_arrow(result.stream)
             arrow_execute = getattr(self._driver_tx, "execute_to_arrow", None)
             if callable(arrow_execute):
-                return arrow_execute(statement, parameters)
+                return call_with_supported_options(
+                    arrow_execute,
+                    statement,
+                    parameters,
+                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                    in_transaction=True,
+                )
             from voyager_ogm._arrow_builder import records_to_arrow
 
-            result = self._driver_tx.execute(statement, parameters)
+            result = call_with_supported_options(
+                self._driver_tx.execute,
+                statement,
+                parameters,
+                engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+                in_transaction=True,
+            )
             return records_to_arrow(
                 result,
                 columns=getattr(result, "columns", None),
@@ -424,6 +742,10 @@ class Transaction:
 
     def _release(self) -> None:
         """Clears the session's active-transaction pointer."""
+        if self._driver_tx is not None:
+            bm = getattr(self._driver_tx, "last_bookmark", None)
+            if isinstance(bm, str) and bm:
+                self._last_bookmark = bm
         self._released = True
         if getattr(self._session, "_active_transaction", None) is self:
             self._session._active_transaction = None
@@ -601,11 +923,23 @@ class AsyncTransaction:
     execution path issued while active is routed through it.
     """
 
-    def __init__(self, session: Any) -> None:
+    def __init__(
+        self,
+        session: Any,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Any = None,
+        bookmarks: Any = None,
+    ) -> None:
         """Creates a pending async transaction for the session.
 
         Args:
             session: AsyncSession that will own and route statements.
+            database: Optional target database override for this transaction.
+            timeout: Optional timeout in seconds for the transaction / its queries.
+            tx_metadata: Optional metadata dictionary attached to the transaction.
+            bookmarks: Optional causal bookmarks waited upon before starting.
         """
         _check_no_active_transaction(session)
         try:
@@ -626,6 +960,12 @@ class AsyncTransaction:
         self._begun = False
         self._released = False
         self._lock = asyncio.Lock()
+        self._database = database
+        self._timeout = timeout
+        self._tx_metadata = tx_metadata
+        self._bookmarks = bookmarks
+        self._effective_timeout: float | None = None
+        self._last_bookmark: str | None = None
 
     async def begin(self) -> AsyncTransaction:
         """Begins the database transaction.
@@ -659,6 +999,17 @@ class AsyncTransaction:
                 )
             route = _select_route(self._session)
             bridge = getattr(self._session, "_bridge", None)
+            db, to, meta, bms = _resolve_begin_options(
+                self._session,
+                self._database,
+                self._timeout,
+                self._tx_metadata,
+                self._bookmarks,
+            )
+            self._effective_timeout = to
+            opt_kwargs = _non_none_option_kwargs(
+                database=db, timeout=to, tx_metadata=meta, bookmarks=bms
+            )
             if route == "native":
                 begin = getattr(self._session._native_client, "begin_transaction", None)
                 if not callable(begin):
@@ -668,6 +1019,7 @@ class AsyncTransaction:
                 if not callable(begin):
                     raise _begin_error(self._session, route, bridge)
 
+            engine = _bridge_engine_name(bridge) if route != "native" else "native"
             is_single_bridge = (
                 route == "bridge"
                 and callable(getattr(self._session, "_is_single_connection_bridge", None))
@@ -683,14 +1035,31 @@ class AsyncTransaction:
                         )
                     self._session._bridge_tx_owner = self
                 try:
-                    self._driver_tx = await begin()
+                    self._driver_tx = await call_with_supported_options(
+                        begin,
+                        engine=engine,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                    )
                 except BaseException:
                     with self._session._bridge_tx_lock:
                         if self._session._bridge_tx_owner is self:
                             self._session._bridge_tx_owner = None
                     raise
             else:
-                self._driver_tx = await begin()
+                if route == "native":
+                    self._driver_tx = await (begin(**opt_kwargs) if opt_kwargs else begin())
+                else:
+                    self._driver_tx = await call_with_supported_options(
+                        begin,
+                        engine=engine,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                    )
 
             self._route = route
             if getattr(self._session, "identity_map_enabled", False):
@@ -737,19 +1106,68 @@ class AsyncTransaction:
         if self.state not in ("ACTIVE", "FAILED"):
             raise _transaction_error("Transaction is not active", backend=self._route)
 
+    @property
+    def last_bookmark(self) -> str | None:
+        """Most recent causal bookmark associated with this transaction, when available."""
+        if self._driver_tx is not None:
+            bm = getattr(self._driver_tx, "last_bookmark", None)
+            if isinstance(bm, str) and bm:
+                return bm
+        return self._last_bookmark
+
+    def cancel(self) -> bool:
+        """Requests cooperative cancellation of an in-flight operation in this transaction.
+
+        Returns:
+            ``True`` if cancellation was signaled, ``False`` if the transaction is
+            already completed or the underlying driver transaction has no cancel hook.
+        """
+        if self._released or self._driver_tx is None:
+            return False
+        cancel_fn = getattr(self._driver_tx, "cancel", None)
+        if callable(cancel_fn):
+            return bool(cancel_fn())
+        return False
+
     async def execute(
-        self, query_or_statement: Any, parameters: dict[str, Any] | None = None
+        self,
+        query_or_statement: Any,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Any = None,
+        bookmarks: Any = None,
     ) -> Any:
         """Executes a query through this transaction."""
         self._ensure_can_execute()
+        db, to, meta, bms = validate_call_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
+        effective_timeout = to if to is not None else self._effective_timeout
         direct = getattr(self._session, "_execute_on_transaction", None)
         if callable(direct):
-            return await direct(self, query_or_statement, parameters)
+            return await direct(
+                self,
+                query_or_statement,
+                parameters,
+                database=db,
+                timeout=effective_timeout,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
         return await self._session.execute(query_or_statement, parameters)
 
     @_mark_coroutine_function
     def execute_to_polars(
-        self, query_or_statement: Any, parameters: dict[str, Any] | None = None
+        self,
+        query_or_statement: Any,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Any = None,
+        bookmarks: Any = None,
     ) -> Coroutine[Any, Any, Any]:
         """Executes a query through this transaction and returns a Polars DataFrame."""
         caller = capture_caller_location()
@@ -757,21 +1175,52 @@ class AsyncTransaction:
         async def _run() -> Any:
             with with_caller_location(caller):
                 self._ensure_can_execute()
+                db, to, meta, bms = validate_call_options(
+                    database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+                )
+                effective_timeout = to if to is not None else self._effective_timeout
                 direct = getattr(self._session, "_execute_to_polars_on_transaction", None)
                 if callable(direct):
-                    return await direct(self, query_or_statement, parameters)
+                    return await direct(
+                        self,
+                        query_or_statement,
+                        parameters,
+                        database=db,
+                        timeout=effective_timeout,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                    )
                 return await self._session.execute_to_polars(query_or_statement, parameters)
 
         return _run()
 
     async def execute_to_arrow(
-        self, query_or_statement: Any, parameters: dict[str, Any] | None = None
+        self,
+        query_or_statement: Any,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Any = None,
+        bookmarks: Any = None,
     ) -> Any:
         """Executes a query through this transaction and returns an Arrow Table."""
         self._ensure_can_execute()
+        db, to, meta, bms = validate_call_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
+        effective_timeout = to if to is not None else self._effective_timeout
         direct = getattr(self._session, "_execute_to_arrow_on_transaction", None)
         if callable(direct):
-            return await direct(self, query_or_statement, parameters)
+            return await direct(
+                self,
+                query_or_statement,
+                parameters,
+                database=db,
+                timeout=effective_timeout,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
         return await self._session.execute_to_arrow(query_or_statement, parameters)
 
     def stream(
@@ -781,14 +1230,22 @@ class AsyncTransaction:
         *,
         fetch_size: int = DEFAULT_STREAM_FETCH_SIZE,
         as_format: str = "dicts",
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Any = None,
+        bookmarks: Any = None,
     ) -> AsyncResultStream:
         """Opens a lazy pull-based stream on this async transaction's connection.
 
         Args:
             query_or_statement: Query, CompiledQuery, or raw statement string.
             parameters: Query parameters for a raw statement.
-            fetch_size: Maximum rows per batch (default 1,000).
+            fetch_size: Maximum rows per batch (default 4,000).
             as_format: Batch format: ``"dicts"``, ``"arrow"``, or ``"polars"``.
+            database: Optional database override.
+            timeout: Optional per-chunk / query timeout in seconds.
+            tx_metadata: Optional metadata override.
+            bookmarks: Optional bookmarks override.
 
         Returns:
             A lazy :class:`~voyager_ogm.stream.AsyncResultStream` of batches.
@@ -797,8 +1254,21 @@ class AsyncTransaction:
             raise ValueError("fetch_size must be at least 1")
         _validate_stream_format(as_format)
         self._ensure_can_execute()
+        db, to, meta, bms = validate_call_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
+        effective_timeout = to if to is not None else self._effective_timeout
         stmt, params, _ = self._session._prepare_statement(query_or_statement, parameters)
-        return self._stream_prepared(stmt, params, fetch_size=fetch_size, as_format=as_format)
+        return self._stream_prepared(
+            stmt,
+            params,
+            fetch_size=fetch_size,
+            as_format=as_format,
+            database=db,
+            timeout=effective_timeout,
+            tx_metadata=meta,
+            bookmarks=bms,
+        )
 
     def _stream_prepared(
         self,
@@ -807,21 +1277,46 @@ class AsyncTransaction:
         *,
         fetch_size: int,
         as_format: str,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
     ) -> AsyncResultStream:
         """Builds a lazy stream for an already-prepared statement and parameters."""
         self._ensure_can_execute()
+        opt_kwargs = _non_none_option_kwargs(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
 
         async def opener() -> Any:
             self._ensure_can_execute()
             if self.backend == "native":
-                return await self._driver_tx.stream(statement, parameters, fetch_size)
+                return await (
+                    self._driver_tx.stream(statement, parameters, fetch_size, **opt_kwargs)
+                    if opt_kwargs
+                    else self._driver_tx.stream(statement, parameters, fetch_size)
+                )
             stream = getattr(self._driver_tx, "stream", None)
             if not callable(stream):
                 raise NotImplementedError(
                     f"{type(self._driver_tx).__name__} does not support streaming; "
                     "use a native backend, DuckDB, PostgreSQL/AGE, or Neo4j/Memgraph"
                 )
-            result = stream(statement, parameters, fetch_size)
+            result = call_with_supported_options(
+                stream,
+                statement,
+                parameters,
+                fetch_size,
+                engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+                in_transaction=True,
+            )
             if inspect.isawaitable(result):
                 return await result
             return result
@@ -845,55 +1340,159 @@ class AsyncTransaction:
             track(stream_obj)
         return stream_obj
 
-    async def _execute(self, statement: str, parameters: dict[str, Any] | None) -> Any:
+    async def _execute(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
+    ) -> Any:
         """Executes a statement through the selected backend transaction."""
         async with self._lock:
             self._ensure_can_execute()
+            opt_kwargs = _non_none_option_kwargs(
+                database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+            )
             try:
-                return await self._driver_tx.execute(statement, parameters)
+                if self.backend == "native":
+                    return await (
+                        self._driver_tx.execute(statement, parameters, **opt_kwargs)
+                        if opt_kwargs
+                        else self._driver_tx.execute(statement, parameters)
+                    )
+                res = call_with_supported_options(
+                    self._driver_tx.execute,
+                    statement,
+                    parameters,
+                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                    in_transaction=True,
+                )
+                return await res if inspect.isawaitable(res) else res
             except asyncio.CancelledError:
                 self._release()
                 raise
 
-    async def _execute_to_polars(self, statement: str, parameters: dict[str, Any] | None) -> Any:
+    async def _execute_to_polars(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
+    ) -> Any:
         """Executes a statement and returns a Polars DataFrame."""
         async with self._lock:
             self._ensure_can_execute()
+            opt_kwargs = _non_none_option_kwargs(
+                database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+            )
             try:
                 if self.backend == "native":
                     from voyager_ogm.session import _stream_to_polars
 
                     arrow_execute = getattr(self._driver_tx, "execute_arrow", None)
                     if callable(arrow_execute):
-                        result = await arrow_execute(statement, parameters)
+                        result = await (
+                            arrow_execute(statement, parameters, **opt_kwargs)
+                            if opt_kwargs
+                            else arrow_execute(statement, parameters)
+                        )
                     else:
-                        result = await self._driver_tx.execute(statement, parameters)
+                        result = await (
+                            self._driver_tx.execute(statement, parameters, **opt_kwargs)
+                            if opt_kwargs
+                            else self._driver_tx.execute(statement, parameters)
+                        )
                     return _stream_to_polars(result.stream)
-                return await self._driver_tx.execute_to_polars(statement, parameters)
+                res = call_with_supported_options(
+                    self._driver_tx.execute_to_polars,
+                    statement,
+                    parameters,
+                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                    in_transaction=True,
+                )
+                return await res if inspect.isawaitable(res) else res
             except asyncio.CancelledError:
                 self._release()
                 raise
 
-    async def _execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None) -> Any:
+    async def _execute_to_arrow(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: tuple[str, ...] | None = None,
+    ) -> Any:
         """Executes a statement and returns an Arrow Table."""
         async with self._lock:
             self._ensure_can_execute()
+            opt_kwargs = _non_none_option_kwargs(
+                database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+            )
             try:
                 if self.backend == "native":
                     from voyager_ogm.session import _stream_to_arrow
 
                     arrow_execute = getattr(self._driver_tx, "execute_arrow", None)
                     if callable(arrow_execute):
-                        result = await arrow_execute(statement, parameters)
+                        result = await (
+                            arrow_execute(statement, parameters, **opt_kwargs)
+                            if opt_kwargs
+                            else arrow_execute(statement, parameters)
+                        )
                     else:
-                        result = await self._driver_tx.execute(statement, parameters)
+                        result = await (
+                            self._driver_tx.execute(statement, parameters, **opt_kwargs)
+                            if opt_kwargs
+                            else self._driver_tx.execute(statement, parameters)
+                        )
                     return _stream_to_arrow(result.stream)
                 arrow_execute = getattr(self._driver_tx, "execute_to_arrow", None)
                 if callable(arrow_execute):
-                    return await arrow_execute(statement, parameters)
+                    res = call_with_supported_options(
+                        arrow_execute,
+                        statement,
+                        parameters,
+                        engine=_bridge_engine_name(
+                            getattr(self._session, "_bridge", self._driver_tx)
+                        ),
+                        database=database,
+                        timeout=timeout,
+                        tx_metadata=tx_metadata,
+                        bookmarks=bookmarks,
+                        in_transaction=True,
+                    )
+                    return await res if inspect.isawaitable(res) else res
                 from voyager_ogm._arrow_builder import records_to_arrow
 
-                result = await self._driver_tx.execute(statement, parameters)
+                res = call_with_supported_options(
+                    self._driver_tx.execute,
+                    statement,
+                    parameters,
+                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                    in_transaction=True,
+                )
+                result = await res if inspect.isawaitable(res) else res
                 return records_to_arrow(
                     result,
                     columns=getattr(result, "columns", None),
@@ -931,6 +1530,10 @@ class AsyncTransaction:
 
     def _release(self) -> None:
         """Clears the session's active-transaction pointer."""
+        if self._driver_tx is not None:
+            bm = getattr(self._driver_tx, "last_bookmark", None)
+            if isinstance(bm, str) and bm:
+                self._last_bookmark = bm
         self._released = True
         if getattr(self._session, "_active_transaction", None) is self:
             self._session._active_transaction = None

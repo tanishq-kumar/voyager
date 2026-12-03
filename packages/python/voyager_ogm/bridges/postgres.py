@@ -7,8 +7,10 @@ import datetime
 import importlib
 import itertools
 import re
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 import polars as pl
@@ -22,6 +24,7 @@ from voyager_ogm.bridges.base import (
     GeneratorBridgeStream,
     SyncBridgeStreamAsAsync,
     _validate_savepoint_name,
+    apply_bridge_options,
     validate_graph_name,
     validate_pagination_parameters,
 )
@@ -33,9 +36,41 @@ from voyager_ogm.codecs import (
     strip_json_markers,
     unwrap_json_marker,
 )
-from voyager_ogm.errors import _transaction_error
+from voyager_ogm.errors import _transaction_error, wrap_driver_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json, parse_pg_interval_text
+
+
+@contextmanager
+def _pg_cancel_timer(
+    conn: Any, timeout: float | None, engine: str
+) -> Generator[threading.Event | None]:
+    """Schedules `conn.cancel()` after `timeout` seconds and remaps cancellation to `TIMEOUT`."""
+    if timeout is None:
+        yield None
+        return
+    fired = threading.Event()
+    cancel_fn = getattr(conn, "cancel", None)
+
+    def _trigger() -> None:
+        fired.set()
+        if callable(cancel_fn):
+            try:
+                cancel_fn()
+            except Exception:
+                pass
+
+    timer = threading.Timer(float(timeout), _trigger)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield fired
+    except Exception as exc:
+        if fired.is_set():
+            raise wrap_driver_error(exc, code="TIMEOUT", engine=engine, backend="bridge") from exc
+        raise
+    finally:
+        timer.cancel()
 
 
 def _pg_transaction_status(conn: Any) -> str | None:
@@ -441,55 +476,111 @@ class PostgresBridge:
             return statement, ()
         return stmt, ordered_params
 
-    def _execute_cursor(self, cursor: Any, stmt: str, params: Any) -> BridgeResult:
+    def _execute_cursor(
+        self, cursor: Any, stmt: str, params: Any, *, timeout: float | None = None
+    ) -> BridgeResult:
         """Executes a formatted statement on a psycopg cursor and decodes AGE/interval columns."""
         has_adapters = _configure_pg_adapters(cursor)
-        cursor.execute(stmt, params or None)
-        if cursor.description:
-            cols = [str(d[0]) for d in cursor.description]
-            hints = pg_column_hints_from_description(
-                cursor.description, agtype_oid=self._agtype_oid, streaming=False
-            )
-            rows = cursor.fetchall()
-            decoded = [
-                self._decode_row(cursor, row, convert_timedelta=not has_adapters) for row in rows
-            ]
-            return BridgeResult(
-                [dict(zip(cols, row, strict=False)) for row in decoded],
-                columns=cols,
-                column_hints=hints,
-            )
+        with _pg_cancel_timer(self.conn, timeout, self._pg_engine_name()):
+            cursor.execute(stmt, params or None)
+            if cursor.description:
+                cols = [str(d[0]) for d in cursor.description]
+                hints = pg_column_hints_from_description(
+                    cursor.description, agtype_oid=self._agtype_oid, streaming=False
+                )
+                rows = cursor.fetchall()
+                decoded = [
+                    self._decode_row(cursor, row, convert_timedelta=not has_adapters)
+                    for row in rows
+                ]
+                return BridgeResult(
+                    [dict(zip(cols, row, strict=False)) for row in decoded],
+                    columns=cols,
+                    column_hints=hints,
+                )
         return BridgeResult([], columns=())
 
-    def _execute_cursor_arrow(self, cursor: Any, stmt: str, params: Any) -> Any:
+    def _pg_engine_name(self) -> str:
+        dialect = (getattr(self, "dialect", None) or "").lower()
+        if dialect in ("age", "apache_age", "postgres_age") or getattr(
+            self.conn, "_voyager_age_initialized", False
+        ):
+            return "age"
+        return "postgres"
+
+    def _connected_database(self) -> str | None:
+        info = getattr(self.conn, "info", None)
+        dbname = getattr(info, "dbname", None) if info is not None else None
+        return str(dbname) if isinstance(dbname, str) and dbname else None
+
+    def _validate_pg_options(
+        self,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        in_transaction: bool = False,
+    ) -> float | None:
+        _, to, _, _ = apply_bridge_options(
+            self._pg_engine_name(),
+            supported=frozenset({"timeout"}),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+            in_transaction=in_transaction,
+            fixed_database=self._connected_database(),
+        )
+        return to
+
+    def _execute_cursor_arrow(
+        self, cursor: Any, stmt: str, params: Any, *, timeout: float | None = None
+    ) -> Any:
         """Executes a formatted statement on a psycopg cursor and returns a canonical Arrow Table."""
-        return records_to_arrow(self._execute_cursor(cursor, stmt, params))
+        return records_to_arrow(self._execute_cursor(cursor, stmt, params, timeout=timeout))
 
-    def _execute_cursor_polars(self, cursor: Any, stmt: str, params: Any) -> pl.DataFrame:
+    def _execute_cursor_polars(
+        self, cursor: Any, stmt: str, params: Any, *, timeout: float | None = None
+    ) -> pl.DataFrame:
         """Executes a formatted statement on a psycopg cursor and returns a Polars DataFrame."""
-        return records_to_polars(self._execute_cursor(cursor, stmt, params))
+        return records_to_polars(self._execute_cursor(cursor, stmt, params, timeout=timeout))
 
-    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+    def execute_to_arrow(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> Any:
         """Executes query on PostgreSQL and returns a canonical Apache Arrow Table."""
+        to = self._validate_pg_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
         stmt, params = self._format_pgq_statement(statement, parameters or {})
         with self.conn.cursor() as cur:
-            return self._execute_cursor_arrow(cur, stmt, params)
+            return self._execute_cursor_arrow(cur, stmt, params, timeout=to)
 
     def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Executes query on PostgreSQL.
-
-        Args:
-            statement: Query statement.
-            parameters: Query parameters.
-
-        Returns:
-            List of record dictionaries.
-        """
+        """Executes query on PostgreSQL."""
+        to = self._validate_pg_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
         stmt, params = self._format_pgq_statement(statement, parameters or {})
         with self.conn.cursor() as cur:
-            return self._execute_cursor(cur, stmt, params)
+            return self._execute_cursor(cur, stmt, params, timeout=to)
 
     def _open_cursor_stream(
         self,
@@ -498,14 +589,17 @@ class PostgresBridge:
         parameters: dict[str, Any],
         fetch_size: int,
         on_close: Any = None,
+        timeout: float | None = None,
     ) -> GeneratorBridgeStream:
         """Opens a server-side named cursor and returns a chunk-pulling stream."""
         stmt, params = self._format_pgq_statement(statement, parameters)
         cursor = connection.cursor(name=f"voyager_cur_{next(_STREAM_CURSOR_IDS)}", scrollable=False)
         cursor.itersize = fetch_size
+        engine = self._pg_engine_name()
         try:
             has_adapters = _configure_pg_adapters(cursor)
-            cursor.execute(stmt, params or None)
+            with _pg_cancel_timer(connection, timeout, engine):
+                cursor.execute(stmt, params or None)
             columns = [str(item[0]) for item in cursor.description] if cursor.description else []
             column_hints = pg_column_hints_from_description(
                 cursor.description, agtype_oid=self._agtype_oid, streaming=True
@@ -516,7 +610,8 @@ class PostgresBridge:
 
         def _chunks() -> Any:
             while True:
-                rows = cursor.fetchmany(fetch_size)
+                with _pg_cancel_timer(connection, timeout, engine):
+                    rows = cursor.fetchmany(fetch_size)
                 if not rows:
                     return
                 decoded = [
@@ -550,43 +645,43 @@ class PostgresBridge:
         statement: str,
         parameters: dict[str, Any] | None = None,
         fetch_size: int = 1_000,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> Any:
-        """Opens a pull-based PostgreSQL/AGE result stream.
-
-        Inside an explicit transaction (or on a non-autocommit connection) the
-        stream uses a server-side named cursor and pulls ``fetch_size`` rows per
-        ``FETCH``. On an autocommit connection outside a transaction it falls
-        back to client-side chunking of the materialized result.
-
-        Args:
-            statement: Query statement.
-            parameters: Query parameters.
-            fetch_size: Maximum rows pulled per batch.
-
-        Returns:
-            A server-streaming or buffered bridge stream.
-        """
+        """Opens a pull-based PostgreSQL/AGE result stream."""
         validate_pagination_parameters(statement, parameters)
+        to = self._validate_pg_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
         fetch_size = max(1, int(fetch_size))
         if _pg_uses_server_cursor(self.conn):
-            return self._open_cursor_stream(self.conn, statement, parameters or {}, fetch_size)
-        return BufferedBridgeStream.from_records(self.execute(statement, parameters), fetch_size)
+            return self._open_cursor_stream(
+                self.conn, statement, parameters or {}, fetch_size, timeout=to
+            )
+        return BufferedBridgeStream.from_records(
+            self.execute(statement, parameters, timeout=to), fetch_size
+        )
 
     def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
-        """Executes query and streams to Polars DataFrame using zero-copy extraction.
-
-        Args:
-            statement: Query statement.
-            parameters: Query parameters.
-
-        Returns:
-            Polars DataFrame.
-        """
+        """Executes query and streams to Polars DataFrame using zero-copy extraction."""
+        to = self._validate_pg_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
         stmt, params = self._format_pgq_statement(statement, parameters or {})
         with self.conn.cursor() as cur:
-            return self._execute_cursor_polars(cur, stmt, params)
+            return self._execute_cursor_polars(cur, stmt, params, timeout=to)
 
     def execute_bulk(
         self,
@@ -642,9 +737,19 @@ class PostgresBridge:
         except Exception:
             return False
 
-    def begin_transaction(self) -> PostgresBridgeTransaction:
+    def begin_transaction(
+        self,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> PostgresBridgeTransaction:
         """Begins an explicit PostgreSQL/AGE transaction on the bridge connection."""
-        return PostgresBridgeTransaction(self)
+        to = self._validate_pg_options(
+            database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
+        )
+        return PostgresBridgeTransaction(self, default_timeout=to)
 
     def close(self) -> None:
         """Closes connection."""
@@ -655,16 +760,10 @@ class PostgresBridge:
 class PostgresBridgeTransaction:
     """Explicit PostgreSQL / Apache AGE transaction holding one connection."""
 
-    def __init__(self, bridge: PostgresBridge) -> None:
-        """Starts a transaction on the bridge's connection.
-
-        The AGE setup (`LOAD 'age'`, `SET search_path`) runs before `BEGIN`, so a
-        rollback cannot undo it.
-
-        Args:
-            bridge: Parent PostgreSQL bridge.
-        """
+    def __init__(self, bridge: PostgresBridge, *, default_timeout: float | None = None) -> None:
+        """Starts a transaction on the bridge's connection."""
         self._bridge = bridge
+        self._default_timeout = default_timeout
         conn = bridge.conn
         setup_postgres_age(conn, force=False)
 
@@ -676,7 +775,7 @@ class PostgresBridgeTransaction:
             conn.autocommit = True
 
         try:
-            self._execute_sql("BEGIN")
+            self._execute_sql("BEGIN", timeout=default_timeout)
         except Exception:
             self._restore_autocommit()
             raise
@@ -742,19 +841,22 @@ class PostgresBridgeTransaction:
         statement: str,
         parameters: dict[str, Any] | None = None,
         fetch_size: int = 1_000,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> GeneratorBridgeStream:
-        """Opens a server-side portal-like named cursor inside this transaction.
-
-        Args:
-            statement: Query statement.
-            parameters: Query parameters.
-            fetch_size: Maximum rows pulled per batch.
-
-        Returns:
-            A server-streaming bridge stream.
-        """
+        """Opens a server-side portal-like named cursor inside this transaction."""
         self._ensure_executable()
         self._ensure_no_open_stream()
+        to = self._bridge._validate_pg_options(
+            database=database,
+            timeout=timeout if timeout is not None else self._default_timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+            in_transaction=True,
+        )
         fetch_size = max(1, int(fetch_size))
         try:
             stream = self._bridge._open_cursor_stream(
@@ -763,6 +865,7 @@ class PostgresBridgeTransaction:
                 parameters or {},
                 fetch_size,
                 on_close=self._clear_open_stream,
+                timeout=to,
             )
         except BaseException:
             self._mark_failed()
@@ -784,43 +887,92 @@ class PostgresBridgeTransaction:
             except Exception:
                 pass
 
-    def _execute_sql(self, statement: str, parameters: Sequence[Any] = ()) -> str | None:
+    def _execute_sql(
+        self, statement: str, parameters: Sequence[Any] = (), *, timeout: float | None = None
+    ) -> str | None:
         """Executes a control statement and returns its command tag."""
         with self._bridge.conn.cursor() as cur:
-            cur.execute(statement, parameters or None)
+            with _pg_cancel_timer(self._bridge.conn, timeout, self._engine_name()):
+                cur.execute(statement, parameters or None)
             return getattr(cur, "statusmessage", None)
 
     def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Executes a statement inside the transaction."""
         self._ensure_executable()
         self._ensure_no_open_stream()
+        to = self._bridge._validate_pg_options(
+            database=database,
+            timeout=timeout if timeout is not None else self._default_timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+            in_transaction=True,
+        )
         stmt, params = self._bridge._format_pgq_statement(statement, parameters or {})
         try:
             with self._bridge.conn.cursor() as cur:
-                return self._bridge._execute_cursor(cur, stmt, params)
+                return self._bridge._execute_cursor(cur, stmt, params, timeout=to)
         except BaseException:
             self._mark_failed()
             raise
 
-    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+    def execute_to_arrow(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> Any:
         """Executes a statement and returns a canonical Apache Arrow Table."""
         self._ensure_executable()
         self._ensure_no_open_stream()
+        to = self._bridge._validate_pg_options(
+            database=database,
+            timeout=timeout if timeout is not None else self._default_timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+            in_transaction=True,
+        )
         stmt, params = self._bridge._format_pgq_statement(statement, parameters or {})
         try:
             with self._bridge.conn.cursor() as cur:
-                return self._bridge._execute_cursor_arrow(cur, stmt, params)
+                return self._bridge._execute_cursor_arrow(cur, stmt, params, timeout=to)
         except BaseException:
             self._mark_failed()
             raise
 
     def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """Executes a statement and returns a Polars DataFrame."""
-        return arrow_table_to_polars(self.execute_to_arrow(statement, parameters))
+        return arrow_table_to_polars(
+            self.execute_to_arrow(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     def execute_bulk(
         self,
@@ -998,41 +1150,95 @@ class AsyncPostgresBridge:
         return self.conn
 
     async def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Asynchronously executes query."""
-        return await asyncio.to_thread(self.sync_bridge.execute, statement, parameters)
+        return await asyncio.to_thread(
+            lambda: self.sync_bridge.execute(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     async def stream(
         self,
         statement: str,
         parameters: dict[str, Any] | None = None,
         fetch_size: int = 1_000,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> SyncBridgeStreamAsAsync:
-        """Opens a PostgreSQL/AGE result stream on a worker thread.
-
-        Args:
-            statement: Query statement.
-            parameters: Query parameters.
-            fetch_size: Maximum rows pulled per batch.
-
-        Returns:
-            An async wrapper over the server-side or buffered bridge stream.
-        """
-        stream = await asyncio.to_thread(self.sync_bridge.stream, statement, parameters, fetch_size)
+        """Opens a PostgreSQL/AGE result stream on a worker thread."""
+        stream = await asyncio.to_thread(
+            lambda: self.sync_bridge.stream(
+                statement,
+                parameters,
+                fetch_size,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
         return SyncBridgeStreamAsAsync(stream, offload=True)
 
     async def execute_to_arrow(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> Any:
         """Asynchronously executes query returning a canonical Apache Arrow Table."""
-        return await asyncio.to_thread(self.sync_bridge.execute_to_arrow, statement, parameters)
+        return await asyncio.to_thread(
+            lambda: self.sync_bridge.execute_to_arrow(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     async def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """Asynchronously streams query results to Polars DataFrame."""
-        return await asyncio.to_thread(self.sync_bridge.execute_to_polars, statement, parameters)
+        return await asyncio.to_thread(
+            lambda: self.sync_bridge.execute_to_polars(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     async def execute_bulk(
         self,
@@ -1046,9 +1252,23 @@ class AsyncPostgresBridge:
         """Pings PostgreSQL asynchronously to verify connection liveness."""
         return await asyncio.to_thread(self.sync_bridge.ping)
 
-    async def begin_transaction(self) -> AsyncPostgresBridgeTransaction:
+    async def begin_transaction(
+        self,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> AsyncPostgresBridgeTransaction:
         """Begins an explicit PostgreSQL/AGE transaction asynchronously."""
-        sync_tx = await asyncio.to_thread(self.sync_bridge.begin_transaction)
+        sync_tx = await asyncio.to_thread(
+            lambda: self.sync_bridge.begin_transaction(
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
         return AsyncPostgresBridgeTransaction(sync_tx)
 
     async def close(self) -> None:
@@ -1079,11 +1299,27 @@ class AsyncPostgresBridgeTransaction:
         return True
 
     async def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Executes a statement inside the transaction."""
         try:
-            return await asyncio.to_thread(self._sync.execute, statement, parameters)
+            return await asyncio.to_thread(
+                lambda: self._sync.execute(
+                    statement,
+                    parameters,
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                )
+            )
         except asyncio.CancelledError:
             self._sync._mark_failed()
             raise
@@ -1093,6 +1329,11 @@ class AsyncPostgresBridgeTransaction:
         statement: str,
         parameters: dict[str, Any] | None = None,
         fetch_size: int = 1_000,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> SyncBridgeStreamAsAsync:
         """Opens a server-side named cursor stream inside the async transaction.
 
@@ -1100,33 +1341,79 @@ class AsyncPostgresBridgeTransaction:
             statement: Query statement.
             parameters: Query parameters.
             fetch_size: Maximum rows pulled per batch.
+            database: Optional target database override for the stream.
+            timeout: Optional timeout in seconds for opening and pulling chunks.
+            tx_metadata: Optional metadata dictionary for the stream.
+            bookmarks: Optional causal bookmarks waited upon before streaming.
 
         Returns:
             An async wrapper over the transaction's server-side stream.
         """
         try:
-            stream = await asyncio.to_thread(self._sync.stream, statement, parameters, fetch_size)
+            stream = await asyncio.to_thread(
+                lambda: self._sync.stream(
+                    statement,
+                    parameters,
+                    fetch_size,
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                )
+            )
         except asyncio.CancelledError:
             self._sync._mark_failed()
             raise
         return SyncBridgeStreamAsAsync(stream, offload=True)
 
     async def execute_to_arrow(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> Any:
         """Executes a statement and returns a canonical Apache Arrow Table."""
         try:
-            return await asyncio.to_thread(self._sync.execute_to_arrow, statement, parameters)
+            return await asyncio.to_thread(
+                lambda: self._sync.execute_to_arrow(
+                    statement,
+                    parameters,
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                )
+            )
         except asyncio.CancelledError:
             self._sync._mark_failed()
             raise
 
     async def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """Executes a statement and returns a Polars DataFrame."""
         try:
-            return await asyncio.to_thread(self._sync.execute_to_polars, statement, parameters)
+            return await asyncio.to_thread(
+                lambda: self._sync.execute_to_polars(
+                    statement,
+                    parameters,
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                )
+            )
         except asyncio.CancelledError:
             self._sync._mark_failed()
             raise

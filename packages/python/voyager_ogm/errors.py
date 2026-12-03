@@ -55,6 +55,8 @@ ERROR_CODES: frozenset[str] = frozenset(
         "INTERNAL_ERROR",
         "RECURSION_DEPTH_EXCEEDED",
         "FORKED_PROCESS_HANDLE",
+        "CANCELLED",
+        "UNSUPPORTED_OPTION",
         "SCHEMA_VALIDATION_ERROR",
         "FIELD_CONSTRAINT_ERROR",
         "DUCKDB_MULTISTATEMENT_PARAMS",
@@ -69,6 +71,7 @@ WARNING_CODES: frozenset[str] = frozenset(
         "UNRESOLVED_TYPE_ANNOTATION",
         "UNIT_OF_WORK_IDENTITY_MAP_DISABLED",
         "RUNTIME_PARAM_KEY_COLLISION",
+        "DRIVER_OPTION_IGNORED",
     }
 )
 
@@ -390,6 +393,27 @@ def emit_warning(
         return
     resolved_stacklevel = _external_stacklevel() if stacklevel is None else stacklevel
     warnings.warn(formatted, category, stacklevel=resolved_stacklevel)
+
+
+def emit_driver_option_ignored_warning(
+    option: str,
+    engine: str,
+    *,
+    reason: str | None = None,
+    caller: tuple[str, int, str] | None = None,
+) -> None:
+    """Emits a `DRIVER_OPTION_IGNORED` `VoyagerDriverWarning` for an unsupported option."""
+    detail = f": {reason}" if reason else ""
+    emit_warning(
+        "DRIVER_OPTION_IGNORED",
+        f"Execution option '{option}' is not supported by engine '{engine}' and was ignored{detail}.",
+        category=VoyagerDriverWarning,
+        area="driver",
+        cause=f"The '{engine}' backend has no wire or driver support for '{option}'.",
+        fix=f"Omit '{option}' when executing against '{engine}', or silence DRIVER_OPTION_IGNORED.",
+        stacklevel=None,
+        caller=caller,
+    )
 
 
 def silence_warning(code: str) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 import operator
 import re
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
@@ -12,7 +13,11 @@ from typing import Any, Protocol, runtime_checkable
 
 import polars as pl
 
-from voyager_ogm.errors import VoyagerInputValueError
+from voyager_ogm.errors import (
+    VoyagerError,
+    VoyagerInputValueError,
+    emit_driver_option_ignored_warning,
+)
 from voyager_ogm.ingestion import BulkIngestionPlan
 
 _PAGINATION_PARAMETER_PATTERN = re.compile(
@@ -75,6 +80,251 @@ class BulkExecutionResult:
     total_records: int
     duration_seconds: float
     statement: str
+
+
+def validate_call_options(
+    *,
+    database: str | None = None,
+    timeout: float | None = None,
+    tx_metadata: Mapping[str, Any] | None = None,
+    bookmarks: Sequence[str] | None = None,
+) -> tuple[str | None, float | None, dict[str, Any] | None, tuple[str, ...] | None]:
+    """Normalizes and validates per-session or per-call execution options."""
+    clean_db: str | None = None
+    if database is not None:
+        if not isinstance(database, str) or not database.strip():
+            raise VoyagerInputValueError(
+                "database must be a non-empty string or None",
+                code="INVALID_INPUT",
+                context={"field": "database", "value": database},
+            )
+        clean_db = database
+
+    clean_timeout: float | None = None
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise VoyagerInputValueError(
+                "timeout must be a positive finite number of seconds or None",
+                code="INVALID_INPUT",
+                context={"field": "timeout", "value": timeout},
+            )
+        timeout_f = float(timeout)
+        if not math.isfinite(timeout_f) or timeout_f <= 0.0:
+            raise VoyagerInputValueError(
+                "timeout must be a positive finite number of seconds or None",
+                code="INVALID_INPUT",
+                context={"field": "timeout", "value": timeout},
+            )
+        clean_timeout = timeout_f
+
+    clean_meta: dict[str, Any] | None = None
+    if tx_metadata is not None:
+        if not isinstance(tx_metadata, Mapping):
+            raise VoyagerInputValueError(
+                "tx_metadata must be a mapping with string keys or None",
+                code="INVALID_INPUT",
+                context={"field": "tx_metadata"},
+            )
+        clean_meta = {}
+        for k, v in tx_metadata.items():
+            if not isinstance(k, str):
+                raise VoyagerInputValueError(
+                    "tx_metadata keys must be strings",
+                    code="INVALID_INPUT",
+                    context={"field": "tx_metadata", "key": k},
+                )
+            clean_meta[k] = v
+
+    clean_bookmarks: tuple[str, ...] | None = None
+    if bookmarks is not None:
+        if isinstance(bookmarks, (str, bytes, bytearray)):
+            raise VoyagerInputValueError(
+                "bookmarks must be a sequence of strings, not str/bytes",
+                code="INVALID_INPUT",
+                context={"field": "bookmarks"},
+            )
+        try:
+            items = list(bookmarks)
+        except TypeError as exc:
+            raise VoyagerInputValueError(
+                "bookmarks must be a sequence of strings or None",
+                code="INVALID_INPUT",
+                context={"field": "bookmarks"},
+            ) from exc
+        for bm in items:
+            if not isinstance(bm, str):
+                raise VoyagerInputValueError(
+                    "each bookmark must be a string",
+                    code="INVALID_INPUT",
+                    context={"field": "bookmarks", "item": bm},
+                )
+        clean_bookmarks = tuple(items)
+
+    return clean_db, clean_timeout, clean_meta, clean_bookmarks
+
+
+def _unsupported_option_error(option: str, engine: str, detail: str) -> VoyagerError:
+    """Builds a coded `UNSUPPORTED_OPTION` exception for an unsupported engine option."""
+    return VoyagerError(
+        f"[UNSUPPORTED_OPTION] Execution option '{option}' is not supported by '{engine}': {detail}",
+        code="UNSUPPORTED_OPTION",
+        context={"engine": engine, "option": option},
+    )
+
+
+def apply_bridge_options(
+    engine: str,
+    *,
+    supported: frozenset[str],
+    database: str | None = None,
+    timeout: float | None = None,
+    tx_metadata: Mapping[str, Any] | None = None,
+    bookmarks: Sequence[str] | None = None,
+    in_transaction: bool = False,
+    fixed_database: str | None = None,
+    allow_all_ignored: bool = False,
+) -> tuple[str | None, float | None, dict[str, Any] | None, tuple[str, ...] | None]:
+    """Validates and filters call options for a driver bridge, raising or warning when unsupported."""
+    db, to, meta, bms = validate_call_options(
+        database=database,
+        timeout=timeout,
+        tx_metadata=tx_metadata,
+        bookmarks=bookmarks,
+    )
+
+    if db is not None:
+        if "database" in supported:
+            if in_transaction:
+                raise _unsupported_option_error(
+                    "database",
+                    engine,
+                    "cannot override 'database' inside an active transaction",
+                )
+            if engine == "memgraph" and db != "memgraph":
+                raise _unsupported_option_error(
+                    "database",
+                    engine,
+                    f"Memgraph supports only the 'memgraph' database; got {db!r}",
+                )
+        elif allow_all_ignored:
+            emit_driver_option_ignored_warning(
+                "database", engine, reason="bridge does not route databases"
+            )
+            db = None
+        elif fixed_database is not None:
+            if db != fixed_database:
+                raise _unsupported_option_error(
+                    "database",
+                    engine,
+                    f"connected to {fixed_database!r}, cannot switch to {db!r}",
+                )
+            db = None
+        else:
+            raise _unsupported_option_error(
+                "database", engine, f"{engine} does not support per-call 'database' routing"
+            )
+
+    if bms is not None:
+        if "bookmarks" in supported:
+            if in_transaction:
+                raise _unsupported_option_error(
+                    "bookmarks",
+                    engine,
+                    "pass bookmarks when beginning a transaction, not per-statement",
+                )
+        elif allow_all_ignored:
+            emit_driver_option_ignored_warning(
+                "bookmarks", engine, reason="bridge has no causal bookmarks"
+            )
+            bms = None
+        else:
+            raise _unsupported_option_error(
+                "bookmarks", engine, f"{engine} does not support causal consistency bookmarks"
+            )
+
+    if meta is not None and len(meta) > 0:
+        if "tx_metadata" in supported and not in_transaction:
+            pass
+        elif "tx_metadata" in supported and in_transaction:
+            emit_driver_option_ignored_warning(
+                "tx_metadata",
+                engine,
+                reason="ignored inside an active transaction; pass tx_metadata to transaction()",
+            )
+            meta = None
+        else:
+            emit_driver_option_ignored_warning(
+                "tx_metadata",
+                engine,
+                reason=f"{engine} has no per-query transaction metadata support",
+            )
+            meta = None
+
+    if to is not None and "timeout" not in supported:
+        emit_driver_option_ignored_warning(
+            "timeout", engine, reason=f"{engine} bridge does not support per-query timeouts"
+        )
+        to = None
+
+    return db, to, meta, bms
+
+
+def call_with_supported_options(
+    fn: Callable[..., Any],
+    *args: Any,
+    engine: str,
+    database: str | None = None,
+    timeout: float | None = None,
+    tx_metadata: Mapping[str, Any] | None = None,
+    bookmarks: Sequence[str] | None = None,
+    in_transaction: bool = False,
+) -> Any:
+    """Calls a bridge method, forwarding option kwargs when supported or handling leftovers."""
+    options: dict[str, Any] = {
+        "database": database,
+        "timeout": timeout,
+        "tx_metadata": tx_metadata,
+        "bookmarks": bookmarks,
+    }
+    present = {k: v for k, v in options.items() if v is not None}
+    if not present:
+        return fn(*args)
+
+    params: Mapping[str, inspect.Parameter] = {}
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        accepts_kwargs = False
+
+    if accepts_kwargs:
+        return fn(*args, **present)
+
+    forward: dict[str, Any] = {}
+    leftover: dict[str, Any] = {}
+    for k, v in present.items():
+        if k in params and params[k].kind in (
+            inspect.Parameter.KEYWORD_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            forward[k] = v
+        else:
+            leftover[k] = v
+
+    if leftover:
+        apply_bridge_options(
+            engine,
+            supported=frozenset(),
+            database=leftover.get("database"),
+            timeout=leftover.get("timeout"),
+            tx_metadata=leftover.get("tx_metadata"),
+            bookmarks=leftover.get("bookmarks"),
+            in_transaction=in_transaction,
+            allow_all_ignored=(engine == "mock"),
+        )
+
+    return fn(*args, **forward)
 
 
 def _infer_record_columns(records: Sequence[Any]) -> tuple[str, ...]:

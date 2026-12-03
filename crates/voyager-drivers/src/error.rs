@@ -59,6 +59,14 @@ pub enum NetError {
     /// Apache Arrow record batch or schema serialization error.
     #[error("Arrow serialization error: {0}")]
     ArrowError(#[from] arrow_schema::ArrowError),
+
+    /// In-flight operation cancelled via [`crate::CancelHandle`].
+    #[error("Operation cancelled: {0}")]
+    Cancelled(String),
+
+    /// Caller passed an execution option unsupported by the target backend.
+    #[error("Unsupported option: {0}")]
+    UnsupportedOption(String),
 }
 
 impl NetError {
@@ -92,6 +100,8 @@ impl NetError {
             Self::IoError(_) => voyager_ogm::ErrorCode::IoError,
             Self::CoreError(e) => e.code(),
             Self::ArrowError(_) => voyager_ogm::ErrorCode::ArrowError,
+            Self::Cancelled(_) => voyager_ogm::ErrorCode::Cancelled,
+            Self::UnsupportedOption(_) => voyager_ogm::ErrorCode::UnsupportedOption,
         }
     }
 }
