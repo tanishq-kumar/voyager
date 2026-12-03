@@ -172,7 +172,13 @@ mod tests {
     fn test_arrow_c_stream_export() {
         let batch = GraphBatchBuilder::generate_synthetic_nodes(500);
         let stream = export_batch_to_c_stream(batch);
-        assert!(stream.get_schema.is_some());
-        assert!(stream.get_next.is_some());
+        // Consume the exported C stream through the public import API: the
+        // `FFI_ArrowArrayStream` fields themselves are private.
+        let mut reader = arrow_array::ffi_stream::RecordBatchStreamReader::try_new(stream).unwrap();
+        let schema = reader.schema();
+        assert_eq!(schema.fields().len(), 6);
+        let read_back = reader.next().unwrap().unwrap();
+        assert_eq!(read_back.num_rows(), 500);
+        assert!(reader.next().is_none());
     }
 }

@@ -1,7 +1,7 @@
 //! PostgreSQL authentication algorithms: Cleartext, MD5, and SASL SCRAM-SHA-256.
 
 use base64::prelude::*;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use md5::{Digest as Md5Digest, Md5};
 use sha2::Sha256;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -295,5 +295,36 @@ impl ScramClient {
 impl Default for ScramClient {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md5_auth_matches_known_vector() {
+        assert_eq!(
+            compute_md5_password("postgres", "secret", &[1, 2, 3, 4]),
+            b"md5bb41a296aab6baccb36ff243a562abff\0"
+        );
+    }
+
+    #[test]
+    fn scram_sha256_matches_known_vector() {
+        let mut client = ScramClient {
+            client_nonce: "rOprNGfwEbeRWgbNEkqO".to_string(),
+            client_first_message_bare: "n=user,r=rOprNGfwEbeRWgbNEkqO".to_string(),
+            server_signature: None,
+        };
+        let server_first = b"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        let client_final = client.process_challenge(server_first, "pencil").unwrap();
+        assert_eq!(
+            client_final,
+            b"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=".to_vec()
+        );
+        client
+            .verify_server_final(b"v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+            .unwrap();
     }
 }
