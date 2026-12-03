@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
 ## [0.5.0-rc.1] - 2026-12-03
 
 Release candidate for 0.5.0. It brings a typed model API and fixes the bugs found in a full audit of the native drivers, the Python runtime and the bridges.
@@ -669,7 +671,9 @@ Breaking changes in the 0.4 line are marked **Breaking** in the sections below (
 
 
 
-[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-rc.1...HEAD
+
+[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-rc.1...v0.5.0
 [0.5.0-rc.1]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.3...v0.5.0-rc.1
 [0.5.0-alpha.3]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.2...v0.5.0-alpha.3
 [0.5.0-alpha.2]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.1...v0.5.0-alpha.2
