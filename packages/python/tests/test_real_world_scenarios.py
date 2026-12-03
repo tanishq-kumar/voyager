@@ -215,17 +215,17 @@ def test_multi_dialect_query_compilation_parity():
     # 1. openCypher Dialect
     cypher_compiled = q.compile(dialect="cypher")
     assert cypher_compiled.statement == (
-        "MATCH (_person_0:Person) "
-        "WHERE (_person_0.age >= $p0) AND (_person_0.city = $p1) "
+        "MATCH (_person_0:Person {city: $p0}) "
+        "WHERE _person_0.age >= $p1 "
         "RETURN _person_0.name, _person_0.age"
     )
-    assert cypher_compiled.parameters == {"p0": 21, "p1": "London"}
+    assert cypher_compiled.parameters == {"p0": "London", "p1": 21}
 
     # 2. ISO GQL Dialect (ISO/IEC 39075:2024)
     gql_compiled = q.compile(dialect="iso_gql")
     assert gql_compiled.statement == (
-        "MATCH (_person_0:Person) "
-        "WHERE (_person_0.age >= $p0) AND (_person_0.city = $p1) "
+        "MATCH (_person_0:Person {city: $p0}) "
+        "WHERE _person_0.age >= $p1 "
         "RETURN _person_0.name, _person_0.age"
     )
 
@@ -233,7 +233,8 @@ def test_multi_dialect_query_compilation_parity():
     pgq_compiled = q.compile(dialect="sql_pgq")
     assert "GRAPH_TABLE" in pgq_compiled.statement
     assert "COLUMNS" in pgq_compiled.statement
-    assert "_person_0.age >= $p0" in pgq_compiled.statement
+    assert "_person_0.city = $p0" in pgq_compiled.statement
+    assert "_person_0.age >= $p1" in pgq_compiled.statement
 
 
 # =========================================================================

@@ -25,6 +25,7 @@ pub mod bridge;
 pub mod builder;
 pub mod bulk;
 pub mod cache;
+pub mod compile;
 pub mod emitters;
 pub mod error;
 pub mod optimizer;
@@ -45,6 +46,7 @@ pub use ast::{
 pub use bridge::{DatabaseBridge, MockDatabaseBridge, QueryResult, QuerySummary};
 pub use builder::QueryBuilder;
 pub use cache::{CacheMetrics, CompiledQueryCache, global_query_cache};
+pub use compile::{CompileInput, CompileOptions, DEFAULT_PGQ_GRAPH, Dialect, compile};
 pub use emitters::{
     AgeEmitter, CypherEmitter, DEFAULT_AGE_GRAPH, IsoGqlEmitter, SUPPORTED_QUERY_DIALECT_ALIASES,
     SUPPORTED_QUERY_DIALECTS, SqlPgqEmitter, SqlPgqFlavor, emit_cypher_drop_node_ddl,

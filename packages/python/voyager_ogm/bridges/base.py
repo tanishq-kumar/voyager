@@ -22,6 +22,9 @@ from voyager_ogm._voyager_rs import (
 from voyager_ogm._voyager_rs import (
     ServerInfo as ServerInfo,
 )
+from voyager_ogm._voyager_rs import (
+    mask_uri_password as mask_uri_password,
+)
 from voyager_ogm.errors import (
     VoyagerError,
     VoyagerInputValueError,
@@ -1020,47 +1023,3 @@ def validate_graph_name(graph_name: str) -> str:
             code="INVALID_INPUT",
         )
     return graph_name
-
-
-_SENSITIVE_QUERY_PARAM_RE = re.compile(
-    r"([?&#])([^=&#\s\"'<>]*(?:password|token|secret)[^=&#\s\"'<>]*)=([^&#\s\"'<>]+)",
-    re.IGNORECASE,
-)
-
-
-def mask_uri_password(uri: str) -> str:
-    """Masks password credentials in a database URI or libpq DSN for safe error messages and logging.
-
-    Replaces userinfo passwords, sensitive query/fragment parameters, and libpq key/value
-    ``password=...`` parameters with '***' while retaining username, host, port, path, and
-    non-sensitive parameters. For non-string inputs or plain text, returns the string unchanged.
-    """
-    if not isinstance(uri, str):
-        return str(uri)
-    if "://" not in uri:
-        from voyager_ogm.errors import _redact_libpq_dsn
-
-        return _redact_libpq_dsn(uri)
-    result = uri
-    try:
-        scheme, rest = uri.split("://", 1)
-        slash_idx = rest.find("/")
-        query_idx = rest.find("?")
-        limit = len(rest)
-        if slash_idx != -1:
-            limit = min(limit, slash_idx)
-        if query_idx != -1:
-            limit = min(limit, query_idx)
-
-        authority = rest[:limit]
-        if "@" in authority:
-            userinfo, hostport = authority.rsplit("@", 1)
-            if ":" in userinfo:
-                user, _ = userinfo.split(":", 1)
-                masked_authority = f"{user}:***@{hostport}"
-            else:
-                masked_authority = f"{userinfo}@{hostport}"
-            result = f"{scheme}://{masked_authority}{rest[limit:]}"
-    except Exception:
-        result = uri
-    return _SENSITIVE_QUERY_PARAM_RE.sub(r"\1\2=***", result)

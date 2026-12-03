@@ -59,32 +59,9 @@ from voyager_ogm.errors import (
     capture_caller_location,
     defer_warnings_for_async,
     flush_deferred_warnings,
-    wrap_driver_error,
 )
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json
-
-#: DuckDB error text emitted when parameters appear outside the last statement.
-_DUCKDB_MULTISTATEMENT_PARAMS_MARKER = (
-    "prepared parameters are only supported for the last statement"
-)
-
-
-def _translate_duckdb_error(exc: Exception) -> Any | None:
-    """Translates known DuckDB engine limitations into documented `VoyagerError` diagnostics."""
-    if _DUCKDB_MULTISTATEMENT_PARAMS_MARKER in str(exc).lower():
-        return wrap_driver_error(
-            exc,
-            code="DUCKDB_MULTISTATEMENT_PARAMS",
-            message="DuckDB cannot bind parameters outside the last statement of a multi-statement query",
-            cause="DuckDB only supports prepared parameters in the final statement of a multi-statement query string",
-            fix="Split the query into separate execute() calls, or move all bound parameters to the last statement",
-            engine="duckdb",
-            backend="bridge",
-            extra_context={"native_error_type": type(exc).__name__},
-        )
-    return None
-
 
 #: Statements that need the DuckPGQ extension loaded on the DuckDB connection.
 _DUCKPGQ_STATEMENT_PATTERN = re.compile(r"\bGRAPH_TABLE\b|\bPROPERTY\s+GRAPH\b", re.IGNORECASE)
@@ -672,15 +649,7 @@ class DuckDbBridge:
         if not callable(sql_fn):
             return None
         _duckdb_complete_pending(self.con)
-        translated_err: Any | None = None
-        try:
-            relation = sql_fn(stmt, params=params or None)
-        except Exception as exc:
-            translated_err = _translate_duckdb_error(exc)
-            if translated_err is None:
-                raise
-        if translated_err is not None:
-            raise translated_err from translated_err.__cause__
+        relation = sql_fn(stmt, params=params or None)
         if relation is None:
             return None, ()
         return relation, _duckdb_relation_description(relation)
@@ -688,14 +657,7 @@ class DuckDbBridge:
     def _execute_dbapi(self, stmt: str, params: dict[str, Any] | list[Any]) -> Any:
         """Runs ``stmt`` exactly once through the eager DB-API ``execute()`` path."""
         _duckdb_complete_pending(self.con)
-        translated_err: Any | None = None
-        try:
-            return self.con.execute(stmt, params)
-        except Exception as exc:
-            translated_err = _translate_duckdb_error(exc)
-            if translated_err is None:
-                raise
-        raise translated_err from translated_err.__cause__
+        return self.con.execute(stmt, params)
 
     def _relation_arrow_table(self, relation: Any, description: Sequence[Any]) -> Any | None:
         """Materializes ``relation`` as Arrow once, projecting any ``TIMETZ`` values to text."""
@@ -782,15 +744,7 @@ class DuckDbBridge:
         on_close: Callable[[], None] | None = None,
     ) -> Any:
         """Opens ``relation.to_arrow_reader(batch_size)`` on ``connection``."""
-        translated_err: Any | None = None
-        try:
-            relation = connection.sql(stmt, params=params or None)
-        except Exception as exc:
-            translated_err = _translate_duckdb_error(exc)
-            if translated_err is None:
-                raise
-        if translated_err is not None:
-            raise translated_err from translated_err.__cause__
+        relation = connection.sql(stmt, params=params or None)
         if relation is None:
             if cursor is not None:
                 cursor.close()

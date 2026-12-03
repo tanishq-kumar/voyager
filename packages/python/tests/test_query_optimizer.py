@@ -38,16 +38,20 @@ def test_optimizer_compile_flag_pushdown():
     p = Person.alias("p")
     query = Query.match(p).where(p.city == "Berlin").return_(p.name)
 
-    # Without optimize: standard WHERE clause
-    unopt = query.compile("cypher")
+    # Without optimize: explicit opt-out preserves standard WHERE clause
+    unopt = query.compile("cypher", optimize=False)
     assert "WHERE" in unopt.statement
     assert "{city:" not in unopt.statement
 
-    # With optimize=True: inlined property map
+    # Default compile() and optimize=True both produce inlined property map
+    default_opt = query.compile("cypher")
+    assert "(p:Person {city: $p0})" in default_opt.statement
+    assert "WHERE" not in default_opt.statement
+    assert default_opt.parameters == {"p0": "Berlin"}
+
     opt = query.compile("cypher", optimize=True)
-    assert "(p:Person {city: $p0})" in opt.statement
-    assert "WHERE" not in opt.statement
-    assert opt.parameters == {"p0": "Berlin"}
+    assert opt.statement == default_opt.statement
+    assert opt.parameters == default_opt.parameters
 
 
 def test_optimizer_multi_hop_pushdown():
@@ -300,3 +304,54 @@ def test_optimizer_linear_clauses_and_mutation_tracking():
         .optimize(level="aggressive")
     )
     assert "_p0 = TRAIL" in q_ref.compile("iso_gql").statement
+
+
+def test_compile_defaults_standard_and_spec_opt_out():
+    """Verify VoyagerConfig and compile_query_from_spec default to Standard and allow opt-out."""
+    from voyager_ogm._voyager_rs import compile_query_from_spec
+    from voyager_ogm.config import VoyagerConfig, get_config
+
+    assert get_config().optimize is True
+    assert VoyagerConfig().optimize is True
+
+    spec = (
+        Query.match(Person.alias("p"))
+        .where(Person.alias("p").city == "Paris")
+        .return_(Person.alias("p").name)
+        .to_spec()
+    )
+
+    compiled_default = compile_query_from_spec(spec, "cypher")
+    assert "(p:Person {city: $p0})" in compiled_default["statement"]
+    assert "WHERE" not in compiled_default["statement"]
+
+    compiled_opt_out = compile_query_from_spec(spec, "cypher", optimize=False)
+    assert "WHERE p.city = $p0" in compiled_opt_out["statement"]
+    assert "{city:" not in compiled_opt_out["statement"]
+
+
+def test_compile_unknown_dialect_coded_error():
+    """Verify every Python compile entry point raises coded UNSUPPORTED_DIALECT errors."""
+    from voyager_ogm._voyager_rs import AstExpr, NativeQueryBuilder, compile_query_from_spec
+    from voyager_ogm.errors import VoyagerError
+
+    p = Person.alias("p")
+    q = Query.match(p).return_(p.name)
+
+    with pytest.raises(VoyagerError) as q_exc:
+        q.compile("mongodb")
+    assert q_exc.value.code == "UNSUPPORTED_DIALECT"
+
+    b = NativeQueryBuilder()
+    b.match()
+    b.node("p", ["Person"])
+    b.return_()
+    b.select_expr(AstExpr.prop("p", "name"), None)
+    with pytest.raises(VoyagerError) as b_exc:
+        b.compile("mongodb")
+    assert b_exc.value.code == "UNSUPPORTED_DIALECT"
+
+    with pytest.raises(VoyagerError) as s_exc:
+        compile_query_from_spec(q.to_spec(), "mongodb")
+    assert s_exc.value.code == "UNSUPPORTED_DIALECT"
+    assert str(q_exc.value) == str(b_exc.value) == str(s_exc.value)

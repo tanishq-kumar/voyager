@@ -141,20 +141,20 @@ def _reset():
 @pytest.mark.parametrize(
     ("pred_builder", "expected_cypher_fragment", "expected_params", "expected_names"),
     [
-        (lambda p: (p.age == 38,), "p.age = $p0", {"p0": 38}, ["Alice"]),
+        (lambda p: (p.age == 38,), "(p:Person {age: $p0})", {"p0": 38}, ["Alice"]),
         (lambda p: (p.age > 40,), "p.age > $p0", {"p0": 40}, ["Charlie", "Dan"]),
         (lambda p: (p.age >= 44,), "p.age >= $p0", {"p0": 44}, ["Charlie", "Dan"]),
         (lambda p: (p.age < 30,), "p.age < $p0", {"p0": 30}, ["Bob"]),
         (lambda p: (p.age <= 38,), "p.age <= $p0", {"p0": 38}, ["Alice", "Bob"]),
         (
             lambda p: (p.city == "London",),
-            "p.city = $p0",
+            "(p:Person {city: $p0})",
             {"p0": "London"},
             ["Alice", "Bob", "Dan"],
         ),
         (
             lambda p: (p.city == "London", p.age > 30),
-            "(p.city = $p0) AND (p.age > $p1)",
+            "(p:Person {city: $p0}) WHERE p.age > $p1",
             {"p0": "London", "p1": 30},
             ["Alice", "Dan"],
         ),
@@ -221,8 +221,8 @@ def test_tck_match_and_where_permutations(
             1,
             1,
             "Alice",
-            "MATCH (a:Person)-[r:KNOWS]->(b:Person)",
-            "MATCH (a:Person)-[r:KNOWS]->(b:Person)",
+            "MATCH (a:Person {name: $p0})-[r:KNOWS]->(b:Person)",
+            "MATCH (a:Person {name: $p0})-[r:KNOWS]->(b:Person)",
             ["Bob", "Charlie"],
         ),
         (
@@ -230,8 +230,8 @@ def test_tck_match_and_where_permutations(
             1,
             1,
             "Charlie",
-            "MATCH (a:Person)<-[r:KNOWS]-(b:Person)",
-            "MATCH (a:Person)<-[r:KNOWS]-(b:Person)",
+            "MATCH (a:Person {name: $p0})<-[r:KNOWS]-(b:Person)",
+            "MATCH (a:Person {name: $p0})<-[r:KNOWS]-(b:Person)",
             ["Alice", "Bob"],
         ),
         (
@@ -239,8 +239,8 @@ def test_tck_match_and_where_permutations(
             1,
             1,
             "Bob",
-            "MATCH (a:Person)-[r:KNOWS]-(b:Person)",
-            "MATCH (a:Person)-[r:KNOWS]-(b:Person)",
+            "MATCH (a:Person {name: $p0})-[r:KNOWS]-(b:Person)",
+            "MATCH (a:Person {name: $p0})-[r:KNOWS]-(b:Person)",
             ["Alice", "Charlie"],
         ),
         (
@@ -449,7 +449,7 @@ def test_tck_aggregations_and_grouping_permutations(
                 .where(Person.alias("p").name == "Dan")
                 .set(Person.alias("p").age == 45, Person.alias("p").city == "Oxford")
             ),
-            "MATCH (p:Person) WHERE p.name = $p0 SET p.age = $p1, p.city = $p2",
+            "MATCH (p:Person {name: $p0}) SET p.age = $p1, p.city = $p2",
             {"p0": "Dan", "p1": 45, "p2": "Oxford"},
         ),
         (
@@ -459,7 +459,7 @@ def test_tck_aggregations_and_grouping_permutations(
                 .where(Person.alias("p").name == "Dan")
                 .remove(Person.alias("p").city)
             ),
-            "MATCH (p:Person) WHERE p.name = $p0 REMOVE p.city",
+            "MATCH (p:Person {name: $p0}) REMOVE p.city",
             {"p0": "Dan"},
         ),
         (

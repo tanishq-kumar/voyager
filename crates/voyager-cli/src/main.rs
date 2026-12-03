@@ -16,9 +16,10 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
 
-use voyager_drivers::Auth;
 use voyager_drivers::introspect::{DEFAULT_SAMPLE_SIZE, GraphSchema, IntrospectOptions};
 use voyager_drivers::uri::{DatabaseProtocol, ParsedUri};
+use voyager_drivers::{Auth, ParamValue, literal_map_to_driver_params};
+use voyager_ogm::Dialect;
 use voyager_ogm::ast::LiteralValue;
 use voyager_ogm::spec::{SpecCompileOptions, build_query, compile};
 
@@ -142,9 +143,9 @@ enum Commands {
         /// Query Spec v1 JSON file, or `-` to read from stdin
         input: String,
 
-        /// Target dialect
-        #[arg(short, long, value_enum, default_value_t = Dialect::Cypher)]
-        dialect: Dialect,
+        /// Target dialect (cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq, and aliases)
+        #[arg(short, long, default_value = "cypher", value_name = "DIALECT")]
+        dialect: String,
 
         /// Output format
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
@@ -158,11 +159,15 @@ enum Commands {
         #[arg(long)]
         graph_name: Option<String>,
 
-        /// Run the AST optimiser before emission
-        #[arg(long)]
+        /// Run the AST optimiser before emission (default: enabled at `standard`)
+        #[arg(long, overrides_with = "no_optimize")]
         optimize: bool,
 
-        /// Optimiser level: minimal, standard or aggressive
+        /// Disable AST optimisation before emission (equivalent to `--optimization-level none`)
+        #[arg(long, overrides_with = "optimize")]
+        no_optimize: bool,
+
+        /// Optimiser level: none, standard or aggressive
         #[arg(long, default_value = "standard", value_name = "LEVEL")]
         optimization_level: String,
     },
@@ -185,41 +190,6 @@ enum Commands {
         #[arg(long)]
         check_expected: bool,
     },
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-enum Dialect {
-    /// openCypher (Neo4j, Memgraph, FalkorDB)
-    #[value(name = "cypher")]
-    Cypher,
-    /// FalkorDB Cypher (Redis / RESP)
-    #[value(name = "falkordb")]
-    FalkorDb,
-    /// Apache AGE (PostgreSQL extension)
-    #[value(name = "age")]
-    Age,
-    /// ISO GQL
-    #[value(name = "iso_gql")]
-    IsoGql,
-    /// SQL:2023 PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)
-    #[value(name = "sql_pgq")]
-    SqlPgq,
-    /// DuckPGQ (DuckDB)
-    #[value(name = "duck_pgq")]
-    DuckPgq,
-}
-
-impl Dialect {
-    fn api_name(self) -> &'static str {
-        match self {
-            Self::Cypher => "cypher",
-            Self::FalkorDb => "falkordb",
-            Self::Age => "age",
-            Self::IsoGql => "iso_gql",
-            Self::SqlPgq => "sql_pgq",
-            Self::DuckPgq => "duck_pgq",
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -271,13 +241,7 @@ fn strip_spec_error_prefix<'a>(message: &'a str, path: Option<&str>) -> &'a str 
 }
 
 impl Failure {
-    fn new(code: u8, message: impl Into<String>) -> Self {
-        let error_code = match code {
-            EXIT_INVALID_SPEC => voyager_ogm::ErrorCode::InvalidSpec,
-            EXIT_IO => voyager_ogm::ErrorCode::IoError,
-            EXIT_UNSUPPORTED => voyager_ogm::ErrorCode::UnsupportedFeature,
-            _ => voyager_ogm::ErrorCode::ConnectionFailed,
-        };
+    fn new(code: u8, error_code: voyager_ogm::ErrorCode, message: impl Into<String>) -> Self {
         Self(Box::new(FailureInner {
             code,
             error_code,
@@ -285,11 +249,6 @@ impl Failure {
             text_message: None,
             context: Map::new(),
         }))
-    }
-
-    fn with_error_code(mut self, error_code: voyager_ogm::ErrorCode) -> Self {
-        self.0.error_code = error_code;
-        self
     }
 
     fn with_text_message(mut self, text_message: impl Into<String>) -> Self {
@@ -329,9 +288,8 @@ impl Failure {
             .filter(|pointer| !pointer.is_empty())
             .unwrap_or("<root>");
         let detail = strip_spec_error_prefix(error.message(), error.path());
-        let mut failure = Self::new(EXIT_INVALID_SPEC, format!("{path}: {detail}"))
-            .with_text_message(format!("{path}: {detail} ({})", error.code()))
-            .with_error_code(error.code());
+        let mut failure = Self::new(EXIT_INVALID_SPEC, error.code(), format!("{path}: {detail}"))
+            .with_text_message(format!("{path}: {detail} ({})", error.code()));
         if let Some(pointer) = error.path().filter(|pointer| !pointer.is_empty()) {
             failure = failure.with_context("path", Value::String(pointer.to_string()));
         }
@@ -353,16 +311,26 @@ impl Failure {
         failure
     }
 
-    fn invalid_message(message: impl Into<String>) -> Self {
-        Self::new(EXIT_INVALID_SPEC, message)
+    fn invalid_spec(message: impl Into<String>) -> Self {
+        let msg = message.into();
+        let suffix = format!("({})", voyager_ogm::ErrorCode::InvalidSpec);
+        let text = if msg.ends_with(&suffix) {
+            msg.clone()
+        } else {
+            format!("{msg} {suffix}")
+        };
+        Self::new(EXIT_INVALID_SPEC, voyager_ogm::ErrorCode::InvalidSpec, msg)
+            .with_text_message(text)
     }
 
-    fn io(message: impl Into<String>) -> Self {
-        Self::new(EXIT_IO, message)
+    fn io(error_code: voyager_ogm::ErrorCode, message: impl Into<String>) -> Self {
+        Self::new(EXIT_IO, error_code, message)
     }
 
-    fn check(message: impl Into<String>) -> Self {
-        Self::new(EXIT_CHECK, message)
+    fn check(error_code: voyager_ogm::ErrorCode, message: impl Into<String>) -> Self {
+        let msg = message.into();
+        let text = format!("{msg} ({error_code})");
+        Self::new(EXIT_CHECK, error_code, msg).with_text_message(text)
     }
 }
 
@@ -412,15 +380,16 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             format,
             show_params,
             graph_name,
-            optimize,
+            optimize: _,
+            no_optimize,
             optimization_level,
         } => run_compile(
             &input,
-            dialect,
+            &dialect,
             format,
             show_params,
             graph_name,
-            optimize,
+            !no_optimize,
             optimization_level,
         ),
         Commands::Validate {
@@ -432,13 +401,19 @@ async fn run(cli: Cli) -> Result<(), Failure> {
 
 fn run_compile(
     input: &str,
-    dialect: Dialect,
+    dialect: &str,
     format: OutputFormat,
     show_params: bool,
     graph_name: Option<String>,
     optimize: bool,
     optimization_level: String,
 ) -> Result<(), Failure> {
+    let parsed_dialect: Dialect = dialect.parse().map_err(|error: voyager_ogm::Error| {
+        Failure::new(EXIT_INVALID_SPEC, error.code(), error.to_string())
+            .with_text_message(format!("{error} ({})", error.code()))
+            .with_context("dialect", Value::String(dialect.to_string()))
+            .with_context("reason", Value::String("unknown_dialect".to_string()))
+    })?;
     let text = read_input(input)?;
     let parsed = parse_spec_input(&text)?;
     let options = SpecCompileOptions {
@@ -448,10 +423,10 @@ fn run_compile(
         use_cache: true,
     };
 
-    match compile(&parsed.spec, dialect.api_name(), &options) {
+    match compile(&parsed.spec, parsed_dialect.canonical_name(), &options) {
         Ok(result) => {
             print_warnings(&result.warnings);
-            let parameters = parameters_to_json(&result.compiled.parameters);
+            let parameters = parameters_to_json(&result.compiled.parameters)?;
             match format {
                 OutputFormat::Text => {
                     println!("{}", result.compiled.statement);
@@ -502,7 +477,10 @@ fn run_compile(
             print_warnings(error.warnings());
             Err(
                 Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
-                    .with_context("dialect", Value::String(dialect.api_name().to_string())),
+                    .with_context(
+                        "dialect",
+                        Value::String(parsed_dialect.canonical_name().to_string()),
+                    ),
             )
         }
     }
@@ -510,9 +488,8 @@ fn run_compile(
 
 fn validate_builder(builder: voyager_ogm::builder::QueryBuilder) -> Result<(), Failure> {
     builder.try_build().map_err(|error| {
-        Failure::new(EXIT_INVALID_SPEC, format!("<root>: {error}"))
+        Failure::new(EXIT_INVALID_SPEC, error.code(), format!("<root>: {error}"))
             .with_text_message(format!("<root>: {error} ({})", error.code()))
-            .with_error_code(error.code())
     })?;
     Ok(())
 }
@@ -524,15 +501,10 @@ fn validate_spec_value(spec: &Value, missing_version_and_envelope: bool) -> Resu
 }
 
 fn vector_dialect_api_name(key: &str) -> Result<&'static str, Failure> {
-    match key {
-        "cypher" => Ok("cypher"),
-        "falkordb" => Ok("falkordb"),
-        "age" => Ok("age"),
-        "iso_gql" => Ok("iso_gql"),
-        "sql_pgq" => Ok("sql_pgq"),
-        "duck_pgq" => Ok("duck_pgq"),
-        other => Err(Failure::invalid_message(format!(
-            "<root>: unknown dialect '{other}' in vector 'expected' (INVALID_SPEC)"
+    match key.parse::<Dialect>() {
+        Ok(parsed) if parsed.canonical_name() == key => Ok(parsed.canonical_name()),
+        _ => Err(Failure::invalid_spec(format!(
+            "<root>: unknown dialect '{key}' in vector 'expected' (INVALID_SPEC)"
         ))),
     }
 }
@@ -544,7 +516,7 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
         .and_then(|envelope| envelope.get("expected"))
         .and_then(Value::as_object)
         .ok_or_else(|| {
-            Failure::invalid_message(
+            Failure::invalid_spec(
                 "<root>: --check-expected requires a spec vector envelope with an 'expected' object (INVALID_SPEC)",
             )
         })?;
@@ -554,14 +526,14 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
         match build_query(&parsed.spec) {
             Ok(builder) => match builder.try_build() {
                 Ok(_) => {
-                    return Err(Failure::invalid_message(format!(
+                    return Err(Failure::invalid_spec(format!(
                         "<root>: expected {expected_error} at '{expected_path}', but spec validated successfully (MISMATCH)"
                     )));
                 }
                 Err(error) => {
                     let actual_code = error.code().to_string();
                     if actual_code != expected_error || !expected_path.is_empty() {
-                        return Err(Failure::invalid_message(format!(
+                        return Err(Failure::invalid_spec(format!(
                             "<root>: expected {expected_error} at '{expected_path}', got {actual_code} at '' (MISMATCH)"
                         )));
                     }
@@ -571,7 +543,7 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
                 let actual_code = error.code().to_string();
                 let actual_path = error.path().unwrap_or("");
                 if actual_code != expected_error || actual_path != expected_path {
-                    return Err(Failure::invalid_message(format!(
+                    return Err(Failure::invalid_spec(format!(
                         "<root>: expected {expected_error} at '{expected_path}', got {actual_code} at '{actual_path}' (MISMATCH)"
                     )));
                 }
@@ -587,14 +559,14 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
         if let Some(expected_error) = expected_entry.get("error").and_then(Value::as_str) {
             match compile(&parsed.spec, api_dialect, &options) {
                 Ok(_) => {
-                    return Err(Failure::invalid_message(format!(
+                    return Err(Failure::invalid_spec(format!(
                         "<root>: {dialect_key}: expected error {expected_error}, but compilation succeeded (MISMATCH)"
                     )));
                 }
                 Err(error) => {
                     let actual_code = error.code().to_string();
                     if actual_code != expected_error {
-                        return Err(Failure::invalid_message(format!(
+                        return Err(Failure::invalid_spec(format!(
                             "<root>: {dialect_key}: expected error {expected_error}, got {actual_code} (MISMATCH)"
                         )));
                     }
@@ -606,13 +578,13 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
             .map_err(|error| Failure::invalid(&error))?;
         let actual_statement = Value::String(result.compiled.statement);
         if actual_statement != expected_entry["statement"] {
-            return Err(Failure::invalid_message(format!(
+            return Err(Failure::invalid_spec(format!(
                 "<root>: {dialect_key}: compiled statement does not match expected (MISMATCH)"
             )));
         }
-        let actual_params = parameters_to_json(&result.compiled.parameters);
+        let actual_params = parameters_to_json(&result.compiled.parameters)?;
         if actual_params != expected_entry["parameters"] {
-            return Err(Failure::invalid_message(format!(
+            return Err(Failure::invalid_spec(format!(
                 "<root>: {dialect_key}: compiled parameters do not match expected (MISMATCH)"
             )));
         }
@@ -663,16 +635,15 @@ fn connection_uri(
     password_env: Option<String>,
 ) -> Result<ParsedUri, Failure> {
     let mut parsed = ParsedUri::parse(uri).map_err(|error| {
-        Failure::check(format!("{command}: {error}"))
-            .with_error_code(error.code())
+        Failure::check(error.code(), format!("{command}: {error}"))
             .with_context("command", Value::String(command.to_string()))
     })?;
     let password = match password_env {
         Some(variable) => Some(env::var(&variable).map_err(|_| {
-            Failure::check(format!(
-                "{command}: environment variable '{variable}' is not set (--password-env)"
-            ))
-            .with_error_code(voyager_ogm::ErrorCode::MissingCredentials)
+            Failure::check(
+                voyager_ogm::ErrorCode::MissingCredentials,
+                format!("{command}: environment variable '{variable}' is not set (--password-env)"),
+            )
             .with_context("command", Value::String(command.to_string()))
         })?),
         None => None,
@@ -705,12 +676,12 @@ async fn run_introspect(
             };
             Failure::new(
                 code,
+                error.code(),
                 format!(
                     "introspect: {}",
                     voyager_drivers::introspect::describe_error(&error)
                 ),
             )
-            .with_error_code(error.code())
             .with_context("command", Value::String("introspect".to_string()))
         })?;
     match format {
@@ -919,18 +890,22 @@ fn apply_credentials(
 
     if current_user.is_empty() {
         if !current_password.is_empty() {
-            return Err(Failure::check(format!(
-                "{command}: a password needs a username; put the username in the URI or pass --username"
-            ))
-            .with_error_code(voyager_ogm::ErrorCode::MissingCredentials)
+            return Err(Failure::check(
+                voyager_ogm::ErrorCode::MissingCredentials,
+                format!(
+                    "{command}: a password needs a username; put the username in the URI or pass --username"
+                ),
+            )
             .with_context("command", Value::String(command.to_string())));
         }
         return match parsed.protocol {
             // PostgreSQL has no anonymous login: the startup message must name a role.
-            DatabaseProtocol::Postgres => Err(Failure::check(format!(
-                "{command}: PostgreSQL requires a username; put it in the URI (for example postgresql://user@host:5432/database) or pass --username"
-            ))
-            .with_error_code(voyager_ogm::ErrorCode::MissingCredentials)
+            DatabaseProtocol::Postgres => Err(Failure::check(
+                voyager_ogm::ErrorCode::MissingCredentials,
+                format!(
+                    "{command}: PostgreSQL requires a username; put it in the URI (for example postgresql://user@host:5432/database) or pass --username"
+                ),
+            )
             .with_context("command", Value::String(command.to_string()))),
             // Bolt sends the `none` authentication scheme and Redis skips AUTH, which is
             // what servers without authentication expect.
@@ -991,6 +966,7 @@ async fn probe_connection(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
             }
         }
         DatabaseProtocol::DuckDb => Err(Failure::check(
+            voyager_ogm::ErrorCode::UnsupportedFeature,
             "doctor: DuckDB is embedded and does not use a network connection; doctor --uri cannot check it",
         )),
     }
@@ -1002,10 +978,13 @@ async fn probe_connection(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     not(feature = "redis")
 ))]
 fn missing_feature(parsed: &ParsedUri) -> Failure {
-    Failure::check(format!(
-        "doctor: this build has no driver support for {} (enable the matching voyager-cli Cargo feature)",
-        parsed.protocol
-    ))
+    Failure::check(
+        voyager_ogm::ErrorCode::UnsupportedFeature,
+        format!(
+            "doctor: this build has no driver support for {} (enable the matching voyager-cli Cargo feature)",
+            parsed.protocol
+        ),
+    )
 }
 
 #[cfg(feature = "bolt")]
@@ -1017,9 +996,9 @@ async fn probe_bolt(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     config.database = parsed.database.clone();
     config.tls = parsed.tls;
 
-    let mut connection = BoltConnection::connect(&config).await.map_err(|error| {
-        Failure::check(format!("doctor: {error}")).with_error_code(error.code())
-    })?;
+    let mut connection = BoltConnection::connect(&config)
+        .await
+        .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
     build_generic_probe_report(parsed, &mut connection, "cypher", Vec::new()).await
 }
 
@@ -1032,9 +1011,9 @@ fn postgres_probe_dialect(parsed: &ParsedUri) -> &'static str {
 async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     use voyager_drivers::PostgresConnection;
 
-    let mut connection = PostgresConnection::connect(parsed).await.map_err(|error| {
-        Failure::check(format!("doctor: {error}")).with_error_code(error.code())
-    })?;
+    let mut connection = PostgresConnection::connect(parsed)
+        .await
+        .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
 
     let dialect = postgres_probe_dialect(parsed);
     let uses_age = dialect == "age";
@@ -1062,9 +1041,9 @@ async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
 async fn probe_redis(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     use voyager_drivers::RedisConnection;
 
-    let mut connection = RedisConnection::connect(parsed).await.map_err(|error| {
-        Failure::check(format!("doctor: {error}")).with_error_code(error.code())
-    })?;
+    let mut connection = RedisConnection::connect(parsed)
+        .await
+        .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
     build_generic_probe_report(parsed, &mut connection, "cypher", Vec::new()).await
 }
 
@@ -1112,9 +1091,10 @@ async fn measure_ping(
     connection: &mut impl voyager_drivers::AsyncConnection,
 ) -> Result<Duration, Failure> {
     let started = std::time::Instant::now();
-    connection.ping().await.map_err(|error| {
-        Failure::check(format!("doctor: ping failed: {error}")).with_error_code(error.code())
-    })?;
+    connection
+        .ping()
+        .await
+        .map_err(|error| Failure::check(error.code(), format!("doctor: ping failed: {error}")))?;
     Ok(started.elapsed())
 }
 
@@ -1147,15 +1127,20 @@ fn read_input(input: &str) -> Result<String, Failure> {
     if input == "-" {
         let mut text = String::new();
         io::stdin().read_to_string(&mut text).map_err(|error| {
-            Failure::io(format!("cannot read stdin: {error}"))
-                .with_text_message(format!("error: cannot read stdin: {error}"))
+            Failure::io(
+                voyager_ogm::ErrorCode::IoError,
+                format!("cannot read stdin: {error}"),
+            )
+            .with_text_message(format!("error: cannot read stdin: {error}"))
         })?;
         Ok(text)
     } else {
         fs::read_to_string(input).map_err(|error| {
-            Failure::io(format!("cannot read '{input}': {error}"))
-                .with_text_message(format!("error: cannot read '{input}': {error}"))
-                .with_error_code(voyager_ogm::ErrorCode::InvalidPath)
+            Failure::io(
+                voyager_ogm::ErrorCode::InvalidPath,
+                format!("cannot read '{input}': {error}"),
+            )
+            .with_text_message(format!("error: cannot read '{input}': {error}"))
         })
     }
 }
@@ -1168,10 +1153,8 @@ struct ParsedSpecInput {
 }
 
 fn parse_spec_input(text: &str) -> Result<ParsedSpecInput, Failure> {
-    let value: Value = serde_json::from_str(text).map_err(|error| {
-        Failure::invalid_message(format!("<root>: invalid JSON: {error}"))
-            .with_text_message(format!("<root>: invalid JSON: {error} (INVALID_SPEC)"))
-    })?;
+    let value: Value = serde_json::from_str(text)
+        .map_err(|error| Failure::invalid_spec(format!("<root>: invalid JSON: {error}")))?;
     if let Value::Object(map) = &value {
         if map.contains_key("spec_version") {
             return Ok(ParsedSpecInput {
@@ -1211,35 +1194,18 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
-fn parameters_to_json(parameters: &HashMap<String, LiteralValue>) -> Value {
-    let mut sorted: Vec<_> = parameters.iter().collect();
-    sorted.sort_by(|left, right| left.0.cmp(right.0));
+fn parameters_to_json(parameters: &HashMap<String, LiteralValue>) -> Result<Value, Failure> {
+    let driver_params = literal_map_to_driver_params(parameters).map_err(|error| {
+        Failure::new(EXIT_INVALID_SPEC, error.code(), error.to_string())
+            .with_text_message(format!("{error} ({})", error.code()))
+    })?;
+    let sorted: std::collections::BTreeMap<String, ParamValue> =
+        driver_params.into_iter().collect();
     let mut object = Map::new();
     for (name, value) in sorted {
-        object.insert(name.clone(), literal_to_json(value));
+        object.insert(name, value.to_json_value());
     }
-    Value::Object(object)
-}
-
-fn literal_to_json(value: &LiteralValue) -> Value {
-    match value {
-        LiteralValue::Null => Value::Null,
-        LiteralValue::Bool(boolean) => Value::Bool(*boolean),
-        LiteralValue::Int64(integer) => Value::Number((*integer).into()),
-        LiteralValue::Float64(float) => serde_json::Number::from_f64(*float)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
-        LiteralValue::String(string) => Value::String(string.clone()),
-        LiteralValue::ParameterRef(name) => Value::String(name.clone()),
-        LiteralValue::List(items) => Value::Array(items.iter().map(literal_to_json).collect()),
-        LiteralValue::Map(members) => {
-            let mut object = Map::new();
-            for (key, value) in members {
-                object.insert(key.clone(), literal_to_json(value));
-            }
-            Value::Object(object)
-        }
-    }
+    Ok(Value::Object(object))
 }
 
 fn json_optional(value: &Option<String>) -> Value {
@@ -1275,8 +1241,11 @@ mod tests {
             ),
         ]);
 
+        let converted = ParamValue::try_from(&literal)
+            .expect("convert literal map to ParamValue")
+            .to_json_value();
         assert_eq!(
-            literal_to_json(&literal),
+            converted,
             json!({"name": "Alice", "age": 30, "tags": ["a", true]})
         );
     }

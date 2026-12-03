@@ -284,10 +284,43 @@ fn usage_errors_exit_two() {
     let output = run(&[
         "compile",
         valid.to_str().expect("vector path"),
-        "--dialect",
-        "not_a_dialect",
+        "--unknown-cli-flag",
     ]);
     assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn compile_unknown_dialect_emits_coded_unsupported_dialect() {
+    let valid = repo_root().join("spec/vectors/valid/basic-match-return.json");
+    let valid_str = valid.to_str().expect("vector path");
+
+    let text_out = run(&["compile", valid_str, "--dialect", "not_a_dialect"]);
+    assert_eq!(text_out.status.code(), Some(1), "{}", stderr(&text_out));
+    let err = stderr(&text_out);
+    assert!(
+        err.contains("Unsupported query dialect: 'not_a_dialect'"),
+        "{err}"
+    );
+    assert!(err.contains("(UNSUPPORTED_DIALECT)"), "{err}");
+
+    let json_out = run(&[
+        "compile",
+        valid_str,
+        "--dialect",
+        "not_a_dialect",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(json_out.status.code(), Some(1), "{}", stderr(&json_out));
+    let payload: Value =
+        serde_json::from_slice(&json_out.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "UNSUPPORTED_DIALECT");
+    assert_eq!(payload["context"]["dialect"], "not_a_dialect");
+    assert_eq!(payload["context"]["reason"], "unknown_dialect");
+    assert_eq!(
+        payload["message"].as_str(),
+        Some(voyager_ogm::unsupported_query_dialect_message("not_a_dialect").as_str())
+    );
 }
 
 #[test]
@@ -368,14 +401,36 @@ fn doctor_connection_failure_exits_three() {
     let _ = done_tx.send(());
     server.join().expect("fake bolt server failed");
     assert_eq!(output.status.code(), Some(3));
-    assert!(stderr(&output).contains("doctor:"), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("doctor:"), "{err}");
+    assert!(
+        err.contains("(PROTOCOL_ERROR)")
+            || err.contains("(CONNECTION_FAILED)")
+            || err.contains("(TIMEOUT)"),
+        "{err}"
+    );
 }
 
 #[test]
 fn doctor_invalid_uri_exits_three() {
     let output = run(&["doctor", "--uri", "not-a-uri"]);
     assert_eq!(output.status.code(), Some(3));
-    assert!(stderr(&output).contains("doctor:"), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("doctor:"), "{err}");
+    assert!(err.contains("(INVALID_URI)"), "{err}");
+}
+
+#[test]
+fn doctor_unsupported_duckdb_and_missing_credentials_carry_codes() {
+    let duck = run(&["doctor", "--uri", "duckdb:///tmp/voyager-doctor.db"]);
+    assert_eq!(duck.status.code(), Some(3));
+    let duck_err = stderr(&duck);
+    assert!(duck_err.contains("(UNSUPPORTED_FEATURE)"), "{duck_err}");
+
+    let pg = run(&["doctor", "--uri", "postgresql://127.0.0.1:5432/db"]);
+    assert_eq!(pg.status.code(), Some(3));
+    let pg_err = stderr(&pg);
+    assert!(pg_err.contains("(MISSING_CREDENTIALS)"), "{pg_err}");
 }
 
 #[test]
@@ -995,11 +1050,9 @@ fn validate_check_expected_reports_mismatch() {
         document.to_string().as_bytes(),
     );
     assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr(&output).contains("(MISMATCH)"),
-        "{}",
-        stderr(&output)
-    );
+    let err = stderr(&output);
+    assert!(err.contains("(MISMATCH)"), "{err}");
+    assert!(err.contains("(INVALID_SPEC)"), "{err}");
 }
 
 #[test]

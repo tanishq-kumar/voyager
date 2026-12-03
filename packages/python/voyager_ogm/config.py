@@ -11,7 +11,7 @@ class VoyagerConfig:
     """Global configuration settings for Voyager OGM."""
 
     default_dialect: str = "cypher"
-    optimize: bool = False
+    optimize: bool = True
     optimization_level: str = "standard"
     enable_identity_map: bool = False
 

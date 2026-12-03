@@ -110,9 +110,9 @@ def test_boolean_and_bitwise_operators() -> None:
 
     q = Query.match(p).where(cond_and).return_(p.name)
     compiled = q.compile("cypher")
-    assert "WHERE (p.age >= $p0) AND (p.city = $p1)" in compiled.statement
-    assert compiled.parameters["p0"] == 18
-    assert compiled.parameters["p1"] == "London"
+    assert "MATCH (p:Person {city: $p0}) WHERE p.age >= $p1" in compiled.statement
+    assert compiled.parameters["p0"] == "London"
+    assert compiled.parameters["p1"] == 18
 
 
 def test_null_checks_and_unary_expressions() -> None:

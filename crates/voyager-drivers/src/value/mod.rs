@@ -14,7 +14,10 @@ pub mod result;
 pub use arrow::{
     ColumnHint, batch_needs_raw_rows, values_to_record_batch, values_to_record_batch_with_hints,
 };
-pub use param::{ParamTimezone, ParamValue};
+pub use param::{
+    CompiledQueryDriverExt, ParamTimezone, ParamValue, compiled_query_params,
+    literal_map_to_driver_params,
+};
 pub use result::{
     GraphValue, ResultDateTime, ResultMap, ResultNode, ResultPath, ResultRelationship,
     ResultStructure, ResultTimezone, ResultTypedText, ResultUnboundRelationship, ResultValue,
