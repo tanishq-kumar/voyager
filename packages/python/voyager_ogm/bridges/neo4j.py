@@ -6,8 +6,8 @@ import datetime
 import inspect
 import time
 import uuid
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, LiteralString, cast
 
 import polars as pl
 
@@ -18,6 +18,7 @@ from voyager_ogm.bridges.base import (
     BulkExecutionResult,
     GeneratorBridgeStream,
     _infer_record_columns,
+    apply_bridge_options,
     validate_pagination_parameters,
 )
 from voyager_ogm.codecs import (
@@ -27,7 +28,7 @@ from voyager_ogm.codecs import (
     zoneinfo_key,
 )
 from voyager_ogm.entities import convert_driver_value
-from voyager_ogm.errors import _transaction_error
+from voyager_ogm.errors import _transaction_error, wrap_driver_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json
 
@@ -232,27 +233,98 @@ async def _await_if_needed(value: Any) -> Any:
     return value
 
 
-def _bolt_execute(runner: Any, statement: str, parameters: dict[str, Any] | None) -> BridgeResult:
+def _build_neo4j_query(
+    statement: str,
+    *,
+    tx_metadata: Mapping[str, Any] | None = None,
+    timeout: float | None = None,
+) -> Any:
+    """Wraps `statement` in `neo4j.Query` when metadata or timeout is supplied."""
+    if tx_metadata is None and timeout is None:
+        return statement
+    try:
+        from neo4j import Query as Neo4jDriverQuery
+    except ImportError:
+        return statement
+    kwargs: dict[str, Any] = {}
+    if tx_metadata is not None:
+        kwargs["metadata"] = dict(tx_metadata)
+    if timeout is not None:
+        kwargs["timeout"] = float(timeout)
+    return Neo4jDriverQuery(cast("LiteralString", statement), **kwargs)
+
+
+def _neo4j_bookmarks(values: Sequence[str] | None) -> Any:
+    """Converts raw bookmark strings into the official driver's ``Bookmarks`` value."""
+    if not values:
+        return None
+    try:
+        from neo4j import Bookmarks as Neo4jDriverBookmarks
+    except ImportError:
+        return list(values)
+    return Neo4jDriverBookmarks.from_raw_values(values)
+
+
+def _is_bolt_timeout_exception(exc: BaseException) -> bool:
+    """Returns whether a Neo4j/Memgraph driver error indicates query or lock timeout."""
+    code = str(getattr(exc, "code", "") or "").lower()
+    msg = str(exc).lower()
+    return (
+        "timedout" in code
+        or "timeout" in code
+        or "transaction timeout" in msg
+        or "execution timeout" in msg
+        or "timed out" in msg
+    )
+
+
+def _bolt_execute(
+    runner: Any,
+    statement: str,
+    parameters: dict[str, Any] | None,
+    *,
+    tx_metadata: Mapping[str, Any] | None = None,
+    timeout: float | None = None,
+    engine: str = "neo4j",
+) -> BridgeResult:
     """Runs one Bolt statement through ``runner`` and normalizes its records once."""
     validate_pagination_parameters(statement, parameters)
-    result = runner(statement, _adapt_bolt_parameters(parameters or {}))
-    keys = _bolt_result_keys(result)
-    records = [_normalize_bolt_record(record) for record in result]
-    return _bolt_bridge_result(keys, records)
+    query_arg = _build_neo4j_query(statement, tx_metadata=tx_metadata, timeout=timeout)
+    try:
+        result = runner(query_arg, _adapt_bolt_parameters(parameters or {}))
+        keys = _bolt_result_keys(result)
+        records = [_normalize_bolt_record(record) for record in result]
+        return _bolt_bridge_result(keys, records)
+    except Exception as exc:
+        if timeout is not None and _is_bolt_timeout_exception(exc):
+            raise wrap_driver_error(exc, code="TIMEOUT", engine=engine, backend="bridge") from exc
+        raise
 
 
 async def _bolt_execute_async(
-    runner: Any, statement: str, parameters: dict[str, Any] | None
+    runner: Any,
+    statement: str,
+    parameters: dict[str, Any] | None,
+    *,
+    tx_metadata: Mapping[str, Any] | None = None,
+    timeout: float | None = None,
+    engine: str = "neo4j",
 ) -> BridgeResult:
     """Runs one async Bolt statement and normalizes its records once."""
     validate_pagination_parameters(statement, parameters)
-    result = await runner(statement, _adapt_bolt_parameters(parameters or {}))
-    keys = _bolt_result_keys(result)
-    if hasattr(result, "__aiter__"):
-        records = [_normalize_bolt_record(record) async for record in result]
-        return _bolt_bridge_result(keys, records)
-    raw = await result.data()
-    return _bolt_bridge_result(keys, [_normalize_bolt_record(r) for r in raw])
+    query_arg = _build_neo4j_query(statement, tx_metadata=tx_metadata, timeout=timeout)
+    try:
+        result = await runner(query_arg, _adapt_bolt_parameters(parameters or {}))
+        keys = _bolt_result_keys(result)
+        if hasattr(result, "__aiter__"):
+            records = [_normalize_bolt_record(record) async for record in result]
+            return _bolt_bridge_result(keys, records)
+        raw = await result.data()
+        return _bolt_bridge_result(keys, [_normalize_bolt_record(r) for r in raw])
+    except Exception as exc:
+        if timeout is not None and _is_bolt_timeout_exception(exc):
+            raise wrap_driver_error(exc, code="TIMEOUT", engine=engine, backend="bridge") from exc
+        raise
 
 
 def _resolve_bolt_engine(engine: str | None = None, dialect: str | None = None) -> str:
@@ -289,63 +361,126 @@ class Neo4jBoltBridge:
         """Returns `'memgraph'` for Memgraph Bolt bridges and `'neo4j'` otherwise."""
         return _resolve_bolt_engine(getattr(self, "engine", None), getattr(self, "dialect", None))
 
+    def _bolt_option_policy(
+        self,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> tuple[str | None, float | None, dict[str, Any] | None, tuple[str, ...] | None]:
+        engine = self._engine_name()
+        if engine == "memgraph":
+            return apply_bridge_options(
+                engine,
+                supported=frozenset({"timeout", "tx_metadata"}),
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+                fixed_database="memgraph",
+            )
+        return apply_bridge_options(
+            engine,
+            supported=frozenset({"database", "timeout", "tx_metadata", "bookmarks"}),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+
     def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Executes a Cypher statement over Neo4j Bolt session.
-
-        Args:
-            statement: Cypher statement.
-            parameters: Query parameters.
-
-        Returns:
-            List of record dictionaries.
-        """
-        session_kwargs = {"database": self.database} if self.database else {}
+        """Executes a Cypher statement over Neo4j Bolt session."""
+        db, to, meta, bms = self._bolt_option_policy(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        effective_db = db if db is not None else self.database
+        session_kwargs: dict[str, Any] = {}
+        if effective_db:
+            session_kwargs["database"] = effective_db
+        bms_config = _neo4j_bookmarks(bms)
+        if bms_config is not None:
+            session_kwargs["bookmarks"] = bms_config
         with self.driver.session(**session_kwargs) as session:
-            return _bolt_execute(session.run, statement, parameters)
+            return _bolt_execute(
+                session.run,
+                statement,
+                parameters,
+                tx_metadata=meta,
+                timeout=to,
+                engine=self._engine_name(),
+            )
 
     def stream(
         self,
         statement: str,
         parameters: dict[str, Any] | None = None,
         fetch_size: int = 1_000,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> GeneratorBridgeStream:
-        """Opens a pull-based server-side Bolt stream over a leased driver session.
-
-        The official driver pulls ``fetch_size`` records at a time from the open
-        result and sends ``DISCARD`` when the stream is closed early, so only one
-        chunk is resident in Python memory.
-
-        Args:
-            statement: Cypher statement.
-            parameters: Query parameters.
-            fetch_size: Maximum records pulled per batch.
-
-        Returns:
-            A server-streaming bridge stream yielding record dictionaries.
-        """
+        """Opens a pull-based server-side Bolt stream over a leased driver session."""
         validate_pagination_parameters(statement, parameters)
+        db, to, meta, bms = self._bolt_option_policy(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
         fetch_size = max(1, int(fetch_size))
-        session_kwargs = {"database": self.database} if self.database else {}
+        effective_db = db if db is not None else self.database
+        session_kwargs: dict[str, Any] = {}
+        if effective_db:
+            session_kwargs["database"] = effective_db
+        bms_config = _neo4j_bookmarks(bms)
+        if bms_config is not None:
+            session_kwargs["bookmarks"] = bms_config
         session = self.driver.session(fetch_size=fetch_size, **session_kwargs)
+        query_arg = _build_neo4j_query(statement, tx_metadata=meta, timeout=to)
         try:
-            result = session.run(statement, _adapt_bolt_parameters(parameters or {}))
-        except BaseException:
+            result = session.run(query_arg, _adapt_bolt_parameters(parameters or {}))
+        except BaseException as exc:
             session.close()
+            if to is not None and _is_bolt_timeout_exception(exc):
+                raise wrap_driver_error(
+                    exc, code="TIMEOUT", engine=self._engine_name(), backend="bridge"
+                ) from exc
             raise
 
         columns = _bolt_result_keys(result)
+        engine = self._engine_name()
 
         def _chunks() -> Any:
             buffer: list[dict[str, Any]] = []
-            for record in result:
-                buffer.append(_normalize_bolt_record(record))
-                if len(buffer) >= fetch_size:
+            try:
+                for record in result:
+                    buffer.append(_normalize_bolt_record(record))
+                    if len(buffer) >= fetch_size:
+                        yield BridgeStreamChunk(buffer, columns=columns)
+                        buffer = []
+                if buffer:
                     yield BridgeStreamChunk(buffer, columns=columns)
-                    buffer = []
-            if buffer:
-                yield BridgeStreamChunk(buffer, columns=columns)
+            except Exception as exc:
+                if to is not None and _is_bolt_timeout_exception(exc):
+                    raise wrap_driver_error(
+                        exc, code="TIMEOUT", engine=engine, backend="bridge"
+                    ) from exc
+                raise
 
         return GeneratorBridgeStream(
             _chunks(),
@@ -354,23 +489,49 @@ class Neo4jBoltBridge:
             close_callback=session.close,
         )
 
-    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+    def execute_to_arrow(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> Any:
         """Executes Cypher statement and returns a canonical Apache Arrow Table."""
-        return records_to_arrow(self.execute(statement, parameters))
+        return records_to_arrow(
+            self.execute(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
-        """Executes Cypher statement and returns Polars DataFrame.
-
-        Args:
-            statement: Cypher statement.
-            parameters: Query parameters.
-
-        Returns:
-            Polars DataFrame.
-        """
-        return arrow_table_to_polars(self.execute_to_arrow(statement, parameters))
+        """Executes Cypher statement and returns Polars DataFrame."""
+        return arrow_table_to_polars(
+            self.execute_to_arrow(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     def execute_bulk(
         self,
@@ -430,9 +591,30 @@ class Neo4jBoltBridge:
         except Exception:
             return False
 
-    def begin_transaction(self) -> Neo4jBoltTransaction:
+    def begin_transaction(
+        self,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> Neo4jBoltTransaction:
         """Begins an explicit Bolt transaction and leases one driver session."""
-        return Neo4jBoltTransaction(self.driver, self.database, engine=self._engine_name())
+        db, to, meta, bms = self._bolt_option_policy(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        effective_db = db if db is not None else self.database
+        return Neo4jBoltTransaction(
+            self.driver,
+            effective_db,
+            engine=self._engine_name(),
+            timeout=to,
+            tx_metadata=meta,
+            bookmarks=bms,
+        )
 
     def close(self) -> None:
         """Closes the underlying driver."""
@@ -454,24 +636,37 @@ class Neo4jBoltTransaction:
         database: str | None = None,
         *,
         engine: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> None:
-        """Begins a driver transaction.
-
-        Args:
-            driver: Neo4j-compatible driver instance.
-            database: Optional target database name.
-            engine: Optional Bolt engine name (``'neo4j'`` or ``'memgraph'``).
-        """
         self._engine = _resolve_bolt_engine(engine)
-        self._session = driver.session(**({"database": database} if database else {}))
+        self._database = database
+        self._timeout = timeout
+        session_kwargs: dict[str, Any] = {}
+        if database:
+            session_kwargs["database"] = database
+        bms_config = _neo4j_bookmarks(bookmarks)
+        if bms_config is not None:
+            session_kwargs["bookmarks"] = bms_config
+        self._session = driver.session(**session_kwargs)
         self._state = "ACTIVE"
         self._open_stream = False
         self._active_stream: Any = None
+        begin_kwargs: dict[str, Any] = {}
+        if tx_metadata is not None:
+            begin_kwargs["metadata"] = dict(tx_metadata)
+        if timeout is not None:
+            begin_kwargs["timeout"] = float(timeout)
         try:
-            self._tx = self._session.begin_transaction()
-        except Exception:
+            self._tx = self._session.begin_transaction(**begin_kwargs)
+        except Exception as exc:
             self._session.close()
             self._state = "ROLLED_BACK"
+            if timeout is not None and _is_bolt_timeout_exception(exc):
+                raise wrap_driver_error(
+                    exc, code="TIMEOUT", engine=self._engine, backend="bridge"
+                ) from exc
             raise
 
     def _engine_name(self) -> str:
@@ -525,11 +720,40 @@ class Neo4jBoltTransaction:
         self._open_stream = False
         self._active_stream = None
 
+    def _reject_statement_options(
+        self,
+        *,
+        database: str | None,
+        timeout: float | None,
+        tx_metadata: Mapping[str, Any] | None,
+        bookmarks: Sequence[str] | None,
+    ) -> None:
+        """Warns or errors for options a Bolt transaction cannot apply per statement."""
+        if database is not None and database == self._database:
+            database = None
+        if timeout is not None and timeout == self._timeout:
+            timeout = None
+        apply_bridge_options(
+            self._engine_name(),
+            supported=frozenset(),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+            in_transaction=True,
+            fixed_database=self._database,
+        )
+
     def stream(
         self,
         statement: str,
         parameters: dict[str, Any] | None = None,
         fetch_size: int = 1_000,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> GeneratorBridgeStream:
         """Opens a pull-based stream on the transaction's driver transaction.
 
@@ -537,6 +761,10 @@ class Neo4jBoltTransaction:
             statement: Cypher statement.
             parameters: Query parameters.
             fetch_size: Maximum records pulled per batch.
+            database: Optional target database override for the stream.
+            timeout: Optional timeout in seconds for opening and pulling chunks.
+            tx_metadata: Optional metadata dictionary for the stream.
+            bookmarks: Optional causal bookmarks waited upon before streaming.
 
         Returns:
             A server-streaming bridge stream yielding record dictionaries.
@@ -552,6 +780,12 @@ class Neo4jBoltTransaction:
             )
         self._ensure_no_open_stream()
         validate_pagination_parameters(statement, parameters)
+        self._reject_statement_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
         fetch_size = max(1, int(fetch_size))
         try:
             result = self._tx.run(statement, _adapt_bolt_parameters(parameters or {}))
@@ -588,7 +822,14 @@ class Neo4jBoltTransaction:
         return stream
 
     def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Runs a Cypher statement inside the transaction."""
         if self._state == "FAILED":
@@ -602,21 +843,62 @@ class Neo4jBoltTransaction:
             )
         self._ensure_no_open_stream()
         validate_pagination_parameters(statement, parameters)
+        self._reject_statement_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        engine = self._engine_name()
         try:
-            return _bolt_execute(self._tx.run, statement, parameters)
+            return _bolt_execute(self._tx.run, statement, parameters, engine=engine)
         except BaseException:
             self._mark_failed()
             raise
 
-    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+    def execute_to_arrow(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> Any:
         """Runs a Cypher statement and returns a canonical Apache Arrow Table."""
-        return records_to_arrow(self.execute(statement, parameters))
+        return records_to_arrow(
+            self.execute(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """Runs a Cypher statement and returns a Polars DataFrame."""
-        return arrow_table_to_polars(self.execute_to_arrow(statement, parameters))
+        return arrow_table_to_polars(
+            self.execute_to_arrow(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     def execute_bulk(
         self,
@@ -760,70 +1042,137 @@ class AsyncNeo4jBoltBridge:
         """Returns `'memgraph'` for Memgraph Bolt bridges and `'neo4j'` otherwise."""
         return _resolve_bolt_engine(getattr(self, "engine", None), getattr(self, "dialect", None))
 
+    def _bolt_option_policy(
+        self,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> tuple[str | None, float | None, dict[str, Any] | None, tuple[str, ...] | None]:
+        engine = self._engine_name()
+        if engine == "memgraph":
+            return apply_bridge_options(
+                engine,
+                supported=frozenset({"timeout", "tx_metadata"}),
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+                fixed_database="memgraph",
+            )
+        return apply_bridge_options(
+            engine,
+            supported=frozenset({"database", "timeout", "tx_metadata", "bookmarks"}),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+
     async def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Asynchronously executes Cypher statement over async Bolt session.
-
-        Args:
-            statement: Cypher statement.
-            parameters: Query parameters.
-
-        Returns:
-            List of record dictionaries.
-        """
-        session_kwargs = {"database": self.database} if self.database else {}
+        """Asynchronously executes Cypher statement over async Bolt session."""
+        db, to, meta, bms = self._bolt_option_policy(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        effective_db = db if db is not None else self.database
+        session_kwargs: dict[str, Any] = {}
+        if effective_db:
+            session_kwargs["database"] = effective_db
+        bms_config = _neo4j_bookmarks(bms)
+        if bms_config is not None:
+            session_kwargs["bookmarks"] = bms_config
         async with self.driver.session(**session_kwargs) as session:
-            return await _bolt_execute_async(session.run, statement, parameters)
+            return await _bolt_execute_async(
+                session.run,
+                statement,
+                parameters,
+                tx_metadata=meta,
+                timeout=to,
+                engine=self._engine_name(),
+            )
 
     async def stream(
         self,
         statement: str,
         parameters: dict[str, Any] | None = None,
         fetch_size: int = 1_000,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> AsyncBridgeStream:
-        """Opens a pull-based server-side Bolt stream on an async driver session.
-
-        Args:
-            statement: Cypher statement.
-            parameters: Query parameters.
-            fetch_size: Maximum records pulled per batch.
-
-        Returns:
-            An async server-streaming bridge stream yielding record dictionaries.
-        """
+        """Opens a pull-based server-side Bolt stream on an async driver session."""
         validate_pagination_parameters(statement, parameters)
+        db, to, meta, bms = self._bolt_option_policy(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
         fetch_size = max(1, int(fetch_size))
-        session_kwargs = {"database": self.database} if self.database else {}
+        effective_db = db if db is not None else self.database
+        session_kwargs: dict[str, Any] = {}
+        if effective_db:
+            session_kwargs["database"] = effective_db
+        bms_config = _neo4j_bookmarks(bms)
+        if bms_config is not None:
+            session_kwargs["bookmarks"] = bms_config
         session = self.driver.session(fetch_size=fetch_size, **session_kwargs)
+        query_arg = _build_neo4j_query(statement, tx_metadata=meta, timeout=to)
+        engine = self._engine_name()
         try:
             result = await _await_if_needed(
-                session.run(statement, _adapt_bolt_parameters(parameters or {}))
+                session.run(query_arg, _adapt_bolt_parameters(parameters or {}))
             )
             keys = await _await_if_needed(result.keys()) if hasattr(result, "keys") else ()
-        except BaseException:
+        except BaseException as exc:
             await _await_if_needed(session.close())
+            if to is not None and _is_bolt_timeout_exception(exc):
+                raise wrap_driver_error(
+                    exc, code="TIMEOUT", engine=engine, backend="bridge"
+                ) from exc
             raise
 
         columns = tuple(str(key) for key in keys)
 
         async def _chunks() -> Any:
             buffer: list[dict[str, Any]] = []
-            if hasattr(result, "__aiter__"):
-                async for record in result:
-                    buffer.append(_normalize_bolt_record(record))
-                    if len(buffer) >= fetch_size:
-                        yield BridgeStreamChunk(buffer, columns=columns)
-                        buffer = []
-            else:
-                records = await _await_if_needed(result.data())
-                for record in records:
-                    buffer.append(_normalize_bolt_record(record))
-                    if len(buffer) >= fetch_size:
-                        yield BridgeStreamChunk(buffer, columns=columns)
-                        buffer = []
-            if buffer:
-                yield BridgeStreamChunk(buffer, columns=columns)
+            try:
+                if hasattr(result, "__aiter__"):
+                    async for record in result:
+                        buffer.append(_normalize_bolt_record(record))
+                        if len(buffer) >= fetch_size:
+                            yield BridgeStreamChunk(buffer, columns=columns)
+                            buffer = []
+                else:
+                    records = await _await_if_needed(result.data())
+                    for record in records:
+                        buffer.append(_normalize_bolt_record(record))
+                        if len(buffer) >= fetch_size:
+                            yield BridgeStreamChunk(buffer, columns=columns)
+                            buffer = []
+                if buffer:
+                    yield BridgeStreamChunk(buffer, columns=columns)
+            except Exception as exc:
+                if to is not None and _is_bolt_timeout_exception(exc):
+                    raise wrap_driver_error(
+                        exc, code="TIMEOUT", engine=engine, backend="bridge"
+                    ) from exc
+                raise
 
         return AsyncBridgeStream(
             _chunks(),
@@ -833,24 +1182,48 @@ class AsyncNeo4jBoltBridge:
         )
 
     async def execute_to_arrow(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> Any:
         """Asynchronously executes Cypher statement returning a canonical Apache Arrow Table."""
-        return records_to_arrow(await self.execute(statement, parameters))
+        return records_to_arrow(
+            await self.execute(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     async def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
-        """Asynchronously executes Cypher statement returning Polars DataFrame.
-
-        Args:
-            statement: Cypher statement.
-            parameters: Query parameters.
-
-        Returns:
-            Polars DataFrame.
-        """
-        return arrow_table_to_polars(await self.execute_to_arrow(statement, parameters))
+        """Asynchronously executes Cypher statement returning Polars DataFrame."""
+        return arrow_table_to_polars(
+            await self.execute_to_arrow(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     async def execute_bulk(
         self,
@@ -914,15 +1287,50 @@ class AsyncNeo4jBoltBridge:
         except Exception:
             return False
 
-    async def begin_transaction(self) -> AsyncNeo4jBoltTransaction:
+    async def begin_transaction(
+        self,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> AsyncNeo4jBoltTransaction:
         """Begins an explicit async Bolt transaction and leases one driver session."""
-        session = self.driver.session(**({"database": self.database} if self.database else {}))
+        db, to, meta, bms = self._bolt_option_policy(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        effective_db = db if db is not None else self.database
+        session_kwargs: dict[str, Any] = {}
+        if effective_db:
+            session_kwargs["database"] = effective_db
+        bms_config = _neo4j_bookmarks(bms)
+        if bms_config is not None:
+            session_kwargs["bookmarks"] = bms_config
+        session = self.driver.session(**session_kwargs)
+        begin_kwargs: dict[str, Any] = {}
+        if meta is not None:
+            begin_kwargs["metadata"] = dict(meta)
+        if to is not None:
+            begin_kwargs["timeout"] = float(to)
         try:
-            tx = await session.begin_transaction()
-        except Exception:
+            tx = await session.begin_transaction(**begin_kwargs)
+        except Exception as exc:
             await session.close()
+            if to is not None and _is_bolt_timeout_exception(exc):
+                raise wrap_driver_error(
+                    exc, code="TIMEOUT", engine=self._engine_name(), backend="bridge"
+                ) from exc
             raise
-        return AsyncNeo4jBoltTransaction(session, tx, engine=self._engine_name())
+        return AsyncNeo4jBoltTransaction(
+            session,
+            tx,
+            engine=self._engine_name(),
+            database=effective_db,
+            timeout=to,
+        )
 
     async def close(self) -> None:
         """Closes the underlying async driver."""
@@ -947,6 +1355,8 @@ class AsyncNeo4jBoltTransaction:
         tx: Any,
         *,
         engine: str | None = None,
+        database: str | None = None,
+        timeout: float | None = None,
     ) -> None:
         """Initializes the transaction wrapper.
 
@@ -954,8 +1364,12 @@ class AsyncNeo4jBoltTransaction:
             session: Async neo4j driver session.
             tx: Async neo4j transaction.
             engine: Optional Bolt engine name (``'neo4j'`` or ``'memgraph'``).
+            database: Database the transaction was begun against.
+            timeout: Timeout the transaction was begun with.
         """
         self._engine = _resolve_bolt_engine(engine)
+        self._database = database
+        self._timeout = timeout
         self._session = session
         self._tx = tx
         self._state = "ACTIVE"
@@ -1013,11 +1427,40 @@ class AsyncNeo4jBoltTransaction:
         self._open_stream = False
         self._active_stream = None
 
+    def _reject_statement_options(
+        self,
+        *,
+        database: str | None,
+        timeout: float | None,
+        tx_metadata: Mapping[str, Any] | None,
+        bookmarks: Sequence[str] | None,
+    ) -> None:
+        """Warns or errors for options a Bolt transaction cannot apply per statement."""
+        if database is not None and database == self._database:
+            database = None
+        if timeout is not None and timeout == self._timeout:
+            timeout = None
+        apply_bridge_options(
+            self._engine_name(),
+            supported=frozenset(),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+            in_transaction=True,
+            fixed_database=self._database,
+        )
+
     async def stream(
         self,
         statement: str,
         parameters: dict[str, Any] | None = None,
         fetch_size: int = 1_000,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> AsyncBridgeStream:
         """Opens a pull-based stream on the async driver transaction.
 
@@ -1025,6 +1468,10 @@ class AsyncNeo4jBoltTransaction:
             statement: Cypher statement.
             parameters: Query parameters.
             fetch_size: Maximum records pulled per batch.
+            database: Optional target database override for the stream.
+            timeout: Optional timeout in seconds for opening and pulling chunks.
+            tx_metadata: Optional metadata dictionary for the stream.
+            bookmarks: Optional causal bookmarks waited upon before streaming.
 
         Returns:
             An async server-streaming bridge stream yielding record dictionaries.
@@ -1040,6 +1487,12 @@ class AsyncNeo4jBoltTransaction:
             )
         self._ensure_no_open_stream()
         validate_pagination_parameters(statement, parameters)
+        self._reject_statement_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
         fetch_size = max(1, int(fetch_size))
         try:
             result = await _await_if_needed(
@@ -1088,7 +1541,14 @@ class AsyncNeo4jBoltTransaction:
         return stream
 
     async def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Runs a Cypher statement inside the transaction."""
         if self._state == "FAILED":
@@ -1102,23 +1562,62 @@ class AsyncNeo4jBoltTransaction:
             )
         self._ensure_no_open_stream()
         validate_pagination_parameters(statement, parameters)
+        self._reject_statement_options(
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        engine = self._engine_name()
         try:
-            return await _bolt_execute_async(self._tx.run, statement, parameters)
+            return await _bolt_execute_async(self._tx.run, statement, parameters, engine=engine)
         except BaseException:
             self._mark_failed()
             raise
 
     async def execute_to_arrow(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> Any:
         """Runs a Cypher statement and returns a canonical Apache Arrow Table."""
-        return records_to_arrow(await self.execute(statement, parameters))
+        return records_to_arrow(
+            await self.execute(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     async def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """Runs a Cypher statement and returns a Polars DataFrame."""
-        return arrow_table_to_polars(await self.execute_to_arrow(statement, parameters))
+        return arrow_table_to_polars(
+            await self.execute_to_arrow(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     async def execute_bulk(
         self,

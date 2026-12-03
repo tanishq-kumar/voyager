@@ -419,6 +419,29 @@ pub enum ErrorCode {
     /// Instantiate a new Session/NativeClient in each forked worker process.
     /// ```
     ForkedProcessHandle,
+    /// An in-flight query or result stream was cancelled before completion.
+    ///
+    /// - **Cause (`user`):** The caller triggered `cancel()` on a session, transaction,
+    ///   stream, or `CancelHandle` while execution or streaming was active.
+    /// - **Engines:** Neo4j, Memgraph, FalkorDB, Apache AGE, PostgreSQL.
+    /// - **Fix:** Catch cancellation errors if cancellations are expected during shutdown or
+    ///   timeout, or let the query finish without cancelling.
+    ///
+    /// ```text
+    /// stream.cancel() aborted the active query; reconnect or issue a new query on the session.
+    /// ```
+    Cancelled,
+    /// An execution option was requested on an engine or bridge that does not support it.
+    ///
+    /// - **Cause (`user`):** A caller passed an option (such as `bookmarks` on a non-Neo4j
+    ///   engine or a mismatched `database` override) that the target backend cannot honor.
+    /// - **Engines:** All.
+    /// - **Fix:** Omit the unsupported option for this engine or use an engine that supports it.
+    ///
+    /// ```text
+    /// Remove unsupported ExecuteOptions fields (such as bookmarks) when targeting this engine.
+    /// ```
+    UnsupportedOption,
 }
 
 impl ErrorCode {
@@ -458,6 +481,8 @@ impl ErrorCode {
         Self::InternalError,
         Self::RecursionDepthExceeded,
         Self::ForkedProcessHandle,
+        Self::Cancelled,
+        Self::UnsupportedOption,
     ];
 
     /// Parses a symbolic `SCREAMING_SNAKE_CASE` diagnostic code into an [`ErrorCode`].
@@ -505,6 +530,8 @@ impl ErrorCode {
             Self::InternalError => "INTERNAL_ERROR",
             Self::RecursionDepthExceeded => "RECURSION_DEPTH_EXCEEDED",
             Self::ForkedProcessHandle => "FORKED_PROCESS_HANDLE",
+            Self::Cancelled => "CANCELLED",
+            Self::UnsupportedOption => "UNSUPPORTED_OPTION",
         }
     }
 
@@ -539,6 +566,8 @@ impl ErrorCode {
                 | Self::InvalidPath
                 | Self::RecursionDepthExceeded
                 | Self::ForkedProcessHandle
+                | Self::Cancelled
+                | Self::UnsupportedOption
         )
     }
 
@@ -584,7 +613,9 @@ impl ErrorCode {
             | Self::SchemaError
             | Self::InvalidPath
             | Self::RecursionDepthExceeded
-            | Self::ForkedProcessHandle => "user",
+            | Self::ForkedProcessHandle
+            | Self::Cancelled
+            | Self::UnsupportedOption => "user",
         }
     }
 }

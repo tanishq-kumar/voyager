@@ -28,61 +28,16 @@ pub fn encode_chunks(payload: &[u8], buf: &mut BytesMut) {
 }
 
 /// Reads and reassembles a chunked Bolt message from an asynchronous reader using a persistent read buffer.
+///
+/// Shares [`read_message_frame_borrowed`]'s full-frame pre-scan so the returned future is
+/// cancellation-safe at any chunk boundary.
 pub async fn read_message_frame_buffered<R: AsyncRead + Unpin>(
     reader: &mut R,
     read_buf: &mut BytesMut,
 ) -> Result<Bytes> {
-    let mut message_buf = BytesMut::new();
-
-    loop {
-        // 1. Ensure at least 2 bytes are available in read_buf for chunk header
-        while read_buf.len() < 2 {
-            let bytes_read = reader.read_buf(read_buf).await.map_err(|e| {
-                NetError::ConnectionFailed(format!("Failed to read chunk header: {}", e))
-            })?;
-            if bytes_read == 0 {
-                return Err(NetError::ConnectionFailed(
-                    "Connection closed by peer while waiting for chunk header".to_string(),
-                ));
-            }
-        }
-
-        let chunk_size = u16::from_be_bytes([read_buf[0], read_buf[1]]) as usize;
-        read_buf.advance(2);
-
-        if chunk_size == 0 {
-            if message_buf.is_empty() {
-                // Bolt NOOP keepalive chunk (0x00 0x00) sent while awaiting results.
-                continue;
-            }
-            // End of message frame reached
-            break;
-        }
-
-        if message_buf.len() + chunk_size > MAX_BOLT_MESSAGE_SIZE {
-            return Err(NetError::ProtocolError(format!(
-                "Bolt message frame exceeded maximum allowed size of {} bytes",
-                MAX_BOLT_MESSAGE_SIZE
-            )));
-        }
-
-        // 2. Ensure all chunk_size bytes for payload are present in read_buf
-        while read_buf.len() < chunk_size {
-            let bytes_read = reader.read_buf(read_buf).await.map_err(|e| {
-                NetError::ConnectionFailed(format!("Failed to read chunk payload: {}", e))
-            })?;
-            if bytes_read == 0 {
-                return Err(NetError::ConnectionFailed(
-                    "Connection closed by peer mid-chunk payload".to_string(),
-                ));
-            }
-        }
-
-        message_buf.extend_from_slice(&read_buf[..chunk_size]);
-        read_buf.advance(chunk_size);
-    }
-
-    Ok(message_buf.freeze())
+    let mut scratch = Vec::new();
+    let frame = read_message_frame_borrowed(reader, read_buf, &mut scratch).await?;
+    Ok(Bytes::copy_from_slice(&frame))
 }
 
 /// Zero-copy / zero-allocation view of a single Bolt message frame read from a buffered stream.
@@ -145,7 +100,8 @@ pub async fn read_message_frame_borrowed<'a, R: AsyncRead + Unpin>(
     read_buf: &'a mut BytesMut,
     scratch: &'a mut Vec<u8>,
 ) -> Result<BoltFrame<'a>> {
-    // 1. Read the first non-empty chunk header (skipping NOOP 0x00 0x00 keepalive chunks).
+    // 1. Skip leading NOOP keepalive chunks (`0x00 0x00`) at frame boundaries without
+    // consuming any real message header until the entire message frame is buffered.
     let first_chunk_size = loop {
         while read_buf.len() < 2 {
             let bytes_read = reader.read_buf(read_buf).await.map_err(|e| {
@@ -158,9 +114,9 @@ pub async fn read_message_frame_borrowed<'a, R: AsyncRead + Unpin>(
             }
         }
         let chunk_size = u16::from_be_bytes([read_buf[0], read_buf[1]]) as usize;
-        read_buf.advance(2);
         if chunk_size == 0 {
-            // Bolt NOOP keepalive chunk (0x00 0x00) sent while awaiting results.
+            // Bolt NOOP keepalive chunk (0x00 0x00) at frame boundary; safe to consume.
+            read_buf.advance(2);
             continue;
         }
         if chunk_size > MAX_BOLT_MESSAGE_SIZE {
@@ -172,11 +128,15 @@ pub async fn read_message_frame_borrowed<'a, R: AsyncRead + Unpin>(
         break chunk_size;
     };
 
-    // 2. Ensure the first chunk payload plus the following 2-byte next-chunk header are buffered.
-    let needed = first_chunk_size + 2;
-    if read_buf.len() < needed {
-        read_buf.reserve(needed - read_buf.len());
-        while read_buf.len() < needed {
+    // 2. Scan the entire message frame (through terminating `0x00 0x00`) into `read_buf`
+    // WITHOUT advancing past partial chunks, keeping this future 100% cancellation-safe.
+    let mut scan = 2 + first_chunk_size;
+    let mut total_payload = first_chunk_size;
+    let mut is_multi_chunk = false;
+
+    if read_buf.len() < scan + 2 {
+        read_buf.reserve(scan + 2 - read_buf.len());
+        while read_buf.len() < scan + 2 {
             let bytes_read = reader.read_buf(read_buf).await.map_err(|e| {
                 NetError::ConnectionFailed(format!("Failed to read chunk payload: {}", e))
             })?;
@@ -188,49 +148,23 @@ pub async fn read_message_frame_borrowed<'a, R: AsyncRead + Unpin>(
         }
     }
 
-    // 3. Fast path: single-chunk message terminated immediately by `0x00 0x00`.
-    if read_buf[first_chunk_size] == 0 && read_buf[first_chunk_size + 1] == 0 {
-        return Ok(BoltFrame::Direct {
-            read_buf,
-            payload_len: first_chunk_size,
-            consume_len: needed,
-        });
-    }
-
-    // 4. Multi-chunk path: reassemble chunks into reusable `scratch` buffer.
-    scratch.clear();
-    scratch.extend_from_slice(&read_buf[..first_chunk_size]);
-    read_buf.advance(first_chunk_size);
-
     loop {
-        while read_buf.len() < 2 {
-            let bytes_read = reader.read_buf(read_buf).await.map_err(|e| {
-                NetError::ConnectionFailed(format!("Failed to read chunk header: {}", e))
-            })?;
-            if bytes_read == 0 {
-                return Err(NetError::ConnectionFailed(
-                    "Connection closed by peer while waiting for chunk header".to_string(),
-                ));
-            }
-        }
-
-        let chunk_size = u16::from_be_bytes([read_buf[0], read_buf[1]]) as usize;
-        read_buf.advance(2);
-
-        if chunk_size == 0 {
+        let next_size = u16::from_be_bytes([read_buf[scan], read_buf[scan + 1]]) as usize;
+        if next_size == 0 {
             break;
         }
-
-        if scratch.len() + chunk_size > MAX_BOLT_MESSAGE_SIZE {
+        is_multi_chunk = true;
+        if total_payload + next_size > MAX_BOLT_MESSAGE_SIZE {
             return Err(NetError::ProtocolError(format!(
                 "Bolt message frame exceeded maximum allowed size of {} bytes",
                 MAX_BOLT_MESSAGE_SIZE
             )));
         }
-
-        if read_buf.len() < chunk_size {
-            read_buf.reserve(chunk_size - read_buf.len());
-            while read_buf.len() < chunk_size {
+        let next_end = scan + 2 + next_size;
+        let needed_with_next_hdr = next_end + 2;
+        if read_buf.len() < needed_with_next_hdr {
+            read_buf.reserve(needed_with_next_hdr - read_buf.len());
+            while read_buf.len() < needed_with_next_hdr {
                 let bytes_read = reader.read_buf(read_buf).await.map_err(|e| {
                     NetError::ConnectionFailed(format!("Failed to read chunk payload: {}", e))
                 })?;
@@ -241,10 +175,31 @@ pub async fn read_message_frame_borrowed<'a, R: AsyncRead + Unpin>(
                 }
             }
         }
-
-        scratch.extend_from_slice(&read_buf[..chunk_size]);
-        read_buf.advance(chunk_size);
+        total_payload += next_size;
+        scan = next_end;
     }
+
+    // 3. Entire message frame is buffered; synchronously extract without any await points.
+    if !is_multi_chunk {
+        read_buf.advance(2);
+        return Ok(BoltFrame::Direct {
+            read_buf,
+            payload_len: first_chunk_size,
+            consume_len: first_chunk_size + 2,
+        });
+    }
+
+    // 4. Multi-chunk path: reassemble chunks into reusable `scratch` buffer.
+    scratch.clear();
+    scratch.reserve(total_payload);
+    let mut copy_pos = 0usize;
+    while copy_pos < scan {
+        let size = u16::from_be_bytes([read_buf[copy_pos], read_buf[copy_pos + 1]]) as usize;
+        copy_pos += 2;
+        scratch.extend_from_slice(&read_buf[copy_pos..copy_pos + size]);
+        copy_pos += size;
+    }
+    read_buf.advance(scan + 2);
 
     Ok(BoltFrame::Buffered(scratch.as_slice()))
 }

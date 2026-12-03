@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import math
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import polars as pl
@@ -16,6 +17,7 @@ from voyager_ogm.bridges.base import (
     BufferedBridgeStream,
     BulkExecutionResult,
     SyncBridgeStreamAsAsync,
+    apply_bridge_options,
     validate_pagination_parameters,
 )
 from voyager_ogm.codecs import (
@@ -30,6 +32,7 @@ from voyager_ogm.entities import (
     GraphRelationship,
     convert_driver_value,
 )
+from voyager_ogm.errors import wrap_driver_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json, Point, to_iso_duration
 
@@ -144,21 +147,41 @@ class FalkorDBBridge:
             self.graph = client.select_graph(value)
 
     def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Executes a Cypher statement on FalkorDB.
 
-        Args:
-            statement: Cypher statement.
-            parameters: Query parameters.
-
-        Returns:
-            List of record dictionaries.
+        FalkorDB has no out-of-band query cancel packet; when ``timeout`` is provided it
+        is forwarded as ``TIMEOUT <ms>`` on ``GRAPH.QUERY``.
         """
         validate_pagination_parameters(statement, parameters)
+        db, to, _, _ = apply_bridge_options(
+            "falkordb",
+            supported=frozenset({"database", "timeout"}),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
         params = _adapt_falkordb_parameters(parameters or {})
+        client = getattr(self, "client", None)
+        target_graph = (
+            client.select_graph(db)
+            if (db is not None and client is not None and hasattr(client, "select_graph"))
+            else self.graph
+        )
+        query_kwargs: dict[str, Any] = {}
+        if to is not None:
+            query_kwargs["timeout"] = max(1, math.ceil(to * 1000))
         try:
-            res = self.graph.query(statement, params)
+            res = target_graph.query(statement, params, **query_kwargs)
         except Exception as e:
             stmt_lower = statement.strip().lower()
             leading = " ".join(stmt_lower.split()[:3])
@@ -173,6 +196,10 @@ class FalkorDBBridge:
                 )
             )
             err_msg = str(e).lower()
+            if "timed out" in err_msg:
+                raise wrap_driver_error(
+                    e, code="TIMEOUT", engine="falkordb", backend="bridge"
+                ) from e
             if is_index_ddl and ("already indexed" in err_msg or "no such index" in err_msg):
                 return BridgeResult([], columns=())
             raise
@@ -200,40 +227,68 @@ class FalkorDBBridge:
         statement: str,
         parameters: dict[str, Any] | None = None,
         fetch_size: int = 1_000,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> BufferedBridgeStream:
-        """Slices a fully-buffered FalkorDB result into ``fetch_size``-row batches.
+        """Slices a fully-buffered FalkorDB result into ``fetch_size``-row batches."""
+        return BufferedBridgeStream.from_records(
+            self.execute(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            ),
+            fetch_size,
+        )
 
-        RESP ``GRAPH.QUERY`` returns the complete result set in one reply and
-        FalkorDB has no server-side cursor, so the decoded rows are already in
-        memory by the time the first batch is yielded.
-
-        Args:
-            statement: Cypher statement.
-            parameters: Query parameters.
-            fetch_size: Maximum rows per yielded batch.
-
-        Returns:
-            A buffered stream over the decoded result rows.
-        """
-        return BufferedBridgeStream.from_records(self.execute(statement, parameters), fetch_size)
-
-    def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
+    def execute_to_arrow(
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> Any:
         """Executes Cypher statement and returns a canonical Apache Arrow Table."""
-        return records_to_arrow(self.execute(statement, parameters))
+        return records_to_arrow(
+            self.execute(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
-        """Executes Cypher statement and returns Polars DataFrame.
-
-        Args:
-            statement: Cypher statement.
-            parameters: Query parameters.
-
-        Returns:
-            Polars DataFrame.
-        """
-        return arrow_table_to_polars(self.execute_to_arrow(statement, parameters))
+        """Executes Cypher statement and returns Polars DataFrame."""
+        return arrow_table_to_polars(
+            self.execute_to_arrow(
+                statement,
+                parameters,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            )
+        )
 
     def execute_bulk(
         self,
@@ -336,44 +391,104 @@ class AsyncFalkorDBBridge:
         self.sync_bridge.graph_name = value
 
     async def execute(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Asynchronously executes query."""
-        return await asyncio.to_thread(self.sync_bridge.execute, statement, parameters)
+        db, to, _, _ = apply_bridge_options(
+            "falkordb",
+            supported=frozenset({"database", "timeout"}),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        return await asyncio.to_thread(
+            lambda: self.sync_bridge.execute(statement, parameters, database=db, timeout=to)
+        )
 
     async def stream(
         self,
         statement: str,
         parameters: dict[str, Any] | None = None,
         fetch_size: int = 1_000,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> SyncBridgeStreamAsAsync:
-        """Slices a fully-buffered FalkorDB result into batches off the event loop.
-
-        FalkorDB has no server-side cursor: the complete RESP result is decoded
-        before the first batch, so this stream is not constant-memory.
-
-        Args:
-            statement: Cypher statement.
-            parameters: Query parameters.
-            fetch_size: Maximum rows per yielded batch.
-
-        Returns:
-            An async wrapper over the buffered bridge stream.
-        """
-        stream = await asyncio.to_thread(self.sync_bridge.stream, statement, parameters, fetch_size)
+        """Slices a fully-buffered FalkorDB result into batches off the event loop."""
+        db, to, _, _ = apply_bridge_options(
+            "falkordb",
+            supported=frozenset({"database", "timeout"}),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        stream = await asyncio.to_thread(
+            lambda: self.sync_bridge.stream(
+                statement, parameters, fetch_size, database=db, timeout=to
+            )
+        )
         return SyncBridgeStreamAsAsync(stream, offload=True)
 
     async def execute_to_arrow(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> Any:
         """Asynchronously executes query returning a canonical Apache Arrow Table."""
-        return await asyncio.to_thread(self.sync_bridge.execute_to_arrow, statement, parameters)
+        db, to, _, _ = apply_bridge_options(
+            "falkordb",
+            supported=frozenset({"database", "timeout"}),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        return await asyncio.to_thread(
+            lambda: self.sync_bridge.execute_to_arrow(
+                statement, parameters, database=db, timeout=to
+            )
+        )
 
     async def execute_to_polars(
-        self, statement: str, parameters: dict[str, Any] | None = None
+        self,
+        statement: str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """Asynchronously streams query results to Polars DataFrame."""
-        return await asyncio.to_thread(self.sync_bridge.execute_to_polars, statement, parameters)
+        db, to, _, _ = apply_bridge_options(
+            "falkordb",
+            supported=frozenset({"database", "timeout"}),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        return await asyncio.to_thread(
+            lambda: self.sync_bridge.execute_to_polars(
+                statement, parameters, database=db, timeout=to
+            )
+        )
 
     async def execute_bulk(
         self,

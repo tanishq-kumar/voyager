@@ -7,13 +7,130 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::bolt::BoltValue;
+use crate::cancel::CancelHandle;
 use crate::error::{NetError, Result};
 use crate::params::ParamValue;
 use crate::stream::{ResultChunk, StreamCursor, StreamOptions};
 use crate::value::arrow::{ColumnHint, values_to_record_batch_with_hints};
 use crate::value::result::ResultValue;
+
+/// Non-fatal diagnostic warning recorded while applying [`ExecuteOptions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverWarning {
+    /// Registered diagnostic code (for example `"DRIVER_OPTION_IGNORED"`).
+    pub code: String,
+    /// Option name that triggered the warning (for example `"tx_metadata"`).
+    pub option: String,
+    /// Engine name that ignored the option (for example `"postgres"` or `"falkordb"`).
+    pub engine: String,
+    /// Optional extra detail describing why the option was ignored.
+    pub detail: String,
+}
+
+impl DriverWarning {
+    /// Creates a `DRIVER_OPTION_IGNORED` warning for an unsupported per-call option.
+    pub fn option_ignored(
+        option: impl Into<String>,
+        engine: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: "DRIVER_OPTION_IGNORED".to_string(),
+            option: option.into(),
+            engine: engine.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Per-call execution options for queries, streams, and explicit transactions.
+///
+/// Any `None` field inherits the connection or session default.
+#[derive(Debug, Clone, Default)]
+pub struct ExecuteOptions {
+    /// Target logical database or graph name.
+    pub database: Option<String>,
+    /// Per-call execution timeout.
+    pub timeout: Option<Duration>,
+    /// Key-value transaction metadata attached to Bolt `RUN`/`BEGIN` frames.
+    pub tx_metadata: Option<HashMap<String, ParamValue>>,
+    /// Causal consistency bookmarks passed to Neo4j Bolt `RUN`/`BEGIN` frames.
+    pub bookmarks: Option<Vec<String>>,
+    /// Optional cooperative cancellation handle monitored while awaiting I/O.
+    pub cancel: Option<CancelHandle>,
+}
+
+impl ExecuteOptions {
+    /// Creates an empty [`ExecuteOptions`] instance using session/connection defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the target database or graph name for this call.
+    pub fn with_database(mut self, database: impl Into<String>) -> Self {
+        self.database = Some(database.into());
+        self
+    }
+
+    /// Sets the execution timeout for this call.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Attaches transaction metadata parameters for this call.
+    pub fn with_tx_metadata(mut self, tx_metadata: HashMap<String, ParamValue>) -> Self {
+        self.tx_metadata = Some(tx_metadata);
+        self
+    }
+
+    /// Attaches causal consistency bookmarks for this call.
+    pub fn with_bookmarks(mut self, bookmarks: Vec<String>) -> Self {
+        self.bookmarks = Some(bookmarks);
+        self
+    }
+
+    /// Attaches a cooperative [`CancelHandle`] to abort this call mid-flight.
+    pub fn with_cancel(mut self, cancel: CancelHandle) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Returns `true` when no per-call option fields are set.
+    pub fn is_empty(&self) -> bool {
+        self.database.is_none()
+            && self.timeout.is_none()
+            && self.tx_metadata.is_none()
+            && self.bookmarks.is_none()
+            && self.cancel.is_none()
+    }
+
+    /// Validates caller-supplied options before dispatching I/O.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(timeout) = self.timeout
+            && timeout.is_zero()
+        {
+            return Err(NetError::UnsupportedOption(
+                "Execution timeout must be greater than zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Converts a positive `Duration` to whole milliseconds (clamping sub-ms positives to `1`).
+    #[cfg(any(feature = "bolt", feature = "redis"))]
+    pub(crate) fn duration_to_ms_ceil(timeout: Duration) -> Option<i64> {
+        if timeout.is_zero() {
+            return None;
+        }
+        let ms = timeout.as_millis();
+        let clamped = if ms == 0 { 1 } else { ms.min(i64::MAX as u128) };
+        Some(clamped as i64)
+    }
+}
 
 /// Selects the primary in-memory representation produced by query execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,6 +212,10 @@ pub struct QueryResult {
     /// Per-column Arrow conversion hints preserved alongside `result_rows`
     /// so lazy Arrow materialization matches `ResultMode::Arrow` identically.
     pub column_hints: Vec<ColumnHint>,
+    /// Last causal bookmark returned by the server (Bolt `SUCCESS.bookmark`), if any.
+    pub last_bookmark: Option<String>,
+    /// Non-fatal driver warnings emitted while honoring [`ExecuteOptions`].
+    pub warnings: Vec<DriverWarning>,
 }
 
 impl QueryResult {
@@ -108,6 +229,8 @@ impl QueryResult {
             bolt_rows: None,
             result_rows: None,
             column_hints: Vec::new(),
+            last_bookmark: None,
+            warnings: Vec::new(),
         }
     }
 
@@ -128,6 +251,8 @@ impl QueryResult {
             bolt_rows: None,
             result_rows: Some(Arc::new(rows)),
             column_hints,
+            last_bookmark: None,
+            warnings: Vec::new(),
         }
     }
 
@@ -153,6 +278,8 @@ impl QueryResult {
             bolt_rows: None,
             result_rows: None,
             column_hints: Vec::new(),
+            last_bookmark: None,
+            warnings: Vec::new(),
         }
     }
 
@@ -253,6 +380,27 @@ pub trait AsyncConnection: Send + Sync {
         self.execute(query, params).await
     }
 
+    /// Executes a parameterized query with an explicit [`ResultMode`] and [`ExecuteOptions`].
+    async fn execute_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        mode: ResultMode,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        options.validate()?;
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(CancelHandle::is_cancelled)
+        {
+            return Err(NetError::Cancelled(
+                "Query cancelled before execution".to_string(),
+            ));
+        }
+        self.execute_with_mode(query, params, mode).await
+    }
+
     /// Sends a lightweight liveness probe / ping to verify socket connectivity.
     async fn ping(&mut self) -> Result<()>;
 
@@ -306,6 +454,27 @@ pub trait AsyncConnection: Send + Sync {
         Err(NetError::TransactionError(
             "This backend does not support transactions".to_string(),
         ))
+    }
+
+    /// Begins an explicit database transaction using caller [`ExecuteOptions`].
+    ///
+    /// Returns any non-fatal [`DriverWarning`]s produced while processing `options`.
+    async fn begin_transaction_with_options(
+        &mut self,
+        options: &ExecuteOptions,
+    ) -> Result<Vec<DriverWarning>> {
+        options.validate()?;
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(CancelHandle::is_cancelled)
+        {
+            return Err(NetError::Cancelled(
+                "Transaction begin cancelled before execution".to_string(),
+            ));
+        }
+        self.begin_transaction().await?;
+        Ok(Vec::new())
     }
 
     /// Commits the explicit database transaction currently open on this connection.
@@ -365,6 +534,39 @@ pub trait AsyncConnection: Send + Sync {
         Ok(StreamCursor::from_query_result(result, fetch_size))
     }
 
+    /// Opens a pull-based result stream cursor honoring per-call [`ExecuteOptions`].
+    async fn open_stream_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        stream_options: &StreamOptions,
+        exec_options: &ExecuteOptions,
+    ) -> Result<(StreamCursor, Vec<DriverWarning>)> {
+        exec_options.validate()?;
+        if exec_options
+            .cancel
+            .as_ref()
+            .is_some_and(CancelHandle::is_cancelled)
+        {
+            return Err(NetError::Cancelled(
+                "Stream cancelled before opening".to_string(),
+            ));
+        }
+        if !exec_options.is_empty() {
+            let fetch_size = stream_options.validate_fetch_size()?;
+            let mut result = self
+                .execute_with_options(query, params, ResultMode::Rows, exec_options)
+                .await?;
+            let warnings = std::mem::take(&mut result.warnings);
+            return Ok((
+                StreamCursor::from_query_result(result, fetch_size),
+                warnings,
+            ));
+        }
+        let cursor = self.open_stream(query, params, stream_options).await?;
+        Ok((cursor, Vec::new()))
+    }
+
     /// Pulls the next bounded chunk of rows from an open [`StreamCursor`], or `Ok(None)` when exhausted.
     async fn next_stream_chunk(
         &mut self,
@@ -383,6 +585,20 @@ pub trait AsyncConnection: Send + Sync {
         }
     }
 
+    /// Pulls the next bounded chunk of rows while monitoring an optional [`CancelHandle`].
+    async fn next_stream_chunk_with_cancel(
+        &mut self,
+        cursor: &mut StreamCursor,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Option<ResultChunk>> {
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Err(NetError::Cancelled(
+                "Stream cancelled before next chunk".to_string(),
+            ));
+        }
+        self.next_stream_chunk(cursor).await
+    }
+
     /// Closes an open [`StreamCursor`], discarding any unread server-side rows.
     async fn close_stream(&mut self, cursor: &mut StreamCursor) -> Result<()> {
         match cursor {
@@ -399,6 +615,20 @@ pub trait AsyncConnection: Send + Sync {
                 "PostgreSQL stream cursor passed to non-PostgreSQL connection".to_string(),
             )),
         }
+    }
+
+    /// Closes an open [`StreamCursor`] while honoring an optional [`CancelHandle`].
+    async fn close_stream_with_cancel(
+        &mut self,
+        cursor: &mut StreamCursor,
+        _cancel: Option<&CancelHandle>,
+    ) -> Result<()> {
+        self.close_stream(cursor).await
+    }
+
+    /// Returns the most recent causal consistency bookmark seen by this connection, if supported.
+    fn last_bookmark(&self) -> Option<&str> {
+        None
     }
 
     /// Timeout applied when closing an active stream cursor (defaults to 5 seconds).
@@ -424,6 +654,18 @@ impl AsyncConnection for Box<dyn AsyncConnection> {
         mode: ResultMode,
     ) -> Result<QueryResult> {
         (**self).execute_with_mode(query, params, mode).await
+    }
+
+    async fn execute_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        mode: ResultMode,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        (**self)
+            .execute_with_options(query, params, mode, options)
+            .await
     }
 
     async fn ping(&mut self) -> Result<()> {
@@ -466,6 +708,13 @@ impl AsyncConnection for Box<dyn AsyncConnection> {
         (**self).begin_transaction().await
     }
 
+    async fn begin_transaction_with_options(
+        &mut self,
+        options: &ExecuteOptions,
+    ) -> Result<Vec<DriverWarning>> {
+        (**self).begin_transaction_with_options(options).await
+    }
+
     async fn commit_transaction(&mut self) -> Result<()> {
         (**self).commit_transaction().await
     }
@@ -499,6 +748,18 @@ impl AsyncConnection for Box<dyn AsyncConnection> {
         (**self).open_stream(query, params, options).await
     }
 
+    async fn open_stream_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        stream_options: &StreamOptions,
+        exec_options: &ExecuteOptions,
+    ) -> Result<(StreamCursor, Vec<DriverWarning>)> {
+        (**self)
+            .open_stream_with_options(query, params, stream_options, exec_options)
+            .await
+    }
+
     async fn next_stream_chunk(
         &mut self,
         cursor: &mut StreamCursor,
@@ -506,8 +767,28 @@ impl AsyncConnection for Box<dyn AsyncConnection> {
         (**self).next_stream_chunk(cursor).await
     }
 
+    async fn next_stream_chunk_with_cancel(
+        &mut self,
+        cursor: &mut StreamCursor,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Option<ResultChunk>> {
+        (**self).next_stream_chunk_with_cancel(cursor, cancel).await
+    }
+
     async fn close_stream(&mut self, cursor: &mut StreamCursor) -> Result<()> {
         (**self).close_stream(cursor).await
+    }
+
+    async fn close_stream_with_cancel(
+        &mut self,
+        cursor: &mut StreamCursor,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<()> {
+        (**self).close_stream_with_cancel(cursor, cancel).await
+    }
+
+    fn last_bookmark(&self) -> Option<&str> {
+        (**self).last_bookmark()
     }
 
     fn stream_close_timeout(&self) -> std::time::Duration {

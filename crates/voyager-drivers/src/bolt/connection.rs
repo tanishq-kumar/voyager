@@ -15,15 +15,18 @@ use super::decode_result::{
     decode_run_success_metadata, peek_bolt_message_tag,
 };
 use super::messages::{
-    BoltRequest, BoltResponse, encode_discard_message, encode_pull_all_message,
-    encode_pull_message, encode_run_message,
+    BoltRequest, BoltResponse, BoltRunExtra, encode_begin_message, encode_discard_message,
+    encode_pull_all_message, encode_pull_message, encode_run_message,
 };
 use super::packstream::BoltValue;
 use super::stream::{
     encode_chunks, read_message_frame_borrowed, read_message_frame_buffered, write_message_frame,
 };
+use crate::cancel::CancelHandle;
 use crate::config::{Auth, ConnectionConfig};
-use crate::engine::{AsyncConnection, QueryResult, QuerySummary, ResultMode};
+use crate::engine::{
+    AsyncConnection, DriverWarning, ExecuteOptions, QueryResult, QuerySummary, ResultMode,
+};
 use crate::error::{NetError, Result};
 use crate::params::ParamValue;
 use crate::stream::{ResultChunk, StreamCursor, StreamOptions};
@@ -64,6 +67,7 @@ pub struct BoltStreamCursor {
     pub(crate) failed: bool,
     pub(crate) wire_clean: bool,
     pub(crate) cancelled_mid_read: bool,
+    pub(crate) query_timeout: Option<Duration>,
 }
 
 impl BoltStreamCursor {
@@ -127,6 +131,78 @@ impl BoltStreamCursor {
 }
 
 const MAX_RETAINED_WRITE_BUF_CAPACITY: usize = 64 * 1024;
+const BOLT_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default, Clone, Copy)]
+struct BoltWireCancelState {
+    write_started: bool,
+    write_finished: bool,
+    pending_replies: usize,
+}
+
+fn bolt_failure_is_timeout(code: &str, msg: &str) -> bool {
+    let lc = code.to_ascii_lowercase();
+    let lm = msg.to_ascii_lowercase();
+    lc.contains("timedout")
+        || lc.contains("timeout")
+        || lm.contains("transaction timeout")
+        || lm.contains("execution timeout")
+        || lm.contains("timed out")
+}
+
+fn bolt_failure_to_error(code: &str, msg: &str) -> NetError {
+    if bolt_failure_is_timeout(code, msg) {
+        NetError::Timeout(format!("{code}: {msg}"))
+    } else {
+        NetError::ProtocolError(format!("{code}: {msg}"))
+    }
+}
+
+macro_rules! await_bolt_cancellable {
+    ($self:ident, $wire_state:ident, $cancel:expr, $effective_timeout:expr, $label:expr, $io_expr:expr) => {{
+        let deadline = $effective_timeout.map(|d| tokio::time::Instant::now() + d);
+        enum RaceBreak {
+            Cancelled,
+            TimedOut,
+            Done,
+        }
+        let mut io_res = None;
+        let race_break = {
+            let io_fut = $io_expr;
+            tokio::pin!(io_fut);
+            let cancel_fut = async {
+                match $cancel {
+                    Some(c) => c.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let sleep_fut = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancel_fut => RaceBreak::Cancelled,
+                _ = sleep_fut => RaceBreak::TimedOut,
+                res = &mut io_fut => {
+                    io_res = Some(res);
+                    RaceBreak::Done
+                }
+            }
+        };
+        match race_break {
+            RaceBreak::Done => Ok(io_res.expect("io_fut resolved")),
+            RaceBreak::Cancelled => Err(NetError::Cancelled(format!("{} cancelled", $label))),
+            RaceBreak::TimedOut => Err(NetError::Timeout(format!(
+                "{} timed out after {:?}",
+                $label,
+                $effective_timeout.expect("timeout present")
+            ))),
+        }
+    }};
+}
 
 #[inline]
 fn clear_reusable_buf(buf: &mut BytesMut, default_cap: usize) {
@@ -754,6 +830,264 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         self.begin_tx_with_options(database, None, None, None).await
     }
 
+    /// Returns `true` when the connected peer identifies as Memgraph.
+    fn is_memgraph(&self) -> bool {
+        self.server_agent
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("memgraph"))
+    }
+
+    fn engine_name(&self) -> &'static str {
+        if self.is_memgraph() {
+            "memgraph"
+        } else {
+            "neo4j"
+        }
+    }
+
+    fn validate_execute_options(
+        &self,
+        options: &ExecuteOptions,
+        allow_tx_controls: bool,
+    ) -> Result<Vec<DriverWarning>> {
+        options.validate()?;
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(CancelHandle::is_cancelled)
+        {
+            return Err(NetError::Cancelled(
+                "Operation cancelled before dispatch".to_string(),
+            ));
+        }
+
+        let mut warnings = Vec::new();
+        if let Some(ref db) = options.database {
+            if self.version.major < 4 {
+                return Err(NetError::UnsupportedOption(format!(
+                    "Per-call 'database' override requires Bolt v4.0+ (negotiated v{}.{})",
+                    self.version.major, self.version.minor
+                )));
+            }
+            if self.in_transaction && !allow_tx_controls {
+                return Err(NetError::UnsupportedOption(
+                    "Per-call 'database' cannot be changed inside an active Bolt transaction"
+                        .to_string(),
+                ));
+            }
+            if self.is_memgraph() && db != "memgraph" {
+                return Err(NetError::UnsupportedOption(format!(
+                    "Memgraph supports only the 'memgraph' database; got '{db}'"
+                )));
+            }
+        }
+
+        if options.bookmarks.is_some() {
+            if self.is_memgraph() {
+                return Err(NetError::UnsupportedOption(
+                    "Memgraph does not support causal consistency bookmarks".to_string(),
+                ));
+            }
+            if self.in_transaction && !allow_tx_controls {
+                return Err(NetError::UnsupportedOption(
+                    "Bookmarks cannot be supplied to statements inside an active transaction; pass them to transaction()".to_string(),
+                ));
+            }
+        }
+
+        if self.in_transaction
+            && !allow_tx_controls
+            && options
+                .tx_metadata
+                .as_ref()
+                .is_some_and(|meta| !meta.is_empty())
+        {
+            warnings.push(DriverWarning::option_ignored(
+                "tx_metadata",
+                self.engine_name(),
+                "ignored on individual statements inside an active transaction; pass tx_metadata to transaction()",
+            ));
+        }
+
+        Ok(warnings)
+    }
+
+    /// Sends an in-band Bolt `RESET` after client cancellation or timeout and drains all
+    /// outstanding server frames so the socket returns cleanly to the pool when possible.
+    async fn recover_after_cancel(
+        &mut self,
+        wire_state: BoltWireCancelState,
+        reason: NetError,
+    ) -> NetError {
+        if !wire_state.write_started {
+            return reason;
+        }
+        if !wire_state.write_finished {
+            self.is_valid = false;
+            self.pending_reset = false;
+            return reason;
+        }
+
+        self.is_valid = false;
+        let drain_res = timeout(BOLT_CANCEL_DRAIN_TIMEOUT, async {
+            self.send_request(&BoltRequest::Reset).await?;
+            let mut remaining = wire_state.pending_replies;
+            loop {
+                let frame = read_message_frame_borrowed(
+                    &mut self.stream,
+                    &mut self.read_buf,
+                    &mut self.frame_buf,
+                )
+                .await?;
+                match peek_bolt_message_tag(&frame) {
+                    Some(0x71) => {
+                        // Record from cancelled PULL; discard without PackStream decoding.
+                        continue;
+                    }
+                    Some(0x70) | Some(0x7F) | Some(0x7E) => {
+                        if remaining > 0 {
+                            remaining -= 1;
+                            continue;
+                        }
+                        let is_success = peek_bolt_message_tag(&frame) == Some(0x70);
+                        return Ok::<bool, NetError>(is_success);
+                    }
+                    _ => {
+                        let mut owned = bytes::Bytes::copy_from_slice(&frame);
+                        drop(frame);
+                        match BoltResponse::decode(&mut owned)? {
+                            BoltResponse::Record { .. } => continue,
+                            BoltResponse::Success { .. } => {
+                                if remaining > 0 {
+                                    remaining -= 1;
+                                    continue;
+                                }
+                                return Ok(true);
+                            }
+                            BoltResponse::Failure { .. } | BoltResponse::Ignored { .. } => {
+                                if remaining > 0 {
+                                    remaining -= 1;
+                                    continue;
+                                }
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+
+        match drain_res {
+            Ok(Ok(true)) => {
+                self.pending_reset = false;
+                self.in_transaction = false;
+                self.is_valid = true;
+                if self.frame_buf.capacity() > MAX_RETAINED_WRITE_BUF_CAPACITY {
+                    self.frame_buf = Vec::new();
+                }
+            }
+            _ => {
+                self.pending_reset = false;
+                self.is_valid = false;
+            }
+        }
+
+        reason
+    }
+
+    /// Begins an explicit transaction block with optional [`ExecuteOptions`] and cancel/timeout handling.
+    pub async fn begin_tx_with_execute_options(
+        &mut self,
+        options: &ExecuteOptions,
+    ) -> Result<Vec<DriverWarning>> {
+        let warnings = self.validate_execute_options(options, true)?;
+        if !self.is_valid {
+            return Err(NetError::Closed(
+                "Bolt connection is closed or broken".to_string(),
+            ));
+        }
+
+        let effective_timeout = options.timeout.or(self.query_timeout);
+        let cancel = options.cancel.as_ref();
+        let temporal_major = if self.uses_utc_datetimes() {
+            5
+        } else {
+            self.version.major
+        };
+        let db = if self.version.major >= 4 {
+            options.database.as_deref().or(self.database.as_deref())
+        } else {
+            None
+        };
+        let tx_timeout_ms = effective_timeout.and_then(ExecuteOptions::duration_to_ms_ceil);
+        let extra = BoltRunExtra {
+            db,
+            tx_timeout_ms,
+            tx_metadata: options.tx_metadata.as_ref(),
+            bookmarks: options.bookmarks.as_deref(),
+        };
+
+        clear_reusable_buf(&mut self.write_buf, 256);
+        clear_reusable_buf(&mut self.msg_buf, 128);
+        encode_begin_message(temporal_major, extra, &mut self.msg_buf)?;
+        encode_chunks(&self.msg_buf, &mut self.write_buf);
+
+        let mut wire_state = BoltWireCancelState::default();
+        let outcome = await_bolt_cancellable!(
+            self,
+            wire_state,
+            cancel,
+            effective_timeout,
+            "Bolt transaction begin",
+            self.begin_tx_encoded_io(&mut wire_state)
+        );
+        match outcome {
+            Ok(res) => res.map(|()| warnings),
+            Err(reason) => Err(self.recover_after_cancel(wire_state, reason).await),
+        }
+    }
+
+    async fn begin_tx_encoded_io(&mut self, wire_state: &mut BoltWireCancelState) -> Result<()> {
+        let initial_reset = usize::from(self.pending_reset);
+        self.is_valid = false;
+        wire_state.write_started = true;
+        write_message_frame(&mut self.stream, &self.write_buf).await?;
+        wire_state.write_finished = true;
+        wire_state.pending_replies = 1 + initial_reset;
+
+        if self.pending_reset {
+            self.consume_pending_reset().await?;
+            wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
+        }
+
+        let resp = self.receive_response().await?;
+        wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
+        match resp {
+            BoltResponse::Success { .. } => {
+                self.in_transaction = true;
+                self.is_valid = true;
+                Ok(())
+            }
+            BoltResponse::Failure { metadata } => {
+                let code = metadata
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Neo.ClientError.Transaction.InvalidBookmark");
+                let msg = metadata
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Begin transaction failed");
+                self.send_deferred_reset().await?;
+                Err(bolt_failure_to_error(code, msg))
+            }
+            other => Err(NetError::ProtocolError(format!(
+                "Unexpected BEGIN response: {:?}",
+                other
+            ))),
+        }
+    }
+
     /// Begins an explicit transaction block with optional configuration (bookmarks, metadata, timeout).
     pub async fn begin_tx_with_options(
         &mut self,
@@ -900,18 +1234,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         }
     }
 
-    /// Inner execution routine for `AsyncConnection::execute` / `execute_with_mode` with reused buffers.
-    async fn execute_inner(
+    /// Inner execution routine for `AsyncConnection::execute` / `execute_with_mode` /
+    /// `execute_with_options` with reused buffers and cancellable I/O.
+    async fn execute_inner_with_options(
         &mut self,
         query: &str,
         params: &HashMap<String, ParamValue>,
         mode: Option<ResultMode>,
+        options: &ExecuteOptions,
     ) -> Result<QueryResult> {
+        let warnings = self.validate_execute_options(options, false)?;
         if !self.is_valid {
             return Err(NetError::Closed(
                 "Bolt connection is closed or broken".to_string(),
             ));
         }
+
+        let effective_timeout = options.timeout.or(self.query_timeout);
+        let cancel = options.cancel.as_ref();
 
         // Convert typed ParamValue params to BoltValue matching the negotiated Bolt version.
         let temporal_major = if self.uses_utc_datetimes() {
@@ -920,35 +1260,81 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             self.version.major
         };
         let db = if self.version.major >= 4 && !self.in_transaction {
-            self.database.as_deref()
+            options.database.as_deref().or(self.database.as_deref())
         } else {
             None
         };
-        let tx_timeout_ms = self.query_timeout.map(|to| to.as_millis() as i64);
+        let tx_timeout_ms = if !self.in_transaction {
+            effective_timeout.and_then(ExecuteOptions::duration_to_ms_ceil)
+        } else {
+            None
+        };
+        let tx_metadata = if !self.in_transaction {
+            options.tx_metadata.as_ref()
+        } else {
+            None
+        };
+        let bookmarks = if !self.in_transaction {
+            options.bookmarks.as_deref()
+        } else {
+            None
+        };
+        let extra = BoltRunExtra {
+            db,
+            tx_timeout_ms,
+            tx_metadata,
+            bookmarks,
+        };
 
         // 1. Pipeline RUN + PULL in reused buffers (zero intermediate HashMap/BoltValue/String allocs)
         clear_reusable_buf(&mut self.write_buf, 1024);
         clear_reusable_buf(&mut self.msg_buf, 512);
-        encode_run_message(
-            query,
-            params,
-            temporal_major,
-            db,
-            tx_timeout_ms,
-            &mut self.msg_buf,
-        )?;
+        encode_run_message(query, params, temporal_major, extra, &mut self.msg_buf)?;
         encode_chunks(&self.msg_buf, &mut self.write_buf);
 
         self.msg_buf.clear();
         encode_pull_all_message(&mut self.msg_buf);
         encode_chunks(&self.msg_buf, &mut self.write_buf);
 
-        // Send pipelined requests with sticky invalidation until terminal response
+        let mut wire_state = BoltWireCancelState::default();
+        let outcome = await_bolt_cancellable!(
+            self,
+            wire_state,
+            cancel,
+            effective_timeout,
+            "Query execution",
+            self.execute_encoded_io(mode, &mut wire_state)
+        );
+
+        let mut result = match outcome {
+            Ok(res) => res?,
+            Err(reason) => return Err(self.recover_after_cancel(wire_state, reason).await),
+        };
+        if !warnings.is_empty() {
+            result.warnings.extend(warnings);
+        }
+        Ok(result)
+    }
+
+    async fn execute_encoded_io(
+        &mut self,
+        mode: Option<ResultMode>,
+        wire_state: &mut BoltWireCancelState,
+    ) -> Result<QueryResult> {
+        let initial_reset = usize::from(self.pending_reset);
+        // Send pipelined requests with sticky invalidation until terminal response.
         self.is_valid = false;
+        wire_state.write_started = true;
         write_message_frame(&mut self.stream, &self.write_buf).await?;
+        wire_state.write_finished = true;
+        wire_state.pending_replies = 2 + initial_reset;
+
         // If the previous query failed, its RESET is already in flight; consume the
         // acknowledgement now that this request is on the wire, adding no round trip.
-        self.consume_pending_reset().await?;
+        if self.pending_reset {
+            self.consume_pending_reset().await?;
+            wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
+        }
 
         // 2. Receive RUN response (Expect SUCCESS with column fields)
         let columns: Vec<String> = {
@@ -958,6 +1344,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 &mut self.frame_buf,
             )
             .await?;
+            wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
             if let Some(cols) = decode_run_success_columns(&run_frame)? {
                 cols
             } else {
@@ -985,9 +1372,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                             .unwrap_or("Query failed");
                         // Consume in-flight IGNORED response from pipelined PULL
                         self.receive_response().await?;
+                        wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
                         // Write RESET now; its acknowledgement is consumed by the next request.
                         self.send_deferred_reset().await?;
-                        return Err(NetError::ProtocolError(format!("{}: {}", code, msg)));
+                        return Err(bolt_failure_to_error(code, msg));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(
@@ -1001,6 +1389,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
 
         // 3. Receive stream of RECORD responses directly into ResultValue rows, followed by SUCCESS
         let mut result_rows = Vec::new();
+        let mut query_bookmark: Option<String> = None;
         self.decoder.clear();
 
         let summary = loop {
@@ -1018,8 +1407,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
 
             if let Some(meta) = decode_pull_success_metadata(&frame)? {
+                wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
                 if let Some(bm) = meta.bookmark {
-                    self.last_bookmark = Some(bm);
+                    self.last_bookmark = Some(bm.clone());
+                    query_bookmark = Some(bm);
                 }
                 self.is_valid = true;
                 break meta.summary;
@@ -1038,11 +1429,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     );
                 }
                 BoltResponse::Success { metadata } => {
+                    wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
+                    let prev_bm = self.last_bookmark.clone();
                     self.update_bookmark_from_map(&metadata);
+                    if self.last_bookmark != prev_bm {
+                        query_bookmark = self.last_bookmark.clone();
+                    }
                     self.is_valid = true;
                     break Self::parse_summary_metrics(&metadata);
                 }
                 BoltResponse::Failure { metadata } => {
+                    wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
                     let code = metadata
                         .get("code")
                         .and_then(|v| v.as_str())
@@ -1052,7 +1449,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                         .and_then(|v| v.as_str())
                         .unwrap_or("Stream record failed");
                     self.send_deferred_reset().await?;
-                    return Err(NetError::ProtocolError(format!("{}: {}", code, msg)));
+                    return Err(bolt_failure_to_error(code, msg));
                 }
                 other => {
                     return Err(NetError::ProtocolError(format!(
@@ -1064,13 +1461,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         };
 
         // 4. Produce ResultMode::Rows, ResultMode::Arrow, or legacy execute() output
-        match mode {
-            Some(ResultMode::Rows) => Ok(QueryResult::from_rows(
-                columns,
-                result_rows,
-                Vec::new(),
-                summary,
-            )),
+        let mut result = match mode {
+            Some(ResultMode::Rows) => {
+                QueryResult::from_rows(columns, result_rows, Vec::new(), summary)
+            }
             Some(ResultMode::Arrow) => {
                 let batch = crate::value::arrow::values_to_record_batch(&columns, &result_rows)?;
                 let batches = if batch.num_rows() > 0 || !columns.is_empty() {
@@ -1078,7 +1472,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 } else {
                     Vec::new()
                 };
-                Ok(QueryResult::new(columns, batches, summary))
+                QueryResult::new(columns, batches, summary)
             }
             None => {
                 let batch = crate::value::arrow::values_to_record_batch(&columns, &result_rows)?;
@@ -1090,14 +1484,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     Vec::new()
                 };
 
-                let result = QueryResult::new(columns, batches, summary);
+                let res = QueryResult::new(columns, batches, summary);
                 if let Some(result_rows) = retained_rows {
-                    Ok(result.with_result_rows(result_rows))
+                    res.with_result_rows(result_rows)
                 } else {
-                    Ok(result)
+                    res
                 }
             }
-        }
+        };
+        result.last_bookmark = query_bookmark.or_else(|| self.last_bookmark.clone());
+        Ok(result)
     }
 
     async fn execute_with_timeout(
@@ -1106,20 +1502,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         params: &HashMap<String, ParamValue>,
         mode: Option<ResultMode>,
     ) -> Result<QueryResult> {
-        if let Some(to) = self.query_timeout {
-            match timeout(to, self.execute_inner(query, params, mode)).await {
-                Ok(res) => res,
-                Err(_) => {
-                    self.is_valid = false;
-                    Err(NetError::Timeout(format!(
-                        "Query execution timed out after {:?}",
-                        to
-                    )))
-                }
-            }
-        } else {
-            self.execute_inner(query, params, mode).await
-        }
+        self.execute_inner_with_options(query, params, mode, &ExecuteOptions::default())
+            .await
     }
     /// Writes `RESET` after a failure without waiting for its `SUCCESS`.
     ///
@@ -1212,17 +1596,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         }
     }
 
-    async fn open_stream_inner(
+    async fn open_stream_inner_with_options(
         &mut self,
         query: &str,
         params: &HashMap<String, ParamValue>,
         fetch_size: i64,
-    ) -> Result<StreamCursor> {
+        options: &ExecuteOptions,
+    ) -> Result<(StreamCursor, Vec<DriverWarning>)> {
+        let warnings = self.validate_execute_options(options, false)?;
         if !self.is_valid {
             return Err(NetError::Closed(
                 "Bolt connection is closed or broken".to_string(),
             ));
         }
+
+        let effective_timeout = options.timeout.or(self.query_timeout);
+        let cancel = options.cancel.as_ref();
 
         let temporal_major = if self.uses_utc_datetimes() {
             5
@@ -1230,39 +1619,78 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             self.version.major
         };
         let db = if self.version.major >= 4 && !self.in_transaction {
-            self.database.as_deref()
+            options.database.as_deref().or(self.database.as_deref())
         } else {
             None
         };
         let tx_timeout_ms = if !self.in_transaction {
-            self.query_timeout.map(|to| to.as_millis() as i64)
+            effective_timeout.and_then(ExecuteOptions::duration_to_ms_ceil)
         } else {
             None
+        };
+        let tx_metadata = if !self.in_transaction {
+            options.tx_metadata.as_ref()
+        } else {
+            None
+        };
+        let bookmarks = if !self.in_transaction {
+            options.bookmarks.as_deref()
+        } else {
+            None
+        };
+        let extra = BoltRunExtra {
+            db,
+            tx_timeout_ms,
+            tx_metadata,
+            bookmarks,
         };
 
         clear_reusable_buf(&mut self.write_buf, 1024);
         clear_reusable_buf(&mut self.msg_buf, 512);
-        encode_run_message(
-            query,
-            params,
-            temporal_major,
-            db,
-            tx_timeout_ms,
-            &mut self.msg_buf,
-        )?;
+        encode_run_message(query, params, temporal_major, extra, &mut self.msg_buf)?;
         encode_chunks(&self.msg_buf, &mut self.write_buf);
 
         self.msg_buf.clear();
         encode_pull_message(fetch_size, None, &mut self.msg_buf);
         encode_chunks(&self.msg_buf, &mut self.write_buf);
 
+        let mut wire_state = BoltWireCancelState::default();
+        let outcome = await_bolt_cancellable!(
+            self,
+            wire_state,
+            cancel,
+            effective_timeout,
+            "Opening stream",
+            self.open_stream_encoded_io(fetch_size, options.timeout, &mut wire_state)
+        );
+        match outcome {
+            Ok(res) => res.map(|cursor| (cursor, warnings)),
+            Err(reason) => Err(self.recover_after_cancel(wire_state, reason).await),
+        }
+    }
+
+    async fn open_stream_encoded_io(
+        &mut self,
+        fetch_size: i64,
+        stream_timeout: Option<Duration>,
+        wire_state: &mut BoltWireCancelState,
+    ) -> Result<StreamCursor> {
+        let initial_reset = usize::from(self.pending_reset);
         self.is_valid = false;
+        wire_state.write_started = true;
         write_message_frame(&mut self.stream, &self.write_buf).await?;
-        self.consume_pending_reset().await?;
+        wire_state.write_finished = true;
+        wire_state.pending_replies = 2 + initial_reset;
+
+        if self.pending_reset {
+            self.consume_pending_reset().await?;
+            wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
+        }
 
         let run_frame =
             read_message_frame_borrowed(&mut self.stream, &mut self.read_buf, &mut self.frame_buf)
                 .await?;
+        wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
 
         let (columns, qid, t_first) = if let Some(meta) = decode_run_success_metadata(&run_frame)? {
             (meta.columns, meta.qid, meta.t_first)
@@ -1301,8 +1729,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                         .and_then(|v| v.as_str())
                         .unwrap_or("Query failed");
                     self.receive_response().await?;
+                    wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
                     self.send_deferred_reset().await?;
-                    return Err(NetError::ProtocolError(format!("{}: {}", code, msg)));
+                    return Err(bolt_failure_to_error(code, msg));
                 }
                 other => {
                     return Err(NetError::ProtocolError(format!(
@@ -1330,6 +1759,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             failed: false,
             wire_clean: false,
             cancelled_mid_read: false,
+            query_timeout: stream_timeout,
         }))
     }
 
@@ -1344,12 +1774,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
     async fn next_stream_chunk_io(
         &mut self,
         cursor: &mut BoltStreamCursor,
+        wire_state: &mut BoltWireCancelState,
     ) -> Result<Option<ResultChunk>> {
         let mut empty_has_more_rounds = 0u8;
         let row_cap = cursor.fetch_size.clamp(0, 4_096) as usize;
         loop {
             if !cursor.pull_in_flight {
+                wire_state.write_started = true;
+                wire_state.write_finished = false;
                 self.send_pull(cursor.fetch_size, cursor.qid).await?;
+                wire_state.write_finished = true;
+                wire_state.pending_replies = 1;
                 cursor.pull_in_flight = true;
             }
 
@@ -1371,6 +1806,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 }
 
                 if let Some(meta) = decode_pull_success_metadata(&frame)? {
+                    wire_state.pending_replies = 0;
                     cursor.pull_in_flight = false;
                     cursor.has_more = meta.has_more;
                     cursor.apply_pull_meta(&meta);
@@ -1398,6 +1834,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                         );
                     }
                     BoltResponse::Success { metadata } => {
+                        wire_state.pending_replies = 0;
                         cursor.pull_in_flight = false;
                         let has_more = metadata
                             .get("has_more")
@@ -1417,6 +1854,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                         break;
                     }
                     BoltResponse::Failure { metadata } => {
+                        wire_state.pending_replies = 0;
                         let code = metadata
                             .get("code")
                             .and_then(|v| v.as_str())
@@ -1432,7 +1870,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                         cursor.cancelled_mid_read = false;
                         self.send_deferred_reset().await?;
                         cursor.wire_clean = true;
-                        return Err(NetError::ProtocolError(format!("{}: {}", code, msg)));
+                        return Err(bolt_failure_to_error(code, msg));
                     }
                     BoltResponse::Ignored { .. } => {
                         return Err(NetError::ProtocolError(
@@ -1446,7 +1884,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 if cursor.has_more && !cursor.pull_in_flight {
                     // Prefetch the next chunk while keeping at most one PULL in flight so the
                     // server streams the next batch while the caller processes or hydrates this one.
+                    wire_state.write_started = true;
+                    wire_state.write_finished = false;
                     self.send_pull(cursor.fetch_size, cursor.qid).await?;
+                    wire_state.write_finished = true;
+                    wire_state.pending_replies = 1;
                     cursor.pull_in_flight = true;
                 }
                 if self.frame_buf.capacity() > MAX_RETAINED_WRITE_BUF_CAPACITY {
@@ -1479,7 +1921,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
     async fn next_stream_chunk_inner(
         &mut self,
         cursor: &mut BoltStreamCursor,
+        cancel: Option<&CancelHandle>,
     ) -> Result<Option<ResultChunk>> {
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            if !cursor.finished && !cursor.wire_clean {
+                let wire_state = BoltWireCancelState {
+                    write_started: true,
+                    write_finished: true,
+                    pending_replies: usize::from(cursor.pull_in_flight),
+                };
+                let reason = self
+                    .recover_after_cancel(
+                        wire_state,
+                        NetError::Cancelled("Stream cancelled".into()),
+                    )
+                    .await;
+                let recovered = self.is_valid;
+                cursor.pull_in_flight = false;
+                cursor.has_more = false;
+                cursor.finished = true;
+                cursor.failed = true;
+                cursor.cancelled_mid_read = false;
+                cursor.wire_clean = recovered;
+                return Err(reason);
+            }
+            return Err(NetError::Cancelled(
+                "Stream cancelled before next chunk".to_string(),
+            ));
+        }
+
         if cursor.finished || cursor.failed || !cursor.has_more {
             return Ok(None);
         }
@@ -1491,14 +1961,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             ));
         }
 
+        let effective_timeout = cursor.query_timeout.or(self.query_timeout);
+        let mut wire_state = BoltWireCancelState {
+            write_started: cursor.pull_in_flight,
+            write_finished: cursor.pull_in_flight,
+            pending_replies: usize::from(cursor.pull_in_flight),
+        };
         cursor.cancelled_mid_read = true;
-        let res = self.next_stream_chunk_io(cursor).await;
-        match res {
-            Ok(chunk) => {
+        let outcome = await_bolt_cancellable!(
+            self,
+            wire_state,
+            cancel,
+            effective_timeout,
+            "Streaming next chunk",
+            self.next_stream_chunk_io(cursor, &mut wire_state)
+        );
+
+        match outcome {
+            Ok(Ok(chunk)) => {
                 cursor.cancelled_mid_read = false;
                 Ok(chunk)
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 // Mid-stream DB Failure already called send_deferred_reset() and set
                 // wire_clean=true / failed=true; preserve that recovery state.
                 if !cursor.failed {
@@ -1506,6 +1990,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     cursor.mark_failed_broken();
                 }
                 Err(err)
+            }
+            Err(reason) => {
+                let reason = self.recover_after_cancel(wire_state, reason).await;
+                let recovered = self.is_valid;
+                cursor.pull_in_flight = false;
+                cursor.has_more = false;
+                cursor.finished = true;
+                cursor.failed = true;
+                cursor.cancelled_mid_read = false;
+                cursor.wire_clean = recovered;
+                Err(reason)
             }
         }
     }
@@ -1568,7 +2063,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     cursor.cancelled_mid_read = false;
                     self.send_deferred_reset().await?;
                     cursor.wire_clean = true;
-                    return Err(NetError::ProtocolError(format!("{}: {}", code, msg)));
+                    return Err(bolt_failure_to_error(code, msg));
                 }
                 other => {
                     return Err(NetError::ProtocolError(format!(
@@ -1623,7 +2118,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                         cursor.cancelled_mid_read = false;
                         self.send_deferred_reset().await?;
                         cursor.wire_clean = true;
-                        return Err(NetError::ProtocolError(format!("{}: {}", code, msg)));
+                        return Err(bolt_failure_to_error(code, msg));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(
@@ -1693,62 +2188,80 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncConnection for BoltCo
         self.execute_with_timeout(query, params, Some(mode)).await
     }
 
+    async fn execute_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        mode: ResultMode,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        self.execute_inner_with_options(query, params, Some(mode), options)
+            .await
+    }
+
     async fn open_stream(
         &mut self,
         query: &str,
         params: &HashMap<String, ParamValue>,
         options: &StreamOptions,
     ) -> Result<StreamCursor> {
+        let (cursor, _) = self
+            .open_stream_with_options(query, params, options, &ExecuteOptions::default())
+            .await?;
+        Ok(cursor)
+    }
+
+    async fn open_stream_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        options: &StreamOptions,
+        exec_options: &ExecuteOptions,
+    ) -> Result<(StreamCursor, Vec<DriverWarning>)> {
         if self.version.major < 4 {
             let fetch_size = options.validate_fetch_size()?;
-            let result = self
-                .execute_with_mode(query, params, ResultMode::Rows)
+            let mut result = self
+                .execute_with_options(query, params, ResultMode::Rows, exec_options)
                 .await?;
-            return Ok(StreamCursor::from_query_result(result, fetch_size));
+            let warnings = std::mem::take(&mut result.warnings);
+            return Ok((
+                StreamCursor::from_query_result(result, fetch_size),
+                warnings,
+            ));
         }
 
         let fetch_size = i64::try_from(options.validate_fetch_size()?)
             .map_err(|_| NetError::ProtocolError("Stream fetch_size overflows i64".to_string()))?;
 
-        if let Some(to) = self.query_timeout {
-            match timeout(to, self.open_stream_inner(query, params, fetch_size)).await {
-                Ok(res) => res,
-                Err(_) => {
-                    self.is_valid = false;
-                    Err(NetError::Timeout(format!(
-                        "Opening stream timed out after {:?}",
-                        to
-                    )))
-                }
-            }
-        } else {
-            self.open_stream_inner(query, params, fetch_size).await
-        }
+        self.open_stream_inner_with_options(query, params, fetch_size, exec_options)
+            .await
     }
 
     async fn next_stream_chunk(
         &mut self,
         cursor: &mut StreamCursor,
     ) -> Result<Option<ResultChunk>> {
+        self.next_stream_chunk_with_cancel(cursor, None).await
+    }
+
+    async fn next_stream_chunk_with_cancel(
+        &mut self,
+        cursor: &mut StreamCursor,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Option<ResultChunk>> {
         match cursor {
             StreamCursor::Bolt(bolt_cursor) => {
-                if let Some(to) = self.query_timeout {
-                    match timeout(to, self.next_stream_chunk_inner(bolt_cursor)).await {
-                        Ok(res) => res,
-                        Err(_) => {
-                            self.is_valid = false;
-                            bolt_cursor.mark_failed_broken();
-                            Err(NetError::Timeout(format!(
-                                "Streaming next chunk timed out after {:?}",
-                                to
-                            )))
-                        }
-                    }
-                } else {
-                    self.next_stream_chunk_inner(bolt_cursor).await
-                }
+                self.next_stream_chunk_inner(bolt_cursor, cancel).await
             }
-            StreamCursor::Buffered(_) => Ok(cursor.next_buffered_chunk()),
+            StreamCursor::Buffered(_) => {
+                if cancel.is_some_and(CancelHandle::is_cancelled) {
+                    cursor.close_buffered();
+                    return Err(NetError::Cancelled(
+                        "Stream cancelled before next chunk".to_string(),
+                    ));
+                }
+                Ok(cursor.next_buffered_chunk())
+            }
             #[cfg(feature = "postgres")]
             StreamCursor::Postgres(_) => Err(NetError::ProtocolError(
                 "PostgreSQL stream cursor passed to Bolt connection".to_string(),
@@ -1757,9 +2270,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncConnection for BoltCo
     }
 
     async fn close_stream(&mut self, cursor: &mut StreamCursor) -> Result<()> {
+        self.close_stream_with_cancel(cursor, None).await
+    }
+
+    async fn close_stream_with_cancel(
+        &mut self,
+        cursor: &mut StreamCursor,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<()> {
         match cursor {
             StreamCursor::Bolt(bolt_cursor) => {
-                if let Some(to) = self.query_timeout {
+                if cancel.is_some_and(CancelHandle::is_cancelled)
+                    && !bolt_cursor.wire_clean
+                    && !bolt_cursor.finished
+                {
+                    let wire_state = BoltWireCancelState {
+                        write_started: true,
+                        write_finished: true,
+                        pending_replies: usize::from(bolt_cursor.pull_in_flight),
+                    };
+                    let _ = self
+                        .recover_after_cancel(
+                            wire_state,
+                            NetError::Cancelled("Stream closed after cancel".into()),
+                        )
+                        .await;
+                    bolt_cursor.pull_in_flight = false;
+                    bolt_cursor.has_more = false;
+                    bolt_cursor.finished = true;
+                    bolt_cursor.failed = false;
+                    bolt_cursor.cancelled_mid_read = false;
+                    bolt_cursor.wire_clean = self.is_valid;
+                    return Ok(());
+                }
+                let to = bolt_cursor.query_timeout.or(self.query_timeout);
+                if let Some(to) = to {
                     match timeout(to, self.close_stream_inner(bolt_cursor)).await {
                         Ok(res) => res,
                         Err(_) => {
@@ -1784,6 +2329,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncConnection for BoltCo
                 "PostgreSQL stream cursor passed to Bolt connection".to_string(),
             )),
         }
+    }
+
+    fn last_bookmark(&self) -> Option<&str> {
+        self.last_bookmark.as_deref()
     }
 
     fn stream_close_timeout(&self) -> Duration {
@@ -1853,6 +2402,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncConnection for BoltCo
             None
         };
         self.begin_tx(database.as_deref()).await
+    }
+
+    async fn begin_transaction_with_options(
+        &mut self,
+        options: &ExecuteOptions,
+    ) -> Result<Vec<DriverWarning>> {
+        self.begin_tx_with_execute_options(options).await
     }
 
     async fn commit_transaction(&mut self) -> Result<()> {

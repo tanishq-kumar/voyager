@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use crate::engine::{AsyncConnection, QueryResult, QuerySummary, ResultMode};
+use crate::cancel::CancelHandle;
+use crate::engine::{
+    AsyncConnection, DriverWarning, ExecuteOptions, QueryResult, QuerySummary, ResultMode,
+};
 use crate::error::{NetError, Result};
 use crate::params::ParamValue;
 use crate::pool::PooledConnection;
@@ -50,6 +53,8 @@ pub struct NativeTransaction<C: AsyncConnection + 'static> {
     supports_savepoints: bool,
     has_open_stream: bool,
     summary: QuerySummary,
+    last_bookmark: Option<String>,
+    warnings: Vec<DriverWarning>,
 }
 
 impl<C: AsyncConnection + 'static> NativeTransaction<C> {
@@ -63,7 +68,44 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
             supports_savepoints,
             has_open_stream: false,
             summary: QuerySummary::empty(),
+            last_bookmark: None,
+            warnings: Vec::new(),
         })
+    }
+
+    /// Begins an explicit transaction honoring caller [`ExecuteOptions`].
+    pub async fn begin_with_options(
+        mut conn: PooledConnection<C>,
+        options: &ExecuteOptions,
+    ) -> Result<Self> {
+        let supports_savepoints = conn.supports_savepoints();
+        let warnings = conn.begin_transaction_with_options(options).await?;
+        Ok(Self {
+            conn: Some(conn),
+            state: NativeTransactionState::Active,
+            supports_savepoints,
+            has_open_stream: false,
+            summary: QuerySummary::empty(),
+            last_bookmark: None,
+            warnings,
+        })
+    }
+
+    /// Returns any non-fatal warnings produced when beginning the transaction.
+    pub fn warnings(&self) -> &[DriverWarning] {
+        &self.warnings
+    }
+
+    /// Takes and clears any non-fatal warnings produced when beginning the transaction.
+    pub fn take_warnings(&mut self) -> Vec<DriverWarning> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    /// Returns the most recent causal bookmark observed on this transaction (including after commit).
+    pub fn last_bookmark(&self) -> Option<&str> {
+        self.last_bookmark
+            .as_deref()
+            .or_else(|| self.conn.as_ref().and_then(|c| c.last_bookmark()))
     }
 
     /// Returns the current lifecycle state.
@@ -171,6 +213,46 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
         }
     }
 
+    async fn execute_with_mode_and_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        mode: ResultMode,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        let conn = self.active_conn()?;
+        match conn
+            .execute_with_options(query, params, mode, options)
+            .await
+        {
+            Ok(res) => {
+                if let Some(ref bm) = res.last_bookmark {
+                    self.last_bookmark = Some(bm.clone());
+                }
+                self.accumulate(&res.summary);
+                Ok(res)
+            }
+            Err(err) => {
+                self.state = NativeTransactionState::Failed;
+                Err(err)
+            }
+        }
+    }
+
+    /// Executes a parameterized statement inside the transaction honoring [`ExecuteOptions`].
+    pub async fn execute_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        if options.is_empty() {
+            return self.execute(query, params).await;
+        }
+        self.execute_with_mode_and_options(query, params, ResultMode::Arrow, options)
+            .await
+    }
+
     /// Executes a parameterized statement inside the transaction, retaining decoded
     /// [`ResultValue`](crate::ResultValue) rows without building an Apache Arrow `RecordBatch`.
     pub async fn execute_rows(
@@ -179,6 +261,20 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
         params: &HashMap<String, ParamValue>,
     ) -> Result<QueryResult> {
         self.execute_with_mode(query, params, ResultMode::Rows)
+            .await
+    }
+
+    /// Executes a parameterized statement in [`ResultMode::Rows`] honoring [`ExecuteOptions`].
+    pub async fn execute_rows_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        if options.is_empty() {
+            return self.execute_rows(query, params).await;
+        }
+        self.execute_with_mode_and_options(query, params, ResultMode::Rows, options)
             .await
     }
 
@@ -193,6 +289,20 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
             .await
     }
 
+    /// Executes a parameterized statement in [`ResultMode::Arrow`] honoring [`ExecuteOptions`].
+    pub async fn execute_arrow_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        if options.is_empty() {
+            return self.execute_arrow(query, params).await;
+        }
+        self.execute_with_mode_and_options(query, params, ResultMode::Arrow, options)
+            .await
+    }
+
     /// Opens a pull-based result stream borrowing this transaction.
     ///
     /// Rejects concurrent statements, `commit()`, or another stream while open.
@@ -202,8 +312,30 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
         params: &HashMap<String, ParamValue>,
         options: StreamOptions,
     ) -> Result<TransactionStream<'_, C>> {
-        let cursor = self.open_stream_cursor(query, params, &options).await?;
-        Ok(TransactionStream::new(self, cursor))
+        self.stream_with_options(query, params, options, &ExecuteOptions::default())
+            .await
+    }
+
+    /// Opens a pull-based result stream borrowing this transaction and honoring [`ExecuteOptions`].
+    pub async fn stream_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        stream_options: StreamOptions,
+        exec_options: &ExecuteOptions,
+    ) -> Result<TransactionStream<'_, C>> {
+        let cancel_handle = exec_options.cancel.clone().unwrap_or_default();
+        let mut open_opts = exec_options.clone();
+        open_opts.cancel = Some(cancel_handle.clone());
+        let (cursor, warnings) = self
+            .open_stream_cursor_with_options(query, params, &stream_options, &open_opts)
+            .await?;
+        Ok(TransactionStream::new_with_options(
+            self,
+            cursor,
+            cancel_handle,
+            warnings,
+        ))
     }
 
     /// Low-level helper opening a [`StreamCursor`] inside this transaction while enforcing
@@ -214,12 +346,29 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
         params: &HashMap<String, ParamValue>,
         options: &StreamOptions,
     ) -> Result<StreamCursor> {
-        let _ = options.validate_fetch_size()?;
+        let (cursor, _) = self
+            .open_stream_cursor_with_options(query, params, options, &ExecuteOptions::default())
+            .await?;
+        Ok(cursor)
+    }
+
+    /// Low-level helper opening a [`StreamCursor`] inside this transaction with [`ExecuteOptions`].
+    pub async fn open_stream_cursor_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        stream_options: &StreamOptions,
+        exec_options: &ExecuteOptions,
+    ) -> Result<(StreamCursor, Vec<DriverWarning>)> {
+        let _ = stream_options.validate_fetch_size()?;
         let conn = self.active_conn()?;
-        match conn.open_stream(query, params, options).await {
-            Ok(cursor) => {
+        match conn
+            .open_stream_with_options(query, params, stream_options, exec_options)
+            .await
+        {
+            Ok((cursor, warnings)) => {
                 self.has_open_stream = true;
-                Ok(cursor)
+                Ok((cursor, warnings))
             }
             Err(err) => {
                 self.state = NativeTransactionState::Failed;
@@ -232,6 +381,16 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
     pub async fn next_stream_chunk(
         &mut self,
         cursor: &mut StreamCursor,
+    ) -> Result<Option<ResultChunk>> {
+        self.next_stream_chunk_with_cancel(cursor, None).await
+    }
+
+    /// Low-level helper pulling the next chunk from an open transaction [`StreamCursor`] while
+    /// observing an optional [`CancelHandle`].
+    pub async fn next_stream_chunk_with_cancel(
+        &mut self,
+        cursor: &mut StreamCursor,
+        cancel: Option<&CancelHandle>,
     ) -> Result<Option<ResultChunk>> {
         match self.state {
             NativeTransactionState::Active => {}
@@ -250,7 +409,7 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
         let conn = self.conn.as_mut().ok_or_else(|| {
             NetError::TransactionError("Transaction has no leased connection".to_string())
         })?;
-        match conn.next_stream_chunk(cursor).await {
+        match conn.next_stream_chunk_with_cancel(cursor, cancel).await {
             Ok(Some(chunk)) => Ok(Some(chunk)),
             Ok(None) => {
                 if self.has_open_stream {
@@ -272,6 +431,15 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
 
     /// Low-level helper closing an open transaction [`StreamCursor`].
     pub async fn close_stream_cursor(&mut self, cursor: &mut StreamCursor) -> Result<()> {
+        self.close_stream_cursor_with_cancel(cursor, None).await
+    }
+
+    /// Low-level helper closing an open transaction [`StreamCursor`] while honoring an optional [`CancelHandle`].
+    pub async fn close_stream_cursor_with_cancel(
+        &mut self,
+        cursor: &mut StreamCursor,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<()> {
         if !self.has_open_stream {
             return Ok(());
         }
@@ -281,7 +449,9 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
         };
         if !cursor.is_wire_clean() {
             let close_timeout = conn.stream_close_timeout();
-            let res = tokio::time::timeout(close_timeout, conn.close_stream(cursor)).await;
+            let res =
+                tokio::time::timeout(close_timeout, conn.close_stream_with_cancel(cursor, cancel))
+                    .await;
             match res {
                 Ok(Ok(())) => {
                     self.accumulate(cursor.summary());
@@ -307,7 +477,7 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
                 }
             }
         } else {
-            let res = conn.close_stream(cursor).await;
+            let res = conn.close_stream_with_cancel(cursor, cancel).await;
             self.accumulate(cursor.summary());
             self.has_open_stream = false;
             res
@@ -357,6 +527,7 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
         })?;
         match conn.commit_transaction().await {
             Ok(()) => {
+                self.last_bookmark = conn.last_bookmark().map(str::to_string);
                 self.state = NativeTransactionState::Committed;
                 drop(conn);
                 Ok(self.summary.clone())

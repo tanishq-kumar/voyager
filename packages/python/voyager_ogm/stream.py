@@ -26,7 +26,11 @@ import warnings
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from typing import Any, Literal
 
-from voyager_ogm.bridges.base import BufferedBridgeStream
+from voyager_ogm.bridges.base import (
+    BufferedBridgeStream,
+    apply_bridge_options,
+    call_with_supported_options,
+)
 from voyager_ogm.errors import VoyagerError
 
 __all__ = [
@@ -265,6 +269,7 @@ class ResultStream:
         as_format: str = "dicts",
         on_release: Callable[[], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
+        on_cancel: Callable[[], None] | None = None,
     ) -> None:
         """Wraps an already-opened native or bridge stream source.
 
@@ -275,6 +280,7 @@ class ResultStream:
             as_format: Batch format (``"dicts"``, ``"arrow"``, or ``"polars"``).
             on_release: Called once when the stream is exhausted, closed, or dropped.
             on_error: Called when a mid-stream pull raises, never for close/exhaustion.
+            on_cancel: Optional callback invoked when :meth:`cancel` triggers.
         """
         self._source = source
         self._statement = statement
@@ -282,6 +288,8 @@ class ResultStream:
         self._as_format = _validate_stream_format(as_format)
         self._release = _StreamRelease(on_release)
         self._on_error = on_error
+        self._on_cancel = on_cancel
+        self._cancelled = False
         self._closed = False
         self._closed_by_session = False
         self._reader_created = False
@@ -327,6 +335,37 @@ class ResultStream:
             return True
         source = self._source
         return bool(source is None or getattr(source, "is_closed", False))
+
+    @property
+    def is_cancelled(self) -> bool:
+        """Whether cancellation has been requested for this stream."""
+        source = self._source
+        if source is not None and bool(getattr(source, "is_cancelled", False)):
+            return True
+        return self._cancelled
+
+    def cancel(self) -> bool:
+        """Requests cooperative cancellation of an in-flight stream pull.
+
+        Returns:
+            ``True`` if this call initiated cancellation, ``False`` if the stream
+            was already closed or cancelled.
+        """
+        if self._closed or self._release.released or self._cancelled:
+            return False
+        self._cancelled = True
+        triggered = False
+        source = self._source
+        if source is not None:
+            cancel_fn = getattr(source, "cancel", None)
+            if callable(cancel_fn):
+                triggered = bool(cancel_fn())
+        if self._on_cancel is not None:
+            try:
+                self._on_cancel()
+            except Exception:
+                pass
+        return triggered or self._cancelled
 
     @property
     def summary(self) -> Any:
@@ -418,6 +457,9 @@ class ResultStream:
         source = self._source
         if source is None:
             return None
+        if self._cancelled and not callable(getattr(source, "cancel", None)):
+            self.close()
+            raise VoyagerError("Stream execution cancelled by caller", code="CANCELLED")
         try:
             if self._is_native_sync:
                 chunk = source.next_chunk_sync()
@@ -641,6 +683,7 @@ class AsyncResultStream:
         on_open: Callable[[], None] | None = None,
         on_release: Callable[[], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
+        on_cancel: Callable[[], None] | None = None,
     ) -> None:
         """Creates a lazy async stream that opens on first use.
 
@@ -652,6 +695,7 @@ class AsyncResultStream:
             on_open: Called once after the source opens.
             on_release: Called once when the stream is exhausted, closed, or dropped.
             on_error: Called when a mid-stream pull raises, never for close/exhaustion.
+            on_cancel: Optional callback invoked when :meth:`cancel` triggers.
         """
         self._opener = opener
         self._statement = statement
@@ -660,6 +704,8 @@ class AsyncResultStream:
         self._on_open = on_open
         self._release = _StreamRelease(on_release)
         self._on_error = on_error
+        self._on_cancel = on_cancel
+        self._cancelled = False
         self._source: Any = None
         self._opened = False
         self._closed = False
@@ -705,6 +751,37 @@ class AsyncResultStream:
         return bool(source is None or getattr(source, "is_closed", False))
 
     @property
+    def is_cancelled(self) -> bool:
+        """Whether cancellation has been requested for this stream."""
+        source = self._source
+        if source is not None and bool(getattr(source, "is_cancelled", False)):
+            return True
+        return self._cancelled
+
+    def cancel(self) -> bool:
+        """Requests cooperative cancellation of an in-flight stream open or pull.
+
+        Returns:
+            ``True`` if this call initiated cancellation, ``False`` if the stream
+            was already closed or cancelled.
+        """
+        if self._closed or self._release.released or self._cancelled:
+            return False
+        self._cancelled = True
+        triggered = False
+        source = self._source
+        if source is not None:
+            cancel_fn = getattr(source, "cancel", None)
+            if callable(cancel_fn):
+                triggered = bool(cancel_fn())
+        if self._on_cancel is not None:
+            try:
+                self._on_cancel()
+            except Exception:
+                pass
+        return triggered or self._cancelled
+
+    @property
     def summary(self) -> Any:
         """Backend execution summary counters, when the source exposes them."""
         source = self._source
@@ -732,6 +809,9 @@ class AsyncResultStream:
         self._ensure_not_closed_by_session()
         if self._closed:
             raise VoyagerError("Cannot open a closed AsyncResultStream", code="CLOSED")
+        if self._cancelled:
+            self._closed = True
+            raise VoyagerError("Stream execution cancelled by caller", code="CANCELLED")
         if self._source is not None:
             return self
         self._source = await self._opener()
@@ -825,6 +905,9 @@ class AsyncResultStream:
         source = self._source
         if source is None:
             return None
+        if self._cancelled and not callable(getattr(source, "cancel", None)):
+            await self.close()
+            raise VoyagerError("Stream execution cancelled by caller", code="CANCELLED")
         try:
             if self._is_native_async:
                 chunk = await source.next_chunk()
@@ -987,17 +1070,75 @@ class AsyncResultStream:
         self._release.release()
 
 
+def _bridge_engine_name(bridge: Any) -> str:
+    """Returns a normalized lowercase engine label for option diagnostics."""
+    engine = getattr(bridge, "engine", None)
+    if isinstance(engine, str) and engine.strip():
+        return engine.strip().lower()
+    name = type(bridge).__name__.lower()
+    if "neo4j" in name:
+        return "neo4j"
+    if "memgraph" in name:
+        return "memgraph"
+    if "postgres" in name:
+        return "postgres"
+    if "falkor" in name:
+        return "falkordb"
+    if "duckdb" in name:
+        return "duckdb"
+    if "relate" in name:
+        return "relate"
+    if "mock" in name:
+        return "mock"
+    return name
+
+
 def open_bridge_stream(
     bridge: Any,
     statement: str,
     parameters: dict[str, Any] | None,
     fetch_size: int,
+    *,
+    database: str | None = None,
+    timeout: float | None = None,
+    tx_metadata: Any = None,
+    bookmarks: Any = None,
 ) -> Any:
     """Opens a sync bridge stream, falling back to a buffered slice for custom bridges."""
+    engine = _bridge_engine_name(bridge)
     stream = getattr(bridge, "stream", None)
     if callable(stream):
-        return stream(statement, parameters, fetch_size)
-    records = bridge.execute(statement, parameters)
+        return call_with_supported_options(
+            stream,
+            statement,
+            parameters,
+            fetch_size,
+            engine=engine,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+    if any(opt is not None for opt in (database, timeout, tx_metadata, bookmarks)):
+        apply_bridge_options(
+            engine,
+            supported=frozenset(),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+            allow_all_ignored=(engine == "mock"),
+        )
+    records = call_with_supported_options(
+        bridge.execute,
+        statement,
+        parameters,
+        engine=engine,
+        database=database,
+        timeout=timeout,
+        tx_metadata=tx_metadata,
+        bookmarks=bookmarks,
+    )
     return BufferedBridgeStream.from_records(records, fetch_size)
 
 
@@ -1006,13 +1147,49 @@ async def open_async_bridge_stream(
     statement: str,
     parameters: dict[str, Any] | None,
     fetch_size: int,
+    *,
+    database: str | None = None,
+    timeout: float | None = None,
+    tx_metadata: Any = None,
+    bookmarks: Any = None,
 ) -> Any:
     """Opens an async bridge stream, falling back to a buffered slice for custom bridges."""
+    engine = _bridge_engine_name(bridge)
     stream = getattr(bridge, "stream", None)
     if callable(stream):
-        result = stream(statement, parameters, fetch_size)
+        result = call_with_supported_options(
+            stream,
+            statement,
+            parameters,
+            fetch_size,
+            engine=engine,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
         if inspect.isawaitable(result):
             return await result
         return result
-    records = await bridge.execute(statement, parameters)
+    if any(opt is not None for opt in (database, timeout, tx_metadata, bookmarks)):
+        apply_bridge_options(
+            engine,
+            supported=frozenset(),
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+            allow_all_ignored=(engine == "mock"),
+        )
+    result = call_with_supported_options(
+        bridge.execute,
+        statement,
+        parameters,
+        engine=engine,
+        database=database,
+        timeout=timeout,
+        tx_metadata=tx_metadata,
+        bookmarks=bookmarks,
+    )
+    records = await result if inspect.isawaitable(result) else result
     return BufferedBridgeStream.from_records(records, fetch_size)
