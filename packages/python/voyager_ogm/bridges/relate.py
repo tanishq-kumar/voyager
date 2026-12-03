@@ -12,6 +12,7 @@ import polars as pl
 from voyager_ogm.bridges.base import (
     BridgeResult,
     BulkExecutionResult,
+    ServerInfo,
     _infer_record_columns,
     validate_pagination_parameters,
 )
@@ -223,6 +224,10 @@ class RelateBridge:
             return True
         except Exception:
             return False
+
+    def server_info(self) -> ServerInfo:
+        """Returns Relate engine metadata."""
+        return ServerInfo(product="Relate", version=None, protocol_version=None, agent=None)
 
     def begin_transaction(self) -> RelateBridgeTransaction:
         """Begins an explicit Relate transaction on the bridge connection."""
@@ -486,6 +491,11 @@ class AsyncRelateBridge:
         """Pings Relate asynchronously to verify connection liveness."""
         await asyncio.sleep(0)
         return self.sync_bridge.ping()
+
+    async def server_info(self) -> ServerInfo:
+        """Asynchronously returns Relate engine metadata."""
+        await asyncio.sleep(0)
+        return self.sync_bridge.server_info()
 
     async def begin_transaction(self) -> AsyncRelateBridgeTransaction:
         """Begins an explicit Relate transaction on the event-loop thread."""

@@ -13,7 +13,18 @@ from typing import Any, Protocol, runtime_checkable
 
 import polars as pl
 
-from voyager_ogm._voyager_rs import mask_uri_password as mask_uri_password
+from voyager_ogm._voyager_rs import (
+    NotificationPosition as NotificationPosition,
+)
+from voyager_ogm._voyager_rs import (
+    QueryNotification as QueryNotification,
+)
+from voyager_ogm._voyager_rs import (
+    ServerInfo as ServerInfo,
+)
+from voyager_ogm._voyager_rs import (
+    mask_uri_password as mask_uri_password,
+)
 from voyager_ogm.errors import (
     VoyagerError,
     VoyagerInputValueError,
@@ -335,6 +346,53 @@ def _infer_record_columns(records: Sequence[Any]) -> tuple[str, ...]:
     return ()
 
 
+@dataclass(frozen=True)
+class QuerySummary:
+    """Execution summary metrics and server notifications for a query.
+
+    Attributes:
+        nodes_created: Number of graph nodes created by the query.
+        nodes_deleted: Number of graph nodes deleted by the query.
+        relationships_created: Number of graph relationships created by the query.
+        relationships_deleted: Number of graph relationships deleted by the query.
+        properties_set: Number of properties set or updated.
+        labels_added: Number of node labels added.
+        labels_removed: Number of node labels removed.
+        indexes_added: Number of schema indexes created.
+        constraints_added: Number of schema constraints created.
+        execution_time_ms: Server-side execution duration in milliseconds.
+        notifications: Non-fatal server notifications, GQL statuses, or PostgreSQL notices.
+    """
+
+    nodes_created: int = 0
+    nodes_deleted: int = 0
+    relationships_created: int = 0
+    relationships_deleted: int = 0
+    properties_set: int = 0
+    labels_added: int = 0
+    labels_removed: int = 0
+    indexes_added: int = 0
+    constraints_added: int = 0
+    execution_time_ms: int = 0
+    notifications: tuple[QueryNotification, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Returns a plain dictionary representation of this query summary."""
+        return {
+            "nodes_created": self.nodes_created,
+            "nodes_deleted": self.nodes_deleted,
+            "relationships_created": self.relationships_created,
+            "relationships_deleted": self.relationships_deleted,
+            "properties_set": self.properties_set,
+            "labels_added": self.labels_added,
+            "labels_removed": self.labels_removed,
+            "indexes_added": self.indexes_added,
+            "constraints_added": self.constraints_added,
+            "execution_time_ms": self.execution_time_ms,
+            "notifications": [n.to_dict() for n in self.notifications],
+        }
+
+
 class BridgeResult(list[dict[str, Any]]):
     """List of record dictionaries carrying driver-reported projection column names.
 
@@ -347,6 +405,7 @@ class BridgeResult(list[dict[str, Any]]):
         records: Sequence[dict[str, Any]] = (),
         columns: Sequence[str] | None = None,
         column_hints: Sequence[Any] | None = None,
+        summary: QuerySummary | None = None,
     ) -> None:
         super().__init__(records)
         if columns is not None:
@@ -356,6 +415,7 @@ class BridgeResult(list[dict[str, Any]]):
         self._column_hints: tuple[Any, ...] = (
             tuple(column_hints) if column_hints is not None else ()
         )
+        self._summary: QuerySummary | None = summary
 
     @property
     def columns(self) -> tuple[str, ...]:
@@ -366,6 +426,11 @@ class BridgeResult(list[dict[str, Any]]):
     def column_hints(self) -> tuple[Any, ...]:
         """Optional per-column Arrow schema hints from the driver metadata."""
         return self._column_hints
+
+    @property
+    def summary(self) -> QuerySummary | None:
+        """Optional execution summary and notifications from the driver."""
+        return self._summary
 
 
 class BridgeStreamChunk:

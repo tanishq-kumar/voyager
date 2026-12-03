@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::config::PoolConfig;
-use crate::engine::{AsyncConnection, AsyncEngine, ConnectionFactory, QueryResult, QuerySummary};
+use crate::engine::{
+    AsyncConnection, AsyncEngine, ConnectionFactory, QueryResult, QuerySummary, ServerInfo,
+};
 use crate::error::{NetError, Result};
 use crate::params::ParamValue;
 use crate::pool::ConnectionPool;
@@ -162,6 +164,15 @@ impl AsyncConnection for MockConnection {
 
     fn is_locally_alive(&self) -> bool {
         self.is_valid && !self.fail_local_check
+    }
+
+    fn server_info(&self) -> ServerInfo {
+        ServerInfo {
+            product: Some("Mock".to_string()),
+            version: None,
+            protocol_version: None,
+            agent: None,
+        }
     }
 
     fn is_in_transaction(&self) -> bool {

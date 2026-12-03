@@ -7,7 +7,7 @@ use crate::bolt::BoltConnection;
 #[cfg(feature = "bolt")]
 use crate::config::ConnectionConfig;
 use crate::config::PoolConfig;
-use crate::engine::{AsyncConnection, ExecuteOptions, QueryResult, ResultMode};
+use crate::engine::{AsyncConnection, ExecuteOptions, QueryResult, ResultMode, ServerInfo};
 use crate::error::{NetError, Result};
 use crate::native_transaction::NativeTransaction;
 use crate::params::ParamValue;
@@ -158,6 +158,12 @@ impl NativeClient {
     pub async fn protocol_version(&self) -> Result<Option<String>> {
         let conn = self.pool.acquire().await?;
         Ok(conn.protocol_version())
+    }
+
+    /// Acquires a pooled connection and returns its [`ServerInfo`] (product, version, protocol version).
+    pub async fn server_info(&self) -> Result<ServerInfo> {
+        let conn = self.pool.acquire().await?;
+        Ok(conn.server_info())
     }
 
     /// Returns a reference to the underlying connection pool.

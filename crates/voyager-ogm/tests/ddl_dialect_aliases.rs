@@ -93,7 +93,14 @@ fn ensure_ddl_supported_routes_aliases_to_the_same_family() {
             ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
             DdlDialect::FalkorDb
         );
-        assert!(ensure_ddl_supported(alias, DdlOp::CreateConstraint).is_err());
+        assert_eq!(
+            ensure_ddl_supported(alias, DdlOp::CreateConstraint).unwrap(),
+            DdlDialect::FalkorDb
+        );
+        assert_eq!(
+            ensure_ddl_supported(alias, DdlOp::DropConstraint).unwrap(),
+            DdlDialect::FalkorDb
+        );
     }
     for alias in ["age", "apache_age", "postgres_age"] {
         assert_eq!(

@@ -13,7 +13,8 @@ use tracing::debug;
 use crate::cancel::CancelHandle;
 use crate::config::Auth;
 use crate::engine::{
-    AsyncConnection, DriverWarning, ExecuteOptions, QueryResult, QuerySummary, ResultMode,
+    AsyncConnection, DriverWarning, ExecuteOptions, QueryNotification, QueryResult, QuerySummary,
+    ResultMode, ServerInfo,
 };
 use crate::error::{NetError, Result};
 use crate::params::ParamValue;
@@ -1144,7 +1145,9 @@ impl PostgresConnection {
                     }
                 }
                 BackendMessage::EmptyQueryResponse => {}
-                BackendMessage::NoticeResponse(_) => {}
+                BackendMessage::NoticeResponse(diag) => {
+                    summary.notifications.push(diag.to_query_notification());
+                }
                 BackendMessage::ParameterStatus { name, value } => {
                     self.server_parameters.insert(name, value);
                 }
@@ -1467,7 +1470,7 @@ impl PostgresConnection {
         loop {
             let msg = read_backend_message(&mut self.stream, &mut self.read_buf).await?;
             match msg {
-                BackendMessage::CloseComplete => {}
+                BackendMessage::CloseComplete | BackendMessage::NoticeResponse(_) => {}
                 BackendMessage::ErrorResponse(diag) => {
                     if close_error.is_none() {
                         close_error = Some(NetError::ProtocolError(diag.format_error()));
@@ -1572,13 +1575,16 @@ impl PostgresConnection {
             write_frontend_messages(&mut self.stream, &messages).await?;
             wire_state.write_finished = true;
 
+            let mut notices: Vec<QueryNotification> = Vec::new();
             loop {
                 let msg = read_backend_message(&mut self.stream, &mut self.read_buf).await?;
                 match msg {
                     BackendMessage::ParseComplete
                     | BackendMessage::BindComplete
-                    | BackendMessage::CloseComplete
-                    | BackendMessage::NoticeResponse(_) => {}
+                    | BackendMessage::CloseComplete => {}
+                    BackendMessage::NoticeResponse(diag) => {
+                        notices.push(diag.to_query_notification());
+                    }
                     BackendMessage::ParameterStatus { name, value } => {
                         self.server_parameters.insert(name, value);
                     }
@@ -1596,11 +1602,13 @@ impl PostgresConnection {
 
                         self.has_active_portal = true;
                         self.is_broken = false;
+                        let mut summary = QuerySummary::empty();
+                        summary.notifications = notices;
                         return Ok(StreamCursor::Postgres(PostgresStreamCursor {
                             portal_name,
                             columns: columns_arc,
                             column_hints,
-                            summary: QuerySummary::empty(),
+                            summary,
                             decoder,
                             fetch_size,
                             execute_in_flight: true,
@@ -1620,11 +1628,13 @@ impl PostgresConnection {
 
                         self.has_active_portal = true;
                         self.is_broken = false;
+                        let mut summary = QuerySummary::empty();
+                        summary.notifications = notices;
                         return Ok(StreamCursor::Postgres(PostgresStreamCursor {
                             portal_name,
                             columns: columns_arc,
                             column_hints,
-                            summary: QuerySummary::empty(),
+                            summary,
                             decoder,
                             fetch_size,
                             execute_in_flight: true,
@@ -1737,7 +1747,12 @@ impl PostgresConnection {
                         cursor.cancelled_mid_read = false;
                         return Err(NetError::ProtocolError(diag.format_error()));
                     }
-                    BackendMessage::NoticeResponse(_) => {}
+                    BackendMessage::NoticeResponse(diag) => {
+                        cursor
+                            .summary
+                            .notifications
+                            .push(diag.to_query_notification());
+                    }
                     BackendMessage::ParameterStatus { name, value } => {
                         self.server_parameters.insert(name, value);
                     }
@@ -1910,7 +1925,13 @@ impl PostgresConnection {
             loop {
                 let msg = read_backend_message(&mut self.stream, &mut self.read_buf).await?;
                 match msg {
-                    BackendMessage::DataRow(_) | BackendMessage::NoticeResponse(_) => {}
+                    BackendMessage::DataRow(_) => {}
+                    BackendMessage::NoticeResponse(diag) => {
+                        cursor
+                            .summary
+                            .notifications
+                            .push(diag.to_query_notification());
+                    }
                     BackendMessage::ParameterStatus { name, value } => {
                         self.server_parameters.insert(name, value);
                     }
@@ -2067,6 +2088,33 @@ impl AsyncConnection for PostgresConnection {
         !self.is_broken
             && !self.has_active_portal
             && self.transaction_status != TransactionStatus::FailedTransaction
+    }
+
+    fn protocol_version(&self) -> Option<String> {
+        Some("3.0".to_string())
+    }
+
+    fn server_info(&self) -> ServerInfo {
+        let product = if self.is_age_initialized {
+            "Apache AGE"
+        } else {
+            "PostgreSQL"
+        };
+        let version = self
+            .server_parameters
+            .get("server_version")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        ServerInfo {
+            product: Some(product.to_string()),
+            version,
+            protocol_version: Some("3.0".to_string()),
+            agent: None,
+        }
+    }
+
+    fn is_tls(&self) -> bool {
+        self.stream.is_tls()
     }
 
     fn is_locally_alive(&self) -> bool {
@@ -2467,7 +2515,12 @@ where
                     response.error = Some(NetError::ProtocolError(diag.format_error()));
                 }
             }
-            BackendMessage::NoticeResponse(_) => {}
+            BackendMessage::NoticeResponse(diag) => {
+                response
+                    .summary
+                    .notifications
+                    .push(diag.to_query_notification());
+            }
             BackendMessage::ParameterStatus { name, value } => {
                 response.parameter_status.push((name, value));
             }
@@ -2718,5 +2771,43 @@ mod tests {
         let second = cache.acquire(&as_text).name;
         assert_ne!(first, second);
         assert_eq!(cache.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn extended_query_collects_notice_responses_into_summary() {
+        let (mut client, mut server) = duplex(4096);
+        let mut read_buf = BytesMut::new();
+
+        let mut notice_payload = Vec::new();
+        notice_payload.extend_from_slice(b"SNOTICE\0");
+        notice_payload.extend_from_slice(b"C00000\0");
+        notice_payload.extend_from_slice(b"Mzz_drv399 notice\0");
+        notice_payload.extend_from_slice(b"Dextra detail\0");
+        notice_payload.extend_from_slice(b"Htry again\0");
+        notice_payload.extend_from_slice(b"P5\0");
+        notice_payload.push(0);
+
+        let mut cycle = Vec::new();
+        cycle.extend_from_slice(&frame(b'1', &[]));
+        cycle.extend_from_slice(&frame(b'2', &[]));
+        cycle.extend_from_slice(&frame(b'n', &[]));
+        cycle.extend_from_slice(&frame(b'N', &notice_payload));
+        cycle.extend_from_slice(&frame(b'C', b"DO\0"));
+        cycle.extend_from_slice(&ready_frame(b'I'));
+        server.write_all(&cycle).await.unwrap();
+
+        let res = read_extended_response(&mut client, &mut read_buf, Some(ResultMode::Rows), None)
+            .await
+            .unwrap();
+        assert!(res.error.is_none());
+        assert_eq!(res.summary.notifications.len(), 1);
+        let n = &res.summary.notifications[0];
+        assert_eq!(n.code, "00000");
+        assert_eq!(n.severity, "NOTICE");
+        assert_eq!(n.title, "NOTICE");
+        assert!(n.description.contains("zz_drv399 notice"));
+        assert!(n.description.contains("Detail: extra detail"));
+        assert!(n.description.contains("Hint: try again"));
+        assert_eq!(n.position.as_ref().and_then(|p| p.offset), Some(4));
     }
 }

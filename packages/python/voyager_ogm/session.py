@@ -36,7 +36,12 @@ from voyager_ogm.bridge import (
     validate_graph_name,
     validate_pagination_parameters,
 )
-from voyager_ogm.bridges.base import call_with_supported_options, validate_call_options
+from voyager_ogm.bridges.base import (
+    QuerySummary,
+    ServerInfo,
+    call_with_supported_options,
+    validate_call_options,
+)
 from voyager_ogm.codecs import arrow_table_to_polars
 from voyager_ogm.config import get_config
 from voyager_ogm.errors import (
@@ -84,7 +89,35 @@ from voyager_ogm.types import serialize_param_value
 from voyager_ogm.unit_of_work import UnitOfWork
 
 logger = logging.getLogger("voyager_ogm.session")
+notification_logger = logging.getLogger("voyager_ogm.notifications")
 _T_Session = TypeVar("_T_Session")
+
+
+def _log_query_notifications(summary: Any) -> None:
+    """Routes server query notifications and PostgreSQL notices through Python logging.
+
+    Uses ``voyager_ogm.notifications`` rather than ``warnings.warn`` so routine
+    server-side ``INFORMATION`` / ``NOTICE`` messages do not trigger
+    ``VoyagerDriverWarning`` or fail ``-W error`` callers while remaining
+    observable via standard Python logging and ``ExecutionResult.summary.notifications``.
+    """
+    notifications = getattr(summary, "notifications", None)
+    if not notifications:
+        return
+    for notif in notifications:
+        sev = str(getattr(notif, "severity", "") or "").upper()
+        code = getattr(notif, "code", "") or ""
+        title = getattr(notif, "title", "") or ""
+        desc = getattr(notif, "description", "") or ""
+        msg = f"[{code}] {title}: {desc}" if title and desc else f"[{code}] {desc or title}"
+        if sev == "WARNING":
+            notification_logger.warning("%s", msg)
+        elif sev in ("DEBUG", "LOG"):
+            notification_logger.debug("%s", msg)
+        else:
+            notification_logger.info("%s", msg)
+
+
 _ModelT = TypeVar("_ModelT")
 
 
@@ -457,6 +490,11 @@ class ExecutionResult(list[dict[str, Any]]):
     def execution_time_ms(self) -> int:
         """Total server-side query planning and execution duration in milliseconds."""
         return getattr(self._summary, "execution_time_ms", 0)
+
+    @property
+    def summary(self) -> Any:
+        """Execution summary metrics and server notifications for this result."""
+        return self._summary if self._summary is not None else QuerySummary()
 
     @property
     def statement(self) -> str:
@@ -1190,11 +1228,14 @@ class _SessionBase:
         """Wraps a raw transaction execution result into an ExecutionResult."""
         if tx.backend == "native":
             return self._native_execution_result(tx_result, statement, query)
+        summary = getattr(tx_result, "summary", None)
+        _log_query_notifications(summary)
         return ExecutionResult(
             records=tx_result,
             statement=statement,
             query=query,
             dialect=self._dialect,
+            summary=summary,
         )
 
     @property
@@ -1237,6 +1278,8 @@ class _SessionBase:
         stream_cols = getattr(stream, "columns", None)
         columns = stream_cols if stream_cols is not None else getattr(result, "columns", None)
         last_bookmark = getattr(result, "last_bookmark", None)
+        summary = getattr(result, "summary", None)
+        _log_query_notifications(summary)
         if bool(getattr(result, "has_age_columns", False)):
             dicts = result.to_dicts()
             age_hints = (
@@ -1247,7 +1290,7 @@ class _SessionBase:
                 statement=statement,
                 query=query,
                 dialect=self._dialect,
-                summary=getattr(result, "summary", None),
+                summary=summary,
                 columns=columns,
                 column_hints=age_hints,
                 last_bookmark=last_bookmark,
@@ -1258,7 +1301,7 @@ class _SessionBase:
             query=query,
             dialect=self._dialect,
             stream=stream,
-            summary=getattr(result, "summary", None),
+            summary=summary,
             columns=columns,
             last_bookmark=last_bookmark,
         )
@@ -2669,11 +2712,14 @@ class Session(_SessionBase):
                 bookmarks=bms,
             ),
         )
+        summary = getattr(raw_records, "summary", None)
+        _log_query_notifications(summary)
         return ExecutionResult(
             records=raw_records,
             statement=stmt,
             query=q_obj,
             dialect=self._dialect,
+            summary=summary,
             last_bookmark=getattr(raw_records, "last_bookmark", None),
         )
 
@@ -3137,6 +3183,31 @@ class Session(_SessionBase):
         is_healthy = self.ping()
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return self._compute_health_status(is_healthy, latency_ms)
+
+    def server_info(self) -> ServerInfo:
+        """Returns server product, version, and negotiated wire protocol metadata."""
+        if (
+            self._native_client is not None
+            and self._requested_backend in ("native", "auto")
+            and self._circuit_router.should_route_native()
+        ):
+            try:
+                return self._native_client.server_info_sync()
+            except Exception as exc:
+                deferred_err, should_reraise = self._handle_native_exception(
+                    exc, operation="server_info"
+                )
+                if should_reraise:
+                    raise
+                if deferred_err is not None and self._bridge is None:
+                    raise deferred_err from deferred_err.__cause__
+        if self._bridge is not None:
+            info_fn = getattr(self._bridge, "server_info", None)
+            if callable(info_fn):
+                res = info_fn()
+                if isinstance(res, ServerInfo):
+                    return res
+        return ServerInfo()
 
     def run_bulk(self, plan: BulkIngestionPlan) -> BulkExecutionResult:
         """Dispatches and executes a BulkIngestionPlan across the database bridge.
@@ -4043,11 +4114,14 @@ class AsyncSession(_SessionBase):
                 bookmarks=bms,
             ),
         )
+        summary = getattr(raw_records, "summary", None)
+        _log_query_notifications(summary)
         return ExecutionResult(
             records=raw_records,
             statement=stmt,
             query=q_obj,
             dialect=self._dialect,
+            summary=summary,
             last_bookmark=getattr(raw_records, "last_bookmark", None),
         )
 
@@ -4532,6 +4606,34 @@ class AsyncSession(_SessionBase):
         is_healthy = await self.ping()
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return self._compute_health_status(is_healthy, latency_ms)
+
+    async def server_info(self) -> ServerInfo:
+        """Asynchronously returns server product, version, and negotiated wire protocol metadata."""
+        if (
+            self._native_client is not None
+            and self._requested_backend in ("native", "auto")
+            and self._circuit_router.should_route_native()
+        ):
+            try:
+                res = await self._native_client.server_info()
+                return res
+            except Exception as exc:
+                deferred_err, should_reraise = self._handle_native_exception(
+                    exc, operation="server_info"
+                )
+                if should_reraise:
+                    raise
+                if deferred_err is not None and self._bridge is None:
+                    raise deferred_err from deferred_err.__cause__
+        if self._bridge is not None:
+            info_fn = getattr(self._bridge, "server_info", None)
+            if callable(info_fn):
+                res = info_fn()
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, ServerInfo):
+                    return res
+        return ServerInfo()
 
     async def run_bulk(self, plan: BulkIngestionPlan) -> BulkExecutionResult:
         """Asynchronously executes a BulkIngestionPlan across the database bridge.

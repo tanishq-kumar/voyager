@@ -16,6 +16,8 @@ from voyager_ogm.bridges.base import (
     BridgeResult,
     BufferedBridgeStream,
     BulkExecutionResult,
+    QuerySummary,
+    ServerInfo,
     SyncBridgeStreamAsAsync,
     apply_bridge_options,
     validate_pagination_parameters,
@@ -32,7 +34,7 @@ from voyager_ogm.entities import (
     GraphRelationship,
     convert_driver_value,
 )
-from voyager_ogm.errors import wrap_driver_error
+from voyager_ogm.errors import VoyagerError, format_diagnostic, wrap_driver_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json, Point, to_iso_duration
 
@@ -98,9 +100,167 @@ def _strip_falkordb_utc(value: Any) -> Any:
     return value
 
 
+def _falkor_summary(res: Any) -> QuerySummary | None:
+    """Extracts execution counters and timing from a FalkorDB QueryResult."""
+    stats = getattr(res, "statistics", None)
+    if not isinstance(stats, Mapping):
+        return None
+
+    def _int_stat(key: str) -> int:
+        val = stats.get(key, 0)
+        if isinstance(val, bool):
+            return 0
+        if isinstance(val, (int, float)):
+            return max(0, int(val))
+        return 0
+
+    exec_raw = stats.get("internal_execution_time", 0.0)
+    exec_ms = (
+        max(0, round(float(exec_raw)))
+        if isinstance(exec_raw, (int, float)) and not isinstance(exec_raw, bool)
+        else 0
+    )
+    return QuerySummary(
+        nodes_created=_int_stat("Nodes created"),
+        nodes_deleted=_int_stat("Nodes deleted"),
+        relationships_created=_int_stat("Relationships created"),
+        relationships_deleted=_int_stat("Relationships deleted"),
+        properties_set=_int_stat("Properties set"),
+        labels_added=_int_stat("Labels added"),
+        indexes_added=_int_stat("Indices created"),
+        execution_time_ms=exec_ms,
+        notifications=(),
+    )
+
+
 def _adapt_falkordb_parameters(params: dict[str, Any]) -> dict[str, Any]:
     """Adapts query parameters for FalkorDB execution."""
     return {k: _adapt_falkordb_value(v) for k, v in params.items()}
+
+
+def _parse_falkordb_constraint_command(
+    statement: str,
+) -> tuple[str, str, str, str, str, tuple[str, ...]] | None:
+    """Parses a ``GRAPH.CONSTRAINT CREATE|DROP ...`` command, or returns ``None``."""
+    tokens = statement.split()
+    if not tokens or tokens[0].upper() != "GRAPH.CONSTRAINT":
+        return None
+    if len(tokens) < 9:
+        raise VoyagerError(
+            format_diagnostic(
+                "SCHEMA_ERROR", f"Invalid FalkorDB GRAPH.CONSTRAINT command: {statement}"
+            ),
+            code="SCHEMA_ERROR",
+            context={"engine": "falkordb", "backend": "bridge"},
+        )
+    action = tokens[1].upper()
+    if action not in ("CREATE", "DROP"):
+        raise VoyagerError(
+            format_diagnostic(
+                "SCHEMA_ERROR",
+                f"Invalid FalkorDB GRAPH.CONSTRAINT subcommand '{tokens[1]}': expected CREATE or DROP",
+            ),
+            code="SCHEMA_ERROR",
+            context={"engine": "falkordb", "backend": "bridge"},
+        )
+    graph_name = tokens[2]
+    kind = tokens[3].upper()
+    if kind not in ("UNIQUE", "MANDATORY"):
+        raise VoyagerError(
+            format_diagnostic(
+                "SCHEMA_ERROR",
+                f"Invalid FalkorDB constraint kind '{tokens[3]}': expected UNIQUE or MANDATORY",
+            ),
+            code="SCHEMA_ERROR",
+            context={"engine": "falkordb", "backend": "bridge"},
+        )
+    entity_type = tokens[4].upper()
+    if entity_type not in ("NODE", "RELATIONSHIP"):
+        raise VoyagerError(
+            format_diagnostic(
+                "SCHEMA_ERROR",
+                f"Invalid FalkorDB constraint entity type '{tokens[4]}': expected NODE or RELATIONSHIP",
+            ),
+            code="SCHEMA_ERROR",
+            context={"engine": "falkordb", "backend": "bridge"},
+        )
+    label = tokens[5]
+    if tokens[6].upper() != "PROPERTIES":
+        raise VoyagerError(
+            format_diagnostic(
+                "SCHEMA_ERROR",
+                f"Invalid FalkorDB GRAPH.CONSTRAINT command (expected PROPERTIES): {statement}",
+            ),
+            code="SCHEMA_ERROR",
+            context={"engine": "falkordb", "backend": "bridge"},
+        )
+    try:
+        prop_count = int(tokens[7])
+    except ValueError as exc:
+        raise VoyagerError(
+            format_diagnostic(
+                "SCHEMA_ERROR",
+                f"Invalid FalkorDB constraint property count '{tokens[7]}': {statement}",
+            ),
+            code="SCHEMA_ERROR",
+            context={"engine": "falkordb", "backend": "bridge"},
+        ) from exc
+    props = tuple(tokens[8:])
+    if prop_count <= 0 or len(props) != prop_count:
+        raise VoyagerError(
+            format_diagnostic(
+                "SCHEMA_ERROR",
+                f"FalkorDB constraint expected {prop_count} properties, got {len(props)}: {statement}",
+            ),
+            code="SCHEMA_ERROR",
+            context={"engine": "falkordb", "backend": "bridge"},
+        )
+    return action, graph_name, kind, entity_type, label, props
+
+
+def _find_constraint_status(
+    res: Any,
+    kind: str,
+    entity_type: str,
+    label: str,
+    properties: tuple[str, ...],
+) -> str | None:
+    """Extracts the status of a matching constraint row from ``CALL db.constraints()``."""
+    header = getattr(res, "header", None) or ()
+    col_names = [
+        (str(h[1]) if isinstance(h, (list, tuple)) and len(h) > 1 else str(h)).lower()
+        for h in header
+    ]
+
+    def _col(name: str, default: int) -> int:
+        return col_names.index(name) if name in col_names else default
+
+    type_i = _col("type", 0)
+    label_i = _col("label", 1)
+    props_i = _col("properties", 2)
+    entity_i = _col("entitytype", 3)
+    status_i = _col("status", 4)
+
+    for row in getattr(res, "result_set", None) or ():
+        if len(row) <= max(type_i, label_i, props_i, entity_i, status_i):
+            continue
+        row_type = str(row[type_i]).upper()
+        row_label = str(row[label_i])
+        raw_props = row[props_i]
+        row_props = (
+            tuple(str(p) for p in raw_props)
+            if isinstance(raw_props, (list, tuple))
+            else (str(raw_props),)
+        )
+        row_entity = str(row[entity_i]).upper()
+        if (
+            row_type == kind
+            and row_entity == entity_type
+            and row_label == label
+            and row_props == properties
+        ):
+            return str(row[status_i])
+    return None
 
 
 class FalkorDBBridge:
@@ -126,7 +286,9 @@ class FalkorDBBridge:
             self.graph = connection.select_graph(graph_name)
         elif hasattr(connection, "query"):
             self.graph = connection
-            self.client = getattr(connection, "falkordb", None)
+            self.client = getattr(connection, "client", None) or getattr(
+                connection, "falkordb", None
+            )
             if hasattr(self.graph, "name"):
                 self._graph_name = self.graph.name
         else:
@@ -170,8 +332,11 @@ class FalkorDBBridge:
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
-        params = _adapt_falkordb_parameters(parameters or {})
         client = getattr(self, "client", None)
+        parsed_constraint = _parse_falkordb_constraint_command(statement)
+        if parsed_constraint is not None:
+            return self._execute_constraint_command(parsed_constraint, db=db, timeout=to)
+        params = _adapt_falkordb_parameters(parameters or {})
         target_graph = (
             client.select_graph(db)
             if (db is not None and client is not None and hasattr(client, "select_graph"))
@@ -205,14 +370,15 @@ class FalkorDBBridge:
             raise
 
         if not hasattr(res, "header") or not res.header:
-            return BridgeResult([], columns=())
+            return BridgeResult([], columns=(), summary=_falkor_summary(res))
 
         col_names = [
             str(h[1]) if isinstance(h, (list, tuple)) and len(h) > 1 else str(h) for h in res.header
         ]
         result_set = getattr(res, "result_set", None)
+        summary = _falkor_summary(res)
         if not result_set:
-            return BridgeResult([], columns=col_names)
+            return BridgeResult([], columns=col_names, summary=summary)
 
         records: list[dict[str, Any]] = []
         for row in result_set:
@@ -220,7 +386,138 @@ class FalkorDBBridge:
             for col, val in zip(col_names, row, strict=False):
                 rec[col] = _strip_falkordb_utc(convert_driver_value(val))
             records.append(rec)
-        return BridgeResult(records, columns=col_names)
+        return BridgeResult(records, columns=col_names, summary=summary)
+
+    def _resolve_command_executor(self) -> Any:
+        """Returns a callable accepting Redis command tokens for ``GRAPH.CONSTRAINT``."""
+        client = getattr(self, "client", None)
+        for target in (
+            client,
+            getattr(client, "connection", None) if client is not None else None,
+            self.graph,
+        ):
+            exec_fn = getattr(target, "execute_command", None) if target is not None else None
+            if callable(exec_fn):
+                return exec_fn
+        raise VoyagerError(
+            format_diagnostic(
+                "SCHEMA_ERROR",
+                "FalkorDB connection does not expose execute_command() for GRAPH.CONSTRAINT",
+            ),
+            code="SCHEMA_ERROR",
+            context={"engine": "falkordb", "backend": "bridge"},
+        )
+
+    def _execute_constraint_command(
+        self,
+        parsed: tuple[str, str, str, str, str, tuple[str, ...]],
+        *,
+        db: str | None,
+        timeout: float | None,
+    ) -> BridgeResult:
+        """Executes ``GRAPH.CONSTRAINT CREATE|DROP`` over Redis and awaits completion."""
+        action, cmd_graph, kind, entity_type, label, properties = parsed
+        target_graph_name = db if db is not None else cmd_graph
+        entity_desc = "relationship type" if entity_type == "RELATIONSHIP" else "node label"
+        props_joined = ", ".join(properties)
+        exec_fn = self._resolve_command_executor()
+        cmd_args = (
+            "GRAPH.CONSTRAINT",
+            action,
+            target_graph_name,
+            kind,
+            entity_type,
+            label,
+            "PROPERTIES",
+            str(len(properties)),
+            *properties,
+        )
+
+        already_existed = False
+        try:
+            exec_fn(*cmd_args)
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            if action == "DROP" and (
+                "no such constraint" in err_lower or "does not exist" in err_lower
+            ):
+                return BridgeResult([], columns=())
+            if action == "CREATE" and "constraint already exists" in err_lower:
+                already_existed = True
+            else:
+                wrapped = wrap_driver_error(
+                    exc,
+                    code="SCHEMA_ERROR",
+                    message=(
+                        f"FalkorDB {kind} constraint {action} failed on {entity_desc} "
+                        f"'{label}' (properties: {props_joined}) in graph '{target_graph_name}': "
+                        f"{exc}"
+                    ),
+                    engine="falkordb",
+                    backend="bridge",
+                    extra_context={"label": label, "properties": list(properties)},
+                )
+                raise wrapped from wrapped.__cause__
+
+        if action == "DROP":
+            return BridgeResult([], columns=())
+
+        client = getattr(self, "client", None)
+        poll_graph = (
+            client.select_graph(target_graph_name)
+            if (client is not None and hasattr(client, "select_graph"))
+            else self.graph
+        )
+        ro_fn = getattr(poll_graph, "ro_query", None) or poll_graph.query
+        effective_timeout = timeout if timeout is not None else 30.0
+        deadline = time.monotonic() + effective_timeout
+        poll_interval = 0.025
+
+        while True:
+            res = ro_fn("CALL db.constraints() YIELD type, label, properties, entitytype, status")
+            status = _find_constraint_status(res, kind, entity_type, label, properties)
+            if status is not None:
+                status_upper = status.upper()
+                if status_upper == "OPERATIONAL":
+                    return BridgeResult([], columns=())
+                if status_upper == "FAILED":
+                    raise VoyagerError(
+                        format_diagnostic(
+                            "SCHEMA_ERROR",
+                            f"FalkorDB {kind} constraint on {entity_desc} '{label}' "
+                            f"(properties: {props_joined}) failed on graph "
+                            f"'{target_graph_name}' (status: FAILED; existing data may "
+                            f"violate the constraint)",
+                        ),
+                        code="SCHEMA_ERROR",
+                        context={
+                            "engine": "falkordb",
+                            "backend": "bridge",
+                            "label": label,
+                            "properties": list(properties),
+                        },
+                    )
+            elif already_existed:
+                return BridgeResult([], columns=())
+
+            now = time.monotonic()
+            if now >= deadline:
+                raise VoyagerError(
+                    format_diagnostic(
+                        "TIMEOUT",
+                        f"Timed out after {effective_timeout:.3f}s waiting for FalkorDB "
+                        f"{kind} constraint on {entity_desc} '{label}' (properties: "
+                        f"{props_joined}) on graph '{target_graph_name}' to become OPERATIONAL",
+                    ),
+                    code="TIMEOUT",
+                    context={
+                        "engine": "falkordb",
+                        "backend": "bridge",
+                        "label": label,
+                        "properties": list(properties),
+                    },
+                )
+            time.sleep(min(poll_interval, deadline - now))
 
     def stream(
         self,
@@ -348,6 +645,39 @@ class FalkorDBBridge:
             return True
         except Exception:
             return False
+
+    def server_info(self) -> ServerInfo:
+        """Returns FalkorDB server product, version, and RESP protocol metadata."""
+        client = getattr(self, "client", None)
+        conn = getattr(client, "connection", None) if client is not None else None
+        version: str | None = None
+        protocol_version: str | None = None
+        if conn is not None:
+            info_fn = getattr(conn, "info", None)
+            if callable(info_fn):
+                try:
+                    info = info_fn("server")
+                    if isinstance(info, Mapping):
+                        for key in ("falkor_version", "redis_version", "version", "server_version"):
+                            val = info.get(key)
+                            if isinstance(val, (str, bytes)):
+                                text = val.decode() if isinstance(val, bytes) else val
+                                if text:
+                                    version = text
+                                    break
+                except Exception:
+                    pass
+            proto = getattr(getattr(conn, "connection_pool", None), "connection_kwargs", {}).get(
+                "protocol"
+            )
+            if proto in (2, 3, "2", "3"):
+                protocol_version = f"RESP{proto}"
+        return ServerInfo(
+            product="FalkorDB",
+            version=version,
+            protocol_version=protocol_version,
+            agent=None,
+        )
 
     def close(self) -> None:
         """Closes FalkorDB connection."""
@@ -508,6 +838,10 @@ class AsyncFalkorDBBridge:
     async def ping(self) -> bool:
         """Pings FalkorDB asynchronously to verify connection liveness."""
         return await asyncio.to_thread(self.sync_bridge.ping)
+
+    async def server_info(self) -> ServerInfo:
+        """Asynchronously returns FalkorDB server info."""
+        return await asyncio.to_thread(self.sync_bridge.server_info)
 
     async def close(self) -> None:
         """Closes FalkorDB connection asynchronously."""

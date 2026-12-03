@@ -51,9 +51,9 @@ pub use builder::QueryBuilder;
 pub use cache::{CacheMetrics, CompiledQueryCache, global_query_cache};
 pub use compile::{CompileInput, CompileOptions, DEFAULT_PGQ_GRAPH, Dialect, compile};
 pub use emitters::{
-    AgeEmitter, CypherEmitter, DEFAULT_AGE_GRAPH, IsoGqlEmitter, SUPPORTED_QUERY_DIALECT_ALIASES,
-    SUPPORTED_QUERY_DIALECTS, SqlPgqEmitter, SqlPgqFlavor, emit_cypher_drop_node_ddl,
-    emit_cypher_drop_rel_ddl, emit_cypher_node_ddl, emit_cypher_rel_ddl,
+    AgeEmitter, CypherEmitter, DEFAULT_AGE_GRAPH, DEFAULT_FALKORDB_GRAPH, IsoGqlEmitter,
+    SUPPORTED_QUERY_DIALECT_ALIASES, SUPPORTED_QUERY_DIALECTS, SqlPgqEmitter, SqlPgqFlavor,
+    emit_cypher_drop_node_ddl, emit_cypher_drop_rel_ddl, emit_cypher_node_ddl, emit_cypher_rel_ddl,
     emit_cypher25_drop_graph_type_ddl, emit_cypher25_graph_type_ddl, emit_gql_alter_node_ddl,
     emit_gql_alter_rel_ddl, emit_gql_drop_graph_type_ddl, emit_gql_graph_type_ddl,
     emit_memgraph_drop_node_ddl, emit_memgraph_drop_rel_ddl, emit_memgraph_node_ddl,
