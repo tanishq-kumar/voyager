@@ -24,7 +24,7 @@ pub mod params;
 pub mod pool;
 #[cfg(feature = "postgres")]
 pub mod postgres;
-mod redact;
+pub mod redact;
 #[cfg(feature = "redis")]
 pub mod redis;
 pub mod stream;
@@ -45,7 +45,7 @@ pub use bolt::{
 pub use cancel::CancelHandle;
 pub use circuit::{
     BackendRoute, CircuitConfig, CircuitRouter, CircuitSnapshot, CircuitState, ErrorClassification,
-    classify_error, classify_net_error, is_semantic_error,
+    classify_driver_exception, classify_error, classify_net_error, is_semantic_error,
 };
 pub use client::{ConnectOptions, NativeClient, connect_any, connect_any_with_options};
 pub use config::{Auth, ConnectionConfig, PoolConfig, TlsMode};

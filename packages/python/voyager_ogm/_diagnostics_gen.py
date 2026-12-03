@@ -1,0 +1,75 @@
+"""Generated diagnostic code tables from `spec/diagnostics/registry.toml`.
+
+Do not edit by hand; run `just diagnostics-gen` to regenerate.
+"""
+
+from __future__ import annotations
+
+#: All registered Voyager OGM error codes (synced 1:1 with `spec/diagnostics/registry.toml`).
+ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "UNSUPPORTED_DIALECT",
+        "UNSUPPORTED_FEATURE",
+        "UNKNOWN_NODE_LABEL",
+        "UNKNOWN_RELATIONSHIP_TYPE",
+        "PROPERTY_TYPE_MISMATCH",
+        "INCOMPATIBLE_ENDPOINTS",
+        "UNSUPPORTED_TOPOLOGY_VERSION",
+        "INVALID_CLAUSE",
+        "INVALID_SPEC",
+        "INVALID_NODE_HANDLE",
+        "MISSING_FIELD",
+        "AST_INVARIANT_VIOLATION",
+        "EMISSION_ERROR",
+        "CLAIMED_SIZE_EXCEEDS_BUFFER",
+        "MISSING_COORDINATES",
+        "CONNECTION_FAILED",
+        "AUTHENTICATION_FAILED",
+        "POOL_EXHAUSTED",
+        "TIMEOUT",
+        "PROTOCOL_ERROR",
+        "TLS_ERROR",
+        "CLOSED",
+        "INVALID_URI",
+        "MISSING_CREDENTIALS",
+        "EXECUTION_ERROR",
+        "ARROW_ERROR",
+        "TRANSACTION_ERROR",
+        "SCHEMA_ERROR",
+        "IO_ERROR",
+        "INVALID_PATH",
+        "INTERNAL_ERROR",
+        "RECURSION_DEPTH_EXCEEDED",
+        "FORKED_PROCESS_HANDLE",
+        "CANCELLED",
+        "UNSUPPORTED_OPTION",
+        "SCHEMA_VALIDATION_ERROR",
+        "FIELD_CONSTRAINT_ERROR",
+        "DUCKDB_MULTISTATEMENT_PARAMS",
+        "INVALID_INPUT",
+    }
+)
+
+#: Emitted Python `VoyagerWarning` codes (synced with `severity = "warning"`, `raised_as = "warning"`).
+WARNING_CODES: frozenset[str] = frozenset(
+    {
+        "DUCKDB_UNION_POLARS_FALLBACK",
+        "UNRESOLVED_TYPE_ANNOTATION",
+        "UNIT_OF_WORK_IDENTITY_MAP_DISABLED",
+        "RUNTIME_PARAM_KEY_COLLISION",
+        "DRIVER_OPTION_IGNORED",
+    }
+)
+
+#: Report-only schema conformance diagnostic codes (`raised_as = "report"` in `registry.toml`).
+CONFORMANCE_CODES: frozenset[str] = frozenset(
+    {
+        "UNKNOWN_RELATIONSHIP_TYPE",
+        "UNDECLARED_PROPERTY",
+        "UNSUPPORTED_TOPOLOGY_VERSION",
+        "UNDIRECTED_TRAVERSAL",
+    }
+)
+
+#: Union of all registered error, warning, and conformance report codes.
+DIAGNOSTIC_CODES: frozenset[str] = ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES
