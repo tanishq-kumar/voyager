@@ -108,13 +108,13 @@ def test_fluent_query_cypher_compilation():
 
     compiled = query.compile("cypher")
     expected = (
-        "MATCH (_person_0:Person)-[_actedin_0:ACTEDIN*1..2]->(_film_0:Film) "
-        "WHERE (_person_0.age > $p0) AND (_film_0.released = $p1) "
+        "MATCH (_person_0:Person)-[_actedin_0:ACTEDIN*1..2]->(_film_0:Film {released: $p0}) "
+        "WHERE _person_0.age > $p1 "
         "RETURN _person_0.name, _film_0.title, _person_0.name AS actor_name "
         "ORDER BY _person_0.name ASC LIMIT 10"
     )
     assert compiled.statement == expected
-    assert compiled.parameters == {"p0": 21, "p1": 1999}
+    assert compiled.parameters == {"p0": 1999, "p1": 21}
 
 
 def test_fluent_query_sql_pgq_compilation():
@@ -157,7 +157,7 @@ def test_fluent_query_iso_gql_compilation():
     compiled = query.compile("iso_gql")
     assert (
         compiled.statement
-        == "MATCH (p:Person)-[r:ACTEDIN]->(m:Film) WHERE m.title = $p0 RETURN p.name, m.title"
+        == "MATCH (p:Person)-[r:ACTEDIN]->(m:Film {title: $p0}) RETURN p.name, m.title"
     )
     assert compiled.parameters == {"p0": "The Matrix"}
 

@@ -16,9 +16,10 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
 
-use voyager_drivers::Auth;
 use voyager_drivers::introspect::{DEFAULT_SAMPLE_SIZE, GraphSchema, IntrospectOptions};
 use voyager_drivers::uri::{DatabaseProtocol, ParsedUri};
+use voyager_drivers::{Auth, ParamValue, literal_map_to_driver_params};
+use voyager_ogm::Dialect;
 use voyager_ogm::ast::LiteralValue;
 use voyager_ogm::spec::{SpecCompileOptions, build_query, compile};
 
@@ -142,9 +143,9 @@ enum Commands {
         /// Query Spec v1 JSON file, or `-` to read from stdin
         input: String,
 
-        /// Target dialect
-        #[arg(short, long, value_enum, default_value_t = Dialect::Cypher)]
-        dialect: Dialect,
+        /// Target dialect (cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq, and aliases)
+        #[arg(short, long, default_value = "cypher", value_name = "DIALECT")]
+        dialect: String,
 
         /// Output format
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
@@ -158,11 +159,15 @@ enum Commands {
         #[arg(long)]
         graph_name: Option<String>,
 
-        /// Run the AST optimiser before emission
-        #[arg(long)]
+        /// Run the AST optimiser before emission (default: enabled at `standard`)
+        #[arg(long, overrides_with = "no_optimize")]
         optimize: bool,
 
-        /// Optimiser level: minimal, standard or aggressive
+        /// Disable AST optimisation before emission (equivalent to `--optimization-level none`)
+        #[arg(long, overrides_with = "optimize")]
+        no_optimize: bool,
+
+        /// Optimiser level: none, standard or aggressive
         #[arg(long, default_value = "standard", value_name = "LEVEL")]
         optimization_level: String,
     },
@@ -185,41 +190,6 @@ enum Commands {
         #[arg(long)]
         check_expected: bool,
     },
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-enum Dialect {
-    /// openCypher (Neo4j, Memgraph, FalkorDB)
-    #[value(name = "cypher")]
-    Cypher,
-    /// FalkorDB Cypher (Redis / RESP)
-    #[value(name = "falkordb")]
-    FalkorDb,
-    /// Apache AGE (PostgreSQL extension)
-    #[value(name = "age")]
-    Age,
-    /// ISO GQL
-    #[value(name = "iso_gql")]
-    IsoGql,
-    /// SQL:2023 PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)
-    #[value(name = "sql_pgq")]
-    SqlPgq,
-    /// DuckPGQ (DuckDB)
-    #[value(name = "duck_pgq")]
-    DuckPgq,
-}
-
-impl Dialect {
-    fn api_name(self) -> &'static str {
-        match self {
-            Self::Cypher => "cypher",
-            Self::FalkorDb => "falkordb",
-            Self::Age => "age",
-            Self::IsoGql => "iso_gql",
-            Self::SqlPgq => "sql_pgq",
-            Self::DuckPgq => "duck_pgq",
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -412,15 +382,16 @@ async fn run(cli: Cli) -> Result<(), Failure> {
             format,
             show_params,
             graph_name,
-            optimize,
+            optimize: _,
+            no_optimize,
             optimization_level,
         } => run_compile(
             &input,
-            dialect,
+            &dialect,
             format,
             show_params,
             graph_name,
-            optimize,
+            !no_optimize,
             optimization_level,
         ),
         Commands::Validate {
@@ -432,13 +403,20 @@ async fn run(cli: Cli) -> Result<(), Failure> {
 
 fn run_compile(
     input: &str,
-    dialect: Dialect,
+    dialect: &str,
     format: OutputFormat,
     show_params: bool,
     graph_name: Option<String>,
     optimize: bool,
     optimization_level: String,
 ) -> Result<(), Failure> {
+    let parsed_dialect: Dialect = dialect.parse().map_err(|error: voyager_ogm::Error| {
+        Failure::new(EXIT_INVALID_SPEC, error.to_string())
+            .with_text_message(format!("{error} ({})", error.code()))
+            .with_error_code(error.code())
+            .with_context("dialect", Value::String(dialect.to_string()))
+            .with_context("reason", Value::String("unknown_dialect".to_string()))
+    })?;
     let text = read_input(input)?;
     let parsed = parse_spec_input(&text)?;
     let options = SpecCompileOptions {
@@ -448,10 +426,10 @@ fn run_compile(
         use_cache: true,
     };
 
-    match compile(&parsed.spec, dialect.api_name(), &options) {
+    match compile(&parsed.spec, parsed_dialect.canonical_name(), &options) {
         Ok(result) => {
             print_warnings(&result.warnings);
-            let parameters = parameters_to_json(&result.compiled.parameters);
+            let parameters = parameters_to_json(&result.compiled.parameters)?;
             match format {
                 OutputFormat::Text => {
                     println!("{}", result.compiled.statement);
@@ -502,7 +480,10 @@ fn run_compile(
             print_warnings(error.warnings());
             Err(
                 Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
-                    .with_context("dialect", Value::String(dialect.api_name().to_string())),
+                    .with_context(
+                        "dialect",
+                        Value::String(parsed_dialect.canonical_name().to_string()),
+                    ),
             )
         }
     }
@@ -524,15 +505,10 @@ fn validate_spec_value(spec: &Value, missing_version_and_envelope: bool) -> Resu
 }
 
 fn vector_dialect_api_name(key: &str) -> Result<&'static str, Failure> {
-    match key {
-        "cypher" => Ok("cypher"),
-        "falkordb" => Ok("falkordb"),
-        "age" => Ok("age"),
-        "iso_gql" => Ok("iso_gql"),
-        "sql_pgq" => Ok("sql_pgq"),
-        "duck_pgq" => Ok("duck_pgq"),
-        other => Err(Failure::invalid_message(format!(
-            "<root>: unknown dialect '{other}' in vector 'expected' (INVALID_SPEC)"
+    match key.parse::<Dialect>() {
+        Ok(parsed) if parsed.canonical_name() == key => Ok(parsed.canonical_name()),
+        _ => Err(Failure::invalid_message(format!(
+            "<root>: unknown dialect '{key}' in vector 'expected' (INVALID_SPEC)"
         ))),
     }
 }
@@ -610,7 +586,7 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
                 "<root>: {dialect_key}: compiled statement does not match expected (MISMATCH)"
             )));
         }
-        let actual_params = parameters_to_json(&result.compiled.parameters);
+        let actual_params = parameters_to_json(&result.compiled.parameters)?;
         if actual_params != expected_entry["parameters"] {
             return Err(Failure::invalid_message(format!(
                 "<root>: {dialect_key}: compiled parameters do not match expected (MISMATCH)"
@@ -1240,35 +1216,19 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
-fn parameters_to_json(parameters: &HashMap<String, LiteralValue>) -> Value {
-    let mut sorted: Vec<_> = parameters.iter().collect();
-    sorted.sort_by(|left, right| left.0.cmp(right.0));
+fn parameters_to_json(parameters: &HashMap<String, LiteralValue>) -> Result<Value, Failure> {
+    let driver_params = literal_map_to_driver_params(parameters).map_err(|error| {
+        Failure::new(EXIT_INVALID_SPEC, error.to_string())
+            .with_text_message(format!("{error} ({})", error.code()))
+            .with_error_code(error.code())
+    })?;
+    let sorted: std::collections::BTreeMap<String, ParamValue> =
+        driver_params.into_iter().collect();
     let mut object = Map::new();
     for (name, value) in sorted {
-        object.insert(name.clone(), literal_to_json(value));
+        object.insert(name, value.to_json_value());
     }
-    Value::Object(object)
-}
-
-fn literal_to_json(value: &LiteralValue) -> Value {
-    match value {
-        LiteralValue::Null => Value::Null,
-        LiteralValue::Bool(boolean) => Value::Bool(*boolean),
-        LiteralValue::Int64(integer) => Value::Number((*integer).into()),
-        LiteralValue::Float64(float) => serde_json::Number::from_f64(*float)
-            .map(Value::Number)
-            .unwrap_or(Value::Null),
-        LiteralValue::String(string) => Value::String(string.clone()),
-        LiteralValue::ParameterRef(name) => Value::String(name.clone()),
-        LiteralValue::List(items) => Value::Array(items.iter().map(literal_to_json).collect()),
-        LiteralValue::Map(members) => {
-            let mut object = Map::new();
-            for (key, value) in members {
-                object.insert(key.clone(), literal_to_json(value));
-            }
-            Value::Object(object)
-        }
-    }
+    Ok(Value::Object(object))
 }
 
 fn json_optional(value: &Option<String>) -> Value {
@@ -1304,8 +1264,11 @@ mod tests {
             ),
         ]);
 
+        let converted = ParamValue::try_from(&literal)
+            .expect("convert literal map to ParamValue")
+            .to_json_value();
         assert_eq!(
-            literal_to_json(&literal),
+            converted,
             json!({"name": "Alice", "age": 30, "tags": ["a", true]})
         );
     }

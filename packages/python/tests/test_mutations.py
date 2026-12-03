@@ -92,10 +92,7 @@ def test_python_detach_delete():
     query = Query.match(p).where(p.status == "BANNED").detach_delete(p)
     compiled = query.compile("cypher")
 
-    assert (
-        compiled.statement
-        == "MATCH (_person_0:Person) WHERE _person_0.status = $p0 DETACH DELETE _person_0"
-    )
+    assert compiled.statement == "MATCH (_person_0:Person {status: $p0}) DETACH DELETE _person_0"
     assert compiled.parameters["p0"] == "BANNED"
 
 
@@ -104,10 +101,7 @@ def test_python_remove_property():
     query = Query.match(p).where(p.name == "TempUser").remove(p.status)
     compiled = query.compile("cypher")
 
-    assert (
-        compiled.statement
-        == "MATCH (_person_0:Person) WHERE _person_0.name = $p0 REMOVE _person_0.status"
-    )
+    assert compiled.statement == "MATCH (_person_0:Person {name: $p0}) REMOVE _person_0.status"
 
 
 def test_python_model_dirty_tracking():
@@ -125,9 +119,10 @@ def test_python_model_dirty_tracking():
     query = Query.match(p).where(p.name == "Alice").set(p)
     compiled = query.compile("cypher")
 
-    assert "SET _person_0.age = $p1, _person_0.status = $p2" in compiled.statement
-    assert compiled.parameters["p1"] == 26
-    assert compiled.parameters["p2"] == "VERIFIED"
+    # Standard boolean simplification eliminates the constant True WHERE predicate
+    assert "SET _person_0.age = $p0, _person_0.status = $p1" in compiled.statement
+    assert compiled.parameters["p0"] == 26
+    assert compiled.parameters["p1"] == "VERIFIED"
 
 
 def test_set_kwargs_bare_map_is_rejected_not_merged():

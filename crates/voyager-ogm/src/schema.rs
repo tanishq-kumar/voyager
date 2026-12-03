@@ -173,16 +173,52 @@ pub enum DdlDialect {
 
 impl DdlDialect {
     /// Parses a dialect name string into the corresponding `DdlDialect` variant.
+    ///
+    /// Shares query-dialect spelling resolution with [`crate::Dialect`] while
+    /// preserving DDL-only targets (`Memgraph`, `"postgres"`, `"postgresql"`,
+    /// `"duckdb"`) and rejecting query-only `iso_gql` / `gql`.
     pub fn parse_str(s: &str) -> Option<Self> {
         let norm = s.trim().to_ascii_lowercase();
         match norm.as_str() {
-            "cypher" | "opencypher" | "neo4j" => Some(Self::Cypher),
-            "sql" | "postgres" | "postgresql" | "sql_pgq" | "pgq" => Some(Self::Sql),
-            "falkordb" | "falkor" => Some(Self::FalkorDb),
-            "age" | "apache_age" | "postgres_age" => Some(Self::Age),
             "memgraph" => Some(Self::Memgraph),
-            "duckdb" | "duckpgq" | "duck_pgq" => Some(Self::DuckDb),
-            _ => None,
+            "postgres" | "postgresql" => Some(Self::Sql),
+            "duckdb" => Some(Self::DuckDb),
+            _ => norm
+                .parse::<crate::Dialect>()
+                .ok()
+                .and_then(|dialect| Self::try_from(dialect).ok()),
+        }
+    }
+}
+
+impl From<DdlDialect> for crate::Dialect {
+    fn from(ddl: DdlDialect) -> Self {
+        match ddl {
+            DdlDialect::Cypher | DdlDialect::Memgraph => Self::Cypher,
+            DdlDialect::FalkorDb => Self::FalkorDb,
+            DdlDialect::Age => Self::Age {
+                graph_name: crate::emitters::DEFAULT_AGE_GRAPH.to_string(),
+            },
+            DdlDialect::Sql => Self::SqlPgq,
+            DdlDialect::DuckDb => Self::DuckPgq,
+        }
+    }
+}
+
+impl TryFrom<crate::Dialect> for DdlDialect {
+    type Error = Error;
+
+    fn try_from(dialect: crate::Dialect) -> Result<Self> {
+        match dialect {
+            crate::Dialect::Cypher => Ok(Self::Cypher),
+            crate::Dialect::FalkorDb => Ok(Self::FalkorDb),
+            crate::Dialect::Age { .. } => Ok(Self::Age),
+            crate::Dialect::SqlPgq => Ok(Self::Sql),
+            crate::Dialect::DuckPgq => Ok(Self::DuckDb),
+            crate::Dialect::IsoGql => Err(Error::UnsupportedDialect {
+                dialect: dialect.canonical_name().to_string(),
+                feature: "DDL generation (ISO GQL has no schema DDL emitter)".to_string(),
+            }),
         }
     }
 }

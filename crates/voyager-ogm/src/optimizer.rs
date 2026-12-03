@@ -386,7 +386,11 @@ impl AstOptimizer {
             AstNode::NodePattern { predicates, .. } => {
                 let mut folded_preds = Vec::with_capacity(predicates.len());
                 for pred_h in predicates {
-                    folded_preds.push(self.fold_expression(arena, pred_h)?);
+                    let folded_h = self.fold_expression(arena, pred_h)?;
+                    if folded_h != pred_h && arena.is_pushed_node_predicate(path_h, pred_h) {
+                        arena.mark_pushed_node_predicate(path_h, folded_h);
+                    }
+                    folded_preds.push(folded_h);
                 }
                 if let AstNode::NodePattern { predicates: p, .. } = arena.get_mut(path_h)? {
                     *p = folded_preds;
@@ -1080,6 +1084,7 @@ impl AstOptimizer {
 
             // Case A: Left is `PropertyAccess`, right is constant/literal/parameter expression
             if let AstNode::PropertyAccess { target, .. } = left_node
+                && !matches!(right_node, AstNode::Literal(LiteralValue::Null))
                 && self.is_constant_expression(arena, *right)?
             {
                 return self.resolve_variable_name(arena, *target);
@@ -1087,6 +1092,7 @@ impl AstOptimizer {
 
             // Case B: Right is `PropertyAccess`, left is constant/literal/parameter expression
             if let AstNode::PropertyAccess { target, .. } = right_node
+                && !matches!(left_node, AstNode::Literal(LiteralValue::Null))
                 && self.is_constant_expression(arena, *left)?
             {
                 return self.resolve_variable_name(arena, *target);
@@ -1162,9 +1168,34 @@ impl AstOptimizer {
         };
 
         if is_match {
-            let node_mut = arena.get_mut(path_handle)?;
-            if let AstNode::NodePattern { predicates, .. } = node_mut {
-                predicates.push(pred_handle);
+            let new_prop = self.extract_predicate_property_name(arena, pred_handle)?;
+            let existing_preds = match arena.get(path_handle)? {
+                AstNode::NodePattern { predicates, .. } => predicates.clone(),
+                _ => Vec::new(),
+            };
+            if let Some(prop_name) = new_prop {
+                for existing_h in existing_preds {
+                    if self
+                        .extract_predicate_property_name(arena, existing_h)?
+                        .as_deref()
+                        == Some(prop_name.as_str())
+                    {
+                        // Avoid emitting duplicate map keys `{prop: $p0, prop: $p1}` in Cypher/ISO GQL.
+                        return Ok(false);
+                    }
+                }
+            }
+            let pushed = {
+                let node_mut = arena.get_mut(path_handle)?;
+                if let AstNode::NodePattern { predicates, .. } = node_mut {
+                    predicates.push(pred_handle);
+                    true
+                } else {
+                    false
+                }
+            };
+            if pushed {
+                arena.mark_pushed_node_predicate(path_handle, pred_handle);
                 return Ok(true);
             }
         }
@@ -1193,6 +1224,27 @@ impl AstOptimizer {
         }
 
         Ok(false)
+    }
+
+    fn extract_predicate_property_name(
+        &self,
+        arena: &QueryAstArena,
+        pred_handle: NodeHandle,
+    ) -> Result<Option<String>> {
+        if let AstNode::BinaryExpression {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = arena.get(pred_handle)?
+        {
+            if let AstNode::PropertyAccess { property, .. } = arena.get(*left)? {
+                return Ok(Some(property.clone()));
+            }
+            if let AstNode::PropertyAccess { property, .. } = arena.get(*right)? {
+                return Ok(Some(property.clone()));
+            }
+        }
+        Ok(None)
     }
 
     /// Reconstructs a binary `AND` expression tree wrapped in a `WhereClause` from a slice of conjunct handles.
@@ -1710,6 +1762,36 @@ mod tests {
         assert!(
             res.statement.contains("WHERE p.city = $p0"),
             "Expected unoptimized WHERE, got: {}",
+            res.statement
+        );
+    }
+
+    #[test]
+    fn test_optimizer_skips_duplicate_property_key_and_null_pushdown() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .where_eq("p", "city", "Paris")
+            .where_eq("p", "city", "Lyon")
+            .where_eq("p", "nickname", LiteralValue::Null)
+            .field("p", "name", Some("name"));
+
+        let (mut arena, root) = builder.build();
+        let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+        optimizer.optimize(&mut arena, root).unwrap();
+
+        let mut cypher = CypherEmitter::new();
+        let res = cypher.visit_query(&arena, root).unwrap();
+
+        assert!(
+            res.statement.contains("(p:Person {city: $p0})"),
+            "{}",
+            res.statement
+        );
+        assert!(res.statement.contains("p.city = $p1"), "{}", res.statement);
+        assert!(
+            res.statement.contains("p.nickname = $p2"),
+            "{}",
             res.statement
         );
     }

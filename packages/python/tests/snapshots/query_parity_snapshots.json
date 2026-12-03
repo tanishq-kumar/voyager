@@ -135,7 +135,7 @@
         "p0": "London",
         "p1": "Bob"
       },
-      "statement": "MATCH (p:Person) WHERE (p.city = $p0) AND (p.name <> $p1) RETURN p.name",
+      "statement": "MATCH (p:Person {city: $p0}) WHERE p.name <> $p1 RETURN p.name",
       "status": "ok"
     },
     "iso_gql": {
@@ -144,7 +144,7 @@
         "p0": "London",
         "p1": "Bob"
       },
-      "statement": "MATCH (p:Person) WHERE (p.city = $p0) AND (p.name <> $p1) RETURN p.name",
+      "statement": "MATCH (p:Person {city: $p0}) WHERE p.name <> $p1 RETURN p.name",
       "status": "ok"
     },
     "sql_pgq": {
@@ -153,7 +153,7 @@
         "p0": "London",
         "p1": "Bob"
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE (p.city = $p0) AND (p.name <> $p1) COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\" WHERE p.city = $p0) WHERE p.name <> $p1 COLUMNS (p.name))",
       "status": "ok"
     }
   },
@@ -279,7 +279,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: Node pattern with multiple labels - SQL:2023 PGQ GRAPH_TABLE does not support multiple labels per node pattern",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -318,7 +318,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: Label expression with negation/conjunction/grouping or wildcard - SQL:2023 PGQ GRAPH_TABLE does not support label expressions using negation ('!'), conjunction ('&'), grouping, or wildcard ('%')",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -343,7 +343,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: Linear statements (LET, FILTER) - SQL:2023 PGQ GRAPH_TABLE does not support linear statements",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -358,12 +358,12 @@
     },
     "iso_gql": {
       "error_message": "Dialect 'iso_gql' does not support feature: LOAD CSV clauses",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: LOAD CSV clauses (load_csv) - GRAPH_TABLE is a read-only query operator over a registered property graph",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -434,7 +434,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: DML mutations (CREATE, MERGE, SET, DELETE) - GRAPH_TABLE is a read-only query operator",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -457,7 +457,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: DML mutations (CREATE, MERGE, SET, DELETE) - GRAPH_TABLE is a read-only query operator",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -472,12 +472,12 @@
     },
     "iso_gql": {
       "error_message": "Dialect 'iso_gql' does not support feature: DETACH DELETE clauses",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: DML mutations (CREATE, MERGE, SET, DELETE) - GRAPH_TABLE is a read-only query operator",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -493,12 +493,12 @@
     },
     "iso_gql": {
       "error_message": "Dialect 'iso_gql' does not support feature: MERGE with distinct ON CREATE SET / ON MATCH SET assignments",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: DML mutations (CREATE, MERGE, SET, DELETE) - GRAPH_TABLE is a read-only query operator",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -509,7 +509,7 @@
         "p0": "Alice",
         "p1": 30
       },
-      "statement": "MATCH (p:Person) WHERE p.name = $p0 SET p.age = $p1 REMOVE p.city RETURN p.name",
+      "statement": "MATCH (p:Person {name: $p0}) SET p.age = $p1 REMOVE p.city RETURN p.name",
       "status": "ok"
     },
     "iso_gql": {
@@ -518,12 +518,12 @@
         "p0": "Alice",
         "p1": 30
       },
-      "statement": "MATCH (p:Person) WHERE p.name = $p0 SET p.age = $p1 REMOVE p.city RETURN p.name",
+      "statement": "MATCH (p:Person {name: $p0}) SET p.age = $p1 REMOVE p.city RETURN p.name",
       "status": "ok"
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: DML mutations (CREATE, MERGE, SET, DELETE) - GRAPH_TABLE is a read-only query operator",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -608,7 +608,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: Path variable assignment ('p = ...') - SQL:2023 PGQ GRAPH_TABLE does not support path variables",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -627,7 +627,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: Path variable assignment ('p = ...') - SQL:2023 PGQ GRAPH_TABLE does not support path variables",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -646,7 +646,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: Path variable assignment ('p = ...') - SQL:2023 PGQ GRAPH_TABLE does not support path variables",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -665,7 +665,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: Path variable assignment ('p = ...') - SQL:2023 PGQ GRAPH_TABLE does not support path variables",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -684,7 +684,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: Path variable assignment ('p = ...') - SQL:2023 PGQ GRAPH_TABLE does not support path variables",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -792,7 +792,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: Node pattern with multiple labels - SQL:2023 PGQ GRAPH_TABLE does not support multiple labels per node pattern",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -889,7 +889,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: UNWIND clauses - GRAPH_TABLE is a read-only query operator",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -934,7 +934,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: WITH clauses - SQL:PGQ GRAPH_TABLE operator does not support Cypher-style intermediate WITH projection pipelines",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   },
@@ -959,7 +959,7 @@
     },
     "sql_pgq": {
       "error_message": "Dialect 'sql_pgq' does not support feature: WITH clauses - SQL:PGQ GRAPH_TABLE operator does not support Cypher-style intermediate WITH projection pipelines",
-      "error_type": "ValueError",
+      "error_type": "VoyagerError",
       "status": "unsupported"
     }
   }

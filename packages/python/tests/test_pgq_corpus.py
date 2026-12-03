@@ -273,8 +273,7 @@ def test_compile_variable_length_paths_query():
     stmt = compiled.statement
 
     assert "FROM GRAPH_TABLE (social_net_pg MATCH" in stmt
-    assert '(p1 IS "Person") -[k IS "knows"]->{1,3} (p2 IS "Person")' in stmt
-    assert "WHERE p1.name = $p0" in stmt
+    assert '(p1 IS "Person" WHERE p1.name = $p0) -[k IS "knows"]->{1,3} (p2 IS "Person")' in stmt
     assert 'COLUMNS (p1.name AS "start_person", p2.name AS "reachable_person")' in stmt
     assert 'ORDER BY "reachable_person" ASC NULLS LAST' in stmt
     assert compiled.parameters == {"p0": "Alice"}

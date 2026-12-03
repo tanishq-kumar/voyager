@@ -328,3 +328,191 @@ impl From<Vec<u8>> for ParamValue {
         Self::Bytes(b)
     }
 }
+
+const MAX_LITERAL_PARAM_DEPTH: usize = 256;
+
+fn literal_to_param_depth(
+    value: &voyager_ogm::LiteralValue,
+    depth: usize,
+) -> crate::error::Result<ParamValue> {
+    if depth > MAX_LITERAL_PARAM_DEPTH {
+        return Err(crate::error::NetError::CoreError(
+            voyager_ogm::Error::InvalidClause(format!(
+                "Maximum literal parameter nesting depth exceeded ({MAX_LITERAL_PARAM_DEPTH})"
+            )),
+        ));
+    }
+
+    match value {
+        voyager_ogm::LiteralValue::Null => Ok(ParamValue::Json(serde_json::Value::Null)),
+        voyager_ogm::LiteralValue::Bool(b) => Ok(ParamValue::from(*b)),
+        voyager_ogm::LiteralValue::Int64(i) => Ok(ParamValue::from(*i)),
+        voyager_ogm::LiteralValue::Float64(f) => Ok(ParamValue::from(*f)),
+        voyager_ogm::LiteralValue::String(s) => Ok(ParamValue::from(s.as_str())),
+        voyager_ogm::LiteralValue::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(literal_to_param_depth(item, depth + 1)?);
+            }
+            Ok(ParamValue::List(out))
+        }
+        voyager_ogm::LiteralValue::Map(entries) => {
+            let mut map = HashMap::with_capacity(entries.len());
+            for (k, v) in entries {
+                map.insert(k.clone(), literal_to_param_depth(v, depth + 1)?);
+            }
+            Ok(ParamValue::Map(map))
+        }
+        voyager_ogm::LiteralValue::ParameterRef(name) => Err(crate::error::NetError::CoreError(
+            voyager_ogm::Error::UnsupportedFeature {
+                dialect: "driver_params".to_string(),
+                feature: format!(
+                    "unresolved parameter reference '{name}' cannot be bound as a concrete driver parameter value"
+                ),
+            },
+        )),
+    }
+}
+
+impl TryFrom<&voyager_ogm::LiteralValue> for ParamValue {
+    type Error = crate::error::NetError;
+
+    fn try_from(value: &voyager_ogm::LiteralValue) -> crate::error::Result<Self> {
+        literal_to_param_depth(value, 0)
+    }
+}
+
+impl TryFrom<voyager_ogm::LiteralValue> for ParamValue {
+    type Error = crate::error::NetError;
+
+    fn try_from(value: voyager_ogm::LiteralValue) -> crate::error::Result<Self> {
+        Self::try_from(&value)
+    }
+}
+
+/// Converts a map of compiled AST [`voyager_ogm::LiteralValue`] parameters into driver
+/// [`ParamValue`] parameters.
+pub fn literal_map_to_driver_params(
+    parameters: &HashMap<String, voyager_ogm::LiteralValue>,
+) -> crate::error::Result<HashMap<String, ParamValue>> {
+    let mut out = HashMap::with_capacity(parameters.len());
+    for (name, value) in parameters {
+        out.insert(name.clone(), ParamValue::try_from(value)?);
+    }
+    Ok(out)
+}
+
+/// Converts [`voyager_ogm::CompiledQuery::parameters`] into driver [`ParamValue`] parameters.
+pub fn compiled_query_params(
+    compiled: &voyager_ogm::CompiledQuery,
+) -> crate::error::Result<HashMap<String, ParamValue>> {
+    literal_map_to_driver_params(&compiled.parameters)
+}
+
+/// Extension trait adding [`CompiledQueryDriverExt::driver_params`] onto
+/// [`voyager_ogm::CompiledQuery`].
+pub trait CompiledQueryDriverExt {
+    /// Converts compiled literal parameters into native driver [`ParamValue`] entries.
+    fn driver_params(&self) -> crate::error::Result<HashMap<String, ParamValue>>;
+}
+
+impl CompiledQueryDriverExt for voyager_ogm::CompiledQuery {
+    fn driver_params(&self) -> crate::error::Result<HashMap<String, ParamValue>> {
+        compiled_query_params(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use voyager_ogm::{CompiledQuery, ErrorCode, LiteralValue};
+
+    #[test]
+    fn converts_every_supported_literal_variant() {
+        assert_eq!(
+            ParamValue::try_from(&LiteralValue::Null).unwrap(),
+            ParamValue::Json(serde_json::Value::Null)
+        );
+        assert_eq!(
+            ParamValue::try_from(&LiteralValue::Bool(true)).unwrap(),
+            ParamValue::Json(serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            ParamValue::try_from(&LiteralValue::Int64(-42)).unwrap(),
+            ParamValue::from(-42i64)
+        );
+        assert_eq!(
+            ParamValue::try_from(&LiteralValue::Float64(3.5)).unwrap(),
+            ParamValue::from(3.5f64)
+        );
+        assert!(matches!(
+            ParamValue::try_from(&LiteralValue::Float64(f64::NAN)).unwrap(),
+            ParamValue::Float(f) if f.is_nan()
+        ));
+        assert_eq!(
+            ParamValue::try_from(&LiteralValue::Float64(f64::INFINITY)).unwrap(),
+            ParamValue::Float(f64::INFINITY)
+        );
+        assert_eq!(
+            ParamValue::try_from(&LiteralValue::String("2026-12-03T10:15:30Z".into())).unwrap(),
+            ParamValue::from("2026-12-03T10:15:30Z")
+        );
+
+        let list = LiteralValue::List(vec![
+            LiteralValue::Int64(1),
+            LiteralValue::String("a".into()),
+            LiteralValue::Bool(false),
+            LiteralValue::Null,
+        ]);
+        assert_eq!(
+            ParamValue::try_from(&list).unwrap(),
+            ParamValue::List(vec![
+                ParamValue::from(1i64),
+                ParamValue::from("a"),
+                ParamValue::from(false),
+                ParamValue::Json(serde_json::Value::Null),
+            ])
+        );
+
+        let point_map = LiteralValue::Map(vec![
+            ("srid".into(), LiteralValue::Int64(4326)),
+            ("x".into(), LiteralValue::Float64(-122.4194)),
+            ("y".into(), LiteralValue::Float64(37.7749)),
+        ]);
+        assert_eq!(
+            ParamValue::try_from(point_map).unwrap(),
+            ParamValue::Map(HashMap::from([
+                ("srid".to_string(), ParamValue::from(4326i64)),
+                ("x".to_string(), ParamValue::from(-122.4194)),
+                ("y".to_string(), ParamValue::from(37.7749)),
+            ]))
+        );
+    }
+
+    #[test]
+    fn rejects_parameter_ref_with_coded_error() {
+        let err = ParamValue::try_from(&LiteralValue::ParameterRef("$p0".into()))
+            .expect_err("ParameterRef is not a bindable value");
+        assert_eq!(err.code(), ErrorCode::UnsupportedFeature);
+        assert!(err.to_string().contains("$p0"), "{err}");
+
+        let nested = LiteralValue::List(vec![LiteralValue::ParameterRef("$x".into())]);
+        let nested_err = ParamValue::try_from(&nested).expect_err("nested ParameterRef fails");
+        assert_eq!(nested_err.code(), ErrorCode::UnsupportedFeature);
+    }
+
+    #[test]
+    fn compiled_query_driver_params_converts_map() {
+        let compiled = CompiledQuery::new(
+            "MATCH (p:Person {name: $p0}) RETURN p".into(),
+            HashMap::from([
+                ("p0".to_string(), LiteralValue::String("Alice".into())),
+                ("p1".to_string(), LiteralValue::Int64(30)),
+            ]),
+        );
+        let params = compiled.driver_params().unwrap();
+        assert_eq!(params.get("p0"), Some(&ParamValue::from("Alice")));
+        assert_eq!(params.get("p1"), Some(&ParamValue::from(30i64)));
+        assert_eq!(compiled_query_params(&compiled).unwrap(), params);
+    }
+}

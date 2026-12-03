@@ -154,7 +154,7 @@ def test_multi_hop_traversal_styles_equivalence():
     c3 = q3.compile("cypher")
     c4 = q4.compile("cypher")
 
-    expected_statement = "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.name = $p0 RETURN b.name"
+    expected_statement = "MATCH (a:Person {name: $p0})-[r:KNOWS]->(b:Person) RETURN b.name"
     expected_params = {"p0": "Alice"}
 
     assert c1.statement == expected_statement

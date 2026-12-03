@@ -107,7 +107,7 @@ def test_age_operator_transpilations(expr_builder, expected_fragment, expected_p
     p = Person.alias("p")
     pred = expr_builder(p)
     q = Query.match(p).where(pred).return_(p.name)
-    compiled = q.compile("apache_age", graph_name="age_graph")
+    compiled = q.compile("apache_age", graph_name="age_graph", optimize=False)
 
     assert f"MATCH (p:Person) WHERE {expected_fragment} RETURN p.name" in compiled.statement
     assert 'AS ("name" agtype)' in compiled.statement
@@ -162,7 +162,7 @@ def test_age_variable_length_paths(min_hops, max_hops, expected_var_hops):
     a = Person.alias("a")
     b = Person.alias("b")
     q = Query.match(a).to(Knows).hops(min_hops, max_hops).node(b).return_(b.name)
-    compiled = q.compile("apache_age", graph_name="age_graph")
+    compiled = q.compile("apache_age", graph_name="age_graph", optimize=False)
 
     assert expected_var_hops in compiled.statement
     assert 'AS ("name" agtype)' in compiled.statement
@@ -204,7 +204,7 @@ def test_age_aggregations_and_grouping():
         )
         .order_by(p.city)
     )
-    compiled = q.compile("apache_age", graph_name="age_graph")
+    compiled = q.compile("apache_age", graph_name="age_graph", optimize=False)
 
     assert "COUNT(p.name) AS total_count" in compiled.statement
     assert "AVG(p.age) AS avg_age" in compiled.statement
@@ -330,3 +330,99 @@ def test_live_apache_age_database_execution():
         assert "Bob" in str(rows[0][1])
 
     con.close()
+
+
+@node(label="ZzCore401AgeItem")
+class ZzCore401AgeItem(Node):
+    """Test node with list and map properties for AGE equality regression."""
+
+    name = Field()
+    tags = Field()
+    m = Field()
+
+
+@pytest.mark.live
+def test_live_age_pushed_equality_preserves_list_and_map_semantics():
+    """AGE pattern property maps use @> containment, so pushed == filters must stay in WHERE."""
+    from voyager_ogm import Session
+
+    host = get_test_host()
+    try:
+        import psycopg
+
+        con = psycopg.connect(
+            f"host={host} port=5455 user=postgres password=voyagerpass123 dbname=voyager_graph",
+            autocommit=True,
+            connect_timeout=1,
+        )
+    except Exception:
+        pytest.skip(f"Apache AGE container not reachable on {host}:5455")
+
+    graph_name = "zz_core401age_eq_graph"
+    with con.cursor() as cur:
+        cur.execute("LOAD 'age';")
+        cur.execute('SET search_path = ag_catalog, "$user", public;')
+        cur.execute("SELECT count(*) FROM ag_graph WHERE name = %s;", (graph_name,))
+        if cur.fetchone()[0] > 0:
+            cur.execute("SELECT drop_graph(%s, true);", (graph_name,))
+        cur.execute("SELECT create_graph(%s);", (graph_name,))
+
+    try:
+        uri = f"age://postgres:voyagerpass123@{host}:5455/voyager_graph?graph={graph_name}"
+        with Session(uri, dialect="age", graph_name=graph_name) as session:
+            item_create = ZzCore401AgeItem.alias("n")
+            session.execute(
+                Query.create(
+                    ZzCore401AgeItem(name="zz_core401age_node", tags=[1, 2], m={"a": 1, "b": 2}),
+                    variable="n",
+                ).return_(item_create.name)
+            ).all()
+
+            p = ZzCore401AgeItem.alias("p")
+            q_sub_tags = Query.match(p).where(p.tags == [1]).return_(p.name)
+            q_sub_map = Query.match(p).where(p.m == {"a": 1}).return_(p.name)
+            q_exact_tags = Query.match(p).where(p.tags == [1, 2]).return_(p.name)
+
+            # Default optimization keeps pushed filters in WHERE for AGE
+            assert (
+                "WHERE p.tags = $p0" in q_sub_tags.compile("age", graph_name=graph_name).statement
+            )
+            assert "WHERE p.m = $p0" in q_sub_map.compile("age", graph_name=graph_name).statement
+
+            assert len(session.execute(q_sub_tags).all()) == 0
+            assert len(session.execute(q_sub_map).all()) == 0
+            assert len(session.execute(q_exact_tags).all()) == 1
+
+            # Explicit optimize=False matches default behavior
+            assert (
+                len(
+                    session.execute(
+                        q_sub_tags.compile("age", graph_name=graph_name, optimize=False)
+                    ).all()
+                )
+                == 0
+            )
+            assert (
+                len(
+                    session.execute(
+                        q_sub_map.compile("age", graph_name=graph_name, optimize=False)
+                    ).all()
+                )
+                == 0
+            )
+            assert (
+                len(
+                    session.execute(
+                        q_exact_tags.compile("age", graph_name=graph_name, optimize=False)
+                    ).all()
+                )
+                == 1
+            )
+    finally:
+        with con.cursor() as cur:
+            cur.execute("LOAD 'age';")
+            cur.execute('SET search_path = ag_catalog, "$user", public;')
+            cur.execute("SELECT count(*) FROM ag_graph WHERE name = %s;", (graph_name,))
+            if cur.fetchone()[0] > 0:
+                cur.execute("SELECT drop_graph(%s, true);", (graph_name,))
+        con.close()
