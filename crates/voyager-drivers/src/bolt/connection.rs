@@ -25,7 +25,8 @@ use super::stream::{
 use crate::cancel::CancelHandle;
 use crate::config::{Auth, ConnectionConfig};
 use crate::engine::{
-    AsyncConnection, DriverWarning, ExecuteOptions, QueryResult, QuerySummary, ResultMode,
+    AsyncConnection, DriverWarning, ExecuteOptions, NotificationPosition, QueryNotification,
+    QueryResult, QuerySummary, ResultMode, ServerInfo,
 };
 use crate::error::{NetError, Result};
 use crate::params::ParamValue;
@@ -118,6 +119,9 @@ impl BoltStreamCursor {
         if has_t_last || (self.summary.execution_time_ms == 0 && summary.execution_time_ms > 0) {
             self.summary.execution_time_ms = summary.execution_time_ms;
         }
+        self.summary
+            .notifications
+            .extend(summary.notifications.iter().cloned());
     }
 
     fn apply_pull_meta(&mut self, meta: &PullSuccessMeta) {
@@ -228,6 +232,7 @@ pub struct BoltConnection<S: AsyncRead + AsyncWrite + Unpin + Send + Sync = NetS
     /// Database selected in the URI or connection config, sent in `RUN` and `BEGIN` on Bolt 4.0+.
     database: Option<String>,
     is_valid: bool,
+    is_tls: bool,
     in_transaction: bool,
     /// A `RESET` was written after a failure and its `SUCCESS` is still unread.
     pending_reset: bool,
@@ -353,6 +358,7 @@ impl BoltConnection<NetStream> {
 
         let db = config.database.as_deref().or(uri.database.as_deref());
 
+        let is_tls = stream.is_tls();
         let mut conn = Self {
             stream,
             socket_probe: Some(socket_probe),
@@ -366,6 +372,7 @@ impl BoltConnection<NetStream> {
             utc_patched: false,
             database: db.map(str::to_string),
             is_valid: true,
+            is_tls,
             in_transaction: false,
             pending_reset: false,
             server_agent: None,
@@ -514,6 +521,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             utc_patched: false,
             database: None,
             is_valid: true,
+            is_tls: false,
             in_transaction: false,
             pending_reset: false,
             server_agent: None,
@@ -618,7 +626,126 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             summary.execution_time_ms = *time as u64;
         }
 
+        if let Some(BoltValue::List(notifs)) = metadata.get("notifications") {
+            for item in notifs {
+                if let BoltValue::Map(map) = item {
+                    summary
+                        .notifications
+                        .push(Self::parse_bolt_notification(map));
+                }
+            }
+        } else if let Some(BoltValue::List(statuses)) = metadata.get("statuses") {
+            for item in statuses {
+                if let BoltValue::Map(map) = item
+                    && let Some(notif) = Self::parse_bolt_gql_status(map)
+                {
+                    summary.notifications.push(notif);
+                }
+            }
+        }
+
         summary
+    }
+
+    fn parse_bolt_position(map: &HashMap<String, BoltValue>) -> NotificationPosition {
+        let read_u64 = |key: &str| match map.get(key) {
+            Some(BoltValue::Integer(n)) => Some((*n).max(0) as u64),
+            _ => None,
+        };
+        NotificationPosition {
+            offset: read_u64("offset"),
+            line: read_u64("line"),
+            column: read_u64("column"),
+        }
+    }
+
+    fn parse_bolt_notification(map: &HashMap<String, BoltValue>) -> QueryNotification {
+        let position = match map.get("position") {
+            Some(BoltValue::Map(pos)) => Some(Self::parse_bolt_position(pos)),
+            _ => None,
+        };
+        QueryNotification {
+            code: map
+                .get("code")
+                .and_then(BoltValue::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            title: map
+                .get("title")
+                .and_then(BoltValue::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            description: map
+                .get("description")
+                .and_then(BoltValue::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            severity: map
+                .get("severity")
+                .and_then(BoltValue::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            position,
+            category: map
+                .get("category")
+                .and_then(BoltValue::as_str)
+                .map(str::to_string),
+            gql_status: None,
+        }
+    }
+
+    fn parse_bolt_gql_status(map: &HashMap<String, BoltValue>) -> Option<QueryNotification> {
+        let gql_status = map
+            .get("gql_status")
+            .and_then(BoltValue::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let neo4j_code = map
+            .get("neo4j_code")
+            .and_then(BoltValue::as_str)
+            .map(str::to_string);
+        if matches!(gql_status.as_str(), "00000" | "00001" | "02000") && neo4j_code.is_none() {
+            return None;
+        }
+        let diag = match map.get("diagnostic_record") {
+            Some(BoltValue::Map(m)) => Some(m),
+            _ => None,
+        };
+        let severity = diag
+            .and_then(|d| d.get("_severity"))
+            .and_then(BoltValue::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let category = diag
+            .and_then(|d| d.get("_classification"))
+            .and_then(BoltValue::as_str)
+            .map(str::to_string);
+        let position = diag.and_then(|d| match d.get("_position") {
+            Some(BoltValue::Map(pos)) => Some(Self::parse_bolt_position(pos)),
+            _ => None,
+        });
+        let title = map
+            .get("title")
+            .and_then(BoltValue::as_str)
+            .map(str::to_string)
+            .or_else(|| category.clone())
+            .unwrap_or_else(|| gql_status.clone());
+        let description = map
+            .get("description")
+            .and_then(BoltValue::as_str)
+            .or_else(|| map.get("status_description").and_then(BoltValue::as_str))
+            .unwrap_or_default()
+            .to_string();
+        let code = neo4j_code.unwrap_or_else(|| gql_status.clone());
+        Some(QueryNotification {
+            code,
+            title,
+            description,
+            severity,
+            position,
+            category,
+            gql_status: (!gql_status.is_empty()).then_some(gql_status),
+        })
     }
 
     /// Executes a parameterized query returning raw BoltValue records, projected columns, and summary.
@@ -2376,6 +2503,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncConnection for BoltCo
 
     fn protocol_version(&self) -> Option<String> {
         Some(format!("{}.{}", self.version.major, self.version.minor))
+    }
+
+    fn server_info(&self) -> ServerInfo {
+        let protocol_version = Some(format!("{}.{}", self.version.major, self.version.minor));
+        let agent = self.server_agent.clone();
+        let (product, version) = match agent.as_deref() {
+            Some(raw) if raw.to_ascii_lowercase().contains("memgraph") => {
+                // Memgraph reports e.g. "Neo4j/5.11.0 compatible graph database server - Memgraph"
+                // or "Memgraph/2.20.0"; avoid reporting the Neo4j compatibility string as Memgraph's version.
+                let ver = raw.split_once('/').and_then(|(prefix, rest)| {
+                    prefix
+                        .trim()
+                        .eq_ignore_ascii_case("memgraph")
+                        .then(|| rest.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+                (Some("Memgraph".to_string()), ver)
+            }
+            Some(raw) => match raw.split_once('/') {
+                Some((prod, ver)) => (
+                    (!prod.trim().is_empty()).then(|| prod.trim().to_string()),
+                    (!ver.trim().is_empty()).then(|| ver.trim().to_string()),
+                ),
+                None => (
+                    (!raw.trim().is_empty()).then(|| raw.trim().to_string()),
+                    None,
+                ),
+            },
+            None => (None, None),
+        };
+        ServerInfo {
+            product,
+            version,
+            protocol_version,
+            agent,
+        }
+    }
+
+    fn is_tls(&self) -> bool {
+        self.is_tls
     }
 
     fn is_in_transaction(&self) -> bool {

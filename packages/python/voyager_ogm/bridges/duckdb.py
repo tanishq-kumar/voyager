@@ -41,6 +41,7 @@ from voyager_ogm.bridges.base import (
     BridgeStreamChunk,
     BufferedBridgeStream,
     BulkExecutionResult,
+    ServerInfo,
     SyncBridgeStreamAsAsync,
     validate_graph_name,
     validate_pagination_parameters,
@@ -1045,6 +1046,17 @@ class DuckDbBridge:
         except Exception:
             return False
 
+    def server_info(self) -> ServerInfo:
+        """Returns DuckDB engine metadata."""
+        import duckdb
+
+        return ServerInfo(
+            product="DuckDB",
+            version=getattr(duckdb, "__version__", None),
+            protocol_version=None,
+            agent=None,
+        )
+
     def begin_transaction(self) -> DuckDbBridgeTransaction:
         """Begins an explicit DuckDB transaction on the bridge connection."""
         return DuckDbBridgeTransaction(self)
@@ -1402,6 +1414,10 @@ class AsyncDuckDbBridge:
     async def ping(self) -> bool:
         """Pings DuckDB asynchronously to verify connection liveness."""
         return await asyncio.to_thread(self.sync_bridge.ping)
+
+    async def server_info(self) -> ServerInfo:
+        """Asynchronously returns DuckDB engine metadata."""
+        return self.sync_bridge.server_info()
 
     async def begin_transaction(self) -> AsyncDuckDbBridgeTransaction:
         """Begins an explicit DuckDB transaction asynchronously."""

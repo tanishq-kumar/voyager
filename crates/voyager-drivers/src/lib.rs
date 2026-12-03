@@ -51,7 +51,8 @@ pub use client::{ConnectOptions, NativeClient, connect_any, connect_any_with_opt
 pub use config::{Auth, ConnectionConfig, PoolConfig, TlsMode};
 pub use engine::{
     AsyncConnection, AsyncEngine, AsyncTransaction, ConnectionFactory, DriverWarning,
-    ExecuteOptions, FnConnectionFactory, QueryResult, QuerySummary, ResultMode,
+    ExecuteOptions, FnConnectionFactory, NotificationPosition, QueryNotification, QueryResult,
+    QuerySummary, ResultMode, ServerInfo,
 };
 pub use error::{NetError, Result};
 pub use introspect::{GraphSchema, IntrospectOptions, introspect};
@@ -82,4 +83,4 @@ pub use stream::{
 };
 pub use tls::{NetStream, SslMode, SslNegotiation, TLS_AVAILABLE, TlsOptions, TlsVerification};
 pub use uri::{DatabaseProtocol, ParsedUri};
-pub use value::{ResultValue, values_to_record_batch};
+pub use value::{GraphValue, ResultValue, values_to_record_batch};

@@ -20,19 +20,21 @@ import typing
 import warnings
 import weakref
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
     Generic,
+    Self,
     TypeVar,
     cast,
     dataclass_transform,
     overload,
 )
 
+from voyager_ogm.entities import GraphNode, GraphRelationship
 from voyager_ogm.errors import (
     FieldConstraintError,
     SchemaValidationError,  # noqa: F401 - re-exported from voyager_ogm.models
@@ -169,6 +171,31 @@ def _normalise_entity_values(model: type[Any], values: dict[str, Any]) -> dict[s
         sources[attr] = key
         normalised[attr] = value
     return normalised
+
+
+def _validate_entity_required_fields(cls: type[Any], properties: Mapping[str, Any]) -> None:
+    """Validates that every required model field is present and non-None in ``properties``."""
+    schema = getattr(cls, "_schema_fields", {})
+    for attr, field_desc in schema.items():
+        db_name = _db_property_name(field_desc, attr)
+        if attr in properties:
+            val = properties[attr]
+        elif db_name in properties:
+            val = properties[db_name]
+        else:
+            if not field_desc.nullable and not field_desc.has_default:
+                raise SchemaValidationError(
+                    f"{cls.__name__} missing required field '{attr}' (property '{db_name}')",
+                    code="SCHEMA_VALIDATION_ERROR",
+                    context={"model": cls.__name__, "field": attr, "property": db_name},
+                )
+            continue
+        if val is None and not field_desc.nullable:
+            raise SchemaValidationError(
+                f"{cls.__name__}.{attr} cannot be None: field is not nullable",
+                code="SCHEMA_VALIDATION_ERROR",
+                context={"model": cls.__name__, "field": attr, "property": db_name},
+            )
 
 
 def _hydrate_field_value(field_desc: Mapped[Any] | None, value: Any) -> Any:
@@ -2315,6 +2342,44 @@ class Node:
             raise
 
     @classmethod
+    def from_graph_node(cls, node: GraphNode) -> Self:
+        """Hydrates an instance of this Node model from a returned :class:`GraphNode`.
+
+        Validates that every label declared by the model is present on ``node.labels``,
+        verifies that all required non-nullable fields without defaults are supplied,
+        maps database property names (``Field(name=...)``) back to Python attributes,
+        and hydrates/validates field values.
+
+        Args:
+            node: Returned :class:`GraphNode` entity.
+
+        Returns:
+            A populated instance of ``cls``.
+
+        Raises:
+            TypeError: If called directly on :class:`Node` or if ``node`` is not a :class:`GraphNode`.
+            SchemaValidationError: On label mismatch or missing/null required fields.
+        """
+        if cls is Node:
+            raise TypeError("Node.from_graph_node() must be called on a Node model subclass")
+        if not isinstance(node, GraphNode):
+            raise TypeError(f"Expected GraphNode, got {type(node).__name__}")
+        expected_labels = set(getattr(cls, "__labels__", ()) or (cls.__name__,))
+        if not expected_labels.issubset(node.labels):
+            raise SchemaValidationError(
+                f"Label mismatch for {cls.__name__}: expected {sorted(expected_labels)}, "
+                f"got {sorted(node.labels)}",
+                code="SCHEMA_VALIDATION_ERROR",
+                context={
+                    "model": cls.__name__,
+                    "expected_labels": sorted(expected_labels),
+                    "actual_labels": sorted(node.labels),
+                },
+            )
+        _validate_entity_required_fields(cls, node.properties)
+        return cls(**dict(node.properties))
+
+    @classmethod
     def to_json_schema(cls) -> dict[str, Any]:
         """Returns a JSON Schema (draft 2020-12) document for this model's properties.
 
@@ -2851,6 +2916,47 @@ class Relationship:
                 e,
             )
             raise
+
+    @classmethod
+    def from_graph_relationship(cls, relationship: GraphRelationship) -> Self:
+        """Hydrates an instance of this Relationship model from a returned :class:`GraphRelationship`.
+
+        Validates that ``relationship.type`` matches the model's declared relationship type,
+        verifies that all required non-nullable fields without defaults are supplied,
+        maps database property names (``Field(name=...)``) back to Python attributes,
+        and hydrates/validates field values.
+
+        Args:
+            relationship: Returned :class:`GraphRelationship` entity.
+
+        Returns:
+            A populated instance of ``cls``.
+
+        Raises:
+            TypeError: If called directly on :class:`Relationship` or if ``relationship`` is
+                not a :class:`GraphRelationship`.
+            SchemaValidationError: On relationship type mismatch or missing/null required fields.
+        """
+        if cls is Relationship:
+            raise TypeError(
+                "Relationship.from_graph_relationship() must be called on a Relationship model subclass"
+            )
+        if not isinstance(relationship, GraphRelationship):
+            raise TypeError(f"Expected GraphRelationship, got {type(relationship).__name__}")
+        expected_type = getattr(cls, "__type__", "") or cls.__name__.upper()
+        if relationship.type != expected_type:
+            raise SchemaValidationError(
+                f"Relationship type mismatch for {cls.__name__}: expected {expected_type!r}, "
+                f"got {relationship.type!r}",
+                code="SCHEMA_VALIDATION_ERROR",
+                context={
+                    "model": cls.__name__,
+                    "expected_type": expected_type,
+                    "actual_type": relationship.type,
+                },
+            )
+        _validate_entity_required_fields(cls, relationship.properties)
+        return cls(**dict(relationship.properties))
 
     @classmethod
     def to_json_schema(cls) -> dict[str, Any]:

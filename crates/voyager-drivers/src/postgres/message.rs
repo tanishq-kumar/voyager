@@ -555,6 +555,49 @@ pub struct PgDiagnostic {
 }
 
 impl PgDiagnostic {
+    /// Converts this PostgreSQL diagnostic (typically a `NoticeResponse`) into a [`crate::engine::QueryNotification`].
+    pub fn to_query_notification(&self) -> crate::engine::QueryNotification {
+        let mut description = self.message.clone();
+        if let Some(detail) = &self.detail
+            && !detail.is_empty()
+        {
+            description.push_str(&format!("\nDetail: {detail}"));
+        }
+        if let Some(hint) = &self.hint
+            && !hint.is_empty()
+        {
+            description.push_str(&format!("\nHint: {hint}"));
+        }
+        let position = self
+            .position
+            .as_deref()
+            .and_then(|p| p.parse::<u64>().ok())
+            .map(|offset| crate::engine::NotificationPosition {
+                offset: Some(offset.saturating_sub(1)),
+                line: None,
+                column: None,
+            });
+        let severity = if self.severity.is_empty() {
+            "NOTICE".to_string()
+        } else {
+            self.severity.to_ascii_uppercase()
+        };
+        let code = if self.code.is_empty() {
+            severity.clone()
+        } else {
+            self.code.clone()
+        };
+        crate::engine::QueryNotification {
+            code,
+            title: severity.clone(),
+            description,
+            severity,
+            position,
+            category: None,
+            gql_status: None,
+        }
+    }
+
     /// Formats the diagnostic into a concise error string.
     pub fn format_error(&self) -> String {
         let mut out = format!(

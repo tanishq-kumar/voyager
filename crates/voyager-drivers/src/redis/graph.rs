@@ -121,6 +121,7 @@ impl FalkorStatistics {
             indexes_added: self.indices_created,
             constraints_added: 0,
             execution_time_ms: self.internal_execution_time_ms.round() as u64,
+            notifications: Vec::new(),
         }
     }
 }
