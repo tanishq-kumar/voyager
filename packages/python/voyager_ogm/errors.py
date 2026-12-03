@@ -13,7 +13,7 @@ import inspect
 import re
 import sys
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any, TypeVar
 
@@ -298,7 +298,7 @@ def _mark_coroutine_function(fn: _F) -> _F:
 
 
 @contextmanager
-def with_caller_location(caller: tuple[str, int, str] | None) -> Iterator[None]:
+def with_caller_location(caller: tuple[str, int, str] | None) -> Generator[None, None, None]:
     """Propagates a captured caller location across an async call chain."""
     if caller is None or _CALLER_LOCATION_OVERRIDE.get() is not None:
         yield
@@ -311,7 +311,7 @@ def with_caller_location(caller: tuple[str, int, str] | None) -> Iterator[None]:
 
 
 @contextmanager
-def defer_warnings_for_async() -> Iterator[list[tuple[Any, ...]]]:
+def defer_warnings_for_async() -> Generator[list[tuple[Any, ...]], None, None]:
     """Captures `emit_warning` calls inside a worker thread for re-emission in the caller."""
     bucket: list[tuple[Any, ...]] = []
     token = _DEFERRED_WARNINGS.set(bucket)

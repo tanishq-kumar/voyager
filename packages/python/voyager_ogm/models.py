@@ -1358,7 +1358,7 @@ class BoundField(_BoundFieldBase, Generic[_T]):
     def __repr__(self) -> str:
         return f"{self.target_alias}.{self.field_name}"
 
-    def __eq__(self, other: object) -> bool | PredicateExpr:  # type: ignore[override]  # ty: ignore[invalid-method-override]  # BoundField equality builds PredicateExpr
+    def __eq__(self, other: object) -> bool | PredicateExpr:  # type: ignore[override]  # ty: ignore[incompatible-method-override]  # BoundField equality builds PredicateExpr
         """Creates an equality predicate ``alias.prop = value``.
 
         Two BoundField objects with the same alias/field/model compare equal as
@@ -1424,7 +1424,7 @@ class BoundField(_BoundFieldBase, Generic[_T]):
             self.target_alias, self.field_name, "not_in", val_list, model_class=self.model_class
         )
 
-    def startswith(  # ty: ignore[invalid-method-override]
+    def startswith(  # ty: ignore[incompatible-method-override]
         self: BoundField[str] | BoundField[str | None],
         prefix: str | _ExpressionBase,
     ) -> PredicateExpr:
@@ -1433,7 +1433,7 @@ class BoundField(_BoundFieldBase, Generic[_T]):
             self.target_alias, self.field_name, "starts_with", prefix, model_class=self.model_class
         )
 
-    def endswith(  # ty: ignore[invalid-method-override]
+    def endswith(  # ty: ignore[incompatible-method-override]
         self: BoundField[str] | BoundField[str | None],
         suffix: str | _ExpressionBase,
     ) -> PredicateExpr:
@@ -1442,7 +1442,7 @@ class BoundField(_BoundFieldBase, Generic[_T]):
             self.target_alias, self.field_name, "ends_with", suffix, model_class=self.model_class
         )
 
-    def contains(  # ty: ignore[invalid-method-override]
+    def contains(  # ty: ignore[incompatible-method-override]
         self: BoundField[str] | BoundField[str | None],
         substring: str | _ExpressionBase,
     ) -> PredicateExpr:
