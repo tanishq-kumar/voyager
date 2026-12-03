@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
+First stable release of the 0.5 line and its first release on PyPI. It contains no changes beyond `0.5.0-rc.1`; the sections of `0.5.0-alpha.1` to `0.5.0-rc.1` below list every change. The theme is a portable query interchange format and the same values everywhere.
+
+Highlights of the 0.5 line:
+- **Typed model API**: fields are declared as `age: Mapped[int] = Field(default=0)`, so mypy and ty see `Model.age` as a typed query expression and `entity.age` as an `int`. Query aliases come from `Person.alias("p")` (#509).
+- **Query Spec v1**: a portable JSON query format with a JSON Schema, reference vectors, strict validation and serialisation from the fluent API (#187-#189, #289, #292), checked against a live conformance corpus on Neo4j, Memgraph, FalkorDB, Apache AGE and PostgreSQL 19 (#253-#258, #297, #299).
+- **CLI v1**: `voyager doctor`, `compile`, `validate` and `introspect`, released as binaries, through `cargo binstall` and as the `voyager-cli` wheel, with `voy` as a short alias (#119, #133, #265, #416).
+- **Same values on every backend**: native drivers and bridges return the same Python types, with `Duration`, `Point`, `Json`, graph node, relationship and path results, and matching Arrow/Polars column types (#372, #391, #395, #419, #421, #508, #514).
+- **Streaming**: `Session.stream()`, `AsyncSession.stream()` and `Transaction.stream()` pull results in chunks on the native drivers and the bridges (#458).
+- **Diagnostics**: one registry of error and warning codes, checked in CI; `VoyagerError` carries `.code`, `.severity` and `.context` (#483, #484, #486).
+- **Drivers**: TLS for the native drivers (#219), OLTP performance work (#457, #459, #461, #462) and hardening against malformed server input (#450, #506).
+
+Breaking changes in the 0.5 line are marked **Breaking** in the sections below, notably the `Mapped[T]` field annotations and `Model.alias()` (#509), stdlib result types from native backends (#395), typed native PostgreSQL parameters (#391), native Bolt spatial values as `Point` (#419), DuckDB Arrow/Polars exports (#424), the minimum DuckDB version 2.0.1 (#417) and exhaustive matching on `ErrorCode` (#486).
+
 ## [0.5.0-rc.1] - 2026-12-03
 
 Release candidate for 0.5.0. It brings a typed model API and fixes the bugs found in a full audit of the native drivers, the Python runtime and the bridges.
@@ -669,7 +684,9 @@ Breaking changes in the 0.4 line are marked **Breaking** in the sections below (
 
 
 
-[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-rc.1...HEAD
+
+[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-rc.1...v0.5.0
 [0.5.0-rc.1]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.3...v0.5.0-rc.1
 [0.5.0-alpha.3]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.2...v0.5.0-alpha.3
 [0.5.0-alpha.2]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.1...v0.5.0-alpha.2
