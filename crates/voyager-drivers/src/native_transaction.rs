@@ -170,6 +170,9 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
         self.summary.indexes_added += summary.indexes_added;
         self.summary.constraints_added += summary.constraints_added;
         self.summary.execution_time_ms += summary.execution_time_ms;
+        self.summary
+            .notifications
+            .extend(summary.notifications.iter().cloned());
     }
 
     /// Executes a parameterized statement inside the transaction.

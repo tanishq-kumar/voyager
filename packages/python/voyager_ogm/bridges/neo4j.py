@@ -17,6 +17,10 @@ from voyager_ogm.bridges.base import (
     BridgeStreamChunk,
     BulkExecutionResult,
     GeneratorBridgeStream,
+    NotificationPosition,
+    QueryNotification,
+    QuerySummary,
+    ServerInfo,
     _infer_record_columns,
     apply_bridge_options,
     validate_pagination_parameters,
@@ -220,10 +224,178 @@ def _bolt_result_keys(result: Any) -> tuple[str, ...]:
     return ()
 
 
-def _bolt_bridge_result(keys: tuple[str, ...], records: list[dict[str, Any]]) -> BridgeResult:
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Returns ``int(value)`` when ``value`` is a real int/float, else ``default``."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    return default
+
+
+def _parse_neo4j_position(pos: Any) -> NotificationPosition | None:
+    """Maps a Neo4j driver SummaryInputPosition or position dict to NotificationPosition."""
+    if pos is None:
+        return None
+    if isinstance(pos, Mapping):
+        off = pos.get("offset")
+        line = pos.get("line")
+        col = pos.get("column")
+    else:
+        off = getattr(pos, "offset", None)
+        line = getattr(pos, "line", None)
+        col = getattr(pos, "column", None)
+    off_i = _safe_int(off, -1) if off is not None and not isinstance(off, bool) else -1
+    line_i = _safe_int(line, -1) if line is not None and not isinstance(line, bool) else -1
+    col_i = _safe_int(col, -1) if col is not None and not isinstance(col, bool) else -1
+    if off_i < 0 and line_i < 0 and col_i < 0:
+        return None
+    return NotificationPosition(
+        offset=off_i if off_i >= 0 else None,
+        line=line_i if line_i >= 0 else None,
+        column=col_i if col_i >= 0 else None,
+    )
+
+
+def _neo4j_summary_to_voyager(summary: Any) -> QuerySummary | None:
+    """Extracts counters, timing, and notifications/GQL statuses from a neo4j ResultSummary."""
+    if summary is None:
+        return None
+    counters = getattr(summary, "counters", None)
+    nodes_created = _safe_int(getattr(counters, "nodes_created", 0))
+    nodes_deleted = _safe_int(getattr(counters, "nodes_deleted", 0))
+    rels_created = _safe_int(getattr(counters, "relationships_created", 0))
+    rels_deleted = _safe_int(getattr(counters, "relationships_deleted", 0))
+    props_set = _safe_int(getattr(counters, "properties_set", 0))
+    labels_added = _safe_int(getattr(counters, "labels_added", 0))
+    labels_removed = _safe_int(getattr(counters, "labels_removed", 0))
+    indexes_added = _safe_int(getattr(counters, "indexes_added", 0))
+    constraints_added = _safe_int(getattr(counters, "constraints_added", 0))
+    avail = _safe_int(getattr(summary, "result_available_after", 0))
+    consumed = _safe_int(getattr(summary, "result_consumed_after", 0))
+
+    notifs: list[QueryNotification] = []
+    gql_objs = getattr(summary, "gql_status_objects", None)
+    used_gql = False
+    if isinstance(gql_objs, (list, tuple)):
+        used_gql = True
+        for obj in gql_objs:
+            if not getattr(obj, "is_notification", False):
+                continue
+            gql_status = getattr(obj, "gql_status", None)
+            gql_str = gql_status if isinstance(gql_status, str) else None
+            neo4j_code = getattr(obj, "neo4j_code", None)
+            code = neo4j_code if isinstance(neo4j_code, str) and neo4j_code else (gql_str or "")
+            raw_cls = getattr(obj, "raw_classification", None)
+            category = raw_cls if isinstance(raw_cls, str) and raw_cls else None
+            title_raw = getattr(obj, "title", None)
+            title = (
+                title_raw
+                if isinstance(title_raw, str) and title_raw
+                else (category or gql_str or code)
+            )
+            desc_raw = getattr(obj, "status_description", None)
+            desc = desc_raw if isinstance(desc_raw, str) else ""
+            raw_sev = getattr(obj, "raw_severity", None)
+            if isinstance(raw_sev, str):
+                sev = raw_sev
+            else:
+                sev_enum = getattr(obj, "severity", None)
+                sev_val = getattr(sev_enum, "value", None)
+                sev = sev_val if isinstance(sev_val, str) else ""
+            pos = _parse_neo4j_position(getattr(obj, "position", None))
+            notifs.append(
+                QueryNotification(
+                    code=code,
+                    title=title,
+                    description=desc,
+                    severity=sev,
+                    position=pos,
+                    category=category,
+                    gql_status=gql_str,
+                )
+            )
+
+    if not used_gql:
+        raw_notifs = getattr(summary, "notifications", None)
+        if isinstance(raw_notifs, (list, tuple)):
+            for item in raw_notifs:
+                if not isinstance(item, Mapping):
+                    continue
+                notifs.append(
+                    QueryNotification(
+                        code=str(item.get("code") or ""),
+                        title=str(item.get("title") or ""),
+                        description=str(item.get("description") or ""),
+                        severity=str(item.get("severity") or ""),
+                        position=_parse_neo4j_position(item.get("position")),
+                        category=(
+                            str(item["category"]) if isinstance(item.get("category"), str) else None
+                        ),
+                        gql_status=None,
+                    )
+                )
+
+    return QuerySummary(
+        nodes_created=nodes_created,
+        nodes_deleted=nodes_deleted,
+        relationships_created=rels_created,
+        relationships_deleted=rels_deleted,
+        properties_set=props_set,
+        labels_added=labels_added,
+        labels_removed=labels_removed,
+        indexes_added=indexes_added,
+        constraints_added=constraints_added,
+        execution_time_ms=avail + consumed,
+        notifications=tuple(notifs),
+    )
+
+
+def _server_info_from_neo4j(info: Any) -> ServerInfo:
+    """Maps a neo4j driver ServerInfo object into Voyager's ServerInfo."""
+    if info is None:
+        return ServerInfo()
+    raw_agent = getattr(info, "agent", None)
+    agent = raw_agent if isinstance(raw_agent, str) and raw_agent else None
+    raw_proto = getattr(info, "protocol_version", None)
+    if isinstance(raw_proto, tuple) and len(raw_proto) >= 2:
+        protocol_version: str | None = f"{raw_proto[0]}.{raw_proto[1]}"
+    elif isinstance(raw_proto, str) and raw_proto:
+        protocol_version = raw_proto
+    else:
+        protocol_version = None
+    product: str | None = None
+    version: str | None = None
+    if agent is not None:
+        if "memgraph" in agent.lower():
+            product = "Memgraph"
+            if "/" in agent:
+                prefix, rest = agent.split("/", 1)
+                if prefix.strip().lower() == "memgraph" and rest.strip():
+                    version = rest.strip()
+        elif "/" in agent:
+            prod, ver = agent.split("/", 1)
+            product = prod.strip() or None
+            version = ver.strip() or None
+        else:
+            product = agent.strip() or None
+    return ServerInfo(
+        product=product,
+        version=version,
+        protocol_version=protocol_version,
+        agent=agent,
+    )
+
+
+def _bolt_bridge_result(
+    keys: tuple[str, ...],
+    records: list[dict[str, Any]],
+    *,
+    summary: QuerySummary | None = None,
+) -> BridgeResult:
     """Packages Bolt records with driver keys, falling back to first-row keys for test doubles."""
     cols = keys if keys else _infer_record_columns(records)
-    return BridgeResult(records, columns=cols)
+    return BridgeResult(records, columns=cols, summary=summary)
 
 
 async def _await_if_needed(value: Any) -> Any:
@@ -294,7 +466,9 @@ def _bolt_execute(
         result = runner(query_arg, _adapt_bolt_parameters(parameters or {}))
         keys = _bolt_result_keys(result)
         records = [_normalize_bolt_record(record) for record in result]
-        return _bolt_bridge_result(keys, records)
+        consume_fn = getattr(result, "consume", None)
+        summary = _neo4j_summary_to_voyager(consume_fn()) if callable(consume_fn) else None
+        return _bolt_bridge_result(keys, records, summary=summary)
     except Exception as exc:
         if timeout is not None and _is_bolt_timeout_exception(exc):
             raise wrap_driver_error(exc, code="TIMEOUT", engine=engine, backend="bridge") from exc
@@ -318,9 +492,16 @@ async def _bolt_execute_async(
         keys = _bolt_result_keys(result)
         if hasattr(result, "__aiter__"):
             records = [_normalize_bolt_record(record) async for record in result]
-            return _bolt_bridge_result(keys, records)
-        raw = await result.data()
-        return _bolt_bridge_result(keys, [_normalize_bolt_record(r) for r in raw])
+        else:
+            raw = await result.data()
+            records = [_normalize_bolt_record(r) for r in raw]
+        consume_fn = getattr(result, "consume", None)
+        summary = (
+            _neo4j_summary_to_voyager(await _await_if_needed(consume_fn()))
+            if callable(consume_fn)
+            else None
+        )
+        return _bolt_bridge_result(keys, records, summary=summary)
     except Exception as exc:
         if timeout is not None and _is_bolt_timeout_exception(exc):
             raise wrap_driver_error(exc, code="TIMEOUT", engine=engine, backend="bridge") from exc
@@ -590,6 +771,13 @@ class Neo4jBoltBridge:
             return True
         except Exception:
             return False
+
+    def server_info(self) -> ServerInfo:
+        """Returns server product, version, and Bolt protocol metadata."""
+        get_info = getattr(self.driver, "get_server_info", None)
+        if callable(get_info):
+            return _server_info_from_neo4j(get_info())
+        return ServerInfo()
 
     def begin_transaction(
         self,
@@ -1286,6 +1474,13 @@ class AsyncNeo4jBoltBridge:
             return True
         except Exception:
             return False
+
+    async def server_info(self) -> ServerInfo:
+        """Asynchronously returns server product, version, and Bolt protocol metadata."""
+        get_info = getattr(self.driver, "get_server_info", None)
+        if callable(get_info):
+            return _server_info_from_neo4j(await _await_if_needed(get_info()))
+        return ServerInfo()
 
     async def begin_transaction(
         self,

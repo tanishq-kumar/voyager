@@ -4098,6 +4098,231 @@ fn inspect_native_wire(
     serde_json::to_string(&payload).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+fn fmt_opt_str(v: Option<&str>) -> String {
+    match v {
+        Some(s) => format!("{s:?}"),
+        None => "None".to_string(),
+    }
+}
+
+fn fmt_opt_u64(v: Option<u64>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "None".to_string(),
+    }
+}
+
+/// Server product, version, and negotiated wire protocol metadata.
+#[pyclass(name = "ServerInfo", frozen, from_py_object)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PyServerInfo {
+    #[pyo3(get)]
+    product: Option<String>,
+    #[pyo3(get)]
+    version: Option<String>,
+    #[pyo3(get)]
+    protocol_version: Option<String>,
+    #[pyo3(get)]
+    agent: Option<String>,
+}
+
+impl From<voyager_drivers::ServerInfo> for PyServerInfo {
+    fn from(info: voyager_drivers::ServerInfo) -> Self {
+        Self {
+            product: info.product,
+            version: info.version,
+            protocol_version: info.protocol_version,
+            agent: info.agent,
+        }
+    }
+}
+
+#[pymethods]
+impl PyServerInfo {
+    #[new]
+    #[pyo3(signature = (product=None, version=None, protocol_version=None, agent=None))]
+    fn new(
+        product: Option<String>,
+        version: Option<String>,
+        protocol_version: Option<String>,
+        agent: Option<String>,
+    ) -> Self {
+        Self {
+            product,
+            version,
+            protocol_version,
+            agent,
+        }
+    }
+
+    /// Returns a dictionary representation of the server metadata.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        dict.set_item("product", &self.product)?;
+        dict.set_item("version", &self.version)?;
+        dict.set_item("protocol_version", &self.protocol_version)?;
+        dict.set_item("agent", &self.agent)?;
+        Ok(dict)
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ServerInfo(product={}, version={}, protocol_version={}, agent={})",
+            fmt_opt_str(self.product.as_deref()),
+            fmt_opt_str(self.version.as_deref()),
+            fmt_opt_str(self.protocol_version.as_deref()),
+            fmt_opt_str(self.agent.as_deref()),
+        )
+    }
+}
+
+/// Source query position attached to a server notification or notice.
+#[pyclass(name = "NotificationPosition", frozen, from_py_object)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PyNotificationPosition {
+    #[pyo3(get)]
+    offset: Option<u64>,
+    #[pyo3(get)]
+    line: Option<u64>,
+    #[pyo3(get)]
+    column: Option<u64>,
+}
+
+impl From<voyager_drivers::NotificationPosition> for PyNotificationPosition {
+    fn from(pos: voyager_drivers::NotificationPosition) -> Self {
+        Self {
+            offset: pos.offset,
+            line: pos.line,
+            column: pos.column,
+        }
+    }
+}
+
+#[pymethods]
+impl PyNotificationPosition {
+    #[new]
+    #[pyo3(signature = (offset=None, line=None, column=None))]
+    fn new(offset: Option<u64>, line: Option<u64>, column: Option<u64>) -> Self {
+        Self {
+            offset,
+            line,
+            column,
+        }
+    }
+
+    /// Returns a dictionary representation of the source position.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        dict.set_item("offset", self.offset)?;
+        dict.set_item("line", self.line)?;
+        dict.set_item("column", self.column)?;
+        Ok(dict)
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "NotificationPosition(offset={}, line={}, column={})",
+            fmt_opt_u64(self.offset),
+            fmt_opt_u64(self.line),
+            fmt_opt_u64(self.column),
+        )
+    }
+}
+
+/// Non-fatal query notification, GQL status notice, or PostgreSQL `NOTICE`.
+#[pyclass(name = "QueryNotification", frozen, from_py_object)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PyQueryNotification {
+    #[pyo3(get)]
+    code: String,
+    #[pyo3(get)]
+    title: String,
+    #[pyo3(get)]
+    description: String,
+    #[pyo3(get)]
+    severity: String,
+    #[pyo3(get)]
+    position: Option<PyNotificationPosition>,
+    #[pyo3(get)]
+    category: Option<String>,
+    #[pyo3(get)]
+    gql_status: Option<String>,
+}
+
+impl From<voyager_drivers::QueryNotification> for PyQueryNotification {
+    fn from(notif: voyager_drivers::QueryNotification) -> Self {
+        Self {
+            code: notif.code,
+            title: notif.title,
+            description: notif.description,
+            severity: notif.severity,
+            position: notif.position.map(PyNotificationPosition::from),
+            category: notif.category,
+            gql_status: notif.gql_status,
+        }
+    }
+}
+
+#[pymethods]
+impl PyQueryNotification {
+    #[new]
+    #[pyo3(signature = (code="", title="", description="", severity="", position=None, category=None, gql_status=None))]
+    fn new(
+        code: &str,
+        title: &str,
+        description: &str,
+        severity: &str,
+        position: Option<PyNotificationPosition>,
+        category: Option<String>,
+        gql_status: Option<String>,
+    ) -> Self {
+        Self {
+            code: code.to_string(),
+            title: title.to_string(),
+            description: description.to_string(),
+            severity: severity.to_string(),
+            position,
+            category,
+            gql_status,
+        }
+    }
+
+    /// Returns a dictionary representation of the notification.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        dict.set_item("code", &self.code)?;
+        dict.set_item("title", &self.title)?;
+        dict.set_item("description", &self.description)?;
+        dict.set_item("severity", &self.severity)?;
+        match &self.position {
+            Some(pos) => dict.set_item("position", pos.to_dict(py)?)?,
+            None => dict.set_item("position", py.None())?,
+        }
+        dict.set_item("category", &self.category)?;
+        dict.set_item("gql_status", &self.gql_status)?;
+        Ok(dict)
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "QueryNotification(code={:?}, title={:?}, severity={:?})",
+            self.code, self.title, self.severity
+        )
+    }
+}
+
 /// Native query result containing columnar Apache Arrow record batch and execution summary counters.
 #[pyclass(name = "NativeQueryResult", from_py_object)]
 #[derive(Clone)]
@@ -4169,6 +4394,17 @@ impl PyNativeQueryResult {
     #[getter]
     fn execution_time_ms(&self) -> u64 {
         self.summary.execution_time_ms
+    }
+
+    /// Non-fatal server notifications, GQL status notices, or PostgreSQL notices.
+    #[getter]
+    fn notifications(&self) -> Vec<PyQueryNotification> {
+        self.summary
+            .notifications
+            .iter()
+            .cloned()
+            .map(PyQueryNotification::from)
+            .collect()
     }
 
     /// Whether any projected column is Apache AGE `agtype` and needs decoding.
@@ -4491,6 +4727,28 @@ impl PyNativeClient {
         let client = self.client.clone();
         py.detach(|| get_tokio_runtime().block_on(async move { client.protocol_version().await }))
             .map_err(net_err_to_py)
+    }
+
+    /// Synchronously returns server product, version, and negotiated wire protocol metadata.
+    fn server_info_sync(&self, py: Python<'_>) -> PyResult<PyServerInfo> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
+        let client = self.client.clone();
+        py.detach(|| get_tokio_runtime().block_on(async move { client.server_info().await }))
+            .map(PyServerInfo::from)
+            .map_err(net_err_to_py)
+    }
+
+    /// Asynchronously returns server product, version, and negotiated wire protocol metadata.
+    fn server_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
+        let client = self.client.clone();
+        tokio_future_into_py(py, async move {
+            client
+                .server_info()
+                .await
+                .map(PyServerInfo::from)
+                .map_err(net_err_to_py)
+        })
     }
 
     /// Synchronously executes a query releasing the Python GIL during network I/O.
@@ -6110,6 +6368,18 @@ impl PyNativeResultStream {
     #[getter]
     fn execution_time_ms(&self) -> u64 {
         self.summary.lock().execution_time_ms
+    }
+
+    /// Non-fatal server notifications, GQL status notices, or PostgreSQL notices.
+    #[getter]
+    fn notifications(&self) -> Vec<PyQueryNotification> {
+        self.summary
+            .lock()
+            .notifications
+            .iter()
+            .cloned()
+            .map(PyQueryNotification::from)
+            .collect()
     }
 
     /// Access to this stream's execution summary counters.
@@ -8776,6 +9046,9 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyQueryBuilder>()?;
     m.add_class::<PyAstExpr>()?;
     m.add_class::<PyArrowStream>()?;
+    m.add_class::<PyServerInfo>()?;
+    m.add_class::<PyNotificationPosition>()?;
+    m.add_class::<PyQueryNotification>()?;
     m.add_class::<PyNativeQueryResult>()?;
     m.add_class::<PyNativeResultStream>()?;
     m.add_class::<PyCancelHandle>()?;

@@ -1298,6 +1298,230 @@ pub(crate) fn decode_run_success_columns(frame: &[u8]) -> Result<Option<Vec<Stri
     Ok(decode_run_success_metadata(frame)?.map(|m| m.columns))
 }
 
+#[cfg(feature = "bolt")]
+fn decode_packstream_position(
+    cursor: &mut SliceCursor<'_>,
+    depth: usize,
+) -> Result<Option<crate::engine::NotificationPosition>> {
+    let Some(map_len) = try_read_map_header(cursor, depth)? else {
+        skip_packstream_value(cursor, depth)?;
+        return Ok(None);
+    };
+    let mut pos = crate::engine::NotificationPosition::default();
+    for _ in 0..map_len {
+        let Some(key) = try_read_str(cursor, depth + 1)? else {
+            return Err(NetError::ProtocolError(
+                "Map key must be a String".to_string(),
+            ));
+        };
+        match key {
+            "offset" => {
+                if let Some(n) = try_read_i64(cursor, depth + 1)? {
+                    pos.offset = Some(n.max(0) as u64);
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "line" => {
+                if let Some(n) = try_read_i64(cursor, depth + 1)? {
+                    pos.line = Some(n.max(0) as u64);
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "column" => {
+                if let Some(n) = try_read_i64(cursor, depth + 1)? {
+                    pos.column = Some(n.max(0) as u64);
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            _ => skip_packstream_value(cursor, depth + 1)?,
+        }
+    }
+    Ok(Some(pos))
+}
+
+#[cfg(feature = "bolt")]
+fn decode_packstream_notification(
+    cursor: &mut SliceCursor<'_>,
+    depth: usize,
+) -> Result<Option<crate::engine::QueryNotification>> {
+    let Some(map_len) = try_read_map_header(cursor, depth)? else {
+        skip_packstream_value(cursor, depth)?;
+        return Ok(None);
+    };
+    let mut notif = crate::engine::QueryNotification::default();
+    for _ in 0..map_len {
+        let Some(key) = try_read_str(cursor, depth + 1)? else {
+            return Err(NetError::ProtocolError(
+                "Map key must be a String".to_string(),
+            ));
+        };
+        match key {
+            "code" => {
+                if let Some(v) = try_read_str(cursor, depth + 1)? {
+                    notif.code = v.to_string();
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "title" => {
+                if let Some(v) = try_read_str(cursor, depth + 1)? {
+                    notif.title = v.to_string();
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "description" => {
+                if let Some(v) = try_read_str(cursor, depth + 1)? {
+                    notif.description = v.to_string();
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "severity" => {
+                if let Some(v) = try_read_str(cursor, depth + 1)? {
+                    notif.severity = v.to_string();
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "category" => {
+                if let Some(v) = try_read_str(cursor, depth + 1)? {
+                    notif.category = Some(v.to_string());
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "position" => {
+                notif.position = decode_packstream_position(cursor, depth + 1)?;
+            }
+            _ => skip_packstream_value(cursor, depth + 1)?,
+        }
+    }
+    Ok(Some(notif))
+}
+
+#[cfg(feature = "bolt")]
+fn decode_packstream_gql_status(
+    cursor: &mut SliceCursor<'_>,
+    depth: usize,
+) -> Result<Option<crate::engine::QueryNotification>> {
+    let Some(map_len) = try_read_map_header(cursor, depth)? else {
+        skip_packstream_value(cursor, depth)?;
+        return Ok(None);
+    };
+    let mut gql_status = String::new();
+    let mut status_description = String::new();
+    let mut description: Option<String> = None;
+    let mut neo4j_code: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut severity = String::new();
+    let mut category: Option<String> = None;
+    let mut position: Option<crate::engine::NotificationPosition> = None;
+
+    for _ in 0..map_len {
+        let Some(key) = try_read_str(cursor, depth + 1)? else {
+            return Err(NetError::ProtocolError(
+                "Map key must be a String".to_string(),
+            ));
+        };
+        match key {
+            "gql_status" => {
+                if let Some(v) = try_read_str(cursor, depth + 1)? {
+                    gql_status = v.to_string();
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "status_description" => {
+                if let Some(v) = try_read_str(cursor, depth + 1)? {
+                    status_description = v.to_string();
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "description" => {
+                if let Some(v) = try_read_str(cursor, depth + 1)? {
+                    description = Some(v.to_string());
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "neo4j_code" => {
+                if let Some(v) = try_read_str(cursor, depth + 1)? {
+                    neo4j_code = Some(v.to_string());
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "title" => {
+                if let Some(v) = try_read_str(cursor, depth + 1)? {
+                    title = Some(v.to_string());
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            "diagnostic_record" => {
+                if let Some(diag_len) = try_read_map_header(cursor, depth + 1)? {
+                    for _ in 0..diag_len {
+                        let Some(dkey) = try_read_str(cursor, depth + 2)? else {
+                            return Err(NetError::ProtocolError(
+                                "Map key must be a String".to_string(),
+                            ));
+                        };
+                        match dkey {
+                            "_severity" => {
+                                if let Some(v) = try_read_str(cursor, depth + 2)? {
+                                    severity = v.to_string();
+                                } else {
+                                    skip_packstream_value(cursor, depth + 2)?;
+                                }
+                            }
+                            "_classification" => {
+                                if let Some(v) = try_read_str(cursor, depth + 2)? {
+                                    category = Some(v.to_string());
+                                } else {
+                                    skip_packstream_value(cursor, depth + 2)?;
+                                }
+                            }
+                            "_position" => {
+                                position = decode_packstream_position(cursor, depth + 2)?;
+                            }
+                            _ => skip_packstream_value(cursor, depth + 2)?,
+                        }
+                    }
+                } else {
+                    skip_packstream_value(cursor, depth + 1)?;
+                }
+            }
+            _ => skip_packstream_value(cursor, depth + 1)?,
+        }
+    }
+
+    let is_standard_non_notif =
+        matches!(gql_status.as_str(), "00000" | "00001" | "02000") && neo4j_code.is_none();
+    if is_standard_non_notif {
+        return Ok(None);
+    }
+
+    let code = neo4j_code.unwrap_or_else(|| gql_status.clone());
+    let resolved_title = title
+        .or_else(|| category.clone())
+        .unwrap_or_else(|| gql_status.clone());
+    let resolved_description = description.unwrap_or(status_description);
+    Ok(Some(crate::engine::QueryNotification {
+        code,
+        title: resolved_title,
+        description: resolved_description,
+        severity,
+        position,
+        category,
+        gql_status: (!gql_status.is_empty()).then_some(gql_status),
+    }))
+}
+
 /// Decodes [`crate::engine::QuerySummary`], `has_more`, and `bookmark` from a Bolt `PULL` or
 /// `DISCARD` `SUCCESS` (`0x70`) frame without allocating a metadata `HashMap` or `BoltValue`.
 ///
@@ -1312,6 +1536,7 @@ pub(crate) fn decode_pull_success_metadata(frame: &[u8]) -> Result<Option<PullSu
     let mut t_first: Option<u64> = None;
     let mut has_more = false;
     let mut bookmark: Option<String> = None;
+    let mut gql_notifications: Vec<crate::engine::QueryNotification> = Vec::new();
 
     for _ in 0..map_size {
         let Some(key) = try_read_str(&mut cursor, 2)? else {
@@ -1391,8 +1616,34 @@ pub(crate) fn decode_pull_success_metadata(frame: &[u8]) -> Result<Option<PullSu
                     skip_packstream_value(&mut cursor, 2)?;
                 }
             }
+            "notifications" => {
+                if let Some(len) = try_read_list_header(&mut cursor, 2)? {
+                    for _ in 0..len {
+                        if let Some(notif) = decode_packstream_notification(&mut cursor, 3)? {
+                            summary.notifications.push(notif);
+                        }
+                    }
+                } else {
+                    skip_packstream_value(&mut cursor, 2)?;
+                }
+            }
+            "statuses" => {
+                if let Some(len) = try_read_list_header(&mut cursor, 2)? {
+                    for _ in 0..len {
+                        if let Some(notif) = decode_packstream_gql_status(&mut cursor, 3)? {
+                            gql_notifications.push(notif);
+                        }
+                    }
+                } else {
+                    skip_packstream_value(&mut cursor, 2)?;
+                }
+            }
             _ => skip_packstream_value(&mut cursor, 2)?,
         }
+    }
+
+    if summary.notifications.is_empty() && !gql_notifications.is_empty() {
+        summary.notifications = gql_notifications;
     }
 
     let has_t_last = t_last.is_some();
@@ -2261,5 +2512,114 @@ mod tests {
         assert!(decoded_pull.has_more);
         assert!(!decoded_pull.has_t_last);
         assert_eq!(decoded_pull.bookmark.as_deref(), Some("bm:2"));
+    }
+
+    #[test]
+    fn decode_pull_success_parses_notifications_and_gql_statuses() {
+        let notif_meta = HashMap::from([(
+            "notifications".to_string(),
+            BoltValue::List(vec![BoltValue::Map(HashMap::from([
+                (
+                    "code".to_string(),
+                    BoltValue::String("Neo.ClientNotification.Statement.CartesianProduct".into()),
+                ),
+                (
+                    "title".to_string(),
+                    BoltValue::String("Cartesian product".into()),
+                ),
+                (
+                    "description".to_string(),
+                    BoltValue::String("Disconnected patterns".into()),
+                ),
+                ("severity".to_string(), BoltValue::String("WARNING".into())),
+                (
+                    "category".to_string(),
+                    BoltValue::String("PERFORMANCE".into()),
+                ),
+                (
+                    "position".to_string(),
+                    BoltValue::Map(HashMap::from([
+                        ("offset".to_string(), BoltValue::Integer(8)),
+                        ("line".to_string(), BoltValue::Integer(1)),
+                        ("column".to_string(), BoltValue::Integer(9)),
+                    ])),
+                ),
+            ]))]),
+        )]);
+        let mut buf = BytesMut::new();
+        PackStream::encode(
+            &BoltValue::Structure {
+                tag: 0x70,
+                fields: vec![BoltValue::Map(notif_meta)],
+            },
+            &mut buf,
+        );
+        let meta = decode_pull_success_metadata(&buf).unwrap().unwrap();
+        assert_eq!(meta.summary.notifications.len(), 1);
+        let n = &meta.summary.notifications[0];
+        assert_eq!(n.code, "Neo.ClientNotification.Statement.CartesianProduct");
+        assert_eq!(n.title, "Cartesian product");
+        assert_eq!(n.description, "Disconnected patterns");
+        assert_eq!(n.severity, "WARNING");
+        assert_eq!(n.category.as_deref(), Some("PERFORMANCE"));
+        let pos = n.position.as_ref().expect("position");
+        assert_eq!(pos.offset, Some(8));
+        assert_eq!(pos.line, Some(1));
+        assert_eq!(pos.column, Some(9));
+
+        // Bolt 5.6+ statuses: non-notification 00001 is skipped, 01N50 is mapped
+        let statuses_meta = HashMap::from([(
+            "statuses".to_string(),
+            BoltValue::List(vec![
+                BoltValue::Map(HashMap::from([
+                    ("gql_status".to_string(), BoltValue::String("00001".into())),
+                    (
+                        "status_description".to_string(),
+                        BoltValue::String("note: omitted result".into()),
+                    ),
+                ])),
+                BoltValue::Map(HashMap::from([
+                    ("gql_status".to_string(), BoltValue::String("01N50".into())),
+                    (
+                        "status_description".to_string(),
+                        BoltValue::String("warn: label does not exist".into()),
+                    ),
+                    (
+                        "diagnostic_record".to_string(),
+                        BoltValue::Map(HashMap::from([
+                            ("_severity".to_string(), BoltValue::String("WARNING".into())),
+                            (
+                                "_classification".to_string(),
+                                BoltValue::String("UNRECOGNIZED".into()),
+                            ),
+                            (
+                                "_position".to_string(),
+                                BoltValue::Map(HashMap::from([
+                                    ("offset".to_string(), BoltValue::Integer(17)),
+                                    ("line".to_string(), BoltValue::Integer(1)),
+                                    ("column".to_string(), BoltValue::Integer(18)),
+                                ])),
+                            ),
+                        ])),
+                    ),
+                ])),
+            ]),
+        )]);
+        let mut sbuf = BytesMut::new();
+        PackStream::encode(
+            &BoltValue::Structure {
+                tag: 0x70,
+                fields: vec![BoltValue::Map(statuses_meta)],
+            },
+            &mut sbuf,
+        );
+        let smeta = decode_pull_success_metadata(&sbuf).unwrap().unwrap();
+        assert_eq!(smeta.summary.notifications.len(), 1);
+        let sn = &smeta.summary.notifications[0];
+        assert_eq!(sn.code, "01N50");
+        assert_eq!(sn.gql_status.as_deref(), Some("01N50"));
+        assert_eq!(sn.severity, "WARNING");
+        assert_eq!(sn.category.as_deref(), Some("UNRECOGNIZED"));
+        assert_eq!(sn.position.as_ref().and_then(|p| p.offset), Some(17));
     }
 }

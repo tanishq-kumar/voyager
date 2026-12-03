@@ -22,6 +22,10 @@ from voyager_ogm.bridges.base import (
     BufferedBridgeStream,
     BulkExecutionResult,
     GeneratorBridgeStream,
+    NotificationPosition,
+    QueryNotification,
+    QuerySummary,
+    ServerInfo,
     SyncBridgeStreamAsAsync,
     _validate_savepoint_name,
     apply_bridge_options,
@@ -476,29 +480,96 @@ class PostgresBridge:
             return statement, ()
         return stmt, ordered_params
 
+    def _pg_notice_to_notification(self, diag: Any) -> QueryNotification:
+        """Maps a psycopg Diagnostic (or psycopg2 notice string) to QueryNotification."""
+        if isinstance(diag, str):
+            text = diag.strip()
+            sev = "NOTICE"
+            if ":" in text:
+                prefix, rest = text.split(":", 1)
+                sev = prefix.strip().upper() or "NOTICE"
+                desc = rest.strip()
+            else:
+                desc = text
+            return QueryNotification(
+                code=sev,
+                title=sev,
+                description=desc,
+                severity=sev,
+            )
+        sev_raw = getattr(diag, "severity", None) or getattr(diag, "severity_nonlocalized", None)
+        severity = str(sev_raw).upper() if isinstance(sev_raw, str) and sev_raw else "NOTICE"
+        sqlstate = getattr(diag, "sqlstate", None)
+        code = str(sqlstate) if isinstance(sqlstate, str) and sqlstate else severity
+        primary = getattr(diag, "message_primary", None)
+        desc = str(primary) if isinstance(primary, str) else str(diag)
+        detail = getattr(diag, "message_detail", None)
+        if isinstance(detail, str) and detail:
+            desc = f"{desc}\nDetail: {detail}"
+        hint = getattr(diag, "message_hint", None)
+        if isinstance(hint, str) and hint:
+            desc = f"{desc}\nHint: {hint}"
+        pos_raw = getattr(diag, "statement_position", None)
+        position: NotificationPosition | None = None
+        if isinstance(pos_raw, str) and pos_raw.isdigit():
+            position = NotificationPosition(offset=max(0, int(pos_raw) - 1))
+        elif isinstance(pos_raw, int) and not isinstance(pos_raw, bool) and pos_raw > 0:
+            position = NotificationPosition(offset=pos_raw - 1)
+        return QueryNotification(
+            code=code,
+            title=severity,
+            description=desc,
+            severity=severity,
+            position=position,
+        )
+
     def _execute_cursor(
         self, cursor: Any, stmt: str, params: Any, *, timeout: float | None = None
     ) -> BridgeResult:
         """Executes a formatted statement on a psycopg cursor and decodes AGE/interval columns."""
         has_adapters = _configure_pg_adapters(cursor)
-        with _pg_cancel_timer(self.conn, timeout, self._pg_engine_name()):
-            cursor.execute(stmt, params or None)
-            if cursor.description:
-                cols = [str(d[0]) for d in cursor.description]
-                hints = pg_column_hints_from_description(
-                    cursor.description, agtype_oid=self._agtype_oid, streaming=False
-                )
-                rows = cursor.fetchall()
-                decoded = [
-                    self._decode_row(cursor, row, convert_timedelta=not has_adapters)
-                    for row in rows
-                ]
-                return BridgeResult(
-                    [dict(zip(cols, row, strict=False)) for row in decoded],
-                    columns=cols,
-                    column_hints=hints,
-                )
-        return BridgeResult([], columns=())
+        notices: list[QueryNotification] = []
+        add_handler = getattr(self.conn, "add_notice_handler", None)
+        remove_handler = getattr(self.conn, "remove_notice_handler", None)
+        notice_handler = (
+            (lambda diag: notices.append(self._pg_notice_to_notification(diag)))
+            if callable(add_handler) and callable(remove_handler)
+            else None
+        )
+        legacy_notices = getattr(self.conn, "notices", None)
+        legacy_start = len(legacy_notices) if isinstance(legacy_notices, list) else 0
+        if notice_handler is not None and callable(add_handler):
+            add_handler(notice_handler)
+        try:
+            with _pg_cancel_timer(self.conn, timeout, self._pg_engine_name()):
+                cursor.execute(stmt, params or None)
+                if notice_handler is None and isinstance(legacy_notices, list):
+                    for raw_notice in legacy_notices[legacy_start:]:
+                        notices.append(self._pg_notice_to_notification(raw_notice))
+                summary = QuerySummary(notifications=tuple(notices)) if notices else None
+                if cursor.description:
+                    cols = [str(d[0]) for d in cursor.description]
+                    hints = pg_column_hints_from_description(
+                        cursor.description, agtype_oid=self._agtype_oid, streaming=False
+                    )
+                    rows = cursor.fetchall()
+                    decoded = [
+                        self._decode_row(cursor, row, convert_timedelta=not has_adapters)
+                        for row in rows
+                    ]
+                    return BridgeResult(
+                        [dict(zip(cols, row, strict=False)) for row in decoded],
+                        columns=cols,
+                        column_hints=hints,
+                        summary=summary,
+                    )
+            return BridgeResult([], columns=(), summary=summary)
+        finally:
+            if notice_handler is not None and callable(remove_handler):
+                try:
+                    remove_handler(notice_handler)
+                except Exception:
+                    pass
 
     def _pg_engine_name(self) -> str:
         dialect = (getattr(self, "dialect", None) or "").lower()
@@ -736,6 +807,30 @@ class PostgresBridge:
             return True
         except Exception:
             return False
+
+    def server_info(self) -> ServerInfo:
+        """Returns PostgreSQL / Apache AGE server product, version, and protocol metadata."""
+        product = "Apache AGE" if self._pg_engine_name() == "age" else "PostgreSQL"
+        version: str | None = None
+        info = getattr(self.conn, "info", None)
+        if info is not None:
+            param_status = getattr(info, "parameter_status", None)
+            if callable(param_status):
+                raw_ver = param_status("server_version")
+                if isinstance(raw_ver, str) and raw_ver.strip():
+                    version = raw_ver.strip()
+            if version is None:
+                sv_int = getattr(info, "server_version", None)
+                if isinstance(sv_int, int) and not isinstance(sv_int, bool) and sv_int > 0:
+                    major, rem = divmod(sv_int, 10000)
+                    minor, patch = divmod(rem, 100)
+                    version = f"{major}.{minor}.{patch}" if patch else f"{major}.{minor}"
+        return ServerInfo(
+            product=product,
+            version=version,
+            protocol_version="3.0",
+            agent=None,
+        )
 
     def begin_transaction(
         self,
@@ -1251,6 +1346,10 @@ class AsyncPostgresBridge:
     async def ping(self) -> bool:
         """Pings PostgreSQL asynchronously to verify connection liveness."""
         return await asyncio.to_thread(self.sync_bridge.ping)
+
+    async def server_info(self) -> ServerInfo:
+        """Asynchronously returns PostgreSQL / Apache AGE server info."""
+        return self.sync_bridge.server_info()
 
     async def begin_transaction(
         self,
