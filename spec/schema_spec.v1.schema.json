@@ -1,0 +1,374 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voyager-ogm.org/schemas/schema-spec/v1.json",
+  "x-spec-revision": 1,
+  "title": "VoyagerSchemaSpecV1",
+  "description": "Voyager OGM Unified Schema Interchange Specification (Schema Spec v1). Shared canonical representation for declared models, live database introspection, CLI output, and SchemaDiff.",
+  "allOf": [{ "$ref": "#/$defs/SchemaDocument" }],
+  "required": [
+    "schema_version",
+    "source",
+    "confidence",
+    "nodes",
+    "relationships",
+    "constraints",
+    "indexes"
+  ],
+  "$defs": {
+    "SchemaDocument": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "source",
+        "confidence",
+        "nodes",
+        "relationships",
+        "constraints",
+        "indexes"
+      ],
+      "properties": {
+        "schema_version": {
+          "description": "Schema specification major version. Must be 1.",
+          "type": "integer",
+          "const": 1
+        },
+        "source": {
+          "$ref": "#/$defs/SchemaSource"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "nodes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/NodeEntry" }
+        },
+        "relationships": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RelationshipEntry" }
+        },
+        "constraints": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ConstraintEntry" }
+        },
+        "indexes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/IndexEntry" }
+        },
+        "physical": {
+          "oneOf": [
+            { "$ref": "#/$defs/PgqPhysicalSchema" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "SourceKind": {
+      "type": "string",
+      "enum": ["declared", "observed"]
+    },
+    "Confidence": {
+      "type": "string",
+      "enum": ["catalog", "sampled"]
+    },
+    "SchemaSource": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/SourceKind" },
+        "engine": { "type": ["string", "null"] },
+        "server_version": { "type": ["string", "null"] },
+        "edition": { "type": ["string", "null"] },
+        "database": { "type": ["string", "null"] },
+        "sample_size": { "type": ["integer", "null"], "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "NodeEntry": {
+      "type": "object",
+      "required": [
+        "name",
+        "model",
+        "labels",
+        "description",
+        "primary_key",
+        "properties",
+        "relationship_attributes"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "model": { "type": ["string", "null"] },
+        "labels": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "description": { "type": ["string", "null"] },
+        "primary_key": { "type": ["string", "null"] },
+        "properties": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/PropertyEntry" }
+        },
+        "relationship_attributes": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/RelationshipDeclaration" }
+            },
+            { "type": "null" }
+          ]
+        },
+        "confidence": {
+          "oneOf": [
+            { "$ref": "#/$defs/Confidence" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RelationshipDeclaration": {
+      "type": "object",
+      "required": ["name", "rel_type", "direction", "target_model"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "rel_type": { "type": "string", "minLength": 1 },
+        "direction": {
+          "type": "string",
+          "enum": ["outgoing", "incoming", "undirected"]
+        },
+        "target_model": { "type": "string", "minLength": 1 },
+        "relationship_model": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "RelationshipEntry": {
+      "type": "object",
+      "required": [
+        "name",
+        "model",
+        "type",
+        "source_labels",
+        "target_labels",
+        "directed",
+        "description",
+        "properties"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "model": { "type": ["string", "null"] },
+        "type": { "type": "string", "minLength": 1 },
+        "source_labels": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "target_labels": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "directed": { "type": "boolean" },
+        "description": { "type": ["string", "null"] },
+        "properties": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/PropertyEntry" }
+        },
+        "confidence": {
+          "oneOf": [
+            { "$ref": "#/$defs/Confidence" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PropertyEntry": {
+      "type": "object",
+      "required": [
+        "name",
+        "attribute",
+        "type",
+        "nullable",
+        "primary_key",
+        "unique",
+        "indexed",
+        "index_type",
+        "description",
+        "has_default",
+        "constraints"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "attribute": { "type": ["string", "null"] },
+        "type": { "type": ["string", "null"] },
+        "element_type": { "type": ["string", "null"] },
+        "nullable": { "type": "boolean" },
+        "primary_key": { "type": ["boolean", "null"] },
+        "unique": { "type": "boolean" },
+        "indexed": { "type": "boolean" },
+        "index_type": { "type": ["string", "null"] },
+        "description": { "type": ["string", "null"] },
+        "has_default": { "type": ["boolean", "null"] },
+        "default": {},
+        "constraints": {
+          "oneOf": [
+            { "type": "object" },
+            { "type": "null" }
+          ]
+        },
+        "vector": {
+          "oneOf": [
+            { "$ref": "#/$defs/VectorInfo" },
+            { "type": "null" }
+          ]
+        },
+        "confidence": {
+          "oneOf": [
+            { "$ref": "#/$defs/Confidence" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "VectorInfo": {
+      "type": "object",
+      "properties": {
+        "dimensions": { "type": ["integer", "null"], "minimum": 1 },
+        "similarity": { "type": ["string", "null"] },
+        "index_name": { "type": ["string", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "EntityKind": {
+      "type": "string",
+      "enum": ["node", "relationship"]
+    },
+    "ConstraintKind": {
+      "type": "string",
+      "enum": ["unique", "exists", "key", "type"]
+    },
+    "ConstraintEntry": {
+      "type": "object",
+      "required": [
+        "entity",
+        "label_or_type",
+        "properties",
+        "kind",
+        "property_type",
+        "name",
+        "engine_type"
+      ],
+      "properties": {
+        "entity": { "$ref": "#/$defs/EntityKind" },
+        "label_or_type": { "type": "string" },
+        "properties": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "kind": { "$ref": "#/$defs/ConstraintKind" },
+        "property_type": { "type": ["string", "null"] },
+        "name": { "type": ["string", "null"] },
+        "engine_type": { "type": "string" },
+        "confidence": {
+          "oneOf": [
+            { "$ref": "#/$defs/Confidence" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "IndexEntry": {
+      "type": "object",
+      "required": [
+        "entity",
+        "labels_or_types",
+        "properties",
+        "index_type",
+        "name",
+        "owning_constraint",
+        "engine_type"
+      ],
+      "properties": {
+        "entity": { "$ref": "#/$defs/EntityKind" },
+        "labels_or_types": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "properties": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "index_type": { "type": "string" },
+        "name": { "type": ["string", "null"] },
+        "owning_constraint": { "type": ["string", "null"] },
+        "engine_type": { "type": "string" },
+        "options": {
+          "oneOf": [
+            { "type": "object" },
+            { "type": "null" }
+          ]
+        },
+        "confidence": {
+          "oneOf": [
+            { "$ref": "#/$defs/Confidence" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PgqElementKind": {
+      "type": "string",
+      "enum": ["vertex", "edge"]
+    },
+    "PgqElementMapping": {
+      "type": "object",
+      "required": ["kind", "relid", "alias", "labels", "key"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/PgqElementKind" },
+        "relid": { "type": "integer", "minimum": 0 },
+        "table": { "type": ["string", "null"] },
+        "alias": { "type": "string", "minLength": 1 },
+        "labels": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "key": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "source_key": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "source_alias": { "type": ["string", "null"] },
+        "source_ref": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "destination_key": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "destination_alias": { "type": ["string", "null"] },
+        "destination_ref": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PgqPhysicalSchema": {
+      "type": "object",
+      "required": ["graph", "elements"],
+      "properties": {
+        "graph": { "type": "string", "minLength": 1 },
+        "elements": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PgqElementMapping" }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

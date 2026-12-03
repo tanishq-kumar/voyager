@@ -13,14 +13,17 @@ Set ``VOYAGER_TEST_HOST`` to run against another machine (via
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import time
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
 from conftest import get_test_host
+from jsonschema import Draft202012Validator
 from voyager_ogm import (
     Field,
     Mapped,
@@ -28,6 +31,8 @@ from voyager_ogm import (
     Node,
     Query,
     Relationship,
+    VoyagerError,
+    diff_schemas,
     export_schema,
     introspect_schema,
     node,
@@ -36,6 +41,9 @@ from voyager_ogm import (
 from voyager_ogm.schema import SchemaManager
 
 pytestmark = pytest.mark.live
+
+_SCHEMA_SPEC_PATH = Path(__file__).resolve().parents[3] / "spec" / "schema_spec.v1.schema.json"
+_SCHEMA_VALIDATOR = Draft202012Validator(json.loads(_SCHEMA_SPEC_PATH.read_text(encoding="utf-8")))
 
 HOST = get_test_host()
 # The label deliberately differs from the class name.
@@ -152,6 +160,32 @@ def _compare(
         )
 
 
+def _scope_schema(live: dict[str, Any]) -> dict[str, Any]:
+    """Filters an observed schema document to this module's test labels/types."""
+    node_labels = {PERSON, COMPANY}
+    rel_types = {KNOWS, WORKS_AT}
+    return {
+        **live,
+        "nodes": [n for n in live["nodes"] if any(lbl in node_labels for lbl in n["labels"])],
+        "relationships": [r for r in live["relationships"] if r["type"] in rel_types],
+        "constraints": [
+            c
+            for c in live["constraints"]
+            if (c["entity"] == "node" and c["label_or_type"] in node_labels)
+            or (c["entity"] == "relationship" and c["label_or_type"] in rel_types)
+        ],
+        "indexes": [
+            i
+            for i in live["indexes"]
+            if (i["entity"] == "node" and any(lbl in node_labels for lbl in i["labels_or_types"]))
+            or (
+                i["entity"] == "relationship"
+                and any(rt in rel_types for rt in i["labels_or_types"])
+            )
+        ],
+    }
+
+
 def _run_all(execute: Callable[[str], Any], statements: list[str]) -> None:
     for statement in statements:
         execute(statement)
@@ -185,11 +219,22 @@ def test_live_neo4j_matches_export_schema(neo4j: tuple[NativeClient, str]) -> No
     client.execute_sync(CREATE_DATA)
 
     live = introspect_schema(uri)
+    _SCHEMA_VALIDATOR.validate(live)
+    assert live["schema_version"] == 1
+    assert live["source"]["kind"] == "observed"
     assert live["source"]["engine"] == "neo4j"
+    assert live["confidence"] == "sampled"
     community = live["source"]["edition"] == "community"
     _compare(live, check_nullable=not community)
     # The same result through a NativeClient source.
     assert introspect_schema(client)["nodes"] == live["nodes"]
+    diff = diff_schemas(
+        export_schema(MODELS),
+        _scope_schema(live),
+        engine="neo4j",
+        edition="community" if community else "enterprise",
+    )
+    assert not any(c["severity"] == "destructive" for c in diff["changes"]), diff
 
 
 @pytest.fixture
@@ -236,7 +281,13 @@ def test_live_memgraph_matches_export_schema(memgraph: tuple[NativeClient, str])
             client.execute_sync(stmt)
 
     assert live["source"]["engine"] == "memgraph"
+    _SCHEMA_VALIDATOR.validate(live)
+    assert live["schema_version"] == 1
+    assert live["source"]["kind"] == "observed"
+    assert live["confidence"] == "sampled"
     _compare(live, check_nullable=True)
+    mg_diff = diff_schemas(export_schema(MODELS), _scope_schema(live), engine="memgraph")
+    assert not any(c["severity"] == "destructive" for c in mg_diff["changes"]), mg_diff
     node_names = {node["name"] for node in live["nodes"]}
     assert extra_rel not in node_names
     assert KNOWS not in node_names
@@ -301,9 +352,17 @@ def test_live_falkordb_matches_export_schema(falkordb: tuple[Any, str, str]) -> 
         time.sleep(0.1)
 
     live = introspect_schema(uri)
+    _SCHEMA_VALIDATOR.validate(live)
+    assert live["schema_version"] == 1
+    assert live["source"]["kind"] == "observed"
     assert live["source"]["engine"] == "falkordb"
     assert live["source"]["database"] == graph_name
+    assert live["confidence"] == "sampled"
     _compare(live, check_nullable=True)
+    falkor_diff = diff_schemas(export_schema(MODELS), _scope_schema(live), engine="falkordb")
+    destructive_falkor = [c for c in falkor_diff["changes"] if c["severity"] == "destructive"]
+    assert all(c["kind"] == "drop_index" for c in destructive_falkor), destructive_falkor
+    assert len(destructive_falkor) == 2, destructive_falkor
     person_fulltext = [
         idx
         for idx in live["indexes"]
@@ -405,6 +464,80 @@ def test_live_postgresql_19_matches_export_schema(
     assert employer_rows == [{"person_name": "B", "company_name": "Acme"}]
 
     live = introspect_schema(uri)
+    _SCHEMA_VALIDATOR.validate(live)
+    assert live["schema_version"] == 1
+    assert live["source"]["kind"] == "observed"
     assert live["source"]["engine"] == "postgresql"
     assert live["source"]["database"] == graph
+    assert live["confidence"] == "catalog"
+    assert live["physical"]["graph"] == graph
+    assert len(live["physical"]["elements"]) == 4
     _compare(live, check_nullable=True, check_primary_key=True)
+    diff = diff_schemas(export_schema(MODELS), live, engine="postgres19")
+    assert diff["changes"] == [], diff
+
+
+def test_live_apache_age_introspect_is_unsupported() -> None:
+    if not _reachable(5455):
+        pytest.skip(f"Apache AGE is not reachable on {HOST}:5455")
+    with pytest.raises(VoyagerError) as exc_info:
+        introspect_schema(f"age://postgres:voyagerpass123@{HOST}:5455/voyager_graph")
+    assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+
+
+def test_live_postgresql_19_multilabel_and_polymorphic_physical(
+    postgres19: tuple[NativeClient, str],
+) -> None:
+    client, uri = postgres19
+    graph = f"zz_core496_poly_{os.getpid()}"
+    base = uri.split("?")[0]
+    poly_uri = f"{base}?graph={graph}"
+    p_tbl = f"zz_core496_p_{os.getpid()}"
+    c_tbl = f"zz_core496_c_{os.getpid()}"
+    e_tbl = f"zz_core496_e_{os.getpid()}"
+    try:
+        client.execute_sync(f'CREATE TABLE "{p_tbl}" (pid text PRIMARY KEY, name text)')
+        client.execute_sync(f'CREATE TABLE "{c_tbl}" (cid text PRIMARY KEY, title text)')
+        client.execute_sync(
+            f'CREATE TABLE "{e_tbl}" (eid bigint PRIMARY KEY, src text, dst text, kind text)'
+        )
+        client.execute_sync(f'CREATE INDEX "idx_{e_tbl}_kind" ON "{e_tbl}" (kind)')
+        client.execute_sync(
+            f"""
+            CREATE PROPERTY GRAPH {graph}
+            VERTEX TABLES (
+                "{p_tbl}" KEY (pid) LABEL "Zz496Person" LABEL "Zz496Actor" PROPERTIES (pid, name),
+                "{c_tbl}" KEY (cid) LABEL "Zz496Company" PROPERTIES (cid, title)
+            )
+            EDGE TABLES (
+                "{e_tbl}" AS e_pp KEY (eid)
+                    SOURCE KEY (src) REFERENCES "{p_tbl}" (pid)
+                    DESTINATION KEY (dst) REFERENCES "{p_tbl}" (pid)
+                    LABEL "ZZ496_REL" PROPERTIES (kind),
+                "{e_tbl}" AS e_pc KEY (eid)
+                    SOURCE KEY (src) REFERENCES "{p_tbl}" (pid)
+                    DESTINATION KEY (dst) REFERENCES "{c_tbl}" (cid)
+                    LABEL "ZZ496_REL" PROPERTIES (kind)
+            )
+            """
+        )
+        live = introspect_schema(poly_uri)
+        _SCHEMA_VALIDATOR.validate(live)
+        assert live["confidence"] == "catalog"
+        assert live["physical"]["graph"] == graph
+        elements = {el["alias"]: el for el in live["physical"]["elements"]}
+        assert elements[p_tbl]["labels"] == ["Zz496Actor", "Zz496Person"]
+        assert elements[p_tbl]["key"] == ["pid"]
+        assert elements["e_pp"]["relid"] == elements["e_pc"]["relid"]
+        assert elements["e_pp"]["source_key"] == ["src"]
+        assert elements["e_pp"]["destination_key"] == ["dst"]
+        assert elements["e_pp"]["destination_alias"] == p_tbl
+        assert elements["e_pc"]["destination_alias"] == c_tbl
+        rel = _entry(live["relationships"], "ZZ496_REL")
+        assert rel["source_labels"] == ["Zz496Actor", "Zz496Person"]
+        assert rel["target_labels"] == ["Zz496Actor", "Zz496Company", "Zz496Person"]
+        assert rel["properties"]["kind"]["indexed"] is True
+    finally:
+        client.execute_sync(f"DROP PROPERTY GRAPH IF EXISTS {graph} CASCADE")
+        for tbl in (e_tbl, c_tbl, p_tbl):
+            client.execute_sync(f'DROP TABLE IF EXISTS "{tbl}" CASCADE')

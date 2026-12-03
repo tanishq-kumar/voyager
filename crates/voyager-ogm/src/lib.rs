@@ -30,6 +30,9 @@ pub mod emitters;
 pub mod error;
 pub mod optimizer;
 pub mod schema;
+pub mod schema_diff;
+#[cfg(feature = "serde")]
+pub mod schema_ir;
 mod scope;
 #[cfg(feature = "serde")]
 pub mod spec;
@@ -74,6 +77,19 @@ pub use schema::{
     SchemaRegistry, SchemaSnapshot, VectorIndexConfig, VectorSimilarity, adapt_tantivy_query,
     canonical_fulltext_index_name, canonical_vector_index_name, global_schema_registry,
     resolve_fulltext_search,
+};
+pub use schema_diff::{
+    DiffChangeKind, DiffSeverity, EngineCapabilities, EngineTarget, TypeEquivalenceClass,
+    normalize_index_kind,
+};
+#[cfg(feature = "serde")]
+pub use schema_diff::{SchemaChange, SchemaDiff};
+#[cfg(feature = "serde")]
+pub use schema_ir::{
+    Confidence, ConstraintEntry, ConstraintKind, DeclaredModelExtras, DeclaredPropertyExtras,
+    EntityKind, IndexEntry, NodeEntry, PgqElementKind, PgqElementMapping, PgqPhysicalSchema,
+    PropertyEntry, RelationshipEntry, SCHEMA_SPEC_VERSION, SchemaDocument, SchemaSource,
+    SourceKind, VectorInfo,
 };
 pub use topology::{GraphTopology, TopologyEdge, TopologyNode};
 pub use transaction::{

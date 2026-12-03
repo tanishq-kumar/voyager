@@ -8,10 +8,11 @@
 //! constraint or index facts, because a table constraint does not hold across
 //! tables.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use arrow_array::{Array, StringArray};
 use serde_json::Value;
+use voyager_ogm::FieldType;
 
 use crate::engine::AsyncConnection;
 use crate::error::{NetError, Result};
@@ -21,7 +22,7 @@ use crate::uri::ParsedUri;
 use super::parse::{self, Row};
 use super::{
     ConstraintEntry, ConstraintKind, EntityKind, GraphSchema, IndexEntry, IntrospectOptions,
-    SchemaBuilder, SourceInfo, unsupported,
+    PgqElementKind, PgqElementMapping, PgqPhysicalSchema, SchemaBuilder, SourceInfo, unsupported,
 };
 
 /// Quotes a string as a SQL literal.
@@ -49,12 +50,27 @@ pub(crate) fn sql_type_name(sql_type: &str) -> String {
         | "timestamptz" => "DATETIME",
         "time with time zone" | "time without time zone" | "time" | "timetz" => "TIME",
         "interval" => "DURATION",
+        "bytea" => "BYTES",
         "json" | "jsonb" => "MAP",
         "point" => "POINT",
         "vector" => "LIST",
         _ => return sql_type.trim().to_ascii_uppercase(),
     }
     .to_string()
+}
+
+/// Maps a PostgreSQL `format_type` name to a full [`FieldType`], preserving
+/// element types on SQL array columns.
+pub(crate) fn sql_field_type(sql_type: &str) -> FieldType {
+    let trimmed = sql_type.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(elem) = trimmed.strip_suffix("[]") {
+        return FieldType::List(Box::new(sql_field_type(elem)));
+    }
+    if lower == "vector" {
+        return FieldType::List(Box::new(FieldType::Float64));
+    }
+    FieldType::parse_str(&sql_type_name(trimmed))
 }
 
 /// Maps an index access method to an index kind.
@@ -100,7 +116,8 @@ fn wrap(select: &str) -> String {
 /// Property rows: one per (element, label, property).
 fn properties_query(graph: &str) -> String {
     wrap(&format!(
-        "SELECT e.oid::bigint AS element, e.pgekind::text AS kind, l.pgllabel::text AS label, \
+        "SELECT e.oid::bigint AS element, e.pgerelid::bigint AS relid, \
+                e.pgekind::text AS kind, l.pgllabel::text AS label, \
                 p.pgpname::text AS property, format_type(p.pgptypid, p.pgptypmod) AS sql_type, \
                 a.attnum::int AS attnum, a.attnotnull AS not_null \
          FROM pg_propgraph_element e \
@@ -112,7 +129,44 @@ fn properties_query(graph: &str) -> String {
               AND NOT a.attisdropped \
               AND quote_ident(a.attname) = pg_get_expr(lp.plpexpr, e.pgerelid) \
          WHERE e.pgepgid = {graph} \
-         ORDER BY 3, 4",
+         ORDER BY 4, 5",
+        graph = graph_oid(graph),
+    ))
+}
+
+/// Physical element rows from `pg_propgraph_element`.
+fn elements_query(graph: &str) -> String {
+    wrap(&format!(
+        "SELECT e.pgekind::text AS kind, \
+                e.pgerelid::bigint AS relid, \
+                e.pgerelid::regclass::text AS table_name, \
+                e.pgealias::text AS alias, \
+                COALESCE((SELECT array_agg(l.pgllabel::text ORDER BY l.pgllabel) \
+                          FROM pg_propgraph_element_label el \
+                          JOIN pg_propgraph_label l ON l.oid = el.pgellabelid \
+                          WHERE el.pgelelid = e.oid), '{{}}'::text[]) AS labels, \
+                COALESCE((SELECT array_agg(a.attname::text ORDER BY u.ord) \
+                          FROM unnest(e.pgekey::int2[]) WITH ORDINALITY AS u(attnum, ord) \
+                          JOIN pg_attribute a ON a.attrelid = e.pgerelid AND a.attnum = u.attnum), '{{}}'::text[]) AS key, \
+                COALESCE((SELECT array_agg(a.attname::text ORDER BY u.ord) \
+                          FROM unnest(e.pgesrckey::int2[]) WITH ORDINALITY AS u(attnum, ord) \
+                          JOIN pg_attribute a ON a.attrelid = e.pgerelid AND a.attnum = u.attnum), '{{}}'::text[]) AS source_key, \
+                src.pgealias::text AS source_alias, \
+                COALESCE((SELECT array_agg(a.attname::text ORDER BY u.ord) \
+                          FROM unnest(e.pgesrcref::int2[]) WITH ORDINALITY AS u(attnum, ord) \
+                          JOIN pg_attribute a ON a.attrelid = src.pgerelid AND a.attnum = u.attnum), '{{}}'::text[]) AS source_ref, \
+                COALESCE((SELECT array_agg(a.attname::text ORDER BY u.ord) \
+                          FROM unnest(e.pgedestkey::int2[]) WITH ORDINALITY AS u(attnum, ord) \
+                          JOIN pg_attribute a ON a.attrelid = e.pgerelid AND a.attnum = u.attnum), '{{}}'::text[]) AS destination_key, \
+                dst.pgealias::text AS destination_alias, \
+                COALESCE((SELECT array_agg(a.attname::text ORDER BY u.ord) \
+                          FROM unnest(e.pgedestref::int2[]) WITH ORDINALITY AS u(attnum, ord) \
+                          JOIN pg_attribute a ON a.attrelid = dst.pgerelid AND a.attnum = u.attnum), '{{}}'::text[]) AS destination_ref \
+         FROM pg_propgraph_element e \
+         LEFT JOIN pg_propgraph_element src ON src.oid = e.pgesrcvertexid \
+         LEFT JOIN pg_propgraph_element dst ON dst.oid = e.pgedestvertexid \
+         WHERE e.pgepgid = {graph} \
+         ORDER BY e.pgekind::text DESC, e.pgealias::text",
         graph = graph_oid(graph),
     ))
 }
@@ -176,7 +230,8 @@ struct ElementLabel {
     columns: BTreeMap<i64, String>,
 }
 
-/// Turns catalog rows into builder facts.
+/// Turns catalog rows into builder facts (without a physical block).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build(
     builder: &mut SchemaBuilder,
     properties: &[Row],
@@ -184,10 +239,31 @@ pub(crate) fn build(
     constraints: &[Row],
     indexes: &[Row],
 ) {
+    build_with_physical(
+        builder,
+        None,
+        properties,
+        endpoints,
+        constraints,
+        indexes,
+        &[],
+    );
+}
+
+/// Turns catalog rows into builder facts, including the PGQ physical mapping block.
+pub(crate) fn build_with_physical(
+    builder: &mut SchemaBuilder,
+    graph: Option<&str>,
+    properties: &[Row],
+    endpoints: &[Row],
+    constraints: &[Row],
+    indexes: &[Row],
+    element_rows: &[Row],
+) {
     // element -> label -> columns
     let mut elements: BTreeMap<i64, BTreeMap<String, ElementLabel>> = BTreeMap::new();
-    // label -> number of element tables carrying it
-    let mut label_elements: BTreeMap<String, usize> = BTreeMap::new();
+    // label -> distinct relation OIDs (or element OIDs) carrying it
+    let mut label_relids: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
 
     for row in properties {
         let (Some(element), Some(label)) = (
@@ -196,6 +272,7 @@ pub(crate) fn build(
         ) else {
             continue;
         };
+        let relid = row.get("relid").and_then(Value::as_i64).unwrap_or(element);
         let entity = if parse::string(row, "kind").as_deref() == Some("e") {
             EntityKind::Relationship
         } else {
@@ -212,13 +289,19 @@ pub(crate) fn build(
             .or_default();
         if entry.entity.is_none() {
             entry.entity = Some(entity);
-            *label_elements.entry(label.clone()).or_default() += 1;
+            label_relids.entry(label.clone()).or_default().insert(relid);
         }
         let Some(property) = parse::string(row, "property") else {
             continue;
         };
         if let Some(sql_type) = parse::string(row, "sql_type") {
-            builder.declare_property_type(entity, &label, &property, &sql_type_name(&sql_type));
+            builder.declare_field_type(
+                entity,
+                &label,
+                &property,
+                &sql_type_name(&sql_type),
+                sql_field_type(&sql_type),
+            );
         } else {
             builder.add_property_type(entity, &label, &property, None);
         }
@@ -233,6 +316,7 @@ pub(crate) fn build(
                     property_type: None,
                     name: None,
                     engine_type: "NOT NULL".to_string(),
+                    confidence: None,
                 });
             }
         }
@@ -248,15 +332,20 @@ pub(crate) fn build(
         }
     }
 
-    // Labels of `element` that only this element table carries, with the
-    // property names of `columns` (None when a column is not a property).
+    // Labels of `element` backed by a single underlying table (including
+    // polymorphic edge tables sharing one `pgerelid`), with the property names
+    // of `columns` (`None` when a column is not a property).
     let single_labels = |element: i64, columns: &[i64]| -> Vec<(String, EntityKind, Vec<String>)> {
         let Some(labels) = elements.get(&element) else {
             return Vec::new();
         };
         labels
             .iter()
-            .filter(|(label, _)| label_elements.get(*label) == Some(&1))
+            .filter(|(label, _)| {
+                label_relids
+                    .get(*label)
+                    .is_some_and(|relids| relids.len() == 1)
+            })
             .filter_map(|(label, entry)| {
                 let names: Option<Vec<String>> = columns
                     .iter()
@@ -291,6 +380,7 @@ pub(crate) fn build(
                 property_type: None,
                 name: parse::string(row, "name"),
                 engine_type: engine_type.to_string(),
+                confidence: None,
             });
         }
     }
@@ -321,6 +411,7 @@ pub(crate) fn build(
                     property_type: None,
                     name: name.clone(),
                     engine_type: "UNIQUE INDEX".to_string(),
+                    confidence: None,
                 });
                 owning_constraint = name.clone();
             }
@@ -333,8 +424,42 @@ pub(crate) fn build(
                 owning_constraint: owning_constraint.clone(),
                 engine_type: method.clone(),
                 options: None,
+                confidence: None,
             });
         }
+    }
+
+    if let Some(graph_name) = graph {
+        let parsed_elements: Vec<PgqElementMapping> = element_rows
+            .iter()
+            .filter_map(|row| {
+                let kind = match parse::string(row, "kind").as_deref() {
+                    Some("v") => PgqElementKind::Vertex,
+                    Some("e") => PgqElementKind::Edge,
+                    _ => return None,
+                };
+                let relid = row.get("relid").and_then(Value::as_u64)?;
+                let alias = parse::string(row, "alias")?;
+                Some(PgqElementMapping {
+                    kind,
+                    relid,
+                    table: parse::string(row, "table_name"),
+                    alias,
+                    labels: parse::string_list(row, "labels"),
+                    key: parse::string_list(row, "key"),
+                    source_key: parse::string_list(row, "source_key"),
+                    source_alias: parse::string(row, "source_alias"),
+                    source_ref: parse::string_list(row, "source_ref"),
+                    destination_key: parse::string_list(row, "destination_key"),
+                    destination_alias: parse::string(row, "destination_alias"),
+                    destination_ref: parse::string_list(row, "destination_ref"),
+                })
+            })
+            .collect();
+        builder.set_physical(PgqPhysicalSchema {
+            graph: graph_name.to_string(),
+            elements: parsed_elements,
+        });
     }
 }
 
@@ -549,7 +674,7 @@ async fn read(
         )));
     }
 
-    let (properties, endpoints, constraints, indexes) =
+    let (properties, endpoints, constraints, indexes, elements) =
         match fetch_pgq_catalogs(connection, &graph).await {
             Ok(catalogs) => catalogs,
             Err(error) if is_missing_pgq_error(&error) => {
@@ -563,12 +688,14 @@ async fn read(
         };
 
     let mut builder = SchemaBuilder::new();
-    build(
+    build_with_physical(
         &mut builder,
+        Some(&graph),
         &properties,
         &endpoints,
         &constraints,
         &indexes,
+        &elements,
     );
     Ok(builder.finish(SourceInfo {
         engine: "postgresql".to_string(),
@@ -585,12 +712,13 @@ async fn read(
 async fn fetch_pgq_catalogs(
     connection: &mut PostgresConnection,
     graph: &str,
-) -> Result<(Vec<Row>, Vec<Row>, Vec<Row>, Vec<Row>)> {
+) -> Result<(Vec<Row>, Vec<Row>, Vec<Row>, Vec<Row>, Vec<Row>)> {
     let properties = json_rows(connection, &properties_query(graph)).await?;
     let endpoints = json_rows(connection, &endpoints_query(graph)).await?;
     let constraints = json_rows(connection, &constraints_query(graph)).await?;
     let indexes = json_rows(connection, &indexes_query(graph)).await?;
-    Ok((properties, endpoints, constraints, indexes))
+    let elements = json_rows(connection, &elements_query(graph)).await?;
+    Ok((properties, endpoints, constraints, indexes, elements))
 }
 
 #[cfg(test)]
@@ -625,6 +753,15 @@ mod tests {
         ] {
             assert_eq!(sql_type_name(sql), expected, "{sql}");
         }
+        assert_eq!(sql_type_name("bytea"), "BYTES");
+        assert_eq!(
+            sql_field_type("text[]"),
+            FieldType::List(Box::new(FieldType::String))
+        );
+        assert_eq!(
+            sql_field_type("bigint[]"),
+            FieldType::List(Box::new(FieldType::Int64))
+        );
         assert_eq!(index_kind("btree"), "BTREE");
         assert_eq!(index_kind("hnsw"), "VECTOR");
         assert_eq!(index_kind("gin"), "GIN");
@@ -970,5 +1107,83 @@ mod tests {
             queries.iter().any(|q| q.contains("relkind = 'g'")),
             "expected relkind = 'g' check in queries: {queries:?}"
         );
+    }
+
+    #[test]
+    fn pgq_physical_captures_multilabel_vertex_and_polymorphic_edge() {
+        let mut builder = SchemaBuilder::new();
+        build_with_physical(
+            &mut builder,
+            Some("zz_core496_pg"),
+            &rows(json!([
+                {"element": 10, "relid": 100, "kind": "v", "label": "Person", "property": "pid",
+                 "sql_type": "text", "attnum": 1, "not_null": true},
+                {"element": 10, "relid": 100, "kind": "v", "label": "Actor", "property": "pid",
+                 "sql_type": "text", "attnum": 1, "not_null": true},
+                {"element": 10, "relid": 100, "kind": "v", "label": "Person", "property": "tags",
+                 "sql_type": "text[]", "attnum": 2, "not_null": false},
+                {"element": 11, "relid": 101, "kind": "v", "label": "Company", "property": "cid",
+                 "sql_type": "text", "attnum": 1, "not_null": true},
+                {"element": 20, "relid": 200, "kind": "e", "label": "REL", "property": "kind",
+                 "sql_type": "text", "attnum": 4, "not_null": false},
+                {"element": 21, "relid": 200, "kind": "e", "label": "REL", "property": "kind",
+                 "sql_type": "text", "attnum": 4, "not_null": false}
+            ])),
+            &rows(json!([
+                {"label": "REL", "source": "Person", "target": "Person"},
+                {"label": "REL", "source": "Person", "target": "Company"}
+            ])),
+            &rows(json!([
+                {"element": 10, "name": "p_pkey", "contype": "p", "columns": [1]},
+                {"element": 20, "name": "e_pkey", "contype": "p", "columns": [1]}
+            ])),
+            &rows(json!([
+                {"element": 20, "name": "e_kind_idx", "method": "btree", "is_unique": false,
+                 "columns": [4], "partial_or_expression": false, "owning_constraint": null}
+            ])),
+            &rows(json!([
+                {"kind": "v", "relid": 100, "table_name": "person", "alias": "person",
+                 "labels": ["Actor", "Person"], "key": ["pid"],
+                 "source_key": [], "source_alias": null, "source_ref": [],
+                 "destination_key": [], "destination_alias": null, "destination_ref": []},
+                {"kind": "v", "relid": 101, "table_name": "company", "alias": "company",
+                 "labels": ["Company"], "key": ["cid"],
+                 "source_key": [], "source_alias": null, "source_ref": [],
+                 "destination_key": [], "destination_alias": null, "destination_ref": []},
+                {"kind": "e", "relid": 200, "table_name": "edges", "alias": "e_pp",
+                 "labels": ["REL"], "key": ["eid"],
+                 "source_key": ["src"], "source_alias": "person", "source_ref": ["pid"],
+                 "destination_key": ["dst"], "destination_alias": "person", "destination_ref": ["pid"]},
+                {"kind": "e", "relid": 200, "table_name": "edges", "alias": "e_pc",
+                 "labels": ["REL"], "key": ["eid"],
+                 "source_key": ["src"], "source_alias": "person", "source_ref": ["pid"],
+                 "destination_key": ["dst"], "destination_alias": "company", "destination_ref": ["cid"]}
+            ])),
+        );
+        let schema = builder.finish(SourceInfo {
+            engine: "postgresql".into(),
+            server_version: Some("19.0".into()),
+            edition: None,
+            database: Some("zz_core496_pg".into()),
+            sample_size: 0,
+        });
+        assert_eq!(schema.confidence, crate::introspect::Confidence::Catalog);
+        let person = schema.nodes.iter().find(|n| n.name == "Person").unwrap();
+        assert_eq!(person.properties["tags"].type_name.as_deref(), Some("LIST"));
+        assert_eq!(
+            person.properties["tags"].element_type.as_deref(),
+            Some("STRING")
+        );
+        let rel = &schema.relationships[0];
+        assert_eq!(rel.source_labels, ["Person"]);
+        assert_eq!(rel.target_labels, ["Company", "Person"]);
+        // Polymorphic edge sharing one relid preserves table-level indexes.
+        assert!(rel.properties["kind"].indexed);
+        let physical = schema.physical.expect("physical block");
+        assert_eq!(physical.graph, "zz_core496_pg");
+        assert_eq!(physical.elements.len(), 4);
+        assert_eq!(physical.elements[0].labels, ["Actor", "Person"]);
+        assert_eq!(physical.elements[2].alias, "e_pp");
+        assert_eq!(physical.elements[3].alias, "e_pc");
     }
 }

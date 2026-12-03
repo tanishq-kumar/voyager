@@ -11,6 +11,8 @@ use serde_json::{Map, Value};
 
 use crate::bolt::BoltValue;
 
+use voyager_ogm::FieldType;
+
 use super::{ConstraintEntry, ConstraintKind, EntityKind, IndexEntry, VectorInfo};
 
 /// One catalog result row, keyed by column name.
@@ -152,12 +154,23 @@ pub fn normalize_value_type(raw: &str) -> Option<String> {
         "DATETIME" | "ZONEDDATETIME" | "LOCALDATETIME" => "DATETIME",
         "TIME" | "ZONEDTIME" | "LOCALTIME" => "TIME",
         "DURATION" => "DURATION",
+        "BYTES" | "BYTEA" | "BLOB" | "BYTEARRAY" => "BYTES",
         "MAP" => "MAP",
         "POINT" => "POINT",
         "ANY" | "PROPERTYVALUE" => "ANY",
         _ => return Some(upper),
     };
     Some(normalised.to_string())
+}
+
+/// Parses an engine value type name into a full [`FieldType`], preserving
+/// element types on typed `LIST<...>` values.
+pub fn parse_value_field_type(raw: &str) -> Option<FieldType> {
+    let base = normalize_value_type(raw)?;
+    if base == "LIST" {
+        return Some(FieldType::parse_str(raw));
+    }
+    Some(FieldType::parse_str(&base))
 }
 
 /// Normalises an engine index type name (`RANGE` becomes `BTREE`).
@@ -199,11 +212,14 @@ pub fn neo4j_constraints(rows: &[Row]) -> Vec<ConstraintEntry> {
                 label_or_type,
                 properties: string_list(row, "properties"),
                 kind,
-                property_type: string(row, "propertyType")
-                    .as_deref()
-                    .and_then(normalize_value_type),
+                property_type: string(row, "propertyType").as_deref().map(|raw| {
+                    parse_value_field_type(raw)
+                        .map(|ft| ft.canonical_name())
+                        .unwrap_or_else(|| raw.to_ascii_uppercase())
+                }),
                 name: string(row, "name"),
                 engine_type,
+                confidence: None,
             })
         })
         .collect()
@@ -229,6 +245,7 @@ pub fn neo4j_indexes(rows: &[Row]) -> Vec<IndexEntry> {
                 owning_constraint: string(row, "owningConstraint"),
                 engine_type,
                 options,
+                confidence: None,
             })
         })
         .collect()
@@ -246,9 +263,11 @@ pub fn memgraph_constraints(rows: &[Row]) -> Vec<ConstraintEntry> {
                 _ => return None,
             };
             let property_type = if kind == ConstraintKind::Type {
-                string(row, "data_type")
-                    .as_deref()
-                    .and_then(normalize_value_type)
+                string(row, "data_type").as_deref().map(|raw| {
+                    parse_value_field_type(raw)
+                        .map(|ft| ft.canonical_name())
+                        .unwrap_or_else(|| raw.to_ascii_uppercase())
+                })
             } else {
                 None
             };
@@ -260,6 +279,7 @@ pub fn memgraph_constraints(rows: &[Row]) -> Vec<ConstraintEntry> {
                 property_type,
                 name: None,
                 engine_type,
+                confidence: None,
             })
         })
         .collect()
@@ -326,6 +346,7 @@ pub fn memgraph_indexes_with_types(
                 owning_constraint: None,
                 engine_type,
                 options: None,
+                confidence: None,
             })
         })
         .collect()
@@ -361,6 +382,7 @@ fn falkordb_single_index(
         owning_constraint,
         engine_type,
         options: None,
+        confidence: None,
     }
 }
 
@@ -462,6 +484,7 @@ pub fn falkordb_indexes(rows: &[Row], constraints: &[ConstraintEntry]) -> Vec<In
                     owning_constraint: None,
                     engine_type: "FULLTEXT".to_string(),
                     options: None,
+                    confidence: None,
                 });
             }
             continue;
@@ -496,6 +519,7 @@ pub fn falkordb_indexes(rows: &[Row], constraints: &[ConstraintEntry]) -> Vec<In
             owning_constraint: None,
             engine_type: "FULLTEXT".to_string(),
             options: None,
+            confidence: None,
         });
     }
 
@@ -520,6 +544,7 @@ pub fn falkordb_constraints(rows: &[Row]) -> Vec<ConstraintEntry> {
                 property_type: None,
                 name: None,
                 engine_type,
+                confidence: None,
             })
         })
         .collect()
