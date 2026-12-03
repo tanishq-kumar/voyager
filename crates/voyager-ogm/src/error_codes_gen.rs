@@ -38,6 +38,8 @@ impl ErrorCode {
         Self::InternalError,
         Self::RecursionDepthExceeded,
         Self::ForkedProcessHandle,
+        Self::Cancelled,
+        Self::UnsupportedOption,
     ];
 
     /// Returns the static screaming-snake-case representation of this error code.
@@ -77,6 +79,8 @@ impl ErrorCode {
             Self::InternalError => "INTERNAL_ERROR",
             Self::RecursionDepthExceeded => "RECURSION_DEPTH_EXCEEDED",
             Self::ForkedProcessHandle => "FORKED_PROCESS_HANDLE",
+            Self::Cancelled => "CANCELLED",
+            Self::UnsupportedOption => "UNSUPPORTED_OPTION",
         }
     }
 
@@ -118,6 +122,8 @@ impl ErrorCode {
             Self::InternalError => "voyager",
             Self::RecursionDepthExceeded => "user",
             Self::ForkedProcessHandle => "user",
+            Self::Cancelled => "user",
+            Self::UnsupportedOption => "user",
         }
     }
 }
@@ -158,6 +164,8 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("INTERNAL_ERROR", "voyager"),
     ("RECURSION_DEPTH_EXCEEDED", "user"),
     ("FORKED_PROCESS_HANDLE", "user"),
+    ("CANCELLED", "user"),
+    ("UNSUPPORTED_OPTION", "user"),
     ("SCHEMA_VALIDATION_ERROR", "user"),
     ("FIELD_CONSTRAINT_ERROR", "user"),
     ("DUCKDB_MULTISTATEMENT_PARAMS", "engine"),
@@ -167,4 +175,5 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("UNIT_OF_WORK_IDENTITY_MAP_DISABLED", "user"),
     ("UNDIRECTED_TRAVERSAL", "user"),
     ("RUNTIME_PARAM_KEY_COLLISION", "user"),
+    ("DRIVER_OPTION_IGNORED", "engine"),
 ];

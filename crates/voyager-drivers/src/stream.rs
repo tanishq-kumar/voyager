@@ -7,7 +7,8 @@ use arrow_array::RecordBatch;
 
 #[cfg(feature = "bolt")]
 use crate::bolt::BoltStreamCursor;
-use crate::engine::{AsyncConnection, QueryResult, QuerySummary};
+use crate::cancel::CancelHandle;
+use crate::engine::{AsyncConnection, DriverWarning, QueryResult, QuerySummary};
 use crate::error::{NetError, Result};
 use crate::native_transaction::NativeTransaction;
 use crate::pool::PooledConnection;
@@ -280,15 +281,24 @@ impl StreamCursor {
 pub struct ResultStream<C: AsyncConnection + 'static> {
     conn: Option<PooledConnection<C>>,
     cursor: StreamCursor,
+    cancel_handle: CancelHandle,
+    warnings: Vec<DriverWarning>,
     closed: bool,
 }
 
 impl<C: AsyncConnection + 'static> ResultStream<C> {
-    /// Creates a new `ResultStream` from an optional leased connection and open cursor.
-    pub(crate) fn new(conn: Option<PooledConnection<C>>, cursor: StreamCursor) -> Self {
+    /// Creates a new `ResultStream` bound to an explicit [`CancelHandle`] and initial warnings.
+    pub(crate) fn new_with_options(
+        conn: Option<PooledConnection<C>>,
+        cursor: StreamCursor,
+        cancel_handle: CancelHandle,
+        warnings: Vec<DriverWarning>,
+    ) -> Self {
         Self {
             conn,
             cursor,
+            cancel_handle,
+            warnings,
             closed: false,
         }
     }
@@ -298,8 +308,35 @@ impl<C: AsyncConnection + 'static> ResultStream<C> {
         Self {
             conn: None,
             cursor: StreamCursor::Buffered(cursor),
+            cancel_handle: CancelHandle::new(),
+            warnings: Vec::new(),
             closed: false,
         }
+    }
+
+    /// Returns a linked [`CancelHandle`] that aborts this stream mid-flight.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.cancel_handle.clone()
+    }
+
+    /// Signals cancellation for any current or future chunk pull on this stream.
+    pub fn cancel(&self) -> bool {
+        self.cancel_handle.cancel()
+    }
+
+    /// Returns `true` if cancellation has been requested on this stream.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_handle.is_cancelled()
+    }
+
+    /// Returns any non-fatal warnings produced when opening this stream.
+    pub fn warnings(&self) -> &[DriverWarning] {
+        &self.warnings
+    }
+
+    /// Takes and clears any non-fatal warnings produced when opening this stream.
+    pub fn take_warnings(&mut self) -> Vec<DriverWarning> {
+        std::mem::take(&mut self.warnings)
     }
 
     /// Returns the projected column names for this stream.
@@ -338,6 +375,13 @@ impl<C: AsyncConnection + 'static> ResultStream<C> {
         }
 
         if self.conn.is_none() {
+            if self.cancel_handle.is_cancelled() {
+                self.cursor.close_buffered();
+                self.closed = true;
+                return Err(NetError::Cancelled(
+                    "Stream cancelled before next chunk".to_string(),
+                ));
+            }
             if !self.cursor.is_server_streaming() {
                 let chunk = self.cursor.next_buffered_chunk();
                 if chunk.is_none() {
@@ -351,7 +395,8 @@ impl<C: AsyncConnection + 'static> ResultStream<C> {
 
         let res = {
             let conn = self.conn.as_mut().expect("checked conn.is_some()");
-            conn.next_stream_chunk(&mut self.cursor).await
+            conn.next_stream_chunk_with_cancel(&mut self.cursor, Some(&self.cancel_handle))
+                .await
         };
 
         match res {
@@ -389,8 +434,11 @@ impl<C: AsyncConnection + 'static> ResultStream<C> {
         if let Some(mut conn) = self.conn.take() {
             if !self.cursor.is_wire_clean() {
                 let close_timeout = conn.stream_close_timeout();
-                let res =
-                    tokio::time::timeout(close_timeout, conn.close_stream(&mut self.cursor)).await;
+                let res = tokio::time::timeout(
+                    close_timeout,
+                    conn.close_stream_with_cancel(&mut self.cursor, Some(&self.cancel_handle)),
+                )
+                .await;
                 match res {
                     Ok(Ok(())) => {
                         drop(conn);
@@ -423,6 +471,7 @@ impl<C: AsyncConnection + 'static> ResultStream<C> {
 
 impl<C: AsyncConnection + 'static> Drop for ResultStream<C> {
     fn drop(&mut self) {
+        self.cancel_handle.cancel();
         if let Some(conn) = self.conn.as_mut()
             && !self.cursor.is_wire_clean()
         {
@@ -442,17 +491,51 @@ impl<C: AsyncConnection + 'static> Drop for ResultStream<C> {
 pub struct TransactionStream<'tx, C: AsyncConnection + 'static> {
     tx: &'tx mut NativeTransaction<C>,
     cursor: StreamCursor,
+    cancel_handle: CancelHandle,
+    warnings: Vec<DriverWarning>,
     closed: bool,
 }
 
 impl<'tx, C: AsyncConnection + 'static> TransactionStream<'tx, C> {
-    /// Creates a new `TransactionStream` borrowing `tx`.
-    pub(crate) fn new(tx: &'tx mut NativeTransaction<C>, cursor: StreamCursor) -> Self {
+    /// Creates a `TransactionStream` bound to an explicit [`CancelHandle`] and warnings.
+    pub(crate) fn new_with_options(
+        tx: &'tx mut NativeTransaction<C>,
+        cursor: StreamCursor,
+        cancel_handle: CancelHandle,
+        warnings: Vec<DriverWarning>,
+    ) -> Self {
         Self {
             tx,
             cursor,
+            cancel_handle,
+            warnings,
             closed: false,
         }
+    }
+
+    /// Returns a linked [`CancelHandle`] that aborts this stream mid-flight.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.cancel_handle.clone()
+    }
+
+    /// Signals cancellation for any current or future chunk pull on this stream.
+    pub fn cancel(&self) -> bool {
+        self.cancel_handle.cancel()
+    }
+
+    /// Returns `true` if cancellation has been requested on this stream.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_handle.is_cancelled()
+    }
+
+    /// Returns any non-fatal warnings produced when opening this stream.
+    pub fn warnings(&self) -> &[DriverWarning] {
+        &self.warnings
+    }
+
+    /// Takes and clears any non-fatal warnings produced when opening this stream.
+    pub fn take_warnings(&mut self) -> Vec<DriverWarning> {
+        std::mem::take(&mut self.warnings)
     }
 
     /// Returns the projected column names for this stream.
@@ -485,7 +568,11 @@ impl<'tx, C: AsyncConnection + 'static> TransactionStream<'tx, C> {
         if self.closed {
             return Ok(None);
         }
-        match self.tx.next_stream_chunk(&mut self.cursor).await {
+        match self
+            .tx
+            .next_stream_chunk_with_cancel(&mut self.cursor, Some(&self.cancel_handle))
+            .await
+        {
             Ok(Some(chunk)) => Ok(Some(chunk)),
             Ok(None) => {
                 self.closed = true;
@@ -504,12 +591,15 @@ impl<'tx, C: AsyncConnection + 'static> TransactionStream<'tx, C> {
             return Ok(());
         }
         self.closed = true;
-        self.tx.close_stream_cursor(&mut self.cursor).await
+        self.tx
+            .close_stream_cursor_with_cancel(&mut self.cursor, Some(&self.cancel_handle))
+            .await
     }
 }
 
 impl<C: AsyncConnection + 'static> Drop for TransactionStream<'_, C> {
     fn drop(&mut self) {
+        self.cancel_handle.cancel();
         if !self.closed {
             if !self.cursor.is_wire_clean() {
                 self.tx.abort_stream_on_drop();

@@ -10,8 +10,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::debug;
 
+use crate::cancel::CancelHandle;
 use crate::config::Auth;
-use crate::engine::{AsyncConnection, QueryResult, QuerySummary, ResultMode};
+use crate::engine::{
+    AsyncConnection, DriverWarning, ExecuteOptions, QueryResult, QuerySummary, ResultMode,
+};
 use crate::error::{NetError, Result};
 use crate::params::ParamValue;
 use crate::postgres::agtype::{
@@ -191,6 +194,7 @@ pub struct PostgresStreamCursor {
     pub(crate) wire_clean: bool,
     pub(crate) cancelled_mid_read: bool,
     pub(crate) start_time: Instant,
+    pub(crate) query_timeout: Option<Duration>,
 }
 
 impl PostgresStreamCursor {
@@ -252,6 +256,90 @@ pub struct PostgresConnection {
 
 /// The 8-byte SSLRequest packet: length 8 and the request code 80877103.
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xD2, 0x16, 0x2F];
+const PG_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+struct PgWireCancelState {
+    write_started: bool,
+    write_finished: bool,
+    needs_sync: bool,
+    active_portal: Option<String>,
+    pending_statement_key: Option<StatementKey>,
+}
+
+/// Sends a plaintext PostgreSQL out-of-band `CancelRequest` packet (`16` bytes:
+/// length `16`, request code `80877102`, `backend_pid`, `secret_key`) on a new TCP socket.
+pub(crate) async fn send_pg_cancel_request(
+    addr: &str,
+    backend_pid: i32,
+    secret_key: i32,
+) -> Result<()> {
+    if backend_pid == 0 {
+        return Ok(());
+    }
+    let mut pkt = [0u8; 16];
+    pkt[0..4].copy_from_slice(&16i32.to_be_bytes());
+    pkt[4..8].copy_from_slice(&80877102i32.to_be_bytes());
+    pkt[8..12].copy_from_slice(&backend_pid.to_be_bytes());
+    pkt[12..16].copy_from_slice(&secret_key.to_be_bytes());
+
+    let mut tcp = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+        .await
+        .map_err(|_| {
+            NetError::Timeout(format!("Timed out connecting to {addr} for CancelRequest"))
+        })?
+        .map_err(|e| NetError::ConnectionFailed(format!("CancelRequest connect failed: {e}")))?;
+    tcp.write_all(&pkt).await.map_err(NetError::IoError)?;
+    tcp.flush().await.map_err(NetError::IoError)?;
+    let _ = tcp.shutdown().await;
+    Ok(())
+}
+
+macro_rules! await_pg_cancellable {
+    ($cancel:expr, $effective_timeout:expr, $label:expr, $io_expr:expr) => {{
+        let deadline = $effective_timeout.map(|d| tokio::time::Instant::now() + d);
+        enum RaceBreak {
+            Cancelled,
+            TimedOut,
+            Done,
+        }
+        let mut io_res = None;
+        let race_break = {
+            let io_fut = $io_expr;
+            tokio::pin!(io_fut);
+            let cancel_fut = async {
+                match $cancel {
+                    Some(c) => c.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let sleep_fut = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancel_fut => RaceBreak::Cancelled,
+                _ = sleep_fut => RaceBreak::TimedOut,
+                res = &mut io_fut => {
+                    io_res = Some(res);
+                    RaceBreak::Done
+                }
+            }
+        };
+        match race_break {
+            RaceBreak::Done => Ok(io_res.expect("io_fut resolved")),
+            RaceBreak::Cancelled => Err(NetError::Cancelled(format!("{} cancelled", $label))),
+            RaceBreak::TimedOut => Err(NetError::Timeout(format!(
+                "{} timed out after {:?}",
+                $label,
+                $effective_timeout.expect("timeout present")
+            ))),
+        }
+    }};
+}
 
 /// Whether bytes are already waiting on the socket. The check is a non-blocking `peek` on the
 /// socket itself, so it does not depend on the runtime's cached readiness.
@@ -697,6 +785,7 @@ impl PostgresConnection {
             .execute_simple_inner(
                 "SELECT oid FROM pg_catalog.pg_type                  WHERE typname = 'agtype' AND typnamespace = 'ag_catalog'::regnamespace;",
                 None,
+                &mut PgWireCancelState::default(),
             )
             .await?;
         let Some(batch) = result.batches.first() else {
@@ -723,29 +812,156 @@ impl PostgresConnection {
         }
     }
 
+    fn engine_name(&self) -> &'static str {
+        if self.is_age_initialized {
+            "age"
+        } else {
+            "postgres"
+        }
+    }
+
+    fn validate_execute_options(&self, options: &ExecuteOptions) -> Result<Vec<DriverWarning>> {
+        options.validate()?;
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(CancelHandle::is_cancelled)
+        {
+            return Err(NetError::Cancelled(
+                "Operation cancelled before dispatch".to_string(),
+            ));
+        }
+
+        let mut warnings = Vec::new();
+        let engine = self.engine_name();
+        if let Some(ref db) = options.database {
+            let connected_db = self.uri.database.as_deref().unwrap_or("postgres");
+            if db != connected_db {
+                return Err(NetError::UnsupportedOption(format!(
+                    "{engine} connections cannot switch database after startup (connected to '{connected_db}', requested '{db}')"
+                )));
+            }
+        }
+
+        if options.bookmarks.is_some() {
+            return Err(NetError::UnsupportedOption(format!(
+                "{engine} does not support Neo4j causal bookmarks"
+            )));
+        }
+
+        if options
+            .tx_metadata
+            .as_ref()
+            .is_some_and(|meta| !meta.is_empty())
+        {
+            warnings.push(DriverWarning::option_ignored(
+                "tx_metadata",
+                engine,
+                "PostgreSQL wire protocol has no per-query transaction metadata field",
+            ));
+        }
+
+        Ok(warnings)
+    }
+
+    /// Sends an out-of-band PostgreSQL `CancelRequest` and drains the wire until
+    /// `ReadyForQuery` (plus optional portal close), keeping the connection reusable when healthy.
+    async fn recover_after_cancel(
+        &mut self,
+        wire_state: PgWireCancelState,
+        reason: NetError,
+    ) -> NetError {
+        if !wire_state.write_started {
+            return reason;
+        }
+        if !wire_state.write_finished {
+            self.is_broken = true;
+            self.has_active_portal = false;
+            return reason;
+        }
+
+        if let Some(ref key) = wire_state.pending_statement_key {
+            self.prepared_statements.remove(key);
+        }
+
+        self.is_broken = true;
+        let cancel_addr = self.uri.socket_addr();
+        let pid = self.backend_pid;
+        let secret = self.secret_key;
+        let cancel_res = send_pg_cancel_request(&cancel_addr, pid, secret).await;
+        if cancel_res.is_err() && pid != 0 {
+            self.has_active_portal = false;
+            return reason;
+        }
+
+        let drain_res = tokio::time::timeout(PG_CANCEL_DRAIN_TIMEOUT, async {
+            if wire_state.needs_sync {
+                write_frontend_message(&mut self.stream, &FrontendMessage::Sync).await?;
+            }
+            loop {
+                let msg = read_backend_message(&mut self.stream, &mut self.read_buf).await?;
+                match msg {
+                    BackendMessage::ReadyForQuery(status) => {
+                        self.transaction_status = status;
+                        self.has_active_portal = false;
+                        self.is_broken = false;
+                        return Ok::<TransactionStatus, NetError>(status);
+                    }
+                    BackendMessage::ParameterStatus { name, value } => {
+                        self.server_parameters.insert(name, value);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+
+        match drain_res {
+            Ok(Ok(status)) => {
+                if let Some(portal_name) = wire_state.active_portal
+                    && status != TransactionStatus::FailedTransaction
+                    && let Err(_close_err) = tokio::time::timeout(
+                        PG_CANCEL_DRAIN_TIMEOUT,
+                        self.close_portal_and_sync(&portal_name),
+                    )
+                    .await
+                {
+                    self.is_broken = true;
+                }
+            }
+            _ => {
+                self.is_broken = true;
+                self.has_active_portal = false;
+            }
+        }
+
+        reason
+    }
+
     /// Executes a simple query string via PostgreSQL Simple Query Protocol (`'Q'`).
     pub async fn execute_simple(&mut self, query: &str) -> Result<QueryResult> {
-        self.execute_simple_with_timeout(query, None).await
+        self.execute_simple_with_timeout(query, None, &ExecuteOptions::default())
+            .await
     }
 
     async fn execute_simple_with_timeout(
         &mut self,
         query: &str,
         mode: Option<ResultMode>,
+        options: &ExecuteOptions,
     ) -> Result<QueryResult> {
-        if let Some(to) = self.query_timeout {
-            match tokio::time::timeout(to, self.execute_simple_inner(query, mode)).await {
-                Ok(res) => res,
-                Err(_) => {
-                    self.transaction_status = TransactionStatus::FailedTransaction;
-                    Err(NetError::Timeout(format!(
-                        "Query execution timed out after {:?}",
-                        to
-                    )))
-                }
-            }
-        } else {
-            self.execute_simple_inner(query, mode).await
+        let effective_timeout = options.timeout.or(self.query_timeout);
+        let cancel = options.cancel.as_ref();
+        let mut wire_state = PgWireCancelState::default();
+        let outcome = await_pg_cancellable!(
+            cancel,
+            effective_timeout,
+            "Query execution",
+            self.execute_simple_inner(query, mode, &mut wire_state)
+        );
+        match outcome {
+            Ok(res) => res,
+            Err(reason) => Err(self.recover_after_cancel(wire_state, reason).await),
         }
     }
 
@@ -755,32 +971,45 @@ impl PostgresConnection {
     /// Only `CommandComplete` and `ReadyForQuery` matter for these statements; any
     /// `DataRow` frames are drained and discarded.
     async fn execute_simple_command(&mut self, query: &str) -> Result<()> {
-        if let Some(to) = self.query_timeout {
-            match tokio::time::timeout(to, self.execute_simple_command_inner(query)).await {
-                Ok(res) => res,
-                Err(_) => {
-                    self.transaction_status = TransactionStatus::FailedTransaction;
-                    Err(NetError::Timeout(format!(
-                        "Query execution timed out after {:?}",
-                        to
-                    )))
-                }
-            }
-        } else {
-            self.execute_simple_command_inner(query).await
+        self.execute_simple_command_with_options(query, &ExecuteOptions::default())
+            .await
+    }
+
+    async fn execute_simple_command_with_options(
+        &mut self,
+        query: &str,
+        options: &ExecuteOptions,
+    ) -> Result<()> {
+        let effective_timeout = options.timeout.or(self.query_timeout);
+        let cancel = options.cancel.as_ref();
+        let mut wire_state = PgWireCancelState::default();
+        let outcome = await_pg_cancellable!(
+            cancel,
+            effective_timeout,
+            "Command execution",
+            self.execute_simple_command_inner(query, &mut wire_state)
+        );
+        match outcome {
+            Ok(res) => res,
+            Err(reason) => Err(self.recover_after_cancel(wire_state, reason).await),
         }
     }
 
-    async fn execute_simple_command_inner(&mut self, query: &str) -> Result<()> {
+    async fn execute_simple_command_inner(
+        &mut self,
+        query: &str,
+        wire_state: &mut PgWireCancelState,
+    ) -> Result<()> {
         if self.is_broken || self.has_active_portal {
             return Err(NetError::Closed(
                 "PostgreSQL connection is closed, broken, or has an active portal".to_string(),
             ));
         }
         self.is_broken = true;
-
+        wire_state.write_started = true;
         write_frontend_message(&mut self.stream, &FrontendMessage::Query(query.to_string()))
             .await?;
+        wire_state.write_finished = true;
 
         let mut query_error = None;
         loop {
@@ -816,6 +1045,7 @@ impl PostgresConnection {
         &mut self,
         query: &str,
         mode: Option<ResultMode>,
+        wire_state: &mut PgWireCancelState,
     ) -> Result<QueryResult> {
         if self.is_broken || self.has_active_portal {
             return Err(NetError::Closed(
@@ -825,8 +1055,10 @@ impl PostgresConnection {
         self.is_broken = true;
 
         let start_time = Instant::now();
+        wire_state.write_started = true;
         write_frontend_message(&mut self.stream, &FrontendMessage::Query(query.to_string()))
             .await?;
+        wire_state.write_finished = true;
 
         let mut summary = QuerySummary::empty();
         let mut query_error = None;
@@ -977,6 +1209,7 @@ impl PostgresConnection {
         &mut self,
         prepared: &PreparedPostgresStatement,
         mode: Option<ResultMode>,
+        wire_state: &mut PgWireCancelState,
     ) -> Result<QueryResult> {
         if self.is_broken || self.has_active_portal {
             return Err(NetError::Closed(
@@ -993,11 +1226,17 @@ impl PostgresConnection {
         let mut close_statement: Option<String> = None;
 
         loop {
+            wire_state.write_started = false;
+            wire_state.write_finished = false;
+            wire_state.pending_statement_key = None;
             let plan = if std::mem::take(&mut force_fresh) {
                 self.prepared_statements.acquire_fresh(&key)
             } else {
                 self.prepared_statements.acquire(&key)
             };
+            if plan.needs_parse {
+                wire_state.pending_statement_key = Some(key.clone());
+            }
             // Retrying a stale statement only works outside an explicit transaction:
             // inside one the first error aborts it, so a second Parse would fail with
             // 25P02 and hide the original 26000/0A000 error.
@@ -1039,7 +1278,9 @@ impl PostgresConnection {
                 max_rows: 0,
             });
             messages.push(FrontendMessage::Sync);
+            wire_state.write_started = true;
             write_frontend_messages(&mut self.stream, &messages).await?;
+            wire_state.write_finished = true;
 
             let response =
                 read_extended_response(&mut self.stream, &mut self.read_buf, mode, self.agtype_oid)
@@ -1119,25 +1360,25 @@ impl PostgresConnection {
         }
     }
 
-    /// Executes a prepared statement with the configured query timeout.
+    /// Executes a prepared statement with caller [`ExecuteOptions`], query timeout, and cancellation.
     async fn execute_extended_with_timeout(
         &mut self,
         prepared: &PreparedPostgresStatement,
         mode: Option<ResultMode>,
+        options: &ExecuteOptions,
     ) -> Result<QueryResult> {
-        if let Some(to) = self.query_timeout {
-            match tokio::time::timeout(to, self.execute_extended_inner(prepared, mode)).await {
-                Ok(res) => res,
-                Err(_) => {
-                    self.transaction_status = TransactionStatus::FailedTransaction;
-                    Err(NetError::Timeout(format!(
-                        "Query execution timed out after {:?}",
-                        to
-                    )))
-                }
-            }
-        } else {
-            self.execute_extended_inner(prepared, mode).await
+        let effective_timeout = options.timeout.or(self.query_timeout);
+        let cancel = options.cancel.as_ref();
+        let mut wire_state = PgWireCancelState::default();
+        let outcome = await_pg_cancellable!(
+            cancel,
+            effective_timeout,
+            "Query execution",
+            self.execute_extended_inner(prepared, mode, &mut wire_state)
+        );
+        match outcome {
+            Ok(res) => res,
+            Err(reason) => Err(self.recover_after_cancel(wire_state, reason).await),
         }
     }
 
@@ -1251,6 +1492,8 @@ impl PostgresConnection {
         query: &str,
         params: &HashMap<String, ParamValue>,
         fetch_size: i32,
+        stream_timeout: Option<Duration>,
+        wire_state: &mut PgWireCancelState,
     ) -> Result<StreamCursor> {
         if self.is_broken || self.has_active_portal {
             return Err(NetError::Closed(
@@ -1267,15 +1510,24 @@ impl PostgresConnection {
         let mut close_statement: Option<String> = None;
 
         loop {
+            wire_state.write_started = false;
+            wire_state.write_finished = false;
+            wire_state.needs_sync = true;
+            wire_state.pending_statement_key = None;
+
             let portal_id = self.next_portal_id;
             self.next_portal_id += 1;
             let portal_name = format!("voyager_p_{portal_id}");
+            wire_state.active_portal = Some(portal_name.clone());
 
             let plan = if std::mem::take(&mut force_fresh) {
                 self.prepared_statements.acquire_fresh(&key)
             } else {
                 self.prepared_statements.acquire(&key)
             };
+            if plan.needs_parse {
+                wire_state.pending_statement_key = Some(key.clone());
+            }
             let was_idle = self.transaction_status == TransactionStatus::Idle;
 
             let mut messages: Vec<FrontendMessage> = Vec::with_capacity(7);
@@ -1316,7 +1568,9 @@ impl PostgresConnection {
             messages.push(FrontendMessage::Flush);
 
             self.is_broken = true;
+            wire_state.write_started = true;
             write_frontend_messages(&mut self.stream, &messages).await?;
+            wire_state.write_finished = true;
 
             loop {
                 let msg = read_backend_message(&mut self.stream, &mut self.read_buf).await?;
@@ -1356,6 +1610,7 @@ impl PostgresConnection {
                             wire_clean: false,
                             cancelled_mid_read: false,
                             start_time,
+                            query_timeout: stream_timeout,
                         }));
                     }
                     BackendMessage::NoData => {
@@ -1379,6 +1634,7 @@ impl PostgresConnection {
                             wire_clean: false,
                             cancelled_mid_read: false,
                             start_time,
+                            query_timeout: stream_timeout,
                         }));
                     }
                     BackendMessage::ErrorResponse(diag) => {
@@ -1423,10 +1679,13 @@ impl PostgresConnection {
     async fn next_stream_chunk_io(
         &mut self,
         cursor: &mut PostgresStreamCursor,
+        wire_state: &mut PgWireCancelState,
     ) -> Result<Option<ResultChunk>> {
         let mut empty_suspended_rounds = 0u8;
         loop {
             if !cursor.execute_in_flight {
+                wire_state.write_started = true;
+                wire_state.write_finished = false;
                 write_execute_flush(
                     &mut self.stream,
                     &mut self.write_buf,
@@ -1434,6 +1693,7 @@ impl PostgresConnection {
                     cursor.fetch_size,
                 )
                 .await?;
+                wire_state.write_finished = true;
                 cursor.execute_in_flight = true;
             }
 
@@ -1468,6 +1728,7 @@ impl PostgresConnection {
                     BackendMessage::ErrorResponse(diag) => {
                         cursor.decoder.discard_partial_chunk();
                         self.drain_sync_after_error().await?;
+                        wire_state.needs_sync = false;
                         cursor.execute_in_flight = false;
                         cursor.has_more = false;
                         cursor.finished = true;
@@ -1496,6 +1757,7 @@ impl PostgresConnection {
                     .await
                     .is_ok()
                 {
+                    wire_state.needs_sync = false;
                     cursor.has_more = false;
                     cursor.finished = true;
                     cursor.failed = true;
@@ -1507,6 +1769,7 @@ impl PostgresConnection {
 
             if !cursor.has_more {
                 let close_err = self.close_portal_and_sync(&cursor.portal_name).await?;
+                wire_state.needs_sync = false;
                 cursor.summary.execution_time_ms = cursor.start_time.elapsed().as_millis() as u64;
                 cursor.finished = true;
                 cursor.wire_clean = true;
@@ -1520,6 +1783,8 @@ impl PostgresConnection {
                 // Prefetch the next portal chunk while keeping at most one Execute in flight
                 // so PostgreSQL streams the next batch while the client processes/hydrates this one.
                 if !cursor.execute_in_flight {
+                    wire_state.write_started = true;
+                    wire_state.write_finished = false;
                     write_execute_flush(
                         &mut self.stream,
                         &mut self.write_buf,
@@ -1527,6 +1792,7 @@ impl PostgresConnection {
                         cursor.fetch_size,
                     )
                     .await?;
+                    wire_state.write_finished = true;
                     cursor.execute_in_flight = true;
                 }
                 self.is_broken = false;
@@ -1553,7 +1819,38 @@ impl PostgresConnection {
     async fn next_stream_chunk_inner(
         &mut self,
         cursor: &mut PostgresStreamCursor,
+        cancel: Option<&CancelHandle>,
     ) -> Result<Option<ResultChunk>> {
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            if !cursor.finished && !cursor.wire_clean {
+                let wire_state = PgWireCancelState {
+                    write_started: true,
+                    write_finished: true,
+                    needs_sync: true,
+                    active_portal: Some(cursor.portal_name.clone()),
+                    pending_statement_key: None,
+                };
+                let reason = self
+                    .recover_after_cancel(
+                        wire_state,
+                        NetError::Cancelled("Stream cancelled".into()),
+                    )
+                    .await;
+                let recovered = !self.is_broken && !self.has_active_portal;
+                cursor.decoder.discard_partial_chunk();
+                cursor.execute_in_flight = false;
+                cursor.has_more = false;
+                cursor.finished = true;
+                cursor.failed = true;
+                cursor.cancelled_mid_read = false;
+                cursor.wire_clean = recovered;
+                return Err(reason);
+            }
+            return Err(NetError::Cancelled(
+                "Stream cancelled before next chunk".to_string(),
+            ));
+        }
+
         if cursor.finished || cursor.failed || !cursor.has_more {
             return Ok(None);
         }
@@ -1565,20 +1862,45 @@ impl PostgresConnection {
             ));
         }
 
+        let effective_timeout = cursor.query_timeout.or(self.query_timeout);
+        let mut wire_state = PgWireCancelState {
+            write_started: cursor.execute_in_flight,
+            write_finished: cursor.execute_in_flight,
+            needs_sync: true,
+            active_portal: Some(cursor.portal_name.clone()),
+            pending_statement_key: None,
+        };
         cursor.cancelled_mid_read = true;
         self.is_broken = true;
-        let res = self.next_stream_chunk_io(cursor).await;
-        match res {
-            Ok(chunk) => {
+        let outcome = await_pg_cancellable!(
+            cancel,
+            effective_timeout,
+            "Streaming next chunk",
+            self.next_stream_chunk_io(cursor, &mut wire_state)
+        );
+        match outcome {
+            Ok(Ok(chunk)) => {
                 cursor.cancelled_mid_read = false;
                 Ok(chunk)
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 if !cursor.failed {
                     self.is_broken = true;
                     cursor.mark_failed_broken();
                 }
                 Err(err)
+            }
+            Err(reason) => {
+                let reason = self.recover_after_cancel(wire_state, reason).await;
+                let recovered = !self.is_broken && !self.has_active_portal;
+                cursor.decoder.discard_partial_chunk();
+                cursor.execute_in_flight = false;
+                cursor.has_more = false;
+                cursor.finished = true;
+                cursor.failed = true;
+                cursor.cancelled_mid_read = false;
+                cursor.wire_clean = recovered;
+                Err(reason)
             }
         }
     }
@@ -1683,10 +2005,11 @@ impl AsyncConnection for PostgresConnection {
         let prepared = prepare_postgres_statement(query, params)?;
         if !prepared.is_parameterized() {
             return self
-                .execute_simple_with_timeout(&prepared.statement, None)
+                .execute_simple_with_timeout(&prepared.statement, None, &ExecuteOptions::default())
                 .await;
         }
-        self.execute_extended_with_timeout(&prepared, None).await
+        self.execute_extended_with_timeout(&prepared, None, &ExecuteOptions::default())
+            .await
     }
 
     async fn execute_with_mode(
@@ -1695,14 +2018,30 @@ impl AsyncConnection for PostgresConnection {
         params: &HashMap<String, ParamValue>,
         mode: ResultMode,
     ) -> Result<QueryResult> {
-        let prepared = prepare_postgres_statement(query, params)?;
-        if !prepared.is_parameterized() {
-            return self
-                .execute_simple_with_timeout(&prepared.statement, Some(mode))
-                .await;
-        }
-        self.execute_extended_with_timeout(&prepared, Some(mode))
+        self.execute_with_options(query, params, mode, &ExecuteOptions::default())
             .await
+    }
+
+    async fn execute_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        mode: ResultMode,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        let warnings = self.validate_execute_options(options)?;
+        let prepared = prepare_postgres_statement(query, params)?;
+        let mut result = if !prepared.is_parameterized() {
+            self.execute_simple_with_timeout(&prepared.statement, Some(mode), options)
+                .await?
+        } else {
+            self.execute_extended_with_timeout(&prepared, Some(mode), options)
+                .await?
+        };
+        if !warnings.is_empty() {
+            result.warnings.extend(warnings);
+        }
+        Ok(result)
     }
 
     async fn ping(&mut self) -> Result<()> {
@@ -1758,14 +2097,25 @@ impl AsyncConnection for PostgresConnection {
     }
 
     async fn begin_transaction(&mut self) -> Result<()> {
+        self.begin_transaction_with_options(&ExecuteOptions::default())
+            .await
+            .map(|_| ())
+    }
+
+    async fn begin_transaction_with_options(
+        &mut self,
+        options: &ExecuteOptions,
+    ) -> Result<Vec<DriverWarning>> {
+        let warnings = self.validate_execute_options(options)?;
         // The AGE setup (`LOAD 'age'; SET search_path = ...`) is executed as a
         // separate simple query before this point, so it is committed and cannot
         // be undone by rolling back this explicit transaction.
         if self.is_age_initialized {
             self.init_age().await?;
         }
-        self.execute_simple_command("BEGIN;").await?;
-        Ok(())
+        self.execute_simple_command_with_options("BEGIN;", options)
+            .await?;
+        Ok(warnings)
     }
 
     async fn commit_transaction(&mut self) -> Result<()> {
@@ -1823,24 +2173,41 @@ impl AsyncConnection for PostgresConnection {
         params: &HashMap<String, ParamValue>,
         options: &StreamOptions,
     ) -> Result<StreamCursor> {
+        let (cursor, _) = self
+            .open_stream_with_options(query, params, options, &ExecuteOptions::default())
+            .await?;
+        Ok(cursor)
+    }
+
+    async fn open_stream_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        options: &StreamOptions,
+        exec_options: &ExecuteOptions,
+    ) -> Result<(StreamCursor, Vec<DriverWarning>)> {
+        let warnings = self.validate_execute_options(exec_options)?;
         let fetch_size = i32::try_from(options.validate_fetch_size()?)
             .map_err(|_| NetError::ProtocolError("Stream fetch_size overflows i32".to_string()))?;
 
-        if let Some(to) = self.query_timeout {
-            match tokio::time::timeout(to, self.open_stream_inner(query, params, fetch_size)).await
-            {
-                Ok(res) => res,
-                Err(_) => {
-                    self.is_broken = true;
-                    self.transaction_status = TransactionStatus::FailedTransaction;
-                    Err(NetError::Timeout(format!(
-                        "Opening stream timed out after {:?}",
-                        to
-                    )))
-                }
-            }
-        } else {
-            self.open_stream_inner(query, params, fetch_size).await
+        let effective_timeout = exec_options.timeout.or(self.query_timeout);
+        let cancel = exec_options.cancel.as_ref();
+        let mut wire_state = PgWireCancelState::default();
+        let outcome = await_pg_cancellable!(
+            cancel,
+            effective_timeout,
+            "Opening stream",
+            self.open_stream_inner(
+                query,
+                params,
+                fetch_size,
+                exec_options.timeout,
+                &mut wire_state
+            )
+        );
+        match outcome {
+            Ok(res) => res.map(|cursor| (cursor, warnings)),
+            Err(reason) => Err(self.recover_after_cancel(wire_state, reason).await),
         }
     }
 
@@ -1848,25 +2215,27 @@ impl AsyncConnection for PostgresConnection {
         &mut self,
         cursor: &mut StreamCursor,
     ) -> Result<Option<ResultChunk>> {
+        self.next_stream_chunk_with_cancel(cursor, None).await
+    }
+
+    async fn next_stream_chunk_with_cancel(
+        &mut self,
+        cursor: &mut StreamCursor,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<Option<ResultChunk>> {
         match cursor {
             StreamCursor::Postgres(pg_cursor) => {
-                if let Some(to) = self.query_timeout {
-                    match tokio::time::timeout(to, self.next_stream_chunk_inner(pg_cursor)).await {
-                        Ok(res) => res,
-                        Err(_) => {
-                            self.is_broken = true;
-                            pg_cursor.mark_failed_broken();
-                            Err(NetError::Timeout(format!(
-                                "Streaming next chunk timed out after {:?}",
-                                to
-                            )))
-                        }
-                    }
-                } else {
-                    self.next_stream_chunk_inner(pg_cursor).await
-                }
+                self.next_stream_chunk_inner(pg_cursor, cancel).await
             }
-            StreamCursor::Buffered(_) => Ok(cursor.next_buffered_chunk()),
+            StreamCursor::Buffered(_) => {
+                if cancel.is_some_and(CancelHandle::is_cancelled) {
+                    cursor.close_buffered();
+                    return Err(NetError::Cancelled(
+                        "Stream cancelled before next chunk".to_string(),
+                    ));
+                }
+                Ok(cursor.next_buffered_chunk())
+            }
             #[cfg(feature = "bolt")]
             StreamCursor::Bolt(_) => Err(NetError::ProtocolError(
                 "Bolt stream cursor passed to PostgreSQL connection".to_string(),
@@ -1875,18 +2244,67 @@ impl AsyncConnection for PostgresConnection {
     }
 
     async fn close_stream(&mut self, cursor: &mut StreamCursor) -> Result<()> {
+        self.close_stream_with_cancel(cursor, None).await
+    }
+
+    async fn close_stream_with_cancel(
+        &mut self,
+        cursor: &mut StreamCursor,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<()> {
         match cursor {
             StreamCursor::Postgres(pg_cursor) => {
-                if let Some(to) = self.query_timeout {
+                if cancel.is_some_and(CancelHandle::is_cancelled)
+                    && !pg_cursor.wire_clean
+                    && !pg_cursor.finished
+                {
+                    let wire_state = PgWireCancelState {
+                        write_started: true,
+                        write_finished: true,
+                        needs_sync: true,
+                        active_portal: Some(pg_cursor.portal_name.clone()),
+                        pending_statement_key: None,
+                    };
+                    let _ = self
+                        .recover_after_cancel(
+                            wire_state,
+                            NetError::Cancelled("Stream closed after cancel".into()),
+                        )
+                        .await;
+                    pg_cursor.decoder.discard_partial_chunk();
+                    pg_cursor.execute_in_flight = false;
+                    pg_cursor.has_more = false;
+                    pg_cursor.finished = true;
+                    pg_cursor.failed = false;
+                    pg_cursor.cancelled_mid_read = false;
+                    pg_cursor.wire_clean = !self.is_broken && !self.has_active_portal;
+                    return Ok(());
+                }
+                let to = pg_cursor.query_timeout.or(self.query_timeout);
+                if let Some(to) = to {
                     match tokio::time::timeout(to, self.close_stream_inner(pg_cursor)).await {
                         Ok(res) => res,
                         Err(_) => {
-                            self.is_broken = true;
+                            let wire_state = PgWireCancelState {
+                                write_started: true,
+                                write_finished: true,
+                                needs_sync: true,
+                                active_portal: Some(pg_cursor.portal_name.clone()),
+                                pending_statement_key: None,
+                            };
+                            let err = self
+                                .recover_after_cancel(
+                                    wire_state,
+                                    NetError::Timeout(format!(
+                                        "Closing stream timed out after {:?}",
+                                        to
+                                    )),
+                                )
+                                .await;
+                            pg_cursor.decoder.discard_partial_chunk();
                             pg_cursor.mark_failed_broken();
-                            Err(NetError::Timeout(format!(
-                                "Closing stream timed out after {:?}",
-                                to
-                            )))
+                            pg_cursor.wire_clean = !self.is_broken && !self.has_active_portal;
+                            Err(err)
                         }
                     }
                 } else {

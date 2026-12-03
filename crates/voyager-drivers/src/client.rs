@@ -7,7 +7,7 @@ use crate::bolt::BoltConnection;
 #[cfg(feature = "bolt")]
 use crate::config::ConnectionConfig;
 use crate::config::PoolConfig;
-use crate::engine::{AsyncConnection, QueryResult, ResultMode};
+use crate::engine::{AsyncConnection, ExecuteOptions, QueryResult, ResultMode};
 use crate::error::{NetError, Result};
 use crate::native_transaction::NativeTransaction;
 use crate::params::ParamValue;
@@ -175,6 +175,21 @@ impl NativeClient {
         conn.execute(query, params).await
     }
 
+    /// Executes a parameterized query honoring per-call [`ExecuteOptions`].
+    pub async fn execute_with_options(
+        &self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        if options.is_empty() {
+            return self.execute(query, params).await;
+        }
+        let mut conn = self.pool.acquire().await?;
+        conn.execute_with_options(query, params, ResultMode::Arrow, options)
+            .await
+    }
+
     /// Executes a parameterized query retaining decoded [`ResultValue`](crate::ResultValue) rows
     /// without building an Apache Arrow `RecordBatch`.
     pub async fn execute_rows(
@@ -184,6 +199,21 @@ impl NativeClient {
     ) -> Result<QueryResult> {
         let mut conn = self.pool.acquire().await?;
         conn.execute_with_mode(query, params, ResultMode::Rows)
+            .await
+    }
+
+    /// Executes a parameterized query in [`ResultMode::Rows`] honoring per-call [`ExecuteOptions`].
+    pub async fn execute_rows_with_options(
+        &self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        if options.is_empty() {
+            return self.execute_rows(query, params).await;
+        }
+        let mut conn = self.pool.acquire().await?;
+        conn.execute_with_options(query, params, ResultMode::Rows, options)
             .await
     }
 
@@ -199,6 +229,21 @@ impl NativeClient {
             .await
     }
 
+    /// Executes a parameterized query in [`ResultMode::Arrow`] honoring per-call [`ExecuteOptions`].
+    pub async fn execute_arrow_with_options(
+        &self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        if options.is_empty() {
+            return self.execute_arrow(query, params).await;
+        }
+        let mut conn = self.pool.acquire().await?;
+        conn.execute_with_options(query, params, ResultMode::Arrow, options)
+            .await
+    }
+
     /// Opens a pull-based result stream over a pooled connection.
     ///
     /// Server-streaming protocols (Bolt 4.0+) retain the leased connection until
@@ -210,22 +255,56 @@ impl NativeClient {
         params: &HashMap<String, ParamValue>,
         options: StreamOptions,
     ) -> Result<ResultStream<Box<dyn AsyncConnection>>> {
-        let _ = options.validate_fetch_size()?;
+        self.stream_with_options(query, params, options, &ExecuteOptions::default())
+            .await
+    }
+
+    /// Opens a pull-based result stream over a pooled connection honoring per-call [`ExecuteOptions`].
+    pub async fn stream_with_options(
+        &self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        stream_options: StreamOptions,
+        exec_options: &ExecuteOptions,
+    ) -> Result<ResultStream<Box<dyn AsyncConnection>>> {
+        let _ = stream_options.validate_fetch_size()?;
+        let cancel_handle = exec_options.cancel.clone().unwrap_or_default();
+        let mut open_opts = exec_options.clone();
+        open_opts.cancel = Some(cancel_handle.clone());
         let mut conn = self.pool.acquire().await?;
-        let cursor = conn.open_stream(query, params, &options).await?;
+        let (cursor, warnings) = conn
+            .open_stream_with_options(query, params, &stream_options, &open_opts)
+            .await?;
         let leased = if cursor.is_server_streaming() {
             Some(conn)
         } else {
             drop(conn);
             None
         };
-        Ok(ResultStream::new(leased, cursor))
+        Ok(ResultStream::new_with_options(
+            leased,
+            cursor,
+            cancel_handle,
+            warnings,
+        ))
     }
 
     /// Leases one pooled connection and begins an explicit transaction on it.
     pub async fn begin_transaction(&self) -> Result<NativeTransaction<Box<dyn AsyncConnection>>> {
         let conn = self.pool.acquire().await?;
         NativeTransaction::begin(conn).await
+    }
+
+    /// Leases one pooled connection and begins an explicit transaction honoring [`ExecuteOptions`].
+    pub async fn begin_transaction_with_options(
+        &self,
+        options: &ExecuteOptions,
+    ) -> Result<NativeTransaction<Box<dyn AsyncConnection>>> {
+        if options.is_empty() {
+            return self.begin_transaction().await;
+        }
+        let conn = self.pool.acquire().await?;
+        NativeTransaction::begin_with_options(conn, options).await
     }
 
     /// Sends a lightweight liveness probe ping to the database.

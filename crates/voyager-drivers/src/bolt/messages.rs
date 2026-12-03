@@ -363,30 +363,68 @@ impl BoltRequest {
     }
 }
 
+/// Borrowed extra metadata fields encoded into Bolt `RUN` / `BEGIN` messages.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BoltRunExtra<'a> {
+    pub db: Option<&'a str>,
+    pub tx_timeout_ms: Option<i64>,
+    pub tx_metadata: Option<&'a HashMap<String, ParamValue>>,
+    pub bookmarks: Option<&'a [String]>,
+}
+
+fn encode_extra_map(temporal_major: u8, extra: BoltRunExtra<'_>, buf: &mut BytesMut) -> Result<()> {
+    let has_metadata = extra.tx_metadata.is_some_and(|m| !m.is_empty());
+    let has_bookmarks = extra.bookmarks.is_some_and(|b| !b.is_empty());
+    let extra_len = usize::from(extra.db.is_some())
+        + usize::from(extra.tx_timeout_ms.is_some())
+        + usize::from(has_metadata)
+        + usize::from(has_bookmarks);
+    PackStream::encode_map_header(extra_len, buf);
+    if let Some(db_name) = extra.db {
+        PackStream::encode_string("db", buf);
+        PackStream::encode_string(db_name, buf);
+    }
+    if let Some(ms) = extra.tx_timeout_ms {
+        PackStream::encode_string("tx_timeout", buf);
+        PackStream::encode_integer(ms, buf);
+    }
+    if let Some(meta) = extra.tx_metadata.filter(|m| !m.is_empty()) {
+        PackStream::encode_string("tx_metadata", buf);
+        PackStream::encode_param_map(meta, temporal_major, buf)?;
+    }
+    if let Some(bms) = extra.bookmarks.filter(|b| !b.is_empty()) {
+        PackStream::encode_string("bookmarks", buf);
+        PackStream::encode_list_header(bms.len(), buf);
+        for bm in bms {
+            PackStream::encode_string(bm, buf);
+        }
+    }
+    Ok(())
+}
+
 /// Encodes a Bolt `RUN` message directly from borrowed inputs into `buf` without
 /// allocating intermediate `String`, `HashMap`, or `BoltValue` copies.
 pub(crate) fn encode_run_message(
     query: &str,
     params: &HashMap<String, ParamValue>,
     temporal_major: u8,
-    db: Option<&str>,
-    tx_timeout_ms: Option<i64>,
+    extra: BoltRunExtra<'_>,
     buf: &mut BytesMut,
 ) -> Result<()> {
     PackStream::encode_struct_header(0x10, 3, buf);
     PackStream::encode_string(query, buf);
     PackStream::encode_param_map(params, temporal_major, buf)?;
-    let extra_len = usize::from(db.is_some()) + usize::from(tx_timeout_ms.is_some());
-    PackStream::encode_map_header(extra_len, buf);
-    if let Some(db_name) = db {
-        PackStream::encode_string("db", buf);
-        PackStream::encode_string(db_name, buf);
-    }
-    if let Some(ms) = tx_timeout_ms {
-        PackStream::encode_string("tx_timeout", buf);
-        PackStream::encode_integer(ms, buf);
-    }
-    Ok(())
+    encode_extra_map(temporal_major, extra, buf)
+}
+
+/// Encodes a Bolt `BEGIN` message directly into `buf` with optional extra metadata.
+pub(crate) fn encode_begin_message(
+    temporal_major: u8,
+    extra: BoltRunExtra<'_>,
+    buf: &mut BytesMut,
+) -> Result<()> {
+    PackStream::encode_struct_header(0x11, 1, buf);
+    encode_extra_map(temporal_major, extra, buf)
 }
 
 /// Encodes a Bolt `PULL {"n": -1}` message directly into `buf` without allocating.

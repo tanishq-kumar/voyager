@@ -521,6 +521,36 @@ child_session = Session(uri)
 child_session.close()
 """
 
+[[diagnostic]]
+code = "CANCELLED"
+severity = "error"
+area = "driver"
+cause_kind = "user"
+raised_as = "exception"
+summary = "The running query or result stream was cancelled by the caller."
+why = "A cancellation handle, stream.cancel(), or session.cancel() aborted an in-flight execution or stream pull."
+fix = "Retry the operation on the session if cancellation was unintended; the pooled connection remains reusable when supported by the engine."
+engines = ["neo4j", "memgraph", "falkordb", "age", "postgres", "redis", "valkey"]
+example = """
+# Cancel any in-flight native query, transaction, or stream on the session:
+session.cancel()
+"""
+
+[[diagnostic]]
+code = "UNSUPPORTED_OPTION"
+severity = "error"
+area = "driver"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A per-call or per-session execution option is not supported by the target database engine."
+why = "An option whose silent omission would change query target or causal consistency (such as per-call database switching on PostgreSQL/Memgraph or causal bookmarks outside Neo4j) was supplied on an engine that cannot honour it."
+fix = "Remove the unsupported option for this engine or target an engine that supports it."
+engines = ["all"]
+example = """
+# Omit options the target engine cannot honour, such as causal bookmarks outside Neo4j:
+session.execute("SELECT 1 AS n")
+"""
+
 # ============================================================================
 # Python Schema & Bridge Exception Codes
 # ============================================================================
@@ -665,4 +695,19 @@ engines = ["all"]
 example = """
 # Avoid reusing compiled parameter keys such as `p0` in runtime `parameters`.
 session.execute(query, parameters={"user_name": "Ada"})
+"""
+
+[[diagnostic]]
+code = "DRIVER_OPTION_IGNORED"
+severity = "warning"
+area = "driver"
+cause_kind = "engine"
+raised_as = "warning"
+summary = "A non-semantic per-call or per-session execution option is unsupported on this engine and was ignored."
+why = "Options such as `tx_metadata` on PostgreSQL/Apache AGE/FalkorDB or `timeout` on embedded DuckDB/Relate bridges have no equivalent on the target engine, so Voyager executed the query without them."
+fix = "Omit the unsupported option when targeting this engine, or silence the warning with `voyager_ogm.silence_warning('DRIVER_OPTION_IGNORED')`."
+engines = ["all"]
+example = """
+import voyager_ogm
+voyager_ogm.silence_warning("DRIVER_OPTION_IGNORED")
 """

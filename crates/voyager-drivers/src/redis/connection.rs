@@ -4,9 +4,13 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::cancel::CancelHandle;
 use crate::config::Auth;
-use crate::engine::{AsyncConnection, QueryResult, QuerySummary, ResultMode};
+use crate::engine::{
+    AsyncConnection, DriverWarning, ExecuteOptions, QueryResult, QuerySummary, ResultMode,
+};
 use crate::error::{NetError, Result};
 use crate::params::ParamValue;
 use crate::redis::codec::{read_resp_value, write_command};
@@ -290,6 +294,58 @@ impl RedisConnection {
         }
     }
 
+    /// Executes a Redis/FalkorDB command with `query_timeout`, optional explicit deadline,
+    /// and cooperative [`CancelHandle`] monitoring.
+    async fn execute_raw_with_options(
+        &mut self,
+        args: &[&str],
+        client_timeout: Option<Duration>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<RespValue> {
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Err(NetError::Cancelled(
+                "FalkorDB command cancelled before dispatch".to_string(),
+            ));
+        }
+        if !self.is_valid {
+            return Err(NetError::Closed(
+                "Redis connection is closed or broken".to_string(),
+            ));
+        }
+        let deadline = client_timeout.map(|d| tokio::time::Instant::now() + d);
+        let cancel_fut = async {
+            match cancel {
+                Some(c) => c.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        let sleep_fut = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel_fut => {
+                // RESP has no out-of-band cancel: an aborted in-flight read leaves the
+                // socket out of sync, so invalidate it before returning.
+                self.is_valid = false;
+                Err(NetError::Cancelled(
+                    "FalkorDB command cancelled mid-flight; socket closed".to_string(),
+                ))
+            }
+            _ = sleep_fut => {
+                self.is_valid = false;
+                Err(NetError::Timeout(format!(
+                    "Redis command timed out after {:?}",
+                    client_timeout.expect("timeout present")
+                )))
+            }
+            res = self.execute_raw_inner(args) => res,
+        }
+    }
+
     async fn execute_raw_inner(&mut self, args: &[&str]) -> Result<RespValue> {
         if !self.is_valid {
             return Err(NetError::Closed(
@@ -303,31 +359,88 @@ impl RedisConnection {
         Ok(resp)
     }
 
+    fn client_grace_timeout(timeout: Option<Duration>) -> Option<Duration> {
+        // Wait slightly longer than server `TIMEOUT <ms>` so FalkorDB returns its
+        // `Query timed out` RESP error cleanly without invalidating the socket.
+        timeout.map(|d| d.saturating_add(Duration::from_secs(2)))
+    }
+
     /// Executes a Cypher query on FalkorDB via `GRAPH.QUERY`.
+    ///
+    /// When `self.query_timeout` is set, passes `TIMEOUT <ms>` on the wire so FalkorDB aborts
+    /// execution server-side cleanly without poisoning the pooled socket.
     pub async fn graph_query(
         &mut self,
         graph: &str,
         query: &str,
         params: &HashMap<String, ParamValue>,
     ) -> Result<FalkorQueryResult> {
-        let formatted = format_cypher_with_params(query, params)?;
-        let resp = self
-            .execute_raw(&["GRAPH.QUERY", graph, &formatted])
-            .await?;
-        FalkorQueryResult::parse(resp)
+        self.graph_query_with_timeout(graph, query, params, self.query_timeout)
+            .await
     }
 
-    /// Executes a Cypher query on FalkorDB via `GRAPH.QUERY` in `--compact` mode.
-    async fn graph_query_compact(
+    /// Executes a Cypher query on FalkorDB via `GRAPH.QUERY`, passing `TIMEOUT <ms>` when `timeout` is `Some`.
+    pub async fn graph_query_with_timeout(
         &mut self,
         graph: &str,
         query: &str,
         params: &HashMap<String, ParamValue>,
+        timeout: Option<Duration>,
+    ) -> Result<FalkorQueryResult> {
+        let formatted = format_cypher_with_params(query, params)?;
+        let resp = if let Some(ms) = timeout.and_then(ExecuteOptions::duration_to_ms_ceil) {
+            let ms_str = ms.to_string();
+            self.execute_raw_with_options(
+                &["GRAPH.QUERY", graph, &formatted, "TIMEOUT", &ms_str],
+                Self::client_grace_timeout(timeout),
+                None,
+            )
+            .await?
+        } else {
+            self.execute_raw_with_options(
+                &["GRAPH.QUERY", graph, &formatted],
+                self.query_timeout,
+                None,
+            )
+            .await?
+        };
+        FalkorQueryResult::parse(resp)
+    }
+
+    /// Executes a Cypher query on FalkorDB via `GRAPH.QUERY` in `--compact` mode, forwarding
+    /// `TIMEOUT <ms>` when `timeout` is set and observing `cancel` during the socket read.
+    async fn graph_query_compact_with_options(
+        &mut self,
+        graph: &str,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        timeout: Option<Duration>,
+        cancel: Option<&CancelHandle>,
     ) -> Result<FalkorCompactResult> {
         let formatted = format_cypher_with_params(query, params)?;
-        let resp = self
-            .execute_raw(&["GRAPH.QUERY", graph, &formatted, "--compact"])
-            .await?;
+        let resp = if let Some(ms) = timeout.and_then(ExecuteOptions::duration_to_ms_ceil) {
+            let ms_str = ms.to_string();
+            self.execute_raw_with_options(
+                &[
+                    "GRAPH.QUERY",
+                    graph,
+                    &formatted,
+                    "--compact",
+                    "TIMEOUT",
+                    &ms_str,
+                ],
+                Self::client_grace_timeout(timeout),
+                cancel,
+            )
+            .await?
+        } else {
+            self.execute_raw_with_options(
+                &["GRAPH.QUERY", graph, &formatted, "--compact"],
+                None,
+                cancel,
+            )
+            .await?
+        };
         FalkorCompactResult::parse(resp)
     }
 
@@ -379,16 +492,44 @@ impl RedisConnection {
     }
 
     /// Executes a read-only Cypher query on FalkorDB via `GRAPH.RO_QUERY`.
+    ///
+    /// When `self.query_timeout` is set, passes `TIMEOUT <ms>` so FalkorDB enforces the timeout
+    /// cleanly server-side without poisoning the pooled socket.
     pub async fn graph_ro_query(
         &mut self,
         graph: &str,
         query: &str,
         params: &HashMap<String, ParamValue>,
     ) -> Result<FalkorQueryResult> {
+        self.graph_ro_query_with_timeout(graph, query, params, self.query_timeout)
+            .await
+    }
+
+    /// Executes a read-only Cypher query on FalkorDB via `GRAPH.RO_QUERY` with explicit `TIMEOUT <ms>`.
+    pub async fn graph_ro_query_with_timeout(
+        &mut self,
+        graph: &str,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        timeout: Option<Duration>,
+    ) -> Result<FalkorQueryResult> {
         let formatted = format_cypher_with_params(query, params)?;
-        let resp = self
-            .execute_raw(&["GRAPH.RO_QUERY", graph, &formatted])
-            .await?;
+        let resp = if let Some(ms) = timeout.and_then(ExecuteOptions::duration_to_ms_ceil) {
+            let ms_str = ms.to_string();
+            self.execute_raw_with_options(
+                &["GRAPH.RO_QUERY", graph, &formatted, "TIMEOUT", &ms_str],
+                Self::client_grace_timeout(timeout),
+                None,
+            )
+            .await?
+        } else {
+            self.execute_raw_with_options(
+                &["GRAPH.RO_QUERY", graph, &formatted],
+                self.query_timeout,
+                None,
+            )
+            .await?
+        };
         FalkorQueryResult::parse(resp)
     }
 
@@ -427,14 +568,68 @@ pub(crate) fn falkordb_transaction_error() -> NetError {
 }
 
 impl RedisConnection {
+    fn validate_execute_options(&self, options: &ExecuteOptions) -> Result<Vec<DriverWarning>> {
+        options.validate()?;
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(CancelHandle::is_cancelled)
+        {
+            return Err(NetError::Cancelled(
+                "Operation cancelled before dispatch".to_string(),
+            ));
+        }
+
+        let mut warnings = Vec::new();
+        if let Some(ref db) = options.database
+            && db.trim().is_empty()
+        {
+            return Err(NetError::UnsupportedOption(
+                "FalkorDB target graph ('database') must not be empty".to_string(),
+            ));
+        }
+
+        if options.bookmarks.is_some() {
+            return Err(NetError::UnsupportedOption(
+                "FalkorDB does not support Neo4j causal consistency bookmarks".to_string(),
+            ));
+        }
+
+        if options
+            .tx_metadata
+            .as_ref()
+            .is_some_and(|meta| !meta.is_empty())
+        {
+            warnings.push(DriverWarning::option_ignored(
+                "tx_metadata",
+                "falkordb",
+                "FalkorDB GRAPH.QUERY has no transaction metadata field",
+            ));
+        }
+
+        Ok(warnings)
+    }
+
     async fn execute_with_optional_mode(
         &mut self,
         query: &str,
         params: &HashMap<String, ParamValue>,
         mode: Option<ResultMode>,
+        options: &ExecuteOptions,
     ) -> Result<QueryResult> {
-        let graph = self.default_graph.clone();
-        match self.graph_query_compact(&graph, query, params).await {
+        let warnings = self.validate_execute_options(options)?;
+        let graph = options
+            .database
+            .as_deref()
+            .unwrap_or(&self.default_graph)
+            .to_string();
+        let effective_timeout = options.timeout.or(self.query_timeout);
+        let cancel = options.cancel.as_ref();
+
+        match self
+            .graph_query_compact_with_options(&graph, query, params, effective_timeout, cancel)
+            .await
+        {
             Ok(compact_res) => {
                 // Hold the cached schema by `Arc` so a query never deep-clones
                 // the label/relationship/property lists.
@@ -445,10 +640,14 @@ impl RedisConnection {
                 } else {
                     cached.unwrap_or_default()
                 };
-                match mode {
+                let mut result = match mode {
                     Some(m) => compact_res.to_query_result_with_mode(&schema, m),
                     None => compact_res.to_query_result(&schema),
+                }?;
+                if !warnings.is_empty() {
+                    result.warnings.extend(warnings);
                 }
+                Ok(result)
             }
             Err(e) => {
                 let q_lower = query.trim().to_ascii_lowercase();
@@ -462,7 +661,11 @@ impl RedisConnection {
                 if is_index_ddl
                     && (err_msg.contains("already indexed") || err_msg.contains("no such index"))
                 {
-                    return Ok(QueryResult::empty(QuerySummary::default()));
+                    let mut empty = QueryResult::empty(QuerySummary::default());
+                    if !warnings.is_empty() {
+                        empty.warnings.extend(warnings);
+                    }
+                    return Ok(empty);
                 }
                 Err(e)
             }
@@ -477,7 +680,8 @@ impl AsyncConnection for RedisConnection {
         query: &str,
         params: &HashMap<String, ParamValue>,
     ) -> Result<QueryResult> {
-        self.execute_with_optional_mode(query, params, None).await
+        self.execute_with_optional_mode(query, params, None, &ExecuteOptions::default())
+            .await
     }
 
     async fn execute_with_mode(
@@ -486,7 +690,18 @@ impl AsyncConnection for RedisConnection {
         params: &HashMap<String, ParamValue>,
         mode: ResultMode,
     ) -> Result<QueryResult> {
-        self.execute_with_optional_mode(query, params, Some(mode))
+        self.execute_with_optional_mode(query, params, Some(mode), &ExecuteOptions::default())
+            .await
+    }
+
+    async fn execute_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        mode: ResultMode,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        self.execute_with_optional_mode(query, params, Some(mode), options)
             .await
     }
 
@@ -537,6 +752,23 @@ impl AsyncConnection for RedisConnection {
     }
 
     async fn begin_transaction(&mut self) -> Result<()> {
+        Err(falkordb_transaction_error())
+    }
+
+    async fn begin_transaction_with_options(
+        &mut self,
+        options: &ExecuteOptions,
+    ) -> Result<Vec<DriverWarning>> {
+        options.validate()?;
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(CancelHandle::is_cancelled)
+        {
+            return Err(NetError::Cancelled(
+                "Transaction begin cancelled before execution".to_string(),
+            ));
+        }
         Err(falkordb_transaction_error())
     }
 

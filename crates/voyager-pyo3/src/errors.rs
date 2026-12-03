@@ -7,7 +7,7 @@
 //! diagnostic `code`, `severity`, `context`, `docs_url`, `skipped`, and
 //! credential redaction.
 
-use pyo3::exceptions::{PyNotImplementedError, PyUserWarning};
+use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyUserWarning};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use voyager_ogm::ErrorCode;
@@ -403,6 +403,57 @@ pub(crate) fn make_voyager_err(code: ErrorCode, msg: impl Into<String>) -> PyErr
 
 pub(crate) fn make_native_transaction_err(msg: impl Into<String>) -> PyErr {
     make_voyager_err_with_context(ErrorCode::TransactionError, msg, None, Some("native"))
+}
+
+/// Builds a `VoyagerInputValueError` (`code="INVALID_INPUT"`) with URI redaction.
+pub(crate) fn make_input_value_err(msg: impl Into<String>) -> PyErr {
+    let message = voyager_drivers::redact::redact_uri_credentials(&msg.into());
+    Python::attach(|py| {
+        if let Ok(err) = py
+            .import("voyager_ogm.errors")
+            .and_then(|m| m.getattr("VoyagerInputValueError"))
+            .and_then(|cls| cls.call1((message.as_str(),)))
+            .map(PyErr::from_value)
+        {
+            return err;
+        }
+        let py_err = VoyagerError::new_err(message);
+        let val = py_err.value(py);
+        let _ = val.setattr("code", "INVALID_INPUT");
+        let _ = val.setattr("severity", "error");
+        let _ = val.setattr("context", PyDict::new(py));
+        let _ = val.setattr("docs_url", py.None());
+        let _ = val.setattr("skipped", PyList::empty(py));
+        py_err
+    })
+}
+
+/// Builds a `TypeError` for an unknown keyword argument passed as an execution option.
+pub(crate) fn make_unexpected_option_err(option: &str) -> PyErr {
+    PyTypeError::new_err(format!(
+        "unexpected execution option '{option}'; supported options are \
+         database, timeout, tx_metadata, bookmarks, cancel"
+    ))
+}
+
+/// Emits coded Python driver warnings returned by `voyager_drivers`.
+pub(crate) fn emit_driver_warnings(
+    py: Python<'_>,
+    warnings: &[voyager_drivers::DriverWarning],
+) -> PyResult<()> {
+    if warnings.is_empty() {
+        return Ok(());
+    }
+    let errors_mod = py.import("voyager_ogm.errors")?;
+    let emit_fn = errors_mod.getattr("emit_driver_option_ignored_warning")?;
+    for warning in warnings {
+        if warning.code == "DRIVER_OPTION_IGNORED" {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("reason", &warning.detail)?;
+            emit_fn.call((&warning.option, &warning.engine), Some(&kwargs))?;
+        }
+    }
+    Ok(())
 }
 
 /// Redacts known-scheme URI passwords and sensitive query/fragment parameters in `text`.

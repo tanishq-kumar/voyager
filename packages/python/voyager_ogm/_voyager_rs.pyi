@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Literal
 
 QUERY_SPEC_VERSION: int
@@ -350,6 +351,14 @@ class ArrowStream:
     def to_dicts(self) -> list[dict[str, Any]]: ...
     def iter_batches(self, batch_size: int = 10000) -> list[ArrowStream]: ...
 
+class CancelHandle:
+    """Thread-safe cooperative cancellation handle for native queries, streams, and transactions."""
+
+    def __init__(self) -> None: ...
+    def cancel(self) -> bool: ...
+    @property
+    def is_cancelled(self) -> bool: ...
+
 class NativeQueryResult:
     """Native query result containing columnar Apache Arrow record batch and execution summary counters."""
 
@@ -376,6 +385,8 @@ class NativeQueryResult:
     @property
     def has_age_columns(self) -> bool: ...
     @property
+    def last_bookmark(self) -> str | None: ...
+    @property
     def stream(self) -> ArrowStream: ...
     @property
     def records(self) -> list[dict[str, Any]]: ...
@@ -395,6 +406,11 @@ class NativeResultStream:
     def is_closed(self) -> bool: ...
     @property
     def is_consumed(self) -> bool: ...
+    @property
+    def cancel_handle(self) -> CancelHandle: ...
+    def cancel(self) -> bool: ...
+    @property
+    def is_cancelled(self) -> bool: ...
     @property
     def nodes_created(self) -> int: ...
     @property
@@ -452,34 +468,86 @@ class NativeClient:
     def protocol(self) -> str: ...
     def protocol_version_sync(self) -> str | None: ...
     def execute_sync(
-        self, query: str, params: dict[str, Any] | None = None
+        self,
+        query: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeQueryResult: ...
     async def execute(
-        self, query: str, params: dict[str, Any] | None = None
+        self,
+        query: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeQueryResult: ...
     def execute_arrow_sync(
-        self, query: str, params: dict[str, Any] | None = None
+        self,
+        query: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeQueryResult: ...
     async def execute_arrow(
-        self, query: str, params: dict[str, Any] | None = None
+        self,
+        query: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeQueryResult: ...
     def stream_sync(
         self,
         query: str,
         params: dict[str, Any] | None = None,
         fetch_size: int = 4000,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeResultStream: ...
     async def stream(
         self,
         query: str,
         params: dict[str, Any] | None = None,
         fetch_size: int = 4000,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeResultStream: ...
     def _pool_metrics(self) -> dict[str, int]: ...
     def ping_sync(self) -> bool: ...
     async def ping(self) -> bool: ...
-    def begin_transaction_sync(self) -> NativeTransaction: ...
-    async def begin_transaction(self) -> NativeTransaction: ...
+    def begin_transaction_sync(
+        self,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
+    ) -> NativeTransaction: ...
+    async def begin_transaction(
+        self,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
+    ) -> NativeTransaction: ...
     def close(self) -> None: ...
     async def close_async(self) -> None: ...
 
@@ -494,29 +562,70 @@ class NativeTransaction:
     def supports_savepoints(self) -> bool: ...
     @property
     def has_open_stream(self) -> bool: ...
+    @property
+    def last_bookmark(self) -> str | None: ...
+    def cancel(self) -> bool: ...
     def execute_sync(
-        self, query: str, params: dict[str, Any] | None = None
+        self,
+        query: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeQueryResult: ...
     async def execute(
-        self, query: str, params: dict[str, Any] | None = None
+        self,
+        query: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeQueryResult: ...
     def execute_arrow_sync(
-        self, query: str, params: dict[str, Any] | None = None
+        self,
+        query: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeQueryResult: ...
     async def execute_arrow(
-        self, query: str, params: dict[str, Any] | None = None
+        self,
+        query: str,
+        params: dict[str, Any] | None = None,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeQueryResult: ...
     def stream_sync(
         self,
         query: str,
         params: dict[str, Any] | None = None,
         fetch_size: int = 4000,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeResultStream: ...
     async def stream(
         self,
         query: str,
         params: dict[str, Any] | None = None,
         fetch_size: int = 4000,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: dict[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        cancel: CancelHandle | None = None,
     ) -> NativeResultStream: ...
     def commit_sync(self) -> None: ...
     async def commit(self) -> None: ...

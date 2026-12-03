@@ -41,6 +41,8 @@ ERROR_CODES: frozenset[str] = frozenset(
         "INTERNAL_ERROR",
         "RECURSION_DEPTH_EXCEEDED",
         "FORKED_PROCESS_HANDLE",
+        "CANCELLED",
+        "UNSUPPORTED_OPTION",
         "SCHEMA_VALIDATION_ERROR",
         "FIELD_CONSTRAINT_ERROR",
         "DUCKDB_MULTISTATEMENT_PARAMS",
@@ -55,6 +57,7 @@ WARNING_CODES: frozenset[str] = frozenset(
         "UNRESOLVED_TYPE_ANNOTATION",
         "UNIT_OF_WORK_IDENTITY_MAP_DISABLED",
         "RUNTIME_PARAM_KEY_COLLISION",
+        "DRIVER_OPTION_IGNORED",
     }
 )
 

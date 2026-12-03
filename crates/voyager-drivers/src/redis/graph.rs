@@ -354,6 +354,12 @@ impl FalkorQueryResult {
         let items = match resp {
             RespValue::Array(Some(arr)) => arr,
             RespValue::Error(err) => {
+                if err.to_ascii_lowercase().contains("timed out") {
+                    return Err(NetError::Timeout(format!(
+                        "FalkorDB query timed out: {}",
+                        err
+                    )));
+                }
                 return Err(NetError::ExecutionError(format!(
                     "FalkorDB query error: {}",
                     err
@@ -604,6 +610,12 @@ impl FalkorCompactResult {
         let items = match resp {
             RespValue::Array(Some(arr)) => arr,
             RespValue::Error(err) => {
+                if err.to_ascii_lowercase().contains("timed out") {
+                    return Err(NetError::Timeout(format!(
+                        "FalkorDB query timed out: {}",
+                        err
+                    )));
+                }
                 return Err(NetError::ExecutionError(format!(
                     "FalkorDB query error: {}",
                     err
