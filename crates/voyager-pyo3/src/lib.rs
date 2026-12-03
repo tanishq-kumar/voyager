@@ -1,5 +1,6 @@
 //! Python PyO3 bindings and Apache Arrow bridge for Voyager OGM.
 
+mod errors;
 mod stream_schema;
 mod values;
 
@@ -8,232 +9,17 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use pyo3::exceptions::{
-    PyNotImplementedError, PyRuntimeError, PyStopAsyncIteration, PyStopIteration, PyTypeError,
-    PyUserWarning, PyValueError,
+    PyRuntimeError, PyStopAsyncIteration, PyStopIteration, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
+pub(crate) use errors::{
+    VoyagerError, ddl_err_to_py as to_py_schema_err, emit_user_warning,
+    make_native_transaction_err, make_voyager_err, net_err_to_py,
+    spec_err_to_py as spec_error_to_py, spec_export_err_to_py as map_spec_export_error,
+};
 use values::{py_dict_to_params, record_batch_to_py_dicts, result_rows_to_py_dicts};
-
-pyo3::create_exception!(
-    voyager_ogm._voyager_rs,
-    VoyagerError,
-    pyo3::exceptions::PyValueError
-);
-
-/// Returns `true` if `token` has the 4-segment Neo4j diagnostic status shape
-/// `Neo.(ClientError|TransientError|DatabaseError).<Category>.<Title>`.
-fn is_valid_neo4j_status_code(token: &str) -> bool {
-    let mut parts = token.split('.');
-    let Some("Neo") = parts.next() else {
-        return false;
-    };
-    let Some(classification) = parts.next() else {
-        return false;
-    };
-    if !matches!(
-        classification,
-        "ClientError" | "TransientError" | "DatabaseError"
-    ) {
-        return false;
-    }
-    let Some(category) = parts.next() else {
-        return false;
-    };
-    let Some(title) = parts.next() else {
-        return false;
-    };
-    parts.next().is_none()
-        && !category.is_empty()
-        && !title.is_empty()
-        && category
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && title
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-/// Extracts a database-native diagnostic code (PostgreSQL 5-character SQLSTATE
-/// or Neo4j status code such as `Neo.ClientError.Statement.SyntaxError`) from an
-/// error message without capturing surrounding query text or credentials.
-fn extract_native_code(msg: &str) -> Option<&str> {
-    if let Some(idx) = msg.find("(SQLSTATE ") {
-        let rest = &msg[idx + "(SQLSTATE ".len()..];
-        if rest.len() >= 6 {
-            let code = &rest[..5];
-            if rest.as_bytes()[5] == b')'
-                && code
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            {
-                return Some(code);
-            }
-        }
-    }
-
-    let mut search = msg;
-    while let Some(idx) = search.find("Neo.") {
-        let candidate = &search[idx..];
-        let end = candidate
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
-            .unwrap_or(candidate.len());
-        let token = candidate[..end].trim_end_matches('.');
-        if is_valid_neo4j_status_code(token) {
-            return Some(token);
-        }
-        search = &search[idx + 4..];
-    }
-
-    None
-}
-
-fn should_extract_native_code(err: &voyager_drivers::NetError) -> bool {
-    matches!(
-        err,
-        voyager_drivers::NetError::ExecutionError(_)
-            | voyager_drivers::NetError::ProtocolError(_)
-            | voyager_drivers::NetError::AuthenticationFailed(_)
-    )
-}
-
-fn native_code_for_net_error(
-    err: &voyager_drivers::NetError,
-    fallback_msg: Option<&str>,
-) -> Option<String> {
-    if !should_extract_native_code(err) {
-        return None;
-    }
-    let raw = err.to_string();
-    extract_native_code(&raw)
-        .or_else(|| fallback_msg.and_then(extract_native_code))
-        .map(str::to_string)
-}
-
-/// Cause classifications for diagnostic codes not defined in `voyager_ogm::ErrorCode`
-/// (Python-only errors, emitted Python warnings, and report-only `UNDIRECTED_TRAVERSAL`).
-const PYTHON_ONLY_CAUSE_KINDS: &[(&str, &str)] = &[
-    ("SCHEMA_VALIDATION_ERROR", "user"),
-    ("FIELD_CONSTRAINT_ERROR", "user"),
-    ("DUCKDB_MULTISTATEMENT_PARAMS", "engine"),
-    ("INVALID_INPUT", "user"),
-    ("DUCKDB_UNION_POLARS_FALLBACK", "engine"),
-    ("UNRESOLVED_TYPE_ANNOTATION", "user"),
-    ("UNIT_OF_WORK_IDENTITY_MAP_DISABLED", "user"),
-    ("RUNTIME_PARAM_KEY_COLLISION", "user"),
-    ("UNDIRECTED_TRAVERSAL", "user"),
-];
-
-fn is_known_dialect_name(name: &str) -> bool {
-    let trimmed = name.trim().trim_matches('\'');
-    trimmed.parse::<voyager_ogm::Dialect>().is_ok()
-        || voyager_ogm::schema::DdlDialect::parse_str(trimmed).is_some()
-}
-
-fn unsupported_dialect_reason(msg: &str) -> &'static str {
-    if msg.starts_with("Unsupported query dialect:") {
-        "unknown_dialect"
-    } else if let Some((dialect_part, rest)) = msg.split_once(" does not support ") {
-        if (rest.contains("Supported DDL dialects:")
-            || rest.contains("relational table DDL generation"))
-            && !is_known_dialect_name(dialect_part)
-        {
-            "unknown_dialect"
-        } else {
-            "unsupported_feature"
-        }
-    } else if msg.contains("Supported DDL dialects:") {
-        "unknown_dialect"
-    } else {
-        "unsupported_feature"
-    }
-}
-
-fn make_voyager_err_with_context(
-    code: voyager_ogm::ErrorCode,
-    msg: impl Into<String>,
-    native_code: Option<&str>,
-    backend: Option<&str>,
-) -> PyErr {
-    let msg_str = msg.into();
-    Python::attach(|py| {
-        let py_err = if code == voyager_ogm::ErrorCode::TransactionError {
-            py.import("voyager_ogm._voyager_rs")
-                .and_then(|m| m.getattr("VoyagerTransactionError"))
-                .and_then(|cls| cls.call1((msg_str.as_str(),)))
-                .map(PyErr::from_value)
-                .unwrap_or_else(|_| VoyagerError::new_err(msg_str.clone()))
-        } else {
-            VoyagerError::new_err(msg_str.clone())
-        };
-        let val = py_err.value(py);
-        let _ = val.setattr("code", code.as_str());
-        let _ = val.setattr("severity", "error");
-        let ctx = PyDict::new(py);
-        if let Some(backend_name) = backend {
-            let _ = ctx.set_item("backend", backend_name);
-        }
-        if let Some(native) = native_code {
-            let _ = ctx.set_item("native_code", native);
-        }
-        if code == voyager_ogm::ErrorCode::UnsupportedDialect {
-            let _ = ctx.set_item("reason", unsupported_dialect_reason(&msg_str));
-        }
-        let _ = val.setattr("context", ctx);
-        let _ = val.setattr("docs_url", py.None());
-        let _ = val.setattr("skipped", PyList::empty(py));
-        py_err
-    })
-}
-
-pub(crate) fn make_voyager_err(code: voyager_ogm::ErrorCode, msg: impl Into<String>) -> PyErr {
-    make_voyager_err_with_context(code, msg, None, None)
-}
-
-fn make_native_transaction_err(msg: impl Into<String>) -> PyErr {
-    make_voyager_err_with_context(
-        voyager_ogm::ErrorCode::TransactionError,
-        msg,
-        None,
-        Some("native"),
-    )
-}
-
-/// Emits a Python `UserWarning` with the given message.
-fn emit_user_warning(py: Python<'_>, message: &str) -> PyResult<()> {
-    let warnings = py.import("warnings")?;
-    let user_warning = py.get_type::<PyUserWarning>();
-    warnings.call_method1("warn", (message, user_warning))?;
-    Ok(())
-}
-
-/// Maps a Query Spec consumer error onto the Python `VoyagerError`, preserving
-/// the code, JSON Pointer path and message, and emitting any warnings the
-/// consumer produced before failing.
-fn spec_error_to_py(error: voyager_ogm::spec::SpecError) -> PyErr {
-    Python::attach(|py| {
-        for warning in error.warnings() {
-            let _ = emit_user_warning(py, warning);
-        }
-        let py_err = VoyagerError::new_err(error.message().to_string());
-        let val = py_err.value(py);
-        let _ = val.setattr("code", error.code().as_str());
-        let _ = val.setattr("severity", "error");
-        let ctx = PyDict::new(py);
-        if let Some(path) = error.path() {
-            let _ = val.setattr("path", path);
-            let _ = ctx.set_item("path", path);
-        }
-        if error.code() == voyager_ogm::ErrorCode::UnsupportedDialect {
-            let _ = ctx.set_item("reason", unsupported_dialect_reason(error.message()));
-        }
-        let _ = val.setattr("context", ctx);
-        let _ = val.setattr("docs_url", py.None());
-        let _ = val.setattr("skipped", PyList::empty(py));
-        py_err
-    })
-}
 
 /// Path to an element of a Python builder argument.
 ///
@@ -344,23 +130,6 @@ where
     })
 }
 
-fn to_py_schema_err(err: voyager_ogm::Error) -> PyErr {
-    Python::attach(|py| match err.code() {
-        voyager_ogm::ErrorCode::UnsupportedDialect | voyager_ogm::ErrorCode::UnsupportedFeature => {
-            let msg = err.to_string();
-            let py_err = PyNotImplementedError::new_err(msg.clone());
-            let val = py_err.value(py);
-            let _ = val.setattr("code", err.code().as_str());
-            let ctx = PyDict::new(py);
-            if err.code() == voyager_ogm::ErrorCode::UnsupportedDialect {
-                let _ = ctx.set_item("reason", unsupported_dialect_reason(&msg));
-            }
-            let _ = val.setattr("context", ctx);
-            py_err
-        }
-        _ => make_voyager_err(err.code(), err.to_string()),
-    })
-}
 use voyager_ogm::ast::{
     AggregationFunc, BinaryOp, Direction, LiteralValue, NodeHandle, QueryAstArena, UnaryOp,
 };
@@ -379,7 +148,7 @@ use voyager_ogm::schema::{
     canonical_vector_index_name as core_canonical_vector_index_name, global_schema_registry,
     resolve_fulltext_search as core_resolve_fulltext_search,
 };
-use voyager_ogm::spec_export::{SpecExportError, SpecValue, spec_from_ast};
+use voyager_ogm::spec_export::{SpecValue, spec_from_ast};
 use voyager_ogm::topology::GraphTopology;
 use voyager_ogm::visitor::CompiledQuery;
 
@@ -2099,19 +1868,6 @@ fn spec_value_to_py<'py>(py: Python<'py>, value: &SpecValue) -> PyResult<Bound<'
     }
 }
 
-/// Maps a Query Spec serialisation failure onto a `VoyagerError`.
-fn map_spec_export_error(error: SpecExportError) -> PyErr {
-    match error {
-        SpecExportError::Unsupported { construct } => make_voyager_err(
-            voyager_ogm::ErrorCode::UnsupportedFeature,
-            format!("Query Spec v1 cannot represent {construct} without changing the query"),
-        ),
-        SpecExportError::Invalid(message) => {
-            make_voyager_err(voyager_ogm::ErrorCode::InvalidClause, message)
-        }
-    }
-}
-
 fn topology_to_py_dict<'py>(
     topology: &GraphTopology,
     py: Python<'py>,
@@ -2645,7 +2401,7 @@ impl PyQueryBuilder {
         let properties = optional_property_list_to_literals(properties)?;
         self.inner
             .create_relationship(source, rel_type, direction, variable, target, properties)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(errors::core_err_to_py)?;
         Ok(())
     }
 
@@ -2678,7 +2434,7 @@ impl PyQueryBuilder {
         }
         self.inner
             .merge_relationship(source, rel_type, direction, variable, target, parts)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(errors::core_err_to_py)?;
         Ok(())
     }
 
@@ -2709,7 +2465,7 @@ impl PyQueryBuilder {
                 direction,
                 properties: relationship_spec_properties(spec)?,
             })
-            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
+            .map_err(errors::core_err_to_py)?;
         Ok(())
     }
 
@@ -2725,7 +2481,7 @@ impl PyQueryBuilder {
                 direction,
                 rel_variable: relationship_spec_string(spec, "rel_variable")?,
             })
-            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
+            .map_err(errors::core_err_to_py)?;
         Ok(())
     }
 
@@ -2746,7 +2502,7 @@ impl PyQueryBuilder {
                 row_alias: relationship_spec_optional_string(spec, "row_alias")?
                     .unwrap_or_else(|| "target_key".to_string()),
             })
-            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
+            .map_err(errors::core_err_to_py)?;
         Ok(())
     }
 
@@ -2782,7 +2538,7 @@ impl PyQueryBuilder {
         let lit = py_to_literal(value)?;
         self.inner
             .fold_merge_eq(&variable, &property, lit)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .map_err(errors::core_err_to_py)
     }
 
     fn set_property(&mut self, var: String, prop: String, val: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -2994,9 +2750,11 @@ impl PyQueryBuilder {
     /// fluent query. A construct Query Spec cannot express raises `VoyagerError`
     /// with code `UNSUPPORTED_FEATURE` naming it.
     fn to_spec_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let (arena, root) = self.inner.clone().try_build().map_err(|error| {
-            make_voyager_err(voyager_ogm::ErrorCode::InvalidClause, error.to_string())
-        })?;
+        let (arena, root) = self
+            .inner
+            .clone()
+            .try_build()
+            .map_err(errors::core_err_to_py)?;
         let spec = spec_from_ast(&arena, root).map_err(map_spec_export_error)?;
         spec_value_to_py(py, &spec)
     }
@@ -3010,9 +2768,7 @@ impl PyQueryBuilder {
         optimization_level: &str,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let parsed_dialect: Dialect = dialect
-            .parse()
-            .map_err(|e: voyager_ogm::Error| make_voyager_err(e.code(), e.to_string()))?;
+        let parsed_dialect: Dialect = dialect.parse().map_err(errors::core_err_to_py)?;
 
         let opt_level = if optimize {
             OptimizationLevel::from_str_opt(optimization_level)
@@ -3030,14 +2786,14 @@ impl PyQueryBuilder {
                 for warning in
                     parsed_dialect.warnings_for_path_mode(self.inner.get_path_mode().as_deref())
                 {
-                    emit_user_warning(py, &warning)?;
+                    errors::emit_user_warning(py, &warning)?;
                 }
-                return Err(make_voyager_err(e.code(), e.to_string()));
+                return Err(errors::core_err_to_py(e));
             }
         };
 
         for warning in &compiled.warnings {
-            emit_user_warning(py, warning)?;
+            errors::emit_user_warning(py, warning)?;
         }
 
         compiled_query_to_py_dict(py, &compiled)
@@ -3049,7 +2805,7 @@ impl PyQueryBuilder {
             .inner
             .clone()
             .try_build()
-            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
+            .map_err(errors::core_err_to_py)?;
         let topology = GraphTopology::from_arena(&arena, Some(root));
         topology_to_py_dict(&topology, py)
     }
@@ -3065,7 +2821,7 @@ impl PyQueryBuilder {
             .inner
             .clone()
             .try_build()
-            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
+            .map_err(errors::core_err_to_py)?;
         let topology = GraphTopology::from_arena(&arena, Some(root));
         let reg = match registry {
             Some(r) => r.registry(),
@@ -3218,7 +2974,7 @@ impl PyArrowStream {
                             column_hints,
                         )
                     })
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    .map_err(errors::net_err_to_py)?;
                 let _ = materialized.set(batch.clone());
                 Ok(batch)
             }
@@ -3527,31 +3283,31 @@ impl PyUnitOfWorkScope {
     fn savepoint(&mut self, name: String) -> PyResult<()> {
         self.inner
             .savepoint(name, &self.uow, &self.arena)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .map_err(errors::core_err_to_py)
     }
 
     fn rollback_to_savepoint(&mut self, name: String) -> PyResult<()> {
         self.inner
             .rollback_to_savepoint(&name, &mut self.uow, &mut self.arena)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .map_err(errors::core_err_to_py)
     }
 
     fn release_savepoint(&mut self, name: String) -> PyResult<()> {
         self.inner
             .release_savepoint(&name)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .map_err(errors::core_err_to_py)
     }
 
     fn commit(&mut self) -> PyResult<()> {
         self.inner
             .commit(&mut self.uow)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .map_err(errors::core_err_to_py)
     }
 
     fn rollback(&mut self) -> PyResult<()> {
         self.inner
             .rollback(&mut self.uow, &mut self.arena)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .map_err(errors::core_err_to_py)
     }
 }
 
@@ -3576,7 +3332,7 @@ fn compile_bulk_create<'py>(
         dialect,
         graph_name.as_deref(),
     )
-    .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
+    .map_err(errors::core_err_to_py)?;
 
     let dict = PyDict::new(py);
     dict.set_item("statement", compiled.statement)?;
@@ -3612,7 +3368,7 @@ fn compile_bulk_merge<'py>(
         dialect,
         graph_name.as_deref(),
     )
-    .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
+    .map_err(errors::core_err_to_py)?;
 
     let dict = PyDict::new(py);
     dict.set_item("statement", compiled.statement)?;
@@ -3649,7 +3405,7 @@ fn compile_bulk_merge_create_only<'py>(
             dialect,
             graph_name: graph_name.as_deref(),
         })
-        .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
+        .map_err(errors::core_err_to_py)?;
 
     let dict = PyDict::new(py);
     dict.set_item("statement", compiled.statement)?;
@@ -3692,7 +3448,7 @@ fn compile_bulk_create_rel<'py>(
         graph_name: graph_name.as_deref(),
     };
     let compiled = voyager_ogm::bulk::compile_bulk_create_rel_with_config(&config)
-        .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
+        .map_err(errors::core_err_to_py)?;
 
     let dict = PyDict::new(py);
     dict.set_item("statement", compiled.statement)?;
@@ -3808,7 +3564,8 @@ fn inspect_native_params(params: Option<Bound<'_, PyDict>>) -> PyResult<String> 
     let converted = py_dict_to_params(params)?;
     let deterministic: std::collections::BTreeMap<String, voyager_drivers::ParamValue> =
         converted.into_iter().collect();
-    serde_json::to_string(&deterministic).map_err(|e| PyValueError::new_err(e.to_string()))
+    serde_json::to_string(&deterministic)
+        .map_err(|e| PyValueError::new_err(format!("JSON serialization failed: {e}")))
 }
 
 /// Inspects the native wire encoding produced for a dialect, statement, and parameter dict (for diagnostics).
@@ -3901,7 +3658,8 @@ fn inspect_native_wire(
             )));
         }
     };
-    serde_json::to_string(&payload).map_err(|e| PyValueError::new_err(e.to_string()))
+    serde_json::to_string(&payload)
+        .map_err(|e| PyValueError::new_err(format!("JSON serialization failed: {e}")))
 }
 
 /// Native query result containing columnar Apache Arrow record batch and execution summary counters.
@@ -4065,7 +3823,7 @@ fn query_result_to_py_arrow(
     let age_columns = query_result.age_columns.clone();
     let batch = query_result
         .into_single_batch()
-        .map_err(|e| PyValueError::new_err(e.to_string()))?
+        .map_err(errors::net_err_to_py)?
         .unwrap_or_else(|| empty_batch_for_columns(&columns));
 
     Ok(PyNativeQueryResult {
@@ -4511,13 +4269,6 @@ impl PyNativeClient {
             Ok(())
         })
     }
-}
-
-fn net_err_to_py(err: voyager_drivers::NetError) -> PyErr {
-    let code = err.code();
-    let native_code = native_code_for_net_error(&err, None);
-    let msg = err.to_string();
-    make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
 }
 
 type NativeTransactionHandle =
@@ -5552,15 +5303,12 @@ impl PyNativeResultStream {
     }
 
     fn empty_schema_for_stream(&self) -> PyResult<Arc<arrow_schema::Schema>> {
-        if let Some(schema) = self.locked_arrow_schema.lock().as_ref() {
-            return Ok(Arc::clone(schema));
-        }
         let batch = voyager_drivers::value::arrow::values_to_record_batch_with_hints(
             &self.columns,
             &[],
             &self.column_hints,
         )
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(errors::net_err_to_py)?;
         let schema = batch.schema();
         *self.locked_arrow_schema.lock() = Some(Arc::clone(&schema));
         Ok(schema)
@@ -5864,7 +5612,7 @@ impl PyNativeResultStream {
             Some(chunk) => {
                 let batch = py
                     .detach(|| chunk.to_record_batch())
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    .map_err(errors::net_err_to_py)?;
                 let schema = batch.schema();
                 *self.locked_arrow_schema.lock() = Some(Arc::clone(&schema));
                 Box::new(NativeArrowStreamReader::new(
@@ -6010,6 +5758,20 @@ impl PyNativeCircuitRouter {
     #[staticmethod]
     fn semantic_error_code(error_msg: &str) -> Option<&'static str> {
         voyager_drivers::circuit::find_semantic_pattern(error_msg).map(|sp| sp.code.as_str())
+    }
+
+    /// Classifies a Python driver exception onto its registered diagnostic code.
+    #[staticmethod]
+    #[pyo3(signature = (mro_names, message, native_code=None, exc_code=None))]
+    fn classify_exception(
+        mro_names: Vec<String>,
+        message: &str,
+        native_code: Option<&str>,
+        exc_code: Option<&str>,
+    ) -> &'static str {
+        let name_refs: Vec<&str> = mro_names.iter().map(|s| s.as_str()).collect();
+        voyager_drivers::classify_driver_exception(&name_refs, message, native_code, exc_code)
+            .as_str()
     }
 
     /// Classifies an error string as "semantic" or "transient".
@@ -7124,7 +6886,7 @@ impl PyNativeSchemaRegistry {
         )?;
         self.registry()
             .register_node(node_schema)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(errors::core_err_to_py)?;
         Ok(())
     }
 
@@ -7152,7 +6914,7 @@ impl PyNativeSchemaRegistry {
         )?;
         self.registry()
             .register_node_with_id(model_id, node_schema)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(errors::core_err_to_py)?;
         Ok(())
     }
 
@@ -7168,7 +6930,7 @@ impl PyNativeSchemaRegistry {
         let declarations = extract_relationship_declarations(declarations)?;
         self.registry()
             .add_relationship_declarations(&model_name_or_id, declarations)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            .map_err(errors::core_err_to_py)?;
         Ok(())
     }
 
@@ -7209,7 +6971,7 @@ impl PyNativeSchemaRegistry {
             )?;
             self.registry()
                 .register_node(node_schema)
-                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                .map_err(errors::core_err_to_py)?;
             Ok(())
         } else {
             Err(PyTypeError::new_err("schema must be a dict"))
@@ -7246,7 +7008,7 @@ impl PyNativeSchemaRegistry {
         } else {
             registry.register_relationship(rel_schema)
         }
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        .map_err(errors::core_err_to_py)?;
         Ok(())
     }
 
@@ -7437,9 +7199,7 @@ impl PyNativeSchemaRegistry {
 
     /// Serializes all registered schemas to a JSON string.
     fn to_json(&self) -> PyResult<String> {
-        self.registry()
-            .to_json()
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+        self.registry().to_json().map_err(errors::core_err_to_py)
     }
 
     /// Deserializes and restores schemas from a JSON string into this registry.
@@ -7447,7 +7207,7 @@ impl PyNativeSchemaRegistry {
     fn from_json(&self, json_str: &str) -> PyResult<()> {
         self.registry()
             .from_json(json_str)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+            .map_err(errors::core_err_to_py)
     }
 
     /// Deserializes and restores schemas from a JSON string into this registry.
@@ -8224,8 +7984,7 @@ fn resolve_fulltext_search<'py>(
 #[pyfunction]
 #[pyo3(signature = (uri, sample_size=voyager_drivers::introspect::DEFAULT_SAMPLE_SIZE))]
 fn introspect_schema_json(py: Python<'_>, uri: &str, sample_size: usize) -> PyResult<String> {
-    let parsed = voyager_drivers::ParsedUri::parse(uri)
-        .map_err(|error| make_voyager_err(error.code(), error.to_string()))?;
+    let parsed = voyager_drivers::ParsedUri::parse(uri).map_err(errors::net_err_to_py)?;
     let options = voyager_drivers::IntrospectOptions { sample_size };
     let schema = py
         .detach(|| {
@@ -8233,13 +7992,11 @@ fn introspect_schema_json(py: Python<'_>, uri: &str, sample_size: usize) -> PyRe
                 .block_on(async move { voyager_drivers::introspect(&parsed, &options).await })
         })
         .map_err(|error| {
-            let code = error.code();
             let msg = voyager_drivers::introspect::describe_error(&error);
-            let native_code = native_code_for_net_error(&error, Some(&msg));
-            make_voyager_err_with_context(code, msg, native_code.as_deref(), Some("native"))
+            errors::net_err_to_py_with_message(&error, msg)
         })?;
     serde_json::to_string(&schema.to_json_value())
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        .map_err(|error| PyRuntimeError::new_err(format!("JSON serialization failed: {error}")))
 }
 
 /// Native Python module definition for `_voyager_rs`.
@@ -8290,6 +8047,10 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(introspect_schema_json, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_native_params, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_native_wire, m)?)?;
+    m.add_function(wrap_pyfunction!(errors::redact_uri_credentials, m)?)?;
+    m.add_function(wrap_pyfunction!(errors::redact_libpq_dsn, m)?)?;
+    m.add_function(wrap_pyfunction!(errors::redact_connection_credentials, m)?)?;
+    m.add_function(wrap_pyfunction!(errors::mask_uri_password, m)?)?;
     m.add_class::<PyQueryBuilder>()?;
     m.add_class::<PyAstExpr>()?;
     m.add_class::<PyArrowStream>()?;
@@ -8308,10 +8069,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // statements skipped on Neo4j Community. The class-level default also covers errors raised from Rust,
     // which bypass this Python __init__.
     let cause_kinds = PyDict::new(m.py());
-    for code in voyager_ogm::ErrorCode::ALL {
-        cause_kinds.set_item(code.as_str(), code.cause_kind())?;
-    }
-    for (code, kind) in PYTHON_ONLY_CAUSE_KINDS {
+    for (code, kind) in voyager_ogm::error::DIAGNOSTIC_CAUSE_KINDS {
         cause_kinds.set_item(*code, *kind)?;
     }
     m.add("_VOYAGER_CAUSE_KINDS", cause_kinds)?;
@@ -8411,107 +8169,5 @@ mod tests {
             age_columns: Vec::new(),
         };
         assert!(!result.has_age_columns());
-    }
-
-    #[test]
-    fn extract_native_code_parses_sqlstate_and_neo4j_status() {
-        assert_eq!(
-            extract_native_code("ERROR: relation \"foo\" does not exist (SQLSTATE 42P01)"),
-            Some("42P01")
-        );
-        assert_eq!(
-            extract_native_code("Neo.ClientError.Statement.SyntaxError: Invalid token"),
-            Some("Neo.ClientError.Statement.SyntaxError")
-        );
-        assert_eq!(
-            extract_native_code("Execution error: Neo.DatabaseError.General.UnknownError."),
-            Some("Neo.DatabaseError.General.UnknownError")
-        );
-        assert_eq!(
-            extract_native_code("Neo.TransientError.Transaction.DeadlockDetected"),
-            Some("Neo.TransientError.Transaction.DeadlockDetected")
-        );
-        assert_eq!(
-            extract_native_code("Connection refused (bolt://user:secret@host:7687)"),
-            None
-        );
-        assert_eq!(
-            extract_native_code(
-                "Invalid connection URI: Malformed URI 'bolt://Neo.A.B:***@[::1': invalid IPv6 address"
-            ),
-            None
-        );
-        assert_eq!(extract_native_code("Neo.ClientError.Statement"), None);
-        assert_eq!(
-            extract_native_code("Neo.ClientError.Statement.SyntaxError.Extra"),
-            None
-        );
-        assert_eq!(
-            extract_native_code("Neo.OtherError.Statement.SyntaxError"),
-            None
-        );
-    }
-
-    #[test]
-    fn net_error_native_code_allows_auth_and_excludes_invalid_uri() {
-        let neo_auth = voyager_drivers::NetError::AuthenticationFailed(
-            "Neo.ClientError.Security.Unauthorized: The client is unauthorized due to authentication failure."
-                .to_string(),
-        );
-        assert_eq!(
-            native_code_for_net_error(&neo_auth, None).as_deref(),
-            Some("Neo.ClientError.Security.Unauthorized")
-        );
-
-        let pg_auth = voyager_drivers::NetError::AuthenticationFailed(
-            "password authentication failed for user \"alice\" (SQLSTATE 28P01)".to_string(),
-        );
-        assert_eq!(
-            native_code_for_net_error(&pg_auth, None).as_deref(),
-            Some("28P01")
-        );
-
-        let bad_uri = voyager_drivers::NetError::InvalidUri(
-            "Malformed URI 'bolt://Neo.ClientError.Security.Unauthorized:***@[::1'".to_string(),
-        );
-        assert_eq!(native_code_for_net_error(&bad_uri, None), None);
-
-        let conn_failed = voyager_drivers::NetError::ConnectionFailed(
-            "Connection refused for bolt://Neo.ClientError.Security.Unauthorized:***@127.0.0.1:7687"
-                .to_string(),
-        );
-        assert_eq!(native_code_for_net_error(&conn_failed, None), None);
-    }
-
-    #[test]
-    fn unsupported_dialect_reason_distinguishes_unknown_and_feature() {
-        assert_eq!(
-            unsupported_dialect_reason("Unsupported query dialect: 'mongodb'. Choose from: ..."),
-            "unknown_dialect"
-        );
-        assert_eq!(
-            unsupported_dialect_reason(
-                "'bogus' does not support DDL generation. Supported DDL dialects: ..."
-            ),
-            "unknown_dialect"
-        );
-        assert_eq!(
-            unsupported_dialect_reason(
-                "mongodb does not support relational table DDL generation (supported: 'postgres', 'duckdb')"
-            ),
-            "unknown_dialect"
-        );
-        assert_eq!(
-            unsupported_dialect_reason(
-                "cypher does not support relational table DDL generation (supported: 'postgres', 'duckdb')"
-            ),
-            "unsupported_feature"
-        );
-        assert_eq!(
-            unsupported_dialect_reason(
-                "Apache AGE does not support Cypher 'CREATE CONSTRAINT' queries."
-            ),
-            "unsupported_feature"
-        );
     }
 }

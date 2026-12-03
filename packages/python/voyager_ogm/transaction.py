@@ -13,7 +13,7 @@ import asyncio
 import inspect
 import threading
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
 from voyager_ogm.bridge import BulkExecutionResult
@@ -332,7 +332,7 @@ class Transaction:
                     f"{type(self._driver_tx).__name__} does not support streaming; "
                     "use a native backend, DuckDB, PostgreSQL/AGE, or Neo4j/Memgraph"
                 )
-            source = stream(statement, parameters, fetch_size)
+            source = self._call_bridge_tx(lambda: stream(statement, parameters, fetch_size))
         stream_obj = ResultStream(
             source,
             statement=statement,
@@ -352,13 +352,20 @@ class Transaction:
             track(stream_obj)
         return stream_obj
 
+    def _call_bridge_tx(self, fn: Callable[[], Any]) -> Any:
+        """Runs a bridge transaction call through the parent session's error boundary."""
+        wrapper = getattr(self._session, "_call_wrapped_fallback", None)
+        if callable(wrapper):
+            return wrapper(self._driver_tx, fn)
+        return fn()
+
     def _execute_sync(self, statement: str, parameters: dict[str, Any] | None) -> Any:
         """Executes a statement through the selected backend transaction."""
         with self._lock:
             self._ensure_can_execute()
             if self.backend == "native":
                 return self._driver_tx.execute_sync(statement, parameters)
-            return self._driver_tx.execute(statement, parameters)
+            return self._call_bridge_tx(lambda: self._driver_tx.execute(statement, parameters))
 
     def _execute_to_polars_sync(self, statement: str, parameters: dict[str, Any] | None) -> Any:
         """Executes a statement and returns a Polars DataFrame."""
@@ -373,7 +380,9 @@ class Transaction:
                 else:
                     result = self._driver_tx.execute_sync(statement, parameters)
                 return _stream_to_polars(result.stream)
-            return self._driver_tx.execute_to_polars(statement, parameters)
+            return self._call_bridge_tx(
+                lambda: self._driver_tx.execute_to_polars(statement, parameters)
+            )
 
     def _execute_to_arrow_sync(self, statement: str, parameters: dict[str, Any] | None) -> Any:
         """Executes a statement and returns an Arrow Table."""
@@ -390,10 +399,10 @@ class Transaction:
                 return _stream_to_arrow(result.stream)
             arrow_execute = getattr(self._driver_tx, "execute_to_arrow", None)
             if callable(arrow_execute):
-                return arrow_execute(statement, parameters)
+                return self._call_bridge_tx(lambda: arrow_execute(statement, parameters))
             from voyager_ogm._arrow_builder import records_to_arrow
 
-            result = self._driver_tx.execute(statement, parameters)
+            result = self._call_bridge_tx(lambda: self._driver_tx.execute(statement, parameters))
             return records_to_arrow(
                 result,
                 columns=getattr(result, "columns", None),
@@ -405,7 +414,7 @@ class Transaction:
         with self._lock:
             self._ensure_can_execute()
             if self.backend == "bridge":
-                return self._driver_tx.execute_bulk(plan)
+                return self._call_bridge_tx(lambda: self._driver_tx.execute_bulk(plan))
 
             start_time = time.perf_counter()
             total_batches = 0
@@ -821,10 +830,7 @@ class AsyncTransaction:
                     f"{type(self._driver_tx).__name__} does not support streaming; "
                     "use a native backend, DuckDB, PostgreSQL/AGE, or Neo4j/Memgraph"
                 )
-            result = stream(statement, parameters, fetch_size)
-            if inspect.isawaitable(result):
-                return await result
-            return result
+            return await self._acall_bridge_tx(lambda: stream(statement, parameters, fetch_size))
 
         stream_obj = AsyncResultStream(
             opener,
@@ -845,12 +851,33 @@ class AsyncTransaction:
             track(stream_obj)
         return stream_obj
 
+    async def _acall_bridge_tx(self, fn: Callable[[], Any]) -> Any:
+        """Awaits a bridge transaction call through the parent session's error boundary."""
+        wrapper = getattr(self._session, "_acall_wrapped_fallback", None)
+        if callable(wrapper):
+
+            async def _invoke() -> Any:
+                result = fn()
+                if inspect.isawaitable(result):
+                    return await result
+                return result
+
+            return await wrapper(self._driver_tx, _invoke)
+        result = fn()
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
     async def _execute(self, statement: str, parameters: dict[str, Any] | None) -> Any:
         """Executes a statement through the selected backend transaction."""
         async with self._lock:
             self._ensure_can_execute()
             try:
-                return await self._driver_tx.execute(statement, parameters)
+                if self.backend == "native":
+                    return await self._driver_tx.execute(statement, parameters)
+                return await self._acall_bridge_tx(
+                    lambda: self._driver_tx.execute(statement, parameters)
+                )
             except asyncio.CancelledError:
                 self._release()
                 raise
@@ -869,7 +896,9 @@ class AsyncTransaction:
                     else:
                         result = await self._driver_tx.execute(statement, parameters)
                     return _stream_to_polars(result.stream)
-                return await self._driver_tx.execute_to_polars(statement, parameters)
+                return await self._acall_bridge_tx(
+                    lambda: self._driver_tx.execute_to_polars(statement, parameters)
+                )
             except asyncio.CancelledError:
                 self._release()
                 raise
@@ -890,10 +919,12 @@ class AsyncTransaction:
                     return _stream_to_arrow(result.stream)
                 arrow_execute = getattr(self._driver_tx, "execute_to_arrow", None)
                 if callable(arrow_execute):
-                    return await arrow_execute(statement, parameters)
+                    return await self._acall_bridge_tx(lambda: arrow_execute(statement, parameters))
                 from voyager_ogm._arrow_builder import records_to_arrow
 
-                result = await self._driver_tx.execute(statement, parameters)
+                result = await self._acall_bridge_tx(
+                    lambda: self._driver_tx.execute(statement, parameters)
+                )
                 return records_to_arrow(
                     result,
                     columns=getattr(result, "columns", None),
@@ -909,7 +940,7 @@ class AsyncTransaction:
             self._ensure_can_execute()
             try:
                 if self.backend == "bridge":
-                    return await self._driver_tx.execute_bulk(plan)
+                    return await self._acall_bridge_tx(lambda: self._driver_tx.execute_bulk(plan))
 
                 start_time = time.perf_counter()
                 total_batches = 0

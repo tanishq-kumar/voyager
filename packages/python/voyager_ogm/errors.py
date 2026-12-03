@@ -17,73 +17,22 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any, TypeVar
 
-from voyager_ogm._voyager_rs import VoyagerError, VoyagerTransactionError
-
-#: All registered Voyager OGM error codes (synced 1:1 with `spec/diagnostics/registry.toml`).
-ERROR_CODES: frozenset[str] = frozenset(
-    {
-        "UNSUPPORTED_DIALECT",
-        "UNSUPPORTED_FEATURE",
-        "UNKNOWN_NODE_LABEL",
-        "UNKNOWN_RELATIONSHIP_TYPE",
-        "PROPERTY_TYPE_MISMATCH",
-        "INCOMPATIBLE_ENDPOINTS",
-        "UNSUPPORTED_TOPOLOGY_VERSION",
-        "INVALID_CLAUSE",
-        "INVALID_SPEC",
-        "INVALID_NODE_HANDLE",
-        "MISSING_FIELD",
-        "AST_INVARIANT_VIOLATION",
-        "EMISSION_ERROR",
-        "CLAIMED_SIZE_EXCEEDS_BUFFER",
-        "MISSING_COORDINATES",
-        "CONNECTION_FAILED",
-        "AUTHENTICATION_FAILED",
-        "POOL_EXHAUSTED",
-        "TIMEOUT",
-        "PROTOCOL_ERROR",
-        "TLS_ERROR",
-        "CLOSED",
-        "INVALID_URI",
-        "MISSING_CREDENTIALS",
-        "EXECUTION_ERROR",
-        "ARROW_ERROR",
-        "TRANSACTION_ERROR",
-        "SCHEMA_ERROR",
-        "IO_ERROR",
-        "INVALID_PATH",
-        "INTERNAL_ERROR",
-        "RECURSION_DEPTH_EXCEEDED",
-        "FORKED_PROCESS_HANDLE",
-        "SCHEMA_VALIDATION_ERROR",
-        "FIELD_CONSTRAINT_ERROR",
-        "DUCKDB_MULTISTATEMENT_PARAMS",
-        "INVALID_INPUT",
-    }
+from voyager_ogm._diagnostics_gen import (
+    CONFORMANCE_CODES,
+    DIAGNOSTIC_CODES,
+    ERROR_CODES,
+    WARNING_CODES,
 )
-
-#: Emitted Python `VoyagerWarning` codes (synced with `severity = "warning"`, `raised_as = "warning"`).
-WARNING_CODES: frozenset[str] = frozenset(
-    {
-        "DUCKDB_UNION_POLARS_FALLBACK",
-        "UNRESOLVED_TYPE_ANNOTATION",
-        "UNIT_OF_WORK_IDENTITY_MAP_DISABLED",
-        "RUNTIME_PARAM_KEY_COLLISION",
-    }
+from voyager_ogm._voyager_rs import (
+    VoyagerError,
+    VoyagerTransactionError,
 )
-
-#: Report-only schema conformance diagnostic codes (`raised_as = "report"` in `registry.toml`).
-CONFORMANCE_CODES: frozenset[str] = frozenset(
-    {
-        "UNKNOWN_RELATIONSHIP_TYPE",
-        "UNDECLARED_PROPERTY",
-        "UNSUPPORTED_TOPOLOGY_VERSION",
-        "UNDIRECTED_TRAVERSAL",
-    }
+from voyager_ogm._voyager_rs import (
+    redact_connection_credentials as _redact_connection_credentials,
 )
-
-#: Union of all registered error, warning, and conformance report codes.
-DIAGNOSTIC_CODES: frozenset[str] = ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES
+from voyager_ogm._voyager_rs import (
+    redact_uri_credentials as _redact_uri_credentials,
+)
 
 
 class VoyagerRuntimeError(VoyagerError, RuntimeError):
@@ -431,69 +380,6 @@ _SQLSTATE_RE = re.compile(r"\(SQLSTATE\s+([0-9A-Z]{5})\)")
 _NEO4J_CODE_RE = re.compile(
     r"\b(Neo\.(?:ClientError|TransientError|DatabaseError)\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+)\b"
 )
-_KNOWN_URI_SCHEMES: tuple[str, ...] = (
-    "bolt+ssc",
-    "bolt+s",
-    "bolt",
-    "neo4j+ssc",
-    "neo4j+s",
-    "neo4j",
-    "memgraph+ssc",
-    "memgraph+s",
-    "memgraph",
-    "postgresql+ssc",
-    "postgresql+s",
-    "postgresql",
-    "postgres+ssc",
-    "postgres+s",
-    "postgres",
-    "age+ssc",
-    "age+s",
-    "age",
-    "falkordbs",
-    "falkordb",
-    "falkor",
-    "rediss",
-    "redis",
-    "valkeys",
-    "valkey",
-    "duckdb",
-    "relatedb",
-    "relate",
-    "mock",
-    "https",
-    "http",
-    "wss",
-    "ws",
-)
-_URI_USERINFO_RE = re.compile(
-    r"(?<![A-Za-z0-9_.+-])("
-    + "|".join(re.escape(scheme) for scheme in _KNOWN_URI_SCHEMES)
-    + r")://([^\s:/?#\"'<>@]*):([^\s/?#\"'<>]*)@",
-    re.IGNORECASE,
-)
-_URI_SPAN_RE = re.compile(
-    r"(?<![A-Za-z0-9_.+-])("
-    + "|".join(re.escape(scheme) for scheme in _KNOWN_URI_SCHEMES)
-    + r")://[^\s\"'<>]+",
-    re.IGNORECASE,
-)
-_SENSITIVE_QUERY_PARAM_RE = re.compile(
-    r"([?&#])([^=&#\s\"'<>]*(?:password|token|secret)[^=&#\s\"'<>]*)=([^&#\s\"'<>]+)",
-    re.IGNORECASE,
-)
-
-
-def _redact_uri_query_match(match: re.Match[str]) -> str:
-    """Redacts credential-named query/fragment parameters inside a matched URI span."""
-    return _SENSITIVE_QUERY_PARAM_RE.sub(r"\1\2=***", match.group(0))
-
-
-def _redact_uri_credentials(text: str) -> str:
-    """Redacts URI userinfo passwords and sensitive query parameters for known URI schemes."""
-    redacted = _URI_USERINFO_RE.sub(r"\1://\2:***@", text)
-    return _URI_SPAN_RE.sub(_redact_uri_query_match, redacted)
-
 
 _CONNECTION_ERROR_CODES: frozenset[str] = frozenset(
     {
@@ -505,74 +391,6 @@ _CONNECTION_ERROR_CODES: frozenset[str] = frozenset(
         "POOL_EXHAUSTED",
     }
 )
-_LIBPQ_PEER_KEYS: frozenset[str] = frozenset(
-    {
-        "host",
-        "hostaddr",
-        "port",
-        "dbname",
-        "user",
-        "sslmode",
-        "service",
-        "connect_timeout",
-        "passfile",
-    }
-)
-_LIBPQ_KEY_PATTERN = (
-    r"(?:host|hostaddr|port|dbname|user|password|passfile|channel_binding|"
-    r"connect_timeout|client_encoding|options|application_name|"
-    r"fallback_application_name|keepalives|keepalives_idle|keepalives_interval|"
-    r"keepalives_count|tcp_user_timeout|replication|gssencmode|sslmode|"
-    r"requiressl|sslcompression|sslcert|sslkey|sslrootcert|sslcrl|sslcrldir|"
-    r"sslsni|requirepeer|ssl_min_protocol_version|ssl_max_protocol_version|"
-    r"krbsrvname|gsslib|gssdelegation|service|target_session_attrs|load_balance_hosts)"
-)
-_LIBPQ_VAL_PATTERN = r"(?:'(?:\\.|[^'])*'|[^\s\"']+)"
-_LIBPQ_PAIR_PATTERN = rf"(?<![A-Za-z0-9_.]){_LIBPQ_KEY_PATTERN}={_LIBPQ_VAL_PATTERN}"
-_LIBPQ_DSN_SPAN_RE = re.compile(
-    rf"{_LIBPQ_PAIR_PATTERN}(?:\s+{_LIBPQ_PAIR_PATTERN})+",
-    re.IGNORECASE,
-)
-_LIBPQ_PAIR_TOKEN_RE = re.compile(
-    rf"({_LIBPQ_KEY_PATTERN})=({_LIBPQ_VAL_PATTERN})",
-    re.IGNORECASE,
-)
-
-
-def _redact_libpq_dsn_span(match: re.Match[str]) -> str:
-    """Redacts ``password=...`` inside a matched multi-keyword libpq DSN span."""
-    span = match.group(0)
-    tokens = list(_LIBPQ_PAIR_TOKEN_RE.finditer(span))
-    keys = {tok.group(1).lower() for tok in tokens}
-    if "password" not in keys or not (keys & _LIBPQ_PEER_KEYS):
-        return span
-    parts: list[str] = []
-    pos = 0
-    for tok in tokens:
-        parts.append(span[pos : tok.start()])
-        if tok.group(1).lower() == "password":
-            parts.append(f"{tok.group(1)}=***")
-        else:
-            parts.append(tok.group(0))
-        pos = tok.end()
-    parts.append(span[pos:])
-    return "".join(parts)
-
-
-def _redact_libpq_dsn(text: str) -> str:
-    """Redacts ``password=...`` in space-separated libpq key/value connection strings.
-
-    A DSN is redacted only when ``password=...`` appears alongside at least one peer
-    keyword in ``_LIBPQ_PEER_KEYS`` (``host``, ``hostaddr``, ``port``, ``dbname``,
-    ``user``, ``sslmode``, ``service``, ``connect_timeout`` or ``passfile``), so lone
-    query tokens remain untouched.
-    """
-    return _LIBPQ_DSN_SPAN_RE.sub(_redact_libpq_dsn_span, text)
-
-
-def _redact_connection_credentials(text: str) -> str:
-    """Redacts both known-scheme URIs and libpq key/value DSN passwords."""
-    return _redact_libpq_dsn(_redact_uri_credentials(text))
 
 
 _MAX_REDACT_CHAIN_DEPTH = 32

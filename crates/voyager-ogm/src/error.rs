@@ -421,91 +421,15 @@ pub enum ErrorCode {
     ForkedProcessHandle,
 }
 
-impl ErrorCode {
-    /// Every registered [`ErrorCode`] variant in declaration order.
-    pub const ALL: &'static [ErrorCode] = &[
-        Self::UnsupportedDialect,
-        Self::UnsupportedFeature,
-        Self::UnknownNodeLabel,
-        Self::UnknownRelationshipType,
-        Self::PropertyTypeMismatch,
-        Self::UndeclaredProperty,
-        Self::IncompatibleEndpoints,
-        Self::UnsupportedTopologyVersion,
-        Self::InvalidClause,
-        Self::InvalidSpec,
-        Self::InvalidNodeHandle,
-        Self::MissingField,
-        Self::AstInvariantViolation,
-        Self::EmissionError,
-        Self::ClaimedSizeExceedsBuffer,
-        Self::MissingCoordinates,
-        Self::ConnectionFailed,
-        Self::AuthenticationFailed,
-        Self::PoolExhausted,
-        Self::Timeout,
-        Self::ProtocolError,
-        Self::TlsError,
-        Self::Closed,
-        Self::InvalidUri,
-        Self::MissingCredentials,
-        Self::ExecutionError,
-        Self::ArrowError,
-        Self::TransactionError,
-        Self::SchemaError,
-        Self::IoError,
-        Self::InvalidPath,
-        Self::InternalError,
-        Self::RecursionDepthExceeded,
-        Self::ForkedProcessHandle,
-    ];
+include!("error_codes_gen.rs");
 
+impl ErrorCode {
     /// Parses a symbolic `SCREAMING_SNAKE_CASE` diagnostic code into an [`ErrorCode`].
     pub fn from_str_code(code: &str) -> Option<Self> {
         Self::ALL
             .iter()
             .copied()
             .find(|variant| variant.as_str() == code)
-    }
-
-    /// Returns the static screaming-snake-case representation of this error code.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::UnsupportedDialect => "UNSUPPORTED_DIALECT",
-            Self::UnsupportedFeature => "UNSUPPORTED_FEATURE",
-            Self::UnknownNodeLabel => "UNKNOWN_NODE_LABEL",
-            Self::UnknownRelationshipType => "UNKNOWN_RELATIONSHIP_TYPE",
-            Self::PropertyTypeMismatch => "PROPERTY_TYPE_MISMATCH",
-            Self::UndeclaredProperty => "UNDECLARED_PROPERTY",
-            Self::IncompatibleEndpoints => "INCOMPATIBLE_ENDPOINTS",
-            Self::UnsupportedTopologyVersion => "UNSUPPORTED_TOPOLOGY_VERSION",
-            Self::InvalidClause => "INVALID_CLAUSE",
-            Self::InvalidSpec => "INVALID_SPEC",
-            Self::InvalidNodeHandle => "INVALID_NODE_HANDLE",
-            Self::MissingField => "MISSING_FIELD",
-            Self::AstInvariantViolation => "AST_INVARIANT_VIOLATION",
-            Self::EmissionError => "EMISSION_ERROR",
-            Self::ClaimedSizeExceedsBuffer => "CLAIMED_SIZE_EXCEEDS_BUFFER",
-            Self::MissingCoordinates => "MISSING_COORDINATES",
-            Self::ConnectionFailed => "CONNECTION_FAILED",
-            Self::AuthenticationFailed => "AUTHENTICATION_FAILED",
-            Self::PoolExhausted => "POOL_EXHAUSTED",
-            Self::Timeout => "TIMEOUT",
-            Self::ProtocolError => "PROTOCOL_ERROR",
-            Self::TlsError => "TLS_ERROR",
-            Self::Closed => "CLOSED",
-            Self::InvalidUri => "INVALID_URI",
-            Self::MissingCredentials => "MISSING_CREDENTIALS",
-            Self::ExecutionError => "EXECUTION_ERROR",
-            Self::ArrowError => "ARROW_ERROR",
-            Self::TransactionError => "TRANSACTION_ERROR",
-            Self::SchemaError => "SCHEMA_ERROR",
-            Self::IoError => "IO_ERROR",
-            Self::InvalidPath => "INVALID_PATH",
-            Self::InternalError => "INTERNAL_ERROR",
-            Self::RecursionDepthExceeded => "RECURSION_DEPTH_EXCEEDED",
-            Self::ForkedProcessHandle => "FORKED_PROCESS_HANDLE",
-        }
     }
 
     /// Returns `true` if this error represents a semantic, syntax, or configuration issue that should not trip circuit breakers.
@@ -545,47 +469,6 @@ impl ErrorCode {
     /// Returns `true` if this error represents a transient network, timeout, or pool error.
     pub fn is_transient(&self) -> bool {
         !self.is_semantic()
-    }
-
-    /// Returns the diagnostic cause classification (`"user"`, `"engine"`, `"voyager"`, or
-    /// `"transient"`) matching `spec/diagnostics/registry.toml`.
-    pub fn cause_kind(&self) -> &'static str {
-        match self {
-            Self::UnsupportedDialect
-            | Self::UnsupportedFeature
-            | Self::ClaimedSizeExceedsBuffer
-            | Self::ProtocolError
-            | Self::ExecutionError => "engine",
-            Self::InvalidNodeHandle
-            | Self::AstInvariantViolation
-            | Self::EmissionError
-            | Self::ArrowError
-            | Self::InternalError => "voyager",
-            Self::ConnectionFailed
-            | Self::PoolExhausted
-            | Self::Timeout
-            | Self::Closed
-            | Self::IoError => "transient",
-            Self::UnknownNodeLabel
-            | Self::UnknownRelationshipType
-            | Self::PropertyTypeMismatch
-            | Self::UndeclaredProperty
-            | Self::IncompatibleEndpoints
-            | Self::UnsupportedTopologyVersion
-            | Self::InvalidClause
-            | Self::InvalidSpec
-            | Self::MissingField
-            | Self::MissingCoordinates
-            | Self::AuthenticationFailed
-            | Self::TlsError
-            | Self::InvalidUri
-            | Self::MissingCredentials
-            | Self::TransactionError
-            | Self::SchemaError
-            | Self::InvalidPath
-            | Self::RecursionDepthExceeded
-            | Self::ForkedProcessHandle => "user",
-        }
     }
 }
 

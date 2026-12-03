@@ -401,14 +401,36 @@ fn doctor_connection_failure_exits_three() {
     let _ = done_tx.send(());
     server.join().expect("fake bolt server failed");
     assert_eq!(output.status.code(), Some(3));
-    assert!(stderr(&output).contains("doctor:"), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("doctor:"), "{err}");
+    assert!(
+        err.contains("(PROTOCOL_ERROR)")
+            || err.contains("(CONNECTION_FAILED)")
+            || err.contains("(TIMEOUT)"),
+        "{err}"
+    );
 }
 
 #[test]
 fn doctor_invalid_uri_exits_three() {
     let output = run(&["doctor", "--uri", "not-a-uri"]);
     assert_eq!(output.status.code(), Some(3));
-    assert!(stderr(&output).contains("doctor:"), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("doctor:"), "{err}");
+    assert!(err.contains("(INVALID_URI)"), "{err}");
+}
+
+#[test]
+fn doctor_unsupported_duckdb_and_missing_credentials_carry_codes() {
+    let duck = run(&["doctor", "--uri", "duckdb:///tmp/voyager-doctor.db"]);
+    assert_eq!(duck.status.code(), Some(3));
+    let duck_err = stderr(&duck);
+    assert!(duck_err.contains("(UNSUPPORTED_FEATURE)"), "{duck_err}");
+
+    let pg = run(&["doctor", "--uri", "postgresql://127.0.0.1:5432/db"]);
+    assert_eq!(pg.status.code(), Some(3));
+    let pg_err = stderr(&pg);
+    assert!(pg_err.contains("(MISSING_CREDENTIALS)"), "{pg_err}");
 }
 
 #[test]
@@ -1028,11 +1050,9 @@ fn validate_check_expected_reports_mismatch() {
         document.to_string().as_bytes(),
     );
     assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr(&output).contains("(MISMATCH)"),
-        "{}",
-        stderr(&output)
-    );
+    let err = stderr(&output);
+    assert!(err.contains("(MISMATCH)"), "{err}");
+    assert!(err.contains("(INVALID_SPEC)"), "{err}");
 }
 
 #[test]

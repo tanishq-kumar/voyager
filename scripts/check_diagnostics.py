@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate `spec/diagnostics/registry.toml` against Rust and Python definitions.
+"""Validate `spec/diagnostics/registry.toml`, generated tables, and call sites.
 
 Checks enforced:
 1. TOML schema validity and required non-empty fields:
@@ -7,21 +7,24 @@ Checks enforced:
 2. Symbolic `SCREAMING_SNAKE_CASE` naming only (no numeric IDs such as `VOY0001` or `E1001`).
 3. No duplicate codes and no reuse of codes listed in `meta.retired`.
 4. Valid closed sets for `severity`, `area`, `cause_kind`, `raised_as`, and `engines`.
-5. 1:1 sync between Rust-scoped registry error codes and `voyager_ogm::ErrorCode::as_str()`,
-   plus `cause_kind` sync against `ErrorCode::cause_kind()`.
-6. 1:1 sync between registry codes and Python `ERROR_CODES`, `WARNING_CODES`, and `CONFORMANCE_CODES`
-   in `packages/python/voyager_ogm/errors.py`.
-7. Structural `ConformanceDiagnostic` parsing in `crates/voyager-ogm/src/schema.rs` (field-order
+5. Zero drift between `registry.toml` and generated files:
+   `crates/voyager-ogm/src/error_codes_gen.rs` and `packages/python/voyager_ogm/_diagnostics_gen.py`,
+   plus `enum ErrorCode` wiring in `error.rs` and `_diagnostics_gen` import in `errors.py`.
+6. Structural `ConformanceDiagnostic` parsing in `crates/voyager-ogm/src/schema.rs` (field-order
    independent, forbidding dynamic/helper-built `code` expressions) and severity sync.
-8. Python AST call-site scan of `emit_warning(...)`, `VoyagerError(..., code=...)`,
-   `SchemaValidationError(..., code=...)`, and `wrap_driver_error(..., code=...)`.
-9. `UNSUPPORTED_DIALECT` fix text dialect list sync against Rust `SUPPORTED_QUERY_DIALECTS`.
+7. Rust & Python call-site scans (`Error::` / `NetError::` / `ErrorCode::`, `emit_warning(...)`,
+   `VoyagerError(..., code=...)`, `wrap_driver_error(..., code=...)`), plus forbidding ad-hoc
+   error wrapping (`VoyagerError::new_err`, `PyNotImplementedError::new_err`, `.to_string()` inside
+   `PyValueError::new_err`/`PyRuntimeError::new_err`, manual `.code()`) outside
+   `crates/voyager-pyo3/src/errors.rs`.
+8. `UNSUPPORTED_DIALECT` fix text dialect list sync against Rust `SUPPORTED_QUERY_DIALECTS`.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 import re
 import sys
 import tomllib
@@ -32,12 +35,28 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REGISTRY = REPO_ROOT / "spec" / "diagnostics" / "registry.toml"
 DEFAULT_CRATES_DIR = REPO_ROOT / "crates"
 DEFAULT_RUST_ERRORS = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "error.rs"
+DEFAULT_RUST_GEN = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "error_codes_gen.rs"
 DEFAULT_RUST_SCHEMA = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "schema.rs"
 DEFAULT_RUST_EMITTERS = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "emitters" / "mod.rs"
 DEFAULT_PYTHON_ERRORS = REPO_ROOT / "packages" / "python" / "voyager_ogm" / "errors.py"
+DEFAULT_PYTHON_GEN = REPO_ROOT / "packages" / "python" / "voyager_ogm" / "_diagnostics_gen.py"
 DEFAULT_PYTHON_PKG = REPO_ROOT / "packages" / "python" / "voyager_ogm"
-DEFAULT_PYO3_LIB = REPO_ROOT / "crates" / "voyager-pyo3" / "src" / "lib.rs"
+DEFAULT_PYO3_SRC = REPO_ROOT / "crates" / "voyager-pyo3" / "src"
 _UNSET: Any = object()
+
+
+def _load_generator() -> Any:
+    gen_path = Path(__file__).resolve().parent / "generate_diagnostics.py"
+    spec = importlib.util.spec_from_file_location("generate_diagnostics", gen_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load generator at {gen_path}")
+    module = sys.modules.get("generate_diagnostics")
+    if module is None:
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["generate_diagnostics"] = module
+        spec.loader.exec_module(module)
+    return module
+
 
 VALID_SEVERITIES = frozenset({"error", "warning"})
 VALID_AREAS = frozenset({"spec", "query", "schema", "value", "driver", "tx", "bridge", "cli"})
@@ -71,15 +90,30 @@ REQUIRED_STR_FIELDS = (
 
 CODE_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 NUMERIC_ID_PATTERN = re.compile(r"^(?:VOY|E|W)\d{3,}(?:_|$)")
-RUST_AS_STR_ARM_PATTERN = re.compile(r'Self::([A-Za-z0-9_]+)\s*=>\s*"([A-Z][A-Z0-9_]*)"')
-RUST_CAUSE_KIND_ARM_PATTERN = re.compile(
-    r'((?:Self::[A-Za-z0-9_]+\s*\|\s*)*Self::[A-Za-z0-9_]+)\s*=>\s*"([a-z]+)"',
-    re.DOTALL,
-)
 RUST_SCHEMA_CODE_LITERAL_PATTERN = re.compile(
     r'^"([A-Z][A-Z0-9_]*)"(?:\s*\.\s*(?:to_string|into)\(\s*\))?$'
 )
 RUST_SCHEMA_SEV_PATTERN = re.compile(r"^DiagnosticSeverity::(Error|Warning)$")
+PYO3_ADHOC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "direct VoyagerError::new_err outside errors.rs (route through errors::core_err_to_py / make_voyager_err)",
+        re.compile(r"\bVoyagerError::new_err\s*\("),
+    ),
+    (
+        "direct PyNotImplementedError::new_err outside errors.rs (route through errors::ddl_err_to_py)",
+        re.compile(r"\bPyNotImplementedError::new_err\s*\("),
+    ),
+    (
+        "ad-hoc .to_string() wrapped in PyValueError/PyRuntimeError outside errors.rs",
+        re.compile(
+            r"\bPy(?:Value|Runtime)Error::new_err\(\s*[A-Za-z_][A-Za-z0-9_]*\.to_string\(\)\s*\)"
+        ),
+    ),
+    (
+        "manual make_voyager_err(e.code(), ...) bypassing errors::core_err_to_py / net_err_to_py",
+        re.compile(r"\bmake_voyager_err\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\.code\(\s*\)"),
+    ),
+)
 
 
 def _advance_rust_literal_or_comment(text: str, i: int) -> int | None:
@@ -269,105 +303,52 @@ def _split_top_level_fields(body: str) -> list[tuple[str, str]]:
     return fields
 
 
-def extract_rust_error_info(
-    rust_path: Path,
-) -> tuple[dict[str, str], dict[str, str] | None, list[str] | None]:
-    """Extracts `(variant -> code)`, optional `(code -> cause_kind)`, and optional `ALL` variants."""
+def check_rust_error_enum(rust_path: Path, expected_variants: set[str]) -> list[str]:
+    """Verifies `enum ErrorCode` variants in `error.rs` and the generated table include."""
     text = rust_path.read_text(encoding="utf-8")
-    as_str_match = re.search(r"pub fn as_str\(&self\)\s*->\s*&'static str\s*\{", text)
-    if as_str_match is None:
-        raise ValueError(f"Could not locate `ErrorCode::as_str` in {rust_path}")
-    open_brace = text.find("{", as_str_match.start())
-    close_brace = _find_matching_brace(text, open_brace)
-    as_str_body = text[open_brace + 1 : close_brace]
-
-    variant_to_code = dict(RUST_AS_STR_ARM_PATTERN.findall(as_str_body))
-    if not variant_to_code:
-        raise ValueError(f"No error code arms found in `ErrorCode::as_str` in {rust_path}")
-
-    all_match = re.search(
-        r"pub const ALL:\s*&(?:'static\s+)?\[ErrorCode\]\s*=\s*&\[(?P<body>.*?)\];",
-        text,
-        re.DOTALL,
-    )
-    all_variants: list[str] | None = None
-    if all_match is not None:
-        all_variants = re.findall(r"Self::([A-Za-z0-9_]+)", all_match.group("body"))
-
-    cause_match = re.search(r"pub fn cause_kind\(&self\)\s*->\s*&'static str\s*\{", text)
-    if cause_match is None:
-        return variant_to_code, None, all_variants
-
-    c_open = text.find("{", cause_match.start())
-    c_close = _find_matching_brace(text, c_open)
-    cause_body = text[c_open + 1 : c_close]
-
-    code_to_cause: dict[str, str] = {}
-    for variants_expr, cause in RUST_CAUSE_KIND_ARM_PATTERN.findall(cause_body):
-        for variant in re.findall(r"Self::([A-Za-z0-9_]+)", variants_expr):
-            code = variant_to_code.get(variant)
-            if code is not None:
-                code_to_cause[code] = cause
-    return variant_to_code, code_to_cause, all_variants
+    errors: list[str] = []
+    if 'include!("error_codes_gen.rs");' not in text:
+        errors.append(
+            f'{rust_path.name} must include!("error_codes_gen.rs") instead of duplicating tables'
+        )
+    enum_match = re.search(r"pub enum ErrorCode\s*\{", text)
+    if enum_match is None:
+        errors.append(f"Could not locate `pub enum ErrorCode` in {rust_path}")
+        return errors
+    open_b = text.find("{", enum_match.start())
+    close_b = _find_matching_brace(text, open_b)
+    cleaned_body = _strip_rust_non_code(text[open_b + 1 : close_b])
+    declared = {tok.strip() for tok in cleaned_body.split(",") if tok.strip()}
+    missing = sorted(expected_variants - declared)
+    extra = sorted(declared - expected_variants)
+    if missing:
+        errors.append(
+            f"Registry ErrorCode variants missing from enum ErrorCode in {rust_path.name}: "
+            + ", ".join(missing)
+        )
+    if extra:
+        errors.append(
+            f"enum ErrorCode variants in {rust_path.name} missing from registry.toml: "
+            + ", ".join(extra)
+        )
+    return errors
 
 
-def _extract_str_set_from_ast(node: ast.AST) -> set[str] | None:
-    """Extracts string literals from a `frozenset({...})` or `{...}` AST expression."""
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id in {"frozenset", "set"}
-    ):
-        if len(node.args) == 0:
-            return set()
-        if len(node.args) == 1:
-            node = node.args[0]
-        else:
-            return None
-    if isinstance(node, (ast.Set, ast.List, ast.Tuple)):
-        values: set[str] = set()
-        for elt in node.elts:
-            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                values.add(elt.value)
-            else:
-                return None
-        return values
-    return None
-
-
-def extract_python_diagnostic_codes(
-    python_path: Path,
-) -> tuple[set[str], set[str], set[str] | None]:
-    """Extracts `ERROR_CODES`, `WARNING_CODES`, and optional `CONFORMANCE_CODES` via AST."""
+def check_python_errors_imports(python_path: Path) -> list[str]:
+    """Verifies `errors.py` imports diagnostic sets from `_diagnostics_gen`."""
     tree = ast.parse(python_path.read_text(encoding="utf-8"), filename=str(python_path))
-    error_codes: set[str] | None = None
-    warning_codes: set[str] | None = None
-    conformance_codes: set[str] | None = None
-
+    imported: set[str] = set()
     for stmt in tree.body:
-        target_name: str | None = None
-        value: ast.AST | None = None
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
-            target = stmt.targets[0]
-            if isinstance(target, ast.Name):
-                target_name = target.id
-                value = stmt.value
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-            target_name = stmt.target.id
-            value = stmt.value
-
-        if target_name == "ERROR_CODES" and value is not None:
-            error_codes = _extract_str_set_from_ast(value)
-        elif target_name == "WARNING_CODES" and value is not None:
-            warning_codes = _extract_str_set_from_ast(value)
-        elif target_name == "CONFORMANCE_CODES" and value is not None:
-            conformance_codes = _extract_str_set_from_ast(value)
-
-    if error_codes is None:
-        raise ValueError(f"Could not extract literal `ERROR_CODES` from {python_path}")
-    if warning_codes is None:
-        raise ValueError(f"Could not extract literal `WARNING_CODES` from {python_path}")
-    return error_codes, warning_codes, conformance_codes
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "voyager_ogm._diagnostics_gen":
+            for alias in stmt.names:
+                imported.add(alias.name)
+    required = {"ERROR_CODES", "WARNING_CODES", "CONFORMANCE_CODES", "DIAGNOSTIC_CODES"}
+    missing = sorted(required - imported)
+    if missing:
+        return [
+            f"{python_path.name} must import {', '.join(missing)} from voyager_ogm._diagnostics_gen"
+        ]
+    return []
 
 
 def extract_rust_schema_diagnostics(
@@ -1088,17 +1069,21 @@ def extract_supported_query_dialects(emitters_path: Path) -> list[str]:
     return dialects
 
 
-def extract_pyo3_python_cause_kinds(pyo3_path: Path) -> dict[str, str]:
-    """Extracts `PYTHON_ONLY_CAUSE_KINDS` mapping from `crates/voyager-pyo3/src/lib.rs`."""
-    text = pyo3_path.read_text(encoding="utf-8")
-    match = re.search(
-        r"const PYTHON_ONLY_CAUSE_KINDS:\s*&\[(?:\(&str,\s*&str\)|[^;]+)\]\s*=\s*&\[(?P<body>.*?)\];",
-        text,
-        re.DOTALL,
-    )
-    if match is None:
-        return {}
-    return dict(re.findall(r'\("([A-Z][A-Z0-9_]*)"\s*,\s*"([a-z]+)"\)', match.group("body")))
+def extract_pyo3_adhoc_error_sites(pyo3_path: Path) -> list[str]:
+    """Flags ad-hoc error construction in `voyager-pyo3` outside `errors.rs`."""
+    rs_files = [pyo3_path] if pyo3_path.is_file() else sorted(pyo3_path.rglob("*.rs"))
+    violations: list[str] = []
+    for rs_file in rs_files:
+        if rs_file.name == "errors.rs":
+            continue
+        cleaned = _strip_rust_non_code(
+            _strip_rust_cfg_test_blocks(rs_file.read_text(encoding="utf-8"))
+        )
+        for reason, pattern in PYO3_ADHOC_PATTERNS:
+            for match in pattern.finditer(cleaned):
+                line_no = cleaned.count("\n", 0, match.start()) + 1
+                violations.append(f"{rs_file.name}:{line_no}: {reason}")
+    return violations
 
 
 def validate_registry(
@@ -1108,11 +1093,14 @@ def validate_registry(
     schema_path: Path | None = DEFAULT_RUST_SCHEMA,
     python_pkg_dir: Path | None = DEFAULT_PYTHON_PKG,
     emitters_path: Path | None = DEFAULT_RUST_EMITTERS,
-    pyo3_path: Path | None = DEFAULT_PYO3_LIB,
+    pyo3_path: Path | None = DEFAULT_PYO3_SRC,
     crates_dir: Path | None = _UNSET,
+    rust_gen_path: Path | None = _UNSET,
+    python_gen_path: Path | None = _UNSET,
 ) -> list[str]:
-    """Validates the diagnostics registry and returns a list of error messages."""
+    """Validates the diagnostics registry, generated tables, and call sites."""
     errors: list[str] = []
+    gen = _load_generator()
 
     if not registry_path.is_file():
         return [f"Registry file not found: {registry_path}"]
@@ -1145,13 +1133,11 @@ def validate_registry(
 
     seen_codes: set[str] = set()
     registry_severities: dict[str, str] = {}
-    registry_cause_kinds: dict[str, str] = {}
     registry_raised_as: dict[str, str] = {}
     registry_fixes: dict[str, str] = {}
-    rust_registry_errors: set[str] = set()
     all_registry_errors: set[str] = set()
     all_registry_warnings: set[str] = set()
-    all_registry_conformance: set[str] = set()
+    rust_variant_to_code: dict[str, str] = {}
 
     for idx, entry in enumerate(entries):
         if not isinstance(entry, dict):
@@ -1236,27 +1222,53 @@ def validate_registry(
         if isinstance(code, str) and code:
             if isinstance(severity, str) and severity in VALID_SEVERITIES:
                 registry_severities[code] = severity
-            if isinstance(cause_kind, str) and cause_kind in VALID_CAUSE_KINDS:
-                registry_cause_kinds[code] = cause_kind
             if isinstance(raised_as, str) and raised_as in VALID_RAISED_AS:
                 registry_raised_as[code] = raised_as
             fix_val = entry.get("fix")
             if isinstance(fix_val, str):
                 registry_fixes[code] = fix_val
 
-            if raised_as == "report":
-                all_registry_conformance.add(code)
             if severity == "error":
                 all_registry_errors.add(code)
                 if rust_flag is not False:
-                    rust_registry_errors.add(code)
+                    rust_variant_to_code[gen.code_to_rust_variant(code)] = code
             elif severity == "warning":
                 if raised_as == "warning":
                     all_registry_warnings.add(code)
                 if rust_flag is True:
-                    rust_registry_errors.add(code)
+                    rust_variant_to_code[gen.code_to_rust_variant(code)] = code
 
-    rust_codes: set[str] | None = None
+    effective_rust_gen = (
+        (DEFAULT_RUST_GEN if registry_path == DEFAULT_REGISTRY else None)
+        if rust_gen_path is _UNSET
+        else rust_gen_path
+    )
+    effective_py_gen = (
+        (DEFAULT_PYTHON_GEN if registry_path == DEFAULT_REGISTRY else None)
+        if python_gen_path is _UNSET
+        else python_gen_path
+    )
+    if effective_rust_gen is not None:
+        expected_rust = gen.render_rust_table(entries)
+        current_rust = (
+            effective_rust_gen.read_text(encoding="utf-8") if effective_rust_gen.is_file() else None
+        )
+        if current_rust != expected_rust:
+            errors.append(
+                f"Generated file {effective_rust_gen.name} is out of date with "
+                f"{registry_path.name}; run `just diagnostics-gen`"
+            )
+    if effective_py_gen is not None:
+        expected_python = gen.render_python_table(entries)
+        current_python = (
+            effective_py_gen.read_text(encoding="utf-8") if effective_py_gen.is_file() else None
+        )
+        if current_python != expected_python:
+            errors.append(
+                f"Generated file {effective_py_gen.name} is out of date with "
+                f"{registry_path.name}; run `just diagnostics-gen`"
+            )
+
     rust_raised_codes: set[str] | None = None
     schema_codes: set[str] | None = None
     py_raised_codes: set[str] | None = None
@@ -1270,116 +1282,27 @@ def validate_registry(
 
     if rust_path is not None:
         try:
-            variant_to_code, rust_cause_kinds, all_variants = extract_rust_error_info(rust_path)
-        except (OSError, ValueError) as exc:
+            errors.extend(check_rust_error_enum(rust_path, set(rust_variant_to_code)))
+        except OSError as exc:
             errors.append(str(exc))
-        else:
-            rust_codes = set(variant_to_code.values())
-            missing_in_registry = sorted(rust_codes - rust_registry_errors)
-            missing_in_rust = sorted(rust_registry_errors - rust_codes)
-            if missing_in_registry:
-                errors.append(
-                    "Rust ErrorCode variants missing from registry.toml: "
-                    + ", ".join(missing_in_registry)
-                )
-            if missing_in_rust:
-                errors.append(
-                    "Registry Rust error codes missing from crates/voyager-ogm/src/error.rs: "
-                    + ", ".join(missing_in_rust)
-                )
-            if all_variants is None:
-                if rust_path == DEFAULT_RUST_ERRORS:
-                    errors.append(f"Could not locate `ErrorCode::ALL` in {rust_path.name}")
-            else:
-                if len(all_variants) != len(set(all_variants)):
-                    errors.append(f"ErrorCode::ALL in {rust_path.name} contains duplicate variants")
-                all_set = set(all_variants)
-                as_str_set = set(variant_to_code)
-                missing_from_all = sorted(as_str_set - all_set)
-                extra_in_all = sorted(all_set - as_str_set)
-                if missing_from_all:
+        if effective_crates_dir is not None and effective_crates_dir.is_dir():
+            rust_raised_codes = extract_rust_raised_codes(
+                effective_crates_dir, rust_variant_to_code
+            )
+            for code in sorted(rust_raised_codes):
+                if code not in seen_codes:
+                    continue
+                if registry_raised_as.get(code) != "exception":
                     errors.append(
-                        f"ErrorCode variants in as_str() missing from ErrorCode::ALL in {rust_path.name}: "
-                        + ", ".join(missing_from_all)
+                        f"{code}: raised as a Rust error/exception, so registry.toml must declare "
+                        f"raised_as='exception' (got {registry_raised_as.get(code)!r})"
                     )
-                if extra_in_all:
-                    errors.append(
-                        f"ErrorCode::ALL variants missing from as_str() in {rust_path.name}: "
-                        + ", ".join(extra_in_all)
-                    )
-            if rust_cause_kinds is not None:
-                for code in sorted(rust_codes & set(registry_cause_kinds)):
-                    rust_ck = rust_cause_kinds.get(code)
-                    reg_ck = registry_cause_kinds.get(code)
-                    if rust_ck is None:
-                        errors.append(
-                            f"{code}: missing from ErrorCode::cause_kind() in {rust_path.name}"
-                        )
-                    elif rust_ck != reg_ck:
-                        errors.append(
-                            f"{code}: ErrorCode::cause_kind() returns {rust_ck!r}, "
-                            f"but registry.toml declares {reg_ck!r}"
-                        )
-            if effective_crates_dir is not None and effective_crates_dir.is_dir():
-                rust_raised_codes = extract_rust_raised_codes(effective_crates_dir, variant_to_code)
-                for code in sorted(rust_raised_codes):
-                    if code not in seen_codes:
-                        continue
-                    if registry_raised_as.get(code) != "exception":
-                        errors.append(
-                            f"{code}: raised as a Rust error/exception, so registry.toml must declare "
-                            f"raised_as='exception' (got {registry_raised_as.get(code)!r})"
-                        )
 
     if python_path is not None:
         try:
-            py_errors, py_warnings, py_conformance = extract_python_diagnostic_codes(python_path)
-        except (OSError, ValueError, SyntaxError) as exc:
+            errors.extend(check_python_errors_imports(python_path))
+        except (OSError, SyntaxError) as exc:
             errors.append(str(exc))
-        else:
-            missing_py_errors = sorted(all_registry_errors - py_errors)
-            extra_py_errors = sorted(py_errors - all_registry_errors)
-            if missing_py_errors:
-                errors.append(
-                    "Registry error codes missing from Python ERROR_CODES: "
-                    + ", ".join(missing_py_errors)
-                )
-            if extra_py_errors:
-                errors.append(
-                    "Python ERROR_CODES entries not registered in registry.toml: "
-                    + ", ".join(extra_py_errors)
-                )
-
-            missing_py_warnings = sorted(all_registry_warnings - py_warnings)
-            extra_py_warnings = sorted(py_warnings - all_registry_warnings)
-            if missing_py_warnings:
-                errors.append(
-                    "Registry warning codes missing from Python WARNING_CODES: "
-                    + ", ".join(missing_py_warnings)
-                )
-            if extra_py_warnings:
-                errors.append(
-                    "Python WARNING_CODES entries not registered in registry.toml: "
-                    + ", ".join(extra_py_warnings)
-                )
-
-            if py_conformance is None and all_registry_conformance:
-                errors.append(
-                    "Registry defines report-only codes, but Python CONFORMANCE_CODES is missing"
-                )
-            elif py_conformance is not None:
-                missing_py_conf = sorted(all_registry_conformance - py_conformance)
-                extra_py_conf = sorted(py_conformance - all_registry_conformance)
-                if missing_py_conf:
-                    errors.append(
-                        "Registry report codes missing from Python CONFORMANCE_CODES: "
-                        + ", ".join(missing_py_conf)
-                    )
-                if extra_py_conf:
-                    errors.append(
-                        "Python CONFORMANCE_CODES entries not marked raised_as='report' in registry.toml: "
-                        + ", ".join(extra_py_conf)
-                    )
 
     if schema_path is not None:
         try:
@@ -1498,29 +1421,8 @@ def validate_registry(
                     f"({expected_dialect_list!r})"
                 )
 
-    if pyo3_path is not None and pyo3_path.is_file():
-        pyo3_causes = extract_pyo3_python_cause_kinds(pyo3_path)
-        for code, pyo3_ck in sorted(pyo3_causes.items()):
-            reg_ck = registry_cause_kinds.get(code)
-            if reg_ck is None:
-                errors.append(
-                    f"{code}: listed in PYTHON_ONLY_CAUSE_KINDS in {pyo3_path.name} but missing from registry.toml"
-                )
-            elif pyo3_ck != reg_ck:
-                errors.append(
-                    f"{code}: PYTHON_ONLY_CAUSE_KINDS has {pyo3_ck!r}, but registry.toml declares {reg_ck!r}"
-                )
-            elif rust_codes is not None and code in rust_codes:
-                errors.append(
-                    f"{code}: defined in Rust ErrorCode and should not be duplicated in PYTHON_ONLY_CAUSE_KINDS"
-                )
-        if rust_codes is not None:
-            missing_non_rust_causes = sorted((seen_codes - rust_codes) - set(pyo3_causes))
-            if missing_non_rust_causes:
-                errors.append(
-                    "Non-ErrorCode diagnostics missing from PYTHON_ONLY_CAUSE_KINDS in "
-                    f"{pyo3_path.name}: " + ", ".join(missing_non_rust_causes)
-                )
+    if pyo3_path is not None and pyo3_path.exists():
+        errors.extend(extract_pyo3_adhoc_error_sites(pyo3_path))
 
     return errors
 
@@ -1529,11 +1431,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate Voyager diagnostics registry.")
     parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
     parser.add_argument("--rust", type=Path, default=DEFAULT_RUST_ERRORS)
+    parser.add_argument("--rust-gen", type=Path, default=DEFAULT_RUST_GEN)
     parser.add_argument("--python", type=Path, default=DEFAULT_PYTHON_ERRORS)
+    parser.add_argument("--python-gen", type=Path, default=DEFAULT_PYTHON_GEN)
     parser.add_argument("--schema", type=Path, default=DEFAULT_RUST_SCHEMA)
     parser.add_argument("--python-pkg", type=Path, default=DEFAULT_PYTHON_PKG)
     parser.add_argument("--emitters", type=Path, default=DEFAULT_RUST_EMITTERS)
-    parser.add_argument("--pyo3", type=Path, default=DEFAULT_PYO3_LIB)
+    parser.add_argument("--pyo3", type=Path, default=DEFAULT_PYO3_SRC)
     args = parser.parse_args(argv)
 
     errors = validate_registry(
@@ -1544,6 +1448,8 @@ def main(argv: list[str] | None = None) -> int:
         python_pkg_dir=args.python_pkg,
         emitters_path=args.emitters,
         pyo3_path=args.pyo3,
+        rust_gen_path=args.rust_gen,
+        python_gen_path=args.python_gen,
     )
     if errors:
         for err in errors:
