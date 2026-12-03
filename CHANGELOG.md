@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0-rc.1] - 2026-12-03
+
+Release candidate for 0.5.0. It brings a typed model API and fixes the bugs found in a full audit of the native drivers, the Python runtime and the bridges.
+
+Upgrading from 0.5.0-alpha.3: annotate model fields with `Mapped[T]` (`age: Mapped[int] = Field(default=0)`), and create query aliases with `Person.alias("p")` instead of `Person("p")`, which still works through 0.5.x but warns. `Person()` with no arguments is now an entity, not a query variable. Sub-microsecond datetime strings and bridge Arrow/Polars column types also changed; see **Changed** below.
+
 ### Added
 - **Static type-check guarantee for the model API (#509)**: added user-style positive and negative modules under `packages/python/tests/typecheck/` plus a checker wired into `just typecheck` (and therefore CI) that runs both `mypy` and `ty`, requires zero errors on the documented API, and requires every line marked `# expect-error` to produce a real error. Added a stub-parity test that compares `_voyager_rs.pyi` with the compiled extension, and an `__all__` / sync-async naming parity test.
 
@@ -662,7 +668,9 @@ Breaking changes in the 0.4 line are marked **Breaking** in the sections below (
 
 
 
-[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.3...HEAD
+
+[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-rc.1...HEAD
+[0.5.0-rc.1]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.3...v0.5.0-rc.1
 [0.5.0-alpha.3]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.2...v0.5.0-alpha.3
 [0.5.0-alpha.2]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.1...v0.5.0-alpha.2
 [0.5.0-alpha.1]: https://github.com/tanishq-kumar/voyager/compare/v0.4.3...v0.5.0-alpha.1
