@@ -418,29 +418,43 @@ impl RedisConnection {
         timeout: Option<Duration>,
         cancel: Option<&CancelHandle>,
     ) -> Result<FalkorCompactResult> {
+        self.execute_compact_with_options("GRAPH.QUERY", graph, query, params, timeout, cancel)
+            .await
+    }
+
+    async fn graph_ro_query_compact_with_options(
+        &mut self,
+        graph: &str,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        timeout: Option<Duration>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<FalkorCompactResult> {
+        self.execute_compact_with_options("GRAPH.RO_QUERY", graph, query, params, timeout, cancel)
+            .await
+    }
+
+    async fn execute_compact_with_options(
+        &mut self,
+        command: &str,
+        graph: &str,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        timeout: Option<Duration>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<FalkorCompactResult> {
         let formatted = format_cypher_with_params(query, params)?;
         let resp = if let Some(ms) = timeout.and_then(ExecuteOptions::duration_to_ms_ceil) {
             let ms_str = ms.to_string();
             self.execute_raw_with_options(
-                &[
-                    "GRAPH.QUERY",
-                    graph,
-                    &formatted,
-                    "--compact",
-                    "TIMEOUT",
-                    &ms_str,
-                ],
+                &[command, graph, &formatted, "--compact", "TIMEOUT", &ms_str],
                 Self::client_grace_timeout(timeout),
                 cancel,
             )
             .await?
         } else {
-            self.execute_raw_with_options(
-                &["GRAPH.QUERY", graph, &formatted, "--compact"],
-                None,
-                cancel,
-            )
-            .await?
+            self.execute_raw_with_options(&[command, graph, &formatted, "--compact"], None, cancel)
+                .await?
         };
         FalkorCompactResult::parse(resp)
     }
@@ -568,7 +582,362 @@ pub(crate) fn falkordb_transaction_error() -> NetError {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstraintAction {
+    Create,
+    Drop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FalkorConstraintCommand<'a> {
+    action: ConstraintAction,
+    graph: &'a str,
+    kind: String,
+    entity_type: String,
+    label: &'a str,
+    properties: Vec<&'a str>,
+}
+
+fn parse_falkordb_constraint_command(query: &str) -> Result<Option<FalkorConstraintCommand<'_>>> {
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    let Some(first) = tokens.first() else {
+        return Ok(None);
+    };
+    if !first.eq_ignore_ascii_case("GRAPH.CONSTRAINT") {
+        return Ok(None);
+    }
+    let Some(action_tok) = tokens.get(1) else {
+        return Err(NetError::SchemaError(format!(
+            "Invalid FalkorDB GRAPH.CONSTRAINT command: {query}"
+        )));
+    };
+    let action = if action_tok.eq_ignore_ascii_case("CREATE") {
+        ConstraintAction::Create
+    } else if action_tok.eq_ignore_ascii_case("DROP") {
+        ConstraintAction::Drop
+    } else {
+        return Err(NetError::SchemaError(format!(
+            "Invalid FalkorDB GRAPH.CONSTRAINT subcommand '{action_tok}': expected CREATE or DROP"
+        )));
+    };
+    let (
+        Some(&graph),
+        Some(&kind_tok),
+        Some(&entity_tok),
+        Some(&label),
+        Some(&props_kw),
+        Some(&count_tok),
+    ) = (
+        tokens.get(2),
+        tokens.get(3),
+        tokens.get(4),
+        tokens.get(5),
+        tokens.get(6),
+        tokens.get(7),
+    )
+    else {
+        return Err(NetError::SchemaError(format!(
+            "Invalid FalkorDB GRAPH.CONSTRAINT command syntax: {query}"
+        )));
+    };
+    let kind = kind_tok.to_ascii_uppercase();
+    if kind != "UNIQUE" && kind != "MANDATORY" {
+        return Err(NetError::SchemaError(format!(
+            "Invalid FalkorDB constraint kind '{kind_tok}': expected UNIQUE or MANDATORY"
+        )));
+    }
+    let entity_type = entity_tok.to_ascii_uppercase();
+    if entity_type != "NODE" && entity_type != "RELATIONSHIP" {
+        return Err(NetError::SchemaError(format!(
+            "Invalid FalkorDB constraint entity type '{entity_tok}': expected NODE or RELATIONSHIP"
+        )));
+    }
+    if !props_kw.eq_ignore_ascii_case("PROPERTIES") {
+        return Err(NetError::SchemaError(format!(
+            "Invalid FalkorDB GRAPH.CONSTRAINT command (expected PROPERTIES): {query}"
+        )));
+    }
+    let Ok(prop_count) = count_tok.parse::<usize>() else {
+        return Err(NetError::SchemaError(format!(
+            "Invalid FalkorDB constraint property count '{count_tok}': {query}"
+        )));
+    };
+    let props = tokens.get(8..).unwrap_or_default();
+    if prop_count == 0 || props.len() != prop_count {
+        return Err(NetError::SchemaError(format!(
+            "FalkorDB constraint expected {prop_count} properties, got {}: {query}",
+            props.len()
+        )));
+    }
+    Ok(Some(FalkorConstraintCommand {
+        action,
+        graph,
+        kind,
+        entity_type,
+        label,
+        properties: props.to_vec(),
+    }))
+}
+
+fn constraint_entity_desc(entity_type: &str) -> &'static str {
+    if entity_type == "RELATIONSHIP" {
+        "relationship type"
+    } else {
+        "node label"
+    }
+}
+
+fn extract_resp_error(resp: RespValue) -> std::result::Result<String, RespValue> {
+    match resp {
+        RespValue::Error(err) => Err(RespValue::Error(err)),
+        RespValue::BlobError(bytes) => Err(RespValue::Error(
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )),
+        other => Ok(match other {
+            RespValue::SimpleString(s) => s,
+            RespValue::BulkString(Some(b)) => String::from_utf8_lossy(&b).into_owned(),
+            _ => String::new(),
+        }),
+    }
+}
+
+fn compact_string(cell: &RespValue, schema: &FalkorGraphSchema) -> Option<String> {
+    match crate::redis::graph::decode_compact_cell(cell, schema).ok()? {
+        crate::bolt::BoltValue::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn compact_property_list(cell: &RespValue, schema: &FalkorGraphSchema) -> Option<Vec<String>> {
+    match crate::redis::graph::decode_compact_cell(cell, schema).ok()? {
+        crate::bolt::BoltValue::List(items) => items
+            .into_iter()
+            .map(|v| match v {
+                crate::bolt::BoltValue::String(s) => Some(s),
+                _ => None,
+            })
+            .collect(),
+        crate::bolt::BoltValue::String(s) => Some(vec![s]),
+        _ => None,
+    }
+}
+
+fn find_constraint_status(
+    res: &FalkorCompactResult,
+    kind: &str,
+    entity_type: &str,
+    label: &str,
+    properties: &[&str],
+) -> Option<String> {
+    let empty_schema = FalkorGraphSchema::default();
+    let col_idx = |name: &str, default: usize| -> usize {
+        res.columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+            .unwrap_or(default)
+    };
+    let type_i = col_idx("type", 0);
+    let label_i = col_idx("label", 1);
+    let props_i = col_idx("properties", 2);
+    let entity_i = col_idx("entitytype", 3);
+    let status_i = col_idx("status", 4);
+
+    for row in &res.rows {
+        let Some(row_type) = row
+            .get(type_i)
+            .and_then(|c| compact_string(c, &empty_schema))
+        else {
+            continue;
+        };
+        let Some(row_label) = row
+            .get(label_i)
+            .and_then(|c| compact_string(c, &empty_schema))
+        else {
+            continue;
+        };
+        let Some(row_props) = row
+            .get(props_i)
+            .and_then(|c| compact_property_list(c, &empty_schema))
+        else {
+            continue;
+        };
+        let Some(row_entity) = row
+            .get(entity_i)
+            .and_then(|c| compact_string(c, &empty_schema))
+        else {
+            continue;
+        };
+        let Some(row_status) = row
+            .get(status_i)
+            .and_then(|c| compact_string(c, &empty_schema))
+        else {
+            continue;
+        };
+        if row_type.eq_ignore_ascii_case(kind)
+            && row_entity.eq_ignore_ascii_case(entity_type)
+            && row_label == label
+            && row_props.len() == properties.len()
+            && row_props.iter().zip(properties.iter()).all(|(a, b)| a == b)
+        {
+            return Some(row_status);
+        }
+    }
+    None
+}
+
+fn empty_query_result_with_warnings(warnings: Vec<DriverWarning>) -> QueryResult {
+    let mut empty = QueryResult::empty(QuerySummary::default());
+    if !warnings.is_empty() {
+        empty.warnings.extend(warnings);
+    }
+    empty
+}
+
 impl RedisConnection {
+    async fn execute_falkordb_constraint(
+        &mut self,
+        cmd: FalkorConstraintCommand<'_>,
+        options: &ExecuteOptions,
+        warnings: Vec<DriverWarning>,
+    ) -> Result<QueryResult> {
+        let target_graph = options.database.as_deref().unwrap_or(cmd.graph);
+        let effective_timeout = options
+            .timeout
+            .or(self.query_timeout)
+            .unwrap_or(Duration::from_secs(30));
+        let cancel = options.cancel.as_ref();
+        let count_str = cmd.properties.len().to_string();
+        let action_str = match cmd.action {
+            ConstraintAction::Create => "CREATE",
+            ConstraintAction::Drop => "DROP",
+        };
+        let mut args: Vec<&str> = Vec::with_capacity(8 + cmd.properties.len());
+        args.push("GRAPH.CONSTRAINT");
+        args.push(action_str);
+        args.push(target_graph);
+        args.push(&cmd.kind);
+        args.push(&cmd.entity_type);
+        args.push(cmd.label);
+        args.push("PROPERTIES");
+        args.push(&count_str);
+        args.extend(cmd.properties.iter().copied());
+
+        let props_joined = cmd.properties.join(", ");
+        let entity_desc = constraint_entity_desc(&cmd.entity_type);
+        let resp = self
+            .execute_raw_with_options(&args, Some(effective_timeout), cancel)
+            .await?;
+
+        let mut already_existed = false;
+        match extract_resp_error(resp) {
+            Ok(_) => {}
+            Err(RespValue::Error(err)) => {
+                let lower = err.to_ascii_lowercase();
+                match cmd.action {
+                    ConstraintAction::Drop
+                        if lower.contains("no such constraint")
+                            || lower.contains("does not exist") =>
+                    {
+                        return Ok(empty_query_result_with_warnings(warnings));
+                    }
+                    ConstraintAction::Create if lower.contains("constraint already exists") => {
+                        already_existed = true;
+                    }
+                    _ => {
+                        return Err(NetError::SchemaError(format!(
+                            "FalkorDB {} constraint {} failed on {} '{}' (properties: {}) in graph '{}': {}",
+                            cmd.kind,
+                            action_str,
+                            entity_desc,
+                            cmd.label,
+                            props_joined,
+                            target_graph,
+                            err
+                        )));
+                    }
+                }
+            }
+            Err(_) => unreachable!("extract_resp_error only wraps Error"),
+        }
+
+        if cmd.action == ConstraintAction::Drop {
+            return Ok(empty_query_result_with_warnings(warnings));
+        }
+
+        let deadline = tokio::time::Instant::now() + effective_timeout;
+        let poll_interval = Duration::from_millis(25);
+        loop {
+            if cancel.is_some_and(CancelHandle::is_cancelled) {
+                return Err(NetError::Cancelled(
+                    "FalkorDB constraint creation wait cancelled".to_string(),
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ro_timeout = if remaining.is_zero() {
+                Duration::from_millis(1)
+            } else {
+                remaining
+            };
+            let res = self
+                .graph_ro_query_compact_with_options(
+                    target_graph,
+                    "CALL db.constraints() YIELD type, label, properties, entitytype, status",
+                    &HashMap::new(),
+                    Some(ro_timeout),
+                    cancel,
+                )
+                .await?;
+            if let Some(status) = find_constraint_status(
+                &res,
+                &cmd.kind,
+                &cmd.entity_type,
+                cmd.label,
+                &cmd.properties,
+            ) {
+                match status.to_ascii_uppercase().as_str() {
+                    "OPERATIONAL" => {
+                        return Ok(empty_query_result_with_warnings(warnings));
+                    }
+                    "FAILED" => {
+                        return Err(NetError::SchemaError(format!(
+                            "FalkorDB {} constraint on {} '{}' (properties: {}) failed on graph '{}' (status: FAILED; existing data may violate the constraint)",
+                            cmd.kind, entity_desc, cmd.label, props_joined, target_graph
+                        )));
+                    }
+                    _ => {}
+                }
+            } else if already_existed {
+                return Ok(empty_query_result_with_warnings(warnings));
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(NetError::Timeout(format!(
+                    "Timed out after {:?} waiting for FalkorDB {} constraint on {} '{}' (properties: {}) on graph '{}' to become OPERATIONAL",
+                    effective_timeout, cmd.kind, entity_desc, cmd.label, props_joined, target_graph
+                )));
+            }
+
+            let sleep_dur = poll_interval.min(deadline.saturating_duration_since(now));
+            if !sleep_dur.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        match cancel {
+                            Some(c) => c.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        return Err(NetError::Cancelled(
+                            "FalkorDB constraint creation wait cancelled".to_string(),
+                        ));
+                    }
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+            }
+        }
+    }
+
     fn validate_execute_options(&self, options: &ExecuteOptions) -> Result<Vec<DriverWarning>> {
         options.validate()?;
         if options
@@ -619,6 +988,11 @@ impl RedisConnection {
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
         let warnings = self.validate_execute_options(options)?;
+        if let Some(cmd) = parse_falkordb_constraint_command(query)? {
+            return self
+                .execute_falkordb_constraint(cmd, options, warnings)
+                .await;
+        }
         let graph = options
             .database
             .as_deref()

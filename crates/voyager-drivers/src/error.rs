@@ -44,6 +44,10 @@ pub enum NetError {
     #[error("Transaction error: {0}")]
     TransactionError(String),
 
+    /// Schema, DDL, or constraint operation failed on the target engine.
+    #[error("Schema error: {0}")]
+    SchemaError(String),
+
     /// Query or command execution error returned by the database engine.
     #[error("Execution error: {0}")]
     ExecutionError(String),
@@ -90,6 +94,7 @@ impl NetError {
             Self::Closed(_) => voyager_ogm::ErrorCode::Closed,
             Self::InvalidUri(_) => voyager_ogm::ErrorCode::InvalidUri,
             Self::TransactionError(_) => voyager_ogm::ErrorCode::TransactionError,
+            Self::SchemaError(_) => voyager_ogm::ErrorCode::SchemaError,
             Self::ExecutionError(msg) => {
                 if let Some(sp) = crate::circuit::find_semantic_pattern(msg) {
                     sp.code

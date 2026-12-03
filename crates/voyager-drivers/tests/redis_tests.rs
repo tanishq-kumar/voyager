@@ -1141,3 +1141,250 @@ fn test_falkordb_result_mode_rows_and_arrow_equivalence() {
         leg.to_record_batch().unwrap().unwrap()
     );
 }
+
+fn db_constraints_reply(rows: Vec<(&str, &str, Vec<&str>, &str, &str)>) -> RespValue {
+    let col = |name: &str| {
+        RespValue::Array(Some(vec![
+            RespValue::Integer(1),
+            RespValue::BulkString(Some(name.as_bytes().to_vec())),
+        ]))
+    };
+    let str_cell = |val: &str| {
+        RespValue::Array(Some(vec![
+            RespValue::Integer(2),
+            RespValue::BulkString(Some(val.as_bytes().to_vec())),
+        ]))
+    };
+    let header = RespValue::Array(Some(vec![
+        col("type"),
+        col("label"),
+        col("properties"),
+        col("entitytype"),
+        col("status"),
+    ]));
+    let row_vals = rows
+        .into_iter()
+        .map(|(kind, label, props, entity, status)| {
+            RespValue::Array(Some(vec![
+                str_cell(kind),
+                str_cell(label),
+                RespValue::Array(Some(vec![
+                    RespValue::Integer(6),
+                    RespValue::Array(Some(props.into_iter().map(str_cell).collect())),
+                ])),
+                str_cell(entity),
+                str_cell(status),
+            ]))
+        })
+        .collect();
+    RespValue::Array(Some(vec![
+        header,
+        RespValue::Array(Some(row_vals)),
+        RespValue::Array(Some(vec![RespValue::BulkString(Some(
+            b"Query internal execution time: 0.1 milliseconds".to_vec(),
+        ))])),
+    ]))
+}
+
+async fn spawn_mock_resp_server(
+    handler: impl Fn(Vec<String>, usize) -> RespValue + Send + Sync + 'static,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    use bytes::BytesMut;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use voyager_drivers::redis::read_resp_value;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = BytesMut::with_capacity(4096);
+        let mut cmd_idx = 0usize;
+        loop {
+            let cmd = match read_resp_value(&mut socket, &mut buf).await {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let args: Vec<String> = cmd
+                .as_array()
+                .map(|arr| arr.iter().map(RespValue::to_string_lossy).collect())
+                .unwrap_or_default();
+            if args.first().is_some_and(|s| s.eq_ignore_ascii_case("QUIT")) {
+                let mut out = BytesMut::new();
+                RespValue::SimpleString("OK".to_string()).encode(&mut out);
+                let _ = socket.write_all(&out).await;
+                break;
+            }
+            let reply = if args
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case("HELLO"))
+            {
+                RespValue::Error("ERR unknown command 'HELLO'".to_string())
+            } else {
+                let r = handler(args, cmd_idx);
+                cmd_idx += 1;
+                r
+            };
+            let mut out = BytesMut::new();
+            reply.encode(&mut out);
+            if socket.write_all(&out).await.is_err() {
+                break;
+            }
+            // Drain check if socket closed
+            if buf.capacity() == 0 {
+                let _ = socket.read_buf(&mut buf).await;
+            }
+        }
+    });
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn test_redis_graph_constraint_async_poll_operational_and_idempotent() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use voyager_drivers::engine::AsyncConnection;
+    use voyager_drivers::redis::RedisConnection;
+    use voyager_drivers::uri::ParsedUri;
+
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let poll_calls_srv = Arc::clone(&poll_calls);
+
+    let (addr, server) = spawn_mock_resp_server(move |args, _| {
+        let head = args.first().map(String::as_str).unwrap_or("");
+        if head.eq_ignore_ascii_case("GRAPH.CONSTRAINT") {
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            if sub.eq_ignore_ascii_case("CREATE") {
+                if poll_calls_srv.load(Ordering::SeqCst) > 0 {
+                    return RespValue::Error("Constraint already exists".to_string());
+                }
+                return RespValue::SimpleString("PENDING".to_string());
+            }
+            if sub.eq_ignore_ascii_case("DROP") {
+                return RespValue::Error(
+                    "Unable to drop constraint, no such constraint.".to_string(),
+                );
+            }
+        }
+        if head.eq_ignore_ascii_case("GRAPH.RO_QUERY") {
+            let n = poll_calls_srv.fetch_add(1, Ordering::SeqCst);
+            let status = if n == 0 { "PENDING" } else { "OPERATIONAL" };
+            return db_constraints_reply(vec![("UNIQUE", "ZzUser", vec!["email"], "NODE", status)]);
+        }
+        RespValue::SimpleString("OK".to_string())
+    })
+    .await;
+
+    let uri = ParsedUri::parse(&format!("falkordb://{addr}/zz_g")).unwrap();
+    let mut conn = RedisConnection::connect(&uri).await.unwrap();
+
+    // 1. First CREATE polls PENDING -> OPERATIONAL.
+    conn.execute(
+        "GRAPH.CONSTRAINT CREATE zz_g UNIQUE NODE ZzUser PROPERTIES 1 email",
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(poll_calls.load(Ordering::SeqCst), 2);
+
+    // 2. Re-running CREATE absorbs "Constraint already exists" after verifying OPERATIONAL.
+    conn.execute(
+        "GRAPH.CONSTRAINT CREATE zz_g UNIQUE NODE ZzUser PROPERTIES 1 email",
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
+
+    // 3. DROP absorbs "no such constraint".
+    conn.execute(
+        "GRAPH.CONSTRAINT DROP zz_g UNIQUE NODE ZzUser PROPERTIES 1 email",
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
+
+    let _ = conn.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_redis_graph_constraint_failed_and_timeout_errors() {
+    use std::time::Duration;
+    use voyager_drivers::engine::{AsyncConnection, ExecuteOptions, ResultMode};
+    use voyager_drivers::redis::RedisConnection;
+    use voyager_drivers::uri::ParsedUri;
+    use voyager_drivers::{NetError, classify_net_error};
+
+    let (addr, server) = spawn_mock_resp_server(move |args, _| {
+        let head = args.first().map(String::as_str).unwrap_or("");
+        if head.eq_ignore_ascii_case("GRAPH.CONSTRAINT") {
+            return RespValue::SimpleString("PENDING".to_string());
+        }
+        if head.eq_ignore_ascii_case("GRAPH.RO_QUERY") {
+            return db_constraints_reply(vec![
+                ("UNIQUE", "ZzFailNode", vec!["email"], "NODE", "FAILED"),
+                ("MANDATORY", "ZzSlowNode", vec!["title"], "NODE", "PENDING"),
+            ]);
+        }
+        RespValue::SimpleString("OK".to_string())
+    })
+    .await;
+
+    let uri = ParsedUri::parse(&format!("falkordb://{addr}/zz_g")).unwrap();
+    let mut conn = RedisConnection::connect(&uri).await.unwrap();
+
+    // 1. FAILED constraint raises NetError::SchemaError naming label and properties.
+    let err = conn
+        .execute(
+            "GRAPH.CONSTRAINT CREATE zz_g UNIQUE NODE ZzFailNode PROPERTIES 1 email",
+            &HashMap::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, NetError::SchemaError(_)), "got {err:?}");
+    assert_eq!(err.code(), voyager_ogm::ErrorCode::SchemaError);
+    assert!(classify_net_error(&err).is_semantic());
+    let msg = err.to_string();
+    assert!(msg.contains("ZzFailNode"), "{msg}");
+    assert!(msg.contains("email"), "{msg}");
+
+    // 2. Bounded timeout when constraint never reaches OPERATIONAL.
+    let opts = ExecuteOptions::new().with_timeout(Duration::from_millis(60));
+    let timeout_err = conn
+        .execute_with_options(
+            "GRAPH.CONSTRAINT CREATE zz_g MANDATORY NODE ZzSlowNode PROPERTIES 1 title",
+            &HashMap::new(),
+            ResultMode::Rows,
+            &opts,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(timeout_err, NetError::Timeout(_)),
+        "got {timeout_err:?}"
+    );
+    assert!(timeout_err.to_string().contains("ZzSlowNode"));
+    assert!(timeout_err.to_string().contains("title"));
+
+    let _ = conn.close().await;
+    server.abort();
+}
+
+#[test]
+fn test_falkordb_constraint_semantic_error_patterns() {
+    use voyager_drivers::{NetError, classify_net_error};
+
+    for msg in [
+        "FalkorDB query error: unique constraint violation on node of type ZzPerson",
+        "FalkorDB query error: mandatory constraint violation: node with label ZzPerson missing property name",
+        "Constraint already exists",
+        "Unable to drop constraint, no such constraint.",
+        "missing supporting exact-match index",
+    ] {
+        let err = NetError::ExecutionError(msg.to_string());
+        assert!(
+            classify_net_error(&err).is_semantic(),
+            "expected semantic classification for: {msg}"
+        );
+    }
+}
