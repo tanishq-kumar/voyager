@@ -1,10 +1,12 @@
-"""Model schema export, live schema introspection and per-model JSON Schema.
+"""Model schema export, live schema introspection, schema diffing and per-model JSON Schema.
 
 ``export_schema`` describes declared ``Node`` and ``Relationship`` models as a
-JSON-serialisable dict built from the same native registry entries that drive
-DDL generation. ``introspect_schema`` reads the same structure from a live
-database. ``model_json_schema`` (exposed as ``Model.to_json_schema()``) emits a
-JSON Schema draft 2020-12 document for the properties of one model.
+Schema Spec v1 JSON-serialisable dict built in Rust via ``SchemaDocument`` from
+the same native registry entries that drive DDL generation. ``introspect_schema``
+reads the same structure from a live database. ``diff_schemas`` computes a
+capability-aware ``SchemaDiff`` between declared and observed documents.
+``model_json_schema`` (exposed as ``Model.to_json_schema()``) emits a JSON
+Schema draft 2020-12 document for the properties of one model.
 """
 
 from __future__ import annotations
@@ -114,44 +116,7 @@ def _check_model(model: Any) -> None:
         )
 
 
-def _registry_entry(model: type[Any]) -> dict[str, Any]:
-    """Registers ``model`` into a private native registry and returns its entry.
-
-    Reusing the native registry keeps types, flags and labels identical to the
-    ``NativeSchemaRegistry`` snapshot and generated DDL, without touching the
-    shared global registry.
-    """
-    from voyager_ogm._voyager_rs import NativeSchemaRegistry
-
-    registry = NativeSchemaRegistry()
-    model.register_schema(registry=registry)
-    if issubclass(model, Relationship):
-        return registry.relationship_schemas()[0]
-    return registry.node_schemas()[0]
-
-
-def _export_property(attr: str, field: Mapped[Any], entry: Mapping[str, Any]) -> dict[str, Any]:
-    prop: dict[str, Any] = {
-        "name": entry["name"],
-        "attribute": attr,
-        "type": entry["type"],
-        "nullable": entry["nullable"],
-        "primary_key": entry["primary_key"],
-        "unique": entry["unique"],
-        "indexed": entry["indexed"],
-        "index_type": entry["index_type"],
-        "description": entry["description"],
-        "has_default": field.has_default,
-    }
-    default = _static_default(field)
-    if default is not _NO_JSON:
-        prop["default"] = default
-    if "dimensions" in entry:
-        prop["vector"] = {
-            "dimensions": entry["dimensions"],
-            "similarity": entry["similarity"],
-            "index_name": entry["index_name"],
-        }
+def _field_constraints(field: Mapped[Any]) -> dict[str, Any]:
     constraints: dict[str, Any] = {}
     for key in _CONSTRAINT_ATTRS:
         value = getattr(field, key, None)
@@ -162,45 +127,41 @@ def _export_property(attr: str, field: Mapped[Any], entry: Mapping[str, Any]) ->
         elif key == "choices":
             value = [_to_json_value(v) for v in value]
         constraints[key] = value
-    prop["constraints"] = constraints
-    return prop
+    return constraints
 
 
-def _export_properties(model: type[Any], entry: Mapping[str, Any]) -> dict[str, Any]:
-    registry_fields: Mapping[str, Any] = entry.get("fields", {})
+def _model_extras(model: type[Any]) -> dict[str, Any]:
     props: dict[str, Any] = {}
     for attr, field in getattr(model, "_schema_fields", {}).items():
-        reg = registry_fields.get(field.name or attr)
-        if reg is None:
-            continue
-        props[reg["name"]] = _export_property(attr, field, reg)
-    return props
+        db_name = field.name or attr
+        prop_extra: dict[str, Any] = {
+            "attribute": attr,
+            "has_default": field.has_default,
+            "constraints": _field_constraints(field),
+        }
+        default = _static_default(field)
+        if default is not _NO_JSON:
+            prop_extra["default"] = default
+        props[db_name] = prop_extra
+    return {
+        "model": _model_identity(model),
+        "properties": props,
+    }
 
 
 def export_schema(models: Iterable[type[Node] | type[Relationship]]) -> dict[str, Any]:
-    """Describes declared models as a JSON-serialisable graph schema dict.
+    """Describes declared models as a Schema Spec v1 JSON-serialisable dict.
 
-    Node and relationship entries are built from the native schema registry
-    entries that also drive DDL generation, so property ``type`` names (for
-    example ``STRING``, ``INTEGER``, ``LIST``) and the ``nullable``, ``unique``,
-    ``indexed``, ``index_type`` and ``primary_key`` flags match the registry
-    snapshot. Properties are keyed by database property name; ``attribute``
-    gives the Python attribute name. ``default`` is present only for a plain
-    default that is JSON-representable (``has_default`` also covers
-    ``default_factory``, which is never called). ``constraints`` holds the
-    declared ``Field`` value constraints under their ``Field`` keyword names.
+    Built through the Rust ``SchemaDocument`` type via PyO3 from the same
+    native schema registry entries that drive DDL generation.
 
     Args:
         models: Node and Relationship model classes, in the order to report them.
 
     Returns:
-        ``{"nodes": [...], "relationships": [...]}``. Each node has ``name``,
-        ``model`` (module-qualified identity), ``labels``, ``description``,
-        ``primary_key``, ``properties`` and ``relationship_attributes`` (the
-        declarative navigation attributes, or an empty list); each relationship
-        has ``name``, ``model``, ``type``, ``source_labels``,
-        ``target_labels`` (empty when the model declares no endpoints),
-        ``directed``, ``description`` and ``properties``.
+        A Schema Spec v1 ``SchemaDocument`` dict with ``schema_version``,
+        ``source``, ``confidence``, ``nodes``, ``relationships``,
+        ``constraints`` and ``indexes``.
 
     Raises:
         TypeError: If ``models`` is a single class or contains anything other
@@ -213,37 +174,53 @@ def export_schema(models: Iterable[type[Node] | type[Relationship]]) -> dict[str
     """
     if isinstance(models, type):
         raise TypeError("export_schema expects an iterable of model classes, e.g. [Person]")
-    nodes: list[dict[str, Any]] = []
-    rels: list[dict[str, Any]] = []
+    from voyager_ogm._voyager_rs import NativeSchemaRegistry
+
+    registry = NativeSchemaRegistry()
+    extras: dict[str, Any] = {}
     for model in models:
         _check_model(model)
-        entry = _registry_entry(model)
-        if issubclass(model, Relationship):
-            rels.append(
-                {
-                    "name": entry["name"],
-                    "model": _model_identity(model),
-                    "type": entry["type_name"],
-                    "source_labels": list(entry["source_labels"]),
-                    "target_labels": list(entry["target_labels"]),
-                    "directed": entry["directed"],
-                    "description": entry["description"],
-                    "properties": _export_properties(model, entry),
-                }
-            )
-        else:
-            nodes.append(
-                {
-                    "name": entry["name"],
-                    "model": _model_identity(model),
-                    "labels": list(entry["labels"]),
-                    "description": entry["description"],
-                    "primary_key": entry["primary_key"],
-                    "properties": _export_properties(model, entry),
-                    "relationship_attributes": list(entry.get("relationship_declarations", [])),
-                }
-            )
-    return {"nodes": nodes, "relationships": rels}
+        model.register_schema(registry=registry)
+        extras[_model_identity(model)] = _model_extras(model)
+    result: dict[str, Any] = json.loads(registry.to_schema_document_json(json.dumps(extras)))
+    return result
+
+
+def diff_schemas(
+    declared: Mapping[str, Any],
+    observed: Mapping[str, Any],
+    *,
+    engine: str,
+    edition: str | None = None,
+) -> dict[str, Any]:
+    """Computes a capability-aware ``SchemaDiff`` between two Schema Spec v1 documents.
+
+    Constraints and indexes are matched semantically (never by generated name),
+    changes are classified as ``additive``, ``destructive``,
+    ``unsupported_by_engine``, or ``unverifiable``, and facts with
+    ``confidence == "sampled"`` never produce destructive changes.
+
+    Args:
+        declared: Declared Schema Spec v1 document (e.g. from ``export_schema``).
+        observed: Observed Schema Spec v1 document (e.g. from ``introspect_schema``).
+        engine: Target engine (``postgres19``, ``duckpgq``, ``age``, ``neo4j``,
+            ``neo4j_community``, ``neo4j_enterprise``, ``memgraph``, ``falkordb``).
+        edition: Optional server edition (e.g. ``community`` or ``enterprise`` for Neo4j).
+
+    Returns:
+        Dict with ``engine`` and ``changes`` (list of classified change dicts).
+    """
+    from voyager_ogm._voyager_rs import diff_schemas_json
+
+    result: dict[str, Any] = json.loads(
+        diff_schemas_json(
+            json.dumps(declared),
+            json.dumps(observed),
+            engine,
+            edition,
+        )
+    )
+    return result
 
 
 def _introspection_uri(source: Any) -> str:

@@ -743,7 +743,10 @@ fn render_schema_text(schema: &GraphSchema) -> String {
 
     let mut out = String::new();
     let source = &schema.source;
-    let mut engine = source.engine.clone();
+    let mut engine = source
+        .engine
+        .clone()
+        .unwrap_or_else(|| "declared".to_string());
     if let Some(version) = &source.server_version {
         engine.push(' ');
         engine.push_str(version);
@@ -755,7 +758,14 @@ fn render_schema_text(schema: &GraphSchema) -> String {
     if let Some(database) = &source.database {
         let _ = writeln!(out, "database: {database}");
     }
-    let _ = writeln!(out, "sample size: {}", source.sample_size);
+    if let Some(sample_size) = source.sample_size {
+        let _ = writeln!(out, "sample size: {sample_size}");
+    }
+    let confidence = match schema.confidence {
+        voyager_drivers::introspect::Confidence::Catalog => "catalog",
+        voyager_drivers::introspect::Confidence::Sampled => "sampled",
+    };
+    let _ = writeln!(out, "confidence: {confidence}");
 
     let _ = writeln!(out, "\nnodes ({}):", schema.nodes.len());
     for node in &schema.nodes {
@@ -827,6 +837,29 @@ fn render_schema_text(schema: &GraphSchema) -> String {
             let _ = write!(line, " backs {owner}");
         }
         let _ = writeln!(out, "{line}");
+    }
+    if let Some(physical) = &schema.physical {
+        let _ = writeln!(
+            out,
+            "\nphysical ({}, {} elements):",
+            physical.graph,
+            physical.elements.len()
+        );
+        for elem in &physical.elements {
+            let kind = match elem.kind {
+                voyager_drivers::introspect::PgqElementKind::Vertex => "vertex",
+                voyager_drivers::introspect::PgqElementKind::Edge => "edge",
+            };
+            let table = elem.table.as_deref().unwrap_or("");
+            let _ = writeln!(
+                out,
+                "  {kind} {} (table {table}, relid {}, labels [{}], key [{}])",
+                elem.alias,
+                elem.relid,
+                elem.labels.join(", "),
+                elem.key.join(", ")
+            );
+        }
     }
     out
 }
@@ -1289,6 +1322,7 @@ mod tests {
             property_type: None,
             name: Some("person_email".to_string()),
             engine_type: "UNIQUENESS".to_string(),
+            confidence: None,
         });
         let schema = builder.finish(SourceInfo {
             engine: "neo4j".to_string(),
