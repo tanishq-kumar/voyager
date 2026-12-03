@@ -92,16 +92,16 @@ def test_create_relationship_compiles_exact_statements_for_all_dialects() -> Non
 
     cypher = query.compile("cypher")
     assert cypher.statement == (
-        "MATCH (a:Feat192Person) WHERE a.id = $p0 "
-        "MATCH (b:Feat192Person) WHERE b.id = $p1 "
+        "MATCH (a:Feat192Person {id: $p0}) "
+        "MATCH (b:Feat192Person {id: $p1}) "
         "CREATE (a)-[:FEAT192_KNOWS {since: $p2}]->(b)"
     )
     assert cypher.parameters == {"p0": 1, "p1": 2, "p2": 2024}
 
     gql = query.compile("iso_gql")
     assert gql.statement == (
-        "MATCH (a:Feat192Person) WHERE a.id = $p0 "
-        "MATCH (b:Feat192Person) WHERE b.id = $p1 "
+        "MATCH (a:Feat192Person {id: $p0}) "
+        "MATCH (b:Feat192Person {id: $p1}) "
         "INSERT (a)-[:FEAT192_KNOWS {since: $p2}]->(b)"
     )
     assert gql.parameters == cypher.parameters

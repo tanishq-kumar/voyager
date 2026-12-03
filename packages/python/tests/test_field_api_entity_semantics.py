@@ -104,7 +104,7 @@ def test_legacy_none_positional_alias_still_auto_aliases() -> None:
         person = Person(None)
     assert person.alias.startswith("_person_")
     statement = Query.match(person).where(person.name == "a").compile("cypher").statement
-    assert statement.startswith(f"MATCH ({person.alias}:Person)")
+    assert statement == f"MATCH ({person.alias}:Person {{name: $p0}})"
 
 
 def test_inherited_class_fields_bind_to_the_accessed_owner() -> None:
@@ -114,13 +114,13 @@ def test_inherited_class_fields_bind_to_the_accessed_owner() -> None:
 
     dog = Dog.alias("d")
     statement = Query.match(dog).where(Dog.name == "rex").return_(dog).compile("cypher").statement
-    assert statement == "MATCH (d:Dog) WHERE d.name = $p0 RETURN d"
+    assert statement == "MATCH (d:Dog {name: $p0}) RETURN d"
 
     animal = Animal.alias("a")
     statement2 = (
         Query.match(animal).where(Animal.name == "x").return_(animal).compile("cypher").statement
     )
-    assert statement2 == "MATCH (a:Animal) WHERE a.name = $p0 RETURN a"
+    assert statement2 == "MATCH (a:Animal {name: $p0}) RETURN a"
 
 
 def test_alias_proxy_uses_database_property_name_for_renamed_fields() -> None:

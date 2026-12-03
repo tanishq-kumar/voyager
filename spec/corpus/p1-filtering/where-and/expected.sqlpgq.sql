@@ -1,1 +1,1 @@
-SELECT * FROM GRAPH_TABLE (graph_table MATCH (n IS "Person") WHERE (n.age >= $p0) AND (n.city = $p1) COLUMNS (n.name))
+SELECT * FROM GRAPH_TABLE (graph_table MATCH (n IS "Person" WHERE n.city = $p0) WHERE n.age >= $p1 COLUMNS (n.name))

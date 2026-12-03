@@ -2585,6 +2585,19 @@ impl QueryBuilder {
         self.finish(false).expect("QueryBuilder::build failed")
     }
 
+    /// Compiles this query for `dialect` using [`crate::compile`].
+    ///
+    /// Optimization defaults to [`crate::OptimizationLevel::Standard`] via
+    /// [`crate::CompileOptions::default()`]; pass
+    /// [`crate::CompileOptions::without_optimization`] to opt out.
+    pub fn compile(
+        &self,
+        dialect: crate::Dialect,
+        options: &crate::CompileOptions,
+    ) -> Result<crate::CompiledQuery> {
+        crate::compile(self, dialect, options)
+    }
+
     /// Returns an immutable reference to the internal arena.
     #[inline(always)]
     pub fn arena(&self) -> &QueryAstArena {

@@ -18,6 +18,7 @@ pub struct CypherEmitter {
     node_params: HashMap<NodeHandle, String>,
     age_label_predicates: bool,
     age_aggregates: bool,
+    age_where_pushed_predicates: bool,
     falkordb: bool,
 }
 
@@ -32,6 +33,7 @@ impl CypherEmitter {
             node_params: HashMap::new(),
             age_label_predicates: false,
             age_aggregates: false,
+            age_where_pushed_predicates: false,
             falkordb: false,
         }
     }
@@ -54,6 +56,16 @@ impl CypherEmitter {
     /// Enables Apache AGE aggregate null parity (emits `coalesce(sum(...), 0)` for SUM).
     pub fn with_age_aggregates(mut self) -> Self {
         self.age_aggregates = true;
+        self
+    }
+
+    /// Emits optimizer-pushed node-pattern predicates as `WHERE` equality conjuncts
+    /// on their enclosing `MATCH` clause instead of inline `{prop: val}` maps.
+    ///
+    /// Apache AGE evaluates pattern property maps as agtype containment (`@>`),
+    /// which differs from `=` for list and map values.
+    pub fn with_age_where_pushed_predicates(mut self) -> Self {
+        self.age_where_pushed_predicates = true;
         self
     }
 
@@ -120,14 +132,22 @@ impl CypherEmitter {
                 self.buffer.push_str(var);
             }
             crate::emitters::emit_cypher_node_labels(&mut self.buffer, label_expression.as_ref());
-            if !predicates.is_empty() {
-                self.buffer.push_str(" {");
-                for (i, &pred_handle) in predicates.iter().enumerate() {
-                    if i > 0 {
-                        self.buffer.push_str(", ");
-                    }
-                    self.emit_pattern_predicate(arena, pred_handle)?;
+            let mut emitted_inline = 0usize;
+            for &pred_handle in predicates {
+                if self.age_where_pushed_predicates
+                    && arena.is_pushed_node_predicate(handle, pred_handle)
+                {
+                    continue;
                 }
+                if emitted_inline == 0 {
+                    self.buffer.push_str(" {");
+                } else {
+                    self.buffer.push_str(", ");
+                }
+                self.emit_pattern_predicate(arena, pred_handle)?;
+                emitted_inline += 1;
+            }
+            if emitted_inline > 0 {
                 self.buffer.push('}');
             }
             self.buffer.push(')');
@@ -529,25 +549,13 @@ impl CypherEmitter {
                 paths,
                 where_clause,
             } => {
-                if *optional {
-                    self.buffer.push_str("OPTIONAL MATCH ");
-                } else {
-                    self.buffer.push_str("MATCH ");
-                }
-                for (p_idx, &path_handle) in paths.iter().enumerate() {
-                    if p_idx > 0 {
-                        self.buffer.push_str(", ");
-                    }
-                    self.emit_path(arena, path_handle)?;
-                }
-                if let Some(wh) = where_clause {
-                    self.emit_where(arena, *wh)?;
-                }
+                self.emit_match_clause(arena, *optional, paths, *where_clause)?;
             }
             AstNode::QueryStatement { .. } => {
                 let mut nested_emitter = CypherEmitter::new().without_execution_mode();
                 nested_emitter.age_label_predicates = self.age_label_predicates;
                 nested_emitter.age_aggregates = self.age_aggregates;
+                nested_emitter.age_where_pushed_predicates = self.age_where_pushed_predicates;
                 nested_emitter.falkordb = self.falkordb;
                 nested_emitter.param_counter = self.param_counter;
                 let compiled = nested_emitter.visit_query(arena, handle)?;
@@ -576,6 +584,118 @@ impl CypherEmitter {
                 "Expected WhereClause, got {node:?}"
             )))
         }
+    }
+
+    fn collect_pushed_node_predicates_in_path(
+        &self,
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+        visited_nodes: &mut Vec<NodeHandle>,
+        out: &mut Vec<NodeHandle>,
+    ) -> Result<()> {
+        match arena.get(handle)? {
+            AstNode::NodePattern { predicates, .. } => {
+                if !visited_nodes.contains(&handle) {
+                    visited_nodes.push(handle);
+                    for &pred_h in predicates {
+                        if arena.is_pushed_node_predicate(handle, pred_h) && !out.contains(&pred_h)
+                        {
+                            out.push(pred_h);
+                        }
+                    }
+                }
+            }
+            AstNode::PathChain {
+                start_node, edges, ..
+            } => {
+                self.collect_pushed_node_predicates_in_path(
+                    arena,
+                    *start_node,
+                    visited_nodes,
+                    out,
+                )?;
+                for &edge_h in edges {
+                    if let AstNode::EdgePattern { target_node, .. } = arena.get(edge_h)? {
+                        self.collect_pushed_node_predicates_in_path(
+                            arena,
+                            *target_node,
+                            visited_nodes,
+                            out,
+                        )?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn emit_match_clause(
+        &mut self,
+        arena: &QueryAstArena,
+        optional: bool,
+        paths: &[NodeHandle],
+        where_clause: Option<NodeHandle>,
+    ) -> Result<()> {
+        if optional {
+            self.buffer.push_str("OPTIONAL MATCH ");
+        } else {
+            self.buffer.push_str("MATCH ");
+        }
+
+        let mut pushed_preds = Vec::new();
+        if self.age_where_pushed_predicates {
+            let mut visited_nodes = Vec::new();
+            for &path_handle in paths {
+                self.collect_pushed_node_predicates_in_path(
+                    arena,
+                    path_handle,
+                    &mut visited_nodes,
+                    &mut pushed_preds,
+                )?;
+            }
+        }
+
+        for (p_idx, &path_handle) in paths.iter().enumerate() {
+            if p_idx > 0 {
+                self.buffer.push_str(", ");
+            }
+            self.emit_path(arena, path_handle)?;
+        }
+
+        if pushed_preds.is_empty() {
+            if let Some(wh) = where_clause {
+                self.emit_where(arena, wh)?;
+            }
+            return Ok(());
+        }
+
+        let mut conjuncts =
+            Vec::with_capacity(usize::from(where_clause.is_some()) + pushed_preds.len());
+        if let Some(wh) = where_clause {
+            let node = arena.get(wh)?;
+            if let AstNode::WhereClause { root_predicate } = node {
+                conjuncts.push(*root_predicate);
+            } else {
+                return Err(Error::AstInvariantViolation(format!(
+                    "Expected WhereClause, got {node:?}"
+                )));
+            }
+        }
+        conjuncts.extend(pushed_preds);
+
+        self.buffer.push_str(" WHERE ");
+        if conjuncts.len() == 1 {
+            self.emit_expression(arena, conjuncts[0], false)?;
+        } else {
+            for (idx, &item) in conjuncts.iter().enumerate() {
+                if idx > 0 {
+                    self.buffer.push_str(" AND ");
+                }
+                self.emit_expression(arena, item, true)?;
+            }
+        }
+        Ok(())
     }
 
     fn emit_projection_item(&mut self, arena: &QueryAstArena, proj: &ProjectionItem) -> Result<()> {
@@ -948,22 +1068,7 @@ impl AstVisitor for CypherEmitter {
                         where_clause,
                     } = match_node
                     {
-                        if *optional {
-                            self.buffer.push_str("OPTIONAL MATCH ");
-                        } else {
-                            self.buffer.push_str("MATCH ");
-                        }
-
-                        for (p_idx, &path_handle) in paths.iter().enumerate() {
-                            if p_idx > 0 {
-                                self.buffer.push_str(", ");
-                            }
-                            self.emit_path(arena, path_handle)?;
-                        }
-
-                        if let Some(wh) = where_clause {
-                            self.emit_where(arena, *wh)?;
-                        }
+                        self.emit_match_clause(arena, *optional, paths, *where_clause)?;
                     }
                 }
 

@@ -84,7 +84,7 @@ def test_instance_attribute_is_still_bound_field_in_query_dsl() -> None:
 
     compiled = Query.match(account).where(account.status == "ACTIVE").return_(account.name)
     compiled_query = compiled.compile("cypher")
-    assert compiled_query.statement == "MATCH (a:Account) WHERE a.status = $p0 RETURN a.name"
+    assert compiled_query.statement == "MATCH (a:Account {status: $p0}) RETURN a.name"
     assert compiled_query.parameters == {"p0": "ACTIVE"}
 
 

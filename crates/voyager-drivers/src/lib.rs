@@ -58,7 +58,10 @@ pub use introspect::{GraphSchema, IntrospectOptions, introspect};
 #[cfg(feature = "testkit")]
 pub use mock::{MockConnection, MockConnectionFactory, MockEngine};
 pub use native_transaction::{NativeTransaction, NativeTransactionState};
-pub use params::{ParamTimezone, ParamValue};
+pub use params::{
+    CompiledQueryDriverExt, ParamTimezone, ParamValue, compiled_query_params,
+    literal_map_to_driver_params,
+};
 pub use pool::{ConnectionPool, PoolMetricsSnapshot, PooledConnection};
 #[cfg(feature = "postgres")]
 pub use postgres::{

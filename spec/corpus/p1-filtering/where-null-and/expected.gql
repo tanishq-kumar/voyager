@@ -1,1 +1,1 @@
-MATCH (n:Person) WHERE (n.city = $p0) AND (n.age > $p1) RETURN n.name
+MATCH (n:Person {city: $p0}) WHERE n.age > $p1 RETURN n.name

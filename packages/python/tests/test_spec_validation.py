@@ -366,9 +366,11 @@ WITH_WHERE_LIST_JSON = """
 """
 
 
-def compile_json(spec_json: str, dialect: str = "cypher") -> dict[str, Any]:
+def compile_json(
+    spec_json: str, dialect: str = "cypher", *, optimize: bool = True
+) -> dict[str, Any]:
     """Compile a literal JSON spec, so every array is a real JSON list."""
-    return compile_query_from_spec(json.loads(spec_json), dialect)
+    return compile_query_from_spec(json.loads(spec_json), dialect, optimize=optimize)
 
 
 @pytest.mark.parametrize(
@@ -382,8 +384,8 @@ def test_where_single_expression_json_array_compiles_like_predicate_list(
     single_json: str, list_json: str
 ) -> None:
     """A single expression `where` is the same query as a one-item list form."""
-    single = compile_json(single_json)
-    predicates = compile_json(list_json)
+    single = compile_json(single_json, optimize=False)
+    predicates = compile_json(list_json, optimize=False)
     assert single["statement"] == predicates["statement"]
     assert single["parameters"] == predicates["parameters"]
     assert "WHERE" in single["statement"]
@@ -648,7 +650,7 @@ def test_raw_value_positions_accept_schema_values(
     spec_json: str, dialect: str, fragment: str
 ) -> None:
     """A raw JSON value position accepts exactly the schema value it documents."""
-    compiled = compile_json(spec_json, dialect)
+    compiled = compile_json(spec_json, dialect, optimize=(fragment != "CASE WHEN $p0 THEN $p1 END"))
     assert fragment in compiled["statement"]
 
 

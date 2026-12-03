@@ -385,7 +385,8 @@ impl AstVisitor for AgeEmitter {
         let mut cypher_emitter = CypherEmitter::new()
             .without_execution_mode()
             .with_age_label_predicates()
-            .with_age_aggregates();
+            .with_age_aggregates()
+            .with_age_where_pushed_predicates();
         let cypher_compiled = cypher_emitter.visit_query(arena, root)?;
 
         let root_node = arena.get(root)?;
@@ -754,6 +755,84 @@ mod tests {
         assert_eq!(
             compiled.statement,
             "SELECT * FROM cypher('age_graph', $$ MATCH (n:Person) RETURN coalesce(sum(n.age), 0) AS TotalAge $$) AS (\"TotalAge\" agtype)"
+        );
+    }
+
+    #[test]
+    fn age_emitter_keeps_pushed_predicates_in_where_and_preserves_inline_maps() {
+        use crate::{CompileOptions, Dialect, LiteralValue, compile};
+
+        // 1. Pushed equality on list/map/scalar stays in WHERE, keeping = semantics.
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("p"), vec!["Item"])
+            .where_eq(
+                "p",
+                "tags",
+                LiteralValue::List(vec![LiteralValue::Int64(1)]),
+            )
+            .where_gt("p", "count", 2i64)
+            .field("p", "name", None::<String>);
+
+        let compiled = compile(
+            &builder,
+            Dialect::age("age_graph"),
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.statement,
+            "SELECT * FROM cypher('age_graph', $$ MATCH (p:Item) WHERE (p.count > $p0) AND (p.tags = $p1) RETURN p.name $$, %s) AS (\"name\" agtype)"
+        );
+
+        // 2. OPTIONAL MATCH keeps pushed predicates inside OPTIONAL MATCH ... WHERE.
+        let mut opt_builder = QueryBuilder::new();
+        opt_builder
+            .match_node(Some("a"), vec!["Person"])
+            .optional_match()
+            .node(Some("b"), vec!["Item"])
+            .where_eq(
+                "b",
+                "tags",
+                LiteralValue::List(vec![LiteralValue::Int64(1)]),
+            )
+            .r#return()
+            .field("a", "name", None::<String>)
+            .field("b", "name", Some("item_name"));
+
+        let opt_compiled = compile(
+            &opt_builder,
+            Dialect::age("age_graph"),
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            opt_compiled.statement,
+            "SELECT * FROM cypher('age_graph', $$ MATCH (a:Person) OPTIONAL MATCH (b:Item) WHERE b.tags = $p0 RETURN a.name, b.name AS item_name $$, %s) AS (\"name\" agtype, \"item_name\" agtype)"
+        );
+
+        // 3. User-written inline property maps keep inline {prop: ...} syntax while pushed WHERE stays in WHERE.
+        let mut inline_builder = QueryBuilder::new();
+        inline_builder
+            .r#match()
+            .node_with_props(Some("p"), vec!["Item"], vec![("kind", "book")])
+            .where_eq(
+                "p",
+                "tags",
+                LiteralValue::List(vec![LiteralValue::Int64(1)]),
+            )
+            .r#return()
+            .field("p", "name", None::<String>);
+
+        let inline_compiled = compile(
+            &inline_builder,
+            Dialect::age("age_graph"),
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            inline_compiled.statement,
+            "SELECT * FROM cypher('age_graph', $$ MATCH (p:Item {kind: $p0}) WHERE p.tags = $p1 RETURN p.name $$, %s) AS (\"name\" agtype)"
         );
     }
 }

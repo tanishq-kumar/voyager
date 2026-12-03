@@ -142,10 +142,9 @@ def test_pgq_multi_hop_chain_traversal():
 
     assert "SELECT * FROM GRAPH_TABLE (corp_graph MATCH" in compiled.statement
     assert (
-        '(a IS "Person") -[r1 IS "KNOWS"]-> (b IS "Person") -[r2 IS "WORKS_AT"]-> (c IS "Company")'
+        '(a IS "Person" WHERE a.name = $p0) -[r1 IS "KNOWS"]-> (b IS "Person") -[r2 IS "WORKS_AT"]-> (c IS "Company")'
         in compiled.statement
     )
-    assert "WHERE a.name = $p0" in compiled.statement
     assert (
         'COLUMNS (a.name AS "person", b.name AS "colleague", c.name AS "company")'
         in compiled.statement

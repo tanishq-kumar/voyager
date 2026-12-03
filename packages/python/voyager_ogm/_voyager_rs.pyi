@@ -169,7 +169,7 @@ class NativeQueryBuilder:
         self,
         dialect: str = "cypher",
         graph_name: str | None = None,
-        optimize: bool = False,
+        optimize: bool = True,
         optimization_level: str = "standard",
     ) -> dict[str, Any]: ...
     def extract_topology(self) -> dict[str, Any]: ...
@@ -724,7 +724,7 @@ def compile_query_from_spec(
     spec: dict[str, Any],
     dialect: str = "cypher",
     graph_name: str | None = None,
-    optimize: bool = False,
+    optimize: bool = True,
     optimization_level: str = "standard",
     use_cache: bool = True,
 ) -> dict[str, Any]:

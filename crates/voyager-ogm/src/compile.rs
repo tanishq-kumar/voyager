@@ -1,0 +1,353 @@
+//! Single typed query compilation entry point and target dialect selection.
+//!
+//! All query compilation callers—[`crate::QueryBuilder::compile`], Query Spec
+//! compilation in [`crate::spec`], bulk ingestion in [`crate::bulk`], Python
+//! bindings, and the CLI—route through [`Dialect`] and [`compile`].
+
+use std::fmt;
+use std::str::FromStr;
+
+use crate::ast::{AstNode, NodeHandle, PathMode, QueryAstArena};
+use crate::builder::QueryBuilder;
+use crate::emitters::{
+    AgeEmitter, CypherEmitter, DEFAULT_AGE_GRAPH, IsoGqlEmitter, SqlPgqEmitter,
+    unsupported_query_dialect_message,
+};
+use crate::error::{Error, Result};
+use crate::optimizer::{AstOptimizer, OptimizationLevel};
+use crate::visitor::{AstVisitor, CompiledQuery};
+
+/// Default property graph name used by SQL:2023 PGQ and DuckPGQ when none is configured.
+pub const DEFAULT_PGQ_GRAPH: &str = "graph_table";
+
+/// Target query compilation dialect.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Dialect {
+    /// Standard openCypher (Neo4j, Memgraph).
+    #[default]
+    Cypher,
+    /// FalkorDB openCypher subset (rejects `EXISTS { MATCH ... }` subqueries).
+    FalkorDb,
+    /// Apache AGE (PostgreSQL embedded Cypher) targeting a named graph.
+    Age {
+        /// Apache AGE graph name (defaults to [`DEFAULT_AGE_GRAPH`]).
+        graph_name: String,
+    },
+    /// ISO/IEC 39075:2024 GQL.
+    IsoGql,
+    /// SQL:2023 Property Graph Queries (PostgreSQL).
+    SqlPgq,
+    /// DuckPGQ (DuckDB SQL/PGQ).
+    DuckPgq,
+}
+
+impl Dialect {
+    /// Constructs [`Dialect::Age`] targeting the given Apache AGE graph name.
+    pub fn age(graph_name: impl Into<String>) -> Self {
+        Self::Age {
+            graph_name: graph_name.into(),
+        }
+    }
+
+    /// Returns the canonical query dialect identifier used in diagnostics and APIs.
+    pub fn canonical_name(&self) -> &'static str {
+        match self {
+            Self::Cypher => "cypher",
+            Self::FalkorDb => "falkordb",
+            Self::Age { .. } => "age",
+            Self::IsoGql => "iso_gql",
+            Self::SqlPgq => "sql_pgq",
+            Self::DuckPgq => "duck_pgq",
+        }
+    }
+
+    /// Returns `true` when this dialect uses the openCypher emitter family
+    /// (openCypher or FalkorDB).
+    pub fn is_cypher_family(&self) -> bool {
+        matches!(self, Self::Cypher | Self::FalkorDb)
+    }
+
+    /// Collects non-fatal dialect warnings for the given path search mode.
+    ///
+    /// This is the single place that generates dialect-specific compilation
+    /// warnings across Rust, Query Spec, Python, and CLI entry points.
+    pub fn warnings_for_path_mode(&self, path_mode: Option<&str>) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.is_cypher_family()
+            && let Some(mode) = path_mode
+            && !mode.is_empty()
+            && !mode.eq_ignore_ascii_case("none")
+        {
+            warnings.push(format!(
+                "Dialect '{}' does not support explicit path search modes ('{mode}'). Cypher default traversal semantics (trail) will be used and the search mode keyword was omitted.",
+                self.canonical_name()
+            ));
+        }
+        warnings
+    }
+}
+
+impl fmt::Display for Dialect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.canonical_name())
+    }
+}
+
+impl FromStr for Dialect {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let trimmed = s.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "cypher" | "opencypher" | "neo4j" | "memgraph" => Ok(Self::Cypher),
+            "falkordb" | "falkor" => Ok(Self::FalkorDb),
+            "age" | "apache_age" | "postgres_age" => Ok(Self::Age {
+                graph_name: DEFAULT_AGE_GRAPH.to_string(),
+            }),
+            "iso_gql" | "gql" => Ok(Self::IsoGql),
+            "sql_pgq" | "pgq" | "sql" => Ok(Self::SqlPgq),
+            "duckpgq" | "duck_pgq" => Ok(Self::DuckPgq),
+            _ => Err(Error::UnsupportedDialect {
+                dialect: trimmed.to_string(),
+                feature: unsupported_query_dialect_message(trimmed),
+            }),
+        }
+    }
+}
+
+/// Options controlling query compilation in [`compile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CompileOptions {
+    /// Optional graph name overriding the default for Apache AGE, SQL/PGQ, and DuckPGQ.
+    ///
+    /// When `None`, [`Dialect::Age`] uses its embedded graph name and
+    /// [`Dialect::SqlPgq`] / [`Dialect::DuckPgq`] default to [`DEFAULT_PGQ_GRAPH`].
+    pub graph_name: Option<String>,
+    /// AST optimization level applied before emission.
+    ///
+    /// Defaults to [`OptimizationLevel::Standard`]. Pass [`OptimizationLevel::None`]
+    /// to opt out of AST optimization.
+    pub optimization_level: OptimizationLevel,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            graph_name: None,
+            optimization_level: OptimizationLevel::Standard,
+        }
+    }
+}
+
+impl CompileOptions {
+    /// Creates default compilation options (`OptimizationLevel::Standard`, no graph override).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets an explicit graph name override for Apache AGE, SQL/PGQ, and DuckPGQ.
+    pub fn with_graph_name(mut self, graph_name: impl Into<String>) -> Self {
+        self.graph_name = Some(graph_name.into());
+        self
+    }
+
+    /// Sets the AST optimization level.
+    pub fn with_optimization_level(mut self, level: OptimizationLevel) -> Self {
+        self.optimization_level = level;
+        self
+    }
+
+    /// Disables AST optimization (`OptimizationLevel::None`).
+    pub fn without_optimization(mut self) -> Self {
+        self.optimization_level = OptimizationLevel::None;
+        self
+    }
+}
+
+/// Query inputs accepted by [`compile`].
+///
+/// Implemented for [`QueryBuilder`], `&QueryBuilder`, `&mut QueryBuilder`,
+/// `(QueryAstArena, NodeHandle)`, and `(&QueryAstArena, NodeHandle)`.
+pub trait CompileInput {
+    /// Inspects any explicit traversal path search mode before building.
+    fn peek_path_mode(&self) -> Option<String>;
+
+    /// Finalizes the query into its AST arena and root handle.
+    fn into_arena(self) -> Result<(QueryAstArena, NodeHandle)>;
+}
+
+impl CompileInput for QueryBuilder {
+    fn peek_path_mode(&self) -> Option<String> {
+        self.get_path_mode()
+    }
+
+    fn into_arena(self) -> Result<(QueryAstArena, NodeHandle)> {
+        self.try_build()
+    }
+}
+
+impl CompileInput for &QueryBuilder {
+    fn peek_path_mode(&self) -> Option<String> {
+        self.get_path_mode()
+    }
+
+    fn into_arena(self) -> Result<(QueryAstArena, NodeHandle)> {
+        self.clone().try_build()
+    }
+}
+
+impl CompileInput for &mut QueryBuilder {
+    fn peek_path_mode(&self) -> Option<String> {
+        self.get_path_mode()
+    }
+
+    fn into_arena(self) -> Result<(QueryAstArena, NodeHandle)> {
+        self.clone().try_build()
+    }
+}
+
+impl CompileInput for (QueryAstArena, NodeHandle) {
+    fn peek_path_mode(&self) -> Option<String> {
+        extract_path_mode(&self.0, self.1)
+    }
+
+    fn into_arena(self) -> Result<(QueryAstArena, NodeHandle)> {
+        Ok(self)
+    }
+}
+
+impl CompileInput for (&QueryAstArena, NodeHandle) {
+    fn peek_path_mode(&self) -> Option<String> {
+        extract_path_mode(self.0, self.1)
+    }
+
+    fn into_arena(self) -> Result<(QueryAstArena, NodeHandle)> {
+        Ok((self.0.clone(), self.1))
+    }
+}
+
+fn extract_path_mode(arena: &QueryAstArena, root: NodeHandle) -> Option<String> {
+    let Ok(AstNode::QueryStatement { matches, .. }) = arena.get(root) else {
+        return None;
+    };
+    for &match_h in matches {
+        if let Ok(AstNode::MatchClause { paths, .. }) = arena.get(match_h) {
+            for &path_h in paths {
+                if let Ok(AstNode::PathChain { path_mode, .. }) = arena.get(path_h)
+                    && *path_mode != PathMode::None
+                {
+                    return Some(path_mode.as_str().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Compilation failure preserving any dialect warnings collected before the error.
+#[derive(Debug)]
+pub(crate) struct CompileFailure {
+    pub error: Error,
+    #[cfg(feature = "serde")]
+    pub warnings: Vec<String>,
+}
+
+impl CompileFailure {
+    fn new(error: Error, warnings: &[String]) -> Self {
+        #[cfg(not(feature = "serde"))]
+        let _ = warnings;
+        Self {
+            error,
+            #[cfg(feature = "serde")]
+            warnings: warnings.to_vec(),
+        }
+    }
+}
+
+/// Internal compilation entry point that preserves pre-failure warnings for callers
+/// such as `spec::compile` and the Python bindings.
+pub(crate) fn compile_with_warnings(
+    query: impl CompileInput,
+    dialect: &Dialect,
+    options: &CompileOptions,
+) -> std::result::Result<CompiledQuery, CompileFailure> {
+    let warnings = dialect.warnings_for_path_mode(query.peek_path_mode().as_deref());
+    let (mut arena, root) = query
+        .into_arena()
+        .map_err(|error| CompileFailure::new(error, &warnings))?;
+
+    if options.optimization_level != OptimizationLevel::None {
+        let optimizer = AstOptimizer::new(options.optimization_level);
+        optimizer
+            .optimize(&mut arena, root)
+            .map_err(|error| CompileFailure::new(error, &warnings))?;
+    }
+
+    let mut compiled = match dialect {
+        Dialect::Cypher => {
+            let mut emitter = CypherEmitter::new();
+            emitter.visit_query(&arena, root)
+        }
+        Dialect::FalkorDb => {
+            let mut emitter = CypherEmitter::new().for_falkordb();
+            emitter.visit_query(&arena, root)
+        }
+        Dialect::Age { graph_name } => {
+            let effective_name = options.graph_name.as_deref().unwrap_or(graph_name.as_str());
+            let mut emitter = AgeEmitter::new(effective_name);
+            emitter.visit_query(&arena, root)
+        }
+        Dialect::IsoGql => {
+            let mut emitter = IsoGqlEmitter::new();
+            emitter.visit_query(&arena, root)
+        }
+        Dialect::SqlPgq => {
+            let name = options.graph_name.as_deref().unwrap_or(DEFAULT_PGQ_GRAPH);
+            let mut emitter = SqlPgqEmitter::new(name);
+            emitter.visit_query(&arena, root)
+        }
+        Dialect::DuckPgq => {
+            let name = options.graph_name.as_deref().unwrap_or(DEFAULT_PGQ_GRAPH);
+            let mut emitter = SqlPgqEmitter::new(name).for_duckpgq();
+            emitter.visit_query(&arena, root)
+        }
+    }
+    .map_err(|error| CompileFailure::new(error, &warnings))?;
+
+    compiled.warnings = warnings;
+    Ok(compiled)
+}
+
+/// Compiles a query into a target dialect [`CompiledQuery`].
+///
+/// This is the single typed compilation entry point for `voyager-ogm`. It
+/// validates the query, runs AST optimization according to `options` (defaulting
+/// to [`OptimizationLevel::Standard`]), emits dialect-specific query text and
+/// parameters, and attaches any non-fatal dialect warnings to
+/// [`CompiledQuery::warnings`].
+///
+/// # Examples
+/// ```rust
+/// use voyager_ogm::{CompileOptions, Dialect, QueryBuilder, compile};
+///
+/// let mut builder = QueryBuilder::new();
+/// builder
+///     .match_node(Some("p"), vec!["Person"])
+///     .where_eq("p", "name", "Alice")
+///     .field("p", "age", None::<String>);
+///
+/// let compiled = compile(&builder, Dialect::Cypher, &CompileOptions::default()).unwrap();
+/// assert_eq!(
+///     compiled.statement,
+///     "MATCH (p:Person {name: $p0}) RETURN p.age"
+/// );
+/// ```
+pub fn compile(
+    query: impl CompileInput,
+    dialect: Dialect,
+    options: &CompileOptions,
+) -> Result<CompiledQuery> {
+    compile_with_warnings(query, &dialect, options).map_err(|failure| failure.error)
+}

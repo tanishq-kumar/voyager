@@ -4,9 +4,9 @@
 //! for million-row bulk creations and upserts across graph dialects.
 
 use crate::ast::{AstNode, Direction, ExecutionMode, LabelExpression, QueryAstArena};
-use crate::emitters::{AgeEmitter, CypherEmitter, DEFAULT_AGE_GRAPH, IsoGqlEmitter};
+use crate::compile::{CompileOptions, Dialect};
 use crate::error::{Error, Result};
-use crate::visitor::{AstVisitor, CompiledQuery};
+use crate::visitor::CompiledQuery;
 
 /// Emits a compiled bulk statement for `dialect`.
 ///
@@ -20,33 +20,21 @@ fn emit_bulk_query(
     arena: &QueryAstArena,
     root_handle: crate::ast::NodeHandle,
 ) -> Result<CompiledQuery> {
-    let normalized = dialect.to_lowercase();
-    match normalized.as_str() {
-        "cypher" | "opencypher" | "neo4j" | "memgraph" | "falkordb" | "falkor" => {
-            let mut emitter = CypherEmitter::new();
-            emitter.visit_query(arena, root_handle)
-        }
-        "iso_gql" | "gql" => {
-            let mut emitter = IsoGqlEmitter::new();
-            emitter.visit_query(arena, root_handle)
-        }
-        "age" | "apache_age" | "postgres_age" => {
-            let name = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
-            let mut emitter = AgeEmitter::new(name);
-            emitter.visit_query(arena, root_handle)
-        }
-        "sql_pgq" | "pgq" | "sql" | "duckpgq" | "duck_pgq" => Err(Error::UnsupportedFeature {
+    let parsed_dialect: Dialect = dialect.parse()?;
+    if matches!(parsed_dialect, Dialect::SqlPgq | Dialect::DuckPgq) {
+        return Err(Error::UnsupportedFeature {
             dialect: dialect.to_string(),
             feature: "bulk ingestion needs the property graph's element tables (table and column names), \
                       which the bulk compiler does not receive; use the Cypher bulk plan for Neo4j, \
                       Memgraph or FalkorDB, or write SQL/PGQ rows with an explicit INSERT"
                 .to_string(),
-        }),
-        other => Err(Error::UnsupportedDialect {
-            dialect: other.to_string(),
-            feature: crate::emitters::unsupported_query_dialect_message(other),
-        }),
+        });
     }
+    let options = CompileOptions {
+        graph_name: graph_name.map(str::to_owned),
+        ..CompileOptions::default()
+    };
+    crate::compile((arena, root_handle), parsed_dialect, &options)
 }
 
 /// Compiles a high-throughput `UNWIND $batch AS row CREATE (n:Label) SET n.prop = row.prop` query.

@@ -89,7 +89,7 @@ def test_all_comparison_operators_correctness():
     p = MultiLabelPerson.alias("p")
 
     q1 = Query.match(p).where(p.age == 25).return_(p.name).compile("cypher")
-    assert "WHERE p.age = $p0" in q1.statement and q1.parameters == {"p0": 25}
+    assert "(p:Person:Actor:Producer {age: $p0})" in q1.statement and q1.parameters == {"p0": 25}
 
     q2 = Query.match(p).where(p.age > 25).return_(p.name).compile("cypher")
     assert "WHERE p.age > $p0" in q2.statement and q2.parameters == {"p0": 25}

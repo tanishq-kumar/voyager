@@ -284,10 +284,43 @@ fn usage_errors_exit_two() {
     let output = run(&[
         "compile",
         valid.to_str().expect("vector path"),
-        "--dialect",
-        "not_a_dialect",
+        "--unknown-cli-flag",
     ]);
     assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn compile_unknown_dialect_emits_coded_unsupported_dialect() {
+    let valid = repo_root().join("spec/vectors/valid/basic-match-return.json");
+    let valid_str = valid.to_str().expect("vector path");
+
+    let text_out = run(&["compile", valid_str, "--dialect", "not_a_dialect"]);
+    assert_eq!(text_out.status.code(), Some(1), "{}", stderr(&text_out));
+    let err = stderr(&text_out);
+    assert!(
+        err.contains("Unsupported query dialect: 'not_a_dialect'"),
+        "{err}"
+    );
+    assert!(err.contains("(UNSUPPORTED_DIALECT)"), "{err}");
+
+    let json_out = run(&[
+        "compile",
+        valid_str,
+        "--dialect",
+        "not_a_dialect",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(json_out.status.code(), Some(1), "{}", stderr(&json_out));
+    let payload: Value =
+        serde_json::from_slice(&json_out.stderr).expect("JSON error payload on stderr");
+    assert_eq!(payload["code"], "UNSUPPORTED_DIALECT");
+    assert_eq!(payload["context"]["dialect"], "not_a_dialect");
+    assert_eq!(payload["context"]["reason"], "unknown_dialect");
+    assert_eq!(
+        payload["message"].as_str(),
+        Some(voyager_ogm::unsupported_query_dialect_message("not_a_dialect").as_str())
+    );
 }
 
 #[test]
