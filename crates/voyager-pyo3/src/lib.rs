@@ -254,6 +254,8 @@ use voyager_ogm::schema::{
     canonical_vector_index_name as core_canonical_vector_index_name, global_schema_registry,
     resolve_fulltext_search as core_resolve_fulltext_search,
 };
+use voyager_ogm::schema_diff::{EngineTarget, SchemaDiff};
+use voyager_ogm::schema_ir::{DeclaredModelExtras, SchemaDocument};
 use voyager_ogm::spec_export::{SpecValue, spec_from_ast};
 use voyager_ogm::topology::GraphTopology;
 use voyager_ogm::visitor::CompiledQuery;
@@ -6542,23 +6544,57 @@ fn annotation_field_type_depth(ann: &Bound<'_, PyAny>, depth: usize) -> PyResult
     let py = ann.py();
     let typing = py.import("typing")?;
     let origin = typing.call_method1("get_origin", (ann,))?;
-    let is_union = !origin.is_none()
-        && (origin.is(&typing.getattr("Union")?)
-            || origin.is(&py.import("types")?.getattr("UnionType")?));
-    if is_union {
-        let none_type = py.None().bind(py).get_type();
-        let args = typing.call_method1("get_args", (ann,))?;
-        let mut members = Vec::new();
-        for arg in args.try_iter()? {
-            let arg = arg?;
-            if !arg.is(&none_type) {
-                members.push(arg);
+    if !origin.is_none() {
+        let is_union = origin.is(&typing.getattr("Union")?)
+            || origin.is(&py.import("types")?.getattr("UnionType")?);
+        if is_union {
+            let none_type = py.None().bind(py).get_type();
+            let args = typing.call_method1("get_args", (ann,))?;
+            let mut members = Vec::new();
+            for arg in args.try_iter()? {
+                let arg = arg?;
+                if !arg.is(&none_type) {
+                    members.push(arg);
+                }
+            }
+            return match members.as_slice() {
+                [single] => annotation_field_type_depth(single, depth + 1),
+                _ => Ok(FieldType::Any),
+            };
+        }
+        if origin.is(&typing.getattr("Annotated")?) {
+            let args = typing.call_method1("get_args", (ann,))?;
+            if let Some(first) = args.try_iter()?.next() {
+                return annotation_field_type_depth(&first?, depth + 1);
             }
         }
-        return match members.as_slice() {
-            [single] => annotation_field_type_depth(single, depth + 1),
-            _ => Ok(FieldType::Any),
-        };
+        if origin.hasattr("__name__")? {
+            let origin_name: String = origin.getattr("__name__")?.extract()?;
+            match origin_name.as_str() {
+                "list" | "set" | "frozenset" => {
+                    let args = typing.call_method1("get_args", (ann,))?;
+                    let items: Vec<Bound<'_, PyAny>> =
+                        args.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+                    if items.len() == 1 {
+                        let inner = annotation_field_type_depth(&items[0], depth + 1)?;
+                        return Ok(FieldType::List(Box::new(inner)));
+                    }
+                    return Ok(FieldType::List(Box::new(FieldType::Any)));
+                }
+                "tuple" => {
+                    let args = typing.call_method1("get_args", (ann,))?;
+                    let items: Vec<Bound<'_, PyAny>> =
+                        args.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+                    if items.len() == 2 && items[1].is(py.Ellipsis()) {
+                        let inner = annotation_field_type_depth(&items[0], depth + 1)?;
+                        return Ok(FieldType::List(Box::new(inner)));
+                    }
+                    return Ok(FieldType::List(Box::new(FieldType::Any)));
+                }
+                "dict" => return Ok(FieldType::Map),
+                _ => {}
+            }
+        }
     }
     if ann.hasattr("__name__")? {
         let s: String = ann.getattr("__name__")?.extract()?;
@@ -6635,18 +6671,26 @@ fn parse_field_descriptor(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<FieldD
             None
         };
 
-        let field_type = if let Some(t) = dict.get_item("type")?.or(dict.get_item("field_type")?) {
-            if let Ok(s) = t.extract::<String>() {
-                FieldType::parse_str(&s)
-            } else if t.hasattr("__name__")? {
-                let s: String = t.getattr("__name__")?.extract()?;
-                FieldType::parse_str(&s)
+        let mut field_type =
+            if let Some(t) = dict.get_item("type")?.or(dict.get_item("field_type")?) {
+                if let Ok(s) = t.extract::<String>() {
+                    FieldType::parse_str(&s)
+                } else if t.hasattr("__name__")? {
+                    let s: String = t.getattr("__name__")?.extract()?;
+                    FieldType::parse_str(&s)
+                } else {
+                    FieldType::Any
+                }
             } else {
                 FieldType::Any
-            }
-        } else {
-            FieldType::Any
-        };
+            };
+        if matches!(field_type, FieldType::List(ref inner) if matches!(inner.as_ref(), FieldType::Any))
+            && let Some(et) = dict.get_item("element_type")?
+            && !et.is_none()
+        {
+            let elem_str: String = et.extract()?;
+            field_type = FieldType::List(Box::new(FieldType::parse_str(&elem_str)));
+        }
 
         let default_value = if let Some(dv) = dict
             .get_item("default_value")?
@@ -6927,6 +6971,9 @@ fn field_descriptor_to_py<'py>(
     let dict = PyDict::new(py);
     dict.set_item("name", &field.name)?;
     dict.set_item("type", field.field_type.as_str())?;
+    if let Some(elem) = field.field_type.list_element_type() {
+        dict.set_item("element_type", elem)?;
+    }
     dict.set_item("nullable", field.nullable)?;
     dict.set_item("primary_key", field.primary_key)?;
     dict.set_item("unique", field.unique)?;
@@ -7927,6 +7974,24 @@ impl PyNativeSchemaRegistry {
         self.registry().to_json().map_err(errors::core_err_to_py)
     }
 
+    /// Exports all registered schemas as a Schema Spec v1 [`SchemaDocument`] JSON string.
+    #[pyo3(signature = (extras_json=None))]
+    fn to_schema_document_json(&self, extras_json: Option<&str>) -> PyResult<String> {
+        let extras: std::collections::BTreeMap<String, DeclaredModelExtras> =
+            if let Some(raw) = extras_json {
+                serde_json::from_str(raw).map_err(|e| {
+                    make_voyager_err(
+                        voyager_ogm::ErrorCode::InvalidSpec,
+                        format!("Invalid schema extras JSON: {e}"),
+                    )
+                })?
+            } else {
+                std::collections::BTreeMap::new()
+            };
+        let doc = SchemaDocument::from_registry_with_extras(self.registry(), &extras);
+        doc.to_json_string().map_err(errors::core_err_to_py)
+    }
+
     /// Deserializes and restores schemas from a JSON string into this registry.
     #[allow(clippy::wrong_self_convention)]
     fn from_json(&self, json_str: &str) -> PyResult<()> {
@@ -8724,6 +8789,23 @@ fn introspect_schema_json(py: Python<'_>, uri: &str, sample_size: usize) -> PyRe
         .map_err(|error| PyRuntimeError::new_err(format!("JSON serialization failed: {error}")))
 }
 
+/// Computes a capability-aware [`SchemaDiff`] between declared and observed
+/// Schema Spec v1 JSON documents and returns the diff as JSON.
+#[pyfunction]
+#[pyo3(signature = (declared_json, observed_json, engine, edition=None))]
+fn diff_schemas_json(
+    declared_json: &str,
+    observed_json: &str,
+    engine: &str,
+    edition: Option<&str>,
+) -> PyResult<String> {
+    let declared = SchemaDocument::from_json_str(declared_json).map_err(errors::core_err_to_py)?;
+    let observed = SchemaDocument::from_json_str(observed_json).map_err(errors::core_err_to_py)?;
+    let target = EngineTarget::parse(engine, edition).map_err(errors::core_err_to_py)?;
+    let diff = SchemaDiff::diff(&declared, &observed, target);
+    diff.to_json_string().map_err(errors::core_err_to_py)
+}
+
 /// Native Python module definition for `_voyager_rs`.
 #[pymodule]
 fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -8770,6 +8852,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(adapt_tantivy_query, m)?)?;
     m.add_function(wrap_pyfunction!(resolve_fulltext_search, m)?)?;
     m.add_function(wrap_pyfunction!(introspect_schema_json, m)?)?;
+    m.add_function(wrap_pyfunction!(diff_schemas_json, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_native_params, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_native_wire, m)?)?;
     m.add_function(wrap_pyfunction!(errors::redact_uri_credentials, m)?)?;

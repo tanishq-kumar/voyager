@@ -2,13 +2,10 @@
 //!
 //! [`introspect`] connects to a database and reads its graph schema (labels,
 //! relationship types and their endpoints, properties, constraints and
-//! indexes) into a [`GraphSchema`]. Serialised to JSON, a [`GraphSchema`] has
-//! the shape of the Python `export_schema(models)` dict: `nodes` and
-//! `relationships` carry the same keys, so a model export and a live database
-//! can be compared key by key. It adds three top-level keys a model export
-//! does not have: `constraints` and `indexes` (the catalog as the engine
-//! reports it, including composite, full-text and token-lookup entries that do
-//! not map onto one property) and `source` (engine, version, sample size).
+//! indexes) into a [`SchemaDocument`] (`GraphSchema` is a type alias for
+//! compatibility). Serialised to JSON, a [`SchemaDocument`] shares one unified
+//! Schema Spec v1 shape with Python `export_schema(models)` and
+//! `voyager introspect --format json`.
 //!
 //! # What a live database cannot report
 //!
@@ -63,10 +60,19 @@ pub use pgq::{PgqSupport, no_pgq_support_message, probe_pgq_support};
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
-use serde_json::{Map, Value};
 
 use crate::error::{NetError, Result};
 use crate::uri::{DatabaseProtocol, ParsedUri};
+use voyager_ogm::FieldType;
+
+pub use voyager_ogm::schema_ir::{
+    Confidence, ConstraintEntry, ConstraintKind, EntityKind, IndexEntry, NodeEntry, PgqElementKind,
+    PgqElementMapping, PgqPhysicalSchema, PropertyEntry, RelationshipEntry, SCHEMA_SPEC_VERSION,
+    SchemaDocument, SchemaSource, SourceKind, VectorInfo,
+};
+
+/// Backwards-compatible alias for [`SchemaDocument`].
+pub type GraphSchema = SchemaDocument;
 
 /// Default number of entities sampled per label or relationship type.
 pub const DEFAULT_SAMPLE_SIZE: usize = 1000;
@@ -87,199 +93,7 @@ impl Default for IntrospectOptions {
     }
 }
 
-/// A database's graph schema, in the shape of the Python `export_schema` dict.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct GraphSchema {
-    /// One entry per node label, sorted by label.
-    pub nodes: Vec<NodeEntry>,
-    /// One entry per relationship type, sorted by type.
-    pub relationships: Vec<RelationshipEntry>,
-    /// Every constraint the engine reports.
-    pub constraints: Vec<ConstraintEntry>,
-    /// Every index the engine reports.
-    pub indexes: Vec<IndexEntry>,
-    /// Where the schema was read from.
-    pub source: SourceInfo,
-}
-
-impl GraphSchema {
-    /// Returns the schema as a JSON value (key order is stable).
-    pub fn to_json_value(&self) -> Value {
-        serde_json::to_value(self).unwrap_or(Value::Null)
-    }
-}
-
-/// A node label.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct NodeEntry {
-    /// The label.
-    pub name: String,
-    /// Always `null`: a database has no model class.
-    pub model: Option<String>,
-    /// `[name]`.
-    pub labels: Vec<String>,
-    /// Always `null`.
-    pub description: Option<String>,
-    /// The property of a single-property key constraint, else `null`.
-    pub primary_key: Option<String>,
-    /// Properties keyed by property name, sorted by name.
-    pub properties: BTreeMap<String, PropertyEntry>,
-    /// Always `null`: relationship attributes are declared on Node models.
-    pub relationship_attributes: Option<Vec<Value>>,
-}
-
-/// A relationship type.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct RelationshipEntry {
-    /// The relationship type.
-    pub name: String,
-    /// Always `null`.
-    pub model: Option<String>,
-    /// The relationship type.
-    #[serde(rename = "type")]
-    pub type_name: String,
-    /// Labels of sampled (or declared) source nodes, sorted.
-    pub source_labels: Vec<String>,
-    /// Labels of sampled (or declared) target nodes, sorted.
-    pub target_labels: Vec<String>,
-    /// Always `true`: stored relationships are directed.
-    pub directed: bool,
-    /// Always `null`.
-    pub description: Option<String>,
-    /// Properties keyed by property name, sorted by name.
-    pub properties: BTreeMap<String, PropertyEntry>,
-}
-
-/// A property of a node label or relationship type.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PropertyEntry {
-    /// Property name.
-    pub name: String,
-    /// Always `null`: a database has no Python attribute name.
-    pub attribute: Option<String>,
-    /// Type name (`STRING`, `INTEGER`, `FLOAT`, `BOOLEAN`, `DATE`, `DATETIME`,
-    /// `DURATION`, `LIST`, `MAP`, `POINT`, ...), `ANY` for mixed values,
-    /// `null` when unknown.
-    #[serde(rename = "type")]
-    pub type_name: Option<String>,
-    /// `false` only when an existence or key constraint requires a value.
-    pub nullable: bool,
-    /// `true` for a single-property key constraint, else `null`.
-    pub primary_key: Option<bool>,
-    /// `true` for a single-property uniqueness or key constraint.
-    pub unique: bool,
-    /// `true` for a single-property index that does not back a constraint.
-    pub indexed: bool,
-    /// The kind of that index (`BTREE`, `TEXT`, `POINT`, `VECTOR`, ...).
-    pub index_type: Option<String>,
-    /// Always `null`.
-    pub description: Option<String>,
-    /// Always `null`.
-    pub has_default: Option<bool>,
-    /// Always `null`: `Field` value constraints are not stored by the engine.
-    pub constraints: Option<Map<String, Value>>,
-    /// Vector index settings, when a vector index reports them.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub vector: Option<VectorInfo>,
-}
-
-impl PropertyEntry {
-    fn new(name: &str) -> Self {
-        Self {
-            name: name.to_string(),
-            attribute: None,
-            type_name: None,
-            nullable: true,
-            primary_key: None,
-            unique: false,
-            indexed: false,
-            index_type: None,
-            description: None,
-            has_default: None,
-            constraints: None,
-            vector: None,
-        }
-    }
-}
-
-/// Vector index settings of a property.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct VectorInfo {
-    /// Vector dimensions, when reported.
-    pub dimensions: Option<i64>,
-    /// Similarity function (`cosine`, `euclidean`, `dot`), when reported.
-    pub similarity: Option<String>,
-    /// Index name, when reported.
-    pub index_name: Option<String>,
-}
-
-/// Whether a catalog entry applies to nodes or relationships.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EntityKind {
-    /// A node label.
-    Node,
-    /// A relationship type.
-    Relationship,
-}
-
-/// Normalised constraint kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ConstraintKind {
-    /// Uniqueness over the listed properties.
-    Unique,
-    /// Existence (`NOT NULL`) of each listed property.
-    Exists,
-    /// Key: uniqueness and existence (Neo4j `NODE_KEY`, SQL `PRIMARY KEY`).
-    Key,
-    /// Property value type.
-    Type,
-}
-
-/// A constraint as the engine reports it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct ConstraintEntry {
-    /// Node or relationship.
-    pub entity: EntityKind,
-    /// The constrained label or relationship type.
-    pub label_or_type: String,
-    /// Constrained properties, in constraint order.
-    pub properties: Vec<String>,
-    /// Normalised kind.
-    pub kind: ConstraintKind,
-    /// Normalised property type of a type constraint.
-    pub property_type: Option<String>,
-    /// Constraint name, when the engine names constraints.
-    pub name: Option<String>,
-    /// The engine's own constraint type string.
-    pub engine_type: String,
-}
-
-/// An index as the engine reports it.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct IndexEntry {
-    /// Node or relationship.
-    pub entity: EntityKind,
-    /// Indexed labels or relationship types (empty for a token lookup index).
-    pub labels_or_types: Vec<String>,
-    /// Indexed properties, in index order (empty for a label or type index).
-    pub properties: Vec<String>,
-    /// Normalised kind: `BTREE`, `TEXT`, `POINT`, `VECTOR`, `FULLTEXT`,
-    /// `LOOKUP` (token lookup) or `LABEL` (label or type only).
-    pub index_type: String,
-    /// Index name, when the engine names indexes.
-    pub name: Option<String>,
-    /// Name of the constraint the index backs, if any.
-    pub owning_constraint: Option<String>,
-    /// The engine's own index type string.
-    pub engine_type: String,
-    /// Engine-specific index options (for example a vector configuration).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub options: Option<Value>,
-}
-
-/// Where a [`GraphSchema`] was read from.
+/// Where a [`SchemaDocument`] was read from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SourceInfo {
     /// `neo4j`, `memgraph`, `falkordb` or `postgresql`.
@@ -294,17 +108,33 @@ pub struct SourceInfo {
     pub sample_size: usize,
 }
 
-/// Collects catalog facts and assembles a [`GraphSchema`].
+impl From<SourceInfo> for SchemaSource {
+    fn from(info: SourceInfo) -> Self {
+        Self {
+            kind: SourceKind::Observed,
+            engine: Some(info.engine),
+            server_version: info.server_version,
+            edition: info.edition,
+            database: info.database,
+            sample_size: Some(info.sample_size),
+        }
+    }
+}
+
+/// Collects catalog facts and assembles a [`SchemaDocument`].
 #[derive(Debug, Default)]
 pub struct SchemaBuilder {
     labels: BTreeSet<String>,
     rel_types: BTreeSet<String>,
     node_types: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     rel_types_props: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    sampled_field_types: BTreeMap<(EntityKind, String, String), BTreeSet<FieldType>>,
     endpoints: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
     constraints: Vec<ConstraintEntry>,
     indexes: Vec<IndexEntry>,
     declared_types: BTreeMap<(EntityKind, String, String), String>,
+    declared_field_types: BTreeMap<(EntityKind, String, String), FieldType>,
+    physical: Option<PgqPhysicalSchema>,
 }
 
 impl SchemaBuilder {
@@ -352,8 +182,16 @@ impl SchemaBuilder {
             .or_default()
             .entry(property.to_string())
             .or_default();
-        if let Some(normalised) = type_name.and_then(parse::normalize_value_type) {
-            types.insert(normalised);
+        if let Some(raw) = type_name {
+            if let Some(normalised) = parse::normalize_value_type(raw) {
+                types.insert(normalised);
+            }
+            if let Some(ft) = parse::parse_value_field_type(raw) {
+                self.sampled_field_types
+                    .entry((entity, owner.to_string(), property.to_string()))
+                    .or_default()
+                    .insert(ft);
+            }
         }
     }
 
@@ -422,12 +260,56 @@ impl SchemaBuilder {
         );
     }
 
-    /// Assembles the schema.
-    pub fn finish(self, source: SourceInfo) -> GraphSchema {
-        let mut constraints = self.constraints;
+    /// Records a declared [`FieldType`] (preserving list element types) alongside
+    /// the normalised base type name.
+    pub fn declare_field_type(
+        &mut self,
+        entity: EntityKind,
+        owner: &str,
+        property: &str,
+        base_type_name: &str,
+        field_type: FieldType,
+    ) {
+        self.declare_property_type(entity, owner, property, base_type_name);
+        self.declared_field_types.insert(
+            (entity, owner.to_string(), property.to_string()),
+            field_type,
+        );
+    }
+
+    /// Attaches the PostgreSQL SQL/PGQ physical catalog block.
+    pub fn set_physical(&mut self, physical: PgqPhysicalSchema) {
+        self.physical = Some(physical);
+    }
+
+    /// Assembles the [`SchemaDocument`].
+    pub fn finish(mut self, source: SourceInfo) -> SchemaDocument {
+        let is_catalog_engine = source.engine.eq_ignore_ascii_case("postgresql");
+        let doc_confidence = if is_catalog_engine {
+            Confidence::Catalog
+        } else {
+            Confidence::Sampled
+        };
+
+        let mut constraints = std::mem::take(&mut self.constraints);
+        if !is_catalog_engine {
+            for c in &mut constraints {
+                if c.confidence.is_none() {
+                    c.confidence = Some(Confidence::Catalog);
+                }
+            }
+        }
         constraints.sort();
         constraints.dedup();
-        let mut indexes = self.indexes;
+
+        let mut indexes = std::mem::take(&mut self.indexes);
+        if !is_catalog_engine {
+            for idx in &mut indexes {
+                if idx.confidence.is_none() {
+                    idx.confidence = Some(Confidence::Catalog);
+                }
+            }
+        }
         indexes.sort_by(|left, right| {
             (
                 left.entity,
@@ -450,13 +332,12 @@ impl SchemaBuilder {
             .labels
             .iter()
             .map(|label| {
-                let properties = build_properties(
+                let properties = self.build_properties(
                     EntityKind::Node,
                     label,
                     self.node_types.get(label),
                     &constraints,
                     &indexes,
-                    &self.declared_types,
                 );
                 let primary_key = key_property(EntityKind::Node, label, &constraints);
                 NodeEntry {
@@ -467,6 +348,7 @@ impl SchemaBuilder {
                     primary_key,
                     properties,
                     relationship_attributes: None,
+                    confidence: None,
                 }
             })
             .collect();
@@ -475,13 +357,12 @@ impl SchemaBuilder {
             .rel_types
             .iter()
             .map(|rel_type| {
-                let properties = build_properties(
+                let properties = self.build_properties(
                     EntityKind::Relationship,
                     rel_type,
                     self.rel_types_props.get(rel_type),
                     &constraints,
                     &indexes,
-                    &self.declared_types,
                 );
                 let (source_labels, target_labels) = self
                     .endpoints
@@ -502,17 +383,134 @@ impl SchemaBuilder {
                     directed: true,
                     description: None,
                     properties,
+                    confidence: None,
                 }
             })
             .collect();
 
-        GraphSchema {
+        SchemaDocument {
+            schema_version: SCHEMA_SPEC_VERSION,
+            source: source.into(),
+            confidence: doc_confidence,
             nodes,
             relationships,
             constraints,
             indexes,
-            source,
+            physical: self.physical,
         }
+    }
+
+    fn build_properties(
+        &self,
+        entity: EntityKind,
+        owner: &str,
+        sampled: Option<&BTreeMap<String, BTreeSet<String>>>,
+        constraints: &[ConstraintEntry],
+        indexes: &[IndexEntry],
+    ) -> BTreeMap<String, PropertyEntry> {
+        let mut properties: BTreeMap<String, PropertyEntry> = BTreeMap::new();
+
+        if let Some(sampled) = sampled {
+            for (name, types) in sampled {
+                let mut property = PropertyEntry::new_observed(name);
+                property.type_name = match types.len() {
+                    0 => None,
+                    1 => types.iter().next().cloned(),
+                    _ => Some("ANY".to_string()),
+                };
+                if property.type_name.as_deref() == Some("LIST")
+                    && let Some(fts) =
+                        self.sampled_field_types
+                            .get(&(entity, owner.to_string(), name.clone()))
+                    && fts.len() == 1
+                    && let Some(ft) = fts.iter().next()
+                {
+                    property.element_type = ft.list_element_type();
+                }
+                properties.insert(name.clone(), property);
+            }
+        }
+
+        for constraint in constraints
+            .iter()
+            .filter(|c| c.entity == entity && c.label_or_type == owner)
+        {
+            for name in &constraint.properties {
+                let property = properties
+                    .entry(name.clone())
+                    .or_insert_with(|| PropertyEntry::new_observed(name));
+                let single = constraint.properties.len() == 1;
+                match constraint.kind {
+                    ConstraintKind::Unique => {
+                        if single {
+                            property.unique = true;
+                        }
+                    }
+                    ConstraintKind::Exists => property.nullable = false,
+                    ConstraintKind::Key => {
+                        property.nullable = false;
+                        if single {
+                            property.unique = true;
+                            property.primary_key = Some(true);
+                        }
+                    }
+                    ConstraintKind::Type => {
+                        if let Some(type_name) = &constraint.property_type {
+                            let parsed = FieldType::parse_str(type_name);
+                            property.type_name = Some(parsed.as_str().to_string());
+                            property.element_type = parsed.list_element_type();
+                        }
+                    }
+                }
+            }
+        }
+
+        for index in indexes.iter().filter(|i| {
+            i.entity == entity
+                && i.labels_or_types.len() == 1
+                && i.labels_or_types[0] == owner
+                && !i.properties.is_empty()
+        }) {
+            for name in &index.properties {
+                properties
+                    .entry(name.clone())
+                    .or_insert_with(|| PropertyEntry::new_observed(name));
+            }
+            if index.properties.len() != 1 || index.owning_constraint.is_some() {
+                continue;
+            }
+            let name = &index.properties[0];
+            let Some(property) = properties.get_mut(name) else {
+                continue;
+            };
+            if index.index_type == "FULLTEXT" {
+                continue;
+            }
+            if !property.indexed || property.index_type.as_deref() == Some("BTREE") {
+                property.indexed = true;
+                property.index_type = Some(index.index_type.clone());
+            }
+            if index.index_type == "VECTOR" {
+                property.vector = Some(parse::vector_info(index));
+            }
+        }
+
+        for ((kind, declared_owner, name), type_name) in &self.declared_types {
+            if *kind == entity && declared_owner == owner {
+                if let Some(property) = properties.get_mut(name) {
+                    property.type_name = Some(type_name.clone());
+                    if let Some(ft) = self.declared_field_types.get(&(
+                        entity,
+                        declared_owner.clone(),
+                        name.clone(),
+                    )) {
+                        property.element_type = ft.list_element_type();
+                    }
+                }
+            }
+        }
+
+        properties
     }
 }
 
@@ -530,101 +528,6 @@ fn key_property(
                 && c.properties.len() == 1
         })
         .map(|c| c.properties[0].clone())
-}
-
-fn build_properties(
-    entity: EntityKind,
-    owner: &str,
-    sampled: Option<&BTreeMap<String, BTreeSet<String>>>,
-    constraints: &[ConstraintEntry],
-    indexes: &[IndexEntry],
-    declared: &BTreeMap<(EntityKind, String, String), String>,
-) -> BTreeMap<String, PropertyEntry> {
-    let mut properties: BTreeMap<String, PropertyEntry> = BTreeMap::new();
-
-    if let Some(sampled) = sampled {
-        for (name, types) in sampled {
-            let mut property = PropertyEntry::new(name);
-            property.type_name = match types.len() {
-                0 => None,
-                1 => types.iter().next().cloned(),
-                _ => Some("ANY".to_string()),
-            };
-            properties.insert(name.clone(), property);
-        }
-    }
-
-    for constraint in constraints
-        .iter()
-        .filter(|c| c.entity == entity && c.label_or_type == owner)
-    {
-        for name in &constraint.properties {
-            let property = properties
-                .entry(name.clone())
-                .or_insert_with(|| PropertyEntry::new(name));
-            let single = constraint.properties.len() == 1;
-            match constraint.kind {
-                ConstraintKind::Unique => {
-                    if single {
-                        property.unique = true;
-                    }
-                }
-                ConstraintKind::Exists => property.nullable = false,
-                ConstraintKind::Key => {
-                    property.nullable = false;
-                    if single {
-                        property.unique = true;
-                        property.primary_key = Some(true);
-                    }
-                }
-                ConstraintKind::Type => {
-                    if let Some(type_name) = &constraint.property_type {
-                        property.type_name = Some(type_name.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    for index in indexes.iter().filter(|i| {
-        i.entity == entity
-            && i.labels_or_types.len() == 1
-            && i.labels_or_types[0] == owner
-            && !i.properties.is_empty()
-    }) {
-        for name in &index.properties {
-            properties
-                .entry(name.clone())
-                .or_insert_with(|| PropertyEntry::new(name));
-        }
-        if index.properties.len() != 1 || index.owning_constraint.is_some() {
-            continue;
-        }
-        let name = &index.properties[0];
-        let Some(property) = properties.get_mut(name) else {
-            continue;
-        };
-        if index.index_type == "FULLTEXT" {
-            continue;
-        }
-        if !property.indexed || property.index_type.as_deref() == Some("BTREE") {
-            property.indexed = true;
-            property.index_type = Some(index.index_type.clone());
-        }
-        if index.index_type == "VECTOR" {
-            property.vector = Some(parse::vector_info(index));
-        }
-    }
-
-    for ((kind, declared_owner, name), type_name) in declared {
-        if *kind == entity && declared_owner == owner {
-            if let Some(property) = properties.get_mut(name) {
-                property.type_name = Some(type_name.clone());
-            }
-        }
-    }
-
-    properties
 }
 
 /// Describes an introspection error for users: core errors (such as

@@ -89,6 +89,7 @@ fn own(schema: &Value, prefix: &str) -> Value {
     };
     let starts = |value: &Value| value.as_str().is_some_and(|s| s.starts_with(prefix));
     json!({
+        "schema_version": schema["schema_version"],
         "nodes": keep("nodes", &|item| starts(&item["name"])),
         "relationships": keep("relationships", &|item| starts(&item["name"])),
         "constraints": keep("constraints", &|item| starts(&item["label_or_type"])),
@@ -98,6 +99,8 @@ fn own(schema: &Value, prefix: &str) -> Value {
                 .is_some_and(|labels| labels.iter().any(starts))
         }),
         "source": schema["source"],
+        "confidence": schema["confidence"],
+        "physical": schema["physical"],
     })
 }
 
@@ -209,7 +212,10 @@ async fn live_introspect_neo4j() {
     let cli = own(&cli.expect("cli"), &prefix);
     let library = own(&library.expect("library"), &prefix);
     assert_eq!(cli, library, "CLI JSON must equal the library result");
+    assert_eq!(cli["schema_version"], 1);
+    assert_eq!(cli["source"]["kind"], "observed");
     assert_eq!(cli["source"]["engine"], "neo4j");
+    assert_eq!(cli["confidence"], "sampled");
     check_common_facts(&cli, &person, &knows);
     assert_eq!(node(&cli, &person)["properties"]["age"]["type"], "ANY");
     assert_eq!(cli["constraints"].as_array().map(Vec::len), Some(1));
@@ -281,7 +287,10 @@ async fn live_introspect_memgraph() {
     let cli = own(&cli.expect("cli"), &prefix);
     let library = own(&library.expect("library"), &prefix);
     assert_eq!(cli, library, "CLI JSON must equal the library result");
+    assert_eq!(cli["schema_version"], 1);
+    assert_eq!(cli["source"]["kind"], "observed");
     assert_eq!(cli["source"]["engine"], "memgraph");
+    assert_eq!(cli["confidence"], "sampled");
     check_common_facts(&cli, &person, &knows);
     let props = &node(&cli, &person)["properties"];
     assert_eq!(props["email"]["nullable"], false, "{cli:#}");
@@ -436,7 +445,10 @@ async fn live_introspect_falkordb() {
     let cli = own(&cli.expect("cli"), &prefix);
     let library = own(&library.expect("library"), &prefix);
     assert_eq!(cli, library, "CLI JSON must equal the library result");
+    assert_eq!(cli["schema_version"], 1);
+    assert_eq!(cli["source"]["kind"], "observed");
     assert_eq!(cli["source"]["engine"], "falkordb");
+    assert_eq!(cli["confidence"], "sampled");
     assert_eq!(cli["source"]["database"], graph.as_str());
     check_common_facts(&cli, &person, &knows);
     let props = &node(&cli, &person)["properties"];
@@ -542,7 +554,16 @@ async fn live_introspect_postgresql_19() {
     let cli = own(&cli.expect("cli"), &prefix);
     let library = own(&library.expect("library"), &prefix);
     assert_eq!(cli, library, "CLI JSON must equal the library result");
+    assert_eq!(cli["schema_version"], 1);
+    assert_eq!(cli["source"]["kind"], "observed");
     assert_eq!(cli["source"]["engine"], "postgresql");
+    assert_eq!(cli["confidence"], "catalog");
+    assert_eq!(cli["physical"]["graph"], graph);
+    assert!(
+        cli["physical"]["elements"]
+            .as_array()
+            .is_some_and(|e| e.len() >= 2)
+    );
     check_common_facts(&cli, &person, &knows);
     let person_node = node(&cli, &person);
     assert_eq!(person_node["primary_key"], "pid", "{cli:#}");

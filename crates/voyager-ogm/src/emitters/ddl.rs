@@ -21,7 +21,10 @@ pub fn field_type_to_neo4j(ft: &FieldType) -> &'static str {
         FieldType::Boolean => "BOOLEAN",
         FieldType::DateTime => "DATETIME",
         FieldType::Date => "DATE",
+        FieldType::Time => "TIME",
         FieldType::Duration => "DURATION",
+        FieldType::Bytes => "ANY",
+        FieldType::Point => "POINT",
         FieldType::List(_) => "LIST",
         FieldType::Map => "MAP",
         FieldType::Any => "ANY",
@@ -32,7 +35,9 @@ pub fn field_type_to_neo4j(ft: &FieldType) -> &'static str {
             "BOOLEAN" | "BOOL" => "BOOLEAN",
             "DATETIME" | "TIMESTAMP" => "DATETIME",
             "DATE" => "DATE",
+            "TIME" | "LOCAL TIME" | "ZONED TIME" => "TIME",
             "DURATION" | "INTERVAL" => "DURATION",
+            "POINT" => "POINT",
             "LIST" | "ARRAY" => "LIST",
             "MAP" | "DICT" => "MAP",
             _ => "ANY",
@@ -49,7 +54,10 @@ pub fn field_type_to_gql(ft: &FieldType) -> &'static str {
         FieldType::Boolean => "BOOLEAN",
         FieldType::DateTime => "DATETIME",
         FieldType::Date => "DATE",
+        FieldType::Time => "TIME",
         FieldType::Duration => "DURATION",
+        FieldType::Bytes => "BYTES",
+        FieldType::Point => "POINT",
         FieldType::List(_) => "LIST",
         FieldType::Map => "MAP",
         FieldType::Any => "ANY",
@@ -60,7 +68,10 @@ pub fn field_type_to_gql(ft: &FieldType) -> &'static str {
             "BOOLEAN" | "BOOL" => "BOOLEAN",
             "DATETIME" | "TIMESTAMP" => "DATETIME",
             "DATE" => "DATE",
+            "TIME" | "LOCAL TIME" | "ZONED TIME" => "TIME",
             "DURATION" | "INTERVAL" => "DURATION",
+            "BYTES" | "BYTEA" | "BLOB" => "BYTES",
+            "POINT" => "POINT",
             "LIST" | "ARRAY" => "LIST",
             _ => "ANY",
         },
@@ -77,8 +88,11 @@ fn postgres_list_type(inner: &FieldType) -> Option<&'static str> {
         FieldType::Float64 => Some("DOUBLE PRECISION[]"),
         FieldType::Boolean => Some("BOOLEAN[]"),
         FieldType::Date => Some("DATE[]"),
+        FieldType::Time => Some("TIME WITHOUT TIME ZONE[]"),
         FieldType::DateTime => Some("TIMESTAMP WITH TIME ZONE[]"),
         FieldType::Duration => Some("INTERVAL[]"),
+        FieldType::Bytes => Some("BYTEA[]"),
+        FieldType::Point => Some("POINT[]"),
         FieldType::Map | FieldType::List(_) => Some("JSONB"),
         FieldType::Custom(custom) => match FieldType::parse_str(custom) {
             FieldType::Custom(upper) => match upper.as_str() {
@@ -110,7 +124,10 @@ pub fn field_type_to_pgq(ft: &FieldType) -> &'static str {
         FieldType::Boolean => "BOOLEAN",
         FieldType::DateTime => "TIMESTAMP WITH TIME ZONE",
         FieldType::Date => "DATE",
+        FieldType::Time => "TIME WITHOUT TIME ZONE",
         FieldType::Duration => "INTERVAL",
+        FieldType::Bytes => "BYTEA",
+        FieldType::Point => "POINT",
         FieldType::List(inner) => postgres_list_type(inner).unwrap_or("TEXT[]"),
         FieldType::Map => "JSON",
         FieldType::Any => "VARCHAR",
@@ -121,7 +138,10 @@ pub fn field_type_to_pgq(ft: &FieldType) -> &'static str {
             "BOOLEAN" | "BOOL" => "BOOLEAN",
             "DATETIME" | "TIMESTAMP" => "TIMESTAMP WITH TIME ZONE",
             "DATE" => "DATE",
+            "TIME" | "TIMETZ" => "TIME WITHOUT TIME ZONE",
             "DURATION" | "INTERVAL" => "INTERVAL",
+            "BYTES" | "BYTEA" | "BLOB" => "BYTEA",
+            "POINT" => "POINT",
             "LIST" | "ARRAY" => "TEXT[]",
             "MAP" | "JSON" | "JSONB" => "JSON",
             _ => "VARCHAR",
@@ -773,7 +793,22 @@ pub fn field_type_to_sql(ft: &FieldType, dialect: DdlDialect, field_name: &str) 
             _ => "TIMESTAMP WITH TIME ZONE".to_string(),
         }),
         FieldType::Date => Ok("DATE".to_string()),
+        FieldType::Time => Ok(match dialect {
+            DdlDialect::DuckDb => "TIME".to_string(),
+            _ => "TIME WITHOUT TIME ZONE".to_string(),
+        }),
         FieldType::Duration => Ok("INTERVAL".to_string()),
+        FieldType::Bytes => Ok(match dialect {
+            DdlDialect::DuckDb => "BLOB".to_string(),
+            _ => "BYTEA".to_string(),
+        }),
+        FieldType::Point => match dialect {
+            DdlDialect::DuckDb => Err(Error::UnsupportedFeature {
+                dialect: dialect_name.to_string(),
+                feature: format!("column '{field_name}' of type POINT"),
+            }),
+            _ => Ok("POINT".to_string()),
+        },
         FieldType::Map => Ok(match dialect {
             DdlDialect::DuckDb => "JSON".to_string(),
             _ => "JSONB".to_string(),
@@ -788,8 +823,14 @@ pub fn field_type_to_sql(ft: &FieldType, dialect: DdlDialect, field_name: &str) 
             (DdlDialect::DuckDb, FieldType::Float64) => Ok("DOUBLE PRECISION[]".to_string()),
             (DdlDialect::DuckDb, FieldType::Boolean) => Ok("BOOLEAN[]".to_string()),
             (DdlDialect::DuckDb, FieldType::Date) => Ok("DATE[]".to_string()),
+            (DdlDialect::DuckDb, FieldType::Time) => Ok("TIME[]".to_string()),
             (DdlDialect::DuckDb, FieldType::DateTime) => Ok("TIMESTAMPTZ[]".to_string()),
             (DdlDialect::DuckDb, FieldType::Duration) => Ok("INTERVAL[]".to_string()),
+            (DdlDialect::DuckDb, FieldType::Bytes) => Ok("BLOB[]".to_string()),
+            (DdlDialect::DuckDb, FieldType::Point) => Err(Error::UnsupportedFeature {
+                dialect: dialect_name.to_string(),
+                feature: format!("column '{field_name}' of type LIST<POINT>"),
+            }),
             (DdlDialect::DuckDb, FieldType::Map | FieldType::List(_)) => Ok("JSON".to_string()),
             (DdlDialect::DuckDb, FieldType::Custom(custom)) => {
                 let inner_sql =
@@ -1375,6 +1416,93 @@ impl DdlOp {
 
 pub use crate::schema::DdlDialect;
 
+/// Default graph key name for FalkorDB constraint DDL when no explicit graph name is supplied.
+pub const DEFAULT_FALKORDB_GRAPH: &str = "voyager_graph";
+
+fn resolve_falkordb_graph_name(graph_name: Option<&str>) -> Result<&str> {
+    let target = graph_name.unwrap_or(DEFAULT_FALKORDB_GRAPH);
+    if target.is_empty() || target.chars().any(char::is_whitespace) {
+        return Err(Error::EmissionError(format!(
+            "Invalid FalkorDB graph name '{target}': must be non-empty and contain no whitespace"
+        )));
+    }
+    Ok(target)
+}
+
+fn validate_falkordb_token(kind: &str, token: &str) -> Result<()> {
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return Err(Error::EmissionError(format!(
+            "Invalid FalkorDB {kind} '{token}': must be non-empty and contain no whitespace"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum FalkorEntityKind {
+    Node,
+    Relationship,
+}
+
+impl FalkorEntityKind {
+    fn command_keyword(self) -> &'static str {
+        match self {
+            Self::Node => "NODE",
+            Self::Relationship => "RELATIONSHIP",
+        }
+    }
+
+    fn index_pattern(self, label_or_type: &str, prop: &str) -> String {
+        match self {
+            Self::Node => format!("FOR (n:{label_or_type}) ON (n.{prop})"),
+            Self::Relationship => format!("FOR ()-[r:{label_or_type}]-() ON (r.{prop})"),
+        }
+    }
+}
+
+fn emit_falkordb_constraint_commands<'a>(
+    fields: impl Iterator<Item = &'a FieldDescriptor>,
+    entity_kind: FalkorEntityKind,
+    label_or_type: &str,
+    graph_name: Option<&str>,
+    is_drop: bool,
+) -> Result<Vec<String>> {
+    let target_graph = resolve_falkordb_graph_name(graph_name)?;
+    validate_falkordb_token("label/type", label_or_type)?;
+    let entity_kw = entity_kind.command_keyword();
+    let mut statements = Vec::new();
+    for field in fields {
+        let db_name = &field.name;
+        let is_unique = field.unique || field.primary_key;
+        let is_mandatory = field.emits_existence_constraint();
+        if !is_unique && !is_mandatory {
+            continue;
+        }
+        validate_falkordb_token("property name", db_name)?;
+        if is_unique {
+            let pattern = entity_kind.index_pattern(label_or_type, db_name);
+            if is_drop {
+                statements.push(format!(
+                    "GRAPH.CONSTRAINT DROP {target_graph} UNIQUE {entity_kw} {label_or_type} PROPERTIES 1 {db_name}"
+                ));
+                statements.push(format!("DROP INDEX {pattern}"));
+            } else {
+                statements.push(format!("CREATE INDEX {pattern}"));
+                statements.push(format!(
+                    "GRAPH.CONSTRAINT CREATE {target_graph} UNIQUE {entity_kw} {label_or_type} PROPERTIES 1 {db_name}"
+                ));
+            }
+        }
+        if is_mandatory {
+            let verb = if is_drop { "DROP" } else { "CREATE" };
+            statements.push(format!(
+                "GRAPH.CONSTRAINT {verb} {target_graph} MANDATORY {entity_kw} {label_or_type} PROPERTIES 1 {db_name}"
+            ));
+        }
+    }
+    Ok(statements)
+}
+
 /// Checks dialect compatibility for a given DDL operation, returning the dialect family.
 ///
 /// The alias table lives in [`DdlDialect::parse_str`] and is shared with query
@@ -1396,14 +1524,6 @@ pub fn ensure_ddl_supported(dialect: &str, op: DdlOp) -> Result<DdlDialect> {
                     "Cypher '{}' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. CREATE INDEX ON \"<graph>\".\"<Label>\" USING gin (properties)).",
                     op.name()
                 ),
-            })
-        }
-        DdlDialect::FalkorDb
-            if matches!(op, DdlOp::CreateConstraint | DdlOp::DropConstraint) =>
-        {
-            Err(Error::UnsupportedDialect {
-                dialect: "FalkorDB".to_string(),
-                feature: "openCypher constraint queries in GRAPH.QUERY. Constraints in FalkorDB must be managed via native Redis commands ('GRAPH.CONSTRAINT CREATE/DROP <graph_name> UNIQUE NODE <label> PROPERTIES 1 <prop>').".to_string(),
             })
         }
         other => Ok(other),
@@ -1919,10 +2039,13 @@ pub fn emit_node_constraint_ddl_with_graph(
 
     match ddl_dialect {
         DdlDialect::FalkorDb => {
-            return Err(Error::UnsupportedDialect {
-                dialect: dialect.to_string(),
-                feature: "constraint DDL queries".to_string(),
-            });
+            return emit_falkordb_constraint_commands(
+                node.fields.values(),
+                FalkorEntityKind::Node,
+                primary_label,
+                graph_name,
+                false,
+            );
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
@@ -2032,10 +2155,13 @@ pub fn emit_rel_constraint_ddl_with_graph(
 
     match ddl_dialect {
         DdlDialect::FalkorDb => {
-            return Err(Error::UnsupportedDialect {
-                dialect: dialect.to_string(),
-                feature: "constraint DDL queries".to_string(),
-            });
+            return emit_falkordb_constraint_commands(
+                rel.fields.values(),
+                FalkorEntityKind::Relationship,
+                type_name,
+                graph_name,
+                false,
+            );
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
@@ -2439,10 +2565,13 @@ pub fn emit_node_drop_constraint_ddl_with_graph(
 
     match ddl_dialect {
         DdlDialect::FalkorDb => {
-            return Err(Error::UnsupportedDialect {
-                dialect: dialect.to_string(),
-                feature: "constraint DDL queries".to_string(),
-            });
+            return emit_falkordb_constraint_commands(
+                node.fields.values(),
+                FalkorEntityKind::Node,
+                primary_label,
+                graph_name,
+                true,
+            );
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);
@@ -2538,10 +2667,13 @@ pub fn emit_rel_drop_constraint_ddl_with_graph(
 
     match ddl_dialect {
         DdlDialect::FalkorDb => {
-            return Err(Error::UnsupportedDialect {
-                dialect: dialect.to_string(),
-                feature: "constraint DDL queries".to_string(),
-            });
+            return emit_falkordb_constraint_commands(
+                rel.fields.values(),
+                FalkorEntityKind::Relationship,
+                type_name,
+                graph_name,
+                true,
+            );
         }
         DdlDialect::Age => {
             let target_graph = graph_name.unwrap_or(DEFAULT_AGE_GRAPH);

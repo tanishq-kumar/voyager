@@ -207,6 +207,9 @@ class TestExportSchema:
         assert props["score"]["type"] == "FLOAT"
         assert props["active"]["type"] == "BOOLEAN"
         assert props["tags"]["type"] == "LIST"
+        assert props["tags"]["element_type"] == "STRING"
+        assert props["wake"]["type"] == "TIME"
+        assert props["home"]["type"] == "POINT"
         assert props["age"]["nullable"] is False
 
     def test_optional_annotations_use_inner_type(self) -> None:
@@ -293,7 +296,14 @@ class TestExportSchema:
         assert len(reg) == before
 
     def test_empty(self) -> None:
-        assert export_schema([]) == {"nodes": [], "relationships": []}
+        empty = export_schema([])
+        assert empty["schema_version"] == 1
+        assert empty["source"]["kind"] == "declared"
+        assert empty["confidence"] == "catalog"
+        assert empty["nodes"] == []
+        assert empty["relationships"] == []
+        assert empty["constraints"] == []
+        assert empty["indexes"] == []
 
     @pytest.mark.parametrize("bad", [ExpPerson, [object], [Node], ["ExpPerson"], [ExpPerson()]])
     def test_rejects_non_models(self, bad: Any) -> None:

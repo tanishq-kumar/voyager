@@ -153,7 +153,7 @@ from voyager_ogm.schema import (
     fulltext_index,
     resolve_fulltext_search,
 )
-from voyager_ogm.schema_export import export_schema, introspect_schema
+from voyager_ogm.schema_export import diff_schemas, export_schema, introspect_schema
 from voyager_ogm.session import (
     AsyncSession,
     ExecutionResult,
@@ -382,6 +382,7 @@ __all__ = [
     "json_default",
     "explain",
     "explore",
+    "diff_schemas",
     "export_schema",
     "introspect_schema",
     "expressions",

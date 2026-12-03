@@ -30,6 +30,9 @@ pub mod emitters;
 pub mod error;
 pub mod optimizer;
 pub mod schema;
+pub mod schema_diff;
+#[cfg(feature = "serde")]
+pub mod schema_ir;
 mod scope;
 #[cfg(feature = "serde")]
 pub mod spec;
@@ -48,9 +51,9 @@ pub use builder::QueryBuilder;
 pub use cache::{CacheMetrics, CompiledQueryCache, global_query_cache};
 pub use compile::{CompileInput, CompileOptions, DEFAULT_PGQ_GRAPH, Dialect, compile};
 pub use emitters::{
-    AgeEmitter, CypherEmitter, DEFAULT_AGE_GRAPH, IsoGqlEmitter, SUPPORTED_QUERY_DIALECT_ALIASES,
-    SUPPORTED_QUERY_DIALECTS, SqlPgqEmitter, SqlPgqFlavor, emit_cypher_drop_node_ddl,
-    emit_cypher_drop_rel_ddl, emit_cypher_node_ddl, emit_cypher_rel_ddl,
+    AgeEmitter, CypherEmitter, DEFAULT_AGE_GRAPH, DEFAULT_FALKORDB_GRAPH, IsoGqlEmitter,
+    SUPPORTED_QUERY_DIALECT_ALIASES, SUPPORTED_QUERY_DIALECTS, SqlPgqEmitter, SqlPgqFlavor,
+    emit_cypher_drop_node_ddl, emit_cypher_drop_rel_ddl, emit_cypher_node_ddl, emit_cypher_rel_ddl,
     emit_cypher25_drop_graph_type_ddl, emit_cypher25_graph_type_ddl, emit_gql_alter_node_ddl,
     emit_gql_alter_rel_ddl, emit_gql_drop_graph_type_ddl, emit_gql_graph_type_ddl,
     emit_memgraph_drop_node_ddl, emit_memgraph_drop_rel_ddl, emit_memgraph_node_ddl,
@@ -74,6 +77,19 @@ pub use schema::{
     SchemaRegistry, SchemaSnapshot, VectorIndexConfig, VectorSimilarity, adapt_tantivy_query,
     canonical_fulltext_index_name, canonical_vector_index_name, global_schema_registry,
     resolve_fulltext_search,
+};
+pub use schema_diff::{
+    DiffChangeKind, DiffSeverity, EngineCapabilities, EngineTarget, TypeEquivalenceClass,
+    normalize_index_kind,
+};
+#[cfg(feature = "serde")]
+pub use schema_diff::{SchemaChange, SchemaDiff};
+#[cfg(feature = "serde")]
+pub use schema_ir::{
+    Confidence, ConstraintEntry, ConstraintKind, DeclaredModelExtras, DeclaredPropertyExtras,
+    EntityKind, IndexEntry, NodeEntry, PgqElementKind, PgqElementMapping, PgqPhysicalSchema,
+    PropertyEntry, RelationshipEntry, SCHEMA_SPEC_VERSION, SchemaDocument, SchemaSource,
+    SourceKind, VectorInfo,
 };
 pub use topology::{GraphTopology, TopologyEdge, TopologyNode};
 pub use transaction::{

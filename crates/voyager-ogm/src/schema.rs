@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::topology::GraphTopology;
 
 /// Data types supported for graph model properties across dialects.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum FieldType {
     /// Textual UTF-8 string.
@@ -32,8 +32,14 @@ pub enum FieldType {
     DateTime,
     /// Calendar date (YYYY-MM-DD).
     Date,
+    /// Time of day (naive or with timezone offset).
+    Time,
     /// Temporal duration / interval.
     Duration,
+    /// Raw binary byte sequence.
+    Bytes,
+    /// Spatial 2D or 3D point.
+    Point,
     /// Columnar or homogeneous array of nested items.
     List(Box<FieldType>),
     /// Dynamic key-value dictionary / map.
@@ -45,7 +51,7 @@ pub enum FieldType {
 }
 
 impl FieldType {
-    /// Returns the canonical uppercase type name string.
+    /// Returns the canonical uppercase base type name string.
     pub fn as_str(&self) -> &str {
         match self {
             Self::String => "STRING",
@@ -54,7 +60,10 @@ impl FieldType {
             Self::Boolean => "BOOLEAN",
             Self::DateTime => "DATETIME",
             Self::Date => "DATE",
+            Self::Time => "TIME",
             Self::Duration => "DURATION",
+            Self::Bytes => "BYTES",
+            Self::Point => "POINT",
             Self::List(_) => "LIST",
             Self::Map => "MAP",
             Self::Any => "ANY",
@@ -62,20 +71,73 @@ impl FieldType {
         }
     }
 
+    /// Returns the full canonical type string, preserving element types on typed `List`s.
+    pub fn canonical_name(&self) -> String {
+        match self {
+            Self::List(inner) => match inner.as_ref() {
+                Self::Any => "LIST".to_string(),
+                other => format!("LIST<{}>", other.canonical_name()),
+            },
+            other => other.as_str().to_string(),
+        }
+    }
+
+    /// Returns the element type canonical string when this is a typed `List` (not `List(Any)`).
+    pub fn list_element_type(&self) -> Option<String> {
+        match self {
+            Self::List(inner) if !matches!(inner.as_ref(), Self::Any) => {
+                Some(inner.canonical_name())
+            }
+            _ => None,
+        }
+    }
+
     /// Parses a case-insensitive type string into a canonical `FieldType`.
+    ///
+    /// Supports parameterized lists (`LIST<STRING>`, `ARRAY<INTEGER>`,
+    /// `LIST<STRING NOT NULL> NOT NULL`) and SQL array syntax (`TEXT[]`,
+    /// `BIGINT[]`, `TEXT[][]`).
     pub fn parse_str(s: &str) -> Self {
-        match s.trim().to_ascii_uppercase().as_str() {
+        let mut upper = s.trim().to_ascii_uppercase();
+        while let Some(stripped) = upper.strip_suffix(" NOT NULL") {
+            upper = stripped.trim_end().to_string();
+        }
+        if upper.is_empty() {
+            return Self::Any;
+        }
+        if let Some(elem) = upper.strip_suffix("[]") {
+            return Self::List(Box::new(Self::parse_str(elem)));
+        }
+        for prefix in ["LIST<", "ARRAY<"] {
+            if let Some(rest) = upper.strip_prefix(prefix)
+                && let Some(inner) = rest.strip_suffix('>')
+            {
+                return Self::List(Box::new(Self::parse_str(inner)));
+            }
+        }
+        match upper.as_str() {
             "STR" | "STRING" | "TEXT" | "VARCHAR" => Self::String,
             "INT" | "INT64" | "INTEGER" | "BIGINT" => Self::Int64,
             "FLOAT" | "FLOAT64" | "DOUBLE" | "REAL" => Self::Float64,
             "BOOL" | "BOOLEAN" => Self::Boolean,
-            "DATETIME" | "TIMESTAMP" => Self::DateTime,
+            "DATETIME" | "TIMESTAMP" | "TIMESTAMPTZ" | "ZONED DATETIME" | "LOCAL DATETIME"
+            | "ZONEDDATETIME" | "LOCALDATETIME" | "LOCAL_DATE_TIME" => Self::DateTime,
             "DATE" => Self::Date,
+            "TIME"
+            | "TIMETZ"
+            | "LOCAL TIME"
+            | "ZONED TIME"
+            | "LOCALTIME"
+            | "ZONEDTIME"
+            | "TIME WITHOUT TIME ZONE"
+            | "TIME WITH TIME ZONE" => Self::Time,
             "DURATION" | "INTERVAL" => Self::Duration,
+            "BYTES" | "BYTEA" | "BLOB" | "BYTEARRAY" => Self::Bytes,
+            "POINT" => Self::Point,
             "LIST" | "ARRAY" => Self::List(Box::new(Self::Any)),
             "MAP" | "DICT" | "OBJECT" => Self::Map,
-            "ANY" => Self::Any,
-            other => Self::Custom(other.to_string()),
+            "ANY" | "PROPERTYVALUE" => Self::Any,
+            _ => Self::Custom(upper),
         }
     }
 
@@ -94,9 +156,11 @@ impl FieldType {
                 )
                 | (Self::Boolean, LiteralValue::Bool(_))
                 | (
-                    Self::DateTime | Self::Date | Self::Duration,
+                    Self::DateTime | Self::Date | Self::Time | Self::Duration,
                     LiteralValue::String(_)
                 )
+                | (Self::Bytes, LiteralValue::List(_) | LiteralValue::String(_))
+                | (Self::Point, LiteralValue::Map(_) | LiteralValue::String(_))
                 | (Self::List(_), LiteralValue::List(_))
                 | (Self::Map, LiteralValue::Map(_))
                 | (Self::Custom(_), _)
@@ -759,6 +823,41 @@ impl FieldDescriptor {
     }
 }
 
+#[cfg(feature = "serde")]
+mod serde_direction_lowercase {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    use crate::ast::Direction;
+
+    pub fn serialize<S>(direction: &Direction, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let value = match direction {
+            Direction::Outgoing => "outgoing",
+            Direction::Incoming => "incoming",
+            Direction::Undirected => "undirected",
+        };
+        serializer.serialize_str(value)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Direction, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.to_ascii_lowercase().as_str() {
+            "outgoing" => Ok(Direction::Outgoing),
+            "incoming" => Ok(Direction::Incoming),
+            "undirected" => Ok(Direction::Undirected),
+            _ => Err(D::Error::unknown_variant(
+                &raw,
+                &["outgoing", "incoming", "undirected"],
+            )),
+        }
+    }
+}
+
 /// Declarative relationship navigation metadata attached to a node model.
 ///
 /// A declaration records the Python attribute name, the graph edge type, the
@@ -772,6 +871,7 @@ pub struct RelationshipDeclaration {
     /// Graph relationship type (e.g. `"KNOWS"`).
     pub rel_type: String,
     /// Direction as seen from the declaring node.
+    #[cfg_attr(feature = "serde", serde(with = "serde_direction_lowercase"))]
     pub direction: Direction,
     /// Target node model name (e.g. `"Person"`).
     pub target_model: String,
@@ -1422,6 +1522,44 @@ impl SchemaRegistry {
             .read()
             .map(|r| r.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Returns `(model_id, NodeSchema)` entries sorted by registration order.
+    pub fn ordered_node_schemas(&self) -> Vec<(String, NodeSchema)> {
+        let Ok(nodes) = self.nodes.read() else {
+            return Vec::new();
+        };
+        let Ok(orders) = self.node_order.read() else {
+            return nodes.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        };
+        let mut entries: Vec<(u64, String, NodeSchema)> = nodes
+            .iter()
+            .map(|(k, v)| (orders.get(k).copied().unwrap_or(0), k.clone(), v.clone()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        entries
+            .into_iter()
+            .map(|(_, id, schema)| (id, schema))
+            .collect()
+    }
+
+    /// Returns `(model_id, RelationshipSchema)` entries sorted by registration order.
+    pub fn ordered_relationship_schemas(&self) -> Vec<(String, RelationshipSchema)> {
+        let Ok(rels) = self.relationships.read() else {
+            return Vec::new();
+        };
+        let Ok(orders) = self.relationship_order.read() else {
+            return rels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        };
+        let mut entries: Vec<(u64, String, RelationshipSchema)> = rels
+            .iter()
+            .map(|(k, v)| (orders.get(k).copied().unwrap_or(0), k.clone(), v.clone()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        entries
+            .into_iter()
+            .map(|(_, id, schema)| (id, schema))
+            .collect()
     }
 
     /// Returns the primary key property for a node or relationship model.

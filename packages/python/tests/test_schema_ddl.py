@@ -706,13 +706,24 @@ def test_dialect_ddl_error_handling():
     with pytest.raises(NotImplementedError, match="SQL:2023 PGQ"):
         SchemaManager.drop_all(pgq_session, User)
 
-    # 2. FalkorDB session
-    falkor_session = Session(bridge=MockBridge(), dialect="falkordb")
-    with pytest.raises(NotImplementedError, match="FalkorDB does not support"):
-        SchemaManager.create_all(falkor_session, User)
-
-    with pytest.raises(NotImplementedError, match="FalkorDB does not support"):
-        SchemaManager.drop_all(falkor_session, User)
+    # 2. FalkorDB session routes create_all / drop_all through GRAPH.CONSTRAINT and indexes
+    falkor_mock = MockBridge(graph_name="zz_falkor_mock")
+    falkor_session = Session(bridge=falkor_mock, dialect="falkordb")
+    falkor_created = SchemaManager.create_all(falkor_session, User)
+    assert any("CREATE INDEX FOR (n:User) ON (n.email)" == s for s in falkor_created)
+    assert (
+        "GRAPH.CONSTRAINT CREATE zz_falkor_mock UNIQUE NODE User PROPERTIES 1 email"
+        in falkor_created
+    )
+    assert (
+        "GRAPH.CONSTRAINT CREATE zz_falkor_mock MANDATORY NODE User PROPERTIES 1 user_id"
+        in falkor_created
+    )
+    falkor_dropped = SchemaManager.drop_all(falkor_session, User)
+    assert (
+        "GRAPH.CONSTRAINT DROP zz_falkor_mock UNIQUE NODE User PROPERTIES 1 email" in falkor_dropped
+    )
+    assert "DROP INDEX FOR (n:User) ON (n.email)" in falkor_dropped
 
     # 3. Apache AGE session
     age_session = Session(bridge=MockBridge(), dialect="age")
@@ -890,7 +901,7 @@ def test_pure_ddl_generators_multi_dialect():
     )
     assert 'ALTER TABLE "user" DROP CONSTRAINT IF EXISTS uq_user_email;' in sql_drop_constraints
 
-    # 4. FalkorDB Cypher indexes and actionable constraint errors
+    # 4. FalkorDB Cypher indexes and GRAPH.CONSTRAINT commands
     falkor_indexes = SchemaManager.generate_index_ddl(User, FollowsIndexed, dialect="falkordb")
     assert "CREATE INDEX FOR (n:User) ON (n.age)" in falkor_indexes
     assert "CREATE INDEX FOR ()-[r:FOLLOWS_INDEXED]-() ON (r.since)" in falkor_indexes
@@ -901,8 +912,24 @@ def test_pure_ddl_generators_multi_dialect():
     assert "DROP INDEX FOR (n:User) ON (n.age)" in falkor_drop_indexes
     assert "DROP INDEX FOR ()-[r:FOLLOWS_INDEXED]-() ON (r.since)" in falkor_drop_indexes
 
-    with pytest.raises(NotImplementedError, match="FalkorDB does not support"):
-        SchemaManager.generate_constraint_ddl(User, dialect="falkordb")
+    falkor_constraints = SchemaManager.generate_constraint_ddl(
+        User, FollowsIndexed, dialect="falkordb", graph_name="zz_test_graph"
+    )
+    assert falkor_constraints.index("CREATE INDEX FOR (n:User) ON (n.email)") < (
+        falkor_constraints.index(
+            "GRAPH.CONSTRAINT CREATE zz_test_graph UNIQUE NODE User PROPERTIES 1 email"
+        )
+    )
+    assert (
+        "GRAPH.CONSTRAINT CREATE zz_test_graph MANDATORY NODE User PROPERTIES 1 user_id"
+        in falkor_constraints
+    )
+    falkor_drop_constraints = SchemaManager.generate_drop_constraint_ddl(
+        User, FollowsIndexed, dialect="falkordb", graph_name="zz_test_graph"
+    )
+    assert falkor_drop_constraints.index(
+        "GRAPH.CONSTRAINT DROP zz_test_graph UNIQUE NODE User PROPERTIES 1 email"
+    ) < falkor_drop_constraints.index("DROP INDEX FOR (n:User) ON (n.email)")
 
     # 5. Apache AGE actionable errors
     with pytest.raises(NotImplementedError, match="Apache AGE does not support"):
@@ -1240,25 +1267,31 @@ def test_live_schema_ddl_multi_engine_integration():
         from voyager_ogm.bridge import FalkorDBBridge
 
         f_db = FalkorDB(host=host, port=6379)
-        f_graph = f_db.select_graph("voyager_ddl_live_test")
+        f_graph = f_db.select_graph("zz_ddl336_schema_live")
         f_graph.query("RETURN 1")
 
         fk_bridge = FalkorDBBridge(f_graph)
         fk_session = Session(bridge=fk_bridge, dialect="falkordb")
-        # Idempotent index creation
-        fk_idx = fk_session.create_indexes(User)
-        assert len(fk_idx) > 0
-        # Re-creation should not crash (handles 'already indexed' in bridge)
-        fk_session.create_indexes(User)
+        try:
+            # Idempotent index creation
+            fk_idx = fk_session.create_indexes(User)
+            assert len(fk_idx) > 0
+            # Re-creation should not crash (handles 'already indexed' in bridge)
+            fk_session.create_indexes(User)
 
-        # Teardown
-        fk_session.drop_indexes(User)
-        # Re-drop should not crash (handles 'no such index' in bridge)
-        fk_session.drop_indexes(User)
-
-        # Constraints raise actionable error
-        with pytest.raises(NotImplementedError, match="FalkorDB does not support"):
+            # Constraints created and dropped via GRAPH.CONSTRAINT
+            fk_cons = fk_session.create_constraints(User)
+            assert len(fk_cons) > 0
             fk_session.create_constraints(User)
+            fk_session.drop_constraints(User)
+            fk_session.drop_constraints(User)
+
+            # Teardown
+            fk_session.drop_indexes(User)
+            # Re-drop should not crash (handles 'no such index' in bridge)
+            fk_session.drop_indexes(User)
+        finally:
+            f_graph.delete()
     except Exception:
         pass  # Skip gracefully if FalkorDB is unreachable
 
@@ -1361,6 +1394,120 @@ def test_falkordb_bridge_idempotency_unit():
         async_bridge.execute("DROP FULLTEXT INDEX FOR (n:User) ON (n.no_such_fail)")
     )
     assert res_async_drop_ft == []
+
+
+def test_falkordb_bridge_constraint_polling_and_errors_unit() -> None:
+    """Unit test for FalkorDBBridge GRAPH.CONSTRAINT routing, polling, idempotency, and errors."""
+    from types import SimpleNamespace
+
+    from voyager_ogm.bridge import AsyncFalkorDBBridge, FalkorDBBridge
+
+    class _FakeConstraintGraph:
+        def __init__(self, statuses: list[str], *, already_exists: bool = False) -> None:
+            self.name = "zz_fake_g"
+            self.statuses = list(statuses)
+            self.already_exists = already_exists
+            self.commands: list[tuple[Any, ...]] = []
+            self.queries: list[str] = []
+
+        def execute_command(self, *args: Any) -> str:
+            self.commands.append(args)
+            if args[1] == "CREATE" and self.already_exists:
+                raise RuntimeError("Constraint already exists")
+            if args[1] == "DROP":
+                raise RuntimeError("Unable to drop constraint, no such constraint.")
+            return "PENDING"
+
+        def ro_query(self, stmt: str) -> Any:
+            self.queries.append(stmt)
+            status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+            return SimpleNamespace(
+                header=[
+                    [1, "type"],
+                    [1, "label"],
+                    [1, "properties"],
+                    [1, "entitytype"],
+                    [1, "status"],
+                ],
+                result_set=[["UNIQUE", "ZzFakeNode", ["email"], "NODE", status]],
+            )
+
+        def query(self, stmt: str, params: Any = None) -> Any:
+            return self.ro_query(stmt)
+
+    # 1. Polls PENDING -> OPERATIONAL
+    g_ok = _FakeConstraintGraph(["PENDING", "OPERATIONAL"])
+    bridge_ok = FalkorDBBridge(g_ok)
+    res = bridge_ok.execute(
+        "GRAPH.CONSTRAINT CREATE zz_fake_g UNIQUE NODE ZzFakeNode PROPERTIES 1 email"
+    )
+    assert res == []
+    assert len(g_ok.commands) == 1
+    assert g_ok.commands[0] == (
+        "GRAPH.CONSTRAINT",
+        "CREATE",
+        "zz_fake_g",
+        "UNIQUE",
+        "NODE",
+        "ZzFakeNode",
+        "PROPERTIES",
+        "1",
+        "email",
+    )
+    assert len(g_ok.queries) == 2
+
+    # 2. Absorbs Constraint already exists when status is OPERATIONAL, and no such constraint on DROP
+    g_idem = _FakeConstraintGraph(["OPERATIONAL"], already_exists=True)
+    bridge_idem = FalkorDBBridge(g_idem)
+    assert (
+        bridge_idem.execute(
+            "GRAPH.CONSTRAINT CREATE zz_fake_g UNIQUE NODE ZzFakeNode PROPERTIES 1 email"
+        )
+        == []
+    )
+    assert (
+        bridge_idem.execute(
+            "GRAPH.CONSTRAINT DROP zz_fake_g UNIQUE NODE ZzFakeNode PROPERTIES 1 email"
+        )
+        == []
+    )
+
+    # 3. FAILED status raises coded SCHEMA_ERROR naming label and properties
+    g_fail = _FakeConstraintGraph(["FAILED"])
+    bridge_fail = FalkorDBBridge(g_fail)
+    with pytest.raises(VoyagerError) as excinfo:
+        bridge_fail.execute(
+            "GRAPH.CONSTRAINT CREATE zz_fake_g UNIQUE NODE ZzFakeNode PROPERTIES 1 email"
+        )
+    assert excinfo.value.code == "SCHEMA_ERROR"
+    assert "ZzFakeNode" in str(excinfo.value)
+    assert "email" in str(excinfo.value)
+
+    # 4. Bounded timeout raises coded TIMEOUT error
+    g_slow = _FakeConstraintGraph(["PENDING"])
+    bridge_slow = FalkorDBBridge(g_slow)
+    with pytest.raises(VoyagerError) as timeout_exc:
+        bridge_slow.execute(
+            "GRAPH.CONSTRAINT CREATE zz_fake_g UNIQUE NODE ZzFakeNode PROPERTIES 1 email",
+            timeout=0.05,
+        )
+    assert timeout_exc.value.code == "TIMEOUT"
+    assert "ZzFakeNode" in str(timeout_exc.value)
+    assert "email" in str(timeout_exc.value)
+
+    # 5. Async bridge delegates constraint execution
+    import asyncio
+
+    g_async = _FakeConstraintGraph(["PENDING", "OPERATIONAL"])
+    async_bridge = AsyncFalkorDBBridge(g_async)
+    assert (
+        asyncio.run(
+            async_bridge.execute(
+                "GRAPH.CONSTRAINT CREATE zz_fake_g UNIQUE NODE ZzFakeNode PROPERTIES 1 email"
+            )
+        )
+        == []
+    )
 
 
 def test_dict_spec_routing_in_schema_manager():
