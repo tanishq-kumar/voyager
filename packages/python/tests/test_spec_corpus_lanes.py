@@ -468,6 +468,8 @@ def test_corpus_lock_path_uses_cache_dir_and_host_port(
     """Lock path lives in the shared user cache dir keyed by host:port, independent of TMPDIR."""
     cache_home = tmp_path / "xdg_cache"
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    # Windows resolves the cache dir from LOCALAPPDATA instead of XDG_CACHE_HOME.
+    monkeypatch.setenv("LOCALAPPDATA", str(cache_home))
     monkeypatch.setenv("TMPDIR", str(tmp_path / "worktree_tmp_a"))
     path_a = corpus._corpus_lock_path(host="127.0.0.1", port=7687)
 
