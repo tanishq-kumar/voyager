@@ -673,6 +673,13 @@ class NativeCircuitRouter:
     @staticmethod
     def semantic_error_code(error_msg: str) -> str | None: ...
     @staticmethod
+    def classify_exception(
+        mro_names: list[str],
+        message: str,
+        native_code: str | None = None,
+        exc_code: str | None = None,
+    ) -> str: ...
+    @staticmethod
     def classify_error(error_msg: str) -> str: ...
 
 def generate_synthetic_stream(count: int) -> ArrowStream: ...
@@ -881,6 +888,22 @@ def diff_schemas_json(
     edition: str | None = None,
 ) -> str:
     """Computes a capability-aware SchemaDiff between two Schema Spec v1 JSON documents."""
+    ...
+
+def redact_uri_credentials(text: str) -> str:
+    """Redacts known-scheme URI userinfo passwords and sensitive query/fragment parameters."""
+    ...
+
+def redact_libpq_dsn(text: str) -> str:
+    """Redacts ``password=...`` inside space-separated libpq key/value connection strings."""
+    ...
+
+def redact_connection_credentials(text: str) -> str:
+    """Redacts both known-scheme URIs and libpq key/value DSN passwords."""
+    ...
+
+def mask_uri_password(uri: Any) -> str:
+    """Masks password credentials in a database URI (any scheme) or libpq DSN."""
     ...
 
 class AstExpr:

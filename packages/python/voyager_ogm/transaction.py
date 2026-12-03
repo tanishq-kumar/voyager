@@ -13,7 +13,7 @@ import asyncio
 import inspect
 import threading
 import time
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from typing import TYPE_CHECKING, Any
 
 from voyager_ogm.bridge import BulkExecutionResult
@@ -543,17 +543,19 @@ class Transaction:
                     f"{type(self._driver_tx).__name__} does not support streaming; "
                     "use a native backend, DuckDB, PostgreSQL/AGE, or Neo4j/Memgraph"
                 )
-            source = call_with_supported_options(
-                stream,
-                statement,
-                parameters,
-                fetch_size,
-                engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
-                database=database,
-                timeout=timeout,
-                tx_metadata=tx_metadata,
-                bookmarks=bookmarks,
-                in_transaction=True,
+            source = self._call_bridge_tx(
+                lambda: call_with_supported_options(
+                    stream,
+                    statement,
+                    parameters,
+                    fetch_size,
+                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                    in_transaction=True,
+                )
             )
         stream_obj = ResultStream(
             source,
@@ -573,6 +575,13 @@ class Transaction:
         if callable(track):
             track(stream_obj)
         return stream_obj
+
+    def _call_bridge_tx(self, fn: Callable[[], Any]) -> Any:
+        """Runs a bridge transaction call through the parent session's error boundary."""
+        wrapper = getattr(self._session, "_call_wrapped_fallback", None)
+        if callable(wrapper):
+            return wrapper(self._driver_tx, fn)
+        return fn()
 
     def _execute_sync(
         self,
@@ -596,16 +605,18 @@ class Transaction:
                     if opt_kwargs
                     else self._driver_tx.execute_sync(statement, parameters)
                 )
-            return call_with_supported_options(
-                self._driver_tx.execute,
-                statement,
-                parameters,
-                engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
-                database=database,
-                timeout=timeout,
-                tx_metadata=tx_metadata,
-                bookmarks=bookmarks,
-                in_transaction=True,
+            return self._call_bridge_tx(
+                lambda: call_with_supported_options(
+                    self._driver_tx.execute,
+                    statement,
+                    parameters,
+                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                    in_transaction=True,
+                )
             )
 
     def _execute_to_polars_sync(
@@ -641,16 +652,18 @@ class Transaction:
                         else self._driver_tx.execute_sync(statement, parameters)
                     )
                 return _stream_to_polars(result.stream)
-            return call_with_supported_options(
-                self._driver_tx.execute_to_polars,
-                statement,
-                parameters,
-                engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
-                database=database,
-                timeout=timeout,
-                tx_metadata=tx_metadata,
-                bookmarks=bookmarks,
-                in_transaction=True,
+            return self._call_bridge_tx(
+                lambda: call_with_supported_options(
+                    self._driver_tx.execute_to_polars,
+                    statement,
+                    parameters,
+                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                    in_transaction=True,
+                )
             )
 
     def _execute_to_arrow_sync(
@@ -688,8 +701,26 @@ class Transaction:
                 return _stream_to_arrow(result.stream)
             arrow_execute = getattr(self._driver_tx, "execute_to_arrow", None)
             if callable(arrow_execute):
-                return call_with_supported_options(
-                    arrow_execute,
+                return self._call_bridge_tx(
+                    lambda: call_with_supported_options(
+                        arrow_execute,
+                        statement,
+                        parameters,
+                        engine=_bridge_engine_name(
+                            getattr(self._session, "_bridge", self._driver_tx)
+                        ),
+                        database=database,
+                        timeout=timeout,
+                        tx_metadata=tx_metadata,
+                        bookmarks=bookmarks,
+                        in_transaction=True,
+                    )
+                )
+            from voyager_ogm._arrow_builder import records_to_arrow
+
+            result = self._call_bridge_tx(
+                lambda: call_with_supported_options(
+                    self._driver_tx.execute,
                     statement,
                     parameters,
                     engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
@@ -699,18 +730,6 @@ class Transaction:
                     bookmarks=bookmarks,
                     in_transaction=True,
                 )
-            from voyager_ogm._arrow_builder import records_to_arrow
-
-            result = call_with_supported_options(
-                self._driver_tx.execute,
-                statement,
-                parameters,
-                engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
-                database=database,
-                timeout=timeout,
-                tx_metadata=tx_metadata,
-                bookmarks=bookmarks,
-                in_transaction=True,
             )
             return records_to_arrow(
                 result,
@@ -723,7 +742,7 @@ class Transaction:
         with self._lock:
             self._ensure_can_execute()
             if self.backend == "bridge":
-                return self._driver_tx.execute_bulk(plan)
+                return self._call_bridge_tx(lambda: self._driver_tx.execute_bulk(plan))
 
             start_time = time.perf_counter()
             total_batches = 0
@@ -1305,21 +1324,20 @@ class AsyncTransaction:
                     f"{type(self._driver_tx).__name__} does not support streaming; "
                     "use a native backend, DuckDB, PostgreSQL/AGE, or Neo4j/Memgraph"
                 )
-            result = call_with_supported_options(
-                stream,
-                statement,
-                parameters,
-                fetch_size,
-                engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
-                database=database,
-                timeout=timeout,
-                tx_metadata=tx_metadata,
-                bookmarks=bookmarks,
-                in_transaction=True,
+            return await self._acall_bridge_tx(
+                lambda: call_with_supported_options(
+                    stream,
+                    statement,
+                    parameters,
+                    fetch_size,
+                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                    in_transaction=True,
+                )
             )
-            if inspect.isawaitable(result):
-                return await result
-            return result
 
         stream_obj = AsyncResultStream(
             opener,
@@ -1339,6 +1357,23 @@ class AsyncTransaction:
         if callable(track):
             track(stream_obj)
         return stream_obj
+
+    async def _acall_bridge_tx(self, fn: Callable[[], Any]) -> Any:
+        """Awaits a bridge transaction call through the parent session's error boundary."""
+        wrapper = getattr(self._session, "_acall_wrapped_fallback", None)
+        if callable(wrapper):
+
+            async def _invoke() -> Any:
+                result = fn()
+                if inspect.isawaitable(result):
+                    return await result
+                return result
+
+            return await wrapper(self._driver_tx, _invoke)
+        result = fn()
+        if inspect.isawaitable(result):
+            return await result
+        return result
 
     async def _execute(
         self,
@@ -1363,18 +1398,21 @@ class AsyncTransaction:
                         if opt_kwargs
                         else self._driver_tx.execute(statement, parameters)
                     )
-                res = call_with_supported_options(
-                    self._driver_tx.execute,
-                    statement,
-                    parameters,
-                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
-                    database=database,
-                    timeout=timeout,
-                    tx_metadata=tx_metadata,
-                    bookmarks=bookmarks,
-                    in_transaction=True,
+                return await self._acall_bridge_tx(
+                    lambda: call_with_supported_options(
+                        self._driver_tx.execute,
+                        statement,
+                        parameters,
+                        engine=_bridge_engine_name(
+                            getattr(self._session, "_bridge", self._driver_tx)
+                        ),
+                        database=database,
+                        timeout=timeout,
+                        tx_metadata=tx_metadata,
+                        bookmarks=bookmarks,
+                        in_transaction=True,
+                    )
                 )
-                return await res if inspect.isawaitable(res) else res
             except asyncio.CancelledError:
                 self._release()
                 raise
@@ -1413,18 +1451,21 @@ class AsyncTransaction:
                             else self._driver_tx.execute(statement, parameters)
                         )
                     return _stream_to_polars(result.stream)
-                res = call_with_supported_options(
-                    self._driver_tx.execute_to_polars,
-                    statement,
-                    parameters,
-                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
-                    database=database,
-                    timeout=timeout,
-                    tx_metadata=tx_metadata,
-                    bookmarks=bookmarks,
-                    in_transaction=True,
+                return await self._acall_bridge_tx(
+                    lambda: call_with_supported_options(
+                        self._driver_tx.execute_to_polars,
+                        statement,
+                        parameters,
+                        engine=_bridge_engine_name(
+                            getattr(self._session, "_bridge", self._driver_tx)
+                        ),
+                        database=database,
+                        timeout=timeout,
+                        tx_metadata=tx_metadata,
+                        bookmarks=bookmarks,
+                        in_transaction=True,
+                    )
                 )
-                return await res if inspect.isawaitable(res) else res
             except asyncio.CancelledError:
                 self._release()
                 raise
@@ -1465,8 +1506,26 @@ class AsyncTransaction:
                     return _stream_to_arrow(result.stream)
                 arrow_execute = getattr(self._driver_tx, "execute_to_arrow", None)
                 if callable(arrow_execute):
-                    res = call_with_supported_options(
-                        arrow_execute,
+                    return await self._acall_bridge_tx(
+                        lambda: call_with_supported_options(
+                            arrow_execute,
+                            statement,
+                            parameters,
+                            engine=_bridge_engine_name(
+                                getattr(self._session, "_bridge", self._driver_tx)
+                            ),
+                            database=database,
+                            timeout=timeout,
+                            tx_metadata=tx_metadata,
+                            bookmarks=bookmarks,
+                            in_transaction=True,
+                        )
+                    )
+                from voyager_ogm._arrow_builder import records_to_arrow
+
+                result = await self._acall_bridge_tx(
+                    lambda: call_with_supported_options(
+                        self._driver_tx.execute,
                         statement,
                         parameters,
                         engine=_bridge_engine_name(
@@ -1478,21 +1537,7 @@ class AsyncTransaction:
                         bookmarks=bookmarks,
                         in_transaction=True,
                     )
-                    return await res if inspect.isawaitable(res) else res
-                from voyager_ogm._arrow_builder import records_to_arrow
-
-                res = call_with_supported_options(
-                    self._driver_tx.execute,
-                    statement,
-                    parameters,
-                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
-                    database=database,
-                    timeout=timeout,
-                    tx_metadata=tx_metadata,
-                    bookmarks=bookmarks,
-                    in_transaction=True,
                 )
-                result = await res if inspect.isawaitable(res) else res
                 return records_to_arrow(
                     result,
                     columns=getattr(result, "columns", None),
@@ -1508,7 +1553,7 @@ class AsyncTransaction:
             self._ensure_can_execute()
             try:
                 if self.backend == "bridge":
-                    return await self._driver_tx.execute_bulk(plan)
+                    return await self._acall_bridge_tx(lambda: self._driver_tx.execute_bulk(plan))
 
                 start_time = time.perf_counter()
                 total_batches = 0

@@ -61,13 +61,15 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
 /// Replaces a URI password (in the userinfo or a credential-named query
 /// parameter) with `***`, keeping username, host, port, path, and every other
 /// query parameter readable.
-pub(crate) fn redact_uri(raw: &str) -> String {
+pub fn redact_uri(raw: &str) -> String {
     let mut redacted = redact_userinfo(raw);
     redact_query_secrets(&mut redacted);
     redacted
 }
 
-pub(crate) fn redact_userinfo(raw: &str) -> String {
+/// Replaces a URI userinfo password (the substring between `:` and `@` in the
+/// authority) with `***`.
+pub fn redact_userinfo(raw: &str) -> String {
     let Some(scheme_end) = raw.find("://") else {
         return raw.to_string();
     };
@@ -138,6 +140,320 @@ fn redact_query_secrets(raw: &mut String) {
     *raw = redacted;
 }
 
+const KNOWN_URI_SCHEMES: &[&str] = &[
+    "bolt+ssc",
+    "bolt+s",
+    "bolt",
+    "neo4j+ssc",
+    "neo4j+s",
+    "neo4j",
+    "memgraph+ssc",
+    "memgraph+s",
+    "memgraph",
+    "postgresql+ssc",
+    "postgresql+s",
+    "postgresql",
+    "postgres+ssc",
+    "postgres+s",
+    "postgres",
+    "age+ssc",
+    "age+s",
+    "age",
+    "falkordbs",
+    "falkordb",
+    "falkor",
+    "rediss",
+    "redis",
+    "valkeys",
+    "valkey",
+    "duckdb",
+    "relatedb",
+    "relate",
+    "mock",
+    "https",
+    "http",
+    "wss",
+    "ws",
+];
+
+const LIBPQ_PEER_KEYS: &[&str] = &[
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "sslmode",
+    "service",
+    "connect_timeout",
+    "passfile",
+];
+
+const LIBPQ_KEYS: &[&str] = &[
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "passfile",
+    "channel_binding",
+    "connect_timeout",
+    "client_encoding",
+    "options",
+    "application_name",
+    "fallback_application_name",
+    "keepalives",
+    "keepalives_idle",
+    "keepalives_interval",
+    "keepalives_count",
+    "tcp_user_timeout",
+    "replication",
+    "gssencmode",
+    "sslmode",
+    "requiressl",
+    "sslcompression",
+    "sslcert",
+    "sslkey",
+    "sslrootcert",
+    "sslcrl",
+    "sslcrldir",
+    "sslsni",
+    "requirepeer",
+    "ssl_min_protocol_version",
+    "ssl_max_protocol_version",
+    "krbsrvname",
+    "gsslib",
+    "gssdelegation",
+    "service",
+    "target_session_attrs",
+    "load_balance_hosts",
+];
+
+fn is_scheme_boundary_byte(b: u8) -> bool {
+    !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'+' | b'-'))
+}
+
+fn is_uri_span_stop_byte(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == 0x0b || matches!(b, b'"' | b'\'' | b'<' | b'>')
+}
+
+fn is_libpq_boundary_byte(b: u8) -> bool {
+    !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == 0x0b
+}
+
+fn match_known_scheme_at(text: &str, sep: usize) -> Option<usize> {
+    let prefix = &text[..sep];
+    let bytes = prefix.as_bytes();
+    for scheme in KNOWN_URI_SCHEMES {
+        let len = scheme.len();
+        if bytes.len() < len {
+            continue;
+        }
+        let start = bytes.len() - len;
+        if prefix[start..].eq_ignore_ascii_case(scheme)
+            && (start == 0 || is_scheme_boundary_byte(bytes[start - 1]))
+        {
+            return Some(start);
+        }
+    }
+    None
+}
+
+/// Redacts URI userinfo passwords and sensitive query/fragment parameters
+/// across freeform text for known database and transport URI schemes.
+pub fn redact_uri_credentials(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some(rel) = text[search_from..].find("://") {
+        let sep = search_from + rel;
+        let Some(scheme_start) = match_known_scheme_at(text, sep) else {
+            search_from = sep + 3;
+            continue;
+        };
+        let mut span_end = sep + 3;
+        while span_end < bytes.len() && !is_uri_span_stop_byte(bytes[span_end]) {
+            span_end += 1;
+        }
+        // A valid URI span has at least one non-stop byte after "://".
+        if span_end == sep + 3 {
+            search_from = sep + 3;
+            continue;
+        }
+        if scheme_start > copied {
+            out.push_str(&text[copied..scheme_start]);
+        }
+        out.push_str(&redact_uri(&text[scheme_start..span_end]));
+        copied = span_end;
+        search_from = span_end;
+    }
+
+    if copied == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+#[derive(Clone, Copy)]
+struct LibpqToken<'a> {
+    key: &'a str,
+    val_start: usize,
+    val_end: usize,
+    pair_end: usize,
+}
+
+fn parse_libpq_token(text: &str, start: usize) -> Option<LibpqToken<'_>> {
+    let bytes = text.as_bytes();
+    if start > 0 && !is_libpq_boundary_byte(bytes[start - 1]) {
+        return None;
+    }
+    let rest = &text[start..];
+    let key = LIBPQ_KEYS.iter().copied().find(|k| {
+        rest.len() > k.len()
+            && rest.is_char_boundary(k.len())
+            && rest[..k.len()].eq_ignore_ascii_case(k)
+            && bytes[start + k.len()] == b'='
+    })?;
+
+    let val_start = start + key.len() + 1;
+    if val_start >= bytes.len() {
+        return None;
+    }
+
+    let val_end = if bytes[val_start] == b'\'' {
+        let mut i = val_start + 1;
+        let mut closed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if bytes[i] == b'\'' {
+                i += 1;
+                closed = true;
+                break;
+            }
+            i += 1;
+        }
+        if !closed {
+            return None;
+        }
+        i
+    } else {
+        let mut i = val_start;
+        while i < bytes.len() && !is_space_byte(bytes[i]) && !matches!(bytes[i], b'"' | b'\'') {
+            i += 1;
+        }
+        if i == val_start {
+            return None;
+        }
+        i
+    };
+
+    Some(LibpqToken {
+        key: &text[start..start + key.len()],
+        val_start,
+        val_end,
+        pair_end: val_end,
+    })
+}
+
+/// Redacts `password=...` in space-separated libpq key/value connection strings.
+///
+/// A DSN is redacted only when `password=...` appears alongside at least one
+/// peer connection keyword (`host`, `hostaddr`, `port`, `dbname`, `user`,
+/// `sslmode`, `service`, `connect_timeout`, or `passfile`), so standalone query
+/// tokens remain untouched.
+pub fn redact_libpq_dsn(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        if !bytes[pos].is_ascii_alphabetic() {
+            pos += 1;
+            continue;
+        }
+        let Some(first) = parse_libpq_token(text, pos) else {
+            pos += 1;
+            continue;
+        };
+
+        let mut tokens = vec![first];
+        let mut cur_end = first.pair_end;
+        loop {
+            let mut ws = cur_end;
+            while ws < bytes.len() && is_space_byte(bytes[ws]) {
+                ws += 1;
+            }
+            if ws == cur_end || ws >= bytes.len() {
+                break;
+            }
+            let Some(next) = parse_libpq_token(text, ws) else {
+                break;
+            };
+            cur_end = next.pair_end;
+            tokens.push(next);
+        }
+
+        if tokens.len() >= 2 {
+            let has_password = tokens
+                .iter()
+                .any(|t| t.key.eq_ignore_ascii_case("password"));
+            let has_peer = tokens.iter().any(|t| {
+                LIBPQ_PEER_KEYS
+                    .iter()
+                    .any(|p| t.key.eq_ignore_ascii_case(p))
+            });
+            if has_password && has_peer {
+                for tok in &tokens {
+                    if tok.key.eq_ignore_ascii_case("password") {
+                        out.push_str(&text[copied..tok.val_start]);
+                        out.push_str("***");
+                        copied = tok.val_end;
+                    }
+                }
+            }
+            pos = cur_end;
+        } else {
+            pos = first.pair_end;
+        }
+    }
+
+    if copied == 0 {
+        return text.to_string();
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Redacts both known-scheme URIs and libpq key/value DSN passwords.
+pub fn redact_connection_credentials(text: &str) -> String {
+    redact_libpq_dsn(&redact_uri_credentials(text))
+}
+
+/// Masks password credentials in a database URI (any scheme) or libpq DSN.
+///
+/// Plain strings without `://` or a libpq DSN are returned unchanged.
+pub fn mask_uri_password(uri: &str) -> String {
+    if uri.contains("://") {
+        redact_uri(uri)
+    } else {
+        redact_libpq_dsn(uri)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +505,63 @@ mod tests {
             redact_uri("bolt://db:7687?token=s3cr3t-326#secret=topsecret"),
             "bolt://db:7687?token=***#secret=***"
         );
+    }
+
+    #[test]
+    fn redact_uri_credentials_respects_known_schemes_and_boundaries() {
+        assert_eq!(
+            redact_uri_credentials(
+                "connect failed for bolt+s://neo4j:pw123@h1:7687 and falkordb://:pw456@h2:6379/g"
+            ),
+            "connect failed for bolt+s://neo4j:***@h1:7687 and falkordb://:***@h2:6379/g"
+        );
+        assert_eq!(
+            redact_uri_credentials("voyager+bridge:postgresql://user:pw@[::1]:5456/db"),
+            "voyager+bridge:postgresql://user:***@[::1]:5456/db"
+        );
+        assert_eq!(
+            redact_uri_credentials("not_bolt://u:secret@h and ratio a://b:c@d"),
+            "not_bolt://u:secret@h and ratio a://b:c@d"
+        );
+        assert_eq!(
+            redact_uri_credentials("not_bolt://h?password=secret"),
+            "not_bolt://h?password=secret"
+        );
+        assert_eq!(
+            redact_uri_credentials("bolt://host/db?token=s3cr3t&database=neo4j — café"),
+            "bolt://host/db?token=***&database=neo4j — café"
+        );
+    }
+
+    #[test]
+    fn redact_libpq_dsn_and_mask_uri_password_cases() {
+        assert_eq!(
+            redact_libpq_dsn("host=db.local port=5432 user=alice password=super_secret dbname=app"),
+            "host=db.local port=5432 user=alice password=*** dbname=app"
+        );
+        assert_eq!(
+            redact_libpq_dsn(
+                "user='alice' password='my\\' secret pw' host=db.local sslmode=require"
+            ),
+            "user='alice' password=*** host=db.local sslmode=require"
+        );
+        // Query tokens without libpq peer context stay untouched.
+        assert_eq!(
+            redact_libpq_dsn("SELECT * FROM users WHERE password=keep_me"),
+            "SELECT * FROM users WHERE password=keep_me"
+        );
+        assert_eq!(
+            redact_libpq_dsn("sslmode=require password='héllo world' host=db.local"),
+            "sslmode=require password=*** host=db.local"
+        );
+        assert_eq!(
+            mask_uri_password("mysql://u:secret_pw@host:3306/db"),
+            "mysql://u:***@host:3306/db"
+        );
+        assert_eq!(
+            mask_uri_password("host=db.local user=alice password=secret"),
+            "host=db.local user=alice password=***"
+        );
+        assert_eq!(mask_uri_password("plain_string"), "plain_string");
     }
 }
