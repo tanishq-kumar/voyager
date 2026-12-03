@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Typed `Dialect` enum and single `compile` entry point (#401)**: added public `voyager_ogm::Dialect`, `CompileOptions`, `CompileInput`, `DEFAULT_PGQ_GRAPH`, and `voyager_ogm::compile(query, dialect, options)` with `FromStr` parsing for all supported dialect spellings, unified path-mode warnings, and consistent `UNSUPPORTED_DIALECT` errors across Rust, Python, and the CLI.
+- **Driver parameter conversion for compiled queries (#402)**: added public `TryFrom<&LiteralValue>` and `TryFrom<LiteralValue>` conversions to `voyager_drivers::ParamValue`, `literal_map_to_driver_params`, `compiled_query_params`, and `CompiledQueryDriverExt::driver_params()`, rejecting unsupported `LiteralValue::ParameterRef` values with a coded `UNSUPPORTED_FEATURE` error, and replaced the CLI's private `literal_to_json` helper with this shared conversion.
+
+### Changed
+- **Shared compilation pipeline across Rust, Python, and CLI (#401)**: routed `QueryBuilder::compile`, bulk query emission, spec compilation, PyO3 bindings, and the CLI through `voyager_ogm::compile` and `Dialect::from_str`. Kept `DdlDialect` separate (preserving DDL-only targets and syntax differences) with `From`/`TryFrom` conversions and shared spelling resolution.
+- **Standard AST optimization enabled by default (#403)**: enabled `OptimizationLevel::Standard` (predicate pushdown and boolean simplification) by default in `CompileOptions`, `SpecCompileOptions`, `VoyagerConfig`, `QueryBuilder::compile`, bulk emission, PyO3 `compile`, and the CLI (AGE keeps pushed equality filters in `WHERE`). To opt out, pass `CompileOptions::without_optimization()` or `OptimizationLevel::None` in Rust, `optimize=False` in Python, or `--no-optimize` in the CLI.
+
 ## [0.5.0] - 2026-12-03
 
 First stable release of the 0.5 line and its first release on PyPI. It contains no changes beyond `0.5.0-rc.1`; the sections of `0.5.0-alpha.1` to `0.5.0-rc.1` below list every change. The theme is a portable query interchange format and the same values everywhere.

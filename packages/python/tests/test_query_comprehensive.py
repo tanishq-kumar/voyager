@@ -228,8 +228,10 @@ def test_query_match_patterns_and_path():
 
     query = Query.match_patterns(p1, p2).where(c.name == "Acme").return_(p.name)
     compiled = query.compile("cypher")
-    assert "MATCH (p:Person)-[:WORKS_AT]->(c:Company), (p)-[:MANAGES]->(c)" in compiled.statement
-    assert "WHERE c.name = $p0" in compiled.statement
+    assert (
+        "MATCH (p:Person)-[:WORKS_AT]->(c:Company {name: $p0}), (p)-[:MANAGES]->(c)"
+        in compiled.statement
+    )
     assert "RETURN p.name" in compiled.statement
 
 
@@ -328,9 +330,8 @@ def test_query_multi_clause_match_optional_match_to_spec():
     compiled_q = q.compile("cypher")
     assert "MATCH (p:Person)" in compiled_q.statement
     assert "OPTIONAL MATCH (p:Person)" not in compiled_q.statement
-    assert "OPTIONAL MATCH (c:Company)" in compiled_q.statement
+    assert "OPTIONAL MATCH (c:Company {name: $p1})" in compiled_q.statement
     assert "WHERE p.age > $p0" in compiled_q.statement
-    assert "WHERE c.name = $p1" in compiled_q.statement
 
     # Explicit spec passed to compile_query_from_spec verifying clause isolation
     spec = {
@@ -352,9 +353,8 @@ def test_query_multi_clause_match_optional_match_to_spec():
     statement = compiled_spec["statement"]
     assert "MATCH (p:Person)" in statement
     assert "OPTIONAL MATCH (p:Person)" not in statement
-    assert "OPTIONAL MATCH (c:Company)" in statement
+    assert "OPTIONAL MATCH (c:Company {name: $p1})" in statement
     assert "WHERE p.age > $p0" in statement
-    assert "WHERE c.name = $p1" in statement
 
     # Verify existential subquery with MATCH then OPTIONAL MATCH does not bleed OPTIONAL
     sub = Query.match(p).optional_match(c)
@@ -648,7 +648,7 @@ def test_query_match_patterns_native_composition():
     compiled = query.compile("cypher")
     assert (
         compiled.statement
-        == "MATCH (p:Person)-[:WORKS_AT]->(c:Company), (p)-[:MANAGES]->(c) WHERE c.name = $p0 RETURN p.name"
+        == "MATCH (p:Person)-[:WORKS_AT]->(c:Company {name: $p0}), (p)-[:MANAGES]->(c) RETURN p.name"
     )
 
     # Reject mutating queries in match_patterns
@@ -730,13 +730,13 @@ def test_native_ast_expr_direct_allocation_and_operators():
     b.return_()
     b.select_expr(add_e, "future_age")
     res = b.compile("cypher")
-    assert "p.age > $p0" in res["statement"]
-    assert "p.status = $p1" in res["statement"]
+    assert "status: $p0" in res["statement"]
+    assert "p.age > $p1" in res["statement"]
     assert "p.name CONTAINS $p2" in res["statement"]
     assert "p.age IN $p3" in res["statement"]
     assert "p.age + $p4 AS future_age" in res["statement"]
-    assert res["parameters"]["p0"] == 18
-    assert res["parameters"]["p1"] == "ACTIVE"
+    assert res["parameters"]["p0"] == "ACTIVE"
+    assert res["parameters"]["p1"] == 18
     assert res["parameters"]["p2"] == "bob"
     assert res["parameters"]["p3"] == [18, 21, 25]
     assert res["parameters"]["p4"] == 5
@@ -753,11 +753,8 @@ def test_query_where_property_fast_path():
     # Compound predicate uses native AST expression
     q2 = Query.match(p).where((p.age >= 18) & (p.name == "Alice")).return_(p.name)
     compiled2 = q2.compile("cypher")
-    assert (
-        compiled2.statement
-        == "MATCH (p:Person) WHERE (p.age >= $p0) AND (p.name = $p1) RETURN p.name"
-    )
-    assert compiled2.parameters == {"p0": 18, "p1": "Alice"}
+    assert compiled2.statement == "MATCH (p:Person {name: $p0}) WHERE p.age >= $p1 RETURN p.name"
+    assert compiled2.parameters == {"p0": "Alice", "p1": 18}
 
 
 def test_ast_expr_boolean_rejection():

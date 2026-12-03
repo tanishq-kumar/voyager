@@ -83,15 +83,15 @@ def _reset():
 @pytest.mark.parametrize(
     ("pred_builder", "expected_gql_fragment", "expected_params"),
     [
-        (lambda p: (p.age == 38,), "p.age = $p0", {"p0": 38}),
+        (lambda p: (p.age == 38,), "(p:Person {age: $p0})", {"p0": 38}),
         (lambda p: (p.age > 40,), "p.age > $p0", {"p0": 40}),
         (lambda p: (p.age >= 44,), "p.age >= $p0", {"p0": 44}),
         (lambda p: (p.age < 30,), "p.age < $p0", {"p0": 30}),
         (lambda p: (p.age <= 38,), "p.age <= $p0", {"p0": 38}),
-        (lambda p: (p.city == "London",), "p.city = $p0", {"p0": "London"}),
+        (lambda p: (p.city == "London",), "(p:Person {city: $p0})", {"p0": "London"}),
         (
             lambda p: (p.city == "London", p.age > 30),
-            "(p.city = $p0) AND (p.age > $p1)",
+            "(p:Person {city: $p0}) WHERE p.age > $p1",
             {"p0": "London", "p1": 30},
         ),
         (lambda p: (p.city.contains("York"),), "p.city CONTAINS $p0", {"p0": "York"}),
@@ -290,7 +290,7 @@ def test_gql_aggregations_and_grouping():
                 .where(Person.alias("p").name == "Dan")
                 .set(Person.alias("p").age == 45, Person.alias("p").city == "Oxford")
             ),
-            "MATCH (p:Person) WHERE p.name = $p0 SET p.age = $p1, p.city = $p2",
+            "MATCH (p:Person {name: $p0}) SET p.age = $p1, p.city = $p2",
             {"p0": "Dan", "p1": 45, "p2": "Oxford"},
         ),
         (
@@ -299,7 +299,7 @@ def test_gql_aggregations_and_grouping():
                 .where(Person.alias("p").name == "Dan")
                 .remove(Person.alias("p").city)
             ),
-            "MATCH (p:Person) WHERE p.name = $p0 REMOVE p.city",
+            "MATCH (p:Person {name: $p0}) REMOVE p.city",
             {"p0": "Dan"},
         ),
         (

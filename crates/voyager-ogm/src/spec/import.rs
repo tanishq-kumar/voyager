@@ -41,11 +41,11 @@ use crate::ast::{
 };
 use crate::builder::QueryBuilder;
 use crate::cache::global_query_cache;
-use crate::emitters::{AgeEmitter, CypherEmitter, DEFAULT_AGE_GRAPH, IsoGqlEmitter, SqlPgqEmitter};
+use crate::compile::{CompileOptions, Dialect, compile_with_warnings};
 use crate::error::ErrorCode;
-use crate::optimizer::{AstOptimizer, OptimizationLevel};
+use crate::optimizer::OptimizationLevel;
 use crate::spec::{SPEC_REVISION, SPEC_VERSION};
-use crate::visitor::{AstVisitor, CompiledQuery};
+use crate::visitor::CompiledQuery;
 
 /// Maximum expression recursion depth accepted by the consumer.
 pub const MAX_AST_DEPTH: usize = 256;
@@ -151,7 +151,7 @@ impl Default for SpecCompileOptions {
     fn default() -> Self {
         Self {
             graph_name: None,
-            optimize: false,
+            optimize: true,
             optimization_level: "standard".to_string(),
             use_cache: true,
         }
@@ -4573,22 +4573,6 @@ fn map_compile_error(error: crate::error::Error) -> SpecError {
     }
 }
 
-fn cypher_path_mode_warnings(dialect: &str, path_mode: Option<&str>) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if matches!(
-        dialect.trim().to_ascii_lowercase().as_str(),
-        "cypher" | "opencypher" | "neo4j" | "memgraph" | "falkordb" | "falkor"
-    ) && let Some(mode) = path_mode
-        && !mode.is_empty()
-        && !mode.eq_ignore_ascii_case("none")
-    {
-        warnings.push(format!(
-            "Dialect '{dialect}' does not support explicit path search modes ('{mode}'). Cypher default traversal semantics (trail) will be used and the search mode keyword was omitted."
-        ));
-    }
-    warnings
-}
-
 /// Compiles a Query Spec v1 JSON document for a dialect.
 ///
 /// `dialect` accepts the consumer aliases: `cypher`, `opencypher`, `neo4j`,
@@ -4625,14 +4609,23 @@ pub fn compile(
     dialect: &str,
     options: &SpecCompileOptions,
 ) -> Result<SpecCompileResult, SpecError> {
+    let parsed_dialect: Dialect = dialect.parse().map_err(|error: crate::error::Error| {
+        SpecError::new(error.code(), None, error.to_string())
+    })?;
+
+    let optimization_level = if options.optimize {
+        OptimizationLevel::from_str_opt(&options.optimization_level)
+    } else {
+        OptimizationLevel::None
+    };
+
     let cache_key = if options.use_cache {
         Some(format!(
-            "{}:{}:{}:{}:{}",
-            dialect,
+            "{}:{}:{}:{:?}",
+            parsed_dialect.canonical_name(),
             options.graph_name.as_deref().unwrap_or(""),
             serde_json::to_string(spec).unwrap_or_default(),
-            options.optimize,
-            options.optimization_level
+            optimization_level
         ))
     } else {
         None
@@ -4641,85 +4634,22 @@ pub fn compile(
     if let Some(key) = &cache_key
         && let Some(cached) = global_query_cache().get(key)
     {
+        let warnings = cached.warnings.clone();
         return Ok(SpecCompileResult {
             compiled: cached,
-            warnings: Vec::new(),
+            warnings,
         });
     }
 
     let builder = build_query(spec)?;
-    let warnings = cypher_path_mode_warnings(dialect, builder.get_path_mode().as_deref());
-    let (mut arena, root) = builder
-        .try_build()
-        .map_err(|error| map_compile_error(error).with_warnings(warnings.clone()))?;
-
-    if options.optimize {
-        let level = OptimizationLevel::from_str_opt(&options.optimization_level);
-        let optimizer = AstOptimizer::new(level);
-        optimizer
-            .optimize(&mut arena, root)
-            .map_err(|error| map_compile_error(error).with_warnings(warnings.clone()))?;
-    }
-
-    let compiled = match dialect.to_lowercase().as_str() {
-        "cypher" | "opencypher" | "neo4j" | "memgraph" => {
-            let mut emitter = CypherEmitter::new();
-            emitter
-                .visit_query(&arena, root)
-                .map_err(|error| map_compile_error(error).with_warnings(warnings.clone()))?
-        }
-        "falkordb" | "falkor" => {
-            let mut emitter = CypherEmitter::new().for_falkordb();
-            emitter
-                .visit_query(&arena, root)
-                .map_err(|error| map_compile_error(error).with_warnings(warnings.clone()))?
-        }
-        "sql_pgq" | "pgq" | "sql" => {
-            let name = options
-                .graph_name
-                .clone()
-                .unwrap_or_else(|| "graph_table".into());
-            let mut emitter = SqlPgqEmitter::new(name);
-            emitter
-                .visit_query(&arena, root)
-                .map_err(|error| map_compile_error(error).with_warnings(warnings.clone()))?
-        }
-        "duckpgq" | "duck_pgq" => {
-            let name = options
-                .graph_name
-                .clone()
-                .unwrap_or_else(|| "graph_table".into());
-            let mut emitter = SqlPgqEmitter::new(name)
-                .for_duckpgq()
-                .with_dialect_name(dialect.to_lowercase());
-            emitter
-                .visit_query(&arena, root)
-                .map_err(|error| map_compile_error(error).with_warnings(warnings.clone()))?
-        }
-        "iso_gql" | "gql" => {
-            let mut emitter = IsoGqlEmitter::new();
-            emitter
-                .visit_query(&arena, root)
-                .map_err(|error| map_compile_error(error).with_warnings(warnings.clone()))?
-        }
-        "age" | "apache_age" | "postgres_age" => {
-            let name = options
-                .graph_name
-                .clone()
-                .unwrap_or_else(|| DEFAULT_AGE_GRAPH.into());
-            let mut emitter = AgeEmitter::new(name);
-            emitter
-                .visit_query(&arena, root)
-                .map_err(|error| map_compile_error(error).with_warnings(warnings.clone()))?
-        }
-        other => {
-            return Err(SpecError::new(
-                ErrorCode::UnsupportedDialect,
-                None,
-                crate::emitters::unsupported_query_dialect_message(other),
-            ));
-        }
+    let compile_options = CompileOptions {
+        graph_name: options.graph_name.clone(),
+        optimization_level,
     };
+
+    let compiled = compile_with_warnings(builder, &parsed_dialect, &compile_options)
+        .map_err(|failure| map_compile_error(failure.error).with_warnings(failure.warnings))?;
+    let warnings = compiled.warnings.clone();
 
     if let Some(key) = cache_key {
         global_query_cache().put(key, compiled.clone());

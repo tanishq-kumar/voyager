@@ -120,6 +120,11 @@ path = "tests/bolt_tests.rs"
 required-features = ["bolt", "testkit"]
 
 [[test]]
+name = "compile_and_execute_tests"
+path = "tests/compile_and_execute_tests.rs"
+required-features = ["bolt", "postgres", "testkit"]
+
+[[test]]
 name = "live_age_tests"
 path = "tests/live_age_tests.rs"
 required-features = ["postgres"]

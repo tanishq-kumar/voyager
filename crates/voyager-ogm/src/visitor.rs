@@ -100,6 +100,9 @@ pub struct CompiledQuery {
     pub execution_mode: ExecutionMode,
     /// Metadata for projected columns (name, optional alias).
     pub columns: Vec<ColumnMeta>,
+    /// Non-fatal warnings generated during compilation (e.g. omitted path modes).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub warnings: Vec<String>,
 }
 
 impl CompiledQuery {
@@ -110,6 +113,7 @@ impl CompiledQuery {
             parameters,
             execution_mode: ExecutionMode::Normal,
             columns: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -124,6 +128,7 @@ impl CompiledQuery {
             parameters,
             execution_mode,
             columns: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -139,6 +144,7 @@ impl CompiledQuery {
             parameters,
             execution_mode,
             columns,
+            warnings: Vec::new(),
         }
     }
 

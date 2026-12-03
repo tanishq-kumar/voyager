@@ -187,10 +187,7 @@ def test_match_return_class_field():
 def test_match_where_class_field():
     q = Query.match(Person).where(Person.name == "x").return_(Person.name)
     compiled = q.compile("cypher")
-    assert (
-        compiled.statement
-        == "MATCH (_person_0:Person) WHERE _person_0.name = $p0 RETURN _person_0.name"
-    )
+    assert compiled.statement == "MATCH (_person_0:Person {name: $p0}) RETURN _person_0.name"
     assert compiled.parameters == {"p0": "x"}
 
 

@@ -273,7 +273,7 @@ def test_filter_by_expression_and_keyword() -> None:
     assert [p.get("id") for p in adults] == ["bob"]
     assert [p.get("id") for p in named] == ["bob"]
     assert "WHERE" in bridge.executed_queries[-2][0]
-    assert "WHERE" in bridge.executed_queries[-1][0]
+    assert "name: $p1" in bridge.executed_queries[-1][0]
 
 
 def test_incoming_direction_navigates_from_the_declared_side() -> None:

@@ -64,7 +64,7 @@ def test_bh09_match_after_with_raises_immediately_on_builder_call() -> None:
 
     # Original builder remains valid and compilable when the error is caught.
     compiled = q.return_(a=p1.name).compile("cypher")
-    assert compiled.statement == "MATCH (p1:Person) WHERE p1.name = $p0 WITH p1 RETURN p1.name AS a"
+    assert compiled.statement == "MATCH (p1:Person {name: $p0}) WITH p1 RETURN p1.name AS a"
 
 
 def test_clauses_before_with_cannot_be_added_after_with() -> None:

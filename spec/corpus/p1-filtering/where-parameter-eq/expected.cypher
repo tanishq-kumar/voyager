@@ -1,1 +1,1 @@
-MATCH (n:Person) WHERE n.name = $name RETURN n.name
+MATCH (n:Person {name: $name}) RETURN n.name

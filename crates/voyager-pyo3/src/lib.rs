@@ -127,14 +127,8 @@ const PYTHON_ONLY_CAUSE_KINDS: &[(&str, &str)] = &[
 
 fn is_known_dialect_name(name: &str) -> bool {
     let trimmed = name.trim().trim_matches('\'');
-    if voyager_ogm::schema::DdlDialect::parse_str(trimmed).is_some() {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    voyager_ogm::SUPPORTED_QUERY_DIALECTS
-        .iter()
-        .chain(voyager_ogm::SUPPORTED_QUERY_DIALECT_ALIASES.iter())
-        .any(|d| *d == lower)
+    trimmed.parse::<voyager_ogm::Dialect>().is_ok()
+        || voyager_ogm::schema::DdlDialect::parse_str(trimmed).is_some()
 }
 
 fn unsupported_dialect_reason(msg: &str) -> &'static str {
@@ -374,8 +368,8 @@ use voyager_ogm::builder::{
     MergeRelationshipProperties, QueryBuilder, RelationshipBatchSpec, RelationshipConnectSpec,
     RelationshipDisconnectSpec, RelationshipEndpoint, RelationshipNavigationSpec,
 };
-use voyager_ogm::emitters::{AgeEmitter, CypherEmitter, IsoGqlEmitter, SqlPgqEmitter};
-use voyager_ogm::optimizer::{AstOptimizer, OptimizationLevel};
+use voyager_ogm::compile::{CompileOptions, Dialect};
+use voyager_ogm::optimizer::OptimizationLevel;
 use voyager_ogm::schema::{
     ConformanceReport, DEFAULT_VECTOR_DIMENSIONS, DdlDialect, FieldDescriptor, FieldType,
     FullTextIndexConfig, IndexType, NodeSchema, RelationshipDeclaration, RelationshipSchema,
@@ -387,7 +381,7 @@ use voyager_ogm::schema::{
 };
 use voyager_ogm::spec_export::{SpecExportError, SpecValue, spec_from_ast};
 use voyager_ogm::topology::GraphTopology;
-use voyager_ogm::visitor::{AstVisitor, CompiledQuery};
+use voyager_ogm::visitor::CompiledQuery;
 
 fn compiled_query_to_py_dict<'py>(
     py: Python<'py>,
@@ -2118,28 +2112,6 @@ fn map_spec_export_error(error: SpecExportError) -> PyErr {
     }
 }
 
-fn check_warn_cypher_path_mode(
-    py: Python<'_>,
-    dialect: &str,
-    path_mode: Option<&str>,
-) -> PyResult<()> {
-    if matches!(
-        dialect.trim().to_ascii_lowercase().as_str(),
-        "cypher" | "opencypher" | "neo4j" | "memgraph" | "falkordb" | "falkor"
-    ) && let Some(mode) = path_mode
-        && !mode.is_empty()
-        && !mode.eq_ignore_ascii_case("none")
-    {
-        let msg = format!(
-            "Dialect '{dialect}' does not support explicit path search modes ('{mode}'). Cypher default traversal semantics (trail) will be used and the search mode keyword was omitted."
-        );
-        let warnings = py.import("warnings")?;
-        let user_warning = py.get_type::<PyUserWarning>();
-        warnings.call_method1("warn", (msg, user_warning))?;
-    }
-    Ok(())
-}
-
 fn topology_to_py_dict<'py>(
     topology: &GraphTopology,
     py: Python<'py>,
@@ -3029,7 +3001,7 @@ impl PyQueryBuilder {
         spec_value_to_py(py, &spec)
     }
 
-    #[pyo3(signature = (dialect="cypher", graph_name=None, optimize=false, optimization_level="standard"))]
+    #[pyo3(signature = (dialect="cypher", graph_name=None, optimize=true, optimization_level="standard"))]
     fn compile<'py>(
         &self,
         dialect: &str,
@@ -3038,61 +3010,35 @@ impl PyQueryBuilder {
         optimization_level: &str,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        check_warn_cypher_path_mode(py, dialect, self.inner.get_path_mode().as_deref())?;
+        let parsed_dialect: Dialect = dialect
+            .parse()
+            .map_err(|e: voyager_ogm::Error| make_voyager_err(e.code(), e.to_string()))?;
 
-        let (mut arena, root) = self
-            .inner
-            .clone()
-            .try_build()
-            .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
+        let opt_level = if optimize {
+            OptimizationLevel::from_str_opt(optimization_level)
+        } else {
+            OptimizationLevel::None
+        };
+        let options = CompileOptions {
+            graph_name,
+            optimization_level: opt_level,
+        };
 
-        if optimize {
-            let opt_level = OptimizationLevel::from_str_opt(optimization_level);
-            let optimizer = AstOptimizer::new(opt_level);
-            optimizer
-                .optimize(&mut arena, root)
-                .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
+        let compiled = match voyager_ogm::compile(&self.inner, parsed_dialect.clone(), &options) {
+            Ok(compiled) => compiled,
+            Err(e) => {
+                for warning in
+                    parsed_dialect.warnings_for_path_mode(self.inner.get_path_mode().as_deref())
+                {
+                    emit_user_warning(py, &warning)?;
+                }
+                return Err(make_voyager_err(e.code(), e.to_string()));
+            }
+        };
+
+        for warning in &compiled.warnings {
+            emit_user_warning(py, warning)?;
         }
-
-        let compiled = match dialect.to_lowercase().as_str() {
-            "cypher" | "opencypher" | "neo4j" | "memgraph" => {
-                let mut emitter = CypherEmitter::new();
-                emitter.visit_query(&arena, root)
-            }
-            "falkordb" | "falkor" => {
-                let mut emitter = CypherEmitter::new().for_falkordb();
-                emitter.visit_query(&arena, root)
-            }
-            "sql_pgq" | "pgq" | "sql" => {
-                let name = graph_name.unwrap_or_else(|| "graph_table".into());
-                let mut emitter = SqlPgqEmitter::new(name);
-                emitter.visit_query(&arena, root)
-            }
-            "duckpgq" | "duck_pgq" => {
-                let name = graph_name.unwrap_or_else(|| "graph_table".into());
-                let mut emitter = SqlPgqEmitter::new(name)
-                    .for_duckpgq()
-                    .with_dialect_name(dialect.to_lowercase());
-                emitter.visit_query(&arena, root)
-            }
-            "iso_gql" | "gql" => {
-                let mut emitter = IsoGqlEmitter::new();
-                emitter.visit_query(&arena, root)
-            }
-            "age" | "apache_age" | "postgres_age" => {
-                let name = graph_name
-                    .unwrap_or_else(|| voyager_ogm::emitters::age::DEFAULT_AGE_GRAPH.into());
-                let mut emitter = AgeEmitter::new(name);
-                emitter.visit_query(&arena, root)
-            }
-            other => {
-                return Err(make_voyager_err(
-                    voyager_ogm::ErrorCode::UnsupportedDialect,
-                    voyager_ogm::unsupported_query_dialect_message(other),
-                ));
-            }
-        }
-        .map_err(|e| make_voyager_err(e.code(), e.to_string()))?;
 
         compiled_query_to_py_dict(py, &compiled)
     }
@@ -3461,7 +3407,7 @@ fn generate_synthetic_stream(count: usize) -> PyResult<PyArrowStream> {
 /// JSON type names (`string`, `number`, `array`, ...) rather than Python type
 /// reprs.
 #[pyfunction]
-#[pyo3(signature = (spec, dialect="cypher", graph_name=None, optimize=false, optimization_level="standard", use_cache=true))]
+#[pyo3(signature = (spec, dialect="cypher", graph_name=None, optimize=true, optimization_level="standard", use_cache=true))]
 fn compile_query_from_spec<'py>(
     py: Python<'py>,
     spec: &Bound<'py, PyAny>,
