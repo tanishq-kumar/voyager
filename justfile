@@ -174,7 +174,11 @@ fmt-check:
 changelog-check:
     uv run python scripts/check_changelog.py --format
 
-# Validate spec/diagnostics/registry.toml against Rust ErrorCode and Python constants
+# Regenerate Rust and Python diagnostic code tables from spec/diagnostics/registry.toml
+diagnostics-gen:
+    uv run --no-sync python scripts/generate_diagnostics.py
+
+# Validate spec/diagnostics/registry.toml against generated tables and call sites
 diagnostics-check:
     uv run --no-sync python scripts/check_diagnostics.py
 

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Shared compilation pipeline across Rust, Python, and CLI (#401)**: routed `QueryBuilder::compile`, bulk query emission, spec compilation, PyO3 bindings, and the CLI through `voyager_ogm::compile` and `Dialect::from_str`. Kept `DdlDialect` separate (preserving DDL-only targets and syntax differences) with `From`/`TryFrom` conversions and shared spelling resolution.
 - **Standard AST optimization enabled by default (#403)**: enabled `OptimizationLevel::Standard` (predicate pushdown and boolean simplification) by default in `CompileOptions`, `SpecCompileOptions`, `VoyagerConfig`, `QueryBuilder::compile`, bulk emission, PyO3 `compile`, and the CLI (AGE keeps pushed equality filters in `WHERE`). To opt out, pass `CompileOptions::without_optimization()` or `OptimizationLevel::None` in Rust, `optimize=False` in Python, or `--no-optimize` in the CLI.
+- **Unified error conversion, redaction, and classification (#489)**: routed Rust-to-Python errors through one conversion path so more errors carry structured diagnostic codes, shared one Rust credential redactor and exception classifier across Python and Rust, required an explicit `ErrorCode` on every CLI `validate` and `doctor` failure, and generated Rust and Python diagnostic tables from `spec/diagnostics/registry.toml`.
 
 ## [0.5.0] - 2026-12-03
 

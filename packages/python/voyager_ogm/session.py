@@ -7,7 +7,6 @@ import contextvars
 import inspect
 import itertools
 import logging
-import ssl
 import threading
 import time
 import weakref
@@ -879,150 +878,21 @@ def _is_pool_exhausted(exc: Exception) -> bool:
     return "pool exhausted" in raw.lower()
 
 
-_TIMEOUT_ERROR_CLASSES: frozenset[str] = frozenset(
-    {
-        "Timeout",
-        "TimeoutError",
-        "QueryCanceled",
-        "ConnectionTimeout",
-        "CancellationTimeout",
-        "TransactionTimeout",
-        "IdleInTransactionSessionTimeout",
-        "IdleSessionTimeout",
-    }
-)
-_DEADLOCK_SERIALIZATION_CLASSES: frozenset[str] = frozenset(
-    {"DeadlockDetected", "SerializationFailure", "TransactionRollback"}
-)
-_TRANSACTION_ERROR_CLASSES: frozenset[str] = frozenset(
-    {
-        "TransactionError",
-        "VoyagerTransactionError",
-        "InFailedSqlTransaction",
-        "ActiveSqlTransaction",
-        "NoActiveSqlTransaction",
-        "InvalidTransactionState",
-        "InvalidTransactionInitiation",
-        "InvalidTransactionTermination",
-    }
-)
-_CONNECTION_ERROR_CLASSES: frozenset[str] = frozenset(
-    {
-        "ServiceUnavailable",
-        "SessionExpired",
-        "ConnectionError",
-        "ConnectionException",
-        "ConnectionFailure",
-        "ConnectionDoesNotExist",
-        "SqlclientUnableToEstablishSqlconnection",
-        "SqlserverRejectedEstablishmentOfSqlconnection",
-        "CannotConnectNow",
-        "AdminShutdown",
-        "CrashShutdown",
-        "InvalidCatalogName",
-    }
-)
-_TRANSACTION_ERROR_MARKERS: tuple[str, ...] = (
-    "transaction is aborted",
-    "current transaction is aborted",
-    "inactive transaction",
-    "cannot commit",
-    "cannot rollback",
-    "already committed",
-    "already rolled back",
-    "active stream is open",
-)
-_CONNECTION_ERROR_MARKERS: tuple[str, ...] = (
-    "connection refused",
-    "could not connect",
-    "couldn't connect",
-    "failed to establish connection",
-    "connection failed",
-    "server closed the connection",
-    "name or service not known",
-    "connection to server at",
-    "could not translate host name",
-    "cannot resolve host",
-    "fatal: role ",
-    "fatal: database ",
-    "broken pipe",
-    "connection reset",
-    "network is unreachable",
-    "no route to host",
+_DUCKDB_MULTISTATEMENT_PARAMS_MARKER = (
+    "prepared parameters are only supported for the last statement"
 )
 
 
 def _classify_fallback_bridge_error(exc: Exception) -> str:
-    """Maps a Python bridge driver exception onto a registered diagnostic code."""
+    """Maps a Python bridge driver exception onto a registered diagnostic code via Rust."""
     from voyager_ogm._voyager_rs import NativeCircuitRouter
 
-    exc_types = {cls.__name__ for cls in type(exc).__mro__}
+    mro_names = [cls.__name__ for cls in type(exc).__mro__]
     raw_msg, _ = _safe_exc_str(exc)
-    msg = raw_msg.lower()
     native_code = extract_native_error_code(exc)
-    sqlstate = (
-        native_code.upper() if isinstance(native_code, str) and len(native_code) == 5 else None
-    )
-
-    if (
-        exc_types & {"AuthError", "AuthenticationError"}
-        or (sqlstate is not None and sqlstate.startswith("28"))
-        or "authentication failed" in msg
-        or "unauthorized" in msg
-        or "wrongpass" in msg
-    ):
-        return "AUTHENTICATION_FAILED"
-    if "PoolTimeout" in exc_types or "pool exhausted" in msg:
-        return "POOL_EXHAUSTED"
-    if (
-        isinstance(exc, TimeoutError)
-        or bool(exc_types & _TIMEOUT_ERROR_CLASSES)
-        or sqlstate == "57014"
-        or any(
-            marker in msg
-            for marker in ("timed out", "query canceled", "query cancelled", "statement timeout")
-        )
-    ):
-        return "TIMEOUT"
-    if (
-        isinstance(exc, ssl.SSLError)
-        or "SSLError" in exc_types
-        or "ssl error" in msg
-        or "ssl syscall" in msg
-        or "certificate verify failed" in msg
-        or (("tls" in msg or "ssl" in msg) and ("handshake" in msg or "certificate" in msg))
-    ):
-        return "TLS_ERROR"
-    if (
-        bool(exc_types & _DEADLOCK_SERIALIZATION_CLASSES)
-        or sqlstate in ("40001", "40P01")
-        or "deadlock detected" in msg
-        or "could not serialize access" in msg
-    ):
-        return "EXECUTION_ERROR"
-    if (
-        bool(exc_types & _TRANSACTION_ERROR_CLASSES)
-        or (sqlstate is not None and sqlstate.startswith("25"))
-        or any(marker in msg for marker in _TRANSACTION_ERROR_MARKERS)
-    ):
-        return "TRANSACTION_ERROR"
-
-    if (
-        isinstance(exc, ConnectionError)
-        or bool(exc_types & _CONNECTION_ERROR_CLASSES)
-        or (sqlstate is not None and (sqlstate == "3D000" or sqlstate.startswith("08")))
-        or any(marker in msg for marker in _CONNECTION_ERROR_MARKERS)
-    ):
-        return "CONNECTION_FAILED"
-
-    probe_parts = [type(exc).__name__, raw_msg]
     exc_code = getattr(exc, "code", None)
-    if isinstance(exc_code, str) and exc_code:
-        probe_parts.insert(0, exc_code)
-    semantic_code = NativeCircuitRouter.semantic_error_code(" ".join(probe_parts))
-    if semantic_code is not None:
-        return semantic_code
-    return "EXECUTION_ERROR"
+    exc_code_str = exc_code if isinstance(exc_code, str) and exc_code else None
+    return NativeCircuitRouter.classify_exception(mro_names, raw_msg, native_code, exc_code_str)
 
 
 class _SessionBase:
@@ -1565,15 +1435,30 @@ class _SessionBase:
 
     def _prepare_fallback_bridge_error(self, bridge: Any, exc: Exception) -> VoyagerError | None:
         """Builds a coded `VoyagerError` for a fallback driver exception, or ``None``."""
-        if isinstance(
-            exc, (VoyagerError, TypeError, ValueError, StopIteration, StopAsyncIteration)
+        if isinstance(exc, (VoyagerError, StopIteration, StopAsyncIteration)):
+            return None
+        if isinstance(bridge, (DuckDbBridge, AsyncDuckDbBridge)) or type(bridge).__name__ in (
+            "DuckDbBridgeTransaction",
+            "AsyncDuckDbBridgeTransaction",
         ):
+            raw_msg, _ = _safe_exc_str(exc)
+            if _DUCKDB_MULTISTATEMENT_PARAMS_MARKER in raw_msg.lower():
+                return wrap_driver_error(
+                    exc,
+                    code="DUCKDB_MULTISTATEMENT_PARAMS",
+                    message="DuckDB cannot bind parameters outside the last statement of a multi-statement query",
+                    cause="DuckDB only supports prepared parameters in the final statement of a multi-statement query string",
+                    fix="Split the query into separate execute() calls, or move all bound parameters to the last statement",
+                    engine="duckdb",
+                    backend="bridge",
+                    extra_context={"native_error_type": type(exc).__name__},
+                )
+            return None
+        if isinstance(exc, (TypeError, ValueError)):
             return None
         if isinstance(
             bridge,
             (
-                DuckDbBridge,
-                AsyncDuckDbBridge,
                 RelateBridge,
                 AsyncRelateBridge,
                 MockBridge,

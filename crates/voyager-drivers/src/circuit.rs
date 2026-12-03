@@ -280,6 +280,171 @@ pub fn classify_net_error(err: &NetError) -> ErrorClassification {
     }
 }
 
+const TIMEOUT_ERROR_CLASSES: &[&str] = &[
+    "Timeout",
+    "TimeoutError",
+    "QueryCanceled",
+    "ConnectionTimeout",
+    "CancellationTimeout",
+    "TransactionTimeout",
+    "IdleInTransactionSessionTimeout",
+    "IdleSessionTimeout",
+];
+
+const DEADLOCK_SERIALIZATION_CLASSES: &[&str] = &[
+    "DeadlockDetected",
+    "SerializationFailure",
+    "TransactionRollback",
+];
+
+const TRANSACTION_ERROR_CLASSES: &[&str] = &[
+    "TransactionError",
+    "VoyagerTransactionError",
+    "InFailedSqlTransaction",
+    "ActiveSqlTransaction",
+    "NoActiveSqlTransaction",
+    "InvalidTransactionState",
+    "InvalidTransactionInitiation",
+    "InvalidTransactionTermination",
+];
+
+const CONNECTION_ERROR_CLASSES: &[&str] = &[
+    "ServiceUnavailable",
+    "SessionExpired",
+    "ConnectionError",
+    "ConnectionException",
+    "ConnectionFailure",
+    "ConnectionDoesNotExist",
+    "SqlclientUnableToEstablishSqlconnection",
+    "SqlserverRejectedEstablishmentOfSqlconnection",
+    "CannotConnectNow",
+    "AdminShutdown",
+    "CrashShutdown",
+    "InvalidCatalogName",
+];
+
+const TRANSACTION_ERROR_MARKERS: &[&str] = &[
+    "transaction is aborted",
+    "current transaction is aborted",
+    "inactive transaction",
+    "cannot commit",
+    "cannot rollback",
+    "already committed",
+    "already rolled back",
+    "active stream is open",
+];
+
+const CONNECTION_ERROR_MARKERS: &[&str] = &[
+    "connection refused",
+    "could not connect",
+    "couldn't connect",
+    "failed to establish connection",
+    "connection failed",
+    "server closed the connection",
+    "name or service not known",
+    "connection to server at",
+    "could not translate host name",
+    "cannot resolve host",
+    "fatal: role ",
+    "fatal: database ",
+    "broken pipe",
+    "connection reset",
+    "network is unreachable",
+    "no route to host",
+];
+
+fn has_any_class(mro_names: &[&str], targets: &[&str]) -> bool {
+    mro_names.iter().any(|name| targets.contains(name))
+}
+
+/// Classifies an external driver exception (by class MRO names, message, native
+/// diagnostic code / SQLSTATE, and optional `code` attribute) onto a registered
+/// [`ErrorCode`].
+///
+/// Follows priority tiers: authentication, pool exhaustion, timeout, TLS,
+/// deadlock/serialization (mapped to `EXECUTION_ERROR`), transaction state,
+/// connection failures, semantic query errors, and generic execution fallback.
+pub fn classify_driver_exception(
+    mro_names: &[&str],
+    message: &str,
+    native_code: Option<&str>,
+    exc_code: Option<&str>,
+) -> ErrorCode {
+    let msg = message.to_lowercase();
+    let sqlstate = native_code
+        .filter(|code| code.len() == 5)
+        .map(str::to_ascii_uppercase);
+    let sqlstate = sqlstate.as_deref();
+
+    if has_any_class(mro_names, &["AuthError", "AuthenticationError"])
+        || sqlstate.is_some_and(|code| code.starts_with("28"))
+        || msg.contains("authentication failed")
+        || msg.contains("unauthorized")
+        || msg.contains("wrongpass")
+    {
+        return ErrorCode::AuthenticationFailed;
+    }
+
+    if has_any_class(mro_names, &["PoolTimeout"]) || msg.contains("pool exhausted") {
+        return ErrorCode::PoolExhausted;
+    }
+
+    if has_any_class(mro_names, TIMEOUT_ERROR_CLASSES)
+        || sqlstate == Some("57014")
+        || msg.contains("timed out")
+        || msg.contains("query canceled")
+        || msg.contains("query cancelled")
+        || msg.contains("statement timeout")
+    {
+        return ErrorCode::Timeout;
+    }
+
+    if has_any_class(mro_names, &["SSLError"])
+        || msg.contains("ssl error")
+        || msg.contains("ssl syscall")
+        || msg.contains("certificate verify failed")
+        || ((msg.contains("tls") || msg.contains("ssl"))
+            && (msg.contains("handshake") || msg.contains("certificate")))
+    {
+        return ErrorCode::TlsError;
+    }
+
+    if has_any_class(mro_names, DEADLOCK_SERIALIZATION_CLASSES)
+        || matches!(sqlstate, Some("40001" | "40P01"))
+        || msg.contains("deadlock detected")
+        || msg.contains("could not serialize access")
+    {
+        return ErrorCode::ExecutionError;
+    }
+
+    if has_any_class(mro_names, TRANSACTION_ERROR_CLASSES)
+        || sqlstate.is_some_and(|code| code.starts_with("25"))
+        || TRANSACTION_ERROR_MARKERS
+            .iter()
+            .any(|marker| msg.contains(marker))
+    {
+        return ErrorCode::TransactionError;
+    }
+
+    if has_any_class(mro_names, CONNECTION_ERROR_CLASSES)
+        || sqlstate.is_some_and(|code| code == "3D000" || code.starts_with("08"))
+        || CONNECTION_ERROR_MARKERS
+            .iter()
+            .any(|marker| msg.contains(marker))
+    {
+        return ErrorCode::ConnectionFailed;
+    }
+
+    let type_name = mro_names.first().copied().unwrap_or("");
+    let probe = match exc_code.filter(|code| !code.is_empty()) {
+        Some(code) => format!("{code} {type_name} {message}"),
+        None => format!("{type_name} {message}"),
+    };
+    find_semantic_pattern(&probe)
+        .map(|sp| sp.code)
+        .unwrap_or(ErrorCode::ExecutionError)
+}
+
 /// Configuration settings for [`CircuitRouter`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CircuitConfig {
@@ -822,5 +987,74 @@ mod tests {
         std::thread::sleep(Duration::from_millis(25));
         assert!(router.should_probe());
         assert_eq!(router.route(), BackendRoute::Probe);
+    }
+
+    #[test]
+    fn test_classify_driver_exception_priority_and_semantic_patterns() {
+        assert_eq!(
+            classify_driver_exception(&["AuthError", "Exception"], "denied", None, None),
+            ErrorCode::AuthenticationFailed
+        );
+        assert_eq!(
+            classify_driver_exception(&["ProgrammingError"], "failed", Some("28P01"), None),
+            ErrorCode::AuthenticationFailed
+        );
+        assert_eq!(
+            classify_driver_exception(&["PoolTimeout"], "timeout waiting", None, None),
+            ErrorCode::PoolExhausted
+        );
+        assert_eq!(
+            classify_driver_exception(&["TimeoutError"], "timed out", None, None),
+            ErrorCode::Timeout
+        );
+        assert_eq!(
+            classify_driver_exception(&["QueryCanceled"], "canceled", Some("57014"), None),
+            ErrorCode::Timeout
+        );
+        assert_eq!(
+            classify_driver_exception(&["SSLError"], "handshake failed", None, None),
+            ErrorCode::TlsError
+        );
+        // Deadlock/serialization falls into ExecutionError even if subclassed weirdly.
+        assert_eq!(
+            classify_driver_exception(
+                &["DeadlockDetected"],
+                "deadlock detected",
+                Some("40P01"),
+                None
+            ),
+            ErrorCode::ExecutionError
+        );
+        assert_eq!(
+            classify_driver_exception(
+                &["InFailedSqlTransaction"],
+                "current transaction is aborted",
+                Some("25P02"),
+                None
+            ),
+            ErrorCode::TransactionError
+        );
+        assert_eq!(
+            classify_driver_exception(
+                &["ServiceUnavailable"],
+                "connection refused",
+                Some("08006"),
+                None
+            ),
+            ErrorCode::ConnectionFailed
+        );
+        assert_eq!(
+            classify_driver_exception(
+                &["CypherSyntaxError"],
+                "Invalid syntax near RETURN",
+                Some("Neo.ClientError.Statement.SyntaxError"),
+                Some("Neo.ClientError.Statement.SyntaxError"),
+            ),
+            ErrorCode::InvalidClause
+        );
+        assert_eq!(
+            classify_driver_exception(&["RuntimeError"], "opaque driver failure", None, None),
+            ErrorCode::ExecutionError
+        );
     }
 }
