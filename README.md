@@ -141,7 +141,7 @@ The default features are `bolt`, `postgres`, `redis`, and `arrow`:
 | Feature | Default | Enables |
 | :--- | :--- | :--- |
 | `bolt` | yes | Bolt client (Neo4j, Memgraph) |
-| `postgres` | yes | PostgreSQL wire client (Apache AGE, PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)) |
+| `postgres` | yes | PostgreSQL wire client (Apache AGE, PostgreSQL SQL/PGQ: PostgreSQL 19 Beta 1-3 and 20 development builds only; 19 GA shipped without SQL/PGQ) |
 | `redis` | yes | Redis RESP2/RESP3 client (FalkorDB) |
 | `arrow` | yes | Arrow result batches (`rows_to_record_batch`) |
 | `testkit` | no | Mock engine and `BoltStubServer` for tests |
@@ -182,8 +182,24 @@ cat query.spec.json | voyager compile - --dialect sql_pgq --format json
 
 `--format text` (the default) prints only the statement to stdout and puts
 parameters behind `--show-params` on stderr. `--format json` prints
-`{"statement", "parameters", "columns"}` and adds `warnings` when the consumer
-returns any. Dialects are `cypher`, `age`, `iso_gql`, `sql_pgq` and `duck_pgq`.
+`{"statement", "parameters", "columns", "warnings"}`; warnings are objects and
+JSON mode never prints warnings to stderr. `--dialect` accepts a
+comma-separated list: text output prints one `-- [<dialect>]` section per
+dialect, and JSON output keys the results by canonical dialect name. Dialects
+are `cypher`, `falkordb`, `age`, `iso_gql`, `sql_pgq` and `duck_pgq`.
+
+Omitting the input reads piped stdin; a terminal with no input or empty piped
+input exits `2`.
+
+Format a document in place, check formatting, or look up diagnostics offline:
+
+```bash
+voyager fmt query.spec.json
+voyager fmt query.spec.json --check
+voyager errors
+voyager errors FMT_CHECK_FAILED
+voyager completions bash
+```
 
 Validate a document without emitting a statement:
 
@@ -218,10 +234,12 @@ of `export_schema`:
 voyager introspect --uri bolt://localhost:7688 --format json
 ```
 
-Exit codes are `0` for success, `1` for an invalid spec or rejected compilation,
-`2` for a usage error, `3` for a connection, check or catalog query failure, `4`
-for an input/output error, and `5` for an engine `introspect` does not support.
-Every subcommand lists them in `--help`.
+Exit codes are `0` for success, `1` for an invalid spec, a rejected
+compilation, a failed `fmt --check`, or an unknown diagnostic code, `2` for a
+usage error (including missing or empty input, unknown dialects, and
+`NON_INTERACTIVE_PROMPT`), `3` for a connection, check or catalog query failure,
+`4` for an input/output error, and `5` for an engine `introspect` does not
+support. Every subcommand lists them in `--help`.
 
 For local development setup (building the Python extension from source, test databases, and contribution guidelines), see [**CONTRIBUTING.md**](https://github.com/tanishq-kumar/voyager/blob/main/CONTRIBUTING.md).
 
@@ -234,7 +252,7 @@ For local development setup (building the Python extension from source, test dat
 Define models with Python type annotations and build queries once. Voyager compiles the abstract syntax tree (AST) into the exact dialect required by your database:
 
 - **openCypher**: Neo4j, Memgraph, FalkorDB, AWS Neptune.
-- **SQL:2023 PGQ (`GRAPH_TABLE`)**: DuckDB DuckPGQ; PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds).
+- **SQL:2023 PGQ (`GRAPH_TABLE`)**: **DuckPGQ is the only generally available SQL/PGQ target today**; PostgreSQL SQL/PGQ works only on PostgreSQL 19 Beta 1-3 and 20 development builds (19 GA shipped without it).
 - **ISO GQL (ISO/IEC 39075:2024)**: The official international graph query standard.
 
 **Example:** [Multi-dialect compilation](https://github.com/tanishq-kumar/voyager/blob/main/examples/python/08_multi_dialect_compilation.py) and [enterprise dialects & multi-label DDL](https://github.com/tanishq-kumar/voyager/blob/main/examples/python/09_enterprise_dialects.py).
@@ -454,9 +472,11 @@ Voyager is verified against 6 database backends:
 | **Neo4j**            | openCypher / Cypher 25                                  | Bolt Protocol            |
 | **Memgraph**         | openCypher                                              | Bolt Protocol            |
 | **Apache AGE**       | Cypher-in-SQL                                           | PostgreSQL Wire Protocol |
-| **DuckDB & DuckPGQ** | SQL:2023 PGQ (`GRAPH_TABLE`)                            | In-Memory / Arrow FFI    |
+| **DuckDB & DuckPGQ** | SQL:2023 PGQ (`GRAPH_TABLE`) — **only generally available SQL/PGQ target today** | In-Memory / Arrow FFI    |
 | **FalkorDB**         | openCypher                                              | Redis RESP / Bolt        |
-| **PostgreSQL**       | Relational / Recursive SQL (14–19)<br>SQL:2023 PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) | PostgreSQL Wire Protocol |
+| **PostgreSQL**       | Relational / Recursive SQL (14–19)<br>SQL:2023 PGQ (PostgreSQL 19 Beta 1-3 and 20 development builds only; PostgreSQL 19 GA shipped without SQL/PGQ) | PostgreSQL Wire Protocol |
+
+> **SQL/PGQ target availability:** DuckPGQ (`duckdb://`, `duck_pgq`) is the only generally available SQL/PGQ target today. PostgreSQL SQL/PGQ (`sql_pgq`) works only on PostgreSQL 19 Beta 1-3 and PostgreSQL 20 development builds (PostgreSQL 19 GA shipped without it). Voyager probes server catalog support (`pg_catalog.pg_propgraph_element`) rather than checking version numbers: `voyager doctor` emits a coded warning (`POSTGRES_PGQ_UNSUPPORTED`) and `Session.execute()` raises `POSTGRES_PGQ_UNAVAILABLE` when you execute a compiled `sql_pgq` query against a PostgreSQL server without SQL/PGQ. Raw SQL strings passed to `Session.execute()` are not capability-checked, because plain text carries no dialect metadata; compile the query with `dialect="sql_pgq"` to get the coded error.
 
 > **FalkorDB graph names:** one FalkorDB server holds several independent named graphs, and Voyager runs every query against one of them. Name it in the URI path (`redis://localhost:6379/social`), with `?graph=social`, or with `graph_name="social"`. Without a name, both the native client and the `falkordb` driver bridge use `voyager_graph`.
 

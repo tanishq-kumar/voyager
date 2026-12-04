@@ -36,6 +36,7 @@ DEFAULT_REGISTRY = REPO_ROOT / "spec" / "diagnostics" / "registry.toml"
 DEFAULT_CRATES_DIR = REPO_ROOT / "crates"
 DEFAULT_RUST_ERRORS = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "error.rs"
 DEFAULT_RUST_GEN = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "error_codes_gen.rs"
+DEFAULT_RUST_DIAG_GEN = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "diagnostics_gen.rs"
 DEFAULT_RUST_SCHEMA = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "schema.rs"
 DEFAULT_RUST_EMITTERS = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "emitters" / "mod.rs"
 DEFAULT_PYTHON_ERRORS = REPO_ROOT / "packages" / "python" / "voyager_ogm" / "errors.py"
@@ -475,6 +476,44 @@ def _strip_rust_cfg_test_blocks(text: str) -> str:
             pos = match.end()
     out_parts.append(text[pos:])
     return "".join(out_parts)
+
+
+def extract_rust_emitted_warning_codes(
+    crates_dir: Path,
+    registry_warnings: set[str],
+) -> set[str]:
+    """Scans non-test Rust crate sources for emitted coded warnings (`CodedWarning::coded` / `warn_coded`)."""
+    const_map: dict[str, str] = {}
+    sources: list[str] = []
+    for rs_file in crates_dir.rglob("*.rs"):
+        parts = rs_file.relative_to(crates_dir).parts
+        if "target" in parts or "tests" in parts or rs_file.name.endswith("_gen.rs"):
+            continue
+        if "src" not in parts:
+            continue
+        raw = _strip_rust_cfg_test_blocks(rs_file.read_text(encoding="utf-8"))
+        sources.append(raw)
+        for const_name, code_str in re.findall(
+            r'pub(?:\([^)]*\))?\s+const\s+([A-Z][A-Z0-9_]*)\s*:\s*&(?:static\s+)?str\s*=\s*"([A-Z0-9_]+)"',
+            raw,
+        ):
+            if code_str in registry_warnings:
+                const_map[const_name] = code_str
+
+    emitted: set[str] = set()
+    for src in sources:
+        for arg in re.findall(
+            r"(?:CodedWarning::coded|warn_coded)\s*\(\s*([^,\)]+)",
+            src,
+        ):
+            token = arg.strip().split("::")[-1]
+            if token.startswith('"') and token.endswith('"') and len(token) >= 2:
+                code_str = token[1:-1]
+                if code_str in registry_warnings:
+                    emitted.add(code_str)
+            elif token in const_map:
+                emitted.add(const_map[token])
+    return emitted
 
 
 def extract_rust_raised_codes(
@@ -1096,6 +1135,7 @@ def validate_registry(
     pyo3_path: Path | None = DEFAULT_PYO3_SRC,
     crates_dir: Path | None = _UNSET,
     rust_gen_path: Path | None = _UNSET,
+    rust_diag_gen_path: Path | None = _UNSET,
     python_gen_path: Path | None = _UNSET,
 ) -> list[str]:
     """Validates the diagnostics registry, generated tables, and call sites."""
@@ -1243,6 +1283,11 @@ def validate_registry(
         if rust_gen_path is _UNSET
         else rust_gen_path
     )
+    effective_rust_diag_gen = (
+        (DEFAULT_RUST_DIAG_GEN if registry_path == DEFAULT_REGISTRY else None)
+        if rust_diag_gen_path is _UNSET
+        else rust_diag_gen_path
+    )
     effective_py_gen = (
         (DEFAULT_PYTHON_GEN if registry_path == DEFAULT_REGISTRY else None)
         if python_gen_path is _UNSET
@@ -1268,8 +1313,21 @@ def validate_registry(
                 f"Generated file {effective_py_gen.name} is out of date with "
                 f"{registry_path.name}; run `just diagnostics-gen`"
             )
+    if effective_rust_diag_gen is not None:
+        expected_diag = gen.render_rust_registry_table(entries, registry_path)
+        current_diag = (
+            effective_rust_diag_gen.read_text(encoding="utf-8")
+            if effective_rust_diag_gen.is_file()
+            else None
+        )
+        if current_diag != expected_diag:
+            errors.append(
+                f"Generated file {effective_rust_diag_gen.name} is out of date with "
+                f"{registry_path.name}; run `just diagnostics-gen`"
+            )
 
     rust_raised_codes: set[str] | None = None
+    rust_emitted_warning_codes: set[str] | None = None
     schema_codes: set[str] | None = None
     py_raised_codes: set[str] | None = None
     py_emitted_warning_codes: set[str] | None = None
@@ -1288,6 +1346,9 @@ def validate_registry(
         if effective_crates_dir is not None and effective_crates_dir.is_dir():
             rust_raised_codes = extract_rust_raised_codes(
                 effective_crates_dir, rust_variant_to_code
+            )
+            rust_emitted_warning_codes = extract_rust_emitted_warning_codes(
+                effective_crates_dir, all_registry_warnings
             )
             for code in sorted(rust_raised_codes):
                 if code not in seen_codes:
@@ -1357,10 +1418,11 @@ def validate_registry(
                     f"{rel}:{line_no}: emit_warning({code!r}) is not registered as a Python warning "
                     "(severity='warning', raised_as='warning') in registry.toml"
                 )
-        for missing_warn in sorted(all_registry_warnings - py_emitted_warning_codes):
+        combined_warnings = py_emitted_warning_codes | (rust_emitted_warning_codes or set())
+        for missing_warn in sorted(all_registry_warnings - combined_warnings):
             errors.append(
                 f"{missing_warn}: registered with raised_as='warning' in registry.toml, "
-                f"but no emit_warning({missing_warn!r}, ...) call site was found in {python_pkg_dir.name}"
+                f"but no emit_warning({missing_warn!r}, ...) or Rust warning call site was found"
             )
         for rel, line_no, code in raised_errors:
             if code not in all_registry_errors:
@@ -1432,6 +1494,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
     parser.add_argument("--rust", type=Path, default=DEFAULT_RUST_ERRORS)
     parser.add_argument("--rust-gen", type=Path, default=DEFAULT_RUST_GEN)
+    parser.add_argument("--rust-diag-gen", type=Path, default=DEFAULT_RUST_DIAG_GEN)
     parser.add_argument("--python", type=Path, default=DEFAULT_PYTHON_ERRORS)
     parser.add_argument("--python-gen", type=Path, default=DEFAULT_PYTHON_GEN)
     parser.add_argument("--schema", type=Path, default=DEFAULT_RUST_SCHEMA)
@@ -1449,6 +1512,7 @@ def main(argv: list[str] | None = None) -> int:
         emitters_path=args.emitters,
         pyo3_path=args.pyo3,
         rust_gen_path=args.rust_gen,
+        rust_diag_gen_path=args.rust_diag_gen,
         python_gen_path=args.python_gen,
     )
     if errors:

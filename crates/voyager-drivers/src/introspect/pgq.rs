@@ -477,17 +477,23 @@ pub enum PgqSupport {
     },
 }
 
+/// Registered warning code emitted by `voyager doctor` when a PostgreSQL server lacks SQL/PGQ.
+pub const PGQ_UNSUPPORTED_WARNING_CODE: &str = "POSTGRES_PGQ_UNSUPPORTED";
+
 /// Formats the error message for a PostgreSQL server without SQL/PGQ support.
 pub fn no_pgq_support_message(server_version: Option<&str>) -> String {
     match server_version.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(version) => format!(
-            "PostgreSQL {version} does not support SQL/PGQ \
-             (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)"
-        ),
-        None => "this PostgreSQL server does not support SQL/PGQ \
-                 (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)"
-            .to_string(),
+        Some(version) => format!("PostgreSQL {version} has no SQL/PGQ support"),
+        None => "this PostgreSQL server has no SQL/PGQ support".to_string(),
     }
+}
+
+/// Formats actionable guidance for PostgreSQL servers without SQL/PGQ support.
+pub fn pgq_unavailable_guidance(server_version: Option<&str>) -> String {
+    format!(
+        "{}; use DuckPGQ (the only generally available SQL/PGQ target) or a PostgreSQL 19 Beta 1-3 or 20 development build",
+        no_pgq_support_message(server_version)
+    )
 }
 
 /// Returns `true` when `error` is a PostgreSQL `undefined_table` (`42P01`) or
@@ -505,8 +511,16 @@ pub(crate) fn is_missing_pgq_error(error: &NetError) -> bool {
         || lower.contains("syntax error")
 }
 
-/// Queries `SHOW server_version`, falling back to handshake `ParameterStatus`.
+/// Reads `server_version` from handshake `ParameterStatus`, falling back to `SHOW server_version`.
 async fn query_server_version(connection: &mut PostgresConnection) -> Option<String> {
+    if let Some(version) = connection
+        .server_parameters()
+        .get("server_version")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return Some(version);
+    }
     if let Ok(result) = connection
         .execute("SHOW server_version", &HashMap::new())
         .await
@@ -524,11 +538,7 @@ async fn query_server_version(connection: &mut PostgresConnection) -> Option<Str
             return Some(version);
         }
     }
-    connection
-        .server_parameters()
-        .get("server_version")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    None
 }
 
 struct CatalogProbe {
@@ -566,8 +576,22 @@ async fn probe_catalogs(connection: &mut PostgresConnection) -> Result<CatalogPr
 }
 
 /// Probes whether the connected PostgreSQL server exposes SQL/PGQ property graph catalogs.
+///
+/// The result is cached on `connection` so repeated checks perform no additional round-trips.
 pub async fn probe_pgq_support(connection: &mut PostgresConnection) -> Result<PgqSupport> {
+    if let Some(supported) = connection.cached_pgq_support() {
+        if supported {
+            return Ok(PgqSupport::Supported);
+        }
+        let server_version = query_server_version(connection).await;
+        let message = no_pgq_support_message(server_version.as_deref());
+        return Ok(PgqSupport::Unsupported {
+            server_version,
+            message,
+        });
+    }
     let probe = probe_catalogs(connection).await?;
+    connection.set_cached_pgq_support(probe.has_pgq);
     if probe.has_pgq {
         return Ok(PgqSupport::Supported);
     }
@@ -836,19 +860,19 @@ mod tests {
     fn no_pgq_support_message_names_server_version() {
         assert_eq!(
             no_pgq_support_message(Some("19.0")),
-            "PostgreSQL 19.0 does not support SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)"
+            "PostgreSQL 19.0 has no SQL/PGQ support"
         );
         assert_eq!(
             no_pgq_support_message(Some("18.3 (Debian 18.3-1)")),
-            "PostgreSQL 18.3 (Debian 18.3-1) does not support SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)"
+            "PostgreSQL 18.3 (Debian 18.3-1) has no SQL/PGQ support"
         );
         assert_eq!(
             no_pgq_support_message(None),
-            "this PostgreSQL server does not support SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)"
+            "this PostgreSQL server has no SQL/PGQ support"
         );
         assert_eq!(
             no_pgq_support_message(Some("   ")),
-            "this PostgreSQL server does not support SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)"
+            "this PostgreSQL server has no SQL/PGQ support"
         );
     }
 
@@ -980,11 +1004,7 @@ mod tests {
         assert_eq!(err.code(), voyager_ogm::ErrorCode::UnsupportedFeature);
         let msg = crate::introspect::describe_error(&err);
         assert!(
-            msg.contains("PostgreSQL 19.0 does not support SQL/PGQ"),
-            "{msg}"
-        );
-        assert!(
-            msg.contains("experimental: PostgreSQL 19 Beta 1-3 and 20 development builds"),
+            msg.contains("PostgreSQL 19.0 has no SQL/PGQ support"),
             "{msg}"
         );
     }
@@ -1021,7 +1041,7 @@ mod tests {
             support,
             PgqSupport::Unsupported {
                 server_version: Some("18.4".to_string()),
-                message: "PostgreSQL 18.4 does not support SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)".to_string(),
+                message: "PostgreSQL 18.4 has no SQL/PGQ support".to_string(),
             }
         );
 
@@ -1038,7 +1058,7 @@ mod tests {
             support,
             PgqSupport::Unsupported {
                 server_version: Some("19.0".to_string()),
-                message: "PostgreSQL 19.0 does not support SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)".to_string(),
+                message: "PostgreSQL 19.0 has no SQL/PGQ support".to_string(),
             }
         );
     }

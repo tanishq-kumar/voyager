@@ -14,7 +14,7 @@ use crate::emitters::{
     unsupported_query_dialect_message,
 };
 use crate::error::{Error, Result};
-use crate::optimizer::{AstOptimizer, OptimizationLevel};
+use crate::optimizer::{AstOptimizer, OptimizationLevel, OptimizationReport};
 use crate::visitor::{AstVisitor, CompiledQuery};
 
 /// Default property graph name used by SQL:2023 PGQ and DuckPGQ when none is configured.
@@ -130,6 +130,11 @@ pub struct CompileOptions {
     /// Defaults to [`OptimizationLevel::Standard`]. Pass [`OptimizationLevel::None`]
     /// to opt out of AST optimization.
     pub optimization_level: OptimizationLevel,
+    /// Whether to build a human-readable [`OptimizationReport`] of applied rewrites.
+    ///
+    /// Defaults to `false` so the normal compilation path does not pay the report
+    /// formatting cost; callers that need `--explain-optimizations` set it to `true`.
+    pub collect_optimization_report: bool,
 }
 
 impl Default for CompileOptions {
@@ -137,6 +142,7 @@ impl Default for CompileOptions {
         Self {
             graph_name: None,
             optimization_level: OptimizationLevel::Standard,
+            collect_optimization_report: false,
         }
     }
 }
@@ -267,23 +273,33 @@ impl CompileFailure {
 }
 
 /// Internal compilation entry point that preserves pre-failure warnings for callers
-/// such as `spec::compile` and the Python bindings.
-pub(crate) fn compile_with_warnings(
+/// such as `spec::compile` and the Python bindings, plus the applied optimizer passes.
+pub(crate) fn compile_with_warnings_and_report(
     query: impl CompileInput,
     dialect: &Dialect,
     options: &CompileOptions,
-) -> std::result::Result<CompiledQuery, CompileFailure> {
+) -> std::result::Result<(CompiledQuery, OptimizationReport), CompileFailure> {
     let warnings = dialect.warnings_for_path_mode(query.peek_path_mode().as_deref());
     let (mut arena, root) = query
         .into_arena()
         .map_err(|error| CompileFailure::new(error, &warnings))?;
 
-    if options.optimization_level != OptimizationLevel::None {
-        let optimizer = AstOptimizer::new(options.optimization_level);
-        optimizer
-            .optimize(&mut arena, root)
+    let report = if options.optimization_level != OptimizationLevel::None {
+        let optimizer = if options.collect_optimization_report {
+            AstOptimizer::new(options.optimization_level)
+        } else {
+            AstOptimizer::without_report(options.optimization_level)
+        };
+        let (_, report) = optimizer
+            .optimize_with_report(&mut arena, root)
             .map_err(|error| CompileFailure::new(error, &warnings))?;
-    }
+        report
+    } else {
+        OptimizationReport {
+            level: OptimizationLevel::None,
+            changes: Vec::new(),
+        }
+    };
 
     let mut compiled = match dialect {
         Dialect::Cypher => {
@@ -317,7 +333,17 @@ pub(crate) fn compile_with_warnings(
     .map_err(|error| CompileFailure::new(error, &warnings))?;
 
     compiled.warnings = warnings;
-    Ok(compiled)
+    Ok((compiled, report))
+}
+
+/// Internal compilation entry point that preserves pre-failure warnings for callers
+/// such as `spec::compile` and the Python bindings.
+pub(crate) fn compile_with_warnings(
+    query: impl CompileInput,
+    dialect: &Dialect,
+    options: &CompileOptions,
+) -> std::result::Result<CompiledQuery, CompileFailure> {
+    compile_with_warnings_and_report(query, dialect, options).map(|(compiled, _)| compiled)
 }
 
 /// Compiles a query into a target dialect [`CompiledQuery`].
@@ -350,4 +376,13 @@ pub fn compile(
     options: &CompileOptions,
 ) -> Result<CompiledQuery> {
     compile_with_warnings(query, &dialect, options).map_err(|failure| failure.error)
+}
+
+/// Compiles a query into `dialect` and returns both the [`CompiledQuery`] and an [`OptimizationReport`].
+pub fn compile_with_report(
+    query: impl CompileInput,
+    dialect: Dialect,
+    options: &CompileOptions,
+) -> Result<(CompiledQuery, OptimizationReport)> {
+    compile_with_warnings_and_report(query, &dialect, options).map_err(|failure| failure.error)
 }

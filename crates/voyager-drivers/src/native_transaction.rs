@@ -118,6 +118,57 @@ impl<C: AsyncConnection + 'static> NativeTransaction<C> {
         self.state == NativeTransactionState::Active
     }
 
+    /// Ensures a PostgreSQL connection supports SQL/PGQ.
+    ///
+    /// A capability already probed on this physical connection is reused. Otherwise the
+    /// probe runs under a savepoint so a probe failure cannot abort the caller's
+    /// transaction, and probe errors are never cached as "unsupported".
+    #[cfg(feature = "postgres")]
+    pub async fn ensure_pgq_support(&mut self) -> Result<()> {
+        if self.active_conn()?.cached_pgq_support() == Some(true) {
+            return Ok(());
+        }
+        let supports_savepoints = self.supports_savepoints;
+        let conn = self.active_conn()?;
+        if !supports_savepoints {
+            match conn.pgq_support().await? {
+                Some(crate::introspect::PgqSupport::Unsupported { server_version, .. }) => {
+                    return Err(NetError::PostgresPgqUnavailable {
+                        message: crate::introspect::pgq_unavailable_guidance(
+                            server_version.as_deref(),
+                        ),
+                        server_version,
+                    });
+                }
+                _ => return Ok(()),
+            }
+        }
+
+        const SAVEPOINT: &str = "voyager_pgq_probe";
+        conn.create_savepoint(SAVEPOINT).await?;
+        match conn.pgq_support().await {
+            Ok(Some(crate::introspect::PgqSupport::Unsupported { server_version, .. })) => {
+                // The probe may have swallowed a catalog error, leaving the subtransaction
+                // aborted; roll back to the savepoint before releasing it.
+                let _ = conn.rollback_to_savepoint(SAVEPOINT).await;
+                let _ = conn.release_savepoint(SAVEPOINT).await;
+                Err(NetError::PostgresPgqUnavailable {
+                    message: crate::introspect::pgq_unavailable_guidance(server_version.as_deref()),
+                    server_version,
+                })
+            }
+            Ok(_) => {
+                conn.release_savepoint(SAVEPOINT).await?;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = conn.rollback_to_savepoint(SAVEPOINT).await;
+                let _ = conn.release_savepoint(SAVEPOINT).await;
+                Err(error)
+            }
+        }
+    }
+
     /// Returns `true` when this transaction supports real savepoints.
     pub fn supports_savepoints(&self) -> bool {
         self.supports_savepoints
@@ -840,5 +891,299 @@ mod tests {
             .await
             .expect("execute after savepoint recovery");
         tx.commit().await.expect("commit after recovery");
+    }
+}
+
+#[cfg(all(test, feature = "postgres"))]
+mod pgq_tests {
+    use super::*;
+    use crate::config::PoolConfig;
+    use crate::engine::QuerySummary;
+    use crate::pool::ConnectionPool;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct ProbeState {
+        probe_calls: usize,
+        cached: Option<bool>,
+        unsupported: bool,
+        fail: bool,
+        abort_savepoint_on_unsupported: bool,
+        savepoint_aborted: bool,
+        events: Vec<String>,
+    }
+
+    #[derive(Clone)]
+    struct ProbeConn {
+        state: Arc<Mutex<ProbeState>>,
+    }
+
+    impl ProbeConn {
+        fn record(&self, event: impl Into<String>) {
+            self.state.lock().unwrap().events.push(event.into());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AsyncConnection for ProbeConn {
+        async fn execute(
+            &mut self,
+            _query: &str,
+            _params: &HashMap<String, ParamValue>,
+        ) -> Result<QueryResult> {
+            Ok(QueryResult::empty(QuerySummary::default()))
+        }
+
+        async fn ping(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn is_valid(&self) -> bool {
+            true
+        }
+
+        fn is_in_transaction(&self) -> bool {
+            false
+        }
+
+        async fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn begin_transaction(&mut self) -> Result<()> {
+            self.record("begin");
+            Ok(())
+        }
+
+        async fn commit_transaction(&mut self) -> Result<()> {
+            self.record("commit");
+            Ok(())
+        }
+
+        async fn rollback_transaction(&mut self) -> Result<()> {
+            self.record("rollback");
+            Ok(())
+        }
+
+        async fn create_savepoint(&mut self, name: &str) -> Result<()> {
+            self.record(format!("create:{name}"));
+            Ok(())
+        }
+
+        async fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+            self.record(format!("rollback_to:{name}"));
+            self.state.lock().unwrap().savepoint_aborted = false;
+            Ok(())
+        }
+
+        async fn release_savepoint(&mut self, name: &str) -> Result<()> {
+            self.record(format!("release:{name}"));
+            if self.state.lock().unwrap().savepoint_aborted {
+                return Err(NetError::ProtocolError(
+                    "current transaction is aborted, commands ignored until end of transaction block"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn supports_savepoints(&self) -> bool {
+            true
+        }
+
+        async fn pgq_support(&mut self) -> Result<Option<crate::introspect::PgqSupport>> {
+            let (fail, unsupported) = {
+                let mut state = self.state.lock().unwrap();
+                state.probe_calls += 1;
+                (state.fail, state.unsupported)
+            };
+            if fail {
+                return Err(NetError::ProtocolError(
+                    "simulated probe transport failure".to_string(),
+                ));
+            }
+            let support = if unsupported {
+                crate::introspect::PgqSupport::Unsupported {
+                    server_version: Some("19.0".to_string()),
+                    message: crate::introspect::no_pgq_support_message(Some("19.0")),
+                }
+            } else {
+                crate::introspect::PgqSupport::Supported
+            };
+            let mut state = self.state.lock().unwrap();
+            state.cached = Some(!unsupported);
+            if unsupported && state.abort_savepoint_on_unsupported {
+                state.savepoint_aborted = true;
+            }
+            Ok(Some(support))
+        }
+
+        fn cached_pgq_support(&self) -> Option<bool> {
+            self.state.lock().unwrap().cached
+        }
+    }
+
+    fn pool(state: Arc<Mutex<ProbeState>>) -> ConnectionPool<ProbeConn> {
+        ConnectionPool::from_fn(
+            PoolConfig {
+                max_size: 1,
+                acquire_timeout: Duration::from_secs(1),
+                ..PoolConfig::default()
+            },
+            move || {
+                let state = state.clone();
+                async move { Ok::<_, NetError>(ProbeConn { state }) }
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn probe_error_rolls_back_the_savepoint_without_aborting_the_transaction() {
+        let state = Arc::new(Mutex::new(ProbeState {
+            fail: true,
+            ..ProbeState::default()
+        }));
+        let pool = pool(state.clone());
+        let mut tx = NativeTransaction::begin(pool.acquire().await.unwrap())
+            .await
+            .expect("begin");
+
+        let error = tx.ensure_pgq_support().await.expect_err("probe error");
+        assert!(matches!(error, NetError::ProtocolError(_)), "{error}");
+        assert_eq!(tx.state(), NativeTransactionState::Active);
+        let observed = state.lock().unwrap();
+        assert_eq!(observed.probe_calls, 1);
+        assert_eq!(observed.cached, None, "probe errors must not be cached");
+        assert!(
+            observed
+                .events
+                .iter()
+                .any(|event| event == "create:voyager_pgq_probe")
+        );
+        assert!(
+            observed
+                .events
+                .iter()
+                .any(|event| event == "rollback_to:voyager_pgq_probe")
+        );
+        assert!(
+            observed
+                .events
+                .iter()
+                .any(|event| event == "release:voyager_pgq_probe")
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_probe_releases_the_savepoint_and_reports_guidance() {
+        let state = Arc::new(Mutex::new(ProbeState {
+            unsupported: true,
+            ..ProbeState::default()
+        }));
+        let pool = pool(state.clone());
+        let mut tx = NativeTransaction::begin(pool.acquire().await.unwrap())
+            .await
+            .expect("begin");
+
+        let error = tx
+            .ensure_pgq_support()
+            .await
+            .expect_err("unsupported server");
+        assert!(
+            matches!(error, NetError::PostgresPgqUnavailable { .. }),
+            "{error}"
+        );
+        assert_eq!(tx.state(), NativeTransactionState::Active);
+        let observed = state.lock().unwrap();
+        assert_eq!(observed.cached, Some(false));
+        assert!(
+            observed
+                .events
+                .iter()
+                .any(|event| event == "rollback_to:voyager_pgq_probe")
+        );
+        assert!(
+            observed
+                .events
+                .iter()
+                .any(|event| event == "release:voyager_pgq_probe")
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_probe_rolls_back_an_aborted_savepoint_before_release() {
+        let state = Arc::new(Mutex::new(ProbeState {
+            unsupported: true,
+            abort_savepoint_on_unsupported: true,
+            ..ProbeState::default()
+        }));
+        let pool = pool(state.clone());
+        let mut tx = NativeTransaction::begin(pool.acquire().await.unwrap())
+            .await
+            .expect("begin");
+
+        let error = tx
+            .ensure_pgq_support()
+            .await
+            .expect_err("unsupported server");
+        assert!(
+            matches!(error, NetError::PostgresPgqUnavailable { .. }),
+            "{error}"
+        );
+        assert_eq!(tx.state(), NativeTransactionState::Active);
+        let observed = state.lock().unwrap();
+        let rollback = observed
+            .events
+            .iter()
+            .position(|event| event == "rollback_to:voyager_pgq_probe")
+            .expect("rollback to the aborted savepoint");
+        let release = observed
+            .events
+            .iter()
+            .position(|event| event == "release:voyager_pgq_probe")
+            .expect("release after rollback");
+        assert!(rollback < release, "{:?}", observed.events);
+        assert!(!observed.savepoint_aborted);
+    }
+
+    #[tokio::test]
+    async fn cached_capability_skips_the_probe_and_savepoint() {
+        let state = Arc::new(Mutex::new(ProbeState {
+            cached: Some(true),
+            ..ProbeState::default()
+        }));
+        let pool = pool(state.clone());
+        let mut tx = NativeTransaction::begin(pool.acquire().await.unwrap())
+            .await
+            .expect("begin");
+
+        tx.ensure_pgq_support().await.expect("cached support");
+        let observed = state.lock().unwrap();
+        assert_eq!(observed.probe_calls, 0);
+        assert!(observed.events.iter().all(|event| event == "begin"));
+    }
+
+    #[tokio::test]
+    async fn supported_probe_is_cached_on_the_physical_connection() {
+        let state = Arc::new(Mutex::new(ProbeState::default()));
+        let pool = pool(state.clone());
+
+        let mut first = NativeTransaction::begin(pool.acquire().await.unwrap())
+            .await
+            .expect("begin");
+        first.ensure_pgq_support().await.expect("first probe");
+        first.commit().await.expect("commit");
+        assert_eq!(state.lock().unwrap().cached, Some(true));
+
+        let mut second = NativeTransaction::begin(pool.acquire().await.unwrap())
+            .await
+            .expect("begin");
+        second.ensure_pgq_support().await.expect("cached probe");
+        assert_eq!(state.lock().unwrap().probe_calls, 1);
     }
 }

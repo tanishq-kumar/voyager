@@ -28,6 +28,7 @@ pub mod cache;
 pub mod compile;
 #[cfg(feature = "serde")]
 pub mod config;
+pub mod diagnostics;
 pub mod emitters;
 pub mod error;
 #[cfg(feature = "serde")]
@@ -53,7 +54,9 @@ pub use ast::{
 pub use bridge::{DatabaseBridge, MockDatabaseBridge, QueryResult, QuerySummary};
 pub use builder::QueryBuilder;
 pub use cache::{CacheMetrics, CompiledQueryCache, global_query_cache};
-pub use compile::{CompileInput, CompileOptions, DEFAULT_PGQ_GRAPH, Dialect, compile};
+pub use compile::{
+    CompileInput, CompileOptions, DEFAULT_PGQ_GRAPH, Dialect, compile, compile_with_report,
+};
 pub use emitters::{
     AgeEmitter, CypherEmitter, DEFAULT_AGE_GRAPH, DEFAULT_FALKORDB_GRAPH, IsoGqlEmitter,
     SUPPORTED_QUERY_DIALECT_ALIASES, SUPPORTED_QUERY_DIALECTS, SqlPgqEmitter, SqlPgqFlavor,
@@ -73,7 +76,7 @@ pub use emitters::{
     resolve_edge_surrogate_key_name, unsupported_query_dialect_message,
 };
 pub use error::{Error, ErrorCode, Result};
-pub use optimizer::{AstOptimizer, OptimizationLevel};
+pub use optimizer::{AstOptimizer, OptimizationLevel, OptimizationReport};
 pub use schema::{
     ConformanceDiagnostic, ConformanceReport, DEFAULT_MEMGRAPH_VECTOR_CAPACITY,
     DEFAULT_VECTOR_DIMENSIONS, DdlDialect, DiagnosticSeverity, FieldDescriptor, FieldType,

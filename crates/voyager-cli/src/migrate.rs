@@ -23,9 +23,10 @@ use voyager_ogm::migrations::{
 use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::schema_ir::SchemaDocument;
 
+use crate::output::OutputWriter;
 use crate::{
     EXIT_CHECK, EXIT_INVALID_SPEC, EXIT_IO, EXIT_UNSUPPORTED, Failure, OutputFormat,
-    connection_uri_with_config, read_input, render_json,
+    connection_uri_with_config, read_input,
 };
 
 #[derive(Args, Debug)]
@@ -37,6 +38,7 @@ pub(crate) struct MigrateArgs {
 #[derive(Subcommand, Debug)]
 pub(crate) enum MigrateCommands {
     /// Show applied revisions, pending revisions, and optional live schema drift
+    #[command(after_help = crate::EXIT_HELP)]
     Status {
         /// Database connection URI (defaults to active profile / VOYAGER_URI)
         #[arg(long)]
@@ -88,6 +90,7 @@ pub(crate) enum MigrateCommands {
     },
 
     /// Compute and print the compiled migration plan and plan hash without executing
+    #[command(after_help = crate::EXIT_HELP)]
     Plan {
         /// Database connection URI (optional when --dialect is passed for offline planning)
         #[arg(long)]
@@ -163,6 +166,7 @@ pub(crate) enum MigrateCommands {
     },
 
     /// Apply pending forward migrations (or print DDL with --dry-run)
+    #[command(after_help = crate::EXIT_HELP)]
     Apply {
         /// Database connection URI (defaults to active profile / VOYAGER_URI)
         #[arg(long)]
@@ -250,6 +254,7 @@ pub(crate) enum MigrateCommands {
     },
 
     /// Roll back applied migrations to a target revision (or 1 step / `base`)
+    #[command(after_help = crate::EXIT_HELP)]
     Downgrade {
         /// Database connection URI (defaults to active profile / VOYAGER_URI)
         #[arg(long)]
@@ -337,6 +342,7 @@ pub(crate) enum MigrateCommands {
     },
 
     /// Lint migration files for ordering, missing downgrades, checksums, and engine compatibility
+    #[command(after_help = crate::EXIT_HELP)]
     Lint {
         /// Directory containing migration files
         #[arg(long, value_name = "DIR")]
@@ -360,6 +366,7 @@ pub(crate) enum MigrateCommands {
     },
 
     /// Validate migration chain, `voyager.sum` checksums, and optional live applied checksums
+    #[command(after_help = crate::EXIT_HELP)]
     Validate {
         /// Directory containing migration files
         #[arg(long, value_name = "DIR")]
@@ -403,6 +410,7 @@ pub(crate) enum MigrateCommands {
     },
 
     /// Report schema drift between declared models (Schema Spec v1 JSON) and a live database
+    #[command(after_help = crate::EXIT_HELP)]
     Drift {
         /// Database connection URI (defaults to active profile / VOYAGER_URI)
         #[arg(long)]
@@ -450,6 +458,7 @@ pub(crate) enum MigrateCommands {
     },
 
     /// Release a stuck migration lease lock
+    #[command(after_help = crate::EXIT_HELP)]
     Unlock {
         /// Database connection URI (defaults to active profile / VOYAGER_URI)
         #[arg(long)]
@@ -493,6 +502,7 @@ pub(crate) enum MigrateCommands {
     },
 
     /// Inspect or clear interrupted migration progress checkpoints
+    #[command(after_help = crate::EXIT_HELP)]
     Progress {
         #[command(subcommand)]
         action: ProgressCommands,
@@ -502,6 +512,7 @@ pub(crate) enum MigrateCommands {
 #[derive(Subcommand, Debug)]
 pub(crate) enum ProgressCommands {
     /// Clear recorded migration progress checkpoint(s)
+    #[command(after_help = crate::EXIT_HELP)]
     Clear {
         /// Database connection URI (defaults to active profile / VOYAGER_URI)
         #[arg(long)]
@@ -628,13 +639,11 @@ fn normalize_upgrade_target(raw: Option<String>) -> Option<String> {
 fn load_migrate_config(
     command: &str,
     opts: ConfigLoadOptions,
-    quiet: bool,
+    out: &OutputWriter,
 ) -> Result<ResolvedVoyagerConfig, Failure> {
     let cfg = load_project_config(&opts).map_err(|err| map_core_err(command, err))?;
-    if !quiet {
-        for warning in &cfg.warnings {
-            eprintln!("warning: {warning}");
-        }
+    for warning in &cfg.warnings {
+        out.warn(warning);
     }
     Ok(cfg)
 }
@@ -655,38 +664,31 @@ fn explicit_dialect_override(
     None
 }
 
-fn emit_step_warnings_stderr(res: &MigrationApplyResult, quiet: bool) {
-    if res.dry_run || quiet {
+fn emit_step_warnings_stderr(res: &MigrationApplyResult, out: &OutputWriter) {
+    if res.dry_run {
         return;
     }
     for rev in &res.plan.revisions {
         for step in &rev.steps {
             for warn in &step.warnings {
-                eprintln!("warning [{} step {}]: {warn}", rev.id, step.step_index);
+                out.warn(&format!("[{} step {}] {warn}", rev.id, step.step_index));
             }
             for unsup in &step.unsupported {
-                eprintln!(
-                    "warning [{} step {} unsupported]: {unsup}",
+                out.warn(&format!(
+                    "[{} step {} unsupported] {unsup}",
                     rev.id, step.step_index
-                );
+                ));
             }
         }
     }
 }
 
-fn emit_guardrail_override_warnings(cfg: &ResolvedVoyagerConfig, fmt: OutputFormat, quiet: bool) {
-    if quiet || fmt != OutputFormat::Text {
-        return;
-    }
+fn emit_guardrail_override_warnings(cfg: &ResolvedVoyagerConfig, out: &OutputWriter) {
     if cfg.effective.allow_destructive {
-        eprintln!(
-            "warning: allow_destructive=true is active; destructive migration steps will execute"
-        );
+        out.warn("allow_destructive=true is active; destructive migration steps will execute");
     }
     if cfg.effective.allow_unsupported {
-        eprintln!(
-            "warning: allow_unsupported=true is active; engine-unsupported statements will be skipped"
-        );
+        out.warn("allow_unsupported=true is active; engine-unsupported statements will be skipped");
     }
 }
 
@@ -728,9 +730,9 @@ fn resolve_schema_input(
 pub(crate) async fn run_migrate(
     args: MigrateArgs,
     env_file: Option<PathBuf>,
-    default_format: OutputFormat,
-    quiet: bool,
+    out: &OutputWriter,
 ) -> Result<(), Failure> {
+    let default_format = out.settings().format;
     match args.action {
         MigrateCommands::Status {
             uri,
@@ -758,7 +760,7 @@ pub(crate) async fn run_migrate(
                     graph_name,
                     ..ConfigLoadOptions::default()
                 },
-                quiet,
+                out,
             )?;
             let parsed = resolve_cfg_uri("status", &cfg)?;
             let migrations_dir = dir.unwrap_or_else(|| cfg.migrations.directory.clone());
@@ -772,15 +774,18 @@ pub(crate) async fn run_migrate(
                 dialect: explicit_dialect_override(&cfg, None),
                 sum_file: cfg.migrations.sum_file.clone(),
             };
-            let report = status(
-                &parsed,
-                &migrations_dir,
-                declared.as_ref(),
-                Some(&drift_opts),
-            )
-            .await
-            .map_err(|e| map_net_err("status", e))?;
-            print_output(fmt, serde_json::to_value(&report), || {
+            let report = {
+                let _spin = out.spinner("Checking migration status...");
+                status(
+                    &parsed,
+                    &migrations_dir,
+                    declared.as_ref(),
+                    Some(&drift_opts),
+                )
+                .await
+                .map_err(|e| map_net_err("status", e))?
+            };
+            print_output(out, fmt, serde_json::to_value(&report), || {
                 render_status_text(&report)
             });
             if check {
@@ -860,7 +865,7 @@ pub(crate) async fn run_migrate(
                     allow_unsupported: resolve_tri_bool(allow_unsupported, no_allow_unsupported),
                     ..ConfigLoadOptions::default()
                 },
-                quiet,
+                out,
             )?;
             let migrations_dir = dir.unwrap_or_else(|| cfg.migrations.directory.clone());
             let effective_to = if dir_kind == MigrationDirection::Upgrade {
@@ -868,7 +873,7 @@ pub(crate) async fn run_migrate(
             } else {
                 to
             };
-            emit_guardrail_override_warnings(&cfg, fmt, quiet);
+            emit_guardrail_override_warnings(&cfg, out);
 
             let plan_result = if let Some(u) = cfg.effective.uri.as_deref()
                 && cli_dialect.is_none()
@@ -886,6 +891,7 @@ pub(crate) async fn run_migrate(
                     dialect: explicit_dialect_override(&cfg, None),
                     ..MigrationRunOptions::default()
                 };
+                let _spin = out.spinner("Planning migrations...");
                 live_plan(&parsed, dir_kind, &opts)
                     .await
                     .map_err(|e| map_net_err("plan", e))?
@@ -956,7 +962,7 @@ pub(crate) async fn run_migrate(
                     ),
                 ));
             };
-            print_output(fmt, serde_json::to_value(&plan_result), || {
+            print_output(out, fmt, serde_json::to_value(&plan_result), || {
                 render_plan_text(&plan_result)
             });
             Ok(())
@@ -1001,10 +1007,10 @@ pub(crate) async fn run_migrate(
                     allow_unsupported: resolve_tri_bool(allow_unsupported, no_allow_unsupported),
                     ..ConfigLoadOptions::default()
                 },
-                quiet,
+                out,
             )?;
             let parsed = resolve_cfg_uri("apply", &cfg)?;
-            emit_guardrail_override_warnings(&cfg, fmt, quiet);
+            emit_guardrail_override_warnings(&cfg, out);
             let opts = MigrationRunOptions {
                 migrations_dir: dir.unwrap_or_else(|| cfg.migrations.directory.clone()),
                 sum_file: cfg.migrations.sum_file.clone(),
@@ -1022,11 +1028,14 @@ pub(crate) async fn run_migrate(
                 lock_ttl_seconds: lock_ttl.unwrap_or(cfg.migrations.lock_ttl_seconds),
                 owner_id: None,
             };
-            let result = upgrade(&parsed, &opts)
-                .await
-                .map_err(|e| map_net_err("apply", e))?;
-            emit_step_warnings_stderr(&result, quiet);
-            print_output(fmt, serde_json::to_value(&result), || {
+            let result = {
+                let _spin = out.spinner("Applying migrations...");
+                upgrade(&parsed, &opts)
+                    .await
+                    .map_err(|e| map_net_err("apply", e))?
+            };
+            emit_step_warnings_stderr(&result, out);
+            print_output(out, fmt, serde_json::to_value(&result), || {
                 render_apply_text(&result)
             });
             Ok(())
@@ -1071,10 +1080,10 @@ pub(crate) async fn run_migrate(
                     allow_unsupported: resolve_tri_bool(allow_unsupported, no_allow_unsupported),
                     ..ConfigLoadOptions::default()
                 },
-                quiet,
+                out,
             )?;
             let parsed = resolve_cfg_uri("downgrade", &cfg)?;
-            emit_guardrail_override_warnings(&cfg, fmt, quiet);
+            emit_guardrail_override_warnings(&cfg, out);
             let opts = MigrationRunOptions {
                 migrations_dir: dir.unwrap_or_else(|| cfg.migrations.directory.clone()),
                 sum_file: cfg.migrations.sum_file.clone(),
@@ -1092,11 +1101,14 @@ pub(crate) async fn run_migrate(
                 lock_ttl_seconds: lock_ttl.unwrap_or(cfg.migrations.lock_ttl_seconds),
                 owner_id: None,
             };
-            let result = downgrade(&parsed, &opts)
-                .await
-                .map_err(|e| map_net_err("downgrade", e))?;
-            emit_step_warnings_stderr(&result, quiet);
-            print_output(fmt, serde_json::to_value(&result), || {
+            let result = {
+                let _spin = out.spinner("Rolling back migrations...");
+                downgrade(&parsed, &opts)
+                    .await
+                    .map_err(|e| map_net_err("downgrade", e))?
+            };
+            emit_step_warnings_stderr(&result, out);
+            print_output(out, fmt, serde_json::to_value(&result), || {
                 render_apply_text(&result)
             });
             Ok(())
@@ -1118,7 +1130,7 @@ pub(crate) async fn run_migrate(
                     dialect,
                     ..ConfigLoadOptions::default()
                 },
-                quiet,
+                out,
             )?;
             let migrations_dir = dir.unwrap_or_else(|| cfg.migrations.directory.clone());
             let effective_dialect = cli_dialect.or_else(|| {
@@ -1142,7 +1154,7 @@ pub(crate) async fn run_migrate(
                 .issues
                 .iter()
                 .any(|i| i.severity == LintSeverity::Warning);
-            print_output(fmt, serde_json::to_value(&report), || {
+            print_output(out, fmt, serde_json::to_value(&report), || {
                 render_lint_text(&report)
             });
             if !report.valid || (strict && has_warnings) {
@@ -1180,7 +1192,7 @@ pub(crate) async fn run_migrate(
                     graph_name,
                     ..ConfigLoadOptions::default()
                 },
-                quiet,
+                out,
             )?;
             let check_db = !no_db && cfg.effective.uri.is_some();
             let migrations_dir = dir.unwrap_or_else(|| cfg.migrations.directory.clone());
@@ -1209,9 +1221,12 @@ pub(crate) async fn run_migrate(
                     sum_file: cfg.migrations.sum_file.clone(),
                     ..DriftOptions::default()
                 };
-                let st = status(&parsed, &migrations_dir, None, Some(&drift_opts))
-                    .await
-                    .map_err(|e| map_net_err("validate", e))?;
+                let st = {
+                    let _spin = out.spinner("Validating migrations against database...");
+                    status(&parsed, &migrations_dir, None, Some(&drift_opts))
+                        .await
+                        .map_err(|e| map_net_err("validate", e))?
+                };
                 errors.extend(st.checksum_errors);
             }
             let valid = errors.is_empty();
@@ -1225,10 +1240,10 @@ pub(crate) async fn run_migrate(
             });
             match fmt {
                 OutputFormat::Json => {
-                    println!("{}", render_json(&payload));
+                    out.json(&payload);
                 }
                 OutputFormat::Text => {
-                    println!(
+                    out.stdout_line(&format!(
                         "valid: {valid}\nrevisions: {}\nhead: {}\nvoyager.sum: {}",
                         chain.revisions.len(),
                         chain
@@ -1240,9 +1255,9 @@ pub(crate) async fn run_migrate(
                         } else {
                             "absent"
                         }
-                    );
+                    ));
                     for err in &errors {
-                        eprintln!("error: {err}");
+                        out.err_line(&format!("error: {err}"));
                     }
                 }
             }
@@ -1282,7 +1297,7 @@ pub(crate) async fn run_migrate(
                     graph_name,
                     ..ConfigLoadOptions::default()
                 },
-                quiet,
+                out,
             )?;
             let parsed = resolve_cfg_uri("drift", &cfg)?;
             let declared =
@@ -1304,10 +1319,13 @@ pub(crate) async fn run_migrate(
                 dialect: explicit_dialect_override(&cfg, None),
                 sum_file: cfg.migrations.sum_file.clone(),
             };
-            let report = drift_report(&parsed, &declared, &opts)
-                .await
-                .map_err(|e| map_net_err("drift", e))?;
-            print_output(fmt, serde_json::to_value(&report), || {
+            let report = {
+                let _spin = out.spinner("Checking schema drift...");
+                drift_report(&parsed, &declared, &opts)
+                    .await
+                    .map_err(|e| map_net_err("drift", e))?
+            };
+            print_output(out, fmt, serde_json::to_value(&report), || {
                 render_drift_text(&report)
             });
             if check && report.has_drift {
@@ -1355,7 +1373,7 @@ pub(crate) async fn run_migrate(
                     read_only: resolve_tri_bool(read_only, no_read_only),
                     ..ConfigLoadOptions::default()
                 },
-                quiet,
+                out,
             )?;
             if cfg.effective.read_only {
                 return Err(map_core_err(
@@ -1367,16 +1385,20 @@ pub(crate) async fn run_migrate(
                 ));
             }
             let parsed = resolve_cfg_uri("unlock", &cfg)?;
-            let released = force_release_migration_lock(
-                &parsed,
-                cfg.effective.graph_name.as_deref(),
-                cfg.effective.database.as_deref(),
-                explicit_dialect_override(&cfg, None).as_deref(),
-                owner.as_deref(),
-            )
-            .await
-            .map_err(|e| map_net_err("unlock", e))?;
+            let released = {
+                let _spin = out.spinner("Releasing migration lock...");
+                force_release_migration_lock(
+                    &parsed,
+                    cfg.effective.graph_name.as_deref(),
+                    cfg.effective.database.as_deref(),
+                    explicit_dialect_override(&cfg, None).as_deref(),
+                    owner.as_deref(),
+                )
+                .await
+                .map_err(|e| map_net_err("unlock", e))?
+            };
             print_output(
+                out,
                 fmt,
                 Ok(json!({
                     "released": released,
@@ -1420,7 +1442,7 @@ pub(crate) async fn run_migrate(
                     read_only: resolve_tri_bool(read_only, no_read_only),
                     ..ConfigLoadOptions::default()
                 },
-                quiet,
+                out,
             )?;
             if cfg.effective.read_only {
                 return Err(map_core_err(
@@ -1432,16 +1454,20 @@ pub(crate) async fn run_migrate(
                 ));
             }
             let parsed = resolve_cfg_uri("progress clear", &cfg)?;
-            let cleared = clear_migration_progress(
-                &parsed,
-                cfg.effective.graph_name.as_deref(),
-                cfg.effective.database.as_deref(),
-                explicit_dialect_override(&cfg, None).as_deref(),
-                revision.as_deref(),
-            )
-            .await
-            .map_err(|e| map_net_err("progress clear", e))?;
+            let cleared = {
+                let _spin = out.spinner("Clearing migration progress...");
+                clear_migration_progress(
+                    &parsed,
+                    cfg.effective.graph_name.as_deref(),
+                    cfg.effective.database.as_deref(),
+                    explicit_dialect_override(&cfg, None).as_deref(),
+                    revision.as_deref(),
+                )
+                .await
+                .map_err(|e| map_net_err("progress clear", e))?
+            };
             print_output(
+                out,
                 fmt,
                 Ok(json!({
                     "cleared": cleared,
@@ -1455,6 +1481,7 @@ pub(crate) async fn run_migrate(
 }
 
 fn print_output(
+    out: &OutputWriter,
     format: OutputFormat,
     value: serde_json::Result<Value>,
     render_text: impl FnOnce() -> String,
@@ -1462,10 +1489,10 @@ fn print_output(
     match format {
         OutputFormat::Json => {
             let val = value.unwrap_or_else(|_| json!({}));
-            println!("{}", render_json(&val));
+            out.json(&val);
         }
         OutputFormat::Text => {
-            print!("{}", render_text());
+            out.stdout_str(&render_text());
         }
     }
 }

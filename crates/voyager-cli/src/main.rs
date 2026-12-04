@@ -14,24 +14,34 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use clap::{CommandFactory as _, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
+use serde_json::{Map, Value, json};
+
 mod config_cmd;
+mod errors_cmd;
 mod logging;
 mod migrate;
+mod output;
 
-use clap::{Parser, Subcommand, ValueEnum};
-use serde_json::{Map, Value};
-
+use output::{CodedWarning, ColorChoice, OutputSettings, OutputWriter, StyleRole};
 use voyager_drivers::introspect::{DEFAULT_SAMPLE_SIZE, GraphSchema, IntrospectOptions};
+#[cfg(feature = "postgres")]
+use voyager_drivers::introspect::{
+    PGQ_UNSUPPORTED_WARNING_CODE, PgqSupport, pgq_unavailable_guidance, probe_pgq_support,
+};
 use voyager_drivers::uri::{DatabaseProtocol, ParsedUri};
 use voyager_drivers::{Auth, ParamValue, literal_map_to_driver_params};
 use voyager_ogm::Dialect;
 use voyager_ogm::ast::LiteralValue;
-use voyager_ogm::spec::{SpecCompileOptions, build_query, compile};
+use voyager_ogm::spec::{SpecCompileOptions, build_query, compile, compile_with_report};
 
 /// Exit code for a successful command.
 const EXIT_SUCCESS: u8 = 0;
 /// Exit code for an invalid Query Spec document or a rejected compilation.
 const EXIT_INVALID_SPEC: u8 = 1;
+/// Exit code for a CLI argument or usage error (matches clap default).
+const EXIT_USAGE: u8 = 2;
 /// Exit code for a failed connection, check or catalog query (doctor, introspect).
 const EXIT_CHECK: u8 = 3;
 /// Exit code for an input/output error.
@@ -42,8 +52,8 @@ const EXIT_UNSUPPORTED: u8 = 5;
 const EXIT_HELP: &str = "\
 Exit codes:
   0  success
-  1  invalid Query Spec document or rejected compilation (compile, validate)
-  2  usage error
+  1  invalid Query Spec document or rejected compilation (compile, validate, fmt, errors)
+  2  usage error (bad arguments, missing/empty input, non-interactive confirmation)
   3  connection, check or catalog query failure (doctor, introspect)
   4  input/output error (cannot read the spec file or stdin)
   5  engine not supported by introspect (Apache AGE, DuckDB, PostgreSQL without SQL/PGQ)";
@@ -75,8 +85,40 @@ struct Cli {
     #[arg(short = 'q', long = "quiet", global = true, conflicts_with = "verbose")]
     quiet: bool,
 
+    /// Control ANSI color output (`auto`, `always`, `never`)
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
+
+    /// Disable interactive prompts and terminal spinners (auto-enabled in CI or non-TTY)
+    #[arg(long, global = true)]
+    non_interactive: bool,
+
+    /// Automatically answer yes to confirmation prompts without waiting for input
+    #[arg(short = 'y', long = "yes", global = true)]
+    yes: bool,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+/// Shell targets supported by `voyager completions`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+}
+
+impl CompletionShell {
+    const fn to_clap_shell(self) -> Shell {
+        match self {
+            Self::Bash => Shell::Bash,
+            Self::Zsh => Shell::Zsh,
+            Self::Fish => Shell::Fish,
+            Self::Powershell => Shell::PowerShell,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -108,6 +150,10 @@ enum Commands {
         /// Named configuration profile from voyager.toml / pyproject.toml
         #[arg(long)]
         profile: Option<String>,
+
+        /// Output format (overrides `[ui] format`)
+        #[arg(short, long, value_enum)]
+        format: Option<OutputFormat>,
     },
 
     /// Print a live database's graph schema (labels, relationship types, properties, constraints, indexes)
@@ -165,11 +211,11 @@ enum Commands {
         after_help = EXIT_HELP
     )]
     Compile {
-        /// Query Spec v1 JSON file, or `-` to read from stdin
-        input: String,
+        /// Query Spec v1 JSON file, `-` for stdin, or omit when piping stdin
+        input: Option<String>,
 
-        /// Target dialect (cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq, and aliases)
-        #[arg(short, long, value_name = "DIALECT")]
+        /// Target dialect or comma-separated list (cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq)
+        #[arg(short, long, value_name = "DIALECT[,...]")]
         dialect: Option<String>,
 
         /// Output format (overrides `[ui] format`)
@@ -179,6 +225,10 @@ enum Commands {
         /// Print the parameters to stderr after the statement (text format only)
         #[arg(long)]
         show_params: bool,
+
+        /// Print applied AST optimization passes (to stderr in text mode, or in JSON output)
+        #[arg(long)]
+        explain_optimizations: bool,
 
         /// Graph name used by the SQL/PGQ and Apache AGE emitters
         #[arg(long)]
@@ -201,20 +251,62 @@ enum Commands {
     #[command(
         long_about = "Validate a Query Spec v1 document without compiling output\n\n\
                       Accepts a bare Query Spec v1 JSON object or a spec vector envelope \
-                      ({\"spec\": ...}) from a file or `-` for stdin. Exits 0 silently when valid; \
-                      on failure prints `<json-pointer>: <message> (<CODE>)` to stderr and exits 1. \
-                      Pass --check-expected on a spec vector envelope to compare compiled output or \
-                      expected errors against the vector's `expected` field.",
+                      ({\"spec\": ...}) from a file, `-`, or piped stdin. Exits 0 silently when \
+                      valid in text mode; in JSON mode prints {\"valid\": true, ...}; on failure \
+                      prints `<json-pointer>: <message> (<CODE>)` to stderr (or structured JSON with \
+                      --format json) and exits 1. Pass --check-expected on a spec vector envelope \
+                      to compare compiled output or expected errors against `expected`.",
         after_help = EXIT_HELP
     )]
     Validate {
-        /// Query Spec v1 JSON file, or `-` to read from stdin
-        input: String,
+        /// Query Spec v1 JSON file, `-` for stdin, or omit when piping stdin
+        input: Option<String>,
 
         /// Compare compiled output or validation errors against the vector's `expected` field
         #[arg(long)]
         check_expected: bool,
+
+        /// Output format (overrides `[ui] format`)
+        #[arg(short, long, value_enum)]
+        format: Option<OutputFormat>,
     },
+
+    /// Canonically format a Query Spec v1 JSON document (or check formatting with --check)
+    #[command(
+        long_about = "Canonically format a Query Spec v1 JSON document (or check formatting with --check)\n\n\
+                      Validates and formats a bare Query Spec v1 JSON file or vector envelope \
+                      canonically while preserving pattern property key order. Edits files in place \
+                      by default, writes to stdout when reading from stdin or --stdout, and with \
+                      --check exits non-zero (FMT_CHECK_FAILED) if formatting differs.",
+        after_help = EXIT_HELP
+    )]
+    Fmt {
+        /// Query Spec v1 JSON file, `-` for stdin, or omit when piping stdin
+        input: Option<String>,
+
+        /// Check formatting without modifying files (exits non-zero on differences)
+        #[arg(long)]
+        check: bool,
+
+        /// Write formatted JSON to stdout instead of modifying the input file in place
+        #[arg(long, conflicts_with = "check")]
+        stdout: bool,
+
+        /// Output format (overrides `[ui] format`)
+        #[arg(short, long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+
+    /// Generate shell completion scripts
+    #[command(after_help = EXIT_HELP)]
+    Completions {
+        /// Target shell
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
+
+    /// Look up registered diagnostic codes offline (lists all codes when omitted)
+    Errors(errors_cmd::ErrorsArgs),
 
     /// Manage versioned schema migrations and report live schema drift
     #[command(after_help = EXIT_HELP)]
@@ -378,20 +470,22 @@ impl Failure {
 impl Cli {
     fn cli_output_format(&self) -> Option<OutputFormat> {
         match &self.command {
-            Commands::Compile { format, .. } | Commands::Introspect { format, .. } => *format,
+            Commands::Doctor { format, .. }
+            | Commands::Introspect { format, .. }
+            | Commands::Compile { format, .. }
+            | Commands::Validate { format, .. }
+            | Commands::Fmt { format, .. } => *format,
+            Commands::Errors(args) => args.format,
             Commands::Migrate(args) => args.output_format(),
             Commands::Init(args) => args.format,
             Commands::Config(args) => args.output_format(),
             Commands::Trust(args) => args.format,
-            Commands::Doctor { .. } | Commands::Validate { .. } => Some(OutputFormat::Text),
+            Commands::Completions { .. } => Some(OutputFormat::Text),
         }
     }
 }
 
-fn resolve_ui_settings(env_file: Option<&PathBuf>) -> (OutputFormat, bool) {
-    use std::io::IsTerminal as _;
-    let stderr_is_tty = io::stderr().is_terminal();
-    let no_color_env = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+fn resolve_ui_settings(env_file: Option<&PathBuf>) -> (OutputFormat, Option<bool>) {
     let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
         env_file: env_file.cloned(),
         ..voyager_ogm::config::ConfigLoadOptions::default()
@@ -405,47 +499,184 @@ fn resolve_ui_settings(env_file: Option<&PathBuf>) -> (OutputFormat, bool) {
     } else {
         OutputFormat::Text
     };
-    let use_color = cfg.as_ref().map_or_else(
-        || stderr_is_tty && !no_color_env,
-        |c| c.ui.color && !no_color_env,
-    );
-    (format, use_color)
+    let cfg_color = cfg.map(|c| c.ui.color);
+    (format, cfg_color)
+}
+
+fn raw_args_request_json() -> bool {
+    fn is_json(value: &str) -> bool {
+        value.trim().eq_ignore_ascii_case("json")
+    }
+
+    let mut prev_short_f = false;
+    let mut prev_long_format = false;
+    for arg in env::args().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if prev_short_f || prev_long_format {
+            if is_json(&arg) {
+                return true;
+            }
+            prev_short_f = false;
+            prev_long_format = false;
+            continue;
+        }
+        if arg == "-f" {
+            prev_short_f = true;
+        } else if arg == "--format" {
+            prev_long_format = true;
+        } else if let Some(value) = arg.strip_prefix("--format=") {
+            if is_json(value) {
+                return true;
+            }
+        } else if let Some(value) = arg.strip_prefix("-f=") {
+            if is_json(value) {
+                return true;
+            }
+        } else if let Some(cluster) = arg.strip_prefix('-')
+            && !cluster.is_empty()
+            && !cluster.starts_with('-')
+        {
+            // Walk a combined short-flag cluster (`-qfjson`, `-qf json`) the way clap does.
+            for (index, flag) in cluster.char_indices() {
+                match flag {
+                    'f' => {
+                        let rest = &cluster[index + flag.len_utf8()..];
+                        if let Some(value) = rest.strip_prefix('=') {
+                            if is_json(value) {
+                                return true;
+                            }
+                        } else if !rest.is_empty() {
+                            // clap accepts the value attached to the short option.
+                            if is_json(rest) {
+                                return true;
+                            }
+                        } else {
+                            prev_short_f = true;
+                        }
+                        break;
+                    }
+                    // `-d` takes a value, so the rest of the cluster is that value.
+                    'd' => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+fn raw_args_color_choice() -> ColorChoice {
+    let mut prev = false;
+    for arg in env::args() {
+        if prev {
+            match arg.to_ascii_lowercase().as_str() {
+                "always" => return ColorChoice::Always,
+                "never" => return ColorChoice::Never,
+                _ => return ColorChoice::Auto,
+            }
+        }
+        if arg == "--color" {
+            prev = true;
+        } else if let Some(val) = arg.strip_prefix("--color=") {
+            return match val.to_ascii_lowercase().as_str() {
+                "always" => ColorChoice::Always,
+                "never" => ColorChoice::Never,
+                _ => ColorChoice::Auto,
+            };
+        }
+    }
+    ColorChoice::Auto
 }
 
 #[tokio::main]
 pub(crate) async fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let (ui_format, ui_color) = resolve_ui_settings(cli.env_file.as_ref());
+    output::install_panic_hook();
+    tokio::spawn(async {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            output::clear_spinner_and_exit_130();
+        }
+    });
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if !err.use_stderr() {
+                err.exit();
+            }
+            let (ui_format, cfg_color) = resolve_ui_settings(None);
+            let wants_json = raw_args_request_json() || ui_format == OutputFormat::Json;
+            if wants_json {
+                let settings = OutputSettings::resolve(
+                    OutputFormat::Json,
+                    raw_args_color_choice(),
+                    true,
+                    false,
+                    false,
+                    cfg_color,
+                );
+                let out = OutputWriter::new(settings);
+                let failure = Failure::new(
+                    EXIT_USAGE,
+                    voyager_ogm::ErrorCode::InvalidInput,
+                    err.to_string().trim().to_string(),
+                )
+                .with_context("kind", Value::String(format!("{:?}", err.kind())));
+                out.emit_failure(&failure);
+                return ExitCode::from(EXIT_USAGE);
+            }
+            err.exit();
+        }
+    };
+    let (ui_format, cfg_color) = resolve_ui_settings(cli.env_file.as_ref());
     let output_format = cli.cli_output_format().unwrap_or(ui_format);
+    let settings = OutputSettings::resolve(
+        output_format,
+        cli.color,
+        cli.non_interactive,
+        cli.yes,
+        cli.quiet,
+        cfg_color,
+    );
+    let out = OutputWriter::new(settings);
+
     logging::init_cli_logging(
         cli.verbose,
         cli.quiet,
-        ui_color,
+        out.settings().stderr_color,
         output_format == OutputFormat::Json,
     );
 
-    match run(cli, ui_format).await {
+    match run(cli, &out).await {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
         Err(failure) => {
-            match output_format {
-                OutputFormat::Text => eprintln!("{}", failure.text()),
-                OutputFormat::Json => eprintln!("{}", render_json(&failure.to_json_value())),
-            }
+            out.emit_failure(&failure);
             ExitCode::from(failure.code)
         }
     }
 }
 
-async fn run(cli: Cli, ui_format: OutputFormat) -> Result<(), Failure> {
+async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
     let env_file = cli.env_file;
-    let quiet = cli.quiet;
     match cli.command {
         Commands::Doctor {
             uri,
             username,
             password_env,
             profile,
-        } => run_doctor(uri, username, password_env, profile, env_file, quiet).await,
+            format,
+        } => {
+            run_doctor(
+                uri,
+                username,
+                password_env,
+                profile,
+                env_file,
+                format.unwrap_or(out.settings().format),
+                out,
+            )
+            .await
+        }
         Commands::Introspect {
             uri,
             profile,
@@ -454,16 +685,18 @@ async fn run(cli: Cli, ui_format: OutputFormat) -> Result<(), Failure> {
             password_env,
             sample_size,
         } => {
-            run_introspect(IntrospectRequest {
-                uri,
-                profile,
-                format: format.unwrap_or(ui_format),
-                username,
-                password_env,
-                sample_size,
-                env_file,
-                quiet,
-            })
+            run_introspect(
+                IntrospectRequest {
+                    uri,
+                    profile,
+                    format: format.unwrap_or(out.settings().format),
+                    username,
+                    password_env,
+                    sample_size,
+                    env_file,
+                },
+                out,
+            )
             .await
         }
         Commands::Compile {
@@ -471,141 +704,317 @@ async fn run(cli: Cli, ui_format: OutputFormat) -> Result<(), Failure> {
             dialect,
             format,
             show_params,
+            explain_optimizations,
             graph_name,
             optimize,
             no_optimize,
             optimization_level,
-        } => run_compile(CompileRequest {
-            input,
-            dialect,
-            format: format.unwrap_or(ui_format),
-            show_params,
-            graph_name,
-            optimize_flag: if optimize {
-                Some(true)
-            } else if no_optimize {
-                Some(false)
-            } else {
-                None
+        } => run_compile(
+            CompileRequest {
+                input,
+                dialect,
+                format: format.unwrap_or(out.settings().format),
+                show_params,
+                explain_optimizations,
+                graph_name,
+                optimize_flag: if optimize {
+                    Some(true)
+                } else if no_optimize {
+                    Some(false)
+                } else {
+                    None
+                },
+                optimization_level,
+                env_file,
             },
-            optimization_level,
-            env_file,
-        }),
+            out,
+        ),
         Commands::Validate {
             input,
             check_expected,
-        } => run_validate(&input, check_expected),
-        Commands::Migrate(args) => migrate::run_migrate(args, env_file, ui_format, quiet).await,
-        Commands::Init(args) => config_cmd::run_init(args, ui_format),
-        Commands::Config(args) => config_cmd::run_config(args, env_file, ui_format, quiet),
-        Commands::Trust(args) => config_cmd::run_trust(args, env_file, ui_format),
+            format,
+        } => run_validate(
+            input.as_deref(),
+            check_expected,
+            format.unwrap_or(out.settings().format),
+            out,
+        ),
+        Commands::Fmt {
+            input,
+            check,
+            stdout,
+            format,
+        } => run_fmt(
+            input.as_deref(),
+            check,
+            stdout,
+            format.unwrap_or(out.settings().format),
+            out,
+        ),
+        Commands::Completions { shell } => run_completions(shell),
+        Commands::Errors(args) => errors_cmd::run_errors(args, out),
+        Commands::Migrate(args) => migrate::run_migrate(args, env_file, out).await,
+        Commands::Init(args) => config_cmd::run_init(args, out),
+        Commands::Config(args) => config_cmd::run_config(args, env_file, out),
+        Commands::Trust(args) => config_cmd::run_trust(args, env_file, out),
     }
 }
 
+fn run_completions(shell: CompletionShell) -> Result<(), Failure> {
+    let mut cmd = Cli::command();
+    let mut stdout = io::stdout().lock();
+    clap_complete::generate(shell.to_clap_shell(), &mut cmd, "voyager", &mut stdout);
+    Ok(())
+}
+
 struct CompileRequest {
-    input: String,
+    input: Option<String>,
     dialect: Option<String>,
     format: OutputFormat,
     show_params: bool,
+    explain_optimizations: bool,
     graph_name: Option<String>,
     optimize_flag: Option<bool>,
     optimization_level: Option<String>,
     env_file: Option<PathBuf>,
 }
 
-fn run_compile(req: CompileRequest) -> Result<(), Failure> {
+fn parse_dialect_list(raw: &str, out: &OutputWriter) -> Result<Vec<Dialect>, Failure> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+        return Err(Failure::new(
+            EXIT_USAGE,
+            voyager_ogm::ErrorCode::InvalidInput,
+            format!("invalid dialect list '{raw}': dialect names cannot be empty"),
+        )
+        .with_text_message(format!(
+            "invalid dialect list '{raw}': dialect names cannot be empty (INVALID_INPUT)"
+        ))
+        .with_context("dialect", Value::String(raw.to_string())));
+    }
+    let mut dialects = Vec::with_capacity(parts.len());
+    let mut seen: Vec<&'static str> = Vec::new();
+    for part in parts {
+        let parsed: Dialect = part.parse().map_err(|error: voyager_ogm::Error| {
+            Failure::new(EXIT_USAGE, error.code(), error.to_string())
+                .with_text_message(format!("{error} ({})", error.code()))
+                .with_context("dialect", Value::String(part.to_string()))
+                .with_context("reason", Value::String("unknown_dialect".to_string()))
+        })?;
+        let canonical = parsed.canonical_name();
+        if seen.contains(&canonical) {
+            out.warn(&format!(
+                "dialect '{canonical}' was listed more than once; the duplicate was ignored"
+            ));
+            continue;
+        }
+        seen.push(canonical);
+        dialects.push(parsed);
+    }
+    Ok(dialects)
+}
+
+fn compile_result_to_json(
+    result: &voyager_ogm::spec::SpecCompileResult,
+    report: Option<&voyager_ogm::OptimizationReport>,
+    unwrapped: bool,
+) -> Result<Value, Failure> {
+    let parameters = parameters_to_json(&result.compiled.parameters)?;
+    let mut document = Map::new();
+    document.insert(
+        "statement".to_string(),
+        Value::String(result.compiled.statement.clone()),
+    );
+    document.insert("parameters".to_string(), parameters);
+    let columns: Vec<Value> = result
+        .compiled
+        .columns
+        .iter()
+        .map(|column| {
+            let mut value = Map::new();
+            value.insert("name".to_string(), Value::String(column.name.clone()));
+            value.insert("alias".to_string(), json_optional(&column.alias));
+            Value::Object(value)
+        })
+        .collect();
+    document.insert("columns".to_string(), Value::Array(columns));
+    if unwrapped {
+        document.insert("envelope_unwrapped".to_string(), Value::Bool(true));
+    }
+    if let Some(opt) = report {
+        document.insert(
+            "optimizations".to_string(),
+            json!({
+                "level": format!("{:?}", opt.level).to_ascii_lowercase(),
+                "changes": opt.changes,
+            }),
+        );
+    }
+    Ok(Value::Object(document))
+}
+
+fn emit_optimizations_text(
+    out: &OutputWriter,
+    dialect_label: Option<&str>,
+    report: &voyager_ogm::OptimizationReport,
+) {
+    let level = format!("{:?}", report.level).to_ascii_lowercase();
+    let header = match dialect_label {
+        Some(d) => format!("Optimizations [{d}] ({level}):"),
+        None => format!("Optimizations ({level}):"),
+    };
+    let mut err = io::stderr().lock();
+    use std::io::Write as _;
+    let styled_header = out.style_stderr(StyleRole::Heading, &header);
+    if report.changes.is_empty() {
+        let _ = writeln!(err, "{styled_header} none");
+    } else {
+        let _ = writeln!(err, "{styled_header}");
+        for change in &report.changes {
+            let _ = writeln!(err, "  - {change}");
+        }
+    }
+}
+
+fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
+    let cli_single_or_multi = req.dialect.clone();
     let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
         env_file: req.env_file,
-        dialect: req.dialect.clone(),
         optimize: req.optimize_flag,
         optimization_level: req.optimization_level.clone(),
         ..voyager_ogm::config::ConfigLoadOptions::default()
     })
     .map_err(|err| config_cmd::map_config_err("compile", err))?;
 
-    let dialect = cfg.effective.dialect;
+    let raw_dialect = cli_single_or_multi.unwrap_or_else(|| cfg.effective.dialect.clone());
+    let dialects = parse_dialect_list(&raw_dialect, out)?;
     let optimize = cfg.effective.optimize;
     let optimization_level = cfg.effective.optimization_level;
     let format = req.format;
     let show_params = req.show_params;
+    let explain_optimizations = req.explain_optimizations;
     let graph_name = req.graph_name.or(cfg.effective.graph_name);
 
-    let parsed_dialect: Dialect = dialect.parse().map_err(|error: voyager_ogm::Error| {
-        Failure::new(EXIT_INVALID_SPEC, error.code(), error.to_string())
-            .with_text_message(format!("{error} ({})", error.code()))
-            .with_context("dialect", Value::String(dialect.clone()))
-            .with_context("reason", Value::String("unknown_dialect".to_string()))
-    })?;
-    let text = read_input(&req.input)?;
+    let (text, _) = read_optional_input(req.input.as_deref(), out.settings().stdin_tty)?;
     let parsed = parse_spec_input(&text)?;
     let options = SpecCompileOptions {
         graph_name,
         optimize,
         optimization_level,
-        use_cache: true,
+        use_cache: !explain_optimizations,
     };
 
-    match compile(&parsed.spec, parsed_dialect.canonical_name(), &options) {
-        Ok(result) => {
-            print_warnings(&result.warnings);
-            let parameters = parameters_to_json(&result.compiled.parameters)?;
-            match format {
-                OutputFormat::Text => {
-                    println!("{}", result.compiled.statement);
-                    if show_params {
-                        eprintln!("Parameters: {}", render_json(&parameters));
-                    }
+    if dialects.len() == 1 {
+        let parsed_dialect = dialects[0].clone();
+        let (result, report) =
+            if explain_optimizations {
+                compile_with_report(&parsed.spec, parsed_dialect.canonical_name(), &options)
+                    .map_err(|error| {
+                        print_warnings(error.warnings(), out);
+                        Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
+                            .with_context(
+                                "dialect",
+                                Value::String(parsed_dialect.canonical_name().to_string()),
+                            )
+                    })?
+            } else {
+                let res = compile(&parsed.spec, parsed_dialect.canonical_name(), &options)
+                    .map_err(|error| {
+                        print_warnings(error.warnings(), out);
+                        Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
+                            .with_context(
+                                "dialect",
+                                Value::String(parsed_dialect.canonical_name().to_string()),
+                            )
+                    })?;
+                let empty_report = voyager_ogm::OptimizationReport::default();
+                (res, empty_report)
+            };
+
+        print_warnings(&result.warnings, out);
+        match format {
+            OutputFormat::Text => {
+                out.stdout_line(&result.compiled.statement);
+                if show_params {
+                    let parameters = parameters_to_json(&result.compiled.parameters)?;
+                    let mut err = io::stderr().lock();
+                    use std::io::Write as _;
+                    let _ = writeln!(err, "Parameters: {}", render_json(&parameters));
                 }
-                OutputFormat::Json => {
-                    let mut document = Map::new();
-                    document.insert(
-                        "statement".to_string(),
-                        Value::String(result.compiled.statement),
-                    );
-                    document.insert("parameters".to_string(), parameters);
-                    let columns: Vec<Value> = result
-                        .compiled
-                        .columns
-                        .iter()
-                        .map(|column| {
-                            let mut value = Map::new();
-                            value.insert("name".to_string(), Value::String(column.name.clone()));
-                            value.insert("alias".to_string(), json_optional(&column.alias));
-                            Value::Object(value)
-                        })
-                        .collect();
-                    document.insert("columns".to_string(), Value::Array(columns));
-                    if !result.warnings.is_empty() {
-                        document.insert(
-                            "warnings".to_string(),
-                            Value::Array(
-                                result
-                                    .warnings
-                                    .iter()
-                                    .map(|warning| Value::String(warning.clone()))
-                                    .collect(),
-                            ),
-                        );
-                    }
-                    if parsed.unwrapped {
-                        document.insert("envelope_unwrapped".to_string(), Value::Bool(true));
-                    }
-                    println!("{}", render_json(&Value::Object(document)));
+                if explain_optimizations {
+                    emit_optimizations_text(out, None, &report);
                 }
             }
-            Ok(())
+            OutputFormat::Json => {
+                let doc = compile_result_to_json(
+                    &result,
+                    explain_optimizations.then_some(&report),
+                    parsed.unwrapped,
+                )?;
+                out.json(&doc);
+            }
         }
-        Err(error) => {
-            print_warnings(error.warnings());
-            Err(
-                Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
-                    .with_context(
-                        "dialect",
-                        Value::String(parsed_dialect.canonical_name().to_string()),
-                    ),
+        return Ok(());
+    }
+
+    let mut multi_results = Vec::with_capacity(dialects.len());
+    for parsed_dialect in &dialects {
+        let (result, report) = if explain_optimizations {
+            compile_with_report(&parsed.spec, parsed_dialect.canonical_name(), &options)
+        } else {
+            compile(&parsed.spec, parsed_dialect.canonical_name(), &options)
+                .map(|r| (r, voyager_ogm::OptimizationReport::default()))
+        }
+        .map_err(|error| {
+            print_warnings(error.warnings(), out);
+            Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope).with_context(
+                "dialect",
+                Value::String(parsed_dialect.canonical_name().to_string()),
             )
+        })?;
+        multi_results.push((parsed_dialect.canonical_name(), result, report));
+    }
+
+    match format {
+        OutputFormat::Text => {
+            for (idx, (dialect_name, result, report)) in multi_results.iter().enumerate() {
+                if idx > 0 {
+                    out.stdout_line("");
+                }
+                print_warnings(&result.warnings, out);
+                let header = out.style_stdout(StyleRole::Heading, &format!("-- [{dialect_name}]"));
+                out.stdout_line(&header);
+                out.stdout_line(&result.compiled.statement);
+                if show_params {
+                    let parameters = parameters_to_json(&result.compiled.parameters)?;
+                    let mut err = io::stderr().lock();
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        err,
+                        "Parameters [{dialect_name}]: {}",
+                        render_json(&parameters)
+                    );
+                }
+                if explain_optimizations {
+                    emit_optimizations_text(out, Some(dialect_name), report);
+                }
+            }
+        }
+        OutputFormat::Json => {
+            let mut root = Map::new();
+            for (dialect_name, result, report) in &multi_results {
+                print_warnings(&result.warnings, out);
+                let entry = compile_result_to_json(
+                    result,
+                    explain_optimizations.then_some(report),
+                    parsed.unwrapped,
+                )?;
+                root.insert((*dialect_name).to_string(), entry);
+            }
+            out.json(&Value::Object(root));
         }
     }
+    Ok(())
 }
 
 fn validate_builder(builder: voyager_ogm::builder::QueryBuilder) -> Result<(), Failure> {
@@ -714,15 +1123,217 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
     Ok(())
 }
 
-fn run_validate(input: &str, check_expected: bool) -> Result<(), Failure> {
-    let text = read_input(input)?;
+fn run_validate(
+    input: Option<&str>,
+    check_expected: bool,
+    format: OutputFormat,
+    out: &OutputWriter,
+) -> Result<(), Failure> {
+    let (text, _) = read_optional_input(input, out.settings().stdin_tty)?;
     let parsed = parse_spec_input(&text)?;
 
     if check_expected {
-        return check_vector_expected(&parsed);
+        check_vector_expected(&parsed)?;
+    } else {
+        validate_spec_value(&parsed.spec, parsed.missing_version_and_envelope)?;
     }
 
-    validate_spec_value(&parsed.spec, parsed.missing_version_and_envelope)
+    if format == OutputFormat::Json {
+        out.json(&json!({
+            "valid": true,
+            "envelope_unwrapped": parsed.unwrapped,
+            "checked_expected": check_expected,
+        }));
+    }
+    Ok(())
+}
+
+/// Orders top-level Query Spec keys canonically while keeping inner property maps in their
+/// exact insertion order (`$p0`, `$p1`, ... parameter order depends on map key order).
+fn canonical_spec_object(obj: &Map<String, Value>) -> Value {
+    const KEY_ORDER: [&str; 11] = [
+        "spec_version",
+        "spec_revision",
+        "matches",
+        "where",
+        "projections",
+        "distinct",
+        "order_by",
+        "skip",
+        "limit",
+        "params",
+        "mutations",
+    ];
+    let mut ordered = Map::new();
+    for key in KEY_ORDER {
+        if let Some(val) = obj.get(key) {
+            ordered.insert(key.to_string(), val.clone());
+        }
+    }
+    for (k, v) in obj {
+        if !ordered.contains_key(k) {
+            ordered.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(ordered)
+}
+
+fn canonical_format_spec_text(parsed: &ParsedSpecInput) -> Result<String, Failure> {
+    let formatted_value = if let Some(Value::Object(env_map)) = &parsed.envelope {
+        let mut out_env = Map::new();
+        for (k, v) in env_map {
+            if k == "spec"
+                && let Value::Object(spec_map) = v
+            {
+                out_env.insert(k.clone(), canonical_spec_object(spec_map));
+            } else {
+                out_env.insert(k.clone(), v.clone());
+            }
+        }
+        Value::Object(out_env)
+    } else if let Value::Object(spec_map) = &parsed.spec {
+        canonical_spec_object(spec_map)
+    } else {
+        parsed.spec.clone()
+    };
+
+    let mut pretty = serde_json::to_string_pretty(&formatted_value).map_err(|error| {
+        Failure::io(
+            voyager_ogm::ErrorCode::IoError,
+            format!("failed to serialize spec JSON: {error}"),
+        )
+    })?;
+    pretty.push('\n');
+    Ok(pretty)
+}
+
+fn run_fmt(
+    input: Option<&str>,
+    check: bool,
+    to_stdout: bool,
+    format: OutputFormat,
+    out: &OutputWriter,
+) -> Result<(), Failure> {
+    let (text, path) = read_optional_input(input, out.settings().stdin_tty)?;
+    let parsed = parse_spec_input(&text)?;
+    validate_spec_value(&parsed.spec, parsed.missing_version_and_envelope)?;
+    let canonical = canonical_format_spec_text(&parsed)?;
+    let changed = text != canonical;
+
+    if check {
+        if changed {
+            let target_label = path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<stdin>".to_string());
+            let msg = format!(
+                "Query Spec document '{target_label}' is not canonically formatted; run `voyager fmt`"
+            );
+            return Err(Failure::new(
+                EXIT_INVALID_SPEC,
+                voyager_ogm::ErrorCode::FmtCheckFailed,
+                msg.clone(),
+            )
+            .with_text_message(format!("{msg} (FMT_CHECK_FAILED)"))
+            .with_context("path", Value::String(target_label)));
+        }
+        if format == OutputFormat::Json {
+            out.json(&json!({
+                "formatted": true,
+                "changed": false,
+            }));
+        }
+        return Ok(());
+    }
+
+    let write_in_place = path.is_some() && !to_stdout;
+    if write_in_place
+        && changed
+        && let Some(ref file_path) = path
+    {
+        write_file_atomic(file_path, canonical.as_bytes()).map_err(|error| {
+            Failure::io(
+                voyager_ogm::ErrorCode::IoError,
+                format!("cannot write '{}': {error}", file_path.display()),
+            )
+            .with_text_message(format!(
+                "error: cannot write '{}': {error}",
+                file_path.display()
+            ))
+        })?;
+    }
+
+    match format {
+        OutputFormat::Json => {
+            let mut payload = json!({
+                "formatted": true,
+                "changed": changed,
+            });
+            if let Some(ref p) = path {
+                payload["path"] = Value::String(p.display().to_string());
+            }
+            if !write_in_place {
+                payload["content"] = Value::String(canonical);
+            }
+            out.json(&payload);
+        }
+        OutputFormat::Text => {
+            if !write_in_place {
+                out.stdout_str(&canonical);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to a sibling temporary file and renames it over the resolved target,
+/// resolving symlinks and preserving the original file's permissions.
+fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    // Write through symlinks so the link itself survives and the target is updated.
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let metadata = fs::metadata(&target)?;
+    if metadata.permissions().readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is read-only", target.display()),
+        ));
+    }
+
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "query-spec.json".to_string());
+    let directory = parent.unwrap_or_else(|| std::path::Path::new("."));
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = directory.join(format!(
+        ".{file_name}.voyager-tmp-{}-{sequence}",
+        std::process::id()
+    ));
+
+    let result = (|| {
+        let mut temp = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        temp.write_all(bytes)?;
+        temp.sync_all()?;
+        drop(temp);
+        fs::set_permissions(&temp_path, metadata.permissions())?;
+        fs::rename(&temp_path, &target)
+    })();
+    if result.is_err() {
+        remove_temp_file(&temp_path);
+    }
+    result
+}
+
+/// Removes a temporary file after a failed write.
+fn remove_temp_file(path: &std::path::Path) {
+    let _ = fs::remove_file(path);
 }
 
 async fn run_doctor(
@@ -731,7 +1342,8 @@ async fn run_doctor(
     password_env: Option<String>,
     profile: Option<String>,
     env_file: Option<PathBuf>,
-    quiet: bool,
+    format: OutputFormat,
+    out: &OutputWriter,
 ) -> Result<(), Failure> {
     let explicit_target = uri.is_some()
         || profile.is_some()
@@ -739,12 +1351,10 @@ async fn run_doctor(
         || env::var_os("VOYAGER_PROFILE").is_some_and(|v| !v.is_empty());
 
     if !explicit_target && env_file.is_none() {
-        if !quiet && (username.is_some() || password_env.is_some()) {
-            eprintln!(
-                "warning: --username and --password-env only apply to doctor --uri; ignoring them"
-            );
+        if username.is_some() || password_env.is_some() {
+            out.warn("--username and --password-env only apply to doctor --uri; ignoring them");
         }
-        print_build_facts();
+        print_build_facts(format, out);
         return Ok(());
     }
 
@@ -758,10 +1368,8 @@ async fn run_doctor(
     })
     .map_err(|err| config_cmd::map_config_err("doctor", err))?;
 
-    if !quiet {
-        for warning in &cfg.warnings {
-            eprintln!("warning: {warning}");
-        }
+    for warning in &cfg.warnings {
+        out.warn(warning);
     }
 
     let effective_uri = if explicit_target {
@@ -776,17 +1384,18 @@ async fn run_doctor(
     match effective_uri {
         None => {
             if username.is_some() || password_env.is_some() {
-                eprintln!(
-                    "warning: --username and --password-env only apply to doctor --uri; ignoring them"
-                );
+                out.warn("--username and --password-env only apply to doctor --uri; ignoring them");
             }
-            print_build_facts();
+            print_build_facts(format, out);
             Ok(())
         }
         Some(target_uri) => {
             let parsed = connection_uri_with_config("doctor", &target_uri, &cfg)?;
-            let report = probe_connection(&parsed).await?;
-            print_connection_report(&parsed, &report);
+            let report = {
+                let _spin = out.spinner("Checking database connection...");
+                probe_connection(&parsed).await?
+            };
+            print_connection_report(&parsed, &report, format, out);
             Ok(())
         }
     }
@@ -829,10 +1438,9 @@ struct IntrospectRequest {
     password_env: Option<String>,
     sample_size: usize,
     env_file: Option<PathBuf>,
-    quiet: bool,
 }
 
-async fn run_introspect(req: IntrospectRequest) -> Result<(), Failure> {
+async fn run_introspect(req: IntrospectRequest, out: &OutputWriter) -> Result<(), Failure> {
     let IntrospectRequest {
         uri,
         profile,
@@ -841,7 +1449,6 @@ async fn run_introspect(req: IntrospectRequest) -> Result<(), Failure> {
         password_env,
         sample_size,
         env_file,
-        quiet,
     } = req;
     let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
         env_file,
@@ -853,10 +1460,8 @@ async fn run_introspect(req: IntrospectRequest) -> Result<(), Failure> {
     })
     .map_err(|err| config_cmd::map_config_err("introspect", err))?;
 
-    if !quiet {
-        for warning in &cfg.warnings {
-            eprintln!("warning: {warning}");
-        }
+    for warning in &cfg.warnings {
+        out.warn(warning);
     }
 
     let target_uri = cfg.effective.uri.as_deref().ok_or_else(|| {
@@ -888,31 +1493,30 @@ async fn run_introspect(req: IntrospectRequest) -> Result<(), Failure> {
             .insert("dialect".to_string(), "age".to_string());
     }
     let options = IntrospectOptions { sample_size };
-    let schema = voyager_drivers::introspect(&parsed, &options)
-        .await
-        .map_err(|error| {
-            let code = if error.code() == voyager_ogm::ErrorCode::UnsupportedFeature {
-                EXIT_UNSUPPORTED
-            } else {
-                EXIT_CHECK
-            };
-            Failure::new(
-                code,
-                error.code(),
-                format!(
-                    "introspect: {}",
-                    voyager_drivers::introspect::describe_error(&error)
-                ),
-            )
-            .with_context("command", Value::String("introspect".to_string()))
-        })?;
+    let schema = {
+        let _spin = out.spinner("Introspecting database schema...");
+        voyager_drivers::introspect(&parsed, &options)
+            .await
+            .map_err(|error| {
+                let code = if error.code() == voyager_ogm::ErrorCode::UnsupportedFeature {
+                    EXIT_UNSUPPORTED
+                } else {
+                    EXIT_CHECK
+                };
+                Failure::new(
+                    code,
+                    error.code(),
+                    format!(
+                        "introspect: {}",
+                        voyager_drivers::introspect::describe_error(&error)
+                    ),
+                )
+                .with_context("command", Value::String("introspect".to_string()))
+            })?
+    };
     match format {
-        OutputFormat::Json => println!(
-            "{}",
-            serde_json::to_string_pretty(&schema.to_json_value())
-                .unwrap_or_else(|_| "{}".to_string())
-        ),
-        OutputFormat::Text => print!("{}", render_schema_text(&schema)),
+        OutputFormat::Json => out.json(&schema.to_json_value()),
+        OutputFormat::Text => out.stdout_str(&render_schema_text(&schema)),
     }
     Ok(())
 }
@@ -1081,28 +1685,60 @@ fn render_schema_text(schema: &GraphSchema) -> String {
     out
 }
 
-fn print_build_facts() {
-    println!("voyager {}", env!("CARGO_PKG_VERSION"));
-    println!("voyager-ogm {}", voyager_ogm::VERSION);
-    println!("driver protocol features: {}", enabled_driver_features());
-    println!(
-        "TLS: {}",
-        if voyager_drivers::TLS_AVAILABLE {
-            "enabled (rustls; bolt+s, rediss, PostgreSQL sslmode)"
-        } else {
-            "not built (enable the `tls` Cargo feature)"
+fn print_build_facts(format: OutputFormat, out: &OutputWriter) {
+    let tls_summary = if voyager_drivers::TLS_AVAILABLE {
+        "enabled (rustls; bolt+s, rediss, PostgreSQL sslmode)"
+    } else {
+        "not built (enable the `tls` Cargo feature)"
+    };
+    if format == OutputFormat::Json {
+        let mut features = Vec::new();
+        if cfg!(feature = "bolt") {
+            features.push("bolt");
         }
-    );
-    println!(
-        "supported dialects: {}",
-        voyager_ogm::SUPPORTED_QUERY_DIALECTS.join(", ")
-    );
-    println!(
-        "query spec: v{} revision {}",
-        voyager_ogm::spec::SPEC_VERSION,
-        voyager_ogm::spec::SPEC_REVISION
-    );
-    println!("connection checks: run `voyager doctor --uri <URI>`");
+        if cfg!(feature = "postgres") {
+            features.push("postgres");
+        }
+        if cfg!(feature = "redis") {
+            features.push("redis");
+        }
+        out.json(&json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "ogm_version": voyager_ogm::VERSION,
+            "driver_protocol_features": features,
+            "tls_enabled": voyager_drivers::TLS_AVAILABLE,
+            "tls": tls_summary,
+            "supported_dialects": voyager_ogm::SUPPORTED_QUERY_DIALECTS,
+            "query_spec_version": voyager_ogm::spec::SPEC_VERSION,
+            "query_spec_revision": voyager_ogm::spec::SPEC_REVISION,
+            "status": "ok",
+        }));
+        return;
+    }
+
+    let rows = vec![
+        ("voyager", env!("CARGO_PKG_VERSION").to_string()),
+        ("voyager-ogm", voyager_ogm::VERSION.to_string()),
+        ("driver protocol features", enabled_driver_features()),
+        ("TLS", tls_summary.to_string()),
+        (
+            "supported dialects",
+            voyager_ogm::SUPPORTED_QUERY_DIALECTS.join(", "),
+        ),
+        (
+            "query spec",
+            format!(
+                "v{} revision {}",
+                voyager_ogm::spec::SPEC_VERSION,
+                voyager_ogm::spec::SPEC_REVISION
+            ),
+        ),
+        (
+            "connection checks",
+            "run `voyager doctor --uri <URI>`".to_string(),
+        ),
+    ];
+    out.kv_block(&rows);
 }
 
 fn enabled_driver_features() -> String {
@@ -1195,8 +1831,9 @@ struct ProbeReport {
     server_version: Option<String>,
     latency: Duration,
     dialect: &'static str,
+    pgq_supported: Option<bool>,
     /// Non-fatal findings printed as `warning:` lines; the connection itself is healthy.
-    warnings: Vec<String>,
+    warnings: Vec<CodedWarning>,
 }
 
 async fn probe_connection(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
@@ -1265,7 +1902,7 @@ async fn probe_bolt(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     let mut connection = BoltConnection::connect(&config)
         .await
         .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
-    build_generic_probe_report(parsed, &mut connection, "cypher", Vec::new()).await
+    build_generic_probe_report(parsed, &mut connection, "cypher", None, Vec::new()).await
 }
 
 #[cfg(feature = "postgres")]
@@ -1285,22 +1922,37 @@ async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     let uses_age = dialect == "age";
 
     // The connection is healthy either way: a server without SQL/PGQ is reported
-    // as a warning, since a plain postgresql:// URI does not say SQL/PGQ is wanted.
+    // as a coded warning, since a plain postgresql:// URI does not say SQL/PGQ is wanted.
     let mut warnings = Vec::new();
+    let mut pgq_supported = None;
+    let mut detected_server_version = None;
     if !uses_age {
-        match voyager_drivers::introspect::probe_pgq_support(&mut connection).await {
-            Ok(voyager_drivers::introspect::PgqSupport::Supported) => {}
-            Ok(voyager_drivers::introspect::PgqSupport::Unsupported { message, .. }) => {
-                warnings.push(format!(
-                    "{message}; SQL/PGQ queries will fail on this server"
+        match probe_pgq_support(&mut connection).await {
+            Ok(PgqSupport::Supported) => {
+                pgq_supported = Some(true);
+            }
+            Ok(PgqSupport::Unsupported { server_version, .. }) => {
+                pgq_supported = Some(false);
+                detected_server_version = server_version.clone();
+                warnings.push(CodedWarning::coded(
+                    PGQ_UNSUPPORTED_WARNING_CODE,
+                    pgq_unavailable_guidance(server_version.as_deref()),
                 ));
             }
             Err(error) => {
-                warnings.push(format!("could not check SQL/PGQ support: {error}"));
+                warnings.push(CodedWarning::plain(format!(
+                    "could not check SQL/PGQ support: {error}"
+                )));
             }
         }
     }
-    build_generic_probe_report(parsed, &mut connection, dialect, warnings).await
+    let mut report =
+        build_generic_probe_report(parsed, &mut connection, dialect, pgq_supported, warnings)
+            .await?;
+    if report.server_version.is_none() {
+        report.server_version = detected_server_version;
+    }
+    Ok(report)
 }
 
 #[cfg(feature = "redis")]
@@ -1310,7 +1962,7 @@ async fn probe_redis(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     let mut connection = RedisConnection::connect(parsed)
         .await
         .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
-    build_generic_probe_report(parsed, &mut connection, "cypher", Vec::new()).await
+    build_generic_probe_report(parsed, &mut connection, "cypher", None, Vec::new()).await
 }
 
 #[cfg(any(feature = "bolt", feature = "postgres", feature = "redis"))]
@@ -1318,7 +1970,8 @@ async fn build_generic_probe_report(
     parsed: &ParsedUri,
     connection: &mut impl voyager_drivers::AsyncConnection,
     dialect: &'static str,
-    warnings: Vec<String>,
+    pgq_supported: Option<bool>,
+    warnings: Vec<CodedWarning>,
 ) -> Result<ProbeReport, Failure> {
     let info = connection.server_info();
     let tls = tls_label(connection.is_tls());
@@ -1343,6 +1996,7 @@ async fn build_generic_probe_report(
         server_version,
         latency,
         dialect,
+        pgq_supported,
         warnings,
     })
 }
@@ -1364,42 +2018,79 @@ async fn measure_ping(
     Ok(started.elapsed())
 }
 
-fn print_connection_report(parsed: &ParsedUri, report: &ProbeReport) {
-    println!("endpoint: {}", parsed.socket_addr());
-    if let Some(database) = &parsed.database {
-        println!("database: {database}");
-    }
-    println!("protocol: {}", report.protocol);
-    println!(
-        "server version: {}",
-        report.server_version.as_deref().unwrap_or("unavailable")
-    );
-    println!("dialect: {}", report.dialect);
-    println!(
-        "latency: {} (ping round trip)",
-        format_latency(report.latency)
-    );
+fn print_connection_report(
+    parsed: &ParsedUri,
+    report: &ProbeReport,
+    format: OutputFormat,
+    out: &OutputWriter,
+) {
     for warning in &report.warnings {
-        eprintln!("warning: {warning}");
+        out.emit_warning(warning);
     }
-    println!("status: ok");
+    if format == OutputFormat::Json {
+        let latency_ms = (report.latency.as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+        let mut payload = json!({
+            "endpoint": parsed.socket_addr(),
+            "database": parsed.database,
+            "protocol": report.protocol,
+            "server_version": report.server_version,
+            "dialect": report.dialect,
+            "latency_ms": latency_ms,
+            "status": "ok",
+        });
+        if let Some(pgq) = report.pgq_supported {
+            payload["pgq_supported"] = Value::Bool(pgq);
+        }
+        out.json(&payload);
+        return;
+    }
+
+    let mut rows = vec![("endpoint", parsed.socket_addr())];
+    if let Some(database) = &parsed.database {
+        rows.push(("database", database.clone()));
+    }
+    rows.push(("protocol", report.protocol.clone()));
+    rows.push((
+        "server version",
+        report
+            .server_version
+            .clone()
+            .unwrap_or_else(|| "unavailable".to_string()),
+    ));
+    rows.push(("dialect", report.dialect.to_string()));
+    if let Some(pgq) = report.pgq_supported {
+        rows.push((
+            "sql/pgq",
+            if pgq { "supported" } else { "unsupported" }.to_string(),
+        ));
+    }
+    rows.push((
+        "latency",
+        format!("{} (ping round trip)", format_latency(report.latency)),
+    ));
+    rows.push(("status", "ok".to_string()));
+    out.kv_block(&rows);
 }
 
 fn format_latency(latency: Duration) -> String {
     format!("{:.3} ms", latency.as_secs_f64() * 1000.0)
 }
 
-fn read_input(input: &str) -> Result<String, Failure> {
+fn read_stdin_string() -> Result<String, Failure> {
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text).map_err(|error| {
+        Failure::io(
+            voyager_ogm::ErrorCode::IoError,
+            format!("cannot read stdin: {error}"),
+        )
+        .with_text_message(format!("error: cannot read stdin: {error}"))
+    })?;
+    Ok(text)
+}
+
+pub(crate) fn read_input(input: &str) -> Result<String, Failure> {
     if input == "-" {
-        let mut text = String::new();
-        io::stdin().read_to_string(&mut text).map_err(|error| {
-            Failure::io(
-                voyager_ogm::ErrorCode::IoError,
-                format!("cannot read stdin: {error}"),
-            )
-            .with_text_message(format!("error: cannot read stdin: {error}"))
-        })?;
-        Ok(text)
+        read_stdin_string()
     } else {
         fs::read_to_string(input).map_err(|error| {
             Failure::io(
@@ -1409,6 +2100,43 @@ fn read_input(input: &str) -> Result<String, Failure> {
             .with_text_message(format!("error: cannot read '{input}': {error}"))
         })
     }
+}
+
+pub(crate) fn read_optional_input(
+    input: Option<&str>,
+    stdin_tty: bool,
+) -> Result<(String, Option<PathBuf>), Failure> {
+    match input {
+        Some("-") => {
+            let text = read_stdin_string()?;
+            ensure_non_empty_input(text, "<stdin>")
+        }
+        Some(path) => Ok((read_input(path)?, Some(PathBuf::from(path)))),
+        None => {
+            if stdin_tty {
+                let msg = "no input file provided and stdin is a terminal; pass <INPUT> or pipe JSON on stdin";
+                return Err(
+                    Failure::new(EXIT_USAGE, voyager_ogm::ErrorCode::InvalidInput, msg)
+                        .with_text_message(format!("{msg} (INVALID_INPUT)")),
+                );
+            }
+            let text = read_stdin_string()?;
+            ensure_non_empty_input(text, "<stdin>")
+        }
+    }
+}
+
+fn ensure_non_empty_input(text: String, label: &str) -> Result<(String, Option<PathBuf>), Failure> {
+    if text.trim().is_empty() {
+        let msg = format!("{label} is empty; pass a Query Spec JSON document or a file path");
+        return Err(Failure::new(
+            EXIT_USAGE,
+            voyager_ogm::ErrorCode::InvalidInput,
+            msg.clone(),
+        )
+        .with_text_message(format!("{msg} (INVALID_INPUT)")));
+    }
+    Ok((text, None))
 }
 
 struct ParsedSpecInput {
@@ -1454,9 +2182,9 @@ fn parse_spec_input(text: &str) -> Result<ParsedSpecInput, Failure> {
     })
 }
 
-fn print_warnings(warnings: &[String]) {
+fn print_warnings(warnings: &[String], out: &OutputWriter) {
     for warning in warnings {
-        eprintln!("warning: {warning}");
+        out.warn(warning);
     }
 }
 
@@ -1489,6 +2217,26 @@ fn render_json(value: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn assert_subcommands_document_exit_codes(command: &clap::Command, path: &str) {
+        for subcommand in command.get_subcommands() {
+            let sub_path = format!("{path} {}", subcommand.get_name());
+            let after_help = subcommand
+                .get_after_help()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            assert!(
+                after_help.contains("Exit codes:"),
+                "{sub_path} --help must document the shared exit codes"
+            );
+            assert_subcommands_document_exit_codes(subcommand, &sub_path);
+        }
+    }
+
+    #[test]
+    fn every_subcommand_documents_exit_codes() {
+        assert_subcommands_document_exit_codes(&Cli::command(), "voyager");
+    }
 
     #[test]
     fn literal_values_map_to_plain_json() {
