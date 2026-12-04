@@ -1501,7 +1501,7 @@ async fn live_neo4j_cli_guardrails_warnings_secrets_and_recovery_commands() {
     let loud_err = String::from_utf8_lossy(&apply_loud.stderr);
     let loud_out = String::from_utf8_lossy(&apply_loud.stdout);
     assert!(
-        loud_err.contains("warning [0001_zz_warn step 0"),
+        loud_err.contains("warning: [0001_zz_warn step 0"),
         "expected step/unsupported warning on stderr: {loud_err}"
     );
     assert!(!loud_err.contains("PLANTED_RAW_SECRET_999"), "{loud_err}");

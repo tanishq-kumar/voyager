@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -270,7 +269,7 @@ impl Subscriber for StderrSubscriber {
             }
             line.push_str(&kv);
         }
-        let _ = writeln!(std::io::stderr(), "{line}");
+        crate::output::write_stderr_line(self.use_color, &line);
     }
 
     fn enter(&self, span: &Id) {

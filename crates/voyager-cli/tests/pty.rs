@@ -1,0 +1,248 @@
+//! PTY integration tests for TTY-only CLI rendering, color, and JSON discipline.
+
+#![cfg(unix)]
+
+use std::io::Read as _;
+
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+fn run_in_pty(args: &[&str], set: &[(&str, &str)], remove: &[&str]) -> (i32, Vec<u8>) {
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 40,
+            cols: 160,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open pty");
+
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_voyager"));
+    for arg in args {
+        command.arg(arg);
+    }
+    let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pty-home");
+    std::fs::create_dir_all(&home).expect("create pty home");
+    command.env("HOME", home.to_string_lossy().to_string());
+    command.env("XDG_CONFIG_HOME", home.to_string_lossy().to_string());
+    command.env("TERM", "xterm-256color");
+    command.env_remove("NO_COLOR");
+    command.env_remove("CI");
+    for (key, value) in set {
+        command.env(key, value);
+    }
+    for key in remove {
+        command.env_remove(key);
+    }
+
+    let mut child = pair.slave.spawn_command(command).expect("spawn in pty");
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader().expect("pty reader");
+    let output = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = reader.read_to_end(&mut bytes);
+        bytes
+    });
+    let status = child.wait().expect("wait for pty child");
+    let bytes = output.join().expect("join pty reader");
+    (status.exit_code() as i32, bytes)
+}
+
+fn contains_escape(bytes: &[u8]) -> bool {
+    bytes.contains(&0x1b)
+}
+
+fn contains_carriage_return(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| *byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
+}
+
+fn contains_spinner(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        .iter()
+        .any(|frame| text.contains(frame))
+}
+
+fn run_in_pty_sigint_on_spinner(args: &[&str]) -> (i32, Vec<u8>) {
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 40,
+            cols: 160,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open pty");
+
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_voyager"));
+    for arg in args {
+        command.arg(arg);
+    }
+    let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pty-home");
+    std::fs::create_dir_all(&home).expect("create pty home");
+    command.env("HOME", home.to_string_lossy().to_string());
+    command.env("XDG_CONFIG_HOME", home.to_string_lossy().to_string());
+    command.env("TERM", "xterm-256color");
+    command.env_remove("NO_COLOR");
+    command.env_remove("CI");
+
+    let mut child = pair.slave.spawn_command(command).expect("spawn in pty");
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader().expect("pty reader");
+    let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+    let output = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let chunk = buffer[..read].to_vec();
+                    bytes.extend_from_slice(&chunk);
+                    let _ = sender.send(chunk);
+                }
+                Err(_) => break,
+            }
+        }
+        bytes
+    });
+
+    // Wait until a spinner frame is on the wire, then interrupt the process.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut observed = Vec::new();
+    while std::time::Instant::now() < deadline {
+        match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(chunk) => {
+                observed.extend_from_slice(&chunk);
+                if contains_spinner(&observed) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let pid = child.process_id().expect("pty child pid");
+    let signaled = std::process::Command::new("kill")
+        .arg("-INT")
+        .arg(pid.to_string())
+        .status();
+    assert!(signaled.is_ok_and(|status| status.success()), "send SIGINT");
+    let status = child.wait().expect("wait for pty child");
+    let bytes = output.join().expect("join pty reader");
+    (status.exit_code() as i32, bytes)
+}
+
+#[test]
+fn json_mode_on_a_tty_emits_no_esc_cr_or_spinner_bytes() {
+    // Port 1 refuses quickly, so this reaches the spinner path without a live server.
+    let (code, bytes) = run_in_pty(
+        &["doctor", "--uri", "bolt://127.0.0.1:1", "--format", "json"],
+        &[],
+        &[],
+    );
+    assert_eq!(code, 3, "{}", String::from_utf8_lossy(&bytes));
+    assert!(
+        !contains_escape(&bytes),
+        "JSON mode emitted ESC on a TTY: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        !contains_carriage_return(&bytes),
+        "JSON mode emitted CR on a TTY: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        !contains_spinner(&bytes),
+        "JSON mode emitted spinner frames on a TTY: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let text = String::from_utf8_lossy(&bytes);
+    let json_line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with('{'))
+        .expect("JSON error object on stderr");
+    let _: serde_json::Value = serde_json::from_str(json_line).expect("parse JSON error object");
+}
+
+#[test]
+fn text_mode_on_a_tty_renders_unicode_tables() {
+    let (code, bytes) = run_in_pty(&["doctor"], &[], &[]);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&bytes));
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains('┌'), "{text}");
+    assert!(text.contains('│'), "{text}");
+    assert!(text.contains("voyager-ogm"), "{text}");
+}
+
+#[test]
+fn no_color_and_color_never_strip_color_on_a_tty() {
+    let (default_code, default_bytes) = run_in_pty(&["doctor"], &[], &[]);
+    assert_eq!(default_code, 0);
+    assert!(
+        contains_escape(&default_bytes),
+        "expected color on a TTY by default: {:?}",
+        String::from_utf8_lossy(&default_bytes)
+    );
+
+    let (no_color_code, no_color_bytes) = run_in_pty(&["doctor"], &[("NO_COLOR", "1")], &[]);
+    assert_eq!(no_color_code, 0);
+    assert!(
+        !contains_escape(&no_color_bytes),
+        "NO_COLOR must strip ANSI: {:?}",
+        String::from_utf8_lossy(&no_color_bytes)
+    );
+
+    let (never_code, never_bytes) = run_in_pty(&["doctor", "--color", "never"], &[], &[]);
+    assert_eq!(never_code, 0);
+    assert!(
+        !contains_escape(&never_bytes),
+        "--color never must strip ANSI: {:?}",
+        String::from_utf8_lossy(&never_bytes)
+    );
+}
+
+#[test]
+fn sigint_during_a_spinner_exits_130_and_clears_the_line() {
+    // A black-holed address keeps the connection check pending while the spinner runs.
+    let (code, bytes) =
+        run_in_pty_sigint_on_spinner(&["doctor", "--uri", "bolt://10.255.255.1:7687"]);
+    assert_eq!(
+        code,
+        130,
+        "Ctrl-C must exit 130: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        contains_spinner(&bytes),
+        "expected an active spinner before SIGINT: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(
+        bytes.ends_with(b"\r\x1b[2K"),
+        "final bytes must clear the spinner line: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+#[test]
+fn errors_multiline_example_stays_inside_the_table() {
+    let (code, bytes) = run_in_pty(&["errors", "FMT_CHECK_FAILED"], &[], &[]);
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&bytes));
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains('┌'), "{text}");
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        assert!(
+            line.starts_with('┌')
+                || line.starts_with('├')
+                || line.starts_with('└')
+                || line.starts_with('│'),
+            "line escaped the table: {line:?}"
+        );
+    }
+}

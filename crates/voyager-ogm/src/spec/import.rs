@@ -4645,6 +4645,7 @@ pub fn compile(
     let compile_options = CompileOptions {
         graph_name: options.graph_name.clone(),
         optimization_level,
+        ..CompileOptions::default()
     };
 
     let compiled = compile_with_warnings(builder, &parsed_dialect, &compile_options)
@@ -4656,6 +4657,43 @@ pub fn compile(
     }
 
     Ok(SpecCompileResult { compiled, warnings })
+}
+
+/// Compiles a Query Spec document and returns both the compiled query and the applied optimization passes.
+///
+/// This path bypasses the global compiled-query cache because a cached entry does not
+/// carry an optimization report.
+pub fn compile_with_report(
+    spec: &Value,
+    dialect: &str,
+    options: &SpecCompileOptions,
+) -> Result<(SpecCompileResult, crate::optimizer::OptimizationReport), SpecError> {
+    let parsed_dialect: Dialect = dialect.parse().map_err(|error: crate::error::Error| {
+        SpecError::new(error.code(), None, error.to_string())
+    })?;
+
+    let optimization_level = if options.optimize {
+        OptimizationLevel::from_str_opt(&options.optimization_level)
+    } else {
+        OptimizationLevel::None
+    };
+
+    let builder = build_query(spec)?;
+    let compile_options = CompileOptions {
+        graph_name: options.graph_name.clone(),
+        optimization_level,
+        collect_optimization_report: true,
+    };
+
+    let (compiled, report) = crate::compile::compile_with_warnings_and_report(
+        builder,
+        &parsed_dialect,
+        &compile_options,
+    )
+    .map_err(|failure| map_compile_error(failure.error).with_warnings(failure.warnings))?;
+    let warnings = compiled.warnings.clone();
+
+    Ok((SpecCompileResult { compiled, warnings }, report))
 }
 
 #[cfg(test)]

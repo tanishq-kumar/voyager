@@ -95,6 +95,7 @@ class CompiledQuery:
     parameters: dict[str, Any]
     execution_mode: str = "normal"
     columns: list[ColumnMeta] = dc_field(default_factory=list)
+    dialect: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2109,6 +2110,7 @@ class Query:
             parameters=res["parameters"],
             execution_mode=res.get("execution_mode", "normal"),
             columns=cols,
+            dialect=dialect,
         )
 
     def extract_topology(self) -> dict[str, Any]:

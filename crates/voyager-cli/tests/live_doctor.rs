@@ -243,3 +243,70 @@ fn live_doctor_checks_tls_endpoints() {
         assert!(text.contains("status: ok"), "{text}");
     }
 }
+
+#[test]
+fn live_doctor_postgres_pgq_capability_on_5455_and_5456() {
+    let h = host();
+
+    // Port 5455 (AGE PostgreSQL without SQL/PGQ) -> warning POSTGRES_PGQ_UNSUPPORTED in text and JSON.
+    if !is_reachable(5455) {
+        eprintln!("[SKIP] {h}:5455 is not reachable");
+    } else {
+        let uri_5455 = format!("postgresql://postgres:voyagerpass123@{h}:5455/voyager_graph");
+        let text_out = Command::new(bin())
+            .args(["doctor", "--uri", &uri_5455])
+            .output()
+            .expect("run doctor on 5455 text");
+        assert!(text_out.status.success(), "{}", stderr(&text_out));
+        assert!(stdout(&text_out).contains("status: ok"));
+        let err = stderr(&text_out);
+        assert!(err.contains("POSTGRES_PGQ_UNSUPPORTED"), "{err}");
+        assert!(err.contains("DuckPGQ"), "{err}");
+
+        let json_out = Command::new(bin())
+            .args(["doctor", "--uri", &uri_5455, "--format", "json"])
+            .output()
+            .expect("run doctor on 5455 json");
+        assert!(json_out.status.success(), "{}", stderr(&json_out));
+        let payload: serde_json::Value =
+            serde_json::from_slice(&json_out.stdout).expect("doctor 5455 json");
+        assert_eq!(payload["pgq_supported"], serde_json::Value::Bool(false));
+        assert!(payload["server_version"].is_string(), "{payload}");
+        let warnings = payload["warnings"].as_array().expect("warnings array");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w["code"] == "POSTGRES_PGQ_UNSUPPORTED" && w["severity"] == "warning"),
+            "{payload}"
+        );
+    }
+
+    // Port 5456 (PostgreSQL 19 beta3 with SQL/PGQ) -> no PGQ warning, pgq_supported == true.
+    if !is_reachable(5456) {
+        eprintln!("[SKIP] {h}:5456 is not reachable");
+    } else {
+        let uri_5456 = format!("postgresql://postgres:voyagerpass123@{h}:5456/voyager_graph");
+        let text_out = Command::new(bin())
+            .args(["doctor", "--uri", &uri_5456])
+            .output()
+            .expect("run doctor on 5456 text");
+        assert!(text_out.status.success(), "{}", stderr(&text_out));
+        assert!(stdout(&text_out).contains("status: ok"));
+        assert!(
+            !stderr(&text_out).contains("POSTGRES_PGQ_UNSUPPORTED"),
+            "unexpected PGQ warning: {}",
+            stderr(&text_out)
+        );
+
+        let json_out = Command::new(bin())
+            .args(["doctor", "--uri", &uri_5456, "--format", "json"])
+            .output()
+            .expect("run doctor on 5456 json");
+        assert!(json_out.status.success(), "{}", stderr(&json_out));
+        let payload: serde_json::Value =
+            serde_json::from_slice(&json_out.stdout).expect("doctor 5456 json");
+        assert_eq!(payload["pgq_supported"], serde_json::Value::Bool(true));
+        assert!(payload["server_version"].is_string(), "{payload}");
+        assert_eq!(payload["warnings"].as_array().expect("warnings").len(), 0);
+    }
+}

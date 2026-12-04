@@ -14,7 +14,7 @@
 pub use crate::spec_export as export;
 pub use import::{
     MAX_AST_DEPTH, NON_STRING_KEY_PREFIX, SpecCompileOptions, SpecCompileResult, SpecError,
-    build_nested_query, build_query, compile, encode_non_string_key,
+    build_nested_query, build_query, compile, compile_with_report, encode_non_string_key,
 };
 
 /// The major Query Spec version this build accepts and produces.

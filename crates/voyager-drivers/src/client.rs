@@ -189,6 +189,42 @@ impl NativeClient {
         Ok(conn.server_info())
     }
 
+    /// Probes whether the connected PostgreSQL server supports SQL/PGQ.
+    ///
+    /// Returns `Ok(None)` for non-PostgreSQL protocols. The capability is cached
+    /// on the physical pooled connection that performed the probe, so a replaced
+    /// or reconnected connection probes again. Probe errors are never cached.
+    #[cfg(feature = "postgres")]
+    pub async fn pgq_support(&self) -> Result<Option<crate::introspect::PgqSupport>> {
+        if self.protocol != DatabaseProtocol::Postgres {
+            return Ok(None);
+        }
+        let mut conn = self.pool.acquire().await?;
+        match conn.pgq_support().await? {
+            Some(support) => Ok(Some(support)),
+            None => Err(NetError::ProtocolError(
+                "PostgreSQL connection did not report SQL/PGQ capability".to_string(),
+            )),
+        }
+    }
+
+    /// Ensures the connected PostgreSQL server supports SQL/PGQ, failing with
+    /// [`NetError::PostgresPgqUnavailable`] and actionable guidance when it does not.
+    ///
+    /// No-ops on non-PostgreSQL protocols.
+    #[cfg(feature = "postgres")]
+    pub async fn ensure_pgq_support(&self) -> Result<()> {
+        if let Some(crate::introspect::PgqSupport::Unsupported { server_version, .. }) =
+            self.pgq_support().await?
+        {
+            return Err(NetError::PostgresPgqUnavailable {
+                message: crate::introspect::pgq_unavailable_guidance(server_version.as_deref()),
+                server_version,
+            });
+        }
+        Ok(())
+    }
+
     /// Returns a reference to the underlying connection pool.
     pub fn pool(&self) -> &ConnectionPool<Box<dyn AsyncConnection>> {
         &self.pool
@@ -321,7 +357,8 @@ impl NativeClient {
     /// Leases one pooled connection and begins an explicit transaction on it.
     pub async fn begin_transaction(&self) -> Result<NativeTransaction<Box<dyn AsyncConnection>>> {
         let conn = self.pool.acquire().await?;
-        NativeTransaction::begin(conn).await
+        let tx = NativeTransaction::begin(conn).await?;
+        Ok(tx)
     }
 
     /// Leases one pooled connection and begins an explicit transaction honoring [`ExecuteOptions`].
@@ -333,7 +370,8 @@ impl NativeClient {
             return self.begin_transaction().await;
         }
         let conn = self.pool.acquire().await?;
-        NativeTransaction::begin_with_options(conn, options).await
+        let tx = NativeTransaction::begin_with_options(conn, options).await?;
+        Ok(tx)
     }
 
     /// Sends a lightweight liveness probe ping to the database.

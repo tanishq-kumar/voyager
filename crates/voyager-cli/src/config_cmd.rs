@@ -11,7 +11,8 @@ use voyager_ogm::config::{
     list_trusted_commands, load_project_config, revoke_schema_command, trust_schema_command,
 };
 
-use crate::{EXIT_CHECK, EXIT_INVALID_SPEC, EXIT_IO, Failure, OutputFormat, render_json};
+use crate::output::OutputWriter;
+use crate::{EXIT_CHECK, EXIT_INVALID_SPEC, EXIT_IO, Failure, OutputFormat};
 
 #[derive(Args, Debug)]
 pub(crate) struct InitArgs {
@@ -53,6 +54,7 @@ pub(crate) struct ConfigArgs {
 #[derive(Subcommand, Debug)]
 pub(crate) enum ConfigCommands {
     /// Print the resolved configuration across all layers with secrets redacted
+    #[command(after_help = crate::EXIT_HELP)]
     Show {
         /// Select a named connection profile
         #[arg(long)]
@@ -108,28 +110,48 @@ pub(crate) fn map_config_err(command: &str, err: voyager_ogm::Error) -> Failure 
         .with_context("command", Value::String(command.to_string()))
 }
 
-pub(crate) fn run_init(args: InitArgs, default_format: OutputFormat) -> Result<(), Failure> {
+pub(crate) fn run_init(args: InitArgs, out: &OutputWriter) -> Result<(), Failure> {
+    let fmt = args.format.unwrap_or(out.settings().format);
+    let mut force = args.force;
+    if !force {
+        let target = if args.pyproject {
+            args.dir.join("pyproject.toml")
+        } else {
+            args.dir.join("voyager.toml")
+        };
+        let has_existing_config = if args.pyproject {
+            target.is_file()
+                && std::fs::read_to_string(&target).is_ok_and(|s| s.contains("[tool.voyager"))
+        } else {
+            target.is_file()
+        };
+        if has_existing_config
+            && out.confirm(&format!("Overwrite existing {}?", target.display()))?
+        {
+            force = true;
+        }
+    }
     let opts = InitProjectOptions {
         dir: args.dir,
         pyproject: args.pyproject,
-        force: args.force,
+        force,
         name: args.name,
         dialect: args.dialect,
         migrations_dir: args.migrations_dir,
     };
     let created = init_project(&opts).map_err(|err| map_config_err("init", err))?;
-    match args.format.unwrap_or(default_format) {
+    match fmt {
         OutputFormat::Json => {
             let payload = json!({
                 "created": created,
                 "pyproject": args.pyproject,
             });
-            println!("{}", render_json(&payload));
+            out.json(&payload);
         }
         OutputFormat::Text => {
-            println!("Created {}", created.display());
-            println!(
-                "Tip: keep local secrets in `.voyager.local.toml` and add it to `.gitignore`."
+            out.stdout_line(&format!("Created {}", created.display()));
+            out.stdout_line(
+                "Tip: keep local secrets in `.voyager.local.toml` and add it to `.gitignore`.",
             );
         }
     }
@@ -139,8 +161,7 @@ pub(crate) fn run_init(args: InitArgs, default_format: OutputFormat) -> Result<(
 pub(crate) fn run_config(
     args: ConfigArgs,
     env_file: Option<PathBuf>,
-    default_format: OutputFormat,
-    quiet: bool,
+    out: &OutputWriter,
 ) -> Result<(), Failure> {
     match args.action {
         ConfigCommands::Show {
@@ -156,20 +177,25 @@ pub(crate) fn run_config(
             })
             .map_err(|err| map_config_err("config show", err))?;
 
-            if !quiet {
-                for warning in &resolved.warnings {
-                    eprintln!("warning: {warning}");
-                }
+            let fmt = format.unwrap_or(out.settings().format);
+            for warning in &resolved.warnings {
+                out.warn(warning);
             }
 
             let redacted = resolved.redacted(redact_uri);
-            match format.unwrap_or(default_format) {
+            match fmt {
                 OutputFormat::Json => {
-                    let payload = serde_json::to_value(&redacted).unwrap_or_else(|_| json!({}));
-                    println!("{}", render_json(&payload));
+                    let mut payload = serde_json::to_value(&redacted).unwrap_or_else(|_| json!({}));
+                    // The resolved config serialises warnings as plain strings; the shared
+                    // writer emits one `{code?, severity, message}` shape, so drop the raw
+                    // list and let `out.json` add the converted warnings.
+                    if let Some(document) = payload.as_object_mut() {
+                        document.remove("warnings");
+                    }
+                    out.json(&payload);
                 }
                 OutputFormat::Text => {
-                    print!("{}", render_config_text(&redacted));
+                    out.stdout_str(&render_config_text(&redacted));
                 }
             }
             Ok(())
@@ -180,9 +206,9 @@ pub(crate) fn run_config(
 pub(crate) fn run_trust(
     args: TrustArgs,
     env_file: Option<PathBuf>,
-    default_format: OutputFormat,
+    out: &OutputWriter,
 ) -> Result<(), Failure> {
-    let fmt = args.format.unwrap_or(default_format);
+    let fmt = args.format.unwrap_or(out.settings().format);
     if args.list {
         let entries = list_trusted_commands(None).map_err(|err| map_config_err("trust", err))?;
         let redacted_entries: Vec<_> = entries
@@ -197,19 +223,28 @@ pub(crate) fn run_trust(
             .collect();
         match fmt {
             OutputFormat::Json => {
-                println!("{}", render_json(&json!({ "trusted": redacted_entries })));
+                out.json(&json!({ "trusted": redacted_entries }));
             }
             OutputFormat::Text => {
                 if entries.is_empty() {
-                    println!("No trusted schema commands.");
+                    out.stdout_line("No trusted schema commands.");
                 } else {
-                    for entry in &entries {
-                        println!(
-                            "{}  {}  [{}]",
-                            entry.project_root,
-                            voyager_ogm::config::redact_command(&entry.command),
-                            entry.sha256
-                        );
+                    let rows: Vec<Vec<String>> = entries
+                        .iter()
+                        .map(|entry| {
+                            vec![
+                                entry.project_root.clone(),
+                                voyager_ogm::config::redact_command(&entry.command),
+                                entry.sha256.clone(),
+                            ]
+                        })
+                        .collect();
+                    if out.settings().stdout_tty {
+                        out.table(&["Project Root", "Command", "SHA-256"], &rows);
+                    } else {
+                        for row in &rows {
+                            out.stdout_line(&format!("{}  {}  [{}]", row[0], row[1], row[2]));
+                        }
                     }
                 }
             }
@@ -235,19 +270,19 @@ pub(crate) fn run_trust(
             revoke_schema_command(&root, None).map_err(|err| map_config_err("trust", err))?;
         match fmt {
             OutputFormat::Json => {
-                println!(
-                    "{}",
-                    render_json(&json!({
-                        "project_root": root,
-                        "revoked": removed,
-                    }))
-                );
+                out.json(&json!({
+                    "project_root": root,
+                    "revoked": removed,
+                }));
             }
             OutputFormat::Text => {
                 if removed {
-                    println!("Revoked schema_command trust for {}", root.display());
+                    out.stdout_line(&format!(
+                        "Revoked schema_command trust for {}",
+                        root.display()
+                    ));
                 } else {
-                    println!("No trust entry found for {}", root.display());
+                    out.stdout_line(&format!("No trust entry found for {}", root.display()));
                 }
             }
         }
@@ -268,23 +303,20 @@ pub(crate) fn run_trust(
     let redacted_cmd = voyager_ogm::config::redact_command(&command);
     match fmt {
         OutputFormat::Json => {
-            println!(
-                "{}",
-                render_json(&json!({
-                    "project_root": root,
-                    "command": redacted_cmd,
-                    "trusted": true,
-                    "trust_store": store_path,
-                }))
-            );
+            out.json(&json!({
+                "project_root": root,
+                "command": redacted_cmd,
+                "trusted": true,
+                "trust_store": store_path,
+            }));
         }
         OutputFormat::Text => {
-            println!(
+            out.stdout_line(&format!(
                 "Trusted schema_command '{}' for {} (stored in {})",
                 redacted_cmd,
                 root.display(),
                 store_path.display()
-            );
+            ));
         }
     }
     Ok(())
