@@ -55,7 +55,10 @@ pub mod parse;
 #[cfg(feature = "postgres")]
 mod pgq;
 #[cfg(feature = "postgres")]
-pub use pgq::{PgqSupport, no_pgq_support_message, probe_pgq_support};
+pub use pgq::{
+    PGQ_UNSUPPORTED_WARNING_CODE, PgqSupport, no_pgq_support_message, pgq_unavailable_guidance,
+    probe_pgq_support,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 

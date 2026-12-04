@@ -257,6 +257,7 @@ pub struct PostgresConnection {
     prepared_statements: PreparedStatementCache,
     /// Enforce wire-level read-only transactions (`default_transaction_read_only=on` and `BEGIN TRANSACTION READ ONLY`).
     read_only: bool,
+    pgq_supported: Option<bool>,
 }
 
 fn pg_diag_to_error(diag: &PgDiagnostic) -> NetError {
@@ -640,6 +641,7 @@ impl PostgresConnection {
             last_command_tag: None,
             prepared_statements: PreparedStatementCache::new(prepared_statement_cache_size),
             read_only,
+            pgq_supported: None,
         };
 
         // Perform protocol handshake & authentication
@@ -1636,6 +1638,16 @@ impl PostgresConnection {
         self.prepared_statements = PreparedStatementCache::new(capacity);
     }
 
+    /// Returns the cached SQL/PGQ catalog capability for this connection, if probed.
+    pub fn cached_pgq_support(&self) -> Option<bool> {
+        self.pgq_supported
+    }
+
+    /// Caches the probed SQL/PGQ catalog capability on this connection.
+    pub fn set_cached_pgq_support(&mut self, supported: bool) {
+        self.pgq_supported = Some(supported);
+    }
+
     /// Returns `true` if a named portal stream is currently open on this connection.
     pub fn has_active_portal(&self) -> bool {
         self.has_active_portal
@@ -2388,6 +2400,14 @@ impl AsyncConnection for PostgresConnection {
         }
     }
 
+    async fn pgq_support(&mut self) -> Result<Option<crate::introspect::PgqSupport>> {
+        crate::introspect::probe_pgq_support(self).await.map(Some)
+    }
+
+    fn cached_pgq_support(&self) -> Option<bool> {
+        self.pgq_supported
+    }
+
     fn is_tls(&self) -> bool {
         self.stream.is_tls()
     }
@@ -2999,6 +3019,7 @@ mod tests {
             last_command_tag: None,
             prepared_statements: PreparedStatementCache::new(0),
             read_only,
+            pgq_supported: None,
         }
     }
 
@@ -3106,6 +3127,7 @@ mod tests {
             last_command_tag: None,
             prepared_statements: PreparedStatementCache::new(0),
             read_only: false,
+            pgq_supported: None,
         };
 
         assert!(conn.is_locally_alive());

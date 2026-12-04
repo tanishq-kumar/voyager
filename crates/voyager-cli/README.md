@@ -7,13 +7,16 @@
 [![MSRV](https://img.shields.io/badge/MSRV-1.87-blue.svg)](https://github.com/tanishq-kumar/voyager/blob/main/Cargo.toml)
 
 The command-line interface for Voyager OGM. It is a single binary, `voyager`
-(the release archives also include the short alias `voy`), and provides four
-subcommands:
+(the release archives also include the short alias `voy`), providing:
 
 - `doctor` reports build facts, or checks a database connection with `--uri`.
 - `introspect` prints a live database's graph schema.
-- `compile` compiles a Query Spec v1 JSON document to a dialect.
+- `compile` compiles a Query Spec v1 JSON document to one or more dialects (`--dialect cypher,sql_pgq`).
 - `validate` checks a Query Spec v1 document without emitting a statement.
+- `fmt` canonically formats a Query Spec v1 JSON document (or checks formatting with `--check`).
+- `errors` looks up registered diagnostic codes offline (or lists all registered codes).
+- `completions` generates shell completion scripts (`bash`, `zsh`, `fish`, `powershell`).
+- `migrate`, `init`, `config`, and `trust` manage project configuration and schema migrations.
 
 Query input is always Query Spec v1 JSON. The CLI does not parse openCypher,
 ISO GQL or SQL/PGQ text; use the Rust or Python query builders for that.
@@ -87,11 +90,17 @@ Every subcommand documents the same exit codes in `--help`:
 | Code | Meaning |
 | :--- | :--- |
 | `0` | Success |
-| `1` | Invalid Query Spec document, malformed JSON, or a compilation the dialect rejects (`compile`, `validate`) |
-| `2` | Usage error, including unknown flags, a missing input, or an unknown dialect or format |
+| `1` | Invalid Query Spec document, malformed JSON, a compilation the dialect rejects, a failed `fmt --check`, or an unknown `errors` code |
+| `2` | Usage error, including unknown flags, a missing input, empty piped stdin, an unknown or empty dialect list, and a non-interactive confirmation prompt (`NON_INTERACTIVE_PROMPT`) |
 | `3` | Connection, check or catalog query failure in `doctor` or `introspect` (invalid URI, unsupported protocol, connect/auth/ping failure, missing property graph) |
 | `4` | Input/output error, such as an unreadable spec file |
 | `5` | `introspect` does not support the engine (Apache AGE, DuckDB, PostgreSQL without SQL/PGQ) |
+
+`--format` is a per-subcommand option (not a global flag), so place it after
+the subcommand: `voyager compile --format json`, not `voyager --format json
+compile`. A `[ui] format = "json"` setting in `voyager.toml` applies to every
+subcommand that supports JSON, including `doctor` and `validate`; pass
+`--format text` to opt out for one invocation.
 
 `validate` succeeds silently and exits `0`, so it can run in CI pipelines
 without extra output. A validation failure prints one line to stderr in the
@@ -111,7 +120,10 @@ cat query.spec.json | voyager compile - --dialect sql_pgq --format json
 ```
 
 The input is a Query Spec v1 JSON document (the same document accepted by
-`compile_query_from_spec`), from a file or `-` for stdin.
+`compile_query_from_spec`), from a file or `-` for stdin. When the positional
+input is omitted, `compile`, `validate` and `fmt` read piped stdin; a terminal
+stdin with no positional input exits `2` instead of blocking, and empty piped
+stdin also exits `2`.
 
 Dialects are `cypher` (default), `age`, `iso_gql`, `sql_pgq` and `duck_pgq`.
 
@@ -138,13 +150,33 @@ Prints one JSON object to stdout:
 }
 ```
 
-`warnings` is included as an array when the consumer returns non-fatal
-warnings. `columns` is always present; each column carries its `name` and an
-optional `alias`.
+`warnings` is an array of warning objects using the same shape as every other
+command (`{ "code"?, "severity": "warning", "message": ... }`); it is present on
+success and on a failure payload. JSON mode never prints warning text to
+stderr, so stderr carries at most one JSON object (the failure) when a command
+fails.
 
 `--graph-name <NAME>` sets the graph name used by the SQL/PGQ and Apache AGE
 emitters. `--optimize` and `--optimization-level <minimal|standard|aggressive>`
 control the AST optimiser.
+
+### Multiple dialects
+
+`--dialect` accepts a comma-separated list. Text output prints one
+`-- [<dialect>]` section per dialect. JSON output is a single object keyed by
+canonical dialect name, for example:
+
+```json
+{
+  "cypher":  { "statement": "...", "parameters": {}, "columns": [] },
+  "sql_pgq": { "statement": "...", "parameters": {}, "columns": [] },
+  "warnings": []
+}
+```
+
+A single dialect keeps the flat `statement`/`parameters`/`columns` shape. A
+dialect listed twice (`--dialect cypher,cypher`) is de-duplicated in its
+original order and reported once in the `warnings` array.
 
 ## `voyager validate`
 
@@ -234,12 +266,14 @@ that do require authentication, keep the credentials in the URI or pass
 `--username` plus `--password-env`.
 
 DuckDB is embedded and has no network endpoint, so `doctor --uri duckdb://...`
-reports that it cannot be checked. For PostgreSQL URIs, `doctor` reports
-`age` for `age://` URIs or PostgreSQL URIs carrying an AGE graph parameter;
-otherwise it checks whether the server exposes SQL/PGQ property graph catalogs
-and reports `sql_pgq` when present, or fails with a version-specific error if
-SQL/PGQ is unavailable (experimental: PostgreSQL 19 Beta 1-3 and 20
-development builds).
+reports that it cannot be checked. **DuckPGQ is the only generally available
+SQL/PGQ target today**, while PostgreSQL SQL/PGQ works only on PostgreSQL 19
+Beta 1-3 and 20 development builds (19 GA shipped without it). For PostgreSQL
+URIs, `doctor` reports `age` for `age://` URIs or PostgreSQL URIs carrying an
+AGE graph parameter; otherwise it probes `pg_catalog.pg_propgraph_element` to
+check SQL/PGQ support, reporting `sql_pgq` without warnings when supported or
+emitting the coded warning `POSTGRES_PGQ_UNSUPPORTED` (in both text stderr and
+`--format json`) when the server lacks SQL/PGQ.
 
 ## `voyager introspect`
 
@@ -282,11 +316,72 @@ How properties are filled in:
 | Neo4j 5.13+ | `db.labels()`, `db.relationshipTypes()`, `SHOW CONSTRAINTS`, `SHOW INDEXES`, `valueType()` |
 | Memgraph | `SHOW CONSTRAINT INFO`, `SHOW INDEX INFO`, `valueType()`; labels from `SHOW NODE_LABELS INFO` when schema metadata is enabled, else a label scan |
 | FalkorDB | `db.labels()`, `db.relationshipTypes()`, `db.indexes()`, `db.constraints()`, `typeOf()` for the URI's graph |
-| PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) | `pg_propgraph_*` catalogs plus the element tables' keys, `NOT NULL`, unique constraints and indexes; needs `?graph=<name>` |
+| PostgreSQL SQL/PGQ (PostgreSQL 19 Beta 1-3 and 20 development builds only; 19 GA shipped without it) | `pg_propgraph_*` catalogs plus the element tables' keys, `NOT NULL`, unique constraints and indexes; needs `?graph=<name>` |
 | Apache AGE, DuckDB | not supported (exit `5`) |
 
 Neo4j Community Edition has no existence or key constraints, so every property
 there is reported nullable.
+
+## `voyager fmt`
+
+```bash
+voyager fmt query.spec.json                 # format in place (atomic rename)
+voyager fmt query.spec.json --check         # exit 1 with FMT_CHECK_FAILED on a diff
+cat query.spec.json | voyager fmt           # format piped stdin to stdout
+voyager fmt query.spec.json --stdout --format json
+```
+
+`fmt` validates the document first, then orders top-level keys canonically
+while preserving pattern property map order (parameter numbering depends on
+it). `--stdout` never writes the file; text mode prints the formatted document
+and JSON mode returns `{formatted, changed, path?, content?}`, where `content`
+is present whenever the formatted bytes were not written in place. In-place
+writes use a sibling temporary file plus rename and keep the original
+permissions.
+
+## `voyager errors`
+
+```bash
+voyager errors                    # table of every registered code
+voyager errors FMT_CHECK_FAILED   # detail for one code
+voyager errors --format json      # every entry with code, severity, cause, fix, example
+```
+
+The registry is generated from `spec/diagnostics/registry.toml` into the
+published `voyager-ogm` crate, so `errors` works offline and from an installed
+binary. Unknown codes exit `1` with `INVALID_INPUT`.
+
+## `voyager completions`
+
+```bash
+voyager completions bash
+voyager completions zsh
+voyager completions fish
+voyager completions powershell
+```
+
+Completion scripts use the binary name `voyager`.
+
+## Output, color, and interactivity
+
+Global options apply to every subcommand:
+
+- `--color auto|always|never` controls ANSI color. `auto` enables color only on
+  a TTY and is turned off by `NO_COLOR`, `CI`, `--non-interactive`, or
+  `[ui] color = false`. `always` is an explicit override of `NO_COLOR`, `CI`
+  and `--non-interactive` for stderr text, but JSON payloads remain
+  escape-free.
+- `--non-interactive` disables prompts, spinners, and auto color.
+- `--yes` / `-y` answers confirmation prompts without reading stdin; without it,
+  a prompt in a non-interactive run exits `2` with `NON_INTERACTIVE_PROMPT`.
+- `--quiet` suppresses warnings and informational diagnostics on stderr (JSON
+  payloads still carry `warnings`).
+- `--verbose` / `-v`, `-vv`, and `RUST_LOG` control stderr logging.
+
+On a TTY, `doctor` and other key/value output use bordered Unicode tables; piped
+output keeps plain `key: value` and columnar lines. Spinners appear only on an
+interactive stderr and never in JSON mode, and the spinner line is cleared on
+errors, panics, and Ctrl-C (exit `130`).
 
 ## MSRV
 

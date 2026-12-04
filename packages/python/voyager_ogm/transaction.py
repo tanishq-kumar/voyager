@@ -502,6 +502,8 @@ class Transaction:
         )
         effective_timeout = to if to is not None else self._effective_timeout
         stmt, params, _ = self._session._prepare_statement(query_or_statement, parameters)
+        if self._session._is_postgres_sql_pgq_query(query_or_statement):
+            self._session._ensure_tx_pgq_support_sync(self)
         return self._stream_prepared(
             stmt,
             params,
@@ -1283,6 +1285,7 @@ class AsyncTransaction:
         )
         effective_timeout = to if to is not None else self._effective_timeout
         stmt, params, _ = self._session._prepare_statement(query_or_statement, parameters)
+        ensure_pgq = self._session._is_postgres_sql_pgq_query(query_or_statement)
         return self._stream_prepared(
             stmt,
             params,
@@ -1292,6 +1295,7 @@ class AsyncTransaction:
             timeout=effective_timeout,
             tx_metadata=meta,
             bookmarks=bms,
+            ensure_pgq=ensure_pgq,
         )
 
     def _stream_prepared(
@@ -1305,6 +1309,7 @@ class AsyncTransaction:
         timeout: float | None = None,
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: tuple[str, ...] | None = None,
+        ensure_pgq: bool = False,
     ) -> AsyncResultStream:
         """Builds a lazy stream for an already-prepared statement and parameters."""
         self._ensure_can_execute()
@@ -1317,6 +1322,8 @@ class AsyncTransaction:
 
         async def opener() -> Any:
             self._ensure_can_execute()
+            if ensure_pgq:
+                await self._session._ensure_tx_pgq_support(self)
             if self.backend == "native":
                 return await (
                     self._driver_tx.stream(statement, parameters, fetch_size, **opt_kwargs)

@@ -123,6 +123,14 @@ def _uri_scheme(uri: str) -> str | None:
     return stripped.split("://", 1)[0].lower()
 
 
+def _native_protocol_is_postgres(native_client: Any) -> bool:
+    """Returns whether a native client's protocol name denotes PostgreSQL."""
+    protocol = getattr(native_client, "protocol", None)
+    if not isinstance(protocol, str):
+        return False
+    return protocol.strip().lower() in ("postgres", "postgresql")
+
+
 def _default_dialect_for_uri(uri: str) -> str | None:
     """Returns the default query dialect implied by a connection URI scheme, if any.
 
@@ -939,6 +947,7 @@ _NON_TRANSPORT_ERROR_CODES: frozenset[str] = frozenset(
         "READ_ONLY_VIOLATION",
         "READ_ONLY_UNSUPPORTED",
         "DESTRUCTIVE_OPERATION_BLOCKED",
+        "POSTGRES_PGQ_UNAVAILABLE",
     }
 )
 
@@ -2660,6 +2669,41 @@ class _SessionBase:
             simulated=True,
         )
 
+    def _is_postgres_sql_pgq_query(self, query_or_statement: Query | CompiledQuery | str) -> bool:
+        """Returns whether a query targets SQL/PGQ on a PostgreSQL server."""
+        if isinstance(self._bridge, (DuckDbBridge, AsyncDuckDbBridge)):
+            return False
+        is_pg = (
+            self._uri_scheme in ("postgresql", "postgres", "age", "age+s", "age+ssc", "voyager:age")
+            or type(self._bridge).__name__ in ("PostgresBridge", "AsyncPostgresBridge")
+            or _native_protocol_is_postgres(self._native_client)
+        )
+        if not is_pg:
+            return False
+        if isinstance(query_or_statement, CompiledQuery):
+            dial = (query_or_statement.dialect or self._dialect or "").lower()
+        elif isinstance(query_or_statement, Query):
+            dial = (self._dialect or "").lower()
+        else:
+            return False
+        return dial in ("sql_pgq", "pgq", "sql")
+
+    def _ensure_tx_pgq_support_sync(self, tx: Any) -> None:
+        driver_tx = getattr(tx, "_driver_tx", None)
+        sync_check = getattr(driver_tx, "ensure_pgq_support_sync", None)
+        if callable(sync_check):
+            sync_check()
+            return
+        check = getattr(driver_tx, "ensure_pgq_support", None)
+        if callable(check):
+            check()
+
+    async def _ensure_tx_pgq_support(self, tx: Any) -> None:
+        driver_tx = getattr(tx, "_driver_tx", None)
+        check = getattr(driver_tx, "ensure_pgq_support", None)
+        if callable(check):
+            await check()
+
     def _bulk_dialect(self, dialect: str | None) -> str:
         """Returns the dialect bulk plans are compiled for.
 
@@ -3165,6 +3209,8 @@ class Session(_SessionBase):
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
             query_or_statement, parameters, enforce_governance=True
         )
+        if not dry_run and self._is_postgres_sql_pgq_query(query_or_statement):
+            self._ensure_tx_pgq_support_sync(tx)
         start_time = time.perf_counter()
         self._run_before_hooks_sync(stmt, params)
         if dry_run:
@@ -3210,6 +3256,8 @@ class Session(_SessionBase):
     ) -> pl.DataFrame:
         """Executes a query directly on the given transaction and returns Polars."""
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        if self._is_postgres_sql_pgq_query(query_or_statement):
+            self._ensure_tx_pgq_support_sync(tx)
         return tx._execute_to_polars_sync(
             stmt,
             params,
@@ -3232,6 +3280,8 @@ class Session(_SessionBase):
     ) -> pa.Table:
         """Executes a query directly on the given transaction and returns Arrow."""
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        if self._is_postgres_sql_pgq_query(query_or_statement):
+            self._ensure_tx_pgq_support_sync(tx)
         return tx._execute_to_arrow_sync(
             stmt,
             params,
@@ -3280,6 +3330,7 @@ class Session(_SessionBase):
                 context={"layer": "execution"},
             )
 
+        ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         active = self._active_transaction
         if active is not None:
             if per_call_read_only:
@@ -3288,6 +3339,8 @@ class Session(_SessionBase):
                     code="READ_ONLY_VIOLATION",
                     context={"layer": "execution"},
                 )
+            if ensure_pgq and not dry_run:
+                self._ensure_tx_pgq_support_sync(active)
             db, to, meta, bms = validate_call_options(
                 database=database,
                 timeout=timeout,
@@ -3362,6 +3415,10 @@ class Session(_SessionBase):
             deferred_err: VoyagerError | RuntimeError | None = None
             cancel_handle = self._new_native_cancel()
             try:
+                if ensure_pgq:
+                    check = getattr(self._native_client, "ensure_pgq_support_sync", None)
+                    if callable(check):
+                        check()
                 if (
                     db is None
                     and to is None
@@ -3414,6 +3471,10 @@ class Session(_SessionBase):
             )
         bridge = self._require_bridge("Session.execute() fallback")
         self._ensure_bridge_not_in_tx()
+        if ensure_pgq:
+            check = getattr(bridge, "ensure_pgq_support", None)
+            if callable(check):
+                check()
         raw_records = self._call_wrapped_fallback(
             bridge,
             lambda: call_with_supported_options(
@@ -3492,9 +3553,12 @@ class Session(_SessionBase):
             Columnar Polars DataFrame containing the result records.
         """
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
 
         active = self._active_transaction
         if active is not None:
+            if ensure_pgq:
+                self._ensure_tx_pgq_support_sync(active)
             db, to, meta, bms = validate_call_options(
                 database=database,
                 timeout=timeout,
@@ -3528,6 +3592,10 @@ class Session(_SessionBase):
             deferred_err: VoyagerError | RuntimeError | None = None
             cancel_handle = self._new_native_cancel()
             try:
+                if ensure_pgq:
+                    check = getattr(self._native_client, "ensure_pgq_support_sync", None)
+                    if callable(check):
+                        check()
                 arrow_execute = getattr(self._native_client, "execute_arrow_sync", None)
                 if callable(arrow_execute):
                     opt_kwargs = self._native_option_kwargs(
@@ -3572,6 +3640,10 @@ class Session(_SessionBase):
 
         bridge = self._require_bridge("Session.execute_to_polars() fallback")
         self._ensure_bridge_not_in_tx()
+        if ensure_pgq:
+            check = getattr(bridge, "ensure_pgq_support", None)
+            if callable(check):
+                check()
         return self._call_wrapped_fallback(
             bridge,
             lambda: call_with_supported_options(
@@ -3637,9 +3709,12 @@ class Session(_SessionBase):
             PyArrow Table containing the result records.
         """
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
 
         active = self._active_transaction
         if active is not None:
+            if ensure_pgq:
+                self._ensure_tx_pgq_support_sync(active)
             db, to, meta, bms = validate_call_options(
                 database=database,
                 timeout=timeout,
@@ -3673,6 +3748,10 @@ class Session(_SessionBase):
             deferred_err = None
             cancel_handle = self._new_native_cancel()
             try:
+                if ensure_pgq:
+                    check = getattr(self._native_client, "ensure_pgq_support_sync", None)
+                    if callable(check):
+                        check()
                 arrow_execute = getattr(self._native_client, "execute_arrow_sync", None)
                 if callable(arrow_execute):
                     opt_kwargs = self._native_option_kwargs(
@@ -3717,6 +3796,10 @@ class Session(_SessionBase):
 
         bridge = self._require_bridge("Session.execute_to_arrow() fallback")
         self._ensure_bridge_not_in_tx()
+        if ensure_pgq:
+            check = getattr(bridge, "ensure_pgq_support", None)
+            if callable(check):
+                check()
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
         if callable(arrow_execute):
             return self._call_wrapped_fallback(
@@ -3791,6 +3874,7 @@ class Session(_SessionBase):
             raise ValueError("fetch_size must be at least 1")
         _validate_stream_format(as_format)
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         start_time = time.perf_counter()
         self._run_before_hooks_sync(stmt, params)
 
@@ -3808,6 +3892,8 @@ class Session(_SessionBase):
 
         active = self._active_transaction
         if active is not None:
+            if ensure_pgq:
+                self._ensure_tx_pgq_support_sync(active)
             db, to, meta, bms = validate_call_options(
                 database=database,
                 timeout=timeout,
@@ -3845,6 +3931,10 @@ class Session(_SessionBase):
         if should_try_native:
             deferred_err = None
             try:
+                if ensure_pgq:
+                    check = getattr(self._native_client, "ensure_pgq_support_sync", None)
+                    if callable(check):
+                        check()
                 opt_kwargs = self._native_option_kwargs(
                     self._native_client.stream_sync,
                     database=db,
@@ -3894,6 +3984,10 @@ class Session(_SessionBase):
 
         bridge = self._require_bridge("Session.stream() fallback")
         self._ensure_bridge_not_in_tx()
+        if ensure_pgq:
+            check = getattr(bridge, "ensure_pgq_support", None)
+            if callable(check):
+                check()
         source = self._call_wrapped_fallback(
             bridge,
             lambda: open_bridge_stream(
@@ -4867,6 +4961,8 @@ class AsyncSession(_SessionBase):
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
             query_or_statement, parameters, enforce_governance=True
         )
+        if not dry_run and self._is_postgres_sql_pgq_query(query_or_statement):
+            await self._ensure_tx_pgq_support(tx)
         start_time = time.perf_counter()
         await self._run_before_hooks_async(stmt, params)
         if dry_run:
@@ -4909,6 +5005,8 @@ class AsyncSession(_SessionBase):
     ) -> pl.DataFrame:
         """Executes a query directly on the given async transaction and returns Polars."""
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        if self._is_postgres_sql_pgq_query(query_or_statement):
+            await self._ensure_tx_pgq_support(tx)
         return await tx._execute_to_polars(
             stmt,
             params,
@@ -4931,6 +5029,8 @@ class AsyncSession(_SessionBase):
     ) -> pa.Table:
         """Executes a query directly on the given async transaction and returns Arrow."""
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        if self._is_postgres_sql_pgq_query(query_or_statement):
+            await self._ensure_tx_pgq_support(tx)
         return await tx._execute_to_arrow(
             stmt,
             params,
@@ -4979,6 +5079,7 @@ class AsyncSession(_SessionBase):
                 context={"layer": "execution"},
             )
 
+        ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         active = self._active_transaction
         if active is not None:
             if per_call_read_only:
@@ -4987,6 +5088,8 @@ class AsyncSession(_SessionBase):
                     code="READ_ONLY_VIOLATION",
                     context={"layer": "execution"},
                 )
+            if ensure_pgq and not dry_run:
+                await self._ensure_tx_pgq_support(active)
             db, to, meta, bms = validate_call_options(
                 database=database,
                 timeout=timeout,
@@ -5060,6 +5163,10 @@ class AsyncSession(_SessionBase):
             deferred_err: VoyagerError | RuntimeError | None = None
             cancel_handle = self._new_native_cancel()
             try:
+                if ensure_pgq:
+                    check = getattr(self._native_client, "ensure_pgq_support", None)
+                    if callable(check):
+                        await check()
                 if (
                     db is None
                     and to is None
@@ -5112,6 +5219,10 @@ class AsyncSession(_SessionBase):
             )
         bridge = self._require_bridge("AsyncSession.execute() fallback")
         self._ensure_bridge_not_in_tx()
+        if ensure_pgq:
+            check = getattr(bridge, "ensure_pgq_support", None)
+            if callable(check):
+                await check()
         raw_records = await self._acall_wrapped_fallback(
             bridge,
             lambda: call_with_supported_options(
@@ -5202,9 +5313,12 @@ class AsyncSession(_SessionBase):
         async def _run() -> pl.DataFrame:
             with with_caller_location(caller):
                 stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+                ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
 
                 active = self._active_transaction
                 if active is not None:
+                    if ensure_pgq:
+                        await self._ensure_tx_pgq_support(active)
                     db, to, meta, bms = validate_call_options(
                         database=database,
                         timeout=timeout,
@@ -5238,6 +5352,10 @@ class AsyncSession(_SessionBase):
                     deferred_err: VoyagerError | RuntimeError | None = None
                     cancel_handle = self._new_native_cancel()
                     try:
+                        if ensure_pgq:
+                            check = getattr(self._native_client, "ensure_pgq_support", None)
+                            if callable(check):
+                                await check()
                         arrow_execute = getattr(self._native_client, "execute_arrow", None)
                         if callable(arrow_execute):
                             opt_kwargs = self._native_option_kwargs(
@@ -5282,6 +5400,10 @@ class AsyncSession(_SessionBase):
 
                 bridge = self._require_bridge("AsyncSession.execute_to_polars() fallback")
                 self._ensure_bridge_not_in_tx()
+                if ensure_pgq:
+                    check = getattr(bridge, "ensure_pgq_support", None)
+                    if callable(check):
+                        await check()
                 return await self._acall_wrapped_fallback(
                     bridge,
                     lambda: call_with_supported_options(
@@ -5349,9 +5471,12 @@ class AsyncSession(_SessionBase):
             PyArrow Table containing the result records.
         """
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
 
         active = self._active_transaction
         if active is not None:
+            if ensure_pgq:
+                await self._ensure_tx_pgq_support(active)
             db, to, meta, bms = validate_call_options(
                 database=database,
                 timeout=timeout,
@@ -5385,6 +5510,10 @@ class AsyncSession(_SessionBase):
             deferred_err = None
             cancel_handle = self._new_native_cancel()
             try:
+                if ensure_pgq:
+                    check = getattr(self._native_client, "ensure_pgq_support", None)
+                    if callable(check):
+                        await check()
                 arrow_execute = getattr(self._native_client, "execute_arrow", None)
                 if callable(arrow_execute):
                     opt_kwargs = self._native_option_kwargs(
@@ -5429,6 +5558,10 @@ class AsyncSession(_SessionBase):
 
         bridge = self._require_bridge("AsyncSession.execute_to_arrow() fallback")
         self._ensure_bridge_not_in_tx()
+        if ensure_pgq:
+            check = getattr(bridge, "ensure_pgq_support", None)
+            if callable(check):
+                await check()
         arrow_execute = getattr(bridge, "execute_to_arrow", None)
         if callable(arrow_execute):
             return await self._acall_wrapped_fallback(
@@ -5498,6 +5631,7 @@ class AsyncSession(_SessionBase):
             raise ValueError("fetch_size must be at least 1")
         _validate_stream_format(as_format)
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
 
         async def _on_stream_finish(rows: int) -> None:
             hook_result = ExecutionResult(
@@ -5531,6 +5665,7 @@ class AsyncSession(_SessionBase):
                 timeout=eff_to,
                 tx_metadata=meta,
                 bookmarks=bms,
+                ensure_pgq=ensure_pgq,
             )
             start_time = time.perf_counter()
             if hasattr(active_stream, "_on_finish"):
@@ -5559,6 +5694,10 @@ class AsyncSession(_SessionBase):
             if should_try_native:
                 deferred_err: VoyagerError | RuntimeError | None = None
                 try:
+                    if ensure_pgq:
+                        check = getattr(self._native_client, "ensure_pgq_support", None)
+                        if callable(check):
+                            await check()
                     opt_kwargs = self._native_option_kwargs(
                         self._native_client.stream,
                         database=db,
@@ -5592,6 +5731,10 @@ class AsyncSession(_SessionBase):
             self._release_native_cancel(open_cancel)
             bridge = self._require_bridge("AsyncSession.stream() fallback")
             self._ensure_bridge_not_in_tx()
+            if ensure_pgq:
+                check = getattr(bridge, "ensure_pgq_support", None)
+                if callable(check):
+                    await check()
             opened_native = False
             return await self._acall_wrapped_fallback(
                 bridge,

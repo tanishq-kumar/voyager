@@ -105,6 +105,7 @@ class CompiledQuery:
     contains_destructive_mutation: bool | None = None
     mutation_clause: str | None = None
     destructive_clause: str | None = None
+    dialect: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2152,6 +2153,7 @@ class Query:
             contains_destructive_mutation=res.get("contains_destructive_mutation"),
             mutation_clause=res.get("mutation_clause"),
             destructive_clause=res.get("destructive_clause"),
+            dialect=dialect,
         )
 
     def extract_topology(self) -> dict[str, Any]:

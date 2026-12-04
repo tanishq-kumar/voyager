@@ -730,6 +730,51 @@ with Session(uri, protected=True) as session:
     session.execute(Query.match(p).detach_delete(p))
 """
 
+[[diagnostic]]
+code = "POSTGRES_PGQ_UNAVAILABLE"
+severity = "error"
+area = "driver"
+cause_kind = "engine"
+raised_as = "exception"
+summary = "Cannot execute a SQL/PGQ query because the PostgreSQL server has no SQL/PGQ support."
+why = "The connected PostgreSQL server does not expose the SQL/PGQ `pg_propgraph_*` catalogs. PostgreSQL 19 GA shipped without SQL/PGQ (only 19 Beta 1-3 and 20 development builds support it), and DuckDB with DuckPGQ is the only generally available SQL/PGQ target today."
+fix = "Use DuckDB with DuckPGQ (`duck_pgq`), switch to Apache AGE (`age://`), or connect to a PostgreSQL 19 Beta 1-3 or 20 development build."
+engines = ["postgres"]
+example = """
+# Use DuckDB with DuckPGQ for generally available SQL/PGQ execution:
+session = Session("duckdb://", dialect="duck_pgq")
+"""
+
+[[diagnostic]]
+code = "FMT_CHECK_FAILED"
+severity = "error"
+area = "cli"
+cause_kind = "user"
+raised_as = "exception"
+summary = "The Query Spec JSON document is not canonically formatted (`voyager fmt --check`)."
+why = "`voyager fmt --check` detected formatting differences relative to the canonical Query Spec JSON format."
+fix = "Run `voyager fmt <spec.json>` without `--check` to reformat the document canonically."
+engines = ["all"]
+example = """
+# Format a Query Spec file in place, then re-run --check:
+# voyager fmt query.spec.json && voyager fmt query.spec.json --check
+"""
+
+[[diagnostic]]
+code = "NON_INTERACTIVE_PROMPT"
+severity = "error"
+area = "cli"
+cause_kind = "user"
+raised_as = "exception"
+summary = "An interactive confirmation prompt was required in a non-interactive environment."
+why = "The command was invoked without a terminal, with `CI=true`, or with `--non-interactive`, so it refused to prompt for confirmation."
+fix = "Re-run the command with `--yes` to confirm non-interactively."
+engines = ["all"]
+example = """
+# Confirm non-interactively in scripts or CI:
+# voyager --non-interactive --yes <subcommand>
+"""
+
 # ============================================================================
 # Python Schema & Bridge Exception Codes
 # ============================================================================
@@ -788,7 +833,6 @@ severity = "error"
 area = "bridge"
 cause_kind = "user"
 raised_as = "exception"
-rust = false
 summary = "An invalid connection URI, driver argument, or graph name was supplied."
 why = "Voyager input validation rejected a missing driver or URI, an unrecognized or schemaless URI, or an unsafe graph identifier."
 fix = "Provide a valid driver, a connection URI with a supported scheme, or an alphanumeric/underscore graph name starting with a letter or underscore."
@@ -920,4 +964,20 @@ engines = ["all"]
 example = """
 session = Session(uri, backend="native")
 session.cancel()
+"""
+
+[[diagnostic]]
+code = "POSTGRES_PGQ_UNSUPPORTED"
+severity = "warning"
+area = "driver"
+cause_kind = "engine"
+raised_as = "warning"
+rust = false
+summary = "The connected PostgreSQL server has no SQL/PGQ support."
+why = "The server does not expose the SQL/PGQ `pg_propgraph_*` catalogs. PostgreSQL 19 GA shipped without SQL/PGQ (only 19 Beta 1-3 and 20 development builds support it), while DuckPGQ is the only generally available SQL/PGQ target today."
+fix = "Use DuckDB with DuckPGQ (`duck_pgq`), Apache AGE (`age://`), or a PostgreSQL 19 Beta 1-3 or 20 development build if you need SQL/PGQ."
+engines = ["postgres"]
+example = """
+# Check a PostgreSQL server for SQL/PGQ support:
+# voyager doctor --uri postgresql://postgres@localhost:5455/voyager_graph
 """

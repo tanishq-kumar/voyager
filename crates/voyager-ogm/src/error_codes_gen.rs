@@ -52,6 +52,10 @@ impl ErrorCode {
         Self::ReadOnlyUnsupported,
         Self::ReadOnlyViolation,
         Self::DestructiveOperationBlocked,
+        Self::PostgresPgqUnavailable,
+        Self::FmtCheckFailed,
+        Self::NonInteractivePrompt,
+        Self::InvalidInput,
     ];
 
     /// Returns the static screaming-snake-case representation of this error code.
@@ -105,6 +109,10 @@ impl ErrorCode {
             Self::ReadOnlyUnsupported => "READ_ONLY_UNSUPPORTED",
             Self::ReadOnlyViolation => "READ_ONLY_VIOLATION",
             Self::DestructiveOperationBlocked => "DESTRUCTIVE_OPERATION_BLOCKED",
+            Self::PostgresPgqUnavailable => "POSTGRES_PGQ_UNAVAILABLE",
+            Self::FmtCheckFailed => "FMT_CHECK_FAILED",
+            Self::NonInteractivePrompt => "NON_INTERACTIVE_PROMPT",
+            Self::InvalidInput => "INVALID_INPUT",
         }
     }
 
@@ -160,6 +168,10 @@ impl ErrorCode {
             Self::ReadOnlyUnsupported => "user",
             Self::ReadOnlyViolation => "user",
             Self::DestructiveOperationBlocked => "user",
+            Self::PostgresPgqUnavailable => "engine",
+            Self::FmtCheckFailed => "user",
+            Self::NonInteractivePrompt => "user",
+            Self::InvalidInput => "user",
         }
     }
 }
@@ -214,6 +226,9 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("READ_ONLY_UNSUPPORTED", "user"),
     ("READ_ONLY_VIOLATION", "user"),
     ("DESTRUCTIVE_OPERATION_BLOCKED", "user"),
+    ("POSTGRES_PGQ_UNAVAILABLE", "engine"),
+    ("FMT_CHECK_FAILED", "user"),
+    ("NON_INTERACTIVE_PROMPT", "user"),
     ("SCHEMA_VALIDATION_ERROR", "user"),
     ("FIELD_CONSTRAINT_ERROR", "user"),
     ("DUCKDB_MULTISTATEMENT_PARAMS", "engine"),
@@ -226,4 +241,5 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("DRIVER_OPTION_IGNORED", "engine"),
     ("MIGRATION_STEP_WARNING", "engine"),
     ("BRIDGE_CANCEL_UNSUPPORTED", "engine"),
+    ("POSTGRES_PGQ_UNSUPPORTED", "engine"),
 ];

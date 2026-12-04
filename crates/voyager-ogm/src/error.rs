@@ -570,6 +570,50 @@ pub enum ErrorCode {
     /// Session.from_profile("staging", allow_destructive=True)
     /// ```
     DestructiveOperationBlocked,
+    /// Cannot execute a SQL/PGQ query because the PostgreSQL server has no SQL/PGQ support.
+    ///
+    /// - **Cause (`engine`):** The PostgreSQL server does not expose SQL/PGQ catalogs
+    ///   (only PostgreSQL 19 Beta 1-3 and 20 development builds support it; DuckPGQ is the
+    ///   only generally available SQL/PGQ target today).
+    /// - **Engines:** PostgreSQL.
+    /// - **Fix:** Use DuckDB with DuckPGQ (`duck_pgq`), Apache AGE (`age://`), or a
+    ///   PostgreSQL 19 Beta 1-3 / 20 development build.
+    ///
+    /// ```text
+    /// Use DuckDB with DuckPGQ or a PostgreSQL 19 Beta 1-3 / 20 development build.
+    /// ```
+    PostgresPgqUnavailable,
+    /// The Query Spec JSON document is not canonically formatted (`voyager fmt --check`).
+    ///
+    /// - **Cause (`user`):** Formatting differences were found relative to canonical Spec JSON.
+    /// - **Engines:** All.
+    /// - **Fix:** Run `voyager fmt <spec.json>` to format the file in place.
+    ///
+    /// ```text
+    /// voyager fmt query.spec.json
+    /// ```
+    FmtCheckFailed,
+    /// An interactive confirmation prompt was required in a non-interactive environment.
+    ///
+    /// - **Cause (`user`):** The command ran without a terminal, under `CI=true`, or with
+    ///   `--non-interactive` and could not prompt.
+    /// - **Engines:** All.
+    /// - **Fix:** Re-run the command with `--yes`.
+    ///
+    /// ```text
+    /// voyager --non-interactive --yes <subcommand>
+    /// ```
+    NonInteractivePrompt,
+    /// An invalid connection URI, driver argument, CLI flag, or graph name was supplied.
+    ///
+    /// - **Cause (`user`):** Input validation rejected an argument, identifier, or CLI option.
+    /// - **Engines:** All.
+    /// - **Fix:** Provide a valid driver, URI, graph name, or CLI argument.
+    ///
+    /// ```text
+    /// voyager errors INVALID_SPEC
+    /// ```
+    InvalidInput,
 }
 
 include!("error_codes_gen.rs");
@@ -627,6 +671,10 @@ impl ErrorCode {
                 | Self::ReadOnlyViolation
                 | Self::ReadOnlyUnsupported
                 | Self::DestructiveOperationBlocked
+                | Self::PostgresPgqUnavailable
+                | Self::FmtCheckFailed
+                | Self::NonInteractivePrompt
+                | Self::InvalidInput
         )
     }
 

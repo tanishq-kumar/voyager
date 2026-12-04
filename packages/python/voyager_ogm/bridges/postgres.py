@@ -15,6 +15,7 @@ from typing import Any
 
 import polars as pl
 
+from voyager_ogm._voyager_rs import pgq_unavailable_guidance
 from voyager_ogm.agtype import decode_agtype
 from voyager_ogm.bridges.base import (
     BridgeResult,
@@ -40,7 +41,12 @@ from voyager_ogm.codecs import (
     strip_json_markers,
     unwrap_json_marker,
 )
-from voyager_ogm.errors import ReadOnlyViolation, _transaction_error, wrap_driver_error
+from voyager_ogm.errors import (
+    ReadOnlyViolation,
+    VoyagerRuntimeError,
+    _transaction_error,
+    wrap_driver_error,
+)
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json, parse_pg_interval_text
 
@@ -86,20 +92,40 @@ def _pg_cancel_timer(
         timer.cancel()
 
 
+_PSYCOPG2_TRANSACTION_STATUS = {
+    0: "IDLE",
+    1: "ACTIVE",
+    2: "INTRANS",
+    3: "INERROR",
+    4: "UNKNOWN",
+}
+
+
 def _pg_transaction_status(conn: Any) -> str | None:
-    """Returns the psycopg transaction status name when the driver exposes it."""
+    """Returns the normalised transaction status name for psycopg 3 or psycopg2."""
     info = getattr(conn, "info", None)
     if info is not None and hasattr(info, "transaction_status"):
-        status = info.transaction_status
-        return str(getattr(status, "name", status)).upper()
+        return _pg_normalise_transaction_status(info.transaction_status)
     getter = getattr(conn, "get_transaction_status", None)
     if callable(getter):
         try:
             status = getter()
         except Exception:
             return None
-        return str(getattr(status, "name", status)).upper()
+        return _pg_normalise_transaction_status(status)
     return None
+
+
+def _pg_normalise_transaction_status(status: Any) -> str | None:
+    """Normalises psycopg 3 status enums and psycopg2 integer constants to one name."""
+    if status is None:
+        return None
+    name = getattr(status, "name", None)
+    if isinstance(name, str):
+        return name.upper()
+    if isinstance(status, int):
+        return _PSYCOPG2_TRANSACTION_STATUS.get(status, "UNKNOWN")
+    return str(status).upper()
 
 
 def _pg_connection_closed(conn: Any) -> bool:
@@ -531,6 +557,112 @@ def _escape_age_cypher_percent(statement: str) -> str:
     return "".join(out)
 
 
+def _pg_server_version_string(conn: Any) -> str | None:
+    """Reads PostgreSQL server_version from connection metadata or SHOW server_version."""
+    info = getattr(conn, "info", None)
+    if info is not None:
+        param_status = getattr(info, "parameter_status", None)
+        if callable(param_status):
+            try:
+                raw = param_status("server_version")
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+            except Exception:
+                pass
+        numeric = getattr(info, "server_version", None)
+        if isinstance(numeric, int) and numeric > 0:
+            major = numeric // 10_000
+            minor = numeric % 100
+            return f"{major}.{minor}"
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SHOW server_version")
+            row = cur.fetchone()
+        if row and row[0]:
+            return str(row[0]).strip()
+    except Exception:
+        pass
+    return None
+
+
+def _pgq_unavailable_guidance(server_version: str | None) -> str:
+    """Returns the shared Rust guidance string for a server without SQL/PGQ."""
+    return pgq_unavailable_guidance(server_version)
+
+
+def _pg_probe_pgq_catalog(conn: Any) -> bool:
+    """Runs the SQL/PGQ catalog probe, letting any error propagate."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('pg_catalog.pg_propgraph_element') IS NOT NULL")
+        row = cur.fetchone()
+    return bool(row and row[0])
+
+
+def _pg_release_pgq_savepoint(conn: Any, rollback: bool) -> None:
+    """Releases (or rolls back to) the probe savepoint, ignoring cleanup failures."""
+    statement = (
+        "ROLLBACK TO SAVEPOINT voyager_pgq_probe"
+        if rollback
+        else "RELEASE SAVEPOINT voyager_pgq_probe"
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute(statement)
+    except Exception:
+        pass
+
+
+def _probe_pgq_support_sync(conn: Any) -> tuple[bool, str | None]:
+    """Probes and caches SQL/PGQ catalog capability on one physical PostgreSQL connection.
+
+    Errors are never cached as "unsupported": the probe is retried once, then
+    propagates. Inside a transaction it runs under a savepoint so a failed probe
+    cannot abort the caller's transaction.
+    """
+    cached = getattr(conn, "_voyager_pgq_support", None)
+    if isinstance(cached, tuple) and len(cached) == 2:
+        return bool(cached[0]), cached[1]
+
+    status = _pg_transaction_status(conn)
+    if status not in (None, "IDLE", "INTRANS", "ACTIVE"):
+        raise _transaction_error(
+            "cannot check SQL/PGQ support while the transaction is aborted; roll back first",
+            engine="postgres",
+        )
+
+    savepoint = False
+    autocommit = getattr(conn, "autocommit", True)
+    if status in ("INTRANS", "ACTIVE") or autocommit is False:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SAVEPOINT voyager_pgq_probe")
+            savepoint = True
+        except Exception:
+            savepoint = False
+
+    try:
+        try:
+            supported = _pg_probe_pgq_catalog(conn)
+        except Exception:
+            if savepoint:
+                _pg_release_pgq_savepoint(conn, rollback=True)
+            supported = _pg_probe_pgq_catalog(conn)
+    except Exception:
+        if savepoint:
+            _pg_release_pgq_savepoint(conn, rollback=True)
+        raise
+    if savepoint:
+        _pg_release_pgq_savepoint(conn, rollback=False)
+
+    server_version = _pg_server_version_string(conn)
+    result = (supported, server_version)
+    try:
+        conn._voyager_pgq_support = result
+    except Exception:
+        pass
+    return result
+
+
 class PostgresBridge:
     """Synchronous PostgreSQL driver bridge (psycopg 3 / psycopg2) with zero-copy Polars output."""
 
@@ -566,6 +698,19 @@ class PostgresBridge:
         self._agtype_oid = _postgres_agtype_oid(self.conn) if is_age_initialized else None
         self._cancel_lock = threading.Lock()
         self._active_cancel_events: list[threading.Event] = []
+
+    def ensure_pgq_support(self) -> None:
+        """Ensures the PostgreSQL server supports SQL/PGQ, probing the physical connection."""
+        supported, server_version = _probe_pgq_support_sync(self.conn)
+        if not supported:
+            ctx: dict[str, Any] = {"engine": "postgres", "backend": "bridge"}
+            if server_version:
+                ctx["server_version"] = server_version
+            raise VoyagerRuntimeError(
+                _pgq_unavailable_guidance(server_version),
+                code="POSTGRES_PGQ_UNAVAILABLE",
+                context=ctx,
+            )
 
     @contextmanager
     def _read_only_scope(self) -> Generator[None, None, None]:
@@ -1165,6 +1310,10 @@ class PostgresBridgeTransaction:
         """PostgreSQL/AGE supports real savepoints."""
         return True
 
+    def ensure_pgq_support(self) -> None:
+        """Ensures the PostgreSQL server supports SQL/PGQ (cached on the bridge/connection)."""
+        self._bridge.ensure_pgq_support()
+
     def cancel(self) -> bool:
         """Signals cancellation to active operations on this transaction's connection."""
         if not self.is_active:
@@ -1640,6 +1789,10 @@ class AsyncPostgresBridge:
         """Asynchronously returns PostgreSQL / Apache AGE server info."""
         return self.sync_bridge.server_info()
 
+    async def ensure_pgq_support(self) -> None:
+        """Asynchronously ensures the PostgreSQL server supports SQL/PGQ (cached)."""
+        await asyncio.to_thread(self.sync_bridge.ensure_pgq_support)
+
     async def begin_transaction(
         self,
         *,
@@ -1689,6 +1842,10 @@ class AsyncPostgresBridgeTransaction:
     def supports_savepoints(self) -> bool:
         """PostgreSQL/AGE supports real savepoints."""
         return True
+
+    async def ensure_pgq_support(self) -> None:
+        """Asynchronously ensures the PostgreSQL server supports SQL/PGQ (cached)."""
+        await asyncio.to_thread(self._sync.ensure_pgq_support)
 
     def cancel(self) -> bool:
         """Signals cancellation to active operations on this transaction's connection."""

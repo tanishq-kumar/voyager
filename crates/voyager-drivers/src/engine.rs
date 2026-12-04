@@ -550,6 +550,18 @@ pub trait AsyncConnection: Send + Sync {
         }
     }
 
+    /// Probes whether this connection exposes SQL/PGQ property graph catalogs, when applicable.
+    #[cfg(feature = "postgres")]
+    async fn pgq_support(&mut self) -> Result<Option<crate::introspect::PgqSupport>> {
+        Ok(None)
+    }
+
+    /// Returns a previously probed SQL/PGQ capability for this physical connection, if any.
+    #[cfg(feature = "postgres")]
+    fn cached_pgq_support(&self) -> Option<bool> {
+        None
+    }
+
     /// Returns `true` when the underlying transport uses TLS encryption.
     fn is_tls(&self) -> bool {
         false
@@ -811,6 +823,16 @@ impl AsyncConnection for Box<dyn AsyncConnection> {
 
     fn server_info(&self) -> ServerInfo {
         (**self).server_info()
+    }
+
+    #[cfg(feature = "postgres")]
+    async fn pgq_support(&mut self) -> Result<Option<crate::introspect::PgqSupport>> {
+        (**self).pgq_support().await
+    }
+
+    #[cfg(feature = "postgres")]
+    fn cached_pgq_support(&self) -> Option<bool> {
+        (**self).cached_pgq_support()
     }
 
     fn is_tls(&self) -> bool {
