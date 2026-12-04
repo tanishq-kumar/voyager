@@ -803,3 +803,177 @@ fn test_label_expression_serde_roundtrip() {
         serde_json::from_str(&json).expect("Deserialization failed");
     assert_eq!(expr, deserialized);
 }
+
+#[test]
+fn test_ast_mutation_and_destructive_detection_per_clause() {
+    use voyager_ogm::{CompileOptions, Dialect, compile};
+
+    // 1. Read-only MATCH query
+    let mut read_builder = QueryBuilder::new();
+    read_builder
+        .match_node(Some("p"), vec!["Person"])
+        .select_property("p", "name", None::<String>);
+    assert!(!read_builder.has_mutations());
+    assert!(!read_builder.has_destructive_mutations());
+    assert_eq!(read_builder.first_mutation_clause(), None);
+    let compiled_read =
+        compile(&read_builder, Dialect::Cypher, &CompileOptions::default()).unwrap();
+    assert_eq!(compiled_read.contains_mutation, Some(false));
+    assert_eq!(compiled_read.contains_destructive_mutation, Some(false));
+    assert_eq!(compiled_read.mutation_clause, None);
+    let (read_arena, _) = read_builder.build();
+    assert!(!read_arena.contains_mutation());
+    assert!(!read_arena.contains_destructive_mutation());
+
+    // 2. CREATE clause (mutation, non-destructive)
+    let mut create_builder = QueryBuilder::new();
+    create_builder.create().node(Some("p"), vec!["Person"]);
+    assert!(create_builder.has_mutations());
+    assert!(!create_builder.has_destructive_mutations());
+    assert_eq!(create_builder.first_mutation_clause(), Some("CREATE"));
+    let compiled_create =
+        compile(&create_builder, Dialect::Cypher, &CompileOptions::default()).unwrap();
+    assert_eq!(compiled_create.contains_mutation, Some(true));
+    assert_eq!(compiled_create.contains_destructive_mutation, Some(false));
+    assert_eq!(compiled_create.mutation_clause.as_deref(), Some("CREATE"));
+    let (create_arena, _) = create_builder.build();
+    assert!(create_arena.contains_mutation());
+    assert!(!create_arena.contains_destructive_mutation());
+    assert_eq!(create_arena.first_mutation_clause(), Some("CREATE"));
+
+    // 3. MERGE clause (mutation, non-destructive)
+    let mut merge_builder = QueryBuilder::new();
+    merge_builder.merge().node(Some("p"), vec!["Person"]);
+    assert!(merge_builder.has_mutations());
+    assert!(!merge_builder.has_destructive_mutations());
+    assert_eq!(merge_builder.first_mutation_clause(), Some("MERGE"));
+    let compiled_merge =
+        compile(&merge_builder, Dialect::Cypher, &CompileOptions::default()).unwrap();
+    assert_eq!(compiled_merge.contains_mutation, Some(true));
+    assert_eq!(compiled_merge.contains_destructive_mutation, Some(false));
+    assert_eq!(compiled_merge.mutation_clause.as_deref(), Some("MERGE"));
+    let (merge_arena, _) = merge_builder.build();
+    assert!(merge_arena.contains_mutation());
+    assert!(!merge_arena.contains_destructive_mutation());
+
+    // 4. SET clause (mutation, non-destructive)
+    let mut set_builder = QueryBuilder::new();
+    set_builder
+        .match_node(Some("p"), vec!["Person"])
+        .set_property("p", "age", 42);
+    assert!(set_builder.has_mutations());
+    assert!(!set_builder.has_destructive_mutations());
+    assert_eq!(set_builder.first_mutation_clause(), Some("SET"));
+    let compiled_set = compile(&set_builder, Dialect::Cypher, &CompileOptions::default()).unwrap();
+    assert_eq!(compiled_set.contains_mutation, Some(true));
+    assert_eq!(compiled_set.contains_destructive_mutation, Some(false));
+    assert_eq!(compiled_set.mutation_clause.as_deref(), Some("SET"));
+    let (set_arena, _) = set_builder.build();
+    assert!(set_arena.contains_mutation());
+    assert!(!set_arena.contains_destructive_mutation());
+
+    // 5. DELETE clause (destructive)
+    let mut delete_builder = QueryBuilder::new();
+    delete_builder
+        .match_node(Some("p"), vec!["Person"])
+        .delete(vec!["p"]);
+    assert!(delete_builder.has_mutations());
+    assert!(delete_builder.has_destructive_mutations());
+    assert_eq!(delete_builder.first_destructive_clause(), Some("DELETE"));
+    let compiled_delete =
+        compile(&delete_builder, Dialect::Cypher, &CompileOptions::default()).unwrap();
+    assert_eq!(compiled_delete.contains_mutation, Some(true));
+    assert_eq!(compiled_delete.contains_destructive_mutation, Some(true));
+    assert_eq!(
+        compiled_delete.destructive_clause.as_deref(),
+        Some("DELETE")
+    );
+    let (delete_arena, _) = delete_builder.build();
+    assert!(delete_arena.contains_mutation());
+    assert!(delete_arena.contains_destructive_mutation());
+    assert_eq!(delete_arena.first_destructive_clause(), Some("DELETE"));
+
+    // 6. DETACH DELETE clause (destructive)
+    let mut detach_builder = QueryBuilder::new();
+    detach_builder
+        .match_node(Some("p"), vec!["Person"])
+        .detach_delete(vec!["p"]);
+    assert!(detach_builder.has_mutations());
+    assert!(detach_builder.has_destructive_mutations());
+    assert_eq!(
+        detach_builder.first_destructive_clause(),
+        Some("DETACH DELETE")
+    );
+    let compiled_detach =
+        compile(&detach_builder, Dialect::Cypher, &CompileOptions::default()).unwrap();
+    assert_eq!(compiled_detach.contains_mutation, Some(true));
+    assert_eq!(compiled_detach.contains_destructive_mutation, Some(true));
+    assert_eq!(
+        compiled_detach.destructive_clause.as_deref(),
+        Some("DETACH DELETE")
+    );
+    let (detach_arena, _) = detach_builder.build();
+    assert!(detach_arena.contains_mutation());
+    assert!(detach_arena.contains_destructive_mutation());
+
+    // 7. REMOVE clause (destructive)
+    let mut remove_builder = QueryBuilder::new();
+    remove_builder
+        .match_node(Some("p"), vec!["Person"])
+        .remove_property("p", "age");
+    assert!(remove_builder.has_mutations());
+    assert!(remove_builder.has_destructive_mutations());
+    assert_eq!(remove_builder.first_destructive_clause(), Some("REMOVE"));
+    let compiled_remove =
+        compile(&remove_builder, Dialect::Cypher, &CompileOptions::default()).unwrap();
+    assert_eq!(compiled_remove.contains_mutation, Some(true));
+    assert_eq!(compiled_remove.contains_destructive_mutation, Some(true));
+    assert_eq!(
+        compiled_remove.destructive_clause.as_deref(),
+        Some("REMOVE")
+    );
+    let (remove_arena, _) = remove_builder.build();
+    assert!(remove_arena.contains_mutation());
+    assert!(remove_arena.contains_destructive_mutation());
+}
+
+#[test]
+fn test_procedure_calls_classify_known_mutations_and_destruction() {
+    use voyager_ogm::{CompileOptions, Dialect, compile};
+
+    let mut write_proc = QueryBuilder::new();
+    write_proc.call_procedure("apoc.periodic.iterate", vec![]);
+    assert!(write_proc.has_mutations());
+    assert!(write_proc.has_destructive_mutations());
+    let (write_arena, _) = write_proc.build();
+    assert!(write_arena.contains_mutation());
+    assert!(write_arena.contains_destructive_mutation());
+
+    let mut create_proc = QueryBuilder::new();
+    create_proc.call_procedure("apoc.create.node", vec![]);
+    assert!(create_proc.has_mutations());
+    assert!(!create_proc.has_destructive_mutations());
+
+    let mut gds_write = QueryBuilder::new();
+    gds_write.call_procedure("gds.pageRank.write", vec![]);
+    assert!(gds_write.has_mutations());
+    assert!(!gds_write.has_destructive_mutations());
+
+    let mut drop_proc = QueryBuilder::new();
+    drop_proc.call_procedure("db.index.fulltext.drop", vec![]);
+    assert!(drop_proc.has_mutations());
+    assert!(drop_proc.has_destructive_mutations());
+
+    let mut read_proc = QueryBuilder::new();
+    read_proc.call_procedure("apoc.path.expandConfig", vec![]);
+    assert!(!read_proc.has_mutations());
+    assert!(!read_proc.has_destructive_mutations());
+    let compiled_read = compile(&read_proc, Dialect::Cypher, &CompileOptions::default()).unwrap();
+    assert_eq!(compiled_read.contains_mutation, Some(false));
+
+    let mut dest = QueryBuilder::new();
+    dest.call_procedure("apoc.nodes.delete", vec![]);
+    let compiled = compile(&dest, Dialect::Cypher, &CompileOptions::default()).unwrap();
+    assert_eq!(compiled.contains_mutation, Some(true));
+    assert_eq!(compiled.contains_destructive_mutation, Some(true));
+}

@@ -48,7 +48,7 @@ from voyager_ogm.bridges.base import (
 from voyager_ogm.codecs import arrow_table_to_polars
 from voyager_ogm.config import get_config
 from voyager_ogm.errors import (
-    VoyagerDriverWarning,
+    ReadOnlyViolation,
     VoyagerError,
     VoyagerInputValueError,
     VoyagerQueryWarning,
@@ -321,6 +321,45 @@ class ScalarsResult(Sequence[Any]):
         return self.all()[index]
 
 
+class HookHandle:
+    """Removable registration handle returned by ``add_hook()``."""
+
+    def __init__(self, hooks: list[_HookEntry], entry: _HookEntry) -> None:
+        self._hooks = hooks
+        self._entry = entry
+
+    @property
+    def active(self) -> bool:
+        """Whether this hook registration is currently active on the session."""
+        return self._entry in self._hooks
+
+    def remove(self) -> bool:
+        """Unregisters the hook callbacks from the session.
+
+        Returns:
+            ``True`` if removed by this call, or ``False`` if already removed.
+        """
+        try:
+            self._hooks.remove(self._entry)
+            return True
+        except ValueError:
+            return False
+
+
+class _HookEntry:
+    """Internal record storing registered before/after execution hook callbacks."""
+
+    __slots__ = ("after_execute", "before_execute")
+
+    def __init__(
+        self,
+        before_execute: Callable[[str, dict[str, Any]], Any] | None = None,
+        after_execute: Callable[[str, ExecutionResult, float], Any] | None = None,
+    ) -> None:
+        self.before_execute = before_execute
+        self.after_execute = after_execute
+
+
 class ExecutionResult(list[dict[str, Any]]):
     """SQLAlchemy-grade query execution result with graph entity and path extraction.
 
@@ -350,6 +389,10 @@ class ExecutionResult(list[dict[str, Any]]):
         columns: Sequence[str] | None = None,
         column_hints: Any = None,
         last_bookmark: str | None = None,
+        parameters: dict[str, Any] | None = None,
+        dry_run: bool = False,
+        validated: bool = False,
+        row_count: int | None = None,
     ) -> None:
         self._stream = stream
         self._summary = summary
@@ -357,6 +400,10 @@ class ExecutionResult(list[dict[str, Any]]):
         self._query = query
         self._dialect = dialect
         self._last_bookmark = last_bookmark
+        self._parameters: dict[str, Any] = dict(parameters) if parameters is not None else {}
+        self._dry_run = bool(dry_run)
+        self._validated = bool(validated)
+        self._row_count_hint = row_count
         self._nodes: list[dict[str, Any]] | None = None
         self._edges: list[dict[str, Any]] | None = None
         self._cached_df: pl.DataFrame | None = None
@@ -417,6 +464,8 @@ class ExecutionResult(list[dict[str, Any]]):
     def __len__(self) -> int:
         if self._records is not None:
             return len(self._records)
+        if self._row_count_hint is not None:
+            return self._row_count_hint
         if self._cached_df is not None:
             return self._cached_df.height
         if self._cached_table is not None:
@@ -502,6 +551,26 @@ class ExecutionResult(list[dict[str, Any]]):
     def last_bookmark(self) -> str | None:
         """Causal bookmark returned by the server for this execution, when available."""
         return self._last_bookmark
+
+    @property
+    def parameters(self) -> dict[str, Any]:
+        """Copy of the serialized parameters prepared for this execution."""
+        return dict(self._parameters)
+
+    @property
+    def dry_run(self) -> bool:
+        """Whether this result was produced by a ``dry_run=True`` simulation without network I/O."""
+        return self._dry_run
+
+    @property
+    def validated(self) -> bool:
+        """Whether governance parsed this input during a dry run.
+
+        ``False`` for raw statement strings and compiled queries without mutation
+        metadata, which are not parsed client-side; wire-level enforcement still
+        applies to a real run.
+        """
+        return self._validated
 
     @property
     def columns(self) -> tuple[str, ...]:
@@ -867,6 +936,9 @@ _NON_TRANSPORT_ERROR_CODES: frozenset[str] = frozenset(
         "POOL_EXHAUSTED",
         "CANCELLED",
         "UNSUPPORTED_OPTION",
+        "READ_ONLY_VIOLATION",
+        "READ_ONLY_UNSUPPORTED",
+        "DESTRUCTIVE_OPERATION_BLOCKED",
     }
 )
 
@@ -951,6 +1023,9 @@ class _SessionBase:
         timeout: float | None = None,
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
+        read_only: bool = False,
+        protected: bool = False,
+        allow_destructive: bool = False,
     ) -> None:
         default_db, default_timeout, default_meta, default_bookmarks = validate_call_options(
             database=database,
@@ -962,6 +1037,10 @@ class _SessionBase:
         self._default_timeout = default_timeout
         self._default_tx_metadata = default_meta
         self._default_bookmarks = default_bookmarks
+        self._read_only = bool(read_only)
+        self._protected = bool(protected)
+        self._allow_destructive = bool(allow_destructive)
+        self._hooks: list[_HookEntry] = []
         self._has_no_default_options = (
             default_db is None
             and default_timeout is None
@@ -1026,6 +1105,13 @@ class _SessionBase:
         )
 
         if is_native_candidate:
+            if self._read_only and not bool(getattr(bridge, "read_only", False)):
+                raise VoyagerError(
+                    "Cannot enforce read_only=True on a caller-supplied native client that is not read-only; "
+                    "pass a URI or a client created with NativeClient.connect_read_only(...)",
+                    code="READ_ONLY_UNSUPPORTED",
+                    context={"layer": "construction", "handle": "native_client"},
+                )
             self._native_client = bridge
             # A caller-supplied native client keeps a mock bridge so health and
             # explicit fallback checks still work, matching previous behaviour.
@@ -1038,14 +1124,8 @@ class _SessionBase:
         ):
             if fallback == "mock":
                 try:
-                    from voyager_ogm._voyager_rs import NativeClient
-
-                    self._native_client = NativeClient(
-                        bridge,
-                        min_idle=1,
-                        max_size=pool_size,
-                        age=self._wants_apache_age(graph_name),
-                        acquire_timeout=acquire_timeout,
+                    self._native_client = self._create_native_client(
+                        bridge, pool_size, graph_name, acquire_timeout
                     )
                 except Exception:
                     pass
@@ -1053,14 +1133,8 @@ class _SessionBase:
             else:
                 native_init_err: RuntimeError | None = None
                 try:
-                    from voyager_ogm._voyager_rs import NativeClient
-
-                    self._native_client = NativeClient(
-                        bridge,
-                        min_idle=1,
-                        max_size=pool_size,
-                        age=self._wants_apache_age(graph_name),
-                        acquire_timeout=acquire_timeout,
+                    self._native_client = self._create_native_client(
+                        bridge, pool_size, graph_name, acquire_timeout
                     )
                 except Exception as e:
                     if self._requested_backend == "native":
@@ -1102,7 +1176,10 @@ class _SessionBase:
                     self._bridge = None
                 else:
                     self._bridge = self._create_wrapped_bridge(
-                        bridge, is_async=is_async, graph_name=graph_name
+                        bridge,
+                        is_async=is_async,
+                        graph_name=graph_name,
+                        read_only=self._read_only,
                     )
         elif self._requested_backend == "native":
             raise ValueError(
@@ -1122,7 +1199,22 @@ class _SessionBase:
                 fallback=fallback,
                 graph_name=graph_name,
                 wrap_errors=wrap_remote,
+                read_only=self._read_only,
             )
+
+        if self._read_only and self._bridge is not None:
+            # Caller-supplied bridges are never mutated: accept them only when they
+            # were already constructed read-only. The mock sandbox touches no
+            # database, so it needs no wire-level mode.
+            if not isinstance(self._bridge, (MockBridge, AsyncMockBridge)) and not bool(
+                getattr(self._bridge, "read_only", False)
+            ):
+                raise VoyagerError(
+                    "Cannot enforce read_only=True on a caller-supplied bridge that is not read-only; "
+                    "pass a URI or a bridge constructed with read_only=True",
+                    code="READ_ONLY_UNSUPPORTED",
+                    context={"layer": "construction", "handle": "bridge"},
+                )
 
         self._identity_map: weakref.WeakValueDictionary[tuple[type[Any], Any], Any] = (
             weakref.WeakValueDictionary()
@@ -1225,10 +1317,11 @@ class _SessionBase:
         tx_result: Any,
         statement: str,
         query: Query | CompiledQuery | None,
+        parameters: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         """Wraps a raw transaction execution result into an ExecutionResult."""
         if tx.backend == "native":
-            return self._native_execution_result(tx_result, statement, query)
+            return self._native_execution_result(tx_result, statement, query, parameters=parameters)
         summary = getattr(tx_result, "summary", None)
         _log_query_notifications(summary)
         return ExecutionResult(
@@ -1237,6 +1330,7 @@ class _SessionBase:
             query=query,
             dialect=self._dialect,
             summary=summary,
+            parameters=parameters,
         )
 
     @property
@@ -1252,6 +1346,32 @@ class _SessionBase:
         if graph_name is None:
             return False
         return dialect not in ("sql_pgq", "duckpgq", "iso_gql")
+
+    def _create_native_client(
+        self,
+        uri: str,
+        pool_size: int,
+        graph_name: str | None,
+        acquire_timeout: float | None,
+    ) -> Any:
+        """Builds a native client, enabling wire-level read-only mode when the session asks for it."""
+        from voyager_ogm._voyager_rs import NativeClient
+
+        age = self._wants_apache_age(graph_name)
+        if self._read_only:
+            return NativeClient.connect_read_only(
+                uri,
+                max_size=pool_size,
+                age=age,
+                acquire_timeout=acquire_timeout,
+            )
+        return NativeClient(
+            uri,
+            min_idle=1,
+            max_size=pool_size,
+            age=age,
+            acquire_timeout=acquire_timeout,
+        )
 
     def _require_bridge(self, feature: str) -> Any:
         """Returns the driver bridge or explains why a native-only session has none.
@@ -1273,6 +1393,8 @@ class _SessionBase:
         result: Any,
         statement: str,
         query: Query | CompiledQuery | None,
+        *,
+        parameters: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         """Builds an ExecutionResult from a native result, decoding AGE values."""
         stream = getattr(result, "stream", None)
@@ -1296,6 +1418,7 @@ class _SessionBase:
                 columns=columns,
                 column_hints=age_hints,
                 last_bookmark=last_bookmark,
+                parameters=parameters,
             )
         return ExecutionResult(
             records=None,
@@ -1306,6 +1429,7 @@ class _SessionBase:
             summary=summary,
             columns=columns,
             last_bookmark=last_bookmark,
+            parameters=parameters,
         )
 
     @property
@@ -1463,12 +1587,17 @@ class _SessionBase:
         fallback: str | None = None,
         graph_name: str | None = None,
         wrap_errors: bool = True,
+        read_only: bool = False,
     ) -> Any:
         """Creates a bridge and raises any wrapped constructor error outside ``except``."""
         wrapped_err: VoyagerError | None = None
         try:
             return create_bridge(
-                bridge, is_async=is_async, fallback=fallback, graph_name=graph_name
+                bridge,
+                is_async=is_async,
+                fallback=fallback,
+                graph_name=graph_name,
+                read_only=read_only,
             )
         except Exception as bridge_exc:
             if not wrap_errors:
@@ -1486,6 +1615,15 @@ class _SessionBase:
             "DuckDbBridgeTransaction",
             "AsyncDuckDbBridgeTransaction",
         ):
+            classified = _classify_fallback_bridge_error(exc)
+            if classified == "READ_ONLY_VIOLATION":
+                return wrap_driver_error(
+                    exc,
+                    code="READ_ONLY_VIOLATION",
+                    engine="duckdb",
+                    backend="bridge",
+                    redact_dsn=True,
+                )
             raw_msg, _ = _safe_exc_str(exc)
             if _DUCKDB_MULTISTATEMENT_PARAMS_MARKER in raw_msg.lower():
                 return wrap_driver_error(
@@ -1511,6 +1649,15 @@ class _SessionBase:
             ),
         ):
             return None
+        classified = _classify_fallback_bridge_error(exc)
+        if classified == "READ_ONLY_VIOLATION":
+            return wrap_driver_error(
+                exc,
+                code="READ_ONLY_VIOLATION",
+                engine=self._fallback_engine_name(bridge),
+                backend="bridge",
+                redact_dsn=True,
+            )
         native_failed = (
             self._circuit_router.state != "closed" or self._circuit_router.consecutive_failures > 0
         )
@@ -1635,6 +1782,7 @@ class _SessionBase:
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: Any = None,
+        read_only: bool | None = None,
     ) -> dict[str, Any]:
         """Builds native client keyword arguments, omitting unsupported ones on mock stubs."""
         kwargs: dict[str, Any] = {}
@@ -1646,6 +1794,8 @@ class _SessionBase:
             kwargs["tx_metadata"] = dict(tx_metadata)
         if bookmarks is not None:
             kwargs["bookmarks"] = list(bookmarks)
+        if read_only is True:
+            kwargs["read_only"] = True
         if cancel is not None:
             is_rs = _RsNativeClient is not None and isinstance(self._native_client, _RsNativeClient)
             if is_rs:
@@ -1865,6 +2015,253 @@ class _SessionBase:
     def dialect(self) -> str:
         """Active dialect for this session."""
         return self._dialect
+
+    @property
+    def read_only(self) -> bool:
+        """Whether this session enforces read-only governance."""
+        return self._read_only
+
+    @property
+    def protected(self) -> bool:
+        """Whether destructive operations are blocked unless ``allow_destructive=True``."""
+        return self._protected
+
+    @property
+    def allow_destructive(self) -> bool:
+        """Whether destructive operations are explicitly permitted on a protected session."""
+        return self._allow_destructive
+
+    def add_hook(
+        self,
+        before_execute: Callable[[str, dict[str, Any]], Any] | None = None,
+        after_execute: Callable[[str, ExecutionResult, float], Any] | None = None,
+    ) -> HookHandle:
+        """Registers execution lifecycle hooks and returns a removable handle.
+
+        Args:
+            before_execute: Callable ``(statement, params) -> Any`` invoked before execution.
+                Raising inside this callback blocks query execution and propagates unchanged.
+            after_execute: Callable ``(statement, result, duration_ms) -> Any`` invoked after
+                execution (including ``dry_run=True``).
+
+        Returns:
+            A :class:`HookHandle` whose ``.remove()`` method unregisters these hooks.
+        """
+        if before_execute is None and after_execute is None:
+            raise VoyagerInputValueError(
+                "add_hook requires at least one of before_execute or after_execute",
+                code="INVALID_INPUT",
+            )
+        for name, cb in (("before_execute", before_execute), ("after_execute", after_execute)):
+            if cb is None:
+                continue
+            if not callable(cb):
+                raise TypeError(f"{name} must be callable or None, got {type(cb).__name__}")
+            if not self._is_async and inspect.iscoroutinefunction(cb):
+                raise TypeError(
+                    f"Synchronous Session.{name} hook cannot be a coroutine function; use AsyncSession"
+                )
+        entry = _HookEntry(before_execute=before_execute, after_execute=after_execute)
+        self._hooks.append(entry)
+        return HookHandle(self._hooks, entry)
+
+    def remove_hook(self, handle: HookHandle) -> bool:
+        """Unregisters a previously added hook handle."""
+        if not isinstance(handle, HookHandle):
+            raise TypeError(f"Expected HookHandle, got {type(handle).__name__}")
+        return handle.remove()
+
+    def _run_before_hooks_sync(self, statement: str, params: dict[str, Any]) -> None:
+        if not self._hooks:
+            return
+        params_copy = dict(params)
+        for entry in list(self._hooks):
+            if entry.before_execute is not None:
+                entry.before_execute(statement, params_copy)
+
+    def _run_after_hooks_sync(
+        self, statement: str, result: ExecutionResult, duration_ms: float
+    ) -> None:
+        if not self._hooks:
+            return
+        for entry in list(self._hooks):
+            if entry.after_execute is not None:
+                entry.after_execute(statement, result, duration_ms)
+
+    async def _run_before_hooks_async(self, statement: str, params: dict[str, Any]) -> None:
+        if not self._hooks:
+            return
+        params_copy = dict(params)
+        for entry in list(self._hooks):
+            if entry.before_execute is not None:
+                maybe_awaitable = entry.before_execute(statement, params_copy)
+                if inspect.isawaitable(maybe_awaitable):
+                    await maybe_awaitable
+
+    async def _run_after_hooks_async(
+        self, statement: str, result: ExecutionResult, duration_ms: float
+    ) -> None:
+        if not self._hooks:
+            return
+        for entry in list(self._hooks):
+            if entry.after_execute is not None:
+                maybe_awaitable = entry.after_execute(statement, result, duration_ms)
+                if inspect.isawaitable(maybe_awaitable):
+                    await maybe_awaitable
+
+    def _check_read_only_write(self, operation: str) -> None:
+        if self._read_only:
+            raise ReadOnlyViolation(
+                f"Cannot execute {operation} on a read-only session",
+                code="READ_ONLY_VIOLATION",
+                context={"operation": operation, "layer": "client"},
+            )
+
+    def _check_destructive_operation(self, operation: str) -> None:
+        self._check_read_only_write(operation)
+        if self._protected and not self._allow_destructive:
+            raise VoyagerError(
+                f"Destructive operation ({operation}) is blocked on a protected session; pass allow_destructive=True to permit it",
+                code="DESTRUCTIVE_OPERATION_BLOCKED",
+                context={"operation": operation, "layer": "client"},
+            )
+
+    def _check_query_governance(
+        self,
+        query_or_statement: Query | CompiledQuery | str,
+        *,
+        read_only: bool | None = None,
+    ) -> None:
+        effective_read_only = self._read_only or read_only is True
+        protected_block = self._protected and not self._allow_destructive
+        if not effective_read_only and not protected_block:
+            return
+        if isinstance(query_or_statement, Query):
+            has_mut: bool | None = query_or_statement.has_mutations()
+            has_dest: bool | None = query_or_statement.has_destructive_mutations()
+            mut_clause = query_or_statement._first_mutation_clause() or "mutation"
+            dest_clause = query_or_statement._first_destructive_clause() or "destructive clause"
+        elif isinstance(query_or_statement, CompiledQuery):
+            # ``None`` means the mutation metadata is unknown (hand-built or
+            # deserialized without an AST). Unknown is treated like a raw
+            # statement: only wire-level enforcement applies.
+            has_mut = query_or_statement.contains_mutation
+            has_dest = query_or_statement.contains_destructive_mutation
+            mut_clause = query_or_statement.mutation_clause or "mutation"
+            dest_clause = query_or_statement.destructive_clause or "destructive clause"
+        else:
+            # Raw SQL/Cypher strings are not keyword-scanned client-side;
+            # wire-level read-only enforcement handles raw write rejections.
+            return
+
+        if effective_read_only and has_mut:
+            raise ReadOnlyViolation(
+                f"Cannot execute mutating query ({mut_clause}) on a read-only session",
+                code="READ_ONLY_VIOLATION",
+                context={"clause": mut_clause, "layer": "client"},
+            )
+        if protected_block and has_dest:
+            raise VoyagerError(
+                f"Destructive clause ({dest_clause}) is blocked on a protected session; pass allow_destructive=True to permit it",
+                code="DESTRUCTIVE_OPERATION_BLOCKED",
+                context={"clause": dest_clause, "layer": "client"},
+            )
+
+    def _input_validated(self, query_or_statement: Query | CompiledQuery | str) -> bool:
+        """Whether governance parsed this input for a dry run."""
+        if isinstance(query_or_statement, Query):
+            return True
+        if isinstance(query_or_statement, CompiledQuery):
+            return query_or_statement.contains_mutation is not None
+        return False
+
+    def _finish_columnar_hooks_sync(
+        self,
+        stmt: str,
+        params: dict[str, Any],
+        result: Any,
+        start_time: float,
+    ) -> Any:
+        """Fires after-execute hooks for a Polars/Arrow result and returns it."""
+        raw_columns = (
+            getattr(result, "column_names", None) or getattr(result, "columns", None) or ()
+        )
+        columns = tuple(str(column) for column in raw_columns)
+        rows = getattr(result, "height", None)
+        if rows is None:
+            rows = getattr(result, "num_rows", 0)
+        hook_result = ExecutionResult(
+            None,
+            statement=stmt,
+            dialect=self._dialect,
+            columns=columns,
+            parameters=params,
+            row_count=int(rows or 0),
+        )
+        self._run_after_hooks_sync(stmt, hook_result, (time.perf_counter() - start_time) * 1000.0)
+        return result
+
+    async def _finish_columnar_hooks_async(
+        self,
+        stmt: str,
+        params: dict[str, Any],
+        result: Any,
+        start_time: float,
+    ) -> Any:
+        """Fires async after-execute hooks for a Polars/Arrow result and returns it."""
+        raw_columns = (
+            getattr(result, "column_names", None) or getattr(result, "columns", None) or ()
+        )
+        columns = tuple(str(column) for column in raw_columns)
+        rows = getattr(result, "height", None)
+        if rows is None:
+            rows = getattr(result, "num_rows", 0)
+        hook_result = ExecutionResult(
+            None,
+            statement=stmt,
+            dialect=self._dialect,
+            columns=columns,
+            parameters=params,
+            row_count=int(rows or 0),
+        )
+        await self._run_after_hooks_async(
+            stmt, hook_result, (time.perf_counter() - start_time) * 1000.0
+        )
+        return result
+
+    def _hook_result_for_batch(
+        self, statement: str, parameters: dict[str, Any], rows: int
+    ) -> ExecutionResult:
+        """Builds the after-hook result for one bulk batch."""
+        return ExecutionResult(
+            None,
+            statement=statement,
+            dialect=self._dialect,
+            parameters=parameters,
+            row_count=rows,
+        )
+
+    @staticmethod
+    def _bulk_batch_rows(batch_item: Any) -> int:
+        """Returns the number of records carried by one bulk batch."""
+        data = batch_item.parameters.get("batch") or batch_item.parameters.get("targets")
+        if isinstance(data, (list, tuple)):
+            return len(data)
+        return 1
+
+    def _check_bulk_governance(self, plan: Any) -> None:
+        """Applies read-only and protected guardrails to a bulk plan."""
+        self._check_read_only_write("bulk execution")
+        statement = getattr(plan, "statement", "") or ""
+        first = statement.strip().split(None, 2)
+        leading = " ".join(part.upper() for part in first[:2])
+        destructive = (
+            (first[:1] and first[0].upper() in {"DELETE", "DROP", "REMOVE"})
+            or leading.startswith("DETACH DELETE")
+            or " DROP " in statement.upper()
+        )
+        if destructive:
+            self._check_destructive_operation("bulk execution")
 
     @property
     def bridge(self) -> Any:
@@ -2169,17 +2566,41 @@ class _SessionBase:
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
+        *,
+        enforce_governance: bool = True,
+        read_only: bool | None = None,
     ) -> tuple[str, dict[str, Any], Query | CompiledQuery | None]:
+        stmt, params, q_obj, _ = self._prepare_execution(
+            query_or_statement,
+            parameters,
+            enforce_governance=enforce_governance,
+            read_only=read_only,
+        )
+        return stmt, params, q_obj
+
+    def _prepare_execution(
+        self,
+        query_or_statement: Query | CompiledQuery | str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        enforce_governance: bool = True,
+        read_only: bool | None = None,
+    ) -> tuple[str, dict[str, Any], Query | CompiledQuery | None, tuple[str, ...] | None]:
+        if enforce_governance:
+            self._check_query_governance(query_or_statement, read_only=read_only)
         if type(query_or_statement) is str and not parameters:
-            return query_or_statement, {}, None
+            return query_or_statement, {}, None, None
         stmt = ""
         params = parameters or {}
         q_obj: Query | CompiledQuery | None = None
+        compiled_cols: tuple[str, ...] | None = None
 
         if isinstance(query_or_statement, CompiledQuery):
             stmt = query_or_statement.statement
             params = self._merge_parameters(query_or_statement.parameters, parameters)
             q_obj = query_or_statement
+            if query_or_statement.columns:
+                compiled_cols = tuple(c.alias or c.name for c in query_or_statement.columns)
         elif isinstance(query_or_statement, Query):
             opt = (
                 query_or_statement._optimize
@@ -2207,13 +2628,37 @@ class _SessionBase:
             stmt = compiled.statement
             params = self._merge_parameters(compiled.parameters, parameters)
             q_obj = query_or_statement
+            if compiled.columns:
+                compiled_cols = tuple(c.alias or c.name for c in compiled.columns)
         else:
             stmt = str(query_or_statement)
 
         validate_pagination_parameters(stmt, params)
         if params:
             params = {k: serialize_param_value(v) for k, v in params.items()}
-        return stmt, params, q_obj
+        return stmt, params, q_obj, compiled_cols
+
+    @staticmethod
+    def _simulate_bulk_plan(plan: BulkIngestionPlan) -> BulkExecutionResult:
+        """Compiles and validates all batches in ``plan`` without network I/O."""
+        start_time = time.perf_counter()
+        total_batches = 0
+        total_records = 0
+        statement = plan.statement
+        for batch_item in plan:
+            total_batches += 1
+            validate_pagination_parameters(batch_item.statement, batch_item.parameters)
+            if batch_item.parameters:
+                for val in batch_item.parameters.values():
+                    serialize_param_value(val)
+            total_records += batch_item.record_count
+        return BulkExecutionResult(
+            total_batches=total_batches,
+            total_records=total_records,
+            duration_seconds=time.perf_counter() - start_time,
+            statement=statement,
+            simulated=True,
+        )
 
     def _bulk_dialect(self, dialect: str | None) -> str:
         """Returns the dialect bulk plans are compiled for.
@@ -2449,6 +2894,9 @@ class Session(_SessionBase):
         timeout: float | None = None,
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
+        read_only: bool = False,
+        protected: bool = False,
+        allow_destructive: bool = False,
     ) -> None:
         """Initializes a new Voyager Session.
 
@@ -2487,6 +2935,18 @@ class Session(_SessionBase):
             timeout: Optional default per-call timeout in seconds.
             tx_metadata: Optional default transaction metadata mapping.
             bookmarks: Optional default causal consistency bookmarks.
+            read_only: Reject mutating queries client-side and enforce read-only access at
+                the wire level (Bolt ``mode: "r"``, PostgreSQL read-only transactions,
+                FalkorDB ``GRAPH.RO_QUERY``). ``read_only`` is a guardrail, not a security
+                boundary: database-role permissions are the security boundary. Raw statement
+                strings are not keyword-scanned client-side; a backend that cannot enforce
+                read-only raises ``READ_ONLY_UNSUPPORTED`` at construction instead of running
+                writes.
+            protected: Block destructive clauses (``DELETE``, ``DETACH DELETE``, ``REMOVE``,
+                known destructive procedures, and schema drops) unless
+                ``allow_destructive=True`` is also set. Raw statement strings are not
+                keyword-scanned, so use the guarded helpers for portable protection.
+            allow_destructive: Explicitly permit destructive operations on a protected session.
         """
         super().__init__(
             bridge=bridge,
@@ -2507,6 +2967,9 @@ class Session(_SessionBase):
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            read_only=read_only,
+            protected=protected,
+            allow_destructive=allow_destructive,
         )
 
     @classmethod
@@ -2522,6 +2985,9 @@ class Session(_SessionBase):
         optimization_level: str | None = None,
         graph_name: str | None = None,
         database: str | None = None,
+        read_only: bool | None = None,
+        protected: bool | None = None,
+        allow_destructive: bool | None = None,
     ) -> dict[str, Any]:
         """Resolves opt-in project config / profile settings into Session constructor kwargs."""
         from voyager_ogm._voyager_rs import resolve_project_connection_json
@@ -2538,17 +3004,6 @@ class Session(_SessionBase):
             )
         effective = resolved["effective"]
         defaults = resolved["defaults"]
-        if effective.get("read_only") or effective.get("protected"):
-            flags = [f for f in ("read_only", "protected") if effective.get(f)]
-            emit_warning(
-                "PROFILE_GUARDRAIL_NOT_ENFORCED",
-                f"Profile guardrail flag(s) {flags} are currently migration-only; Session-level read-only enforcement arrives with #127",
-                category=VoyagerDriverWarning,
-                area="driver",
-                cause="Session execution guardrails for read_only/protected profiles are not yet enforced by Session/AsyncSession",
-                fix="Rely on database-user permissions for runtime query restriction until #127 lands",
-                stacklevel=None,
-            )
         return {
             "bridge": uri,
             "dialect": dialect if dialect is not None else effective.get("dialect"),
@@ -2565,6 +3020,17 @@ class Session(_SessionBase):
             ),
             "graph_name": graph_name if graph_name is not None else effective.get("graph_name"),
             "database": database if database is not None else effective.get("database"),
+            "read_only": (
+                read_only if read_only is not None else bool(effective.get("read_only", False))
+            ),
+            "protected": (
+                protected if protected is not None else bool(effective.get("protected", False))
+            ),
+            "allow_destructive": (
+                allow_destructive
+                if allow_destructive is not None
+                else bool(effective.get("allow_destructive", False))
+            ),
         }
 
     @classmethod
@@ -2590,6 +3056,9 @@ class Session(_SessionBase):
         timeout: float | None = None,
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
+        read_only: bool | None = None,
+        protected: bool | None = None,
+        allow_destructive: bool | None = None,
     ) -> Self:
         """Creates a ``Session`` from a named profile in ``voyager.toml`` / ``pyproject.toml``."""
         resolved = cls._resolve_profile_kwargs(
@@ -2602,6 +3071,9 @@ class Session(_SessionBase):
             optimization_level=optimization_level,
             graph_name=graph_name,
             database=database,
+            read_only=read_only,
+            protected=protected,
+            allow_destructive=allow_destructive,
         )
         return cls(
             resolved["bridge"],
@@ -2621,6 +3093,9 @@ class Session(_SessionBase):
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            read_only=resolved["read_only"],
+            protected=resolved["protected"],
+            allow_destructive=resolved["allow_destructive"],
         )
 
     @property
@@ -2684,10 +3159,28 @@ class Session(_SessionBase):
         timeout: float | None = None,
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: tuple[str, ...] | None = None,
+        dry_run: bool = False,
     ) -> ExecutionResult:
         """Executes a query directly on the given synchronous transaction."""
-        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
-        return self._format_tx_result(
+        stmt, params, q_obj, compiled_cols = self._prepare_execution(
+            query_or_statement, parameters, enforce_governance=True
+        )
+        start_time = time.perf_counter()
+        self._run_before_hooks_sync(stmt, params)
+        if dry_run:
+            result = ExecutionResult(
+                [],
+                statement=stmt,
+                query=q_obj,
+                dialect=self._dialect,
+                columns=compiled_cols,
+                parameters=params,
+                dry_run=True,
+                validated=self._input_validated(query_or_statement),
+            )
+            self._run_after_hooks_sync(stmt, result, (time.perf_counter() - start_time) * 1000.0)
+            return result
+        result = self._format_tx_result(
             tx,
             tx._execute_sync(
                 stmt,
@@ -2699,7 +3192,10 @@ class Session(_SessionBase):
             ),
             stmt,
             q_obj,
+            parameters=params,
         )
+        self._run_after_hooks_sync(stmt, result, (time.perf_counter() - start_time) * 1000.0)
+        return result
 
     def _execute_to_polars_on_transaction_sync(
         self,
@@ -2754,6 +3250,8 @@ class Session(_SessionBase):
         timeout: float | None = None,
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
+        dry_run: bool = False,
+        read_only: bool | None = None,
     ) -> ExecutionResult:
         """Executes a Query object, CompiledQuery, or raw statement through the bridge.
 
@@ -2764,22 +3262,57 @@ class Session(_SessionBase):
             timeout: Optional execution timeout in seconds for this call.
             tx_metadata: Optional metadata dictionary for this call.
             bookmarks: Optional causal bookmarks waited upon by this call.
+            dry_run: Compile and validate parameters without performing network I/O.
+            read_only: Optional per-call read-only override on the native backend. It can
+                only make this call stricter; ``False`` does not weaken a read-only session.
 
         Returns:
             ExecutionResult containing rows, SQLAlchemy mappings/scalars access, and graph entity extraction.
         """
-        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj, compiled_cols = self._prepare_execution(
+            query_or_statement, parameters, enforce_governance=True, read_only=read_only
+        )
+        per_call_read_only = read_only is True and not self._read_only
+        if per_call_read_only and self._native_client is None:
+            raise VoyagerError(
+                "per-call read_only=True requires the native backend with an open client",
+                code="READ_ONLY_UNSUPPORTED",
+                context={"layer": "execution"},
+            )
 
         active = self._active_transaction
         if active is not None:
+            if per_call_read_only:
+                raise ReadOnlyViolation(
+                    "per-call read_only=True cannot be enforced inside an existing transaction",
+                    code="READ_ONLY_VIOLATION",
+                    context={"layer": "execution"},
+                )
             db, to, meta, bms = validate_call_options(
                 database=database,
                 timeout=timeout,
                 tx_metadata=tx_metadata,
                 bookmarks=bookmarks,
             )
+            start_time = time.perf_counter()
+            self._run_before_hooks_sync(stmt, params)
+            if dry_run:
+                result = ExecutionResult(
+                    [],
+                    statement=stmt,
+                    query=q_obj,
+                    dialect=self._dialect,
+                    columns=compiled_cols,
+                    parameters=params,
+                    dry_run=True,
+                    validated=self._input_validated(query_or_statement),
+                )
+                self._run_after_hooks_sync(
+                    stmt, result, (time.perf_counter() - start_time) * 1000.0
+                )
+                return result
             eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
-            return self._format_tx_result(
+            result = self._format_tx_result(
                 active,
                 active._execute_sync(
                     stmt,
@@ -2791,7 +3324,10 @@ class Session(_SessionBase):
                 ),
                 stmt,
                 q_obj,
+                parameters=params,
             )
+            self._run_after_hooks_sync(stmt, result, (time.perf_counter() - start_time) * 1000.0)
+            return result
 
         db, to, meta, bms = self._resolve_call_options(
             database=database,
@@ -2799,6 +3335,22 @@ class Session(_SessionBase):
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
+
+        start_time = time.perf_counter()
+        self._run_before_hooks_sync(stmt, params)
+        if dry_run:
+            result = ExecutionResult(
+                [],
+                statement=stmt,
+                query=q_obj,
+                dialect=self._dialect,
+                columns=compiled_cols,
+                parameters=params,
+                dry_run=True,
+                validated=self._input_validated(query_or_statement),
+            )
+            self._run_after_hooks_sync(stmt, result, (time.perf_counter() - start_time) * 1000.0)
+            return result
 
         should_try_native = (
             self._native_client is not None
@@ -2819,7 +3371,7 @@ class Session(_SessionBase):
                     and isinstance(self._native_client, _RsNativeClient)
                 ):
                     native_res = self._native_client.execute_sync(
-                        stmt, params, cancel=cancel_handle
+                        stmt, params, cancel=cancel_handle, read_only=read_only
                     )
                 else:
                     opt_kwargs = self._native_option_kwargs(
@@ -2829,6 +3381,7 @@ class Session(_SessionBase):
                         tx_metadata=meta,
                         bookmarks=bms,
                         cancel=cancel_handle,
+                        read_only=read_only,
                     )
                     native_res = (
                         self._native_client.execute_sync(stmt, params, **opt_kwargs)
@@ -2836,18 +3389,29 @@ class Session(_SessionBase):
                         else self._native_client.execute_sync(stmt, params)
                     )
                 self._record_native_success()
-                return self._native_execution_result(native_res, stmt, q_obj)
+                result = self._native_execution_result(native_res, stmt, q_obj, parameters=params)
             except Exception as e:
                 deferred_err, should_reraise = self._handle_native_exception(
                     e, explicit_timeout=(to is not None)
                 )
                 if should_reraise:
                     raise
+            else:
+                self._run_after_hooks_sync(
+                    stmt, result, (time.perf_counter() - start_time) * 1000.0
+                )
+                return result
             finally:
                 self._release_native_cancel(cancel_handle)
             if deferred_err is not None:
                 raise deferred_err from deferred_err.__cause__
 
+        if per_call_read_only:
+            raise VoyagerError(
+                "per-call read_only=True cannot be enforced on the bridge backend; use the native backend",
+                code="READ_ONLY_UNSUPPORTED",
+                context={"layer": "execution"},
+            )
         bridge = self._require_bridge("Session.execute() fallback")
         self._ensure_bridge_not_in_tx()
         raw_records = self._call_wrapped_fallback(
@@ -2865,16 +3429,43 @@ class Session(_SessionBase):
         )
         summary = getattr(raw_records, "summary", None)
         _log_query_notifications(summary)
-        return ExecutionResult(
+        result = ExecutionResult(
             records=raw_records,
             statement=stmt,
             query=q_obj,
             dialect=self._dialect,
             summary=summary,
             last_bookmark=getattr(raw_records, "last_bookmark", None),
+            parameters=params,
         )
+        self._run_after_hooks_sync(stmt, result, (time.perf_counter() - start_time) * 1000.0)
+        return result
 
     def execute_to_polars(
+        self,
+        query_or_statement: Query | CompiledQuery | str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> pl.DataFrame:
+        """Executes a query and streams results directly into a Polars DataFrame."""
+        stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        start_time = time.perf_counter()
+        self._run_before_hooks_sync(stmt, params)
+        result = self._execute_to_polars_impl(
+            query_or_statement,
+            parameters,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        return self._finish_columnar_hooks_sync(stmt, params, result, start_time)
+
+    def _execute_to_polars_impl(
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
@@ -2996,6 +3587,30 @@ class Session(_SessionBase):
         )
 
     def execute_to_arrow(
+        self,
+        query_or_statement: Query | CompiledQuery | str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> pa.Table:
+        """Executes a query and exports results directly into an Apache Arrow Table."""
+        stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        start_time = time.perf_counter()
+        self._run_before_hooks_sync(stmt, params)
+        result = self._execute_to_arrow_impl(
+            query_or_statement,
+            parameters,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        return self._finish_columnar_hooks_sync(stmt, params, result, start_time)
+
+    def _execute_to_arrow_impl(
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
@@ -3176,6 +3791,20 @@ class Session(_SessionBase):
             raise ValueError("fetch_size must be at least 1")
         _validate_stream_format(as_format)
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        start_time = time.perf_counter()
+        self._run_before_hooks_sync(stmt, params)
+
+        def _on_stream_finish(rows: int) -> None:
+            hook_result = ExecutionResult(
+                None,
+                statement=stmt,
+                dialect=self._dialect,
+                parameters=params,
+                row_count=int(rows),
+            )
+            self._run_after_hooks_sync(
+                stmt, hook_result, (time.perf_counter() - start_time) * 1000.0
+            )
 
         active = self._active_transaction
         if active is not None:
@@ -3186,7 +3815,7 @@ class Session(_SessionBase):
                 bookmarks=bookmarks,
             )
             eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
-            return active._stream_prepared(
+            active_stream = active._stream_prepared(
                 stmt,
                 params,
                 fetch_size=fetch_size,
@@ -3196,6 +3825,9 @@ class Session(_SessionBase):
                 tx_metadata=meta,
                 bookmarks=bms,
             )
+            if hasattr(active_stream, "_on_finish"):
+                active_stream._on_finish = _on_stream_finish
+            return active_stream
 
         db, to, meta, bms = self._resolve_call_options(
             database=database,
@@ -3253,6 +3885,7 @@ class Session(_SessionBase):
                     as_format=as_format,
                     on_release=self._end_stream,
                     on_error=(_on_sync_stream_error if self._requested_backend == "auto" else None),
+                    on_finish=_on_stream_finish,
                 )
                 self._begin_stream()
                 return self._track_stream(stream)
@@ -3280,6 +3913,7 @@ class Session(_SessionBase):
             dialect=self._dialect,
             as_format=as_format,
             on_release=self._end_stream,
+            on_finish=_on_stream_finish,
         )
         self._begin_stream()
         return self._track_stream(stream)
@@ -3361,18 +3995,34 @@ class Session(_SessionBase):
                     return res
         return ServerInfo()
 
-    def run_bulk(self, plan: BulkIngestionPlan) -> BulkExecutionResult:
+    def run_bulk(self, plan: BulkIngestionPlan, *, dry_run: bool = False) -> BulkExecutionResult:
         """Dispatches and executes a BulkIngestionPlan across the database bridge.
 
         Args:
             plan: Prepared bulk ingestion plan generated by bulk_create/bulk_upsert.
+            dry_run: Compile and validate all batches without sending network requests.
 
         Returns:
             Execution metrics summary including total batches, records, and elapsed time.
         """
+        self._check_bulk_governance(plan)
+        if dry_run:
+            return self._simulate_bulk_plan(plan)
+
         active = self._active_transaction
         if active is not None:
-            return active._execute_bulk_sync(plan)
+            for batch_item in plan:
+                self._run_before_hooks_sync(batch_item.statement, dict(batch_item.parameters))
+            start_time = time.perf_counter()
+            result = active._execute_bulk_sync(plan)
+            for batch_item in plan:
+                rows = self._bulk_batch_rows(batch_item)
+                self._run_after_hooks_sync(
+                    batch_item.statement,
+                    self._hook_result_for_batch(batch_item.statement, batch_item.parameters, rows),
+                    (time.perf_counter() - start_time) * 1000.0,
+                )
+            return result
 
         should_try_native = (
             self._native_client is not None
@@ -3389,14 +4039,18 @@ class Session(_SessionBase):
                 statement = plan.statement
                 for batch_item in plan:
                     total_batches += 1
-                    batch_data = batch_item.parameters.get("batch") or batch_item.parameters.get(
-                        "targets"
-                    )
-                    if isinstance(batch_data, (list, tuple)):
-                        total_records += len(batch_data)
-                    else:
-                        total_records += 1
+                    batch_rows = self._bulk_batch_rows(batch_item)
+                    total_records += batch_rows
+                    batch_start = time.perf_counter()
+                    self._run_before_hooks_sync(batch_item.statement, dict(batch_item.parameters))
                     self._native_client.execute_sync(batch_item.statement, batch_item.parameters)
+                    self._run_after_hooks_sync(
+                        batch_item.statement,
+                        self._hook_result_for_batch(
+                            batch_item.statement, batch_item.parameters, batch_rows
+                        ),
+                        (time.perf_counter() - batch_start) * 1000.0,
+                    )
                 self._record_native_success()
                 return BulkExecutionResult(
                     total_batches=total_batches,
@@ -3415,7 +4069,18 @@ class Session(_SessionBase):
 
         bridge = self._require_bridge("Session.run_bulk() fallback")
         self._ensure_bridge_not_in_tx()
-        return self._call_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
+        for batch_item in plan:
+            self._run_before_hooks_sync(batch_item.statement, dict(batch_item.parameters))
+        start_time = time.perf_counter()
+        result = self._call_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
+        for batch_item in plan:
+            rows = self._bulk_batch_rows(batch_item)
+            self._run_after_hooks_sync(
+                batch_item.statement,
+                self._hook_result_for_batch(batch_item.statement, batch_item.parameters, rows),
+                (time.perf_counter() - start_time) * 1000.0,
+            )
+        return result
 
     def ingest_parquet(
         self,
@@ -3628,6 +4293,7 @@ class Session(_SessionBase):
             Relationship write results are reported through
             :attr:`last_relationship_results` instead of this list.
         """
+        self._check_read_only_write("session flush")
         batches = self._prepare_flush_batches(key_field=key_field)
         results: list[BulkExecutionResult] = []
         for _, nodes, plan in batches:
@@ -3685,6 +4351,7 @@ class Session(_SessionBase):
         Returns:
             List of executed index queries.
         """
+        self._check_read_only_write("index creation DDL")
         from voyager_ogm.schema import SchemaManager
 
         target_graph = graph_name if graph_name is not None else self._graph_name
@@ -3725,6 +4392,7 @@ class Session(_SessionBase):
         Raises:
             VoyagerError: If one or more constraints require Neo4j Enterprise Edition.
         """
+        self._check_read_only_write("constraint creation DDL")
         from voyager_ogm.schema import (
             SchemaManager,
             _is_enterprise_only_constraint_error,
@@ -3775,6 +4443,7 @@ class Session(_SessionBase):
         Returns:
             List of executed drop index queries.
         """
+        self._check_destructive_operation("DROP INDEX")
         from voyager_ogm.schema import SchemaManager
 
         target_graph = graph_name if graph_name is not None else self._graph_name
@@ -3805,6 +4474,7 @@ class Session(_SessionBase):
         Returns:
             List of executed drop constraint queries.
         """
+        self._check_destructive_operation("DROP CONSTRAINT")
         from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
         target_graph = graph_name if graph_name is not None else self._graph_name
@@ -3855,6 +4525,7 @@ class Session(_SessionBase):
         Raises:
             VoyagerError: If one or more constraints require Neo4j Enterprise Edition.
         """
+        self._check_read_only_write("schema DDL application")
         from voyager_ogm.schema import SchemaManager
 
         target_graph = graph_name if graph_name is not None else self._graph_name
@@ -3990,6 +4661,9 @@ class AsyncSession(_SessionBase):
         timeout: float | None = None,
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
+        read_only: bool = False,
+        protected: bool = False,
+        allow_destructive: bool = False,
     ) -> None:
         """Initializes a new asynchronous Voyager Session.
 
@@ -4026,6 +4700,18 @@ class AsyncSession(_SessionBase):
             timeout: Optional default per-call timeout in seconds.
             tx_metadata: Optional default transaction metadata mapping.
             bookmarks: Optional default causal consistency bookmarks.
+            read_only: Reject mutating queries client-side and enforce read-only access at
+                the wire level (Bolt ``mode: "r"``, PostgreSQL read-only transactions,
+                FalkorDB ``GRAPH.RO_QUERY``). ``read_only`` is a guardrail, not a security
+                boundary: database-role permissions are the security boundary. Raw statement
+                strings are not keyword-scanned client-side; a backend that cannot enforce
+                read-only raises ``READ_ONLY_UNSUPPORTED`` at construction instead of running
+                writes.
+            protected: Block destructive clauses (``DELETE``, ``DETACH DELETE``, ``REMOVE``,
+                known destructive procedures, and schema drops) unless
+                ``allow_destructive=True`` is also set. Raw statement strings are not
+                keyword-scanned, so use the guarded helpers for portable protection.
+            allow_destructive: Explicitly permit destructive operations on a protected session.
         """
         super().__init__(
             bridge=bridge,
@@ -4046,6 +4732,9 @@ class AsyncSession(_SessionBase):
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            read_only=read_only,
+            protected=protected,
+            allow_destructive=allow_destructive,
         )
 
     @classmethod
@@ -4071,6 +4760,9 @@ class AsyncSession(_SessionBase):
         timeout: float | None = None,
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
+        read_only: bool | None = None,
+        protected: bool | None = None,
+        allow_destructive: bool | None = None,
     ) -> Self:
         """Creates an ``AsyncSession`` from a named profile in ``voyager.toml`` / ``pyproject.toml``."""
         resolved = Session._resolve_profile_kwargs(
@@ -4083,6 +4775,9 @@ class AsyncSession(_SessionBase):
             optimization_level=optimization_level,
             graph_name=graph_name,
             database=database,
+            read_only=read_only,
+            protected=protected,
+            allow_destructive=allow_destructive,
         )
         return cls(
             resolved["bridge"],
@@ -4102,6 +4797,9 @@ class AsyncSession(_SessionBase):
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            read_only=resolved["read_only"],
+            protected=resolved["protected"],
+            allow_destructive=resolved["allow_destructive"],
         )
 
     @property
@@ -4163,9 +4861,29 @@ class AsyncSession(_SessionBase):
         timeout: float | None = None,
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: tuple[str, ...] | None = None,
+        dry_run: bool = False,
     ) -> ExecutionResult:
         """Executes a query directly on the given asynchronous transaction."""
-        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj, compiled_cols = self._prepare_execution(
+            query_or_statement, parameters, enforce_governance=True
+        )
+        start_time = time.perf_counter()
+        await self._run_before_hooks_async(stmt, params)
+        if dry_run:
+            result = ExecutionResult(
+                [],
+                statement=stmt,
+                query=q_obj,
+                dialect=self._dialect,
+                columns=compiled_cols,
+                parameters=params,
+                dry_run=True,
+                validated=self._input_validated(query_or_statement),
+            )
+            await self._run_after_hooks_async(
+                stmt, result, (time.perf_counter() - start_time) * 1000.0
+            )
+            return result
         tx_result = await tx._execute(
             stmt,
             params,
@@ -4174,7 +4892,9 @@ class AsyncSession(_SessionBase):
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
-        return self._format_tx_result(tx, tx_result, stmt, q_obj)
+        result = self._format_tx_result(tx, tx_result, stmt, q_obj, parameters=params)
+        await self._run_after_hooks_async(stmt, result, (time.perf_counter() - start_time) * 1000.0)
+        return result
 
     async def _execute_to_polars_on_transaction(
         self,
@@ -4229,6 +4949,8 @@ class AsyncSession(_SessionBase):
         timeout: float | None = None,
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
+        dry_run: bool = False,
+        read_only: bool | None = None,
     ) -> ExecutionResult:
         """Asynchronously executes a Query object, CompiledQuery, or raw statement string.
 
@@ -4239,20 +4961,55 @@ class AsyncSession(_SessionBase):
             timeout: Optional execution timeout in seconds for this call.
             tx_metadata: Optional metadata dictionary for this call.
             bookmarks: Optional causal bookmarks waited upon by this call.
+            dry_run: Compile and validate parameters without performing network I/O.
+            read_only: Optional per-call read-only override on the native backend. It can
+                only make this call stricter; ``False`` does not weaken a read-only session.
 
         Returns:
             ExecutionResult containing rows, SQLAlchemy mappings/scalars access, and graph entity extraction.
         """
-        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj, compiled_cols = self._prepare_execution(
+            query_or_statement, parameters, enforce_governance=True, read_only=read_only
+        )
+        per_call_read_only = read_only is True and not self._read_only
+        if per_call_read_only and self._native_client is None:
+            raise VoyagerError(
+                "per-call read_only=True requires the native backend with an open client",
+                code="READ_ONLY_UNSUPPORTED",
+                context={"layer": "execution"},
+            )
 
         active = self._active_transaction
         if active is not None:
+            if per_call_read_only:
+                raise ReadOnlyViolation(
+                    "per-call read_only=True cannot be enforced inside an existing transaction",
+                    code="READ_ONLY_VIOLATION",
+                    context={"layer": "execution"},
+                )
             db, to, meta, bms = validate_call_options(
                 database=database,
                 timeout=timeout,
                 tx_metadata=tx_metadata,
                 bookmarks=bookmarks,
             )
+            start_time = time.perf_counter()
+            await self._run_before_hooks_async(stmt, params)
+            if dry_run:
+                result = ExecutionResult(
+                    [],
+                    statement=stmt,
+                    query=q_obj,
+                    dialect=self._dialect,
+                    columns=compiled_cols,
+                    parameters=params,
+                    dry_run=True,
+                    validated=self._input_validated(query_or_statement),
+                )
+                await self._run_after_hooks_async(
+                    stmt, result, (time.perf_counter() - start_time) * 1000.0
+                )
+                return result
             eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
             tx_result = await active._execute(
                 stmt,
@@ -4262,7 +5019,11 @@ class AsyncSession(_SessionBase):
                 tx_metadata=meta,
                 bookmarks=bms,
             )
-            return self._format_tx_result(active, tx_result, stmt, q_obj)
+            result = self._format_tx_result(active, tx_result, stmt, q_obj, parameters=params)
+            await self._run_after_hooks_async(
+                stmt, result, (time.perf_counter() - start_time) * 1000.0
+            )
+            return result
 
         db, to, meta, bms = self._resolve_call_options(
             database=database,
@@ -4270,6 +5031,24 @@ class AsyncSession(_SessionBase):
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
+
+        start_time = time.perf_counter()
+        await self._run_before_hooks_async(stmt, params)
+        if dry_run:
+            result = ExecutionResult(
+                [],
+                statement=stmt,
+                query=q_obj,
+                dialect=self._dialect,
+                columns=compiled_cols,
+                parameters=params,
+                dry_run=True,
+                validated=self._input_validated(query_or_statement),
+            )
+            await self._run_after_hooks_async(
+                stmt, result, (time.perf_counter() - start_time) * 1000.0
+            )
+            return result
 
         should_try_native = (
             self._native_client is not None
@@ -4290,7 +5069,7 @@ class AsyncSession(_SessionBase):
                     and isinstance(self._native_client, _RsNativeClient)
                 ):
                     native_res = await self._native_client.execute(
-                        stmt, params, cancel=cancel_handle
+                        stmt, params, cancel=cancel_handle, read_only=read_only
                     )
                 else:
                     opt_kwargs = self._native_option_kwargs(
@@ -4300,6 +5079,7 @@ class AsyncSession(_SessionBase):
                         tx_metadata=meta,
                         bookmarks=bms,
                         cancel=cancel_handle,
+                        read_only=read_only,
                     )
                     native_res = await (
                         self._native_client.execute(stmt, params, **opt_kwargs)
@@ -4307,18 +5087,29 @@ class AsyncSession(_SessionBase):
                         else self._native_client.execute(stmt, params)
                     )
                 self._record_native_success()
-                return self._native_execution_result(native_res, stmt, q_obj)
+                result = self._native_execution_result(native_res, stmt, q_obj, parameters=params)
             except Exception as e:
                 deferred_err, should_reraise = self._handle_native_exception(
                     e, explicit_timeout=(to is not None)
                 )
                 if should_reraise:
                     raise
+            else:
+                await self._run_after_hooks_async(
+                    stmt, result, (time.perf_counter() - start_time) * 1000.0
+                )
+                return result
             finally:
                 self._release_native_cancel(cancel_handle)
             if deferred_err is not None:
                 raise deferred_err from deferred_err.__cause__
 
+        if per_call_read_only:
+            raise VoyagerError(
+                "per-call read_only=True cannot be enforced on the bridge backend; use the native backend",
+                code="READ_ONLY_UNSUPPORTED",
+                context={"layer": "execution"},
+            )
         bridge = self._require_bridge("AsyncSession.execute() fallback")
         self._ensure_bridge_not_in_tx()
         raw_records = await self._acall_wrapped_fallback(
@@ -4336,17 +5127,51 @@ class AsyncSession(_SessionBase):
         )
         summary = getattr(raw_records, "summary", None)
         _log_query_notifications(summary)
-        return ExecutionResult(
+        result = ExecutionResult(
             records=raw_records,
             statement=stmt,
             query=q_obj,
             dialect=self._dialect,
             summary=summary,
             last_bookmark=getattr(raw_records, "last_bookmark", None),
+            parameters=params,
         )
+        await self._run_after_hooks_async(stmt, result, (time.perf_counter() - start_time) * 1000.0)
+        return result
 
     @_mark_coroutine_function
     def execute_to_polars(
+        self,
+        query_or_statement: Query | CompiledQuery | str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> Coroutine[Any, Any, pl.DataFrame]:
+        """Asynchronously executes a query and streams results into a Polars DataFrame."""
+        caller = capture_caller_location()
+
+        async def _run() -> pl.DataFrame:
+            with with_caller_location(caller):
+                stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+                start_time = time.perf_counter()
+                await self._run_before_hooks_async(stmt, params)
+                result = await self._execute_to_polars_impl(
+                    query_or_statement,
+                    parameters,
+                    database=database,
+                    timeout=timeout,
+                    tx_metadata=tx_metadata,
+                    bookmarks=bookmarks,
+                )
+                return await self._finish_columnar_hooks_async(stmt, params, result, start_time)
+
+        return _run()
+
+    @_mark_coroutine_function
+    def _execute_to_polars_impl(
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
@@ -4474,6 +5299,30 @@ class AsyncSession(_SessionBase):
         return _run()
 
     async def execute_to_arrow(
+        self,
+        query_or_statement: Query | CompiledQuery | str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> pa.Table:
+        """Asynchronously executes a query and exports results into an Apache Arrow Table."""
+        stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        start_time = time.perf_counter()
+        await self._run_before_hooks_async(stmt, params)
+        result = await self._execute_to_arrow_impl(
+            query_or_statement,
+            parameters,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+        return await self._finish_columnar_hooks_async(stmt, params, result, start_time)
+
+    async def _execute_to_arrow_impl(
         self,
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
@@ -4650,6 +5499,20 @@ class AsyncSession(_SessionBase):
         _validate_stream_format(as_format)
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
 
+        async def _on_stream_finish(rows: int) -> None:
+            hook_result = ExecutionResult(
+                None,
+                statement=stmt,
+                dialect=self._dialect,
+                parameters=params,
+                row_count=int(rows),
+            )
+            await self._run_after_hooks_async(
+                stmt, hook_result, (time.perf_counter() - start_time) * 1000.0
+            )
+
+        start_time = 0.0
+
         active = self._active_transaction
         if active is not None:
             db, to, meta, bms = validate_call_options(
@@ -4659,7 +5522,7 @@ class AsyncSession(_SessionBase):
                 bookmarks=bookmarks,
             )
             eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
-            return active._stream_prepared(
+            active_stream = active._stream_prepared(
                 stmt,
                 params,
                 fetch_size=fetch_size,
@@ -4669,6 +5532,10 @@ class AsyncSession(_SessionBase):
                 tx_metadata=meta,
                 bookmarks=bms,
             )
+            start_time = time.perf_counter()
+            if hasattr(active_stream, "_on_finish"):
+                active_stream._on_finish = _on_stream_finish
+            return active_stream
 
         db, to, meta, bms = self._resolve_call_options(
             database=database,
@@ -4681,7 +5548,9 @@ class AsyncSession(_SessionBase):
         open_cancel = self._new_native_cancel()
 
         async def opener() -> Any:
-            nonlocal opened_native
+            nonlocal opened_native, start_time
+            await self._run_before_hooks_async(stmt, params)
+            start_time = time.perf_counter()
             should_try_native = (
                 self._native_client is not None
                 and self._requested_backend in ("native", "auto")
@@ -4767,6 +5636,7 @@ class AsyncSession(_SessionBase):
             on_release=_on_stream_release,
             on_error=(_on_native_stream_error if self._requested_backend == "auto" else None),
             on_cancel=_on_stream_cancel,
+            on_finish=_on_stream_finish,
         )
         return self._track_stream(stream)
 
@@ -4856,18 +5726,38 @@ class AsyncSession(_SessionBase):
                     return res
         return ServerInfo()
 
-    async def run_bulk(self, plan: BulkIngestionPlan) -> BulkExecutionResult:
+    async def run_bulk(
+        self, plan: BulkIngestionPlan, *, dry_run: bool = False
+    ) -> BulkExecutionResult:
         """Asynchronously executes a BulkIngestionPlan across the database bridge.
 
         Args:
             plan: Prepared bulk ingestion plan.
+            dry_run: Compile and validate all batches without sending network requests.
 
         Returns:
             Execution metrics summary including total batches, records, and elapsed time.
         """
+        self._check_bulk_governance(plan)
+        if dry_run:
+            return self._simulate_bulk_plan(plan)
+
         active = self._active_transaction
         if active is not None:
-            return await active._execute_bulk(plan)
+            for batch_item in plan:
+                await self._run_before_hooks_async(
+                    batch_item.statement, dict(batch_item.parameters)
+                )
+            start_time = time.perf_counter()
+            result = await active._execute_bulk(plan)
+            for batch_item in plan:
+                rows = self._bulk_batch_rows(batch_item)
+                await self._run_after_hooks_async(
+                    batch_item.statement,
+                    self._hook_result_for_batch(batch_item.statement, batch_item.parameters, rows),
+                    (time.perf_counter() - start_time) * 1000.0,
+                )
+            return result
 
         should_try_native = (
             self._native_client is not None
@@ -4884,14 +5774,20 @@ class AsyncSession(_SessionBase):
                 statement = plan.statement
                 for batch_item in plan:
                     total_batches += 1
-                    batch_data = batch_item.parameters.get("batch") or batch_item.parameters.get(
-                        "targets"
+                    batch_rows = self._bulk_batch_rows(batch_item)
+                    total_records += batch_rows
+                    batch_start = time.perf_counter()
+                    await self._run_before_hooks_async(
+                        batch_item.statement, dict(batch_item.parameters)
                     )
-                    if isinstance(batch_data, (list, tuple)):
-                        total_records += len(batch_data)
-                    else:
-                        total_records += 1
                     await self._native_client.execute(batch_item.statement, batch_item.parameters)
+                    await self._run_after_hooks_async(
+                        batch_item.statement,
+                        self._hook_result_for_batch(
+                            batch_item.statement, batch_item.parameters, batch_rows
+                        ),
+                        (time.perf_counter() - batch_start) * 1000.0,
+                    )
                 self._record_native_success()
                 return BulkExecutionResult(
                     total_batches=total_batches,
@@ -4910,7 +5806,18 @@ class AsyncSession(_SessionBase):
 
         bridge = self._require_bridge("AsyncSession.run_bulk() fallback")
         self._ensure_bridge_not_in_tx()
-        return await self._acall_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
+        for batch_item in plan:
+            await self._run_before_hooks_async(batch_item.statement, dict(batch_item.parameters))
+        start_time = time.perf_counter()
+        result = await self._acall_wrapped_fallback(bridge, lambda: bridge.execute_bulk(plan))
+        for batch_item in plan:
+            rows = self._bulk_batch_rows(batch_item)
+            await self._run_after_hooks_async(
+                batch_item.statement,
+                self._hook_result_for_batch(batch_item.statement, batch_item.parameters, rows),
+                (time.perf_counter() - start_time) * 1000.0,
+            )
+        return result
 
     async def ingest_parquet(
         self,
@@ -5123,6 +6030,7 @@ class AsyncSession(_SessionBase):
             Relationship write results are reported through
             :attr:`last_relationship_results` instead of this list.
         """
+        self._check_read_only_write("session flush")
         batches = self._prepare_flush_batches(key_field=key_field)
         results: list[BulkExecutionResult] = []
         for _, nodes, plan in batches:
@@ -5155,6 +6063,7 @@ class AsyncSession(_SessionBase):
         Returns:
             List of executed index queries.
         """
+        self._check_read_only_write("index creation DDL")
         from voyager_ogm.schema import SchemaManager
 
         target_graph = graph_name if graph_name is not None else self._graph_name
@@ -5195,6 +6104,7 @@ class AsyncSession(_SessionBase):
         Raises:
             VoyagerError: If one or more constraints require Neo4j Enterprise Edition.
         """
+        self._check_read_only_write("constraint creation DDL")
         from voyager_ogm.schema import (
             SchemaManager,
             _is_enterprise_only_constraint_error,
@@ -5245,6 +6155,7 @@ class AsyncSession(_SessionBase):
         Returns:
             List of executed drop index queries.
         """
+        self._check_destructive_operation("DROP INDEX")
         from voyager_ogm.schema import SchemaManager
 
         target_graph = graph_name if graph_name is not None else self._graph_name
@@ -5275,6 +6186,7 @@ class AsyncSession(_SessionBase):
         Returns:
             List of executed drop constraint queries.
         """
+        self._check_destructive_operation("DROP CONSTRAINT")
         from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
         target_graph = graph_name if graph_name is not None else self._graph_name
@@ -5325,6 +6237,7 @@ class AsyncSession(_SessionBase):
         Raises:
             VoyagerError: If one or more constraints require Neo4j Enterprise Edition.
         """
+        self._check_read_only_write("schema DDL application")
         from voyager_ogm.schema import SchemaManager
 
         target_graph = graph_name if graph_name is not None else self._graph_name

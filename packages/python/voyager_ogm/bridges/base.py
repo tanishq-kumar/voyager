@@ -93,6 +93,7 @@ class BulkExecutionResult:
     total_records: int
     duration_seconds: float
     statement: str
+    simulated: bool = False
 
 
 def validate_call_options(

@@ -71,6 +71,10 @@ pub enum NetError {
     /// Caller passed an execution option unsupported by the target backend.
     #[error("Unsupported option: {0}")]
     UnsupportedOption(String),
+
+    /// Write or schema-mutating operation rejected in read-only mode.
+    #[error("Read-only violation: {0}")]
+    ReadOnlyViolation(String),
 }
 
 impl NetError {
@@ -107,6 +111,7 @@ impl NetError {
             Self::ArrowError(_) => voyager_ogm::ErrorCode::ArrowError,
             Self::Cancelled(_) => voyager_ogm::ErrorCode::Cancelled,
             Self::UnsupportedOption(_) => voyager_ogm::ErrorCode::UnsupportedOption,
+            Self::ReadOnlyViolation(_) => voyager_ogm::ErrorCode::ReadOnlyViolation,
         }
     }
 }

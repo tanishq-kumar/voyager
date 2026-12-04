@@ -27,7 +27,8 @@ use crate::postgres::codec::{
     write_frontend_message, write_frontend_messages, write_startup_message,
 };
 use crate::postgres::message::{
-    AuthenticationRequest, BackendMessage, FrontendMessage, StartupMessage, TransactionStatus,
+    AuthenticationRequest, BackendMessage, FrontendMessage, PgDiagnostic, StartupMessage,
+    TransactionStatus,
 };
 use crate::postgres::params::{PreparedPostgresStatement, prepare_postgres_statement};
 use crate::stream::{ResultChunk, StreamCursor, StreamOptions};
@@ -196,6 +197,7 @@ pub struct PostgresStreamCursor {
     pub(crate) cancelled_mid_read: bool,
     pub(crate) start_time: Instant,
     pub(crate) query_timeout: Option<Duration>,
+    pub(crate) read_only_tx: bool,
 }
 
 impl PostgresStreamCursor {
@@ -253,6 +255,18 @@ pub struct PostgresConnection {
     query_timeout: Option<std::time::Duration>,
     last_command_tag: Option<String>,
     prepared_statements: PreparedStatementCache,
+    /// Enforce wire-level read-only transactions (`default_transaction_read_only=on` and `BEGIN TRANSACTION READ ONLY`).
+    read_only: bool,
+}
+
+fn pg_diag_to_error(diag: &PgDiagnostic) -> NetError {
+    if diag.code == "25006"
+        || crate::circuit::is_read_only_rejection(Some(diag.code.as_str()), &diag.message)
+    {
+        NetError::ReadOnlyViolation(diag.format_error())
+    } else {
+        NetError::ProtocolError(diag.format_error())
+    }
 }
 
 /// The 8-byte SSLRequest packet: length 8 and the request code 80877103.
@@ -398,6 +412,17 @@ impl PostgresConnection {
         tls_options: &TlsOptions,
         age: bool,
     ) -> Result<Self> {
+        Self::connect_with_tls_age_and_read_only(uri, tls_options, age, false).await
+    }
+
+    /// Like [`connect_with_tls_and_age`](Self::connect_with_tls_and_age), with wire-level
+    /// read-only enforcement via startup parameter `default_transaction_read_only=on`.
+    pub async fn connect_with_tls_age_and_read_only(
+        uri: &ParsedUri,
+        tls_options: &TlsOptions,
+        age: bool,
+        read_only: bool,
+    ) -> Result<Self> {
         let ssl_mode = SslMode::from_uri(uri)?;
         let negotiation = SslNegotiation::from_uri(uri, ssl_mode)?;
         if ssl_mode.may_use_tls() && !crate::tls::TLS_AVAILABLE {
@@ -412,7 +437,7 @@ impl PostgresConnection {
         let timeout_dur = std::time::Duration::from_secs(timeout_secs);
         match tokio::time::timeout(
             timeout_dur,
-            Self::connect_raw(uri, ssl_mode, negotiation, &tls_options, age),
+            Self::connect_raw(uri, ssl_mode, negotiation, &tls_options, age, read_only),
         )
         .await
         {
@@ -436,16 +461,19 @@ impl PostgresConnection {
         negotiation: SslNegotiation,
         tls: &TlsOptions,
         age: bool,
+        read_only: bool,
     ) -> Result<Self> {
         if ssl_mode == SslMode::Allow {
             // libpq `allow`: plaintext first; any failure of that attempt (rejected
             // startup, closed or reset connection, ...) retries with TLS.
-            return match Self::connect_once(uri, ssl_mode, negotiation, tls, false, age).await {
+            return match Self::connect_once(uri, ssl_mode, negotiation, tls, false, age, read_only)
+                .await
+            {
                 Err(plaintext_error) => {
                     debug!(
                         "plaintext attempt failed ({plaintext_error}); retrying with TLS (sslmode=allow)"
                     );
-                    Self::connect_once(uri, ssl_mode, negotiation, tls, true, age)
+                    Self::connect_once(uri, ssl_mode, negotiation, tls, true, age, read_only)
                         .await
                         .map_err(|tls_error| {
                             append_detail(
@@ -466,6 +494,7 @@ impl PostgresConnection {
             tls,
             ssl_mode.requests_tls_first(),
             age,
+            read_only,
         )
         .await
     }
@@ -561,6 +590,7 @@ impl PostgresConnection {
         tls: &TlsOptions,
         use_tls: bool,
         age: bool,
+        read_only: bool,
     ) -> Result<Self> {
         let socket_addr = uri.socket_addr();
         let (stream, socket_probe) = crate::tls::connect_tcp(&socket_addr).await.map_err(|e| {
@@ -609,6 +639,7 @@ impl PostgresConnection {
             query_timeout,
             last_command_tag: None,
             prepared_statements: PreparedStatementCache::new(prepared_statement_cache_size),
+            read_only,
         };
 
         // Perform protocol handshake & authentication
@@ -635,7 +666,13 @@ impl PostgresConnection {
         };
 
         let database = self.uri.database.as_deref().unwrap_or("postgres");
-        let startup = StartupMessage::new(&username, Some(database));
+        let mut startup = StartupMessage::new(&username, Some(database));
+        if self.read_only {
+            startup.parameters.insert(
+                "default_transaction_read_only".to_string(),
+                "on".to_string(),
+            );
+        }
 
         write_startup_message(&mut self.stream, &startup).await?;
 
@@ -1026,7 +1063,7 @@ impl PostgresConnection {
                 }
                 BackendMessage::ErrorResponse(diag) => {
                     if query_error.is_none() {
-                        query_error = Some(NetError::ProtocolError(diag.format_error()));
+                        query_error = Some(pg_diag_to_error(&diag));
                     }
                 }
                 BackendMessage::ParameterStatus { name, value } => {
@@ -1141,7 +1178,7 @@ impl PostgresConnection {
                 }
                 BackendMessage::ErrorResponse(diag) => {
                     if query_error.is_none() {
-                        query_error = Some(NetError::ProtocolError(diag.format_error()));
+                        query_error = Some(pg_diag_to_error(&diag));
                     }
                 }
                 BackendMessage::EmptyQueryResponse => {}
@@ -1326,40 +1363,47 @@ impl PostgresConnection {
                 return Err(err);
             }
 
-            let mut summary = response.summary;
-            summary.execution_time_ms = start_time.elapsed().as_millis() as u64;
+            return self.finish_extended_result(response.payload, response.summary, start_time);
+        }
+    }
 
-            match response.payload {
-                ExtendedPayload::Legacy {
-                    columns,
-                    field_types,
-                    field_type_modifiers,
-                    rows,
-                } => {
-                    let age_cols = self.age_columns(&field_types);
-                    let (batch, bolt_rows) =
-                        rows_to_record_batch_with_column_metadata_and_bolt_rows(
-                            &columns,
-                            &rows,
-                            &age_cols,
-                            &field_types,
-                            &field_type_modifiers,
-                            true,
-                        )?;
-                    let batches = if batch.num_rows() > 0 || !columns.is_empty() {
-                        vec![batch]
-                    } else {
-                        Vec::new()
-                    };
+    /// Converts a fully drained extended-query payload into a [`QueryResult`].
+    fn finish_extended_result(
+        &self,
+        payload: ExtendedPayload,
+        mut summary: QuerySummary,
+        start_time: Instant,
+    ) -> Result<QueryResult> {
+        summary.execution_time_ms = start_time.elapsed().as_millis() as u64;
+        match payload {
+            ExtendedPayload::Legacy {
+                columns,
+                field_types,
+                field_type_modifiers,
+                rows,
+            } => {
+                let age_cols = self.age_columns(&field_types);
+                let (batch, bolt_rows) = rows_to_record_batch_with_column_metadata_and_bolt_rows(
+                    &columns,
+                    &rows,
+                    &age_cols,
+                    &field_types,
+                    &field_type_modifiers,
+                    true,
+                )?;
+                let batches = if batch.num_rows() > 0 || !columns.is_empty() {
+                    vec![batch]
+                } else {
+                    Vec::new()
+                };
 
-                    let mut result = QueryResult::new(columns, batches, summary);
-                    if let Some(rows) = bolt_rows {
-                        result = result.with_bolt_rows(rows);
-                    }
-                    return Ok(result);
+                let mut result = QueryResult::new(columns, batches, summary);
+                if let Some(rows) = bolt_rows {
+                    result = result.with_bolt_rows(rows);
                 }
-                ExtendedPayload::Direct(decoder) => return decoder.finish(summary),
+                Ok(result)
             }
+            ExtendedPayload::Direct(decoder) => decoder.finish(summary),
         }
     }
 
@@ -1378,6 +1422,169 @@ impl PostgresConnection {
             effective_timeout,
             "Query execution",
             self.execute_extended_inner(prepared, mode, &mut wire_state)
+        );
+        match outcome {
+            Ok(res) => res,
+            Err(reason) => Err(self.recover_after_cancel(wire_state, reason).await),
+        }
+    }
+
+    /// Executes one autocommit statement as a single pipelined wire cycle:
+    /// `BEGIN TRANSACTION READ ONLY`, the statement, `COMMIT`, then one `Sync`.
+    ///
+    /// The user statement always goes through `Parse`/`Bind`/`Execute`, so a
+    /// semicolon-separated string cannot escape the transaction. If the server
+    /// rejects a statement, it skips to `Sync` and leaves the transaction aborted;
+    /// that error path sends `ROLLBACK` and returns the original error.
+    async fn execute_extended_read_only_autocommit_inner(
+        &mut self,
+        prepared: &PreparedPostgresStatement,
+        mode: Option<ResultMode>,
+        wire_state: &mut PgWireCancelState,
+    ) -> Result<QueryResult> {
+        if self.is_broken || self.has_active_portal {
+            return Err(NetError::Closed(
+                "PostgreSQL connection is closed, broken, or has an active portal".to_string(),
+            ));
+        }
+
+        let start_time = Instant::now();
+        let parameter_count = prepared.parameter_values.len();
+        let key = StatementKey::new(prepared);
+        let mut retried_invalid_statement = false;
+        let mut force_fresh = false;
+        let mut close_statement: Option<String> = None;
+
+        loop {
+            wire_state.write_started = false;
+            wire_state.write_finished = false;
+            wire_state.pending_statement_key = None;
+
+            let plan = if std::mem::take(&mut force_fresh) {
+                self.prepared_statements.acquire_fresh(&key)
+            } else {
+                self.prepared_statements.acquire(&key)
+            };
+            if plan.needs_parse {
+                wire_state.pending_statement_key = Some(key.clone());
+            }
+
+            let mut messages: Vec<FrontendMessage> = Vec::with_capacity(12);
+            if let Some(name) = close_statement.take() {
+                messages.push(FrontendMessage::Close {
+                    target_type: b'S',
+                    name,
+                });
+            }
+            if let Some(evicted) = plan.evicted {
+                messages.push(FrontendMessage::Close {
+                    target_type: b'S',
+                    name: evicted,
+                });
+            }
+            push_unnamed_statement(&mut messages, "BEGIN TRANSACTION READ ONLY");
+            if plan.needs_parse {
+                messages.push(FrontendMessage::Parse {
+                    name: plan.name.clone(),
+                    query: prepared.statement.clone(),
+                    param_types: prepared.parameter_oids.clone(),
+                });
+            }
+            messages.push(FrontendMessage::Bind {
+                portal: String::new(),
+                statement: plan.name.clone(),
+                param_formats: vec![0; parameter_count],
+                params: prepared.parameter_values.clone(),
+                result_formats: vec![0],
+            });
+            messages.push(FrontendMessage::Describe {
+                target_type: b'P',
+                name: String::new(),
+            });
+            messages.push(FrontendMessage::Execute {
+                portal: String::new(),
+                max_rows: 0,
+            });
+            push_unnamed_statement(&mut messages, "COMMIT");
+            messages.push(FrontendMessage::Sync);
+
+            self.is_broken = true;
+            wire_state.write_started = true;
+            write_frontend_messages(&mut self.stream, &messages).await?;
+            wire_state.write_finished = true;
+
+            let response =
+                read_extended_response(&mut self.stream, &mut self.read_buf, mode, self.agtype_oid)
+                    .await?;
+            self.transaction_status = response.transaction_status;
+            self.is_broken = false;
+            for (name, value) in response.parameter_status {
+                self.server_parameters.insert(name, value);
+            }
+            if let Some(tag) = user_command_tag(&response.command_tags) {
+                self.last_command_tag = Some(tag);
+            }
+
+            if let Some(err) = response.error {
+                if plan.needs_parse {
+                    self.prepared_statements.remove(&key);
+                }
+                let code = response.error_code.as_deref();
+                let invalid_statement = code == Some(SQLSTATE_INVALID_STATEMENT_NAME);
+                let plan_changed = code == Some(SQLSTATE_CACHED_PLAN_RESULT_TYPE_CHANGED);
+                if !retried_invalid_statement && (invalid_statement || plan_changed) {
+                    self.prepared_statements.remove(&key);
+                    // The pipelined BEGIN already ran, so the aborted transaction
+                    // must be rolled back before retrying the whole cycle.
+                    self.rollback_failed_autocommit_read_only().await;
+                    retried_invalid_statement = true;
+                    if plan_changed && !plan.name.is_empty() {
+                        close_statement = Some(plan.name.clone());
+                    }
+                    force_fresh = true;
+                    continue;
+                }
+                self.rollback_failed_autocommit_read_only().await;
+                return Err(err);
+            }
+            if let Some(err) = response.decode_error {
+                self.rollback_failed_autocommit_read_only().await;
+                return Err(err);
+            }
+
+            return self.finish_extended_result(response.payload, response.summary, start_time);
+        }
+    }
+
+    /// Sends `ROLLBACK` after a failed pipelined read-only autocommit statement.
+    ///
+    /// The caller returns the original statement error; a rollback failure only
+    /// marks the connection unusable.
+    async fn rollback_failed_autocommit_read_only(&mut self) {
+        if self.transaction_status == TransactionStatus::Idle {
+            return;
+        }
+        if let Err(error) = self.rollback_transaction().await {
+            debug!("ROLLBACK after failed read-only autocommit statement failed: {error}");
+            self.is_broken = true;
+        }
+    }
+
+    /// Executes a prepared statement in a pipelined read-only autocommit cycle.
+    async fn execute_extended_read_only_autocommit_with_timeout(
+        &mut self,
+        prepared: &PreparedPostgresStatement,
+        mode: Option<ResultMode>,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        let effective_timeout = options.timeout.or(self.query_timeout);
+        let cancel = options.cancel.as_ref();
+        let mut wire_state = PgWireCancelState::default();
+        let outcome = await_pg_cancellable!(
+            cancel,
+            effective_timeout,
+            "Query execution",
+            self.execute_extended_read_only_autocommit_inner(prepared, mode, &mut wire_state)
         );
         match outcome {
             Ok(res) => res,
@@ -1473,7 +1680,7 @@ impl PostgresConnection {
                 BackendMessage::CloseComplete | BackendMessage::NoticeResponse(_) => {}
                 BackendMessage::ErrorResponse(diag) => {
                     if close_error.is_none() {
-                        close_error = Some(NetError::ProtocolError(diag.format_error()));
+                        close_error = Some(pg_diag_to_error(&diag));
                     }
                 }
                 BackendMessage::ParameterStatus { name, value } => {
@@ -1496,6 +1703,7 @@ impl PostgresConnection {
         params: &HashMap<String, ParamValue>,
         fetch_size: i32,
         stream_timeout: Option<Duration>,
+        wrap_read_only: bool,
         wire_state: &mut PgWireCancelState,
     ) -> Result<StreamCursor> {
         if self.is_broken || self.has_active_portal {
@@ -1533,7 +1741,7 @@ impl PostgresConnection {
             }
             let was_idle = self.transaction_status == TransactionStatus::Idle;
 
-            let mut messages: Vec<FrontendMessage> = Vec::with_capacity(7);
+            let mut messages: Vec<FrontendMessage> = Vec::with_capacity(10);
             if let Some(name) = close_statement.take() {
                 messages.push(FrontendMessage::Close {
                     target_type: b'S',
@@ -1545,6 +1753,9 @@ impl PostgresConnection {
                     target_type: b'S',
                     name: evicted,
                 });
+            }
+            if wrap_read_only {
+                push_unnamed_statement(&mut messages, "BEGIN TRANSACTION READ ONLY");
             }
             if plan.needs_parse {
                 messages.push(FrontendMessage::Parse {
@@ -1582,6 +1793,11 @@ impl PostgresConnection {
                     BackendMessage::ParseComplete
                     | BackendMessage::BindComplete
                     | BackendMessage::CloseComplete => {}
+                    BackendMessage::CommandComplete(tag) if wrap_read_only => {
+                        // Completion of the pipelined `BEGIN`; the user statement's
+                        // rows and completion are still read by the cursor.
+                        self.last_command_tag = Some(tag);
+                    }
                     BackendMessage::NoticeResponse(diag) => {
                         notices.push(diag.to_query_notification());
                     }
@@ -1619,6 +1835,7 @@ impl PostgresConnection {
                             cancelled_mid_read: false,
                             start_time,
                             query_timeout: stream_timeout,
+                            read_only_tx: false,
                         }));
                     }
                     BackendMessage::NoData => {
@@ -1645,6 +1862,7 @@ impl PostgresConnection {
                             cancelled_mid_read: false,
                             start_time,
                             query_timeout: stream_timeout,
+                            read_only_tx: false,
                         }));
                     }
                     BackendMessage::ErrorResponse(diag) => {
@@ -1658,6 +1876,11 @@ impl PostgresConnection {
                         if invalid_statement || plan_changed {
                             self.prepared_statements.remove(&key);
                             if !retried_invalid_statement && was_idle {
+                                if wrap_read_only {
+                                    // The pipelined BEGIN already ran and the failed
+                                    // statement aborted it; start the retry from idle.
+                                    self.rollback_transaction().await?;
+                                }
                                 retried_invalid_statement = true;
                                 if plan_changed && !plan.name.is_empty() {
                                     close_statement = Some(plan.name);
@@ -1665,7 +1888,7 @@ impl PostgresConnection {
                                 force_fresh = true;
                                 break;
                             }
-                            return Err(NetError::ProtocolError(diag.format_error()));
+                            return Err(pg_diag_to_error(&diag));
                         }
                         if code == SQLSTATE_SYNTAX_ERROR {
                             return Err(NetError::ProtocolError(format!(
@@ -1673,7 +1896,7 @@ impl PostgresConnection {
                                 diag.format_error()
                             )));
                         }
-                        return Err(NetError::ProtocolError(diag.format_error()));
+                        return Err(pg_diag_to_error(&diag));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(
@@ -1745,7 +1968,7 @@ impl PostgresConnection {
                         cursor.failed = true;
                         cursor.wire_clean = true;
                         cursor.cancelled_mid_read = false;
-                        return Err(NetError::ProtocolError(diag.format_error()));
+                        return Err(pg_diag_to_error(&diag));
                     }
                     BackendMessage::NoticeResponse(diag) => {
                         cursor
@@ -1867,6 +2090,14 @@ impl PostgresConnection {
         }
 
         if cursor.finished || cursor.failed || !cursor.has_more {
+            if cursor.read_only_tx {
+                cursor.read_only_tx = false;
+                if cursor.failed {
+                    let _ = self.finish_autocommit_read_only(false).await;
+                } else {
+                    self.finish_autocommit_read_only(true).await?;
+                }
+            }
             return Ok(None);
         }
         if cursor.cancelled_mid_read || self.is_broken {
@@ -1961,7 +2192,7 @@ impl PostgresConnection {
                         cursor.failed = true;
                         cursor.wire_clean = true;
                         cursor.cancelled_mid_read = false;
-                        return Err(NetError::ProtocolError(diag.format_error()));
+                        return Err(pg_diag_to_error(&diag));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(
@@ -1983,7 +2214,15 @@ impl PostgresConnection {
         cursor.decoder.discard_partial_chunk();
         if let Some(err) = close_err {
             cursor.failed = true;
+            if cursor.read_only_tx {
+                cursor.read_only_tx = false;
+                let _ = self.finish_autocommit_read_only(false).await;
+            }
             return Err(err);
+        }
+        if cursor.read_only_tx {
+            cursor.read_only_tx = false;
+            self.finish_autocommit_read_only(true).await?;
         }
         Ok(())
     }
@@ -2006,12 +2245,37 @@ impl PostgresConnection {
         match res {
             Ok(()) => Ok(()),
             Err(err) => {
+                if cursor.read_only_tx {
+                    cursor.read_only_tx = false;
+                    let _ = self.finish_autocommit_read_only(false).await;
+                }
                 if !cursor.failed {
                     self.is_broken = true;
                     cursor.mark_failed_broken();
                 }
                 Err(err)
             }
+        }
+    }
+    /// Returns `true` when an autocommit statement must be wrapped in an explicit
+    /// read-only transaction. Explicit transactions already carry their read-only
+    /// mode from `BEGIN TRANSACTION READ ONLY`.
+    fn needs_autocommit_read_only(&self, options: &ExecuteOptions) -> Result<bool> {
+        let in_transaction = self.transaction_status != TransactionStatus::Idle;
+        let effective_ro = crate::engine::resolve_read_only_mode(
+            self.read_only,
+            in_transaction,
+            options.read_only,
+        )?;
+        Ok(effective_ro && !in_transaction)
+    }
+
+    /// Commits or rolls back the transaction opened for a read-only stream.
+    async fn finish_autocommit_read_only(&mut self, commit: bool) -> Result<()> {
+        if commit {
+            self.commit_transaction().await
+        } else {
+            self.rollback_transaction().await
         }
     }
 }
@@ -2024,12 +2288,18 @@ impl AsyncConnection for PostgresConnection {
         params: &HashMap<String, ParamValue>,
     ) -> Result<QueryResult> {
         let prepared = prepare_postgres_statement(query, params)?;
-        if !prepared.is_parameterized() {
+        let options = ExecuteOptions::default();
+        if self.needs_autocommit_read_only(&options)? {
             return self
-                .execute_simple_with_timeout(&prepared.statement, None, &ExecuteOptions::default())
+                .execute_extended_read_only_autocommit_with_timeout(&prepared, None, &options)
                 .await;
         }
-        self.execute_extended_with_timeout(&prepared, None, &ExecuteOptions::default())
+        if !prepared.is_parameterized() {
+            return self
+                .execute_simple_with_timeout(&prepared.statement, None, &options)
+                .await;
+        }
+        self.execute_extended_with_timeout(&prepared, None, &options)
             .await
     }
 
@@ -2052,7 +2322,12 @@ impl AsyncConnection for PostgresConnection {
     ) -> Result<QueryResult> {
         let warnings = self.validate_execute_options(options)?;
         let prepared = prepare_postgres_statement(query, params)?;
-        let mut result = if !prepared.is_parameterized() {
+        let mut result = if self.needs_autocommit_read_only(options)? {
+            // Non-parameterized statements also take the extended path: a simple
+            // query string could carry `COMMIT; INSERT ...` past the transaction.
+            self.execute_extended_read_only_autocommit_with_timeout(&prepared, Some(mode), options)
+                .await?
+        } else if !prepared.is_parameterized() {
             self.execute_simple_with_timeout(&prepared.statement, Some(mode), options)
                 .await?
         } else {
@@ -2161,7 +2436,12 @@ impl AsyncConnection for PostgresConnection {
         if self.is_age_initialized {
             self.init_age().await?;
         }
-        self.execute_simple_command_with_options("BEGIN;", options)
+        let begin_sql = if self.read_only || options.read_only == Some(true) {
+            "BEGIN TRANSACTION READ ONLY;"
+        } else {
+            "BEGIN;"
+        };
+        self.execute_simple_command_with_options(begin_sql, options)
             .await?;
         Ok(warnings)
     }
@@ -2240,6 +2520,7 @@ impl AsyncConnection for PostgresConnection {
 
         let effective_timeout = exec_options.timeout.or(self.query_timeout);
         let cancel = exec_options.cancel.as_ref();
+        let wrapped_read_only = self.needs_autocommit_read_only(exec_options)?;
         let mut wire_state = PgWireCancelState::default();
         let outcome = await_pg_cancellable!(
             cancel,
@@ -2250,12 +2531,30 @@ impl AsyncConnection for PostgresConnection {
                 params,
                 fetch_size,
                 exec_options.timeout,
+                wrapped_read_only,
                 &mut wire_state
             )
         );
         match outcome {
-            Ok(res) => res.map(|cursor| (cursor, warnings)),
-            Err(reason) => Err(self.recover_after_cancel(wire_state, reason).await),
+            Ok(Ok(mut cursor)) => {
+                if wrapped_read_only && let StreamCursor::Postgres(pg_cursor) = &mut cursor {
+                    pg_cursor.read_only_tx = true;
+                }
+                Ok((cursor, warnings))
+            }
+            Ok(Err(err)) => {
+                if wrapped_read_only {
+                    let _ = self.finish_autocommit_read_only(false).await;
+                }
+                Err(err)
+            }
+            Err(reason) => {
+                let err = self.recover_after_cancel(wire_state, reason).await;
+                if wrapped_read_only {
+                    let _ = self.finish_autocommit_read_only(false).await;
+                }
+                Err(err)
+            }
         }
     }
 
@@ -2392,6 +2691,34 @@ pub(crate) fn validate_savepoint_name(name: &str) -> Result<()> {
     }
 }
 
+/// Appends an unnamed `Parse`/`Bind`/`Execute` cycle for a control statement.
+fn push_unnamed_statement(messages: &mut Vec<FrontendMessage>, sql: &str) {
+    messages.push(FrontendMessage::Parse {
+        name: String::new(),
+        query: sql.to_string(),
+        param_types: Vec::new(),
+    });
+    messages.push(FrontendMessage::Bind {
+        portal: String::new(),
+        statement: String::new(),
+        param_formats: Vec::new(),
+        params: Vec::new(),
+        result_formats: vec![0],
+    });
+    messages.push(FrontendMessage::Execute {
+        portal: String::new(),
+        max_rows: 0,
+    });
+}
+
+/// Returns the user statement's command tag from a pipelined read-only cycle.
+fn user_command_tag(tags: &[String]) -> Option<String> {
+    tags.iter()
+        .rev()
+        .find(|tag| !tag.eq_ignore_ascii_case("BEGIN") && !tag.eq_ignore_ascii_case("COMMIT"))
+        .cloned()
+}
+
 enum ExtendedPayload {
     Legacy {
         columns: Vec<String>,
@@ -2407,6 +2734,8 @@ struct ExtendedResponse {
     payload: ExtendedPayload,
     summary: QuerySummary,
     command_tag: Option<String>,
+    /// Every `CommandComplete` tag in wire order (a pipelined cycle can carry several).
+    command_tags: Vec<String>,
     error: Option<NetError>,
     decode_error: Option<NetError>,
     /// SQLSTATE of the first `ErrorResponse`, used to invalidate prepared statements.
@@ -2438,6 +2767,7 @@ where
         payload,
         summary: QuerySummary::empty(),
         command_tag: None,
+        command_tags: Vec::new(),
         error: None,
         decode_error: None,
         error_code: None,
@@ -2500,6 +2830,7 @@ where
             },
             BackendMessage::CommandComplete(tag) => {
                 parse_command_tag(&tag, &mut response.summary);
+                response.command_tags.push(tag.clone());
                 response.command_tag = Some(tag);
             }
             BackendMessage::ReadyForQuery(status) => {
@@ -2512,7 +2843,7 @@ where
                 // transaction state there.
                 if response.error.is_none() {
                     response.error_code = Some(diag.code.clone());
-                    response.error = Some(NetError::ProtocolError(diag.format_error()));
+                    response.error = Some(pg_diag_to_error(&diag));
                 }
             }
             BackendMessage::NoticeResponse(diag) => {
@@ -2569,7 +2900,7 @@ fn parse_command_tag(tag: &str, summary: &mut QuerySummary) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncWriteExt, duplex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     fn frame(msg_type: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(5 + payload.len());
@@ -2580,14 +2911,95 @@ mod tests {
     }
 
     fn error_frame(message: &str) -> Vec<u8> {
+        error_frame_with_code("42601", message)
+    }
+
+    fn error_frame_with_code(code: &str, message: &str) -> Vec<u8> {
         let mut payload = Vec::new();
         payload.extend_from_slice(b"SERROR\0");
-        payload.extend_from_slice(b"C42601\0");
+        payload.push(b'C');
+        payload.extend_from_slice(code.as_bytes());
+        payload.push(0);
         payload.push(b'M');
         payload.extend_from_slice(message.as_bytes());
         payload.push(0);
         payload.push(0);
         frame(b'E', &payload)
+    }
+
+    /// One client-to-server flush, delimited by `Sync` or a simple `Query`.
+    #[derive(Default)]
+    struct FrontendBatch {
+        parses: Vec<String>,
+        queries: Vec<String>,
+        syncs: usize,
+    }
+
+    async fn read_frontend_batch(stream: &mut TcpStream) -> std::io::Result<FrontendBatch> {
+        let mut batch = FrontendBatch::default();
+        loop {
+            let mut header = [0u8; 5];
+            stream.read_exact(&mut header).await?;
+            let msg_type = header[0];
+            let length = i32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+            let mut payload = vec![0u8; length.saturating_sub(4)];
+            stream.read_exact(&mut payload).await?;
+            match msg_type {
+                b'P' => {
+                    let name_end = payload
+                        .iter()
+                        .position(|b| *b == 0)
+                        .unwrap_or(payload.len());
+                    let query_start = name_end.saturating_add(1);
+                    let query_end = payload[query_start..]
+                        .iter()
+                        .position(|b| *b == 0)
+                        .map(|offset| query_start + offset)
+                        .unwrap_or(payload.len());
+                    batch.parses.push(
+                        String::from_utf8_lossy(&payload[query_start..query_end]).into_owned(),
+                    );
+                }
+                b'Q' => {
+                    let query =
+                        String::from_utf8_lossy(&payload[..payload.len().saturating_sub(1)])
+                            .into_owned();
+                    batch.queries.push(query);
+                    return Ok(batch);
+                }
+                b'S' => {
+                    batch.syncs += 1;
+                    return Ok(batch);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn fake_connection(stream: TcpStream, read_only: bool) -> PostgresConnection {
+        let std_stream = stream.into_std().unwrap();
+        let probe = std_stream.try_clone().unwrap();
+        let stream = TcpStream::from_std(std_stream).unwrap();
+        PostgresConnection {
+            stream: NetStream::Plain(stream),
+            socket_probe: Some(probe),
+            read_buf: BytesMut::new(),
+            write_buf: BytesMut::new(),
+            uri: ParsedUri::parse("postgresql://user@127.0.0.1:1/postgres").unwrap(),
+            server_parameters: HashMap::new(),
+            backend_pid: 0,
+            secret_key: 0,
+            transaction_status: TransactionStatus::Idle,
+            is_broken: false,
+            has_active_portal: false,
+            next_portal_id: 0,
+            is_age_initialized: false,
+            agtype_oid: None,
+            query_timeout: None,
+            last_command_tag: None,
+            prepared_statements: PreparedStatementCache::new(0),
+            read_only,
+        }
     }
 
     fn ready_frame(status: u8) -> Vec<u8> {
@@ -2693,6 +3105,7 @@ mod tests {
             query_timeout: None,
             last_command_tag: None,
             prepared_statements: PreparedStatementCache::new(0),
+            read_only: false,
         };
 
         assert!(conn.is_locally_alive());
@@ -2809,5 +3222,132 @@ mod tests {
         assert!(n.description.contains("Detail: extra detail"));
         assert!(n.description.contains("Hint: try again"));
         assert_eq!(n.position.as_ref().and_then(|p| p.offset), Some(4));
+    }
+
+    #[tokio::test]
+    async fn read_only_autocommit_execute_uses_one_pipelined_round_trip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let batch = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(batch.syncs, 1, "one Sync closes the pipeline");
+            assert!(
+                batch.queries.is_empty(),
+                "success path must never use a simple Query: {:?}",
+                batch.queries
+            );
+            assert_eq!(
+                batch.parses,
+                vec![
+                    "BEGIN TRANSACTION READ ONLY".to_string(),
+                    "SELECT 1".to_string(),
+                    "COMMIT".to_string(),
+                ]
+            );
+
+            let mut response = Vec::new();
+            response.extend_from_slice(&frame(b'1', &[]));
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&frame(b'C', b"BEGIN\0"));
+            response.extend_from_slice(&frame(b'1', &[]));
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&frame(b'n', &[]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&frame(b'1', &[]));
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&frame(b'C', b"COMMIT\0"));
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+
+            let mut extra = [0u8; 1];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), socket.read(&mut extra))
+                    .await
+                    .is_err(),
+                "a successful read-only execute must not need a second round trip"
+            );
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, true).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            conn.execute_with_options(
+                "SELECT 1",
+                &HashMap::new(),
+                ResultMode::Rows,
+                &ExecuteOptions::default(),
+            ),
+        )
+        .await
+        .expect("execute timed out")
+        .expect("execute failed");
+        assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+        assert_eq!(conn.last_command_tag(), Some("SELECT 1"));
+        assert!(result.columns.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_autocommit_execute_rolls_back_with_one_extra_round_trip_on_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let statement = "INSERT INTO t VALUES (1)";
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let batch = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(batch.syncs, 1, "one Sync closes the pipeline");
+            assert!(batch.queries.is_empty());
+            assert_eq!(
+                batch.parses,
+                vec![
+                    "BEGIN TRANSACTION READ ONLY".to_string(),
+                    statement.to_string(),
+                    "COMMIT".to_string(),
+                ]
+            );
+
+            let mut response = Vec::new();
+            response.extend_from_slice(&frame(b'1', &[]));
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&frame(b'C', b"BEGIN\0"));
+            response.extend_from_slice(&frame(b'1', &[]));
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&error_frame_with_code(
+                "25006",
+                "cannot execute INSERT in a read-only transaction",
+            ));
+            response.extend_from_slice(&ready_frame(b'E'));
+            socket.write_all(&response).await.unwrap();
+
+            let rollback = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(rollback.syncs, 0);
+            assert_eq!(rollback.parses.len(), 0);
+            assert_eq!(rollback.queries, vec!["ROLLBACK;".to_string()]);
+
+            let mut rollback_response = Vec::new();
+            rollback_response.extend_from_slice(&frame(b'C', b"ROLLBACK\0"));
+            rollback_response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&rollback_response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, true).await;
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            conn.execute_with_options(
+                statement,
+                &HashMap::new(),
+                ResultMode::Rows,
+                &ExecuteOptions::default(),
+            ),
+        )
+        .await
+        .expect("execute timed out")
+        .expect_err("a read-only write must fail");
+        assert!(matches!(error, NetError::ReadOnlyViolation(_)));
+        assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+        server.await.unwrap();
     }
 }

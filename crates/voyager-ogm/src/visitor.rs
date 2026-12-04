@@ -103,6 +103,24 @@ pub struct CompiledQuery {
     /// Non-fatal warnings generated during compilation (e.g. omitted path modes).
     #[cfg_attr(feature = "serde", serde(default))]
     pub warnings: Vec<String>,
+    /// Whether the compiled AST contains any mutating clause (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`).
+    ///
+    /// `None` means the metadata is unknown, for example for a hand-built value or a
+    /// document deserialized without the field. Unknown is treated like a raw statement:
+    /// only wire-level enforcement applies.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub contains_mutation: Option<bool>,
+    /// Whether the compiled AST contains any destructive clause (`DELETE`, `DETACH DELETE`, `REMOVE`).
+    ///
+    /// `None` means the metadata is unknown; see [`Self::contains_mutation`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub contains_destructive_mutation: Option<bool>,
+    /// Canonical keyword of the first mutating clause if present.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mutation_clause: Option<String>,
+    /// Canonical keyword of the first destructive clause if present.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub destructive_clause: Option<String>,
 }
 
 impl CompiledQuery {
@@ -114,6 +132,10 @@ impl CompiledQuery {
             execution_mode: ExecutionMode::Normal,
             columns: Vec::new(),
             warnings: Vec::new(),
+            contains_mutation: None,
+            contains_destructive_mutation: None,
+            mutation_clause: None,
+            destructive_clause: None,
         }
     }
 
@@ -129,6 +151,10 @@ impl CompiledQuery {
             execution_mode,
             columns: Vec::new(),
             warnings: Vec::new(),
+            contains_mutation: None,
+            contains_destructive_mutation: None,
+            mutation_clause: None,
+            destructive_clause: None,
         }
     }
 
@@ -145,6 +171,10 @@ impl CompiledQuery {
             execution_mode,
             columns,
             warnings: Vec::new(),
+            contains_mutation: None,
+            contains_destructive_mutation: None,
+            mutation_clause: None,
+            destructive_clause: None,
         }
     }
 

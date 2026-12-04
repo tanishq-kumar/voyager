@@ -193,6 +193,9 @@ pub struct ConnectionConfig {
     pub query_timeout: Option<Duration>,
     /// Asynchronous connection pool settings.
     pub pool: PoolConfig,
+    /// Open connections with wire-level read-only access mode enforced.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl fmt::Debug for ConnectionConfig {
@@ -205,6 +208,7 @@ impl fmt::Debug for ConnectionConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("query_timeout", &self.query_timeout)
             .field("pool", &self.pool)
+            .field("read_only", &self.read_only)
             .finish()
     }
 }
@@ -220,6 +224,7 @@ impl Default for ConnectionConfig {
             connect_timeout: Duration::from_secs(10),
             query_timeout: Some(Duration::from_secs(30)),
             pool: PoolConfig::default(),
+            read_only: false,
         }
     }
 }
@@ -268,6 +273,12 @@ impl ConnectionConfig {
     /// Sets the target database or graph name.
     pub fn with_database(mut self, database: impl Into<String>) -> Self {
         self.database = Some(database.into());
+        self
+    }
+
+    /// Sets wire-level read-only access enforcement for connections using this config.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 

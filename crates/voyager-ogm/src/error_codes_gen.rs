@@ -49,6 +49,9 @@ impl ErrorCode {
         Self::ConfigError,
         Self::UntrustedSchemaCommand,
         Self::InvalidSchema,
+        Self::ReadOnlyUnsupported,
+        Self::ReadOnlyViolation,
+        Self::DestructiveOperationBlocked,
     ];
 
     /// Returns the static screaming-snake-case representation of this error code.
@@ -99,6 +102,9 @@ impl ErrorCode {
             Self::ConfigError => "CONFIG_ERROR",
             Self::UntrustedSchemaCommand => "UNTRUSTED_SCHEMA_COMMAND",
             Self::InvalidSchema => "INVALID_SCHEMA",
+            Self::ReadOnlyUnsupported => "READ_ONLY_UNSUPPORTED",
+            Self::ReadOnlyViolation => "READ_ONLY_VIOLATION",
+            Self::DestructiveOperationBlocked => "DESTRUCTIVE_OPERATION_BLOCKED",
         }
     }
 
@@ -151,6 +157,9 @@ impl ErrorCode {
             Self::ConfigError => "user",
             Self::UntrustedSchemaCommand => "user",
             Self::InvalidSchema => "user",
+            Self::ReadOnlyUnsupported => "user",
+            Self::ReadOnlyViolation => "user",
+            Self::DestructiveOperationBlocked => "user",
         }
     }
 }
@@ -202,6 +211,9 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("CONFIG_ERROR", "user"),
     ("UNTRUSTED_SCHEMA_COMMAND", "user"),
     ("INVALID_SCHEMA", "user"),
+    ("READ_ONLY_UNSUPPORTED", "user"),
+    ("READ_ONLY_VIOLATION", "user"),
+    ("DESTRUCTIVE_OPERATION_BLOCKED", "user"),
     ("SCHEMA_VALIDATION_ERROR", "user"),
     ("FIELD_CONSTRAINT_ERROR", "user"),
     ("DUCKDB_MULTISTATEMENT_PARAMS", "engine"),
@@ -212,7 +224,6 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("UNDIRECTED_TRAVERSAL", "user"),
     ("RUNTIME_PARAM_KEY_COLLISION", "user"),
     ("DRIVER_OPTION_IGNORED", "engine"),
-    ("PROFILE_GUARDRAIL_NOT_ENFORCED", "user"),
     ("MIGRATION_STEP_WARNING", "engine"),
     ("BRIDGE_CANCEL_UNSUPPORTED", "engine"),
 ];

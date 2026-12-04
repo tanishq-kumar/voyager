@@ -61,6 +61,8 @@ pub struct ExecuteOptions {
     pub bookmarks: Option<Vec<String>>,
     /// Optional cooperative cancellation handle monitored while awaiting I/O.
     pub cancel: Option<CancelHandle>,
+    /// Optional per-call read-only override (`Some(true)` enforces read-only wire mode).
+    pub read_only: Option<bool>,
 }
 
 impl ExecuteOptions {
@@ -99,6 +101,12 @@ impl ExecuteOptions {
         self
     }
 
+    /// Sets the per-call read-only enforcement flag.
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = Some(read_only);
+        self
+    }
+
     /// Returns `true` when no per-call option fields are set.
     pub fn is_empty(&self) -> bool {
         self.database.is_none()
@@ -106,6 +114,7 @@ impl ExecuteOptions {
             && self.tx_metadata.is_none()
             && self.bookmarks.is_none()
             && self.cancel.is_none()
+            && self.read_only.is_none()
     }
 
     /// Validates caller-supplied options before dispatching I/O.
@@ -974,6 +983,26 @@ where
     }
 }
 
+/// Resolves the effective read-only mode for one operation.
+///
+/// A caller may only make an operation stricter: requesting read-only inside an
+/// existing read-write transaction cannot be enforced by the wire protocol, so it
+/// is rejected instead of silently ignored. Requesting read-write on a read-only
+/// connection is ignored and the connection stays read-only.
+pub fn resolve_read_only_mode(
+    connection_read_only: bool,
+    in_transaction: bool,
+    requested: Option<bool>,
+) -> Result<bool> {
+    if requested == Some(true) && in_transaction && !connection_read_only {
+        return Err(NetError::ReadOnlyViolation(
+            "cannot enforce per-call read-only mode inside an existing read-write transaction"
+                .to_string(),
+        ));
+    }
+    Ok(connection_read_only || requested == Some(true))
+}
+
 /// High-level asynchronous database engine interface.
 #[async_trait]
 pub trait AsyncEngine: Send + Sync {
@@ -998,6 +1027,16 @@ mod tests {
     #[test]
     fn result_mode_default_is_arrow() {
         assert_eq!(ResultMode::default(), ResultMode::Arrow);
+    }
+
+    #[test]
+    fn per_call_read_only_can_only_tighten() {
+        assert!(!resolve_read_only_mode(false, false, None).unwrap());
+        assert!(resolve_read_only_mode(false, false, Some(true)).unwrap());
+        assert!(resolve_read_only_mode(true, false, Some(false)).unwrap());
+        assert!(resolve_read_only_mode(true, true, Some(true)).unwrap());
+        let err = resolve_read_only_mode(false, true, Some(true)).unwrap_err();
+        assert!(matches!(err, NetError::ReadOnlyViolation(_)));
     }
 
     #[test]

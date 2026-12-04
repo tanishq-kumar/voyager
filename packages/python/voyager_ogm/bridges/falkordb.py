@@ -34,9 +34,23 @@ from voyager_ogm.entities import (
     GraphRelationship,
     convert_driver_value,
 )
-from voyager_ogm.errors import VoyagerError, format_diagnostic, wrap_driver_error
+from voyager_ogm.errors import (
+    ReadOnlyViolation,
+    VoyagerError,
+    format_diagnostic,
+    wrap_driver_error,
+)
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json, Point, to_iso_duration
+
+
+def _bulk_read_only_error() -> ReadOnlyViolation:
+    """Builds the coded error for bulk writes on a read-only bridge."""
+    return ReadOnlyViolation(
+        "bulk execution is not allowed in read-only mode",
+        code="READ_ONLY_VIOLATION",
+        context={"engine": "falkordb", "layer": "bridge"},
+    )
 
 
 def _adapt_falkordb_value(val: Any) -> Any:
@@ -273,7 +287,13 @@ class FalkorDBBridge:
         called on this bridge.
     """
 
-    def __init__(self, connection: Any, graph_name: str = "voyager_graph") -> None:
+    def __init__(
+        self,
+        connection: Any,
+        graph_name: str = "voyager_graph",
+        *,
+        read_only: bool = False,
+    ) -> None:
         """Initializes FalkorDBBridge.
 
         A FalkorDB server holds several independent named graphs, and every query runs
@@ -285,8 +305,10 @@ class FalkorDBBridge:
             connection: FalkorDB client or Graph instance.
             graph_name: Name of the graph to use when a FalkorDB client is provided.
                 Ignored when a Graph instance is passed; its own name is used.
+            read_only: Route queries through ``GRAPH.RO_QUERY`` and reject constraint mutations.
         """
         self.dialect = "falkordb"
+        self.read_only = bool(read_only)
         self._graph_name = graph_name
         if hasattr(connection, "select_graph"):
             self.client = connection
@@ -342,6 +364,19 @@ class FalkorDBBridge:
         client = getattr(self, "client", None)
         parsed_constraint = _parse_falkordb_constraint_command(statement)
         if parsed_constraint is not None:
+            if self.read_only:
+                action = parsed_constraint[0]
+                raise wrap_driver_error(
+                    RuntimeError(
+                        f"FalkorDB GRAPH.CONSTRAINT {action} is not allowed in read-only mode"
+                    ),
+                    code="READ_ONLY_VIOLATION",
+                    message=(
+                        f"FalkorDB GRAPH.CONSTRAINT {action} is not allowed in read-only mode"
+                    ),
+                    engine="falkordb",
+                    backend="bridge",
+                )
             return self._execute_constraint_command(parsed_constraint, db=db, timeout=to)
         params = _adapt_falkordb_parameters(parameters or {})
         target_graph = (
@@ -352,8 +387,20 @@ class FalkorDBBridge:
         query_kwargs: dict[str, Any] = {}
         if to is not None:
             query_kwargs["timeout"] = max(1, math.ceil(to * 1000))
+        if self.read_only and not hasattr(target_graph, "ro_query"):
+            raise wrap_driver_error(
+                RuntimeError(
+                    "FalkorDB driver does not support GRAPH.RO_QUERY, so read-only mode cannot be enforced"
+                ),
+                code="READ_ONLY_UNSUPPORTED",
+                engine="falkordb",
+                backend="bridge",
+            )
         try:
-            res = target_graph.query(statement, params, **query_kwargs)
+            if self.read_only:
+                res = target_graph.ro_query(statement, params, **query_kwargs)
+            else:
+                res = target_graph.query(statement, params, **query_kwargs)
         except Exception as e:
             stmt_lower = statement.strip().lower()
             leading = " ".join(stmt_lower.split()[:3])
@@ -368,6 +415,10 @@ class FalkorDBBridge:
                 )
             )
             err_msg = str(e).lower()
+            if "ro_query" in err_msg and "read-only" in err_msg:
+                raise wrap_driver_error(
+                    e, code="READ_ONLY_VIOLATION", engine="falkordb", backend="bridge"
+                ) from e
             if "timed out" in err_msg:
                 raise wrap_driver_error(
                     e, code="TIMEOUT", engine="falkordb", backend="bridge"
@@ -608,6 +659,8 @@ class FalkorDBBridge:
         Returns:
             BulkExecutionResult summary.
         """
+        if self.read_only:
+            raise _bulk_read_only_error()
         start_time = time.perf_counter()
         statement = ""
         total_records = 0
@@ -703,14 +756,30 @@ class FalkorDBBridge:
 class AsyncFalkorDBBridge:
     """Asynchronous FalkorDB driver bridge using asyncio worker threads."""
 
-    def __init__(self, connection: Any, graph_name: str = "voyager_graph") -> None:
+    def __init__(
+        self,
+        connection: Any,
+        graph_name: str = "voyager_graph",
+        *,
+        read_only: bool = False,
+    ) -> None:
         """Initializes AsyncFalkorDBBridge.
 
         Args:
             connection: FalkorDB client or Graph instance.
             graph_name: Target graph key name if a FalkorDB instance is provided.
+            read_only: Route queries through ``GRAPH.RO_QUERY``.
         """
-        self.sync_bridge = FalkorDBBridge(connection, graph_name=graph_name)
+        self.sync_bridge = FalkorDBBridge(connection, graph_name=graph_name, read_only=read_only)
+
+    @property
+    def read_only(self) -> bool:
+        """Whether read-only mode (``GRAPH.RO_QUERY``) is enabled."""
+        return self.sync_bridge.read_only
+
+    @read_only.setter
+    def read_only(self, value: bool) -> None:
+        self.sync_bridge.read_only = bool(value)
 
     @property
     def dialect(self) -> str:

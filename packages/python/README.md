@@ -175,6 +175,27 @@ payload = json.dumps(node, default=json_default)
 
 In `execute_to_polars()` and `execute_to_arrow()`, entity columns contain the same `.to_dict()` shape serialized as JSON text (and native Arrow columns carry `voyager.encoding="json"` and, when homogeneous, `voyager.kind` metadata). SQL:2023 PGQ (PostgreSQL 19 and DuckPGQ) projects scalar columns only.
 
+## Read-only and protected sessions
+
+`Session(uri, read_only=True)` and `AsyncSession(uri, read_only=True)` reject
+mutating `Query` objects before any I/O and ask the server to reject raw writes
+(Neo4j/Memgraph read access mode, PostgreSQL/Apache AGE read-only transactions,
+FalkorDB `GRAPH.RO_QUERY`). A DuckDB file is opened in DuckDB's own read-only
+mode. When Voyager cannot enforce read-only for a backend or a caller-supplied
+handle, construction raises `READ_ONLY_UNSUPPORTED` instead of silently running
+writes; pass a URI or a handle that is already read-only.
+
+`read_only` is a guardrail, not a security boundary. Database-role permissions
+are the security boundary. Raw statement strings are not keyword-scanned
+client-side, and a caller-supplied driver/bridge is never mutated.
+
+`protected=True` blocks destructive clauses, known destructive procedures, and
+SchemaManager drop helpers unless `allow_destructive=True` is also set.
+`dry_run=True` still runs these governance checks without network I/O and
+reports `validated=False` for raw strings that were not parsed. `add_hook(...)`
+can veto every execution path, including streams, columnar exports, and bulk
+batches, through `before_execute`.
+
 ## Features
 
 - **Multi-dialect query compilation** for openCypher, SQL:2023 PGQ (`GRAPH_TABLE`), ISO GQL, and Apache AGE ([overview](https://github.com/tanishq-kumar/voyager/blob/main/README.md#1-multi-dialect-query-compilation), [example](https://github.com/tanishq-kumar/voyager/blob/main/examples/python/08_multi_dialect_compilation.py)).

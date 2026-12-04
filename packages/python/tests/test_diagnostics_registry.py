@@ -1019,6 +1019,9 @@ fn with_literals<'a>(_: &'a str) -> ConformanceDiagnostic {
         }
         expected_error_examples: dict[str, str] = {
             "INVALID_SPEC": "INVALID_SPEC",
+            "READ_ONLY_VIOLATION": "READ_ONLY_VIOLATION",
+            "READ_ONLY_UNSUPPORTED": "READ_ONLY_UNSUPPORTED",
+            "DESTRUCTIVE_OPERATION_BLOCKED": "DESTRUCTIVE_OPERATION_BLOCKED",
         }
 
         data = tomllib.loads(

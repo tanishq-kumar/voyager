@@ -89,12 +89,22 @@ class CompiledQuery:
         parameters: Deterministic dictionary mapping parameter names (e.g. 'p0') to values.
         execution_mode: Query execution mode ('normal', 'explain', 'profile', 'explain_and_profile').
         columns: List of projected column metadata items.
+        contains_mutation: Whether the compiled AST has a mutating clause, or ``None``
+            when the value was hand-built or deserialized without mutation metadata.
+        contains_destructive_mutation: Whether the compiled AST has a destructive clause,
+            or ``None`` when unknown.
+        mutation_clause: Canonical keyword of the first mutating clause, if known.
+        destructive_clause: Canonical keyword of the first destructive clause, if known.
     """
 
     statement: str
     parameters: dict[str, Any]
     execution_mode: str = "normal"
     columns: list[ColumnMeta] = dc_field(default_factory=list)
+    contains_mutation: bool | None = None
+    contains_destructive_mutation: bool | None = None
+    mutation_clause: str | None = None
+    destructive_clause: str | None = None
 
 
 @dataclass(frozen=True)
@@ -255,6 +265,35 @@ class Query:
         if callable(has_mut):
             return bool(has_mut())
         return False
+
+    def contains_mutation(self) -> bool:
+        """Returns True if the query AST contains any mutation clause."""
+        return self.has_mutations()
+
+    def has_destructive_mutations(self) -> bool:
+        """Returns True if this query contains any destructive clauses (DELETE, DETACH DELETE, REMOVE)."""
+        has_dest = getattr(self._native, "has_destructive_mutations", None)
+        if callable(has_dest):
+            return bool(has_dest())
+        return False
+
+    def contains_destructive_mutation(self) -> bool:
+        """Returns True if the query AST contains any destructive mutation clause."""
+        return self.has_destructive_mutations()
+
+    def _first_mutation_clause(self) -> str | None:
+        fn = getattr(self._native, "first_mutation_clause", None)
+        if callable(fn):
+            val = fn()
+            return str(val) if val is not None else None
+        return None
+
+    def _first_destructive_clause(self) -> str | None:
+        fn = getattr(self._native, "first_destructive_clause", None)
+        if callable(fn):
+            val = fn()
+            return str(val) if val is not None else None
+        return None
 
     def explain(self) -> Query:
         """Sets execution mode to explain (dry run plan explanation without query execution).
@@ -2109,6 +2148,10 @@ class Query:
             parameters=res["parameters"],
             execution_mode=res.get("execution_mode", "normal"),
             columns=cols,
+            contains_mutation=res.get("contains_mutation"),
+            contains_destructive_mutation=res.get("contains_destructive_mutation"),
+            mutation_clause=res.get("mutation_clause"),
+            destructive_clause=res.get("destructive_clause"),
         )
 
     def extract_topology(self) -> dict[str, Any]:

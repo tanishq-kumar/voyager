@@ -121,6 +121,9 @@ class NativeQueryBuilder:
     def aggregate(self, var: str, prop: str, func: str, alias: str | None = None) -> None: ...
     def order_by(self, var: str, prop: str, ascending: bool) -> None: ...
     def has_mutations(self) -> bool: ...
+    def has_destructive_mutations(self) -> bool: ...
+    def first_mutation_clause(self) -> str | None: ...
+    def first_destructive_clause(self) -> str | None: ...
     def import_match_patterns(
         self, other: NativeQueryBuilder, seen_vars: list[str] | None = None
     ) -> list[str]: ...
@@ -559,6 +562,15 @@ class NativeClient:
         test_on_idle_after: float | None = 30.0,
         acquire_timeout: float | None = None,
     ) -> None: ...
+    @staticmethod
+    def connect_read_only(
+        uri: str,
+        max_size: int = 10,
+        age: bool = False,
+        acquire_timeout: float | None = None,
+    ) -> NativeClient: ...
+    @property
+    def read_only(self) -> bool: ...
     @property
     def uri(self) -> str: ...
     @property
@@ -575,6 +587,7 @@ class NativeClient:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeQueryResult: ...
     async def execute(
         self,
@@ -585,6 +598,7 @@ class NativeClient:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeQueryResult: ...
     def execute_arrow_sync(
         self,
@@ -595,6 +609,7 @@ class NativeClient:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeQueryResult: ...
     async def execute_arrow(
         self,
@@ -605,6 +620,7 @@ class NativeClient:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeQueryResult: ...
     def stream_sync(
         self,
@@ -616,6 +632,7 @@ class NativeClient:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeResultStream: ...
     async def stream(
         self,
@@ -627,6 +644,7 @@ class NativeClient:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeResultStream: ...
     def _pool_metrics(self) -> dict[str, int]: ...
     def ping_sync(self) -> bool: ...
@@ -638,6 +656,7 @@ class NativeClient:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeTransaction: ...
     async def begin_transaction(
         self,
@@ -646,6 +665,7 @@ class NativeClient:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeTransaction: ...
     def close(self) -> None: ...
     async def close_async(self) -> None: ...
@@ -673,6 +693,7 @@ class NativeTransaction:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeQueryResult: ...
     async def execute(
         self,
@@ -683,6 +704,7 @@ class NativeTransaction:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeQueryResult: ...
     def execute_arrow_sync(
         self,
@@ -693,6 +715,7 @@ class NativeTransaction:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeQueryResult: ...
     async def execute_arrow(
         self,
@@ -703,6 +726,7 @@ class NativeTransaction:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeQueryResult: ...
     def stream_sync(
         self,
@@ -714,6 +738,7 @@ class NativeTransaction:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeResultStream: ...
     async def stream(
         self,
@@ -725,6 +750,7 @@ class NativeTransaction:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         cancel: CancelHandle | None = None,
+        read_only: bool | None = None,
     ) -> NativeResultStream: ...
     def commit_sync(self) -> None: ...
     async def commit(self) -> None: ...

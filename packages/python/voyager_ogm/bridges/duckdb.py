@@ -54,6 +54,7 @@ from voyager_ogm.codecs import (
 )
 from voyager_ogm.entities import json_default
 from voyager_ogm.errors import (
+    ReadOnlyViolation,
     _mark_coroutine_function,
     _transaction_error,
     capture_caller_location,
@@ -62,6 +63,16 @@ from voyager_ogm.errors import (
 )
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json
+
+
+def _bulk_read_only_error() -> ReadOnlyViolation:
+    """Builds the coded error for bulk writes on a read-only bridge."""
+    return ReadOnlyViolation(
+        "bulk execution is not allowed in read-only mode",
+        code="READ_ONLY_VIOLATION",
+        context={"engine": "duckdb", "layer": "bridge"},
+    )
+
 
 #: Statements that need the DuckPGQ extension loaded on the DuckDB connection.
 _DUCKPGQ_STATEMENT_PATTERN = re.compile(r"\bGRAPH_TABLE\b|\bPROPERTY\s+GRAPH\b", re.IGNORECASE)
@@ -476,6 +487,7 @@ class DuckDbBridge:
         self.con = connection
         self._graph_name = graph_name
         self._install_duckpgq = install_duckpgq
+        self.read_only = False
         self._duckpgq_loaded = False
         self.dialect = "duckpgq"
 
@@ -912,6 +924,8 @@ class DuckDbBridge:
         Returns:
             BulkExecutionResult metrics.
         """
+        if self.read_only:
+            raise _bulk_read_only_error()
         start_time = time.perf_counter()
         statement = ""
         total_records = 0
@@ -1321,6 +1335,15 @@ class AsyncDuckDbBridge:
     @graph_name.setter
     def graph_name(self, value: str | None) -> None:
         self.sync_bridge.graph_name = value
+
+    @property
+    def read_only(self) -> bool:
+        """Whether the wrapped DuckDB connection was opened read-only."""
+        return self.sync_bridge.read_only
+
+    @read_only.setter
+    def read_only(self, value: bool) -> None:
+        self.sync_bridge.read_only = bool(value)
 
     @property
     def dialect(self) -> str:

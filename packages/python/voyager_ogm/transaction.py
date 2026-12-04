@@ -369,6 +369,7 @@ class Transaction:
         timeout: float | None = None,
         tx_metadata: Any = None,
         bookmarks: Any = None,
+        dry_run: bool = False,
     ) -> Any:
         """Executes a query through this transaction.
 
@@ -379,6 +380,7 @@ class Transaction:
             timeout: Optional per-statement timeout in seconds.
             tx_metadata: Optional metadata override.
             bookmarks: Optional bookmarks override.
+            dry_run: Compile and validate parameters without performing network I/O.
 
         Returns:
             The session execution result.
@@ -398,8 +400,9 @@ class Transaction:
                 timeout=effective_timeout,
                 tx_metadata=meta,
                 bookmarks=bms,
+                dry_run=dry_run,
             )
-        return self._session.execute(query_or_statement, parameters)
+        return self._session.execute(query_or_statement, parameters, dry_run=dry_run)
 
     def execute_to_polars(
         self,
@@ -1157,6 +1160,7 @@ class AsyncTransaction:
         timeout: float | None = None,
         tx_metadata: Any = None,
         bookmarks: Any = None,
+        dry_run: bool = False,
     ) -> Any:
         """Executes a query through this transaction."""
         self._ensure_can_execute()
@@ -1174,8 +1178,9 @@ class AsyncTransaction:
                 timeout=effective_timeout,
                 tx_metadata=meta,
                 bookmarks=bms,
+                dry_run=dry_run,
             )
-        return await self._session.execute(query_or_statement, parameters)
+        return await self._session.execute(query_or_statement, parameters, dry_run=dry_run)
 
     @_mark_coroutine_function
     def execute_to_polars(

@@ -317,6 +317,10 @@ pub(crate) fn compile_with_warnings(
     .map_err(|error| CompileFailure::new(error, &warnings))?;
 
     compiled.warnings = warnings;
+    compiled.mutation_clause = arena.first_mutation_clause().map(str::to_string);
+    compiled.destructive_clause = arena.first_destructive_clause().map(str::to_string);
+    compiled.contains_mutation = Some(compiled.mutation_clause.is_some());
+    compiled.contains_destructive_mutation = Some(compiled.destructive_clause.is_some());
     Ok(compiled)
 }
 

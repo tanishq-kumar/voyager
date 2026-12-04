@@ -1080,6 +1080,107 @@ pub enum AstNode {
     },
 }
 
+/// Procedure-name prefixes known to write to the graph or schema.
+///
+/// Unknown procedures are deliberately not blocked client-side; wire-level read-only
+/// enforcement remains the backstop for them.
+const MUTATING_PROCEDURE_PREFIXES: &[&str] = &[
+    "apoc.create.",
+    "apoc.merge.",
+    "apoc.refactor.",
+    "apoc.periodic.",
+    "apoc.nodes.create",
+    "apoc.nodes.delete",
+    "apoc.schema.assert",
+    "apoc.cypher.doit",
+    "apoc.cypher.runwrite",
+    "apoc.cypher.runmanywrite",
+    "apoc.trigger.",
+    "apoc.index.",
+    "apoc.import.",
+    "db.create",
+    "db.index.fulltext.create",
+    "db.index.fulltext.drop",
+    "db.index.vector.create",
+    "db.index.vector.drop",
+    "db.idx.fulltext.create",
+    "db.idx.fulltext.drop",
+    "db.idx.vector.create",
+    "db.idx.vector.drop",
+    "db.constraint.create",
+    "db.constraint.drop",
+    "db.constraints.create",
+    "db.constraints.drop",
+    "gds.graph.project",
+];
+
+/// Procedure-name prefixes treated as destructive for protected sessions.
+const DESTRUCTIVE_PROCEDURE_PREFIXES: &[&str] = &[
+    "apoc.periodic.",
+    "apoc.cypher.doit",
+    "apoc.cypher.runwrite",
+    "apoc.cypher.runmanywrite",
+    "apoc.refactor.delete",
+    "apoc.refactor.merge",
+    "apoc.nodes.delete",
+];
+
+fn procedure_full_name(namespace: Option<&str>, procedure: &str) -> String {
+    match namespace {
+        Some(namespace) if !namespace.is_empty() => format!("{namespace}.{procedure}"),
+        _ => procedure.to_string(),
+    }
+}
+
+fn procedure_last_segment(full: &str) -> &str {
+    full.rsplit('.').next().unwrap_or(full)
+}
+
+/// Returns `true` when a procedure call is known to mutate graph data or schema.
+pub(crate) fn procedure_is_mutating(namespace: Option<&str>, procedure: &str) -> bool {
+    let full = procedure_full_name(namespace, procedure).to_ascii_lowercase();
+    if MUTATING_PROCEDURE_PREFIXES
+        .iter()
+        .any(|prefix| full.starts_with(prefix))
+    {
+        return true;
+    }
+    if full.ends_with(".write") || full.ends_with(".mutate") {
+        return true;
+    }
+    let last = procedure_last_segment(&full);
+    last.starts_with("write")
+        || last.starts_with("mutate")
+        || last.starts_with("create")
+        || last.starts_with("update")
+        || last.starts_with("insert")
+        || last.starts_with("delete")
+        || last.starts_with("detach")
+        || last.starts_with("drop")
+        || last.starts_with("remove")
+        || last.starts_with("purge")
+        || last.starts_with("merge")
+        || last.starts_with("set")
+}
+
+/// Returns `true` when a procedure call is known to destroy data or schema.
+pub(crate) fn procedure_is_destructive(namespace: Option<&str>, procedure: &str) -> bool {
+    let full = procedure_full_name(namespace, procedure).to_ascii_lowercase();
+    if DESTRUCTIVE_PROCEDURE_PREFIXES
+        .iter()
+        .any(|prefix| full.starts_with(prefix))
+    {
+        return true;
+    }
+    let last = procedure_last_segment(&full);
+    full.contains(".drop")
+        || last.starts_with("delete")
+        || last.starts_with("detach")
+        || last.starts_with("drop")
+        || last.starts_with("remove")
+        || last.starts_with("purge")
+}
+
 impl AstNode {
     /// Returns the primary variable name if defined on this node or relationship pattern.
     pub fn variable(&self) -> Option<&str> {
@@ -1112,6 +1213,42 @@ impl AstNode {
             } => expr.collect_labels(),
             _ => Vec::new(),
         }
+    }
+
+    /// Returns the canonical clause keyword if this AST node represents a mutation.
+    pub fn mutation_clause_name(&self) -> Option<&'static str> {
+        match self {
+            Self::CreateClause { .. } => Some("CREATE"),
+            Self::MergeClause { .. } => Some("MERGE"),
+            Self::SetClause { .. } | Self::SetItem { .. } => Some("SET"),
+            Self::DeleteClause { detach: true, .. } => Some("DETACH DELETE"),
+            Self::DeleteClause { detach: false, .. } => Some("DELETE"),
+            Self::RemoveClause { .. } => Some("REMOVE"),
+            Self::ProcedureCall {
+                namespace,
+                procedure,
+                ..
+            } if procedure_is_mutating(namespace.as_deref(), procedure) => Some("CALL"),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this AST node represents any graph mutation clause.
+    pub fn is_mutation(&self) -> bool {
+        self.mutation_clause_name().is_some()
+    }
+
+    /// Returns `true` if this AST node represents a destructive mutation (`DELETE`, `DETACH DELETE`, `REMOVE`).
+    pub fn is_destructive_mutation(&self) -> bool {
+        matches!(self, Self::DeleteClause { .. } | Self::RemoveClause { .. })
+            || matches!(
+                self,
+                Self::ProcedureCall {
+                    namespace,
+                    procedure,
+                    ..
+                } if procedure_is_destructive(namespace.as_deref(), procedure)
+            )
     }
 }
 
@@ -1240,5 +1377,31 @@ impl QueryAstArena {
     #[inline(always)]
     pub fn into_nodes(self) -> Vec<AstNode> {
         self.nodes
+    }
+
+    /// Returns `true` if the arena contains any mutation AST node (`CREATE`, `MERGE`, `SET`, `DELETE`, `DETACH DELETE`, `REMOVE`).
+    pub fn contains_mutation(&self) -> bool {
+        self.first_mutation_clause().is_some()
+    }
+
+    /// Returns `true` if the arena contains any destructive mutation AST node (`DELETE`, `DETACH DELETE`, `REMOVE`).
+    pub fn contains_destructive_mutation(&self) -> bool {
+        self.first_destructive_clause().is_some()
+    }
+
+    /// Returns the canonical keyword of the first mutation clause in the arena, if any.
+    pub fn first_mutation_clause(&self) -> Option<&'static str> {
+        self.nodes.iter().find_map(AstNode::mutation_clause_name)
+    }
+
+    /// Returns the canonical keyword of the first destructive mutation clause in the arena, if any.
+    pub fn first_destructive_clause(&self) -> Option<&'static str> {
+        self.nodes.iter().find_map(|node| {
+            if node.is_destructive_mutation() {
+                node.mutation_clause_name()
+            } else {
+                None
+            }
+        })
     }
 }

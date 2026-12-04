@@ -355,6 +355,12 @@ impl FalkorQueryResult {
         let items = match resp {
             RespValue::Array(Some(arr)) => arr,
             RespValue::Error(err) => {
+                if crate::circuit::is_read_only_rejection(None, &err) {
+                    return Err(NetError::ReadOnlyViolation(format!(
+                        "FalkorDB read-only error: {}",
+                        err
+                    )));
+                }
                 if err.to_ascii_lowercase().contains("timed out") {
                     return Err(NetError::Timeout(format!(
                         "FalkorDB query timed out: {}",
@@ -611,6 +617,12 @@ impl FalkorCompactResult {
         let items = match resp {
             RespValue::Array(Some(arr)) => arr,
             RespValue::Error(err) => {
+                if crate::circuit::is_read_only_rejection(None, &err) {
+                    return Err(NetError::ReadOnlyViolation(format!(
+                        "FalkorDB read-only error: {}",
+                        err
+                    )));
+                }
                 if err.to_ascii_lowercase().contains("timed out") {
                     return Err(NetError::Timeout(format!(
                         "FalkorDB query timed out: {}",

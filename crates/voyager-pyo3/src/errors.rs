@@ -28,6 +28,8 @@ pub(crate) enum PyErrorKind {
     Transaction,
     /// `SchemaValidationError` (subclass of `VoyagerError`) for `INVALID_SCHEMA`.
     SchemaValidation,
+    /// `ReadOnlyViolation` (subclass of `VoyagerRuntimeError`) for `READ_ONLY_VIOLATION`.
+    ReadOnlyViolation,
     /// `NotImplementedError` used by schema DDL helpers for unsupported dialects/features.
     NotImplemented,
 }
@@ -206,6 +208,8 @@ pub(crate) fn prepare_err(
         PyErrorKind::Transaction
     } else if code == ErrorCode::InvalidSchema {
         PyErrorKind::SchemaValidation
+    } else if code == ErrorCode::ReadOnlyViolation {
+        PyErrorKind::ReadOnlyViolation
     } else {
         PyErrorKind::Voyager
     };
@@ -326,6 +330,12 @@ pub(crate) fn build_py_err(converted: ConvertedError) -> PyErr {
             PyErrorKind::SchemaValidation => py
                 .import("voyager_ogm.errors")
                 .and_then(|m| m.getattr("SchemaValidationError"))
+                .and_then(|cls| cls.call1((converted.message.as_str(),)))
+                .map(PyErr::from_value)
+                .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),
+            PyErrorKind::ReadOnlyViolation => py
+                .import("voyager_ogm.errors")
+                .and_then(|m| m.getattr("ReadOnlyViolation"))
                 .and_then(|cls| cls.call1((converted.message.as_str(),)))
                 .map(PyErr::from_value)
                 .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),
