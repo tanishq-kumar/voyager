@@ -10,8 +10,13 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
+
+mod config_cmd;
+mod logging;
+mod migrate;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
@@ -58,6 +63,18 @@ Exit codes:
     after_help = EXIT_HELP
 )]
 struct Cli {
+    /// Load environment variables from an explicit .env file (opt-in only)
+    #[arg(long, global = true, value_name = "PATH")]
+    env_file: Option<PathBuf>,
+
+    /// Increase diagnostic log verbosity on stderr (`-v` info, `-vv` debug)
+    #[arg(short = 'v', long = "verbose", global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+
+    /// Suppress warnings and informational diagnostics on stderr
+    #[arg(short = 'q', long = "quiet", global = true, conflicts_with = "verbose")]
+    quiet: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -87,6 +104,10 @@ enum Commands {
         /// Environment variable holding the password (never pass a password on the command line)
         #[arg(long, value_name = "VAR")]
         password_env: Option<String>,
+
+        /// Named configuration profile from voyager.toml / pyproject.toml
+        #[arg(long)]
+        profile: Option<String>,
     },
 
     /// Print a live database's graph schema (labels, relationship types, properties, constraints, indexes)
@@ -109,18 +130,22 @@ enum Commands {
     )]
     Introspect {
         /// Connection URI (bolt://, neo4j://, redis://, falkordb://, postgresql://...?graph=<name>)
-        #[arg(long)]
-        uri: String,
+        #[arg(long, env = "VOYAGER_URI", required_unless_present_any = ["profile", "env_file"])]
+        uri: Option<String>,
 
-        /// Output format
-        #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
+        /// Named configuration profile from voyager.toml / pyproject.toml
+        #[arg(long)]
+        profile: Option<String>,
+
+        /// Output format (overrides `[ui] format`)
+        #[arg(short, long, value_enum)]
+        format: Option<OutputFormat>,
 
         /// Username (overrides the URI userinfo); omit it for servers that do not authenticate
         #[arg(long)]
         username: Option<String>,
 
-        /// Environment variable holding the password (never pass a password on the command line)
+        /// Environment variable holding the password (never pass on the command line)
         #[arg(long, value_name = "VAR")]
         password_env: Option<String>,
 
@@ -144,12 +169,12 @@ enum Commands {
         input: String,
 
         /// Target dialect (cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq, and aliases)
-        #[arg(short, long, default_value = "cypher", value_name = "DIALECT")]
-        dialect: String,
+        #[arg(short, long, value_name = "DIALECT")]
+        dialect: Option<String>,
 
-        /// Output format
-        #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
+        /// Output format (overrides `[ui] format`)
+        #[arg(short, long, value_enum)]
+        format: Option<OutputFormat>,
 
         /// Print the parameters to stderr after the statement (text format only)
         #[arg(long)]
@@ -168,8 +193,8 @@ enum Commands {
         no_optimize: bool,
 
         /// Optimiser level: none, standard or aggressive
-        #[arg(long, default_value = "standard", value_name = "LEVEL")]
-        optimization_level: String,
+        #[arg(long, value_name = "LEVEL")]
+        optimization_level: Option<String>,
     },
 
     /// Validate a Query Spec v1 document without compiling output
@@ -190,6 +215,22 @@ enum Commands {
         #[arg(long)]
         check_expected: bool,
     },
+
+    /// Manage versioned schema migrations and report live schema drift
+    #[command(after_help = EXIT_HELP)]
+    Migrate(migrate::MigrateArgs),
+
+    /// Initialize a starter voyager.toml (or [tool.voyager] in pyproject.toml)
+    #[command(after_help = EXIT_HELP)]
+    Init(config_cmd::InitArgs),
+
+    /// Inspect resolved project configuration with secrets redacted
+    #[command(after_help = EXIT_HELP)]
+    Config(config_cmd::ConfigArgs),
+
+    /// Manage trust for executing `[project] schema_command`
+    #[command(after_help = EXIT_HELP)]
+    Trust(config_cmd::TrustArgs),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -335,20 +376,55 @@ impl Failure {
 }
 
 impl Cli {
-    fn output_format(&self) -> OutputFormat {
-        match self.command {
-            Commands::Compile { format, .. } | Commands::Introspect { format, .. } => format,
-            Commands::Doctor { .. } | Commands::Validate { .. } => OutputFormat::Text,
+    fn cli_output_format(&self) -> Option<OutputFormat> {
+        match &self.command {
+            Commands::Compile { format, .. } | Commands::Introspect { format, .. } => *format,
+            Commands::Migrate(args) => args.output_format(),
+            Commands::Init(args) => args.format,
+            Commands::Config(args) => args.output_format(),
+            Commands::Trust(args) => args.format,
+            Commands::Doctor { .. } | Commands::Validate { .. } => Some(OutputFormat::Text),
         }
     }
+}
+
+fn resolve_ui_settings(env_file: Option<&PathBuf>) -> (OutputFormat, bool) {
+    use std::io::IsTerminal as _;
+    let stderr_is_tty = io::stderr().is_terminal();
+    let no_color_env = env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
+    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+        env_file: env_file.cloned(),
+        ..voyager_ogm::config::ConfigLoadOptions::default()
+    })
+    .ok();
+    let format = if cfg
+        .as_ref()
+        .is_some_and(|c| c.ui.format.eq_ignore_ascii_case("json"))
+    {
+        OutputFormat::Json
+    } else {
+        OutputFormat::Text
+    };
+    let use_color = cfg.as_ref().map_or_else(
+        || stderr_is_tty && !no_color_env,
+        |c| c.ui.color && !no_color_env,
+    );
+    (format, use_color)
 }
 
 #[tokio::main]
 pub(crate) async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let output_format = cli.output_format();
+    let (ui_format, ui_color) = resolve_ui_settings(cli.env_file.as_ref());
+    let output_format = cli.cli_output_format().unwrap_or(ui_format);
+    logging::init_cli_logging(
+        cli.verbose,
+        cli.quiet,
+        ui_color,
+        output_format == OutputFormat::Json,
+    );
 
-    match run(cli).await {
+    match run(cli, ui_format).await {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
         Err(failure) => {
             match output_format {
@@ -360,61 +436,107 @@ pub(crate) async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), Failure> {
+async fn run(cli: Cli, ui_format: OutputFormat) -> Result<(), Failure> {
+    let env_file = cli.env_file;
+    let quiet = cli.quiet;
     match cli.command {
         Commands::Doctor {
             uri,
             username,
             password_env,
-        } => run_doctor(uri, username, password_env).await,
+            profile,
+        } => run_doctor(uri, username, password_env, profile, env_file, quiet).await,
         Commands::Introspect {
             uri,
+            profile,
             format,
             username,
             password_env,
             sample_size,
-        } => run_introspect(&uri, format, username, password_env, sample_size).await,
+        } => {
+            run_introspect(IntrospectRequest {
+                uri,
+                profile,
+                format: format.unwrap_or(ui_format),
+                username,
+                password_env,
+                sample_size,
+                env_file,
+                quiet,
+            })
+            .await
+        }
         Commands::Compile {
             input,
             dialect,
             format,
             show_params,
             graph_name,
-            optimize: _,
+            optimize,
             no_optimize,
             optimization_level,
-        } => run_compile(
-            &input,
-            &dialect,
-            format,
+        } => run_compile(CompileRequest {
+            input,
+            dialect,
+            format: format.unwrap_or(ui_format),
             show_params,
             graph_name,
-            !no_optimize,
+            optimize_flag: if optimize {
+                Some(true)
+            } else if no_optimize {
+                Some(false)
+            } else {
+                None
+            },
             optimization_level,
-        ),
+            env_file,
+        }),
         Commands::Validate {
             input,
             check_expected,
         } => run_validate(&input, check_expected),
+        Commands::Migrate(args) => migrate::run_migrate(args, env_file, ui_format, quiet).await,
+        Commands::Init(args) => config_cmd::run_init(args, ui_format),
+        Commands::Config(args) => config_cmd::run_config(args, env_file, ui_format, quiet),
+        Commands::Trust(args) => config_cmd::run_trust(args, env_file, ui_format),
     }
 }
 
-fn run_compile(
-    input: &str,
-    dialect: &str,
+struct CompileRequest {
+    input: String,
+    dialect: Option<String>,
     format: OutputFormat,
     show_params: bool,
     graph_name: Option<String>,
-    optimize: bool,
-    optimization_level: String,
-) -> Result<(), Failure> {
+    optimize_flag: Option<bool>,
+    optimization_level: Option<String>,
+    env_file: Option<PathBuf>,
+}
+
+fn run_compile(req: CompileRequest) -> Result<(), Failure> {
+    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+        env_file: req.env_file,
+        dialect: req.dialect.clone(),
+        optimize: req.optimize_flag,
+        optimization_level: req.optimization_level.clone(),
+        ..voyager_ogm::config::ConfigLoadOptions::default()
+    })
+    .map_err(|err| config_cmd::map_config_err("compile", err))?;
+
+    let dialect = cfg.effective.dialect;
+    let optimize = cfg.effective.optimize;
+    let optimization_level = cfg.effective.optimization_level;
+    let format = req.format;
+    let show_params = req.show_params;
+    let graph_name = req.graph_name.or(cfg.effective.graph_name);
+
     let parsed_dialect: Dialect = dialect.parse().map_err(|error: voyager_ogm::Error| {
         Failure::new(EXIT_INVALID_SPEC, error.code(), error.to_string())
             .with_text_message(format!("{error} ({})", error.code()))
-            .with_context("dialect", Value::String(dialect.to_string()))
+            .with_context("dialect", Value::String(dialect.clone()))
             .with_context("reason", Value::String("unknown_dialect".to_string()))
     })?;
-    let text = read_input(input)?;
+    let text = read_input(&req.input)?;
     let parsed = parse_spec_input(&text)?;
     let options = SpecCompileOptions {
         graph_name,
@@ -607,8 +729,51 @@ async fn run_doctor(
     uri: Option<String>,
     username: Option<String>,
     password_env: Option<String>,
+    profile: Option<String>,
+    env_file: Option<PathBuf>,
+    quiet: bool,
 ) -> Result<(), Failure> {
-    match uri {
+    let explicit_target = uri.is_some()
+        || profile.is_some()
+        || env::var_os("VOYAGER_URI").is_some_and(|v| !v.is_empty())
+        || env::var_os("VOYAGER_PROFILE").is_some_and(|v| !v.is_empty());
+
+    if !explicit_target && env_file.is_none() {
+        if !quiet && (username.is_some() || password_env.is_some()) {
+            eprintln!(
+                "warning: --username and --password-env only apply to doctor --uri; ignoring them"
+            );
+        }
+        print_build_facts();
+        return Ok(());
+    }
+
+    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+        env_file,
+        profile,
+        uri: uri.clone(),
+        username: username.clone(),
+        password_env: password_env.clone(),
+        ..voyager_ogm::config::ConfigLoadOptions::default()
+    })
+    .map_err(|err| config_cmd::map_config_err("doctor", err))?;
+
+    if !quiet {
+        for warning in &cfg.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+
+    let effective_uri = if explicit_target {
+        cfg.effective.uri.clone()
+    } else {
+        uri.or_else(|| {
+            cfg.lookup_env("VOYAGER_URI")
+                .filter(|v| !v.trim().is_empty())
+        })
+    };
+
+    match effective_uri {
         None => {
             if username.is_some() || password_env.is_some() {
                 eprintln!(
@@ -618,8 +783,8 @@ async fn run_doctor(
             print_build_facts();
             Ok(())
         }
-        Some(uri) => {
-            let parsed = connection_uri("doctor", &uri, username, password_env)?;
+        Some(target_uri) => {
+            let parsed = connection_uri_with_config("doctor", &target_uri, &cfg)?;
             let report = probe_connection(&parsed).await?;
             print_connection_report(&parsed, &report);
             Ok(())
@@ -627,44 +792,101 @@ async fn run_doctor(
     }
 }
 
-/// Parses `uri` and applies --username / --password-env.
-fn connection_uri(
+/// Parses `uri` and applies credentials resolved from CLI flags, env / `--env-file`, and config.
+pub(crate) fn connection_uri_with_config(
     command: &str,
     uri: &str,
-    username: Option<String>,
-    password_env: Option<String>,
+    cfg: &voyager_ogm::config::ResolvedVoyagerConfig,
 ) -> Result<ParsedUri, Failure> {
     let mut parsed = ParsedUri::parse(uri).map_err(|error| {
         Failure::check(error.code(), format!("{command}: {error}"))
             .with_context("command", Value::String(command.to_string()))
     })?;
-    let password = match password_env {
-        Some(variable) => Some(env::var(&variable).map_err(|_| {
+    let password = match &cfg.effective.password_env {
+        Some(variable) => Some(cfg.lookup_env(variable).ok_or_else(|| {
             Failure::check(
                 voyager_ogm::ErrorCode::MissingCredentials,
                 format!("{command}: environment variable '{variable}' is not set (--password-env)"),
             )
             .with_context("command", Value::String(command.to_string()))
         })?),
-        None => None,
+        None => cfg.effective.password.clone(),
     };
     apply_credentials(
         command,
         &mut parsed,
-        username.as_deref(),
+        cfg.effective.username.as_deref(),
         password.as_deref(),
     )?;
     Ok(parsed)
 }
 
-async fn run_introspect(
-    uri: &str,
+struct IntrospectRequest {
+    uri: Option<String>,
+    profile: Option<String>,
     format: OutputFormat,
     username: Option<String>,
     password_env: Option<String>,
     sample_size: usize,
-) -> Result<(), Failure> {
-    let parsed = connection_uri("introspect", uri, username, password_env)?;
+    env_file: Option<PathBuf>,
+    quiet: bool,
+}
+
+async fn run_introspect(req: IntrospectRequest) -> Result<(), Failure> {
+    let IntrospectRequest {
+        uri,
+        profile,
+        format,
+        username,
+        password_env,
+        sample_size,
+        env_file,
+        quiet,
+    } = req;
+    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+        env_file,
+        profile,
+        uri,
+        username,
+        password_env,
+        ..voyager_ogm::config::ConfigLoadOptions::default()
+    })
+    .map_err(|err| config_cmd::map_config_err("introspect", err))?;
+
+    if !quiet {
+        for warning in &cfg.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+
+    let target_uri = cfg.effective.uri.as_deref().ok_or_else(|| {
+        config_cmd::map_config_err(
+            "introspect",
+            voyager_ogm::Error::ConfigError(
+                "No connection URI provided: pass --uri, set VOYAGER_URI, or pass --profile"
+                    .to_string(),
+            ),
+        )
+    })?;
+    let mut parsed = connection_uri_with_config("introspect", target_uri, &cfg)?;
+    if let Some(ref g) = cfg.effective.graph_name
+        && matches!(
+            parsed.protocol,
+            DatabaseProtocol::Redis | DatabaseProtocol::Postgres
+        )
+    {
+        parsed.params.insert("graph".to_string(), g.clone());
+        if parsed.protocol == DatabaseProtocol::Redis {
+            parsed.database = Some(g.clone());
+        }
+    }
+    if parsed.protocol == DatabaseProtocol::Postgres
+        && cfg.effective.dialect.eq_ignore_ascii_case("age")
+    {
+        parsed
+            .params
+            .insert("dialect".to_string(), "age".to_string());
+    }
     let options = IntrospectOptions { sample_size };
     let schema = voyager_drivers::introspect(&parsed, &options)
         .await
@@ -950,10 +1172,21 @@ fn apply_credentials(
     }
 
     parsed.auth = Auth::Basic {
-        username: current_user,
-        password: current_password,
+        username: current_user.clone(),
+        password: current_password.clone(),
         realm: None,
     };
+    let password_opt = if current_password.is_empty() {
+        None
+    } else {
+        Some(current_password.as_str())
+    };
+    parsed.raw =
+        voyager_drivers::inject_uri_credentials(&parsed.raw, Some(&current_user), password_opt)
+            .map_err(|error| {
+                Failure::check(error.code(), format!("{command}: {error}"))
+                    .with_context("command", Value::String(command.to_string()))
+            })?;
     Ok(())
 }
 

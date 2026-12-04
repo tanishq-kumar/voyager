@@ -1,0 +1,442 @@
+//! `voyager init`, `voyager config`, and `voyager trust` CLI subcommands.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use clap::{Args, Subcommand};
+use serde_json::{Value, json};
+use voyager_drivers::redact::redact_uri;
+use voyager_ogm::config::{
+    ConfigLoadOptions, InitProjectOptions, ResolvedVoyagerConfig, init_project,
+    list_trusted_commands, load_project_config, revoke_schema_command, trust_schema_command,
+};
+
+use crate::{EXIT_CHECK, EXIT_INVALID_SPEC, EXIT_IO, Failure, OutputFormat, render_json};
+
+#[derive(Args, Debug)]
+pub(crate) struct InitArgs {
+    /// Target directory for the generated configuration (defaults to current directory)
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    pub(crate) dir: PathBuf,
+
+    /// Write `[tool.voyager]` into `pyproject.toml` instead of creating `voyager.toml`
+    #[arg(long)]
+    pub(crate) pyproject: bool,
+
+    /// Overwrite an existing configuration file
+    #[arg(long)]
+    pub(crate) force: bool,
+
+    /// Project name (defaults to the target directory name)
+    #[arg(long)]
+    pub(crate) name: Option<String>,
+
+    /// Default query dialect (`cypher`, `falkordb`, `age`, `iso_gql`, `sql_pgq`, `duck_pgq`)
+    #[arg(long, default_value = "cypher")]
+    pub(crate) dialect: String,
+
+    /// Default migrations directory
+    #[arg(long, default_value = "migrations", value_name = "DIR")]
+    pub(crate) migrations_dir: String,
+
+    /// Output format (overrides `[ui] format`)
+    #[arg(short, long, value_enum)]
+    pub(crate) format: Option<OutputFormat>,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ConfigArgs {
+    #[command(subcommand)]
+    pub(crate) action: ConfigCommands,
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum ConfigCommands {
+    /// Print the resolved configuration across all layers with secrets redacted
+    Show {
+        /// Select a named connection profile
+        #[arg(long)]
+        profile: Option<String>,
+
+        /// Directory to start upward project discovery from (defaults to current directory)
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+
+        /// Output format (overrides `[ui] format`)
+        #[arg(short, long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+}
+
+impl ConfigArgs {
+    pub(crate) fn output_format(&self) -> Option<OutputFormat> {
+        match &self.action {
+            ConfigCommands::Show { format, .. } => *format,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct TrustArgs {
+    /// Project directory to inspect or trust (defaults to current directory)
+    #[arg(long, value_name = "DIR")]
+    pub(crate) dir: Option<PathBuf>,
+
+    /// Remove trust for this project's `schema_command`
+    #[arg(long, conflicts_with = "list")]
+    pub(crate) revoke: bool,
+
+    /// List all trusted `schema_command` entries
+    #[arg(long)]
+    pub(crate) list: bool,
+
+    /// Output format (overrides `[ui] format`)
+    #[arg(short, long, value_enum)]
+    pub(crate) format: Option<OutputFormat>,
+}
+
+pub(crate) fn map_config_err(command: &str, err: voyager_ogm::Error) -> Failure {
+    let code = err.code();
+    let exit_code = match code {
+        voyager_ogm::ErrorCode::IoError | voyager_ogm::ErrorCode::InvalidPath => EXIT_IO,
+        voyager_ogm::ErrorCode::MissingCredentials => EXIT_CHECK,
+        _ => EXIT_INVALID_SPEC,
+    };
+    let msg = format!("{command}: {err}");
+    Failure::new(exit_code, code, msg.clone())
+        .with_text_message(format!("{msg} ({code})"))
+        .with_context("command", Value::String(command.to_string()))
+}
+
+pub(crate) fn run_init(args: InitArgs, default_format: OutputFormat) -> Result<(), Failure> {
+    let opts = InitProjectOptions {
+        dir: args.dir,
+        pyproject: args.pyproject,
+        force: args.force,
+        name: args.name,
+        dialect: args.dialect,
+        migrations_dir: args.migrations_dir,
+    };
+    let created = init_project(&opts).map_err(|err| map_config_err("init", err))?;
+    match args.format.unwrap_or(default_format) {
+        OutputFormat::Json => {
+            let payload = json!({
+                "created": created,
+                "pyproject": args.pyproject,
+            });
+            println!("{}", render_json(&payload));
+        }
+        OutputFormat::Text => {
+            println!("Created {}", created.display());
+            println!(
+                "Tip: keep local secrets in `.voyager.local.toml` and add it to `.gitignore`."
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn run_config(
+    args: ConfigArgs,
+    env_file: Option<PathBuf>,
+    default_format: OutputFormat,
+    quiet: bool,
+) -> Result<(), Failure> {
+    match args.action {
+        ConfigCommands::Show {
+            profile,
+            dir,
+            format,
+        } => {
+            let resolved = load_project_config(&ConfigLoadOptions {
+                start_dir: dir,
+                env_file,
+                profile,
+                ..ConfigLoadOptions::default()
+            })
+            .map_err(|err| map_config_err("config show", err))?;
+
+            if !quiet {
+                for warning in &resolved.warnings {
+                    eprintln!("warning: {warning}");
+                }
+            }
+
+            let redacted = resolved.redacted(redact_uri);
+            match format.unwrap_or(default_format) {
+                OutputFormat::Json => {
+                    let payload = serde_json::to_value(&redacted).unwrap_or_else(|_| json!({}));
+                    println!("{}", render_json(&payload));
+                }
+                OutputFormat::Text => {
+                    print!("{}", render_config_text(&redacted));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn run_trust(
+    args: TrustArgs,
+    env_file: Option<PathBuf>,
+    default_format: OutputFormat,
+) -> Result<(), Failure> {
+    let fmt = args.format.unwrap_or(default_format);
+    if args.list {
+        let entries = list_trusted_commands(None).map_err(|err| map_config_err("trust", err))?;
+        let redacted_entries: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "project_root": e.project_root,
+                    "command": voyager_ogm::config::redact_command(&e.command),
+                    "sha256": e.sha256,
+                })
+            })
+            .collect();
+        match fmt {
+            OutputFormat::Json => {
+                println!("{}", render_json(&json!({ "trusted": redacted_entries })));
+            }
+            OutputFormat::Text => {
+                if entries.is_empty() {
+                    println!("No trusted schema commands.");
+                } else {
+                    for entry in &entries {
+                        println!(
+                            "{}  {}  [{}]",
+                            entry.project_root,
+                            voyager_ogm::config::redact_command(&entry.command),
+                            entry.sha256
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let resolved = load_project_config(&ConfigLoadOptions {
+        start_dir: args.dir.clone(),
+        env_file,
+        ..ConfigLoadOptions::default()
+    })
+    .map_err(|err| map_config_err("trust", err))?;
+
+    let root = resolved
+        .project_root
+        .clone()
+        .or(args.dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if args.revoke {
+        let removed =
+            revoke_schema_command(&root, None).map_err(|err| map_config_err("trust", err))?;
+        match fmt {
+            OutputFormat::Json => {
+                println!(
+                    "{}",
+                    render_json(&json!({
+                        "project_root": root,
+                        "revoked": removed,
+                    }))
+                );
+            }
+            OutputFormat::Text => {
+                if removed {
+                    println!("Revoked schema_command trust for {}", root.display());
+                } else {
+                    println!("No trust entry found for {}", root.display());
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let Some(command) = resolved.project.schema_command else {
+        return Err(map_config_err(
+            "trust",
+            voyager_ogm::Error::ConfigError(
+                "No [project] schema_command is configured in this project".to_string(),
+            ),
+        ));
+    };
+
+    let store_path =
+        trust_schema_command(&root, &command, None).map_err(|err| map_config_err("trust", err))?;
+    let redacted_cmd = voyager_ogm::config::redact_command(&command);
+    match fmt {
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                render_json(&json!({
+                    "project_root": root,
+                    "command": redacted_cmd,
+                    "trusted": true,
+                    "trust_store": store_path,
+                }))
+            );
+        }
+        OutputFormat::Text => {
+            println!(
+                "Trusted schema_command '{}' for {} (stored in {})",
+                redacted_cmd,
+                root.display(),
+                store_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn render_config_text(cfg: &ResolvedVoyagerConfig) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "project root: {}",
+        cfg.project_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(none)".to_string())
+    );
+    let _ = writeln!(
+        out,
+        "active profile: {}",
+        cfg.active_profile.as_deref().unwrap_or("(none)")
+    );
+    let _ = writeln!(out, "sources:");
+    let _ = writeln!(
+        out,
+        "  user: {}",
+        cfg.sources
+            .user_config
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(none)".to_string())
+    );
+    let _ = writeln!(
+        out,
+        "  project: {}",
+        cfg.sources
+            .project_config
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(none)".to_string())
+    );
+    let _ = writeln!(
+        out,
+        "  local: {}",
+        cfg.sources
+            .local_config
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(none)".to_string())
+    );
+    if let Some(env_file) = &cfg.sources.env_file {
+        let _ = writeln!(out, "  env_file: {}", env_file.display());
+    }
+
+    let _ = writeln!(out, "\n[project]");
+    if let Some(name) = &cfg.project.name {
+        let _ = writeln!(out, "  name = {name:?}");
+    }
+    if let Some(dp) = &cfg.project.default_profile {
+        let _ = writeln!(out, "  default_profile = {dp:?}");
+    }
+    if let Some(cmd) = &cfg.project.schema_command {
+        let _ = writeln!(
+            out,
+            "  schema_command = {cmd:?} (trusted = {})",
+            cfg.project.schema_command_trusted
+        );
+    }
+
+    let _ = writeln!(out, "\n[migrations]");
+    let _ = writeln!(out, "  directory = {:?}", cfg.migrations.directory);
+    if let Some(sum) = &cfg.migrations.sum_file {
+        let _ = writeln!(out, "  sum_file = {sum:?}");
+    }
+    if let Some(target) = &cfg.migrations.default_target {
+        let _ = writeln!(out, "  default_target = {target:?}");
+    }
+    let _ = writeln!(
+        out,
+        "  lock_ttl_seconds = {}",
+        cfg.migrations.lock_ttl_seconds
+    );
+
+    let _ = writeln!(out, "\n[defaults]");
+    let _ = writeln!(out, "  dialect = {:?}", cfg.defaults.dialect);
+    let _ = writeln!(out, "  limit = {}", cfg.defaults.limit);
+    let _ = writeln!(out, "  optimize = {}", cfg.defaults.optimize);
+    let _ = writeln!(
+        out,
+        "  optimization_level = {:?}",
+        cfg.defaults.optimization_level
+    );
+
+    let _ = writeln!(out, "\n[ui]");
+    let _ = writeln!(out, "  color = {}", cfg.ui.color);
+    let _ = writeln!(out, "  format = {:?}", cfg.ui.format);
+
+    if cfg.codegen.output_dir.is_some()
+        || cfg.codegen.language.is_some()
+        || cfg.codegen.target.is_some()
+    {
+        let _ = writeln!(out, "\n[codegen]");
+        if let Some(dir) = &cfg.codegen.output_dir {
+            let _ = writeln!(out, "  output_dir = {dir:?}");
+        }
+        if let Some(lang) = &cfg.codegen.language {
+            let _ = writeln!(out, "  language = {lang:?}");
+        }
+        if let Some(target) = &cfg.codegen.target {
+            let _ = writeln!(out, "  target = {target:?}");
+        }
+    }
+
+    let _ = writeln!(out, "\n[effective]");
+    let _ = writeln!(
+        out,
+        "  uri = {}",
+        cfg.effective.uri.as_deref().unwrap_or("(none)")
+    );
+    let _ = writeln!(out, "  dialect = {:?}", cfg.effective.dialect);
+    let _ = writeln!(out, "  read_only = {}", cfg.effective.read_only);
+    let _ = writeln!(out, "  protected = {}", cfg.effective.protected);
+    let _ = writeln!(
+        out,
+        "  allow_destructive = {}",
+        cfg.effective.allow_destructive
+    );
+
+    if !cfg.profiles.is_empty() {
+        let _ = writeln!(out, "\nprofiles ({}):", cfg.profiles.len());
+        for (name, p) in &cfg.profiles {
+            let _ = writeln!(out, "  [profiles.{name}]");
+            if let Some(uri) = &p.uri {
+                let _ = writeln!(out, "    uri = {uri:?}");
+            }
+            if let Some(user) = &p.username {
+                let _ = writeln!(out, "    username = {user:?}");
+            }
+            if let Some(pe) = &p.password_env {
+                let _ = writeln!(out, "    password_env = {pe:?}");
+            }
+            if let Some(pw) = &p.password {
+                let _ = writeln!(out, "    password = {pw:?}");
+            }
+            if let Some(d) = &p.dialect {
+                let _ = writeln!(out, "    dialect = {d:?}");
+            }
+            let _ = writeln!(
+                out,
+                "    read_only = {}, protected = {}, allow_destructive = {}",
+                p.read_only, p.protected, p.allow_destructive
+            );
+        }
+    }
+
+    out
+}

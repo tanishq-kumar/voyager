@@ -983,6 +983,109 @@ def diff_schemas_json(
     """Computes a capability-aware SchemaDiff between two Schema Spec v1 JSON documents."""
     ...
 
+def enable_migration_logging() -> bool:
+    """Explicitly enables the Rust migration tracing bridge into voyager_ogm.migrations."""
+    ...
+
+def migrate_status_json(
+    uri: str,
+    migrations_dir: str,
+    declared_schema_json: str | None = None,
+    options_json: str | None = None,
+) -> str:
+    """Inspects applied, pending, checksum, lock, and optional live schema drift status as JSON."""
+    ...
+
+def migrate_plan_json(
+    uri: str,
+    migrations_dir: str,
+    options_json: str | None = None,
+) -> str:
+    """Computes an exact live database migration plan without acquiring locks or mutating the DB."""
+    ...
+
+def migrate_plan_offline_json(
+    migrations_dir: str,
+    engine: str,
+    options_json: str | None = None,
+) -> str:
+    """Computes an offline migration plan for an engine without connecting to a database."""
+    ...
+
+def migrate_apply_json(
+    uri: str,
+    migrations_dir: str,
+    options_json: str | None = None,
+) -> str:
+    """Applies or rolls back migrations against a live database."""
+    ...
+
+def migrate_lint_json(
+    migrations_dir: str,
+    engine: str | None = None,
+    edition: str | None = None,
+    sum_file: str | None = None,
+) -> str:
+    """Validates migration graph structure, step safety/reversibility, and compilation offline."""
+    ...
+
+def migrate_validate_json(
+    migrations_dir: str,
+    uri: str | None = None,
+    write_sum: bool = ...,
+    graph_name: str | None = None,
+    sum_file: str | None = None,
+    options_json: str | None = None,
+) -> str:
+    """Validates voyager.sum checksums and optional database revision checksums."""
+    ...
+
+def migrate_drift_json(
+    uri: str,
+    declared_schema_json: str,
+    sample_size: int = ...,
+    label_prefix: str | None = None,
+    graph_name: str | None = None,
+    options_json: str | None = None,
+) -> str:
+    """Computes a live schema drift report comparing declared_schema_json against uri."""
+    ...
+
+def migrate_acquire_lock(
+    uri: str,
+    owner: str,
+    ttl_seconds: int = ...,
+    graph_name: str | None = None,
+) -> None:
+    """Acquires the migration lease lock on uri for owner with ttl_seconds."""
+    ...
+
+def migrate_release_lock(
+    uri: str,
+    owner: str,
+    graph_name: str | None = None,
+) -> None:
+    """Releases the migration lease lock on uri held by owner."""
+    ...
+
+def load_project_config_json(
+    start_dir: str | None = None,
+    profile: str | None = None,
+    env_file: str | None = None,
+    redact: bool = ...,
+) -> str:
+    """Discovers and resolves project configuration across all layers as JSON."""
+    ...
+
+def resolve_project_connection_json(
+    start_dir: str | None = None,
+    profile: str | None = None,
+    env_file: str | None = None,
+    resolve_credentials: bool = ...,
+) -> str:
+    """Resolves project configuration and builds a credential-injected connection URI."""
+    ...
+
 def redact_uri_credentials(text: str) -> str:
     """Redacts known-scheme URI userinfo passwords and sensitive query/fragment parameters."""
     ...

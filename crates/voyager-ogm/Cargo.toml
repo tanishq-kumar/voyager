@@ -17,6 +17,10 @@ workspace = true
 [dependencies]
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+toml_edit = { version = "0.25", optional = true }
+url = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 arrow-array = { workspace = true, optional = true, features = ["ffi"] }
@@ -24,7 +28,7 @@ arrow-schema = { workspace = true, optional = true }
 
 [features]
 default = ["serde", "arrow"]
-serde = ["dep:serde", "dep:serde_json"]
+serde = ["dep:serde", "dep:serde_json", "dep:sha2", "dep:toml", "dep:toml_edit", "dep:url"]
 arrow = ["dep:arrow-array", "dep:arrow-schema"]
 
 [dev-dependencies]

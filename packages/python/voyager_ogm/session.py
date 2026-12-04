@@ -6,7 +6,9 @@ import asyncio
 import contextvars
 import inspect
 import itertools
+import json
 import logging
+import os
 import threading
 import time
 import weakref
@@ -45,6 +47,7 @@ from voyager_ogm.bridges.base import (
 from voyager_ogm.codecs import arrow_table_to_polars
 from voyager_ogm.config import get_config
 from voyager_ogm.errors import (
+    VoyagerDriverWarning,
     VoyagerError,
     VoyagerInputValueError,
     VoyagerQueryWarning,
@@ -2484,6 +2487,120 @@ class Session(_SessionBase):
             bookmarks=bookmarks,
         )
 
+    @classmethod
+    def _resolve_profile_kwargs(
+        cls,
+        profile: str | None = None,
+        *,
+        path: str | os.PathLike[str] | None = None,
+        env_file: str | os.PathLike[str] | None = None,
+        dialect: str | None = None,
+        enable_identity_map: bool | None = None,
+        optimize: bool | str | None = None,
+        optimization_level: str | None = None,
+        graph_name: str | None = None,
+        database: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolves opt-in project config / profile settings into Session constructor kwargs."""
+        from voyager_ogm._voyager_rs import resolve_project_connection_json
+
+        start_dir = os.fspath(path) if path is not None else None
+        env_path = os.fspath(env_file) if env_file is not None else None
+        resolved = json.loads(resolve_project_connection_json(start_dir, profile, env_path))
+        uri = resolved.get("connection_uri")
+        if not uri:
+            raise VoyagerError(
+                "No connection URI resolved from project config or profile; "
+                "configure [profiles.<name>].uri or set VOYAGER_URI",
+                code="CONFIG_ERROR",
+            )
+        effective = resolved["effective"]
+        defaults = resolved["defaults"]
+        if effective.get("read_only") or effective.get("protected"):
+            flags = [f for f in ("read_only", "protected") if effective.get(f)]
+            emit_warning(
+                "PROFILE_GUARDRAIL_NOT_ENFORCED",
+                f"Profile guardrail flag(s) {flags} are currently migration-only; Session-level read-only enforcement arrives with #127",
+                category=VoyagerDriverWarning,
+                area="driver",
+                cause="Session execution guardrails for read_only/protected profiles are not yet enforced by Session/AsyncSession",
+                fix="Rely on database-user permissions for runtime query restriction until #127 lands",
+                stacklevel=None,
+            )
+        return {
+            "bridge": uri,
+            "dialect": dialect if dialect is not None else effective.get("dialect"),
+            "enable_identity_map": (
+                enable_identity_map
+                if enable_identity_map is not None
+                else defaults.get("enable_identity_map")
+            ),
+            "optimize": optimize if optimize is not None else defaults.get("optimize"),
+            "optimization_level": (
+                optimization_level
+                if optimization_level is not None
+                else defaults.get("optimization_level")
+            ),
+            "graph_name": graph_name if graph_name is not None else effective.get("graph_name"),
+            "database": database if database is not None else effective.get("database"),
+        }
+
+    @classmethod
+    def from_profile(
+        cls,
+        profile: str | None = None,
+        *,
+        path: str | os.PathLike[str] | None = None,
+        env_file: str | os.PathLike[str] | None = None,
+        dialect: str | None = None,
+        enable_identity_map: bool | None = None,
+        optimize: bool | str | None = None,
+        optimization_level: str | None = None,
+        backend: str = "auto",
+        pool_size: int = 10,
+        acquire_timeout: float | None = None,
+        circuit_cooldown_seconds: float = 30.0,
+        circuit_failure_threshold: int = 1,
+        fallback: str | None = None,
+        graph_name: str | None = None,
+        install_duckpgq: bool = False,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> Self:
+        """Creates a ``Session`` from a named profile in ``voyager.toml`` / ``pyproject.toml``."""
+        resolved = cls._resolve_profile_kwargs(
+            profile,
+            path=path,
+            env_file=env_file,
+            dialect=dialect,
+            enable_identity_map=enable_identity_map,
+            optimize=optimize,
+            optimization_level=optimization_level,
+            graph_name=graph_name,
+            database=database,
+        )
+        return cls(
+            resolved["bridge"],
+            dialect=resolved["dialect"],
+            enable_identity_map=resolved["enable_identity_map"],
+            optimize=resolved["optimize"],
+            optimization_level=resolved["optimization_level"],
+            backend=backend,
+            pool_size=pool_size,
+            acquire_timeout=acquire_timeout,
+            circuit_cooldown_seconds=circuit_cooldown_seconds,
+            circuit_failure_threshold=circuit_failure_threshold,
+            fallback=fallback,
+            graph_name=resolved["graph_name"],
+            install_duckpgq=install_duckpgq,
+            database=resolved["database"],
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+
     @property
     def bridge(self) -> DatabaseBridge:
         """Active database bridge."""
@@ -3891,6 +4008,62 @@ class AsyncSession(_SessionBase):
             graph_name=graph_name,
             install_duckpgq=install_duckpgq,
             database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+        )
+
+    @classmethod
+    def from_profile(
+        cls,
+        profile: str | None = None,
+        *,
+        path: str | os.PathLike[str] | None = None,
+        env_file: str | os.PathLike[str] | None = None,
+        dialect: str | None = None,
+        enable_identity_map: bool | None = None,
+        optimize: bool | str | None = None,
+        optimization_level: str | None = None,
+        backend: str = "auto",
+        pool_size: int = 10,
+        acquire_timeout: float | None = None,
+        circuit_cooldown_seconds: float = 30.0,
+        circuit_failure_threshold: int = 1,
+        fallback: str | None = None,
+        graph_name: str | None = None,
+        install_duckpgq: bool = False,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+    ) -> Self:
+        """Creates an ``AsyncSession`` from a named profile in ``voyager.toml`` / ``pyproject.toml``."""
+        resolved = Session._resolve_profile_kwargs(
+            profile,
+            path=path,
+            env_file=env_file,
+            dialect=dialect,
+            enable_identity_map=enable_identity_map,
+            optimize=optimize,
+            optimization_level=optimization_level,
+            graph_name=graph_name,
+            database=database,
+        )
+        return cls(
+            resolved["bridge"],
+            dialect=resolved["dialect"],
+            enable_identity_map=resolved["enable_identity_map"],
+            optimize=resolved["optimize"],
+            optimization_level=resolved["optimization_level"],
+            backend=backend,
+            pool_size=pool_size,
+            acquire_timeout=acquire_timeout,
+            circuit_cooldown_seconds=circuit_cooldown_seconds,
+            circuit_failure_threshold=circuit_failure_threshold,
+            fallback=fallback,
+            graph_name=resolved["graph_name"],
+            install_duckpgq=install_duckpgq,
+            database=resolved["database"],
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,

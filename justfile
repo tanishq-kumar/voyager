@@ -614,6 +614,16 @@ down:
 test-live:
     uv run pytest -m live packages/python/tests/test_live_database_bridge.py packages/python/tests/test_real_world_scenarios.py -v
 
+# Run live schema migration test suites (Rust + Python) with VOYAGER_LIVE_REQUIRED=1
+[unix]
+live-migrations:
+    VOYAGER_LIVE_REQUIRED=1 cargo nextest run -p voyager-cli --test live_migrate
+    VOYAGER_LIVE_REQUIRED=1 uv run --no-sync pytest -m live packages/python/tests/test_live_migrations.py -v
+
+[windows]
+live-migrations:
+    $env:VOYAGER_LIVE_REQUIRED='1'; cargo nextest run -p voyager-cli --test live_migrate; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --no-sync pytest -m live packages/python/tests/test_live_migrations.py -v
+
 # Run openCypher TCK conformance test suite
 test-tck:
     uv run pytest packages/python/tests/test_tck_conformance.py -v

@@ -989,7 +989,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         }
 
         let mut warnings = Vec::new();
-        if let Some(ref db) = options.database {
+        if self.is_memgraph()
+            && let Some(db) = options.database.as_deref().or(self.database.as_deref())
+            && db != "memgraph"
+        {
+            return Err(NetError::UnsupportedOption(format!(
+                "Memgraph supports only the 'memgraph' database; got '{db}'"
+            )));
+        }
+        if options.database.is_some() {
             if self.version.major < 4 {
                 return Err(NetError::UnsupportedOption(format!(
                     "Per-call 'database' override requires Bolt v4.0+ (negotiated v{}.{})",
@@ -1001,11 +1009,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     "Per-call 'database' cannot be changed inside an active Bolt transaction"
                         .to_string(),
                 ));
-            }
-            if self.is_memgraph() && db != "memgraph" {
-                return Err(NetError::UnsupportedOption(format!(
-                    "Memgraph supports only the 'memgraph' database; got '{db}'"
-                )));
             }
         }
 

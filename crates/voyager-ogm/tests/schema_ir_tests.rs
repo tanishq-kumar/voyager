@@ -198,12 +198,47 @@ fn schema_document_roundtrip_every_field_type_and_engine() {
 }
 
 #[test]
-fn rejects_unsupported_schema_version() {
+fn rejects_unsupported_schema_version_and_invalid_schema_json() {
     let mut doc = SchemaDocument::new_declared();
     doc.schema_version = 99;
     let raw = serde_json::to_string(&doc).unwrap();
     let err = SchemaDocument::from_json_str(&raw).unwrap_err();
-    assert_eq!(err.code(), voyager_ogm::ErrorCode::InvalidSpec);
+    assert_eq!(err.code(), voyager_ogm::ErrorCode::InvalidSchema);
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("schema"),
+        "{err}"
+    );
+
+    let bad_json = SchemaDocument::from_json_str("{not valid json").unwrap_err();
+    assert_eq!(bad_json.code(), voyager_ogm::ErrorCode::InvalidSchema);
+    assert!(
+        bad_json.to_string().to_ascii_lowercase().contains("schema"),
+        "{bad_json}"
+    );
+
+    let mut empty_node_doc = SchemaDocument::new_declared();
+    empty_node_doc.nodes.push(voyager_ogm::NodeEntry {
+        name: "   ".to_string(),
+        model: None,
+        labels: vec!["User".to_string()],
+        description: None,
+        primary_key: None,
+        properties: Default::default(),
+        relationship_attributes: None,
+        confidence: None,
+    });
+    let invalid_content = empty_node_doc.validate().unwrap_err();
+    assert_eq!(
+        invalid_content.code(),
+        voyager_ogm::ErrorCode::InvalidSchema
+    );
+    assert!(
+        invalid_content
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("schema"),
+        "{invalid_content}"
+    );
 }
 
 #[test]

@@ -442,6 +442,103 @@ pub enum ErrorCode {
     /// Remove unsupported ExecuteOptions fields (such as bookmarks) when targeting this engine.
     /// ```
     UnsupportedOption,
+    /// A schema migration definition, ordering chain, or step execution failed.
+    ///
+    /// - **Cause (`user`):** The migrations directory had an invalid revision file, broken
+    ///   parent chain, duplicate revision id, cycle, missing target revision, or failed step.
+    /// - **Engines:** All.
+    /// - **Fix:** Run `voyager migrate lint` or `voyager migrate validate`.
+    ///
+    /// ```text
+    /// voyager migrate validate --dir migrations
+    /// ```
+    MigrationError,
+    /// A migration file's SHA-256 checksum does not match `voyager.sum` or the database record.
+    ///
+    /// - **Cause (`user`):** An already-applied migration or `voyager.sum` entry was modified.
+    /// - **Engines:** All.
+    /// - **Fix:** Revert edits to applied migrations and add a new forward revision instead.
+    ///
+    /// ```text
+    /// voyager migrate validate --dir migrations --uri bolt://127.0.0.1:7687
+    /// ```
+    MigrationChecksumMismatch,
+    /// Another migration runner currently holds an active lease lock on the target database.
+    ///
+    /// - **Cause (`transient`):** Two migration processes tried to apply concurrently.
+    /// - **Engines:** All.
+    /// - **Fix:** Wait for the active migration run or its lease TTL to finish before retrying.
+    ///
+    /// ```text
+    /// Retry after the active migration lock lease completes or expires.
+    /// ```
+    MigrationLocked,
+    /// A migration run was refused by a configured safety guardrail.
+    ///
+    /// - **Cause (`user`):** `read_only`, `protected` without explicit allowance, or `--plan-hash`
+    ///   mismatch blocked execution.
+    /// - **Engines:** All.
+    /// - **Fix:** Review the plan and pass the matching `--plan-hash` or allow destructive steps.
+    ///
+    /// ```text
+    /// voyager migrate apply --uri bolt://127.0.0.1:7687 --plan-hash sha256:...
+    /// ```
+    MigrationGuardrailBlocked,
+    /// An interrupted or failed migration run is recorded in progress on the database.
+    ///
+    /// - **Cause (`user`):** A prior run stopped mid-revision and `--resume` was not specified.
+    /// - **Engines:** All.
+    /// - **Fix:** Inspect `voyager migrate status` and pass `--resume` to finish the run.
+    ///
+    /// ```text
+    /// voyager migrate apply --uri bolt://127.0.0.1:7687 --resume
+    /// ```
+    MigrationInProgress,
+    /// A migration or drift CI check (`--check`) failed because pending changes or drift exist.
+    ///
+    /// - **Cause (`user`):** Pending revisions or schema drift were detected under `--check`.
+    /// - **Engines:** All.
+    /// - **Fix:** Apply pending migrations or reconcile declared models with the live database.
+    ///
+    /// ```text
+    /// voyager migrate drift --uri bolt://127.0.0.1:7687 --schema schema.json --check
+    /// ```
+    MigrationCheckFailed,
+    /// Project configuration discovery, parsing, validation, or profile lookup failed.
+    ///
+    /// - **Cause (`user`):** `voyager.toml`, `.voyager.local.toml`, `pyproject.toml [tool.voyager]`,
+    ///   or user config contained invalid TOML, conflicting files, a plaintext `password` in
+    ///   `voyager.toml`, or a missing profile name.
+    /// - **Engines:** All.
+    /// - **Fix:** Inspect `voyager config show` and move passwords to `password_env` or `.voyager.local.toml`.
+    ///
+    /// ```text
+    /// voyager config show -f json
+    /// ```
+    ConfigError,
+    /// Executing `[project] schema_command` was refused because it is not trusted.
+    ///
+    /// - **Cause (`user`):** `[project] schema_command` has not been approved via `voyager trust`
+    ///   or `--trust-schema-command`.
+    /// - **Engines:** All.
+    /// - **Fix:** Review `schema_command` in `voyager.toml` and run `voyager trust` or pass `--trust-schema-command`.
+    ///
+    /// ```text
+    /// voyager trust
+    /// ```
+    UntrustedSchemaCommand,
+    /// The Schema Spec v1 JSON document failed structural or semantic validation.
+    ///
+    /// - **Cause (`user`):** The schema JSON is malformed, specifies an unsupported
+    ///   `schema_version`, or contains an empty node or relationship name.
+    /// - **Engines:** All.
+    /// - **Fix:** Fix the Schema Spec v1 JSON document so `schema_version` is `1` and all
+    ///   node and relationship names are valid.
+    ///
+    /// ```rust,ignore
+    /// let doc = SchemaDocument::from_json_str(&json_str)?;
+    /// ```
+    InvalidSchema,
 }
 
 include!("error_codes_gen.rs");
@@ -488,6 +585,14 @@ impl ErrorCode {
                 | Self::ForkedProcessHandle
                 | Self::Cancelled
                 | Self::UnsupportedOption
+                | Self::MigrationError
+                | Self::MigrationChecksumMismatch
+                | Self::MigrationGuardrailBlocked
+                | Self::MigrationInProgress
+                | Self::MigrationCheckFailed
+                | Self::ConfigError
+                | Self::UntrustedSchemaCommand
+                | Self::InvalidSchema
         )
     }
 
@@ -596,6 +701,42 @@ pub enum Error {
     /// I/O or serialization error.
     #[error("I/O error: {0}")]
     IoError(#[from] std::io::Error),
+
+    /// Schema migration definition, ordering, or execution error.
+    #[error("Migration error: {0}")]
+    MigrationError(String),
+
+    /// Migration checksum mismatch against `voyager.sum` or database record.
+    #[error("Migration checksum mismatch: {0}")]
+    MigrationChecksumMismatch(String),
+
+    /// Migration lease lock is held by another runner.
+    #[error("Migration locked: {0}")]
+    MigrationLocked(String),
+
+    /// Migration blocked by safety guardrail (`read_only`, `protected`, or `plan_hash`).
+    #[error("Migration blocked by guardrail: {0}")]
+    MigrationGuardrailBlocked(String),
+
+    /// Interrupted migration run requires `--resume`.
+    #[error("Migration in progress: {0}")]
+    MigrationInProgress(String),
+
+    /// Migration or drift `--check` failed.
+    #[error("Migration check failed: {0}")]
+    MigrationCheckFailed(String),
+
+    /// Project configuration discovery, parsing, or validation error.
+    #[error("Configuration error: {0}")]
+    ConfigError(String),
+
+    /// `[project] schema_command` has not been trusted for execution.
+    #[error("Untrusted schema_command: {0}")]
+    UntrustedSchemaCommand(String),
+
+    /// Invalid Schema Spec v1 JSON document or structural schema content.
+    #[error("Invalid schema document: {0}")]
+    InvalidSchema(String),
 }
 
 impl Error {
@@ -619,6 +760,15 @@ impl Error {
             Self::UnknownRelationshipType(_) => ErrorCode::UnknownRelationshipType,
             Self::PropertyTypeMismatch(_) => ErrorCode::PropertyTypeMismatch,
             Self::IoError(_) => ErrorCode::IoError,
+            Self::MigrationError(_) => ErrorCode::MigrationError,
+            Self::MigrationChecksumMismatch(_) => ErrorCode::MigrationChecksumMismatch,
+            Self::MigrationLocked(_) => ErrorCode::MigrationLocked,
+            Self::MigrationGuardrailBlocked(_) => ErrorCode::MigrationGuardrailBlocked,
+            Self::MigrationInProgress(_) => ErrorCode::MigrationInProgress,
+            Self::MigrationCheckFailed(_) => ErrorCode::MigrationCheckFailed,
+            Self::ConfigError(_) => ErrorCode::ConfigError,
+            Self::UntrustedSchemaCommand(_) => ErrorCode::UntrustedSchemaCommand,
+            Self::InvalidSchema(_) => ErrorCode::InvalidSchema,
         }
     }
 }

@@ -50,6 +50,8 @@ arrow = ["voyager-ogm/arrow", "dep:arrow-select"]
 # TLS for every network protocol (bolt+s, rediss, PostgreSQL sslmode) via rustls.
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
 testkit = ["bolt"]
+# Test-only helpers for downstream workspace integration tests (never enabled in default or release builds).
+test-utils = []
 bench-driver = []
 
 [dev-dependencies]

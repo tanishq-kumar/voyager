@@ -1,0 +1,1262 @@
+//! Unit tests for migration ordering, checksums, plan hashes, guardrails, compilation, and drift.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::checksum::ChecksumManifest;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tempdir() -> std::io::Result<TempDir> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("voyager-mig-ogm-test-{}-{id}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    Ok(TempDir(dir))
+}
+use super::*;
+use crate::EntityKind;
+use crate::error::ErrorCode;
+use crate::schema_diff::EngineTarget;
+use crate::schema_ir::SchemaDocument;
+
+fn write_json(dir: &Path, filename: &str, rev: &MigrationRevision) {
+    let body = serde_json::to_string_pretty(rev).expect("serialize revision");
+    fs::write(dir.join(filename), format!("{body}\n")).expect("write revision file");
+}
+
+fn sample_rev1() -> MigrationRevision {
+    let mut props = BTreeMap::new();
+    props.insert(
+        "uid".to_string(),
+        PropertyStepSpec {
+            type_name: Some("STRING".to_string()),
+            nullable: false,
+            primary_key: true,
+            ..PropertyStepSpec::default()
+        },
+    );
+    props.insert(
+        "email".to_string(),
+        PropertyStepSpec {
+            type_name: Some("STRING".to_string()),
+            unique: true,
+            ..PropertyStepSpec::default()
+        },
+    );
+    let node_spec = NodeStepSpec {
+        name: "ZzMig120User".to_string(),
+        labels: vec!["ZzMig120User".to_string()],
+        primary_key: Some("uid".to_string()),
+        properties: props,
+        fulltext_indexes: Vec::new(),
+        description: None,
+    };
+    MigrationRevision {
+        schema_version: MIGRATION_SCHEMA_VERSION,
+        id: "0001_user".to_string(),
+        parent: None,
+        description: Some("Create user".to_string()),
+        upgrade: vec![MigrationStep::CreateNode(node_spec.clone())],
+        downgrade: vec![MigrationStep::DropNode(node_spec)],
+    }
+}
+
+fn sample_rev2() -> MigrationRevision {
+    MigrationRevision {
+        schema_version: MIGRATION_SCHEMA_VERSION,
+        id: "0002_idx".to_string(),
+        parent: Some("0001_user".to_string()),
+        description: Some("Add bio index".to_string()),
+        upgrade: vec![MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["ZzMig120User".to_string()],
+            properties: vec!["bio".to_string()],
+            index_type: "BTREE".to_string(),
+            name: None,
+            options: None,
+        }],
+        downgrade: vec![MigrationStep::DropIndex {
+            entity: EntityKind::Node,
+            labels_or_types: vec!["ZzMig120User".to_string()],
+            properties: vec!["bio".to_string()],
+            index_type: "BTREE".to_string(),
+            name: None,
+        }],
+    }
+}
+
+#[test]
+fn ordering_follows_parent_links_regardless_of_filenames() {
+    let tmp = tempdir().expect("tempdir");
+    // Reverse filename sort order: `z_first.json` is root, `a_second.json` depends on it.
+    write_json(tmp.path(), "z_first.json", &sample_rev1());
+    write_json(tmp.path(), "a_second.json", &sample_rev2());
+
+    let chain = load_migrations_dir(tmp.path()).expect("load ordered chain");
+    let ids: Vec<&str> = chain
+        .revisions
+        .iter()
+        .map(|r| r.revision.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["0001_user", "0002_idx"]);
+}
+
+#[test]
+fn ordering_rejects_cycles_missing_parents_branches_and_multiple_roots() {
+    // Missing parent
+    let tmp_missing = tempdir().expect("tempdir");
+    write_json(tmp_missing.path(), "0002.json", &sample_rev2());
+    let err = load_migrations_dir(tmp_missing.path()).expect_err("missing parent must fail");
+    assert_eq!(err.code(), ErrorCode::MigrationError);
+
+    // Cycle
+    let tmp_cycle = tempdir().expect("tempdir");
+    let mut r1 = sample_rev1();
+    r1.parent = Some("0002_idx".to_string());
+    write_json(tmp_cycle.path(), "0001.json", &r1);
+    write_json(tmp_cycle.path(), "0002.json", &sample_rev2());
+    let err = load_migrations_dir(tmp_cycle.path()).expect_err("cycle must fail");
+    assert_eq!(err.code(), ErrorCode::MigrationError);
+
+    // Branching (two children pointing to 0001_user)
+    let tmp_branch = tempdir().expect("tempdir");
+    write_json(tmp_branch.path(), "0001.json", &sample_rev1());
+    write_json(tmp_branch.path(), "0002a.json", &sample_rev2());
+    let mut r2b = sample_rev2();
+    r2b.id = "0002_branch".to_string();
+    write_json(tmp_branch.path(), "0002b.json", &r2b);
+    let err = load_migrations_dir(tmp_branch.path()).expect_err("branching must fail");
+    assert_eq!(err.code(), ErrorCode::MigrationError);
+
+    // Multiple roots
+    let tmp_roots = tempdir().expect("tempdir");
+    write_json(tmp_roots.path(), "0001a.json", &sample_rev1());
+    let mut r1b = sample_rev1();
+    r1b.id = "0001_other_root".to_string();
+    write_json(tmp_roots.path(), "0001b.json", &r1b);
+    let err = load_migrations_dir(tmp_roots.path()).expect_err("multiple roots must fail");
+    assert_eq!(err.code(), ErrorCode::MigrationError);
+}
+
+#[test]
+fn sha256_and_voyager_sum_detect_tampering_and_additions() {
+    assert_eq!(
+        sha256_prefixed(b""),
+        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_prefixed(b"abc"),
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    let tmp = tempdir().expect("tempdir");
+    write_json(tmp.path(), "0001_user.json", &sample_rev1());
+    write_json(tmp.path(), "0002_idx.json", &sample_rev2());
+
+    let chain = load_migrations_dir(tmp.path()).expect("load");
+    assert!(!verify_voyager_sum_if_present(tmp.path(), &chain).expect("verify absent"));
+    write_voyager_sum(tmp.path(), &chain).expect("write sum");
+    assert!(verify_voyager_sum_if_present(tmp.path(), &chain).expect("verify present"));
+
+    // CRLF vs LF produces the same normalized checksum when reloaded.
+    let raw_lf = fs::read_to_string(tmp.path().join("0001_user.json")).expect("read");
+    fs::write(
+        tmp.path().join("0001_user.json"),
+        raw_lf.replace('\n', "\r\n"),
+    )
+    .expect("write crlf");
+    let chain_crlf = load_migrations_dir(tmp.path()).expect("reload crlf");
+    assert!(verify_voyager_sum_if_present(tmp.path(), &chain_crlf).expect("crlf invariant"));
+
+    // Editing a summed revision triggers MigrationChecksumMismatch.
+    let mut edited = sample_rev1();
+    edited.description = Some("Edited!".to_string());
+    write_json(tmp.path(), "0001_user.json", &edited);
+    let tampered = load_migrations_dir(tmp.path()).expect("load tampered");
+    let err = verify_voyager_sum_if_present(tmp.path(), &tampered)
+        .expect_err("checksum mismatch expected");
+    assert_eq!(err.code(), ErrorCode::MigrationChecksumMismatch);
+
+    // Manifest format rejects duplicate keys or invalid hex.
+    let dup = "# comment\n0001_user sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n0001_user sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n";
+    let err = ChecksumManifest::parse(dup).expect_err("duplicate id in voyager.sum");
+    assert_eq!(err.code(), ErrorCode::MigrationChecksumMismatch);
+}
+
+#[test]
+fn plan_hashes_and_guardrails_enforce_read_only_protected_and_plan_hash() {
+    let tmp = tempdir().expect("tempdir");
+    write_json(tmp.path(), "0001_user.json", &sample_rev1());
+    write_json(tmp.path(), "0002_idx.json", &sample_rev2());
+    let chain = load_migrations_dir(tmp.path()).expect("load");
+
+    let target = EngineTarget::parse("neo4j", Some("community")).expect("target");
+    let base_opts = CompileMigrationOptions {
+        allow_unsupported: true,
+        ..CompileMigrationOptions::default()
+    };
+
+    let plan_a = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        target,
+        &base_opts,
+    )
+    .expect("plan a");
+    let plan_b = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        target,
+        &base_opts,
+    )
+    .expect("plan b");
+    assert!(plan_a.plan_hash.starts_with("sha256:"));
+    assert_eq!(plan_a.plan_hash, plan_b.plan_hash);
+    assert!(plan_a.has_unsupported);
+
+    // Without allow_unsupported, check_plan_guardrails rejects Neo4j Community unsupported constraints with SchemaError.
+    let strict_err = check_plan_guardrails(&plan_a, &CompileMigrationOptions::default())
+        .expect_err("community should block existence constraint");
+    assert_eq!(strict_err.code(), ErrorCode::SchemaError);
+
+    // read_only blocks non-empty plan.
+    let ro_opts = CompileMigrationOptions {
+        read_only: true,
+        ..base_opts.clone()
+    };
+    let ro_err = check_plan_guardrails(&plan_a, &ro_opts).expect_err("read_only blocks");
+    assert_eq!(ro_err.code(), ErrorCode::MigrationGuardrailBlocked);
+
+    // plan_hash mismatch blocks; exact match passes.
+    let wrong_hash = CompileMigrationOptions {
+        expected_plan_hash: Some("sha256:deadbeef".to_string()),
+        ..base_opts.clone()
+    };
+    let hash_err = check_plan_guardrails(&plan_a, &wrong_hash).expect_err("wrong plan hash");
+    assert_eq!(hash_err.code(), ErrorCode::MigrationGuardrailBlocked);
+
+    let right_hash = CompileMigrationOptions {
+        expected_plan_hash: Some(plan_a.plan_hash.clone()),
+        ..base_opts.clone()
+    };
+    check_plan_guardrails(&plan_a, &right_hash).expect("exact plan hash passes");
+
+    // protected blocks destructive downgrade unless allow_destructive = true.
+    let down_plan = compile_plan(
+        &chain,
+        MigrationDirection::Downgrade,
+        Some("0002_idx"),
+        Some("base"),
+        target,
+        &base_opts,
+    )
+    .expect("downgrade plan");
+    assert!(down_plan.has_destructive);
+    assert_eq!(down_plan.max_safety, StepSafety::Destructive);
+
+    let prot_opts = CompileMigrationOptions {
+        protected: true,
+        ..base_opts.clone()
+    };
+    let prot_err = check_plan_guardrails(&down_plan, &prot_opts).expect_err("protected blocks");
+    assert_eq!(prot_err.code(), ErrorCode::MigrationGuardrailBlocked);
+
+    let allowed_opts = CompileMigrationOptions {
+        protected: true,
+        allow_destructive: true,
+        ..base_opts
+    };
+    check_plan_guardrails(&down_plan, &allowed_opts).expect("allow_destructive permits");
+}
+
+#[test]
+fn raw_sql_and_cypher_opt_in_files_and_pgq_compile_cleanly() {
+    let tmp = tempdir().expect("tempdir");
+    write_json(tmp.path(), "0001_user.json", &sample_rev1());
+
+    let raw_up = r#"-- @voyager id: 0002_raw_audit
+-- @voyager parent: 0001_user
+-- @voyager direction: upgrade
+-- @voyager dialect: age
+-- @voyager description: Add audit table on AGE
+CREATE TABLE IF NOT EXISTS public."zz_mig120_audit" (id TEXT PRIMARY KEY);
+"#;
+    let raw_down = r#"-- @voyager id: 0002_raw_audit
+-- @voyager parent: 0001_user
+-- @voyager direction: downgrade
+-- @voyager dialect: age
+DROP TABLE IF EXISTS public."zz_mig120_audit";
+"#;
+    fs::write(tmp.path().join("0002_raw_audit.up.sql"), raw_up).expect("write raw up sql");
+    fs::write(tmp.path().join("0002_raw_audit.down.sql"), raw_down).expect("write raw down sql");
+
+    let chain = load_migrations_dir(tmp.path()).expect("load mixed json + sql chain");
+    assert_eq!(chain.revisions.len(), 2);
+
+    // Compile against AGE -> executes the raw SQL step.
+    let age_target = EngineTarget::parse("age", None).expect("age target");
+    let age_plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        Some("0001_user"),
+        None,
+        age_target,
+        &CompileMigrationOptions::default(),
+    )
+    .expect("age plan");
+    assert_eq!(age_plan.revisions[0].steps[0].statements.len(), 1);
+    assert!(age_plan.revisions[0].steps[0].statements[0].contains("zz_mig120_audit"));
+
+    // Compile against PG19 SQL/PGQ with graph_name -> creates table DDL and CREATE PROPERTY GRAPH.
+    let pg_target = EngineTarget::parse("postgresql", None).expect("pg19 target");
+    let pg_opts = CompileMigrationOptions {
+        graph_name: Some("zz_mig120_g".to_string()),
+        ..CompileMigrationOptions::default()
+    };
+    let pg_plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        Some("0001_user"),
+        pg_target,
+        &pg_opts,
+    )
+    .expect("pgq plan");
+    let all_stmts: Vec<&str> = pg_plan.revisions[0]
+        .steps
+        .iter()
+        .flat_map(|s| s.statements.iter().map(String::as_str))
+        .collect();
+    assert!(
+        all_stmts
+            .iter()
+            .any(|s| s.contains("CREATE TABLE IF NOT EXISTS"))
+    );
+    assert!(
+        all_stmts
+            .iter()
+            .any(|s| s.contains("CREATE PROPERTY GRAPH zz_mig120_g"))
+    );
+}
+
+#[test]
+fn drift_report_hides_bookkeeping_entities_and_groups_changes() {
+    let declared = SchemaDocument::from_json_str(
+        &serde_json::json!({
+            "schema_version": 1,
+            "source": {"kind": "declared"},
+            "confidence": "catalog",
+            "nodes": [{
+                "name": "ZzMig120User",
+                "model": "test.ZzMig120User",
+                "labels": ["ZzMig120User"],
+                "description": null,
+                "primary_key": "uid",
+                "properties": {
+                    "uid": {"name": "uid", "type": "STRING", "unique": true, "nullable": true, "primary_key": null, "indexed": false, "index_type": null, "attribute": "uid", "description": null, "has_default": false, "constraints": null},
+                    "name": {"name": "name", "type": "STRING", "unique": false, "nullable": true, "primary_key": null, "indexed": true, "index_type": "BTREE", "attribute": "name", "description": null, "has_default": false, "constraints": null}
+                },
+                "relationship_attributes": []
+            }],
+            "relationships": [],
+            "constraints": [
+                {"entity": "node", "label_or_type": "ZzMig120User", "properties": ["uid"], "kind": "unique", "property_type": null, "name": null, "engine_type": "UNIQUENESS"}
+            ],
+            "indexes": [
+                {"entity": "node", "labels_or_types": ["ZzMig120User"], "properties": ["name"], "index_type": "BTREE", "name": null, "owning_constraint": null, "engine_type": "BTREE"}
+            ]
+        })
+        .to_string(),
+    )
+    .expect("declared schema");
+
+    let observed = SchemaDocument::from_json_str(
+        &serde_json::json!({
+            "schema_version": 1,
+            "source": {"kind": "observed", "engine": "memgraph"},
+            "confidence": "catalog",
+            "nodes": [
+                {
+                    "name": MIGRATION_NODE_LABEL,
+                    "model": null,
+                    "labels": [MIGRATION_NODE_LABEL],
+                    "description": null,
+                    "primary_key": null,
+                    "properties": {},
+                    "relationship_attributes": null
+                },
+                {
+                    "name": MIGRATION_LOCK_LABEL,
+                    "model": null,
+                    "labels": [MIGRATION_LOCK_LABEL],
+                    "description": null,
+                    "primary_key": null,
+                    "properties": {},
+                    "relationship_attributes": null
+                },
+                {
+                    "name": "ZzMig120User",
+                    "model": null,
+                    "labels": ["ZzMig120User"],
+                    "description": null,
+                    "primary_key": null,
+                    "properties": {
+                        "uid": {"name": "uid", "type": "STRING", "unique": false, "nullable": true, "primary_key": null, "indexed": false, "index_type": null, "attribute": null, "description": null, "has_default": null, "constraints": null},
+                        "legacy": {"name": "legacy", "type": "STRING", "unique": false, "nullable": true, "primary_key": null, "indexed": true, "index_type": "BTREE", "attribute": null, "description": null, "has_default": null, "constraints": null}
+                    },
+                    "relationship_attributes": null
+                }
+            ],
+            "relationships": [],
+            "constraints": [
+                {"entity": "node", "label_or_type": MIGRATION_LOCK_LABEL, "properties": ["lock_id"], "kind": "unique", "property_type": null, "name": null, "engine_type": "UNIQUENESS"}
+            ],
+            "indexes": [
+                {"entity": "node", "labels_or_types": [MIGRATION_PG_TABLE], "properties": ["id"], "index_type": "BTREE", "name": null, "owning_constraint": null, "engine_type": "BTREE"},
+                {"entity": "node", "labels_or_types": ["ZzMig120User"], "properties": ["legacy"], "index_type": "BTREE", "name": null, "owning_constraint": null, "engine_type": "BTREE"}
+            ]
+        })
+        .to_string(),
+    )
+    .expect("observed schema");
+
+    let target = EngineTarget::parse("memgraph", None).expect("memgraph");
+    let report = DriftReport::from_documents(&declared, &observed, target, None);
+    assert!(report.has_drift);
+    assert_eq!(report.missing_constraints.len(), 1);
+    assert_eq!(report.missing_indexes.len(), 1);
+    assert_eq!(report.extra_indexes.len(), 1);
+    assert!(
+        report
+            .diff
+            .changes
+            .iter()
+            .all(|c| !is_internal_migration_entity(&c.target))
+    );
+}
+
+#[test]
+fn raw_steps_are_never_safe_and_evasion_formatting_is_destructive() {
+    let tmp = tempdir().expect("tempdir");
+    let rev = MigrationRevision {
+        schema_version: MIGRATION_SCHEMA_VERSION,
+        id: "0001_raw".to_string(),
+        parent: None,
+        description: None,
+        upgrade: vec![
+            MigrationStep::Raw {
+                dialect: Some("cypher".to_string()),
+                statement: Some("MATCH (n) DETACH DELETE n".to_string()),
+                statements: Vec::new(),
+                statements_by_dialect: BTreeMap::new(),
+                safety: Some(StepSafety::Safe),
+            },
+            MigrationStep::Raw {
+                dialect: Some("cypher".to_string()),
+                statement: Some("DROP\nTABLE Foo".to_string()),
+                statements: Vec::new(),
+                statements_by_dialect: BTreeMap::new(),
+                safety: None,
+            },
+            MigrationStep::Raw {
+                dialect: Some("cypher".to_string()),
+                statement: Some("DROP/*comment*/TABLE Bar".to_string()),
+                statements: Vec::new(),
+                statements_by_dialect: BTreeMap::new(),
+                safety: Some(StepSafety::Safe),
+            },
+            MigrationStep::Raw {
+                dialect: Some("cypher".to_string()),
+                statement: Some(
+                    "CREATE INDEX idx_ok IF NOT EXISTS FOR (n:User) ON (n.uid)".to_string(),
+                ),
+                statements: Vec::new(),
+                statements_by_dialect: BTreeMap::new(),
+                safety: Some(StepSafety::Safe),
+            },
+            MigrationStep::Raw {
+                dialect: Some("cypher".to_string()),
+                statement: Some("MATCH (n) REMOVE n.secret".to_string()),
+                statements: Vec::new(),
+                statements_by_dialect: BTreeMap::new(),
+                safety: None,
+            },
+        ],
+        downgrade: Vec::new(),
+    };
+    write_json(tmp.path(), "0001_raw.json", &rev);
+    let chain = load_migrations_dir(tmp.path()).expect("load raw chain");
+    let target = EngineTarget::parse("neo4j", None).unwrap();
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        target,
+        &CompileMigrationOptions {
+            protected: true,
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .expect("compile plan");
+
+    let steps = &plan.revisions[0].steps;
+    assert_eq!(steps[0].safety, StepSafety::Destructive);
+    assert_eq!(steps[1].safety, StepSafety::Destructive);
+    assert_eq!(steps[2].safety, StepSafety::Destructive);
+    assert_eq!(
+        steps[3].safety,
+        StepSafety::Caution,
+        "raw step must never be Safe"
+    );
+    assert_eq!(steps[4].safety, StepSafety::Destructive);
+    assert!(plan.has_destructive);
+
+    let err = check_plan_guardrails(
+        &plan,
+        &CompileMigrationOptions {
+            protected: true,
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .expect_err("protected mode must block destructive raw steps");
+    assert_eq!(err.code(), ErrorCode::MigrationGuardrailBlocked);
+
+    // Unknown `safety:` and `safety: safe` in standalone raw header must be rejected.
+    let bad_dir = tempdir().expect("tempdir");
+    fs::write(
+        bad_dir.path().join("0001_bad.sql"),
+        "-- @voyager id: 0001_bad\n-- @voyager safety: saef\nSELECT 1;\n",
+    )
+    .unwrap();
+    let bad_err = load_migrations_dir(bad_dir.path()).expect_err("unknown safety header rejected");
+    assert_eq!(bad_err.code(), ErrorCode::MigrationError);
+
+    let safe_dir = tempdir().expect("tempdir");
+    fs::write(
+        safe_dir.path().join("0001_safe.sql"),
+        "-- @voyager id: 0001_safe\n-- @voyager safety: safe\nSELECT 1;\n",
+    )
+    .unwrap();
+    let safe_err =
+        load_migrations_dir(safe_dir.path()).expect_err("safety: safe raw header rejected");
+    assert_eq!(safe_err.code(), ErrorCode::MigrationError);
+    assert!(safe_err.to_string().contains("safe"));
+}
+
+#[test]
+fn split_raw_statements_handles_dollar_quotes_and_block_comments() {
+    let sql = "\
+CREATE OR REPLACE FUNCTION public.zz_fn() RETURNS void AS $$
+BEGIN
+    PERFORM 1;
+    PERFORM 2;
+END;
+$$ LANGUAGE plpgsql;
+/* multi;line
+   /* nested; comment */
+*/
+CREATE OR REPLACE FUNCTION public.zz_fn2() RETURNS text AS $body$
+SELECT 'a;b' || $1;
+$body$ LANGUAGE sql;
+SELECT 42;
+";
+    let stmts = split_raw_statements(sql);
+    assert_eq!(stmts.len(), 3, "{stmts:#?}");
+    assert!(stmts[0].contains("PERFORM 1;"));
+    assert!(stmts[0].contains("PERFORM 2;"));
+    assert!(stmts[1].contains("$body$"));
+    assert!(stmts[1].contains("'a;b'"));
+    assert_eq!(stmts[2], "SELECT 42");
+
+    // Standard-conforming SQL string ending in backslash does NOT escape the closing quote.
+    let std_bs = "SELECT '\\';\nSELECT 2;\n";
+    let bs_stmts = split_raw_statements(std_bs);
+    assert_eq!(bs_stmts, vec!["SELECT '\\'", "SELECT 2"]);
+
+    // Explicit E'...' escape string DOES honour backslash escapes.
+    let esc_bs = "SELECT E'a\\'b;c';\nSELECT 2;\n";
+    let esc_stmts = split_raw_statements(esc_bs);
+    assert_eq!(esc_stmts, vec!["SELECT E'a\\'b;c'", "SELECT 2"]);
+
+    // Cypher dialect still honours backslash escapes inside single quotes.
+    let cypher = "RETURN 'a\\'b;c';\nRETURN 2;\n";
+    let cy_stmts = split_raw_statements_for_dialect(cypher, Some("cypher"));
+    assert_eq!(cy_stmts, vec!["RETURN 'a\\'b;c'", "RETURN 2"]);
+}
+
+#[test]
+fn raw_and_raw_file_splitting_derives_cypher_vs_sql_from_every_engine_target() {
+    let cypher_targets = [
+        EngineTarget::Neo4jCommunity,
+        EngineTarget::Neo4jEnterprise,
+        EngineTarget::Memgraph,
+        EngineTarget::FalkorDb,
+    ];
+    let sql_targets = [
+        EngineTarget::Postgres19,
+        EngineTarget::Age,
+        EngineTarget::DuckPgq,
+    ];
+
+    let cypher_script = "RETURN 'a\\'b;c' AS x; RETURN 2 AS y;";
+    let sql_script = "SELECT '\\'; SELECT 2;";
+
+    for target in cypher_targets {
+        assert!(target.is_cypher_family());
+        assert_eq!(
+            split_raw_statements_for_dialect(cypher_script, Some(target.as_str())),
+            vec!["RETURN 'a\\'b;c' AS x", "RETURN 2 AS y"],
+            "splitter failed for Cypher target {}",
+            target
+        );
+
+        let tmp = tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("raw_step.cypher"), cypher_script).unwrap();
+        write_json(
+            tmp.path(),
+            "0001_raw.json",
+            &MigrationRevision {
+                schema_version: MIGRATION_SCHEMA_VERSION,
+                id: "0001_raw".to_string(),
+                parent: None,
+                description: None,
+                upgrade: vec![
+                    MigrationStep::Raw {
+                        dialect: None,
+                        statement: Some(cypher_script.to_string()),
+                        statements: Vec::new(),
+                        statements_by_dialect: BTreeMap::new(),
+                        safety: None,
+                    },
+                    MigrationStep::RawFile {
+                        dialect: None,
+                        path: "raw_step.cypher".to_string(),
+                        safety: None,
+                    },
+                ],
+                downgrade: Vec::new(),
+            },
+        );
+        let chain = load_migrations_dir(tmp.path()).unwrap();
+        let plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            target,
+            &CompileMigrationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.revisions[0].steps[0].statements,
+            vec!["RETURN 'a\\'b;c' AS x", "RETURN 2 AS y"],
+            "raw step without dialect failed on {}",
+            target
+        );
+        assert_eq!(
+            plan.revisions[0].steps[1].statements,
+            vec!["RETURN 'a\\'b;c' AS x", "RETURN 2 AS y"],
+            "raw_file step without dialect failed on {}",
+            target
+        );
+    }
+
+    for target in sql_targets {
+        assert!(!target.is_cypher_family());
+        assert_eq!(
+            split_raw_statements_for_dialect(sql_script, Some(target.as_str())),
+            vec!["SELECT '\\'", "SELECT 2"],
+            "splitter failed for SQL target {}",
+            target
+        );
+
+        let tmp = tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("raw_step.sql"), sql_script).unwrap();
+        write_json(
+            tmp.path(),
+            "0001_raw.json",
+            &MigrationRevision {
+                schema_version: MIGRATION_SCHEMA_VERSION,
+                id: "0001_raw".to_string(),
+                parent: None,
+                description: None,
+                upgrade: vec![
+                    MigrationStep::Raw {
+                        dialect: None,
+                        statement: Some(sql_script.to_string()),
+                        statements: Vec::new(),
+                        statements_by_dialect: BTreeMap::new(),
+                        safety: None,
+                    },
+                    MigrationStep::RawFile {
+                        dialect: None,
+                        path: "raw_step.sql".to_string(),
+                        safety: None,
+                    },
+                ],
+                downgrade: Vec::new(),
+            },
+        );
+        let chain = load_migrations_dir(tmp.path()).unwrap();
+        let plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            target,
+            &CompileMigrationOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.revisions[0].steps[0].statements,
+            vec!["SELECT '\\'", "SELECT 2"],
+            "raw step without dialect failed on {}",
+            target
+        );
+        assert_eq!(
+            plan.revisions[0].steps[1].statements,
+            vec!["SELECT '\\'", "SELECT 2"],
+            "raw_file step without dialect failed on {}",
+            target
+        );
+    }
+}
+
+#[test]
+fn pgq_sync_coalesces_once_per_revision_and_100_node_chain_compiles() {
+    let tmp = tempdir().expect("tempdir");
+    let mk_node = |n: &str| {
+        MigrationStep::CreateNode(NodeStepSpec {
+            name: n.to_string(),
+            labels: vec![n.to_string()],
+            primary_key: Some("id".to_string()),
+            properties: BTreeMap::from([(
+                "id".to_string(),
+                PropertyStepSpec {
+                    type_name: Some("STRING".to_string()),
+                    nullable: false,
+                    primary_key: true,
+                    ..PropertyStepSpec::default()
+                },
+            )]),
+            fulltext_indexes: Vec::new(),
+            description: None,
+        })
+    };
+
+    // Revision 1 has 3 create_node steps -> PGQ sync should be emitted only once at the end.
+    write_json(
+        tmp.path(),
+        "0001_multi.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_multi".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![mk_node("ZzA"), mk_node("ZzB"), mk_node("ZzC")],
+            downgrade: Vec::new(),
+        },
+    );
+    // Revision 2 only adds an index -> 0 PGQ sync statements.
+    write_json(
+        tmp.path(),
+        "0002_idx_only.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0002_idx_only".to_string(),
+            parent: Some("0001_multi".to_string()),
+            description: None,
+            upgrade: vec![MigrationStep::AddIndex {
+                entity: EntityKind::Node,
+                labels_or_types: vec!["ZzA".to_string()],
+                properties: vec!["tag".to_string()],
+                index_type: "BTREE".to_string(),
+                name: None,
+                options: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+
+    let chain = load_migrations_dir(tmp.path()).unwrap();
+    let pg = EngineTarget::parse("postgresql", None).unwrap();
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        pg,
+        &CompileMigrationOptions {
+            graph_name: Some("zz_pgq_g".to_string()),
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+
+    let rev1_pgq_creates: usize = plan.revisions[0]
+        .steps
+        .iter()
+        .flat_map(|s| s.statements.iter())
+        .filter(|s| s.contains("CREATE PROPERTY GRAPH"))
+        .count();
+    assert_eq!(rev1_pgq_creates, 1, "PGQ sync must run once per revision");
+
+    let rev2_pgq_stmts: usize = plan.revisions[1]
+        .steps
+        .iter()
+        .flat_map(|s| s.statements.iter())
+        .filter(|s| s.contains("PROPERTY GRAPH"))
+        .count();
+    assert_eq!(
+        rev2_pgq_stmts, 0,
+        "index-only revision must not re-sync PGQ"
+    );
+
+    // 100-node chain compiles without O(N^2) blowup.
+    let big_tmp = tempdir().expect("tempdir");
+    let mut prev: Option<String> = None;
+    for i in 0..100 {
+        let id = format!("{i:04}_n");
+        let label = format!("ZzChain{i}");
+        write_json(
+            big_tmp.path(),
+            &format!("{id}.json"),
+            &MigrationRevision {
+                schema_version: MIGRATION_SCHEMA_VERSION,
+                id: id.clone(),
+                parent: prev.clone(),
+                description: None,
+                upgrade: vec![mk_node(&label)],
+                downgrade: Vec::new(),
+            },
+        );
+        prev = Some(id);
+    }
+    let big_chain = load_migrations_dir(big_tmp.path()).unwrap();
+    let big_plan = compile_plan(
+        &big_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::parse("neo4j", None).unwrap(),
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(big_plan.revisions.len(), 100);
+}
+
+#[test]
+fn plan_hash_binds_from_to_and_sql_drop_type_constraint_reports_unsupported() {
+    let tmp = tempdir().expect("tempdir");
+    write_json(tmp.path(), "0001_user.json", &sample_rev1());
+    let chain = load_migrations_dir(tmp.path()).unwrap();
+    let neo = EngineTarget::parse("neo4j", None).unwrap();
+
+    // Two empty plans with different from/to targets must have different hashes.
+    let empty_a = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        Some("0001_user"),
+        Some("0001_user"),
+        neo,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    let empty_b = compile_plan(
+        &chain,
+        MigrationDirection::Downgrade,
+        None,
+        None,
+        neo,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    assert_ne!(empty_a.plan_hash, empty_b.plan_hash);
+
+    // Target database name and graph name are bound into plan_hash (F11).
+    let db_a = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::parse("postgresql", None).unwrap(),
+        &CompileMigrationOptions {
+            database: Some("db_alpha".to_string()),
+            graph_name: Some("g_one".to_string()),
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+    let db_b = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::parse("postgresql", None).unwrap(),
+        &CompileMigrationOptions {
+            database: Some("db_beta".to_string()),
+            graph_name: Some("g_one".to_string()),
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+    let graph_b = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::parse("postgresql", None).unwrap(),
+        &CompileMigrationOptions {
+            database: Some("db_alpha".to_string()),
+            graph_name: Some("g_two".to_string()),
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(db_a.plan_hash, db_b.plan_hash);
+    assert_ne!(db_a.plan_hash, graph_b.plan_hash);
+
+    // DropConstraint of Type on SQL reports unsupported instead of silent no-op.
+    let drop_type_dir = tempdir().expect("tempdir");
+    write_json(
+        drop_type_dir.path(),
+        "0001_drop_type.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_drop_type".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::DropConstraint {
+                entity: EntityKind::Node,
+                label_or_type: "ZzUser".to_string(),
+                properties: vec!["age".to_string()],
+                constraint_kind: crate::schema_ir::ConstraintKind::Type,
+                name: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+    let dt_chain = load_migrations_dir(drop_type_dir.path()).unwrap();
+    let pg_plan = compile_plan(
+        &dt_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::parse("postgresql", None).unwrap(),
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    assert!(pg_plan.has_unsupported);
+    assert!(!pg_plan.revisions[0].steps[0].unsupported.is_empty());
+
+    // Lint warns when voyager.sum is missing.
+    let lint = lint_migrations(tmp.path(), None).unwrap();
+    assert!(!lint.checksum_manifest_present);
+    assert!(
+        lint.issues
+            .iter()
+            .any(|i| i.code == "MISSING_CHECKSUM_MANIFEST")
+    );
+}
+
+#[test]
+fn resolve_plan_database_and_mismatch_error_name_both_databases() {
+    let tmp = tempdir().expect("tempdir");
+    write_json(tmp.path(), "0001_user.json", &sample_rev1());
+    let chain = load_migrations_dir(tmp.path()).unwrap();
+
+    // Default database identities match the online defaults.
+    assert_eq!(
+        resolve_plan_database(EngineTarget::Postgres19, None, None).as_deref(),
+        Some("postgres")
+    );
+    assert_eq!(
+        resolve_plan_database(EngineTarget::Age, None, None).as_deref(),
+        Some("postgres")
+    );
+    assert_eq!(
+        resolve_plan_database(EngineTarget::Neo4jCommunity, None, None).as_deref(),
+        Some("neo4j")
+    );
+    assert_eq!(
+        resolve_plan_database(EngineTarget::Neo4jEnterprise, None, None).as_deref(),
+        Some("neo4j")
+    );
+    assert_eq!(
+        resolve_plan_database(EngineTarget::Memgraph, None, None).as_deref(),
+        Some("memgraph")
+    );
+    assert_eq!(
+        resolve_plan_database(EngineTarget::FalkorDb, None, Some("zz_fk")).as_deref(),
+        Some("zz_fk")
+    );
+    assert_eq!(
+        resolve_plan_database(EngineTarget::FalkorDb, None, None).as_deref(),
+        Some(crate::DEFAULT_FALKORDB_GRAPH)
+    );
+
+    // Offline default == explicit engine default.
+    let pg_default = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Postgres19,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    let pg_explicit_default = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Postgres19,
+        &CompileMigrationOptions {
+            database: Some("postgres".to_string()),
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(pg_default.database.as_deref(), Some("postgres"));
+    assert_eq!(pg_default.plan_hash, pg_explicit_default.plan_hash);
+
+    // When a plan compiled for default "postgres" is checked against "voyager_graph",
+    // the error message names both databases clearly.
+    let target_opts = CompileMigrationOptions {
+        database: Some("voyager_graph".to_string()),
+        expected_plan_hash: Some(pg_default.plan_hash.clone()),
+        ..CompileMigrationOptions::default()
+    };
+    let target_plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Postgres19,
+        &target_opts,
+    )
+    .unwrap();
+    let err = check_plan_guardrails(&target_plan, &target_opts)
+        .expect_err("database mismatch must fail guardrail check");
+    assert_eq!(err.code(), ErrorCode::MigrationGuardrailBlocked);
+    let msg = err.to_string();
+    assert!(msg.contains("postgres"), "missing expected db in: {msg}");
+    assert!(msg.contains("voyager_graph"), "missing target db in: {msg}");
+
+    // When a plan compiled without graph_name is checked against FalkorDB graph "zz_g",
+    // the error message names both the expected default and the target graph_name.
+    let fk_raw_dir = tmp.path().join("fk_raw");
+    fs::create_dir_all(&fk_raw_dir).unwrap();
+    write_json(
+        &fk_raw_dir,
+        "0001_fk_raw.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_fk_raw".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::Raw {
+                dialect: Some("falkordb".to_string()),
+                statement: Some("CREATE INDEX FOR (n:ZzIdx) ON (n.k)".to_string()),
+                statements: Vec::new(),
+                statements_by_dialect: BTreeMap::new(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+    let fk_chain = load_migrations_dir(&fk_raw_dir).unwrap();
+    let fk_default = compile_plan(
+        &fk_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::FalkorDb,
+        &CompileMigrationOptions::default(),
+    )
+    .unwrap();
+    let fk_target_opts = CompileMigrationOptions {
+        graph_name: Some("zz_g".to_string()),
+        expected_plan_hash: Some(fk_default.plan_hash.clone()),
+        ..CompileMigrationOptions::default()
+    };
+    let fk_target_plan = compile_plan(
+        &fk_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::FalkorDb,
+        &fk_target_opts,
+    )
+    .unwrap();
+    assert_eq!(fk_target_plan.graph_name.as_deref(), Some("zz_g"));
+    assert_eq!(fk_target_plan.database.as_deref(), Some("zz_g"));
+    assert_eq!(fk_default.graph_name, None);
+    assert_eq!(
+        fk_default.database.as_deref(),
+        Some(crate::DEFAULT_FALKORDB_GRAPH)
+    );
+    assert_eq!(fk_default.revisions, fk_target_plan.revisions);
+    assert_eq!(
+        fk_default.plan_hash,
+        compute_plan_hash(
+            fk_target_plan.direction,
+            fk_target_plan.engine,
+            fk_target_plan.from_revision.as_deref(),
+            fk_target_plan.to_revision.as_deref(),
+            None,
+            Some(crate::DEFAULT_FALKORDB_GRAPH),
+            &fk_target_plan.revisions,
+        )
+    );
+    let fk_err = check_plan_guardrails(&fk_target_plan, &fk_target_opts)
+        .expect_err("graph_name mismatch must fail guardrail check");
+    let fk_msg = fk_err.to_string();
+    assert!(fk_msg.contains("zz_g"), "missing target graph in: {fk_msg}");
+    assert!(
+        fk_msg.contains(crate::DEFAULT_FALKORDB_GRAPH),
+        "missing expected default in: {fk_msg}"
+    );
+
+    // Passing database="zz_h" on FalkorDB also propagates into GRAPH.CONSTRAINT DDL statements.
+    let fk_db_plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::FalkorDb,
+        &CompileMigrationOptions {
+            database: Some("zz_h".to_string()),
+            allow_unsupported: true,
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        fk_db_plan
+            .all_statements()
+            .iter()
+            .any(|s| s.contains("GRAPH.CONSTRAINT CREATE zz_h ")),
+        "expected zz_h in FalkorDB constraint DDL: {:?}",
+        fk_db_plan.all_statements()
+    );
+}
+
+#[test]
+fn target_identity_and_raw_dialect_aliases_derive_from_engine_target() {
+    // F2/F3: FalkorDB maps database override into graph_name + database consistently, while graph_name wins.
+    let fk_db_only = resolve_target_identity_for_engine(EngineTarget::FalkorDb, Some("zz_h"), None);
+    assert_eq!(fk_db_only.graph_name.as_deref(), Some("zz_h"));
+    assert_eq!(fk_db_only.database.as_deref(), Some("zz_h"));
+
+    let fk_both =
+        resolve_target_identity_for_engine(EngineTarget::FalkorDb, Some("zz_h"), Some("zz_g"));
+    assert_eq!(fk_both.graph_name.as_deref(), Some("zz_g"));
+    assert_eq!(fk_both.database.as_deref(), Some("zz_g"));
+
+    // F9: raw-step dialect validation accepts all EngineTarget::parse aliases and rejects gql/mismatches.
+    let tmp = tempdir().expect("tempdir");
+    let cases = [
+        ("postgresql19", EngineTarget::Postgres19, "SELECT 1;"),
+        ("pg19", EngineTarget::Postgres19, "SELECT 1;"),
+        ("duck_pgq", EngineTarget::DuckPgq, "SELECT 1;"),
+        ("postgres_age", EngineTarget::Age, "SELECT 1;"),
+        ("neo4j-community", EngineTarget::Neo4jCommunity, "RETURN 1;"),
+        (
+            "neo4j-enterprise",
+            EngineTarget::Neo4jEnterprise,
+            "RETURN 1;",
+        ),
+        ("neo4j", EngineTarget::Neo4jEnterprise, "RETURN 1;"),
+        ("falkor", EngineTarget::FalkorDb, "RETURN 1;"),
+        ("opencypher", EngineTarget::Memgraph, "RETURN 1;"),
+    ];
+    for (idx, (dialect, target, stmt)) in cases.iter().enumerate() {
+        let rev_dir = tmp.path().join(format!("case_{idx}"));
+        fs::create_dir_all(&rev_dir).unwrap();
+        let rev = MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_alias".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::Raw {
+                dialect: Some((*dialect).to_string()),
+                statement: Some((*stmt).to_string()),
+                statements: Vec::new(),
+                statements_by_dialect: BTreeMap::new(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        };
+        write_json(&rev_dir, "0001_alias.json", &rev);
+        let chain = load_migrations_dir(&rev_dir).unwrap();
+        let plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            *target,
+            &CompileMigrationOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("dialect '{dialect}' should compile for {target}: {e}"));
+        assert_eq!(plan.revisions[0].steps[0].statements.len(), 1);
+    }
+
+    // Unknown/unsupported dialect like `gql` is rejected, and `postgresql19` is rejected for Age.
+    let reject_dir = tmp.path().join("reject");
+    fs::create_dir_all(&reject_dir).unwrap();
+    write_json(
+        &reject_dir,
+        "0001_rej.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_rej".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::Raw {
+                dialect: Some("gql".to_string()),
+                statement: Some("RETURN 1;".to_string()),
+                statements: Vec::new(),
+                statements_by_dialect: BTreeMap::new(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+    let rej_chain = load_migrations_dir(&reject_dir).unwrap();
+    let err = compile_plan(
+        &rej_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Neo4jCommunity,
+        &CompileMigrationOptions::default(),
+    )
+    .expect_err("gql raw step dialect must be rejected");
+    assert_eq!(err.code(), ErrorCode::UnsupportedDialect);
+}

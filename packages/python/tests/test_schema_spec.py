@@ -21,6 +21,7 @@ from voyager_ogm import (
     node,
     relationship,
 )
+from voyager_ogm.errors import SchemaValidationError
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_SPEC_PATH = REPO_ROOT / "spec" / "schema_spec.v1.schema.json"
@@ -297,9 +298,31 @@ def test_diff_schemas_rejects_bad_version_and_unknown_engine() -> None:
     declared = export_schema([Spec496Person])
     bad = dict(declared)
     bad["schema_version"] = 99
-    with pytest.raises(VoyagerError) as exc_info:
+    with pytest.raises(SchemaValidationError) as exc_info:
         diff_schemas(bad, declared, engine="postgres19")
-    assert exc_info.value.code == "INVALID_SPEC"
+    assert isinstance(exc_info.value, VoyagerError)
+    assert exc_info.value.code == "INVALID_SCHEMA"
+    assert "schema" in str(exc_info.value).lower()
+
+    from voyager_ogm._voyager_rs import diff_schemas_json
+    from voyager_ogm.schema import SchemaRegistry
+
+    with pytest.raises(SchemaValidationError) as exc_malformed:
+        diff_schemas_json("{not valid", json.dumps(declared), "postgres19")
+    assert exc_malformed.value.code == "INVALID_SCHEMA"
+    assert "schema" in str(exc_malformed.value).lower()
+
+    bad_content = dict(declared)
+    bad_content["nodes"] = [dict(declared["nodes"][0], name="  ")]
+    with pytest.raises(SchemaValidationError) as exc_content:
+        diff_schemas(bad_content, declared, engine="postgres19")
+    assert exc_content.value.code == "INVALID_SCHEMA"
+    assert "schema" in str(exc_content.value).lower()
+
+    with pytest.raises(SchemaValidationError) as exc_extras:
+        SchemaRegistry().to_schema_document_json("{bad")
+    assert exc_extras.value.code == "INVALID_SCHEMA"
+    assert "schema" in str(exc_extras.value).lower()
 
     with pytest.raises(VoyagerError) as exc_info2:
         diff_schemas(declared, declared, engine="nosuchengine")

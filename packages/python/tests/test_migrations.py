@@ -1,0 +1,418 @@
+"""Offline unit tests for the versioned migrations Python API (#120)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import voyager_ogm
+from voyager_ogm import (
+    MigrationRunner,
+    VoyagerError,
+    drift_report,
+    lint_migrations,
+    plan_migrations_offline,
+    validate_migrations,
+)
+
+
+def _write_sample_chain(root: Path) -> None:
+    rev1 = {
+        "schema_version": 1,
+        "id": "0001_init",
+        "parent": None,
+        "description": "Create ZzMig120User label",
+        "upgrade": [
+            {
+                "kind": "create_node",
+                "name": "ZzMig120User",
+                "labels": ["ZzMig120User"],
+                "primary_key": "uid",
+                "properties": {
+                    "uid": {"type": "STRING", "primary_key": True, "nullable": False},
+                    "email": {"type": "STRING", "unique": True},
+                    "name": {"type": "STRING", "indexed": True},
+                },
+            }
+        ],
+        "downgrade": [
+            {
+                "kind": "drop_node",
+                "name": "ZzMig120User",
+                "labels": ["ZzMig120User"],
+                "primary_key": "uid",
+                "properties": {
+                    "uid": {"type": "STRING", "primary_key": True, "nullable": False},
+                    "email": {"type": "STRING", "unique": True},
+                    "name": {"type": "STRING", "indexed": True},
+                },
+            }
+        ],
+    }
+    rev2 = {
+        "schema_version": 1,
+        "id": "0002_add_bio",
+        "parent": "0001_init",
+        "description": "Add bio property index",
+        "upgrade": [
+            {
+                "kind": "add_index",
+                "entity": "node",
+                "labels_or_types": ["ZzMig120User"],
+                "properties": ["bio"],
+                "index_type": "BTREE",
+            }
+        ],
+        "downgrade": [
+            {
+                "kind": "drop_index",
+                "entity": "node",
+                "labels_or_types": ["ZzMig120User"],
+                "properties": ["bio"],
+                "index_type": "BTREE",
+            }
+        ],
+    }
+    (root / "0001_init.json").write_text(json.dumps(rev1, indent=2) + "\n", encoding="utf-8")
+    (root / "0002_add_bio.json").write_text(json.dumps(rev2, indent=2) + "\n", encoding="utf-8")
+
+
+def test_migration_symbols_in_all() -> None:
+    for symbol in (
+        "MigrationRunner",
+        "drift_report",
+        "lint_migrations",
+        "plan_migrations_offline",
+        "validate_migrations",
+    ):
+        assert symbol in voyager_ogm.__all__
+        assert hasattr(voyager_ogm, symbol)
+
+
+def test_offline_lint_and_plan_multiple_engines(tmp_path: Path) -> None:
+    _write_sample_chain(tmp_path)
+
+    lint = lint_migrations(tmp_path, engine="neo4j")
+    assert lint["valid"] is True
+    assert lint["revision_ids"] == ["0001_init", "0002_add_bio"]
+
+    with pytest.raises(VoyagerError) as exc_comm:
+        plan_migrations_offline(tmp_path, "neo4j", edition="community")
+    assert exc_comm.value.code == "SCHEMA_ERROR"
+
+    with pytest.warns(voyager_ogm.VoyagerMigrationWarning, match="MIGRATION_STEP_WARNING"):
+        plan_neo4j = plan_migrations_offline(
+            tmp_path, "neo4j", edition="community", allow_unsupported=True
+        )
+    assert plan_neo4j["direction"] == "upgrade"
+    assert plan_neo4j["plan_hash"].startswith("sha256:")
+    assert [rev["id"] for rev in plan_neo4j["revisions"]] == ["0001_init", "0002_add_bio"]
+    assert plan_neo4j["has_destructive"] is False
+    assert plan_neo4j["has_unsupported"] is True
+    assert any(
+        "CREATE CONSTRAINT" in s for s in plan_neo4j["revisions"][0]["steps"][0]["statements"]
+    )
+
+    plan_pgq = plan_migrations_offline(tmp_path, "postgresql", graph_name="zz_mig120_graph")
+    pg_stmts = [
+        stmt
+        for rev in plan_pgq["revisions"]
+        for step in rev["steps"]
+        for stmt in step["statements"]
+    ]
+    assert any("CREATE TABLE IF NOT EXISTS" in s for s in pg_stmts)
+    assert any("CREATE PROPERTY GRAPH" in s for s in pg_stmts)
+
+
+def test_validate_and_checksum_tamper_detection(tmp_path: Path) -> None:
+    _write_sample_chain(tmp_path)
+
+    res = validate_migrations(tmp_path, write_sum=True)
+    assert res["valid"] is True
+    assert res["wrote_sum"] is True
+    assert res["checksum_manifest_present"] is True
+    assert (tmp_path / "voyager.sum").is_file()
+
+    # Modifying an already-summed revision must raise MIGRATION_CHECKSUM_MISMATCH.
+    original = json.loads((tmp_path / "0001_init.json").read_text(encoding="utf-8"))
+    original["description"] = "Tampered after voyager.sum"
+    (tmp_path / "0001_init.json").write_text(
+        json.dumps(original, indent=2) + "\n", encoding="utf-8"
+    )
+
+    with pytest.raises(VoyagerError) as exc_info:
+        validate_migrations(tmp_path)
+    assert exc_info.value.code == "MIGRATION_CHECKSUM_MISMATCH"
+
+
+def test_protected_guardrail_blocks_destructive_downgrade(tmp_path: Path) -> None:
+    _write_sample_chain(tmp_path)
+
+    with pytest.raises(VoyagerError) as exc_info:
+        plan_migrations_offline(
+            tmp_path,
+            "neo4j",
+            direction="downgrade",
+            from_revision="0002_add_bio",
+            to="base",
+            protected=True,
+        )
+    assert exc_info.value.code == "MIGRATION_GUARDRAIL_BLOCKED"
+
+    allowed = plan_migrations_offline(
+        tmp_path,
+        "neo4j",
+        direction="downgrade",
+        from_revision="0002_add_bio",
+        to="base",
+        protected=True,
+        allow_destructive=True,
+    )
+    assert allowed["has_destructive"] is True
+    assert [rev["id"] for rev in allowed["revisions"]] == ["0002_add_bio", "0001_init"]
+
+
+def test_runner_and_drift_reject_duckdb_with_coded_error(tmp_path: Path) -> None:
+    _write_sample_chain(tmp_path)
+    runner = MigrationRunner("duckdb:///local.db", tmp_path)
+
+    with pytest.raises(VoyagerError) as exc_status:
+        runner.status()
+    assert exc_status.value.code == "UNSUPPORTED_FEATURE"
+
+    with pytest.raises(VoyagerError) as exc_drift:
+        drift_report("duckdb:///local.db", [])
+    assert exc_drift.value.code == "UNSUPPORTED_FEATURE"
+
+
+def test_runner_input_validation(tmp_path: Path) -> None:
+    _write_sample_chain(tmp_path)
+    with pytest.raises(ValueError, match="lock_ttl_seconds"):
+        MigrationRunner("bolt://localhost:7687", tmp_path, lock_ttl_seconds=0)
+
+    runner = MigrationRunner("bolt://localhost:7687", tmp_path)
+    with pytest.raises(ValueError, match="sample_size"):
+        runner.drift([], sample_size=-1)
+
+    with pytest.raises(VoyagerError) as exc_dir:
+        plan_migrations_offline(tmp_path, "neo4j", direction="sideways")
+    assert exc_dir.value.code == "MIGRATION_ERROR"
+
+    with pytest.raises(ValueError, match="lock_ttl_seconds"):
+        MigrationRunner("bolt://localhost:7687", tmp_path, lock_ttl_seconds=1)
+
+
+def test_validate_requires_sum_manifest_unless_allowed(tmp_path: Path) -> None:
+    _write_sample_chain(tmp_path)
+    missing = validate_migrations(tmp_path)
+    assert missing["valid"] is False
+    assert missing["checksum_manifest_present"] is False
+    assert missing["errors"]
+
+    allowed = validate_migrations(tmp_path, allow_missing_sum=True)
+    assert allowed["valid"] is True
+    assert allowed["checksum_manifest_present"] is False
+
+
+def test_plan_emits_migration_step_warnings_and_silenceable(tmp_path: Path) -> None:
+    import warnings
+
+    rev = {
+        "schema_version": 1,
+        "id": "0001_type_c",
+        "parent": None,
+        "upgrade": [
+            {
+                "kind": "create_node",
+                "name": "ZzWarnNode",
+                "labels": ["ZzWarnNode"],
+                "primary_key": "uid",
+                "properties": {
+                    "uid": {"type": "STRING", "primary_key": True, "nullable": False},
+                    "age": {"type": "INTEGER", "type_constraint": True},
+                },
+            }
+        ],
+        "downgrade": [],
+    }
+    (tmp_path / "0001_type_c.json").write_text(json.dumps(rev), encoding="utf-8")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        plan = plan_migrations_offline(
+            tmp_path,
+            "neo4j",
+            edition="community",
+            allow_unsupported=True,
+        )
+    assert plan["revisions"][0]["steps"][0]["unsupported"]
+    mig_warnings = [
+        w for w in caught if issubclass(w.category, voyager_ogm.VoyagerMigrationWarning)
+    ]
+    assert mig_warnings
+    assert "MIGRATION_STEP_WARNING" in str(mig_warnings[0].message)
+
+    with warnings.catch_warnings(record=True) as caught_silenced:
+        warnings.simplefilter("always")
+        voyager_ogm.silence_warning("MIGRATION_STEP_WARNING")
+        plan_migrations_offline(
+            tmp_path,
+            "neo4j",
+            edition="community",
+            allow_unsupported=True,
+        )
+    assert not [
+        w for w in caught_silenced if issubclass(w.category, voyager_ogm.VoyagerMigrationWarning)
+    ]
+
+
+def test_migration_logger_receives_bridged_rust_tracing_events(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    _write_sample_chain(tmp_path)
+    with (
+        caplog.at_level(logging.INFO, logger="voyager_ogm.migrations"),
+        pytest.warns(voyager_ogm.VoyagerMigrationWarning, match="MIGRATION_STEP_WARNING"),
+    ):
+        plan_migrations_offline(tmp_path, "neo4j", allow_unsupported=True)
+
+    assert any(
+        r.name == "voyager_ogm.migrations" and "compile_plan" in r.message for r in caplog.records
+    )
+
+
+def test_migration_logging_filter_redaction_and_explicit_enable(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from voyager_ogm.migrations import enable_migration_logging
+
+    secret = "s3cr3t_py_raw_mig_token"
+    (tmp_path / "0001_raw.cypher").write_text(
+        f"-- @voyager id: 0001_raw\n"
+        f"-- @voyager dialect: cypher\n"
+        f"-- @voyager safety: caution\n"
+        f"-- @voyager upgrade\n"
+        f"RETURN '{secret}' AS token;\n",
+        encoding="utf-8",
+    )
+
+    enable_migration_logging()
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="voyager_ogm.migrations"):
+        plan_migrations_offline(tmp_path, "neo4j", allow_unsupported=True)
+    assert not any(r.levelno == logging.DEBUG for r in caplog.records)
+    assert not any(secret in r.getMessage() for r in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="voyager_ogm.migrations"):
+        plan_migrations_offline(tmp_path, "neo4j", allow_unsupported=True)
+    assert any(
+        r.levelno == logging.DEBUG and "Compiled migration plan" in r.message
+        for r in caplog.records
+    )
+    assert not any(secret in r.getMessage() for r in caplog.records)
+
+
+def test_plan_hash_includes_database_and_graph_name(tmp_path: Path) -> None:
+    _write_sample_chain(tmp_path)
+    p_a = plan_migrations_offline(
+        tmp_path, "neo4j", edition="enterprise", database="db_alpha", allow_unsupported=True
+    )
+    p_b = plan_migrations_offline(
+        tmp_path, "neo4j", edition="enterprise", database="db_beta", allow_unsupported=True
+    )
+    assert p_a["plan_hash"] != p_b["plan_hash"]
+
+    p_g1 = plan_migrations_offline(tmp_path, "falkordb", graph_name="g_one", allow_unsupported=True)
+    p_g2 = plan_migrations_offline(tmp_path, "falkordb", graph_name="g_two", allow_unsupported=True)
+    assert p_g1["plan_hash"] != p_g2["plan_hash"]
+
+
+def test_raw_sql_escaping_and_safety_safe_rejection(tmp_path: Path) -> None:
+    sql_dir = tmp_path / "sql"
+    sql_dir.mkdir()
+    (sql_dir / "0001_sql.sql").write_text(
+        "-- @voyager id: 0001_sql\n"
+        "-- @voyager dialect: sql\n"
+        "-- @voyager safety: caution\n"
+        "-- @voyager upgrade\n"
+        "SELECT '\\\\';\n"
+        "SELECT 2;\n",
+        encoding="utf-8",
+    )
+    plan = plan_migrations_offline(sql_dir, "postgres19")
+    assert plan["revisions"][0]["steps"][0]["statements"] == ["SELECT '\\\\'", "SELECT 2"]
+
+    bad_dir = tmp_path / "bad_safe"
+    bad_dir.mkdir()
+    (bad_dir / "0001_bad.sql").write_text(
+        "-- @voyager id: 0001_bad\n"
+        "-- @voyager dialect: sql\n"
+        "-- @voyager safety: safe\n"
+        "-- @voyager upgrade\n"
+        "SELECT 1;\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(VoyagerError) as exc_safe:
+        plan_migrations_offline(bad_dir, "postgres19")
+    err_msg = str(exc_safe.value).lower()
+    assert "caution" in err_msg and "destructive" in err_msg
+
+
+def test_raw_cypher_targets_without_dialect_and_default_database_hash(tmp_path: Path) -> None:
+    raw_dir = tmp_path / "raw_cypher"
+    raw_dir.mkdir()
+    (raw_dir / "0001_raw.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "0001_raw",
+                "parent": None,
+                "upgrade": [
+                    {
+                        "kind": "raw",
+                        "statement": "RETURN 'a\\'b;c' AS x; RETURN 2 AS y;",
+                    }
+                ],
+                "downgrade": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    for engine in ("neo4j_community", "neo4j_enterprise", "memgraph", "falkordb"):
+        plan = plan_migrations_offline(raw_dir, engine)
+        assert plan["revisions"][0]["steps"][0]["statements"] == [
+            "RETURN 'a\\'b;c' AS x",
+            "RETURN 2 AS y",
+        ], engine
+
+    assert (
+        plan_migrations_offline(raw_dir, "neo4j_community")["plan_hash"]
+        == plan_migrations_offline(raw_dir, "neo4j_community", database="neo4j")["plan_hash"]
+    )
+    assert (
+        plan_migrations_offline(raw_dir, "postgres19")["plan_hash"]
+        == plan_migrations_offline(raw_dir, "postgres19", database="postgres")["plan_hash"]
+    )
+
+
+def test_live_required_helper_fails_instead_of_skipping() -> None:
+    import socket
+
+    import test_live_migrations
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    with pytest.raises(pytest.skip.Exception):
+        test_live_migrations._require_reachable("ClosedTestEngine", closed_port, required=False)
+
+    with pytest.raises(pytest.fail.Exception, match="VOYAGER_LIVE_REQUIRED"):
+        test_live_migrations._require_reachable("ClosedTestEngine", closed_port, required=True)

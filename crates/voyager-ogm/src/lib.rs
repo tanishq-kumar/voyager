@@ -26,8 +26,12 @@ pub mod builder;
 pub mod bulk;
 pub mod cache;
 pub mod compile;
+#[cfg(feature = "serde")]
+pub mod config;
 pub mod emitters;
 pub mod error;
+#[cfg(feature = "serde")]
+pub mod migrations;
 pub mod optimizer;
 pub mod schema;
 pub mod schema_diff;

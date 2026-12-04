@@ -7920,10 +7920,9 @@ impl PyNativeSchemaRegistry {
         let extras: std::collections::BTreeMap<String, DeclaredModelExtras> =
             if let Some(raw) = extras_json {
                 serde_json::from_str(raw).map_err(|e| {
-                    make_voyager_err(
-                        voyager_ogm::ErrorCode::InvalidSpec,
-                        format!("Invalid schema extras JSON: {e}"),
-                    )
+                    errors::core_err_to_py(voyager_ogm::Error::InvalidSchema(format!(
+                        "Invalid schema extras JSON: {e}"
+                    )))
                 })?
             } else {
                 std::collections::BTreeMap::new()
@@ -8746,10 +8745,808 @@ fn diff_schemas_json(
     diff.to_json_string().map_err(errors::core_err_to_py)
 }
 
+fn parse_migration_direction_py(
+    direction: &str,
+) -> PyResult<voyager_ogm::migrations::MigrationDirection> {
+    match direction.trim().to_ascii_lowercase().as_str() {
+        "upgrade" | "up" => Ok(voyager_ogm::migrations::MigrationDirection::Upgrade),
+        "downgrade" | "down" => Ok(voyager_ogm::migrations::MigrationDirection::Downgrade),
+        _ => Err(errors::core_err_to_py(voyager_ogm::Error::MigrationError(
+            format!("Invalid migration direction '{direction}'; expected 'upgrade' or 'downgrade'"),
+        ))),
+    }
+}
+
+fn migration_net_err_to_py(error: voyager_drivers::NetError) -> PyErr {
+    let msg = voyager_drivers::migrations::describe_error(&error);
+    errors::net_err_to_py_with_message(&error, msg)
+}
+
+fn serialize_migration_json(value: serde_json::Result<String>) -> PyResult<String> {
+    value.map_err(|error| PyRuntimeError::new_err(format!("JSON serialization failed: {error}")))
+}
+
+fn parse_options_json(
+    options_json: Option<&str>,
+) -> PyResult<serde_json::Map<String, serde_json::Value>> {
+    match options_json {
+        None | Some("") => Ok(serde_json::Map::new()),
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(serde_json::Value::Object(map)) => Ok(map),
+            Ok(_) => Err(errors::make_input_value_err(
+                "Migration options_json must be a JSON object",
+            )),
+            Err(err) => Err(errors::make_input_value_err(format!(
+                "Invalid migration options_json: {err}"
+            ))),
+        },
+    }
+}
+
+fn opt_str(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    map.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+fn opt_bool(map: &serde_json::Map<String, serde_json::Value>, key: &str, default: bool) -> bool {
+    map.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn opt_u64(map: &serde_json::Map<String, serde_json::Value>, key: &str, default: u64) -> u64 {
+    map.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
+}
+
+fn parse_run_options(
+    migrations_dir: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> PyResult<(
+    voyager_ogm::migrations::MigrationDirection,
+    voyager_drivers::migrations::MigrationRunOptions,
+)> {
+    let dir_str = opt_str(map, "direction").unwrap_or_else(|| "upgrade".to_string());
+    let direction = parse_migration_direction_py(&dir_str)?;
+    let opts = voyager_drivers::migrations::MigrationRunOptions {
+        migrations_dir: std::path::PathBuf::from(migrations_dir),
+        sum_file: opt_str(map, "sum_file").map(std::path::PathBuf::from),
+        to: opt_str(map, "to"),
+        dry_run: opt_bool(map, "dry_run", false),
+        plan_hash: opt_str(map, "plan_hash"),
+        resume: opt_bool(map, "resume", false),
+        read_only: opt_bool(map, "read_only", false),
+        protected: opt_bool(map, "protected", false),
+        allow_destructive: opt_bool(map, "allow_destructive", false),
+        allow_unsupported: opt_bool(map, "allow_unsupported", false),
+        graph_name: opt_str(map, "graph_name"),
+        database: opt_str(map, "database"),
+        dialect: opt_str(map, "dialect"),
+        lock_ttl_seconds: opt_u64(
+            map,
+            "lock_ttl_seconds",
+            voyager_drivers::migrations::DEFAULT_LOCK_TTL_SECONDS,
+        ),
+        owner_id: opt_str(map, "owner_id"),
+    };
+    Ok((direction, opts))
+}
+
+/// Inspects applied, pending, checksum, lock, and optional live schema drift status as JSON.
+#[pyfunction]
+#[pyo3(signature = (uri, migrations_dir, declared_schema_json=None, options_json=None))]
+fn migrate_status_json(
+    py: Python<'_>,
+    uri: &str,
+    migrations_dir: &str,
+    declared_schema_json: Option<&str>,
+    options_json: Option<&str>,
+) -> PyResult<String> {
+    let parsed = voyager_drivers::ParsedUri::parse(uri).map_err(errors::net_err_to_py)?;
+    let declared = match declared_schema_json {
+        Some(raw) => Some(SchemaDocument::from_json_str(raw).map_err(errors::core_err_to_py)?),
+        None => None,
+    };
+    let map = parse_options_json(options_json)?;
+    let drift_opts = voyager_drivers::migrations::DriftOptions {
+        sample_size: opt_u64(
+            &map,
+            "sample_size",
+            voyager_drivers::introspect::DEFAULT_SAMPLE_SIZE as u64,
+        ) as usize,
+        label_prefix: opt_str(&map, "label_prefix"),
+        graph_name: opt_str(&map, "graph_name"),
+        database: opt_str(&map, "database"),
+        dialect: opt_str(&map, "dialect"),
+        sum_file: opt_str(&map, "sum_file").map(std::path::PathBuf::from),
+    };
+    let dir = std::path::PathBuf::from(migrations_dir);
+    let st = mig_tracing::with_migration_bridge(py, || {
+        py.detach(|| {
+            get_tokio_runtime().block_on(async move {
+                voyager_drivers::migrations::status(
+                    &parsed,
+                    &dir,
+                    declared.as_ref(),
+                    Some(&drift_opts),
+                )
+                .await
+            })
+        })
+    })
+    .map_err(migration_net_err_to_py)?;
+    serialize_migration_json(serde_json::to_string(&st))
+}
+
+/// Computes an exact live database migration plan without acquiring locks or mutating the DB.
+#[pyfunction]
+#[pyo3(signature = (uri, migrations_dir, options_json=None))]
+fn migrate_plan_json(
+    py: Python<'_>,
+    uri: &str,
+    migrations_dir: &str,
+    options_json: Option<&str>,
+) -> PyResult<String> {
+    let parsed = voyager_drivers::ParsedUri::parse(uri).map_err(errors::net_err_to_py)?;
+    let map = parse_options_json(options_json)?;
+    let (direction, mut opts) = parse_run_options(migrations_dir, &map)?;
+    opts.dry_run = true;
+    let plan = mig_tracing::with_migration_bridge(py, || {
+        py.detach(|| {
+            get_tokio_runtime().block_on(async move {
+                voyager_drivers::migrations::plan(&parsed, direction, &opts).await
+            })
+        })
+    })
+    .map_err(migration_net_err_to_py)?;
+    serialize_migration_json(serde_json::to_string(&plan))
+}
+
+/// Computes an offline migration plan for `engine` without connecting to a database.
+#[pyfunction]
+#[pyo3(signature = (migrations_dir, engine, options_json=None))]
+fn migrate_plan_offline_json(
+    py: Python<'_>,
+    migrations_dir: &str,
+    engine: &str,
+    options_json: Option<&str>,
+) -> PyResult<String> {
+    let map = parse_options_json(options_json)?;
+    let (direction, opts) = parse_run_options(migrations_dir, &map)?;
+    let edition = opt_str(&map, "edition");
+    let from_revision = opt_str(&map, "from_revision");
+    let target = EngineTarget::parse(engine, edition.as_deref()).map_err(errors::core_err_to_py)?;
+    let dir = std::path::Path::new(migrations_dir);
+    let chain =
+        voyager_ogm::migrations::load_migrations_dir(dir).map_err(errors::core_err_to_py)?;
+    let sum_path = voyager_ogm::migrations::resolve_sum_path(dir, opts.sum_file.as_deref());
+    let _ = voyager_ogm::migrations::verify_voyager_sum_at_if_present(&sum_path, &chain)
+        .map_err(errors::core_err_to_py)?;
+    let compile_opts = voyager_ogm::migrations::CompileMigrationOptions {
+        graph_name: opts.graph_name,
+        database: opts.database,
+        allow_unsupported: opts.allow_unsupported,
+        read_only: false,
+        protected: opts.protected,
+        allow_destructive: opts.allow_destructive,
+        expected_plan_hash: opt_str(&map, "plan_hash"),
+    };
+    let plan = mig_tracing::with_migration_bridge(py, || {
+        voyager_ogm::migrations::compile_plan(
+            &chain,
+            direction,
+            from_revision.as_deref(),
+            opts.to.as_deref(),
+            target,
+            &compile_opts,
+        )
+    })
+    .map_err(errors::core_err_to_py)?;
+    voyager_ogm::migrations::check_plan_guardrails(&plan, &compile_opts)
+        .map_err(errors::core_err_to_py)?;
+    serialize_migration_json(serde_json::to_string(&plan))
+}
+
+/// Applies (`upgrade`) or rolls back (`downgrade`) migrations against a live database.
+#[pyfunction]
+#[pyo3(signature = (uri, migrations_dir, options_json=None))]
+fn migrate_apply_json(
+    py: Python<'_>,
+    uri: &str,
+    migrations_dir: &str,
+    options_json: Option<&str>,
+) -> PyResult<String> {
+    let parsed = voyager_drivers::ParsedUri::parse(uri).map_err(errors::net_err_to_py)?;
+    let map = parse_options_json(options_json)?;
+    let (direction, opts) = parse_run_options(migrations_dir, &map)?;
+    let result = mig_tracing::with_migration_bridge(py, || {
+        py.detach(|| {
+            get_tokio_runtime().block_on(async move {
+                match direction {
+                    voyager_ogm::migrations::MigrationDirection::Upgrade => {
+                        voyager_drivers::migrations::upgrade(&parsed, &opts).await
+                    }
+                    voyager_ogm::migrations::MigrationDirection::Downgrade => {
+                        voyager_drivers::migrations::downgrade(&parsed, &opts).await
+                    }
+                }
+            })
+        })
+    })
+    .map_err(migration_net_err_to_py)?;
+    serialize_migration_json(serde_json::to_string(&result))
+}
+
+/// Validates migration graph structure, step safety/down-reversibility, and compilation offline.
+#[pyfunction]
+#[pyo3(signature = (migrations_dir, engine=None, edition=None, sum_file=None))]
+fn migrate_lint_json(
+    py: Python<'_>,
+    migrations_dir: &str,
+    engine: Option<&str>,
+    edition: Option<&str>,
+    sum_file: Option<&str>,
+) -> PyResult<String> {
+    let target = match engine {
+        Some(eng) => Some(EngineTarget::parse(eng, edition).map_err(errors::core_err_to_py)?),
+        None => None,
+    };
+    let report = mig_tracing::with_migration_bridge(py, || {
+        voyager_ogm::migrations::lint_migrations_with_sum(
+            std::path::Path::new(migrations_dir),
+            sum_file.map(std::path::Path::new),
+            target,
+        )
+    })
+    .map_err(errors::core_err_to_py)?;
+    serialize_migration_json(serde_json::to_string(&report))
+}
+
+/// Validates `voyager.sum` checksums (or writes `voyager.sum` when `write_sum=True`) and optional DB checksums.
+#[pyfunction]
+#[pyo3(signature = (migrations_dir, uri=None, write_sum=false, graph_name=None, sum_file=None, options_json=None))]
+fn migrate_validate_json(
+    py: Python<'_>,
+    migrations_dir: &str,
+    uri: Option<&str>,
+    write_sum: bool,
+    graph_name: Option<String>,
+    sum_file: Option<&str>,
+    options_json: Option<&str>,
+) -> PyResult<String> {
+    let map = parse_options_json(options_json)?;
+    let allow_missing_sum = opt_bool(&map, "allow_missing_sum", false);
+    let database = opt_str(&map, "database");
+    let dialect = opt_str(&map, "dialect");
+    let dir = std::path::Path::new(migrations_dir);
+    let sum_path =
+        voyager_ogm::migrations::resolve_sum_path(dir, sum_file.map(std::path::Path::new));
+    let chain =
+        voyager_ogm::migrations::load_migrations_dir(dir).map_err(errors::core_err_to_py)?;
+    if write_sum {
+        voyager_ogm::migrations::write_voyager_sum_at(&sum_path, &chain)
+            .map_err(errors::core_err_to_py)?;
+    }
+    let manifest_present =
+        voyager_ogm::migrations::verify_voyager_sum_at_if_present(&sum_path, &chain)
+            .map_err(errors::core_err_to_py)?;
+    let mut errors = Vec::new();
+    if !manifest_present && !allow_missing_sum {
+        errors.push(format!(
+            "Missing checksum manifest '{}'; pass write_sum=True to create it or allow_missing_sum=True to bypass",
+            sum_path.display()
+        ));
+    }
+    if let Some(raw_uri) = uri {
+        let parsed = voyager_drivers::ParsedUri::parse(raw_uri).map_err(errors::net_err_to_py)?;
+        let dir_owned = dir.to_path_buf();
+        let drift_opts = voyager_drivers::migrations::DriftOptions {
+            graph_name,
+            database,
+            dialect,
+            sum_file: sum_file.map(std::path::PathBuf::from),
+            ..voyager_drivers::migrations::DriftOptions::default()
+        };
+        let st = mig_tracing::with_migration_bridge(py, || {
+            py.detach(|| {
+                get_tokio_runtime().block_on(async move {
+                    voyager_drivers::migrations::status(
+                        &parsed,
+                        &dir_owned,
+                        None,
+                        Some(&drift_opts),
+                    )
+                    .await
+                })
+            })
+        })
+        .map_err(migration_net_err_to_py)?;
+        errors.extend(st.checksum_errors);
+    }
+    let valid = errors.is_empty();
+    let revisions: Vec<&str> = chain
+        .revisions
+        .iter()
+        .map(|r| r.revision.id.as_str())
+        .collect();
+    let head = chain.head().map(|r| r.revision.id.as_str());
+    let payload = serde_json::json!({
+        "valid": valid,
+        "revisions": revisions,
+        "head": head,
+        "checksum_manifest_present": manifest_present,
+        "wrote_sum": write_sum,
+        "errors": errors,
+    });
+    serialize_migration_json(serde_json::to_string(&payload))
+}
+
+/// Computes a live schema drift report comparing `declared_schema_json` against the DB at `uri`.
+#[pyfunction]
+#[pyo3(signature = (
+    uri,
+    declared_schema_json,
+    sample_size=voyager_drivers::introspect::DEFAULT_SAMPLE_SIZE,
+    label_prefix=None,
+    graph_name=None,
+    options_json=None,
+))]
+fn migrate_drift_json(
+    py: Python<'_>,
+    uri: &str,
+    declared_schema_json: &str,
+    sample_size: usize,
+    label_prefix: Option<String>,
+    graph_name: Option<String>,
+    options_json: Option<&str>,
+) -> PyResult<String> {
+    let map = parse_options_json(options_json)?;
+    let parsed = voyager_drivers::ParsedUri::parse(uri).map_err(errors::net_err_to_py)?;
+    let declared =
+        SchemaDocument::from_json_str(declared_schema_json).map_err(errors::core_err_to_py)?;
+    let opts = voyager_drivers::migrations::DriftOptions {
+        sample_size,
+        label_prefix,
+        graph_name,
+        database: opt_str(&map, "database"),
+        dialect: opt_str(&map, "dialect"),
+        sum_file: None,
+    };
+    let report = mig_tracing::with_migration_bridge(py, || {
+        py.detach(|| {
+            get_tokio_runtime().block_on(async move {
+                voyager_drivers::migrations::drift_report(&parsed, &declared, &opts).await
+            })
+        })
+    })
+    .map_err(migration_net_err_to_py)?;
+    serialize_migration_json(serde_json::to_string(&report))
+}
+
+/// Acquires the migration lease lock on `uri` for `owner` with `ttl_seconds`.
+#[pyfunction]
+#[pyo3(signature = (uri, owner, ttl_seconds=voyager_drivers::migrations::DEFAULT_LOCK_TTL_SECONDS, graph_name=None))]
+fn migrate_acquire_lock(
+    py: Python<'_>,
+    uri: &str,
+    owner: &str,
+    ttl_seconds: u64,
+    graph_name: Option<String>,
+) -> PyResult<()> {
+    let parsed = voyager_drivers::ParsedUri::parse(uri).map_err(errors::net_err_to_py)?;
+    let owner_owned = owner.to_string();
+    py.detach(|| {
+        get_tokio_runtime().block_on(async move {
+            voyager_drivers::migrations::acquire_migration_lock(
+                &parsed,
+                graph_name.as_deref(),
+                &owner_owned,
+                ttl_seconds,
+            )
+            .await
+        })
+    })
+    .map_err(migration_net_err_to_py)
+}
+
+/// Releases the migration lease lock on `uri` held by `owner`.
+#[pyfunction]
+#[pyo3(signature = (uri, owner, graph_name=None))]
+fn migrate_release_lock(
+    py: Python<'_>,
+    uri: &str,
+    owner: &str,
+    graph_name: Option<String>,
+) -> PyResult<()> {
+    let parsed = voyager_drivers::ParsedUri::parse(uri).map_err(errors::net_err_to_py)?;
+    let owner_owned = owner.to_string();
+    py.detach(|| {
+        get_tokio_runtime().block_on(async move {
+            voyager_drivers::migrations::release_migration_lock(
+                &parsed,
+                graph_name.as_deref(),
+                &owner_owned,
+            )
+            .await
+        })
+    })
+    .map_err(migration_net_err_to_py)
+}
+
+/// Discovers and resolves project configuration across all layers as JSON (secrets redacted by default).
+#[pyfunction]
+#[pyo3(signature = (start_dir=None, profile=None, env_file=None, redact=true))]
+fn load_project_config_json(
+    start_dir: Option<&str>,
+    profile: Option<String>,
+    env_file: Option<&str>,
+    redact: bool,
+) -> PyResult<String> {
+    let resolved =
+        voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+            start_dir: start_dir.map(std::path::PathBuf::from),
+            profile,
+            env_file: env_file.map(std::path::PathBuf::from),
+            ..voyager_ogm::config::ConfigLoadOptions::default()
+        })
+        .map_err(errors::core_err_to_py)?;
+    let output = if redact {
+        resolved.redacted(voyager_drivers::redact::redact_uri)
+    } else {
+        resolved
+    };
+    serialize_migration_json(serde_json::to_string(&output))
+}
+
+/// Resolves project configuration and builds the credential-injected connection URI for opt-in SDK helpers.
+#[pyfunction]
+#[pyo3(signature = (start_dir=None, profile=None, env_file=None, resolve_credentials=true))]
+fn resolve_project_connection_json(
+    start_dir: Option<&str>,
+    profile: Option<String>,
+    env_file: Option<&str>,
+    resolve_credentials: bool,
+) -> PyResult<String> {
+    let resolved =
+        voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+            start_dir: start_dir.map(std::path::PathBuf::from),
+            profile,
+            env_file: env_file.map(std::path::PathBuf::from),
+            ..voyager_ogm::config::ConfigLoadOptions::default()
+        })
+        .map_err(errors::core_err_to_py)?;
+    let connection_uri = if resolve_credentials {
+        match resolved.effective.uri.as_deref() {
+            Some(raw_uri) => {
+                let password = resolved
+                    .resolve_effective_password(None)
+                    .map_err(errors::core_err_to_py)?;
+                Some(
+                    voyager_drivers::inject_uri_credentials(
+                        raw_uri,
+                        resolved.effective.username.as_deref(),
+                        password.as_deref(),
+                    )
+                    .map_err(errors::net_err_to_py)?,
+                )
+            }
+            None => None,
+        }
+    } else {
+        resolved.effective.uri.clone()
+    };
+    let redacted = resolved.redacted(voyager_drivers::redact::redact_uri);
+    let payload = serde_json::json!({
+        "connection_uri": connection_uri,
+        "project_root": redacted.project_root,
+        "sources": redacted.sources,
+        "active_profile": redacted.active_profile,
+        "effective": redacted.effective,
+        "project": redacted.project,
+        "migrations": redacted.migrations,
+        "defaults": redacted.defaults,
+        "ui": redacted.ui,
+        "codegen": redacted.codegen,
+        "warnings": redacted.warnings,
+    });
+    serialize_migration_json(serde_json::to_string(&payload))
+}
+
+/// Explicitly enables the Rust migration tracing -> Python `voyager_ogm.migrations` logger bridge.
+#[pyfunction]
+fn enable_migration_logging() -> bool {
+    mig_tracing::enable_explicit();
+    true
+}
+
+/// Bridges `voyager_ogm::migrations` and `voyager_drivers::migrations` tracing events into
+/// Python's `logging.getLogger("voyager_ogm.migrations")` using a scoped dispatcher.
+mod mig_tracing {
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use pyo3::prelude::*;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Level, Metadata, Subscriber};
+
+    static EXPLICIT_BRIDGE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn enable_explicit() {
+        EXPLICIT_BRIDGE_ENABLED.store(true, Ordering::SeqCst);
+    }
+
+    fn tracing_level_to_py(level: &Level) -> i32 {
+        match *level {
+            Level::ERROR => 40,
+            Level::WARN => 30,
+            Level::INFO => 20,
+            Level::DEBUG => 10,
+            Level::TRACE => 5,
+        }
+    }
+
+    fn logger_effective_min_py_level(py: Python<'_>) -> Option<i32> {
+        let logging = py.import("logging").ok()?;
+        let null_handler = logging.getattr("NullHandler").ok()?;
+        let mut logger = logging
+            .call_method1("getLogger", ("voyager_ogm.migrations",))
+            .ok()?;
+        let mut has_real_handler = EXPLICIT_BRIDGE_ENABLED.load(Ordering::SeqCst);
+        if !has_real_handler {
+            loop {
+                if let Ok(handlers) = logger.getattr("handlers")
+                    && let Ok(iter) = handlers.try_iter()
+                {
+                    for h_res in iter {
+                        if let Ok(h) = h_res
+                            && !h.is_instance(&null_handler).unwrap_or(false)
+                        {
+                            has_real_handler = true;
+                            break;
+                        }
+                    }
+                }
+                if has_real_handler {
+                    break;
+                }
+                let propagate = logger
+                    .getattr("propagate")
+                    .and_then(|v| v.is_truthy())
+                    .unwrap_or(false);
+                if !propagate {
+                    break;
+                }
+                let Ok(parent) = logger.getattr("parent") else {
+                    break;
+                };
+                if parent.is_none() {
+                    break;
+                }
+                logger = parent;
+            }
+        }
+        if !has_real_handler {
+            return None;
+        }
+        let target_logger = logging
+            .call_method1("getLogger", ("voyager_ogm.migrations",))
+            .ok()?;
+        let level: i32 = target_logger
+            .call_method0("getEffectiveLevel")
+            .ok()?
+            .extract()
+            .ok()?;
+        Some(level)
+    }
+
+    pub(crate) fn with_migration_bridge<T>(py: Python<'_>, f: impl FnOnce() -> T) -> T {
+        let Some(min_py_level) = logger_effective_min_py_level(py) else {
+            return f();
+        };
+        let dispatch = tracing::Dispatch::new(PyMigrationTracingSubscriber::new(min_py_level));
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        })
+    }
+
+    #[derive(Default)]
+    struct Collector {
+        message: Option<String>,
+        fields: Vec<(String, String)>,
+    }
+
+    impl Visit for Collector {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            if field.name() == "message" {
+                self.message = Some(value.to_string());
+            } else {
+                self.fields
+                    .push((field.name().to_string(), format!("{value:?}")));
+            }
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = Some(format!("{value:?}"));
+            } else {
+                self.fields
+                    .push((field.name().to_string(), format!("{value:?}")));
+            }
+        }
+
+        fn record_i64(&mut self, field: &Field, value: i64) {
+            self.fields
+                .push((field.name().to_string(), value.to_string()));
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.fields
+                .push((field.name().to_string(), value.to_string()));
+        }
+
+        fn record_bool(&mut self, field: &Field, value: bool) {
+            self.fields
+                .push((field.name().to_string(), value.to_string()));
+        }
+    }
+
+    type SpanRecord = (&'static str, Vec<(String, String)>);
+
+    pub struct PyMigrationTracingSubscriber {
+        min_py_level: i32,
+        next_id: AtomicU64,
+        spans: Mutex<HashMap<u64, SpanRecord>>,
+        stack: Mutex<Vec<u64>>,
+    }
+
+    impl PyMigrationTracingSubscriber {
+        pub fn new(min_py_level: i32) -> Self {
+            Self {
+                min_py_level,
+                next_id: AtomicU64::new(1),
+                spans: Mutex::new(HashMap::new()),
+                stack: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn is_migration_target(target: &str) -> bool {
+            target.starts_with("voyager_ogm::migrations")
+                || target.starts_with("voyager_drivers::migrations")
+        }
+
+        fn snapshot_span_prefix(&self) -> String {
+            let stack = self
+                .stack
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let spans = self
+                .spans
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut parts = Vec::new();
+            for id in stack {
+                if let Some((name, fields)) = spans.get(&id) {
+                    if fields.is_empty() {
+                        parts.push((*name).to_string());
+                    } else {
+                        let kvs: Vec<String> =
+                            fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                        parts.push(format!("{name}{{{}}}", kvs.join(" ")));
+                    }
+                }
+            }
+            parts.join(":")
+        }
+    }
+
+    impl Subscriber for PyMigrationTracingSubscriber {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            Self::is_migration_target(metadata.target())
+                && tracing_level_to_py(metadata.level()) >= self.min_py_level
+        }
+
+        fn max_level_hint(&self) -> Option<tracing::metadata::LevelFilter> {
+            Some(match self.min_py_level {
+                l if l > 40 => tracing::metadata::LevelFilter::OFF,
+                l if l > 30 => tracing::metadata::LevelFilter::ERROR,
+                l if l > 20 => tracing::metadata::LevelFilter::WARN,
+                l if l > 10 => tracing::metadata::LevelFilter::INFO,
+                l if l > 5 => tracing::metadata::LevelFilter::DEBUG,
+                _ => tracing::metadata::LevelFilter::TRACE,
+            })
+        }
+
+        fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+            let raw = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let mut collector = Collector::default();
+            attrs.record(&mut collector);
+            if let Ok(mut spans) = self.spans.lock() {
+                spans.insert(raw, (attrs.metadata().name(), collector.fields));
+            }
+            Id::from_u64(raw)
+        }
+
+        fn record(&self, span: &Id, values: &Record<'_>) {
+            let mut collector = Collector::default();
+            values.record(&mut collector);
+            if let Ok(mut spans) = self.spans.lock()
+                && let Some(entry) = spans.get_mut(&span.into_u64())
+            {
+                entry.1.extend(collector.fields);
+            }
+        }
+
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let meta = event.metadata();
+            if !self.enabled(meta) {
+                return;
+            }
+            let py_level = tracing_level_to_py(meta.level());
+            let mut collector = Collector::default();
+            event.record(&mut collector);
+            let span_ctx = self.snapshot_span_prefix();
+            // All Mutex locks are released before acquiring the Python GIL.
+            let mut formatted = String::new();
+            if !span_ctx.is_empty() {
+                let _ = write!(formatted, "[{span_ctx}] ");
+            }
+            if let Some(ref msg) = collector.message {
+                formatted.push_str(msg);
+            }
+            for (idx, (k, v)) in collector.fields.iter().enumerate() {
+                if idx > 0 || collector.message.is_some() {
+                    formatted.push(' ');
+                }
+                let _ = write!(formatted, "{k}={v}");
+            }
+            Python::attach(|py| {
+                let Ok(logging) = py.import("logging") else {
+                    return;
+                };
+                let Ok(logger) = logging.call_method1("getLogger", ("voyager_ogm.migrations",))
+                else {
+                    return;
+                };
+                if let Ok(enabled_obj) = logger.call_method1("isEnabledFor", (py_level,))
+                    && enabled_obj.is_truthy().unwrap_or(false)
+                {
+                    let _ = logger.call_method1("log", (py_level, formatted));
+                }
+            });
+        }
+
+        fn enter(&self, span: &Id) {
+            if let Ok(mut stack) = self.stack.lock() {
+                stack.push(span.into_u64());
+            }
+        }
+
+        fn exit(&self, span: &Id) {
+            let id = span.into_u64();
+            if let Ok(mut stack) = self.stack.lock()
+                && let Some(pos) = stack.iter().rposition(|x| *x == id)
+            {
+                stack.remove(pos);
+            }
+        }
+
+        fn try_close(&self, id: Id) -> bool {
+            if let Ok(mut spans) = self.spans.lock() {
+                spans.remove(&id.into_u64());
+            }
+            true
+        }
+    }
+}
+
 /// Native Python module definition for `_voyager_rs`.
 #[pymodule]
 fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(enable_migration_logging, m)?)?;
     m.add_function(wrap_pyfunction!(generate_synthetic_stream, m)?)?;
     m.add_function(wrap_pyfunction!(compile_query_from_spec, m)?)?;
     m.add_function(wrap_pyfunction!(extract_topology_from_query, m)?)?;
@@ -8793,6 +9590,17 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resolve_fulltext_search, m)?)?;
     m.add_function(wrap_pyfunction!(introspect_schema_json, m)?)?;
     m.add_function(wrap_pyfunction!(diff_schemas_json, m)?)?;
+    m.add_function(wrap_pyfunction!(migrate_status_json, m)?)?;
+    m.add_function(wrap_pyfunction!(migrate_plan_json, m)?)?;
+    m.add_function(wrap_pyfunction!(migrate_plan_offline_json, m)?)?;
+    m.add_function(wrap_pyfunction!(migrate_apply_json, m)?)?;
+    m.add_function(wrap_pyfunction!(migrate_lint_json, m)?)?;
+    m.add_function(wrap_pyfunction!(migrate_validate_json, m)?)?;
+    m.add_function(wrap_pyfunction!(migrate_drift_json, m)?)?;
+    m.add_function(wrap_pyfunction!(migrate_acquire_lock, m)?)?;
+    m.add_function(wrap_pyfunction!(migrate_release_lock, m)?)?;
+    m.add_function(wrap_pyfunction!(load_project_config_json, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_project_connection_json, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_native_params, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_native_wire, m)?)?;
     m.add_function(wrap_pyfunction!(errors::redact_uri_credentials, m)?)?;

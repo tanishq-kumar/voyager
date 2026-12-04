@@ -258,7 +258,7 @@ impl ParsedUri {
         {
             database = Some(db_param.clone());
         } else if protocol == DatabaseProtocol::Redis
-            && let Some(graph_param) = params.get("graph")
+            && let Some(graph_param) = params.get("graph").or_else(|| params.get("graph_name"))
             && !graph_param.is_empty()
         {
             database = Some(graph_param.clone());
@@ -392,6 +392,67 @@ pub fn redact_credentials(uri: &str) -> String {
     format!("{}***{}", &uri[..start], &uri[at..])
 }
 
+/// Applies optional `username` and `password` overrides onto a connection URI string,
+/// preserving any Voyager namespace prefix (`voyager:`, `voyager+native:`, `voyager+bridge:`, etc.).
+pub fn inject_uri_credentials(
+    raw_uri: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Result<String> {
+    let trimmed = raw_uri.trim();
+    if username.is_none() && password.is_none() {
+        return Ok(trimmed.to_string());
+    }
+
+    let prefixes = [
+        "voyager+native:",
+        "voyager+bridge:",
+        "voyager-drivers:",
+        "voyager:",
+        "vn:",
+        "voy:",
+    ];
+    let mut prefix = "";
+    let mut rest = trimmed;
+    for candidate in prefixes {
+        if let Some(after) = trimmed.strip_prefix(candidate) {
+            prefix = candidate;
+            rest = after.trim();
+            break;
+        }
+    }
+
+    if rest.starts_with("duckdb://") || rest == "duckdb" {
+        return Ok(trimmed.to_string());
+    }
+
+    let mut parsed = Url::parse(rest).map_err(|e| {
+        NetError::InvalidUri(format!(
+            "Malformed URI '{}': {}",
+            redact_malformed_uri(rest),
+            e
+        ))
+    })?;
+
+    if let Some(user) = username {
+        parsed.set_username(user).map_err(|_| {
+            NetError::InvalidUri("URI scheme does not support a username".to_string())
+        })?;
+    }
+    if let Some(pass) = password {
+        if parsed.username().is_empty() {
+            return Err(NetError::InvalidUri(
+                "A password requires a username in the URI or profile".to_string(),
+            ));
+        }
+        parsed.set_password(Some(pass)).map_err(|_| {
+            NetError::InvalidUri("URI scheme does not support a password".to_string())
+        })?;
+    }
+
+    Ok(format!("{prefix}{parsed}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +549,68 @@ mod tests {
             "postgres",
         );
         assert_protocol_available("redis://localhost:6379", DatabaseProtocol::Redis, "redis");
+    }
+
+    #[test]
+    fn inject_uri_credentials_handles_special_chars_prefixes_duckdb_and_errors() {
+        let cases = [
+            (
+                "bolt://127.0.0.1:7687",
+                Some("neo4j"),
+                Some("p@ss:/?#%pw"),
+                "bolt://neo4j:p%40ss%3A%2F%3F%23%pw@127.0.0.1:7687",
+            ),
+            (
+                "voyager:postgresql://127.0.0.1:5456/voyager_graph",
+                Some("pg@user"),
+                Some("sec/ret?1#2"),
+                "voyager:postgresql://pg%40user:sec%2Fret%3F1%232@127.0.0.1:5456/voyager_graph",
+            ),
+            (
+                "voyager+bridge:neo4j://127.0.0.1:7687",
+                Some("alice"),
+                Some("pw123"),
+                "voyager+bridge:neo4j://alice:pw123@127.0.0.1:7687",
+            ),
+            (
+                "voyager+native:bolt://127.0.0.1:7687",
+                Some("bob"),
+                None,
+                "voyager+native:bolt://bob@127.0.0.1:7687",
+            ),
+            (
+                "duckdb:///tmp/local.db",
+                Some("ignored"),
+                Some("ignored_pw"),
+                "duckdb:///tmp/local.db",
+            ),
+            ("duckdb", Some("ignored"), Some("ignored_pw"), "duckdb"),
+            (
+                "bolt://existing:old@127.0.0.1:7687",
+                None,
+                None,
+                "bolt://existing:old@127.0.0.1:7687",
+            ),
+        ];
+
+        for (raw, user, pass, expected) in cases {
+            let out = inject_uri_credentials(raw, user, pass).expect("valid injection");
+            assert_eq!(out, expected, "raw={raw}");
+        }
+
+        // Password without username (neither in URI nor argument) must fail.
+        let no_user_err = inject_uri_credentials("bolt://127.0.0.1:7687", None, Some("secret_pw"))
+            .expect_err("password without username must fail");
+        assert!(matches!(no_user_err, NetError::InvalidUri(_)));
+
+        // Malformed URI must redact embedded password in error message.
+        let malformed_err = inject_uri_credentials(
+            "bolt://neo4j:SUPER_SECRET_19@bad host:7687",
+            Some("alice"),
+            Some("new_pw"),
+        )
+        .expect_err("malformed URI must fail");
+        let msg = malformed_err.to_string();
+        assert!(!msg.contains("SUPER_SECRET_19"), "leaked secret: {msg}");
     }
 }

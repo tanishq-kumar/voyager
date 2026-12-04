@@ -40,6 +40,15 @@ impl ErrorCode {
         Self::ForkedProcessHandle,
         Self::Cancelled,
         Self::UnsupportedOption,
+        Self::MigrationError,
+        Self::MigrationChecksumMismatch,
+        Self::MigrationLocked,
+        Self::MigrationGuardrailBlocked,
+        Self::MigrationInProgress,
+        Self::MigrationCheckFailed,
+        Self::ConfigError,
+        Self::UntrustedSchemaCommand,
+        Self::InvalidSchema,
     ];
 
     /// Returns the static screaming-snake-case representation of this error code.
@@ -81,6 +90,15 @@ impl ErrorCode {
             Self::ForkedProcessHandle => "FORKED_PROCESS_HANDLE",
             Self::Cancelled => "CANCELLED",
             Self::UnsupportedOption => "UNSUPPORTED_OPTION",
+            Self::MigrationError => "MIGRATION_ERROR",
+            Self::MigrationChecksumMismatch => "MIGRATION_CHECKSUM_MISMATCH",
+            Self::MigrationLocked => "MIGRATION_LOCKED",
+            Self::MigrationGuardrailBlocked => "MIGRATION_GUARDRAIL_BLOCKED",
+            Self::MigrationInProgress => "MIGRATION_IN_PROGRESS",
+            Self::MigrationCheckFailed => "MIGRATION_CHECK_FAILED",
+            Self::ConfigError => "CONFIG_ERROR",
+            Self::UntrustedSchemaCommand => "UNTRUSTED_SCHEMA_COMMAND",
+            Self::InvalidSchema => "INVALID_SCHEMA",
         }
     }
 
@@ -124,6 +142,15 @@ impl ErrorCode {
             Self::ForkedProcessHandle => "user",
             Self::Cancelled => "user",
             Self::UnsupportedOption => "user",
+            Self::MigrationError => "user",
+            Self::MigrationChecksumMismatch => "user",
+            Self::MigrationLocked => "transient",
+            Self::MigrationGuardrailBlocked => "user",
+            Self::MigrationInProgress => "user",
+            Self::MigrationCheckFailed => "user",
+            Self::ConfigError => "user",
+            Self::UntrustedSchemaCommand => "user",
+            Self::InvalidSchema => "user",
         }
     }
 }
@@ -166,6 +193,15 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("FORKED_PROCESS_HANDLE", "user"),
     ("CANCELLED", "user"),
     ("UNSUPPORTED_OPTION", "user"),
+    ("MIGRATION_ERROR", "user"),
+    ("MIGRATION_CHECKSUM_MISMATCH", "user"),
+    ("MIGRATION_LOCKED", "transient"),
+    ("MIGRATION_GUARDRAIL_BLOCKED", "user"),
+    ("MIGRATION_IN_PROGRESS", "user"),
+    ("MIGRATION_CHECK_FAILED", "user"),
+    ("CONFIG_ERROR", "user"),
+    ("UNTRUSTED_SCHEMA_COMMAND", "user"),
+    ("INVALID_SCHEMA", "user"),
     ("SCHEMA_VALIDATION_ERROR", "user"),
     ("FIELD_CONSTRAINT_ERROR", "user"),
     ("DUCKDB_MULTISTATEMENT_PARAMS", "engine"),
@@ -176,4 +212,6 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("UNDIRECTED_TRAVERSAL", "user"),
     ("RUNTIME_PARAM_KEY_COLLISION", "user"),
     ("DRIVER_OPTION_IGNORED", "engine"),
+    ("PROFILE_GUARDRAIL_NOT_ENFORCED", "user"),
+    ("MIGRATION_STEP_WARNING", "engine"),
 ];

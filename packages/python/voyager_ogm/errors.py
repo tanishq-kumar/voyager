@@ -133,6 +133,10 @@ class VoyagerSchemaWarning(VoyagerWarning):
     """Warning emitted for schema reflection, annotation, or DDL fallbacks."""
 
 
+class VoyagerMigrationWarning(VoyagerWarning):
+    """Warning emitted for migration step caveats or skipped unsupported DDL."""
+
+
 class VoyagerQueryWarning(VoyagerWarning):
     """Warning emitted for query compilation, parameter binding, or AST caveats."""
 
@@ -909,6 +913,7 @@ __all__ = [
     "VoyagerDriverWarning",
     "VoyagerError",
     "VoyagerInputValueError",
+    "VoyagerMigrationWarning",
     "VoyagerQueryWarning",
     "VoyagerRuntimeError",
     "VoyagerSchemaWarning",

@@ -1,0 +1,586 @@
+"""Versioned schema migrations runner, guardrails, validation, and drift reporting."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from typing import Any
+
+from voyager_ogm._voyager_rs import (
+    VoyagerError,
+    migrate_apply_json,
+    migrate_drift_json,
+    migrate_lint_json,
+    migrate_plan_json,
+    migrate_plan_offline_json,
+    migrate_status_json,
+    migrate_validate_json,
+    resolve_project_connection_json,
+)
+from voyager_ogm._voyager_rs import (
+    enable_migration_logging as _enable_migration_logging,
+)
+from voyager_ogm.errors import VoyagerMigrationWarning, emit_warning
+from voyager_ogm.schema_export import DEFAULT_SAMPLE_SIZE, _introspection_uri, export_schema
+
+logging.getLogger("voyager_ogm.migrations").addHandler(logging.NullHandler())
+
+_MIN_LOCK_TTL_SECONDS = 2
+
+
+def enable_migration_logging() -> bool:
+    """Explicitly enables the Rust migration tracing bridge into ``voyager_ogm.migrations``."""
+    return _enable_migration_logging()
+
+
+def _emit_plan_step_warnings(plan: dict[str, Any]) -> None:
+    for rev in plan.get("revisions", []):
+        rev_id = rev.get("id", "<unknown>")
+        for step in rev.get("steps", []):
+            step_idx = step.get("step_index", 0)
+            seen: set[str] = set()
+            for msg in step.get("warnings", []):
+                seen.add(msg)
+                emit_warning(
+                    "MIGRATION_STEP_WARNING",
+                    f"Revision {rev_id} step {step_idx}: {msg}",
+                    category=VoyagerMigrationWarning,
+                    area="schema",
+                    stacklevel=None,
+                )
+            for unsup in step.get("unsupported", []):
+                if unsup in seen:
+                    continue
+                emit_warning(
+                    "MIGRATION_STEP_WARNING",
+                    f"Revision {rev_id} step {step_idx} unsupported construct skipped: {unsup}",
+                    category=VoyagerMigrationWarning,
+                    area="schema",
+                    stacklevel=None,
+                )
+
+
+def _resolve_graph_name(source: Any, graph_name: str | None) -> str | None:
+    if graph_name is not None:
+        return graph_name
+    for attr in ("_graph_name", "graph_name"):
+        candidate = getattr(source, attr, None)
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return None
+
+
+def _resolve_declared_schema_json(models_or_schema: Any) -> str:
+    if isinstance(models_or_schema, dict):
+        return json.dumps(models_or_schema)
+    return json.dumps(export_schema(models_or_schema))
+
+
+def _validate_sample_size(sample_size: int) -> None:
+    if isinstance(sample_size, bool) or not isinstance(sample_size, int) or sample_size < 0:
+        raise ValueError(f"sample_size must be a non-negative integer, got {sample_size!r}")
+
+
+def plan_migrations_offline(
+    migrations_dir: str | os.PathLike[str],
+    engine: str,
+    *,
+    edition: str | None = None,
+    direction: str = "upgrade",
+    from_revision: str | None = None,
+    to: str | None = None,
+    protected: bool = False,
+    allow_destructive: bool = False,
+    allow_unsupported: bool = False,
+    graph_name: str | None = None,
+    database: str | None = None,
+) -> dict[str, Any]:
+    """Compiles a deterministic migration plan offline for a target engine.
+
+    Args:
+        migrations_dir: Directory containing revision files and optional ``voyager.sum``.
+        engine: Target database engine name (e.g. ``"neo4j"``, ``"memgraph"``, ``"falkordb"``,
+            ``"postgresql"``, ``"age"``).
+        edition: Optional engine edition (e.g. ``"community"`` or ``"enterprise"``).
+        direction: ``"upgrade"`` or ``"downgrade"``.
+        from_revision: Assumed currently-applied head revision id.
+        to: Optional target revision id.
+        protected: Reject destructive steps unless ``allow_destructive`` is true.
+        allow_destructive: Allow destructive steps when ``protected`` is true.
+        allow_unsupported: Skip engine-unsupported constructs with warnings instead of failing.
+        graph_name: Optional graph name for PostgreSQL SQL/PGQ or FalkorDB.
+        database: Optional target database name bound into ``plan_hash``.
+
+    Returns:
+        Compiled ``MigrationPlan`` dictionary containing ``plan_hash`` and per-step DDL.
+    """
+    options = {
+        "edition": edition,
+        "direction": direction,
+        "from_revision": from_revision,
+        "to": to,
+        "protected": protected,
+        "allow_destructive": allow_destructive,
+        "allow_unsupported": allow_unsupported,
+        "graph_name": graph_name,
+        "database": database,
+    }
+    result: dict[str, Any] = json.loads(
+        migrate_plan_offline_json(os.fspath(migrations_dir), engine, json.dumps(options))
+    )
+    _emit_plan_step_warnings(result)
+    return result
+
+
+def lint_migrations(
+    migrations_dir: str | os.PathLike[str] = "migrations",
+    *,
+    engine: str | None = None,
+    edition: str | None = None,
+    sum_file: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Validates revision chain links, checksums, safety classifications, and reversibility.
+
+    Args:
+        migrations_dir: Directory containing revision files.
+        engine: Optional target engine to test DDL compilation against.
+        edition: Optional engine edition (when ``engine`` is provided).
+        sum_file: Optional custom checksum manifest path (defaults to ``voyager.sum``).
+
+    Returns:
+        ``LintReport`` dictionary with ``valid``, ``revisions``, and ``issues``.
+    """
+    sum_arg = os.fspath(sum_file) if sum_file is not None else None
+    result: dict[str, Any] = json.loads(
+        migrate_lint_json(os.fspath(migrations_dir), engine, edition, sum_arg)
+    )
+    return result
+
+
+def validate_migrations(
+    migrations_dir: str | os.PathLike[str] = "migrations",
+    *,
+    source: Any | None = None,
+    write_sum: bool = False,
+    allow_missing_sum: bool = False,
+    graph_name: str | None = None,
+    sum_file: str | os.PathLike[str] | None = None,
+    database: str | None = None,
+    dialect: str | None = None,
+) -> dict[str, Any]:
+    """Validates ``voyager.sum`` manifest checksums and optional database revision records.
+
+    Args:
+        migrations_dir: Directory containing revision files.
+        source: Optional connection URI, ``NativeClient``, or native ``Session``/``AsyncSession``.
+        write_sum: Write/refresh ``voyager.sum`` before verifying.
+        allow_missing_sum: When ``True``, allows a missing ``voyager.sum`` without failing validation.
+        graph_name: Optional graph name override when ``source`` is provided.
+        sum_file: Optional custom checksum manifest path (defaults to ``voyager.sum``).
+        database: Optional target database override when ``source`` is provided.
+        dialect: Optional dialect override (e.g. ``"age"``) when ``source`` is provided.
+
+    Returns:
+        Validation dictionary containing ``valid``, ``revisions``, ``head``,
+        ``checksum_manifest_present``, ``wrote_sum``, and ``errors``.
+    """
+    uri = _introspection_uri(source) if source is not None else None
+    resolved_graph = _resolve_graph_name(source, graph_name) if source is not None else graph_name
+    sum_arg = os.fspath(sum_file) if sum_file is not None else None
+    options = {
+        "allow_missing_sum": allow_missing_sum,
+        "database": database,
+        "dialect": dialect,
+    }
+    result: dict[str, Any] = json.loads(
+        migrate_validate_json(
+            os.fspath(migrations_dir),
+            uri,
+            write_sum,
+            resolved_graph,
+            sum_arg,
+            json.dumps(options),
+        )
+    )
+    return result
+
+
+def drift_report(
+    source: Any,
+    models_or_schema: Any,
+    *,
+    sample_size: int = DEFAULT_SAMPLE_SIZE,
+    label_prefix: str | None = None,
+    graph_name: str | None = None,
+    database: str | None = None,
+    dialect: str | None = None,
+) -> dict[str, Any]:
+    """Computes a read-only drift report comparing declared models against the live DB schema.
+
+    Args:
+        source: Connection URI, ``NativeClient``, or native ``Session``/``AsyncSession``.
+        models_or_schema: Declared ``Node``/``Relationship`` model sequence (passed to
+            ``export_schema``) or an already-exported Schema Spec v1 dictionary.
+        sample_size: Maximum sampled entities per label/relationship type (``0`` disables).
+        label_prefix: Optional label/type prefix filter for shared test/staging databases.
+        graph_name: Optional graph name override.
+        database: Optional target database override.
+        dialect: Optional target dialect override (e.g. ``"age"``).
+
+    Returns:
+        ``DriftReport`` dictionary with ``engine``, ``has_drift``, ``diff``, and grouped
+        missing/extra/changed constraints and indexes. Bookkeeping migration entities are hidden.
+    """
+    _validate_sample_size(sample_size)
+    uri = _introspection_uri(source)
+    resolved_graph = _resolve_graph_name(source, graph_name)
+    declared_json = _resolve_declared_schema_json(models_or_schema)
+    options = {
+        "database": database,
+        "dialect": dialect,
+    }
+    result: dict[str, Any] = json.loads(
+        migrate_drift_json(
+            uri,
+            declared_json,
+            sample_size,
+            label_prefix,
+            resolved_graph,
+            json.dumps(options),
+        )
+    )
+    return result
+
+
+class MigrationRunner:
+    """Executes versioned schema migrations against a Voyager-supported database."""
+
+    def __init__(
+        self,
+        source: Any,
+        migrations_dir: str | os.PathLike[str] = "migrations",
+        *,
+        read_only: bool = False,
+        protected: bool = False,
+        allow_destructive: bool = False,
+        allow_unsupported: bool = False,
+        graph_name: str | None = None,
+        lock_ttl_seconds: int = 300,
+        owner_id: str | None = None,
+        sum_file: str | os.PathLike[str] | None = None,
+        default_target: str | None = None,
+        database: str | None = None,
+        dialect: str | None = None,
+    ) -> None:
+        if isinstance(lock_ttl_seconds, bool) or lock_ttl_seconds < _MIN_LOCK_TTL_SECONDS:
+            raise ValueError(
+                f"lock_ttl_seconds must be at least {_MIN_LOCK_TTL_SECONDS}, got {lock_ttl_seconds!r}"
+            )
+        self._uri = _introspection_uri(source)
+        self._migrations_dir = os.fspath(migrations_dir)
+        self._read_only = read_only
+        self._protected = protected
+        self._allow_destructive = allow_destructive
+        self._allow_unsupported = allow_unsupported
+        self._graph_name = _resolve_graph_name(source, graph_name)
+        self._lock_ttl_seconds = lock_ttl_seconds
+        self._owner_id = owner_id
+        self._sum_file = os.fspath(sum_file) if sum_file is not None else None
+        self._default_target = (
+            None if default_target is None or default_target.lower() == "head" else default_target
+        )
+        self._database = database
+        self._dialect = dialect
+
+    @classmethod
+    def from_project(
+        cls,
+        path: str | os.PathLike[str] | None = None,
+        *,
+        profile: str | None = None,
+        env_file: str | os.PathLike[str] | None = None,
+        source: Any | None = None,
+        migrations_dir: str | os.PathLike[str] | None = None,
+        sum_file: str | os.PathLike[str] | None = None,
+        default_target: str | None = None,
+        read_only: bool | None = None,
+        protected: bool | None = None,
+        allow_destructive: bool | None = None,
+        allow_unsupported: bool | None = None,
+        graph_name: str | None = None,
+        lock_ttl_seconds: int | None = None,
+        owner_id: str | None = None,
+        database: str | None = None,
+        dialect: str | None = None,
+    ) -> MigrationRunner:
+        """Constructs a ``MigrationRunner`` from ``voyager.toml`` / ``pyproject.toml [tool.voyager]``.
+
+        Explicit keyword arguments always override values from the project config or profile.
+        """
+        start_dir = os.fspath(path) if path is not None else None
+        env_path = os.fspath(env_file) if env_file is not None else None
+        resolved = json.loads(
+            resolve_project_connection_json(start_dir, profile, env_path, source is None)
+        )
+
+        effective = resolved["effective"]
+        mig = resolved["migrations"]
+        target_source = source if source is not None else resolved.get("connection_uri")
+        if target_source is None:
+            raise VoyagerError(
+                "No connection URI resolved from project config or profile; "
+                "configure [profiles.<name>].uri, set VOYAGER_URI, or pass source=",
+                code="CONFIG_ERROR",
+            )
+        explicit_dialect = (
+            effective.get("dialect")
+            if dialect is None
+            and (resolved.get("active_profile") is not None or effective.get("dialect") == "age")
+            else dialect
+        )
+
+        return cls(
+            target_source,
+            migrations_dir=mig["directory"] if migrations_dir is None else migrations_dir,
+            sum_file=mig.get("sum_file") if sum_file is None else sum_file,
+            default_target=(
+                mig.get("default_target") if default_target is None else default_target
+            ),
+            read_only=bool(effective["read_only"]) if read_only is None else read_only,
+            protected=bool(effective["protected"]) if protected is None else protected,
+            allow_destructive=(
+                bool(effective["allow_destructive"])
+                if allow_destructive is None
+                else allow_destructive
+            ),
+            allow_unsupported=(
+                bool(effective["allow_unsupported"])
+                if allow_unsupported is None
+                else allow_unsupported
+            ),
+            graph_name=effective.get("graph_name") if graph_name is None else graph_name,
+            lock_ttl_seconds=(
+                int(mig.get("lock_ttl_seconds", 300))
+                if lock_ttl_seconds is None
+                else lock_ttl_seconds
+            ),
+            owner_id=owner_id,
+            database=effective.get("database") if database is None else database,
+            dialect=explicit_dialect,
+        )
+
+    @property
+    def migrations_dir(self) -> str:
+        """Path to the migrations directory configured on this runner."""
+        return self._migrations_dir
+
+    def status(
+        self,
+        models: Any | None = None,
+        *,
+        sample_size: int = DEFAULT_SAMPLE_SIZE,
+        label_prefix: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspects applied revisions, pending revisions, checksum errors, lock/progress state, and optional drift."""
+        _validate_sample_size(sample_size)
+        declared_json = _resolve_declared_schema_json(models) if models is not None else None
+        options = {
+            "sample_size": sample_size,
+            "label_prefix": label_prefix,
+            "graph_name": self._graph_name,
+            "database": self._database,
+            "dialect": self._dialect,
+            "sum_file": self._sum_file,
+        }
+        result: dict[str, Any] = json.loads(
+            migrate_status_json(self._uri, self._migrations_dir, declared_json, json.dumps(options))
+        )
+        return result
+
+    def plan(
+        self,
+        to: str | None = None,
+        *,
+        direction: str = "upgrade",
+        protected: bool | None = None,
+        allow_destructive: bool | None = None,
+        allow_unsupported: bool | None = None,
+    ) -> dict[str, Any]:
+        """Builds a dry-run migration plan and ``plan_hash`` without executing or acquiring a lock."""
+        effective_to = (
+            self._default_target
+            if to is None and direction.strip().lower() in ("upgrade", "up")
+            else to
+        )
+        options = {
+            "direction": direction,
+            "to": effective_to,
+            "dry_run": True,
+            "protected": self._protected if protected is None else protected,
+            "allow_destructive": (
+                self._allow_destructive if allow_destructive is None else allow_destructive
+            ),
+            "allow_unsupported": (
+                self._allow_unsupported if allow_unsupported is None else allow_unsupported
+            ),
+            "graph_name": self._graph_name,
+            "database": self._database,
+            "dialect": self._dialect,
+            "sum_file": self._sum_file,
+        }
+        result: dict[str, Any] = json.loads(
+            migrate_plan_json(self._uri, self._migrations_dir, json.dumps(options))
+        )
+        _emit_plan_step_warnings(result)
+        return result
+
+    def _run_direction(
+        self,
+        direction: str,
+        *,
+        to: str | None,
+        dry_run: bool,
+        plan_hash: str | None,
+        resume: bool,
+        read_only: bool | None,
+        protected: bool | None,
+        allow_destructive: bool | None,
+        allow_unsupported: bool | None,
+        owner_id: str | None,
+    ) -> dict[str, Any]:
+        effective_to = self._default_target if to is None and direction == "upgrade" else to
+        options = {
+            "direction": direction,
+            "to": effective_to,
+            "dry_run": dry_run,
+            "plan_hash": plan_hash,
+            "resume": resume,
+            "read_only": self._read_only if read_only is None else read_only,
+            "protected": self._protected if protected is None else protected,
+            "allow_destructive": (
+                self._allow_destructive if allow_destructive is None else allow_destructive
+            ),
+            "allow_unsupported": (
+                self._allow_unsupported if allow_unsupported is None else allow_unsupported
+            ),
+            "graph_name": self._graph_name,
+            "database": self._database,
+            "dialect": self._dialect,
+            "lock_ttl_seconds": self._lock_ttl_seconds,
+            "owner_id": self._owner_id if owner_id is None else owner_id,
+            "sum_file": self._sum_file,
+        }
+        result: dict[str, Any] = json.loads(
+            migrate_apply_json(self._uri, self._migrations_dir, json.dumps(options))
+        )
+        plan = result.get("plan")
+        if isinstance(plan, dict):
+            _emit_plan_step_warnings(plan)
+        return result
+
+    def upgrade(
+        self,
+        to: str | None = None,
+        *,
+        dry_run: bool = False,
+        plan_hash: str | None = None,
+        resume: bool = False,
+        read_only: bool | None = None,
+        protected: bool | None = None,
+        allow_destructive: bool | None = None,
+        allow_unsupported: bool | None = None,
+        owner_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Applies pending revisions forward (idempotently), or returns dry-run plan."""
+        return self._run_direction(
+            "upgrade",
+            to=to,
+            dry_run=dry_run,
+            plan_hash=plan_hash,
+            resume=resume,
+            read_only=read_only,
+            protected=protected,
+            allow_destructive=allow_destructive,
+            allow_unsupported=allow_unsupported,
+            owner_id=owner_id,
+        )
+
+    def downgrade(
+        self,
+        to: str | None = None,
+        *,
+        dry_run: bool = False,
+        plan_hash: str | None = None,
+        resume: bool = False,
+        read_only: bool | None = None,
+        protected: bool | None = None,
+        allow_destructive: bool | None = None,
+        allow_unsupported: bool | None = None,
+        owner_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Rolls back applied revisions backward to ``to`` (or one revision when ``to=None``)."""
+        return self._run_direction(
+            "downgrade",
+            to=to,
+            dry_run=dry_run,
+            plan_hash=plan_hash,
+            resume=resume,
+            read_only=read_only,
+            protected=protected,
+            allow_destructive=allow_destructive,
+            allow_unsupported=allow_unsupported,
+            owner_id=owner_id,
+        )
+
+    def lint(self, *, engine: str | None = None, edition: str | None = None) -> dict[str, Any]:
+        """Lints the runner's migrations directory."""
+        return lint_migrations(
+            self._migrations_dir, engine=engine, edition=edition, sum_file=self._sum_file
+        )
+
+    def validate(
+        self,
+        *,
+        write_sum: bool = False,
+        check_db: bool = True,
+        allow_missing_sum: bool = False,
+    ) -> dict[str, Any]:
+        """Validates ``voyager.sum`` and optionally verifies recorded DB checksums."""
+        uri = self._uri if check_db else None
+        options = {
+            "allow_missing_sum": allow_missing_sum,
+            "database": self._database,
+            "dialect": self._dialect,
+        }
+        return json.loads(
+            migrate_validate_json(
+                self._migrations_dir,
+                uri,
+                write_sum,
+                self._graph_name,
+                self._sum_file,
+                json.dumps(options),
+            )
+        )
+
+    def drift(
+        self,
+        models_or_schema: Any,
+        *,
+        sample_size: int = DEFAULT_SAMPLE_SIZE,
+        label_prefix: str | None = None,
+    ) -> dict[str, Any]:
+        """Computes a schema drift report against this runner's database."""
+        return drift_report(
+            self._uri,
+            models_or_schema,
+            sample_size=sample_size,
+            label_prefix=label_prefix,
+            graph_name=self._graph_name,
+            database=self._database,
+            dialect=self._dialect,
+        )
+
+
+Migrator = MigrationRunner
