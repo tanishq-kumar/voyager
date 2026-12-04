@@ -61,6 +61,14 @@ impl EngineTarget {
         }
     }
 
+    /// Whether this engine uses a Cypher-family query language (Neo4j, Memgraph, FalkorDB).
+    pub fn is_cypher_family(self) -> bool {
+        match self {
+            Self::Neo4jCommunity | Self::Neo4jEnterprise | Self::Memgraph | Self::FalkorDb => true,
+            Self::Postgres19 | Self::DuckPgq | Self::Age => false,
+        }
+    }
+
     /// Parses an engine name and optional server edition (e.g. `"neo4j"` + `"enterprise"`).
     pub fn parse(engine: &str, edition: Option<&str>) -> Result<Self> {
         let norm = engine.trim().to_ascii_lowercase();

@@ -12,6 +12,7 @@ from voyager_ogm import (
     ERROR_CODES,
     WARNING_CODES,
     VoyagerDriverWarning,
+    VoyagerMigrationWarning,
     VoyagerQueryWarning,
     VoyagerSchemaWarning,
     VoyagerTxWarning,
@@ -33,17 +34,21 @@ class TestVoyagerWarningsAndSilencing:
             VoyagerSchemaWarning,
             VoyagerQueryWarning,
             VoyagerDriverWarning,
+            VoyagerMigrationWarning,
             VoyagerTxWarning,
         ):
             assert issubclass(cls, VoyagerWarning)
             assert issubclass(cls, UserWarning)
         assert DIAGNOSTIC_CODES == ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES
         assert "DUCKDB_UNION_POLARS_FALLBACK" in WARNING_CODES
+        assert "PROFILE_GUARDRAIL_NOT_ENFORCED" in WARNING_CODES
+        assert "MIGRATION_STEP_WARNING" in WARNING_CODES
         assert "UNDECLARED_PROPERTY" in CONFORMANCE_CODES
         assert "UNDIRECTED_TRAVERSAL" in CONFORMANCE_CODES
         assert "UNDECLARED_PROPERTY" not in WARNING_CODES
         assert "UNDIRECTED_TRAVERSAL" not in WARNING_CODES
         assert "INVALID_SPEC" in ERROR_CODES
+        assert "INVALID_SCHEMA" in ERROR_CODES
         assert "INVALID_PATH" in ERROR_CODES
 
     def test_format_diagnostic_anatomy(self) -> None:

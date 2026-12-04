@@ -17,6 +17,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod introspect;
+pub mod migrations;
 #[cfg(feature = "testkit")]
 pub mod mock;
 pub mod native_transaction;
@@ -82,5 +83,5 @@ pub use stream::{
     StreamOptions, TransactionStream,
 };
 pub use tls::{NetStream, SslMode, SslNegotiation, TLS_AVAILABLE, TlsOptions, TlsVerification};
-pub use uri::{DatabaseProtocol, ParsedUri};
+pub use uri::{DatabaseProtocol, ParsedUri, inject_uri_credentials};
 pub use value::{GraphValue, ResultValue, values_to_record_batch};

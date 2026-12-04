@@ -45,7 +45,13 @@ from voyager_ogm.bridge import (
     validate_graph_name,
 )
 from voyager_ogm.bridges.base import QuerySummary
-from voyager_ogm.config import VoyagerConfig, configure, get_config, reset_config
+from voyager_ogm.config import (
+    VoyagerConfig,
+    configure,
+    get_config,
+    load_project_config,
+    reset_config,
+)
 from voyager_ogm.entities import GraphNode, GraphPath, GraphRelationship, json_default
 from voyager_ogm.errors import (
     CONFORMANCE_CODES,
@@ -54,6 +60,7 @@ from voyager_ogm.errors import (
     WARNING_CODES,
     VoyagerDriverWarning,
     VoyagerInputValueError,
+    VoyagerMigrationWarning,
     VoyagerQueryWarning,
     VoyagerRuntimeError,
     VoyagerSchemaWarning,
@@ -106,6 +113,14 @@ from voyager_ogm.ingestion import (
     ingest_csv_relationships,
     ingest_parquet,
     ingest_parquet_relationships,
+)
+from voyager_ogm.migrations import (
+    MigrationRunner,
+    Migrator,
+    drift_report,
+    lint_migrations,
+    plan_migrations_offline,
+    validate_migrations,
 )
 from voyager_ogm.models import (
     AliasProxy,
@@ -296,6 +311,8 @@ __all__ = [
     "LiteralExpr",
     "Mapped",
     "MappingsResult",
+    "MigrationRunner",
+    "Migrator",
     "MockBridge",
     "NativeCircuitRouter",
     "NativeClient",
@@ -346,6 +363,7 @@ __all__ = [
     "VoyagerDriverWarning",
     "VoyagerError",
     "VoyagerInputValueError",
+    "VoyagerMigrationWarning",
     "VoyagerQueryWarning",
     "VoyagerRuntimeError",
     "VoyagerSchemaWarning",
@@ -383,8 +401,13 @@ __all__ = [
     "explain",
     "explore",
     "diff_schemas",
+    "drift_report",
     "export_schema",
     "introspect_schema",
+    "lint_migrations",
+    "load_project_config",
+    "plan_migrations_offline",
+    "validate_migrations",
     "expressions",
     "extract_topology_from_query",
     "fn",

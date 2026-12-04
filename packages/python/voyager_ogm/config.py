@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import os
 from dataclasses import dataclass
+from typing import Any
+
+_config_logger = logging.getLogger("voyager_ogm.config")
 
 
 @dataclass
@@ -102,3 +107,38 @@ def reset_config() -> VoyagerConfig:
     global _GLOBAL_CONFIG
     _GLOBAL_CONFIG = VoyagerConfig.from_env()
     return _GLOBAL_CONFIG
+
+
+def load_project_config(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    profile: str | None = None,
+    env_file: str | os.PathLike[str] | None = None,
+    redact: bool = True,
+) -> dict[str, Any]:
+    """Opt-in helper to discover and resolve ``voyager.toml`` / ``pyproject.toml [tool.voyager]``.
+
+    Precedence (highest to lowest): explicit arguments / env vars (``VOYAGER_PROFILE``,
+    ``VOYAGER_URI``, ``VOYAGER_DIALECT``, ``VOYAGER_OPTIMIZE``, ``NO_COLOR``) >
+    ``.voyager.local.toml`` > ``voyager.toml`` (or ``pyproject.toml [tool.voyager]``) >
+    ``~/.config/voyager/config.toml`` > built-in defaults.
+
+    Args:
+        path: Optional starting directory (or file inside it); defaults to current working dir.
+        profile: Optional profile name override.
+        env_file: Optional explicit ``.env`` file path (never auto-loaded).
+        redact: When True (default), redacts URI credentials and plaintext passwords.
+
+    Returns:
+        Resolved configuration dictionary matching ``voyager config show -f json``.
+    """
+    from voyager_ogm._voyager_rs import load_project_config_json
+
+    start_dir = os.fspath(path) if path is not None else None
+    env_path = os.fspath(env_file) if env_file is not None else None
+    data: dict[str, Any] = json.loads(
+        load_project_config_json(start_dir, profile, env_path, redact)
+    )
+    for warning in data.get("warnings", []):
+        _config_logger.warning("%s", warning)
+    return data

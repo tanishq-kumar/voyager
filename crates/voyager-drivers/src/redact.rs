@@ -67,30 +67,14 @@ pub fn redact_uri(raw: &str) -> String {
     redacted
 }
 
-/// Replaces a URI userinfo password (the substring between `:` and `@` in the
-/// authority) with `***`.
+/// Replaces a URI userinfo password with `***` while leaving `@` inside
+/// paths, queries, or fragments untouched on well-formed URIs.
 pub fn redact_userinfo(raw: &str) -> String {
-    let Some(scheme_end) = raw.find("://") else {
-        return raw.to_string();
-    };
-    let authority_start = scheme_end + 3;
-    let rest = &raw[authority_start..];
-    let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_len];
-    let Some(at) = authority.rfind('@') else {
-        return raw.to_string();
-    };
-    let userinfo = &authority[..at];
-    let Some(colon) = userinfo.find(':') else {
-        return raw.to_string();
-    };
-
-    format!(
-        "{}{}:***{}",
-        &raw[..authority_start],
-        &userinfo[..colon],
-        &raw[authority_start + at..]
-    )
+    if let Some((start, end)) = voyager_ogm::config::uri_userinfo_password_span(raw) {
+        format!("{}***{}", &raw[..start], &raw[end..])
+    } else {
+        raw.to_string()
+    }
 }
 
 fn redact_kv_pairs(segment: &str, out: &mut String) {
@@ -477,6 +461,52 @@ mod tests {
         assert_eq!(redact_uri("bolt://neo4j@db:7687"), "bolt://neo4j@db:7687");
         assert_eq!(redact_uri("duckdb://graph.db"), "duckdb://graph.db");
         assert_eq!(redact_uri("plain"), "plain");
+    }
+
+    #[test]
+    fn redact_uri_masks_passwords_with_delimiters() {
+        for raw in [
+            "bolt://user:p/ss@host:7687/db",
+            "bolt://user:p?ss@host:7687",
+            "bolt://user:p#ss@host:7687",
+            "bolt://user:p@ss:w/o?r#d@host:7687/db",
+            "bolt://user:p%2Fss@host:7687/db",
+        ] {
+            let redacted = redact_uri(raw);
+            assert!(
+                redacted.starts_with("bolt://user:***@host:7687"),
+                "raw={raw} -> {redacted}"
+            );
+            assert!(!redacted.contains("p/ss"), "{redacted}");
+            assert!(!redacted.contains("p?ss"), "{redacted}");
+            assert!(!redacted.contains("p#ss"), "{redacted}");
+            assert!(!redacted.contains("p%2Fss"), "{redacted}");
+        }
+        assert_eq!(
+            redact_uri("bolt://user:p/ss?q=1#f@host:7687/db?token=sec1#secret=sec2"),
+            "bolt://user:***@host:7687/db?token=***#secret=***"
+        );
+    }
+
+    #[test]
+    fn redact_uri_preserves_at_in_path_or_query_when_no_userinfo() {
+        for raw in [
+            "bolt://localhost:7687/db?contact=ops@example.com",
+            "bolt://localhost:7687/db/team@prod",
+            "bolt://neo4j@localhost:7687/db?contact=ops@example.com",
+            "voyager+bridge:postgresql://localhost:5456/graph?contact=ops@example.com",
+        ] {
+            assert_eq!(redact_uri(raw), raw);
+            assert_eq!(redact_userinfo(raw), raw);
+        }
+        assert_eq!(
+            redact_uri("bolt://neo4j:pw123@localhost:7687/db?contact=ops@example.com"),
+            "bolt://neo4j:***@localhost:7687/db?contact=ops@example.com"
+        );
+        assert_eq!(
+            redact_uri("bolt://localhost:7687/db?contact=ops@example.com&token=topsec"),
+            "bolt://localhost:7687/db?contact=ops@example.com&token=***"
+        );
     }
 
     #[test]

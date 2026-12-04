@@ -469,22 +469,23 @@ impl SchemaDocument {
     /// and valid constraint/index references).
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != SCHEMA_SPEC_VERSION {
-            return Err(Error::InvalidSpec(format!(
+            return Err(Error::InvalidSchema(format!(
                 "Unsupported schema_version {}; expected {SCHEMA_SPEC_VERSION}",
                 self.schema_version
             )));
         }
         for node in &self.nodes {
             if node.name.trim().is_empty() {
-                return Err(Error::InvalidSpec(
-                    "Node entry name must not be empty".to_string(),
+                return Err(Error::InvalidSchema(
+                    "Node entry name in schema document must not be empty".to_string(),
                 ));
             }
         }
         for rel in &self.relationships {
             if rel.name.trim().is_empty() || rel.type_name.trim().is_empty() {
-                return Err(Error::InvalidSpec(
-                    "Relationship entry name and type must not be empty".to_string(),
+                return Err(Error::InvalidSchema(
+                    "Relationship entry name and type in schema document must not be empty"
+                        .to_string(),
                 ));
             }
         }
@@ -494,7 +495,7 @@ impl SchemaDocument {
     /// Parses and validates a JSON-serialized [`SchemaDocument`].
     pub fn from_json_str(json_str: &str) -> Result<Self> {
         let doc: Self = serde_json::from_str(json_str)
-            .map_err(|err| Error::InvalidSpec(format!("Invalid Schema Spec v1 JSON: {err}")))?;
+            .map_err(|err| Error::InvalidSchema(format!("Invalid Schema Spec v1 JSON: {err}")))?;
         doc.validate()?;
         Ok(doc)
     }

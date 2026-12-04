@@ -993,6 +993,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         }
 
         let mut warnings = Vec::new();
+        if self.is_memgraph()
+            && let Some(db) = options.database.as_deref().or(self.database.as_deref())
+            && db != "memgraph"
+        {
+            return Err(NetError::UnsupportedOption(format!(
+                "Memgraph supports only the 'memgraph' database; got '{db}'"
+            )));
+        }
         if let Some(ref db) = options.database {
             if self.version.major < 4 {
                 return Err(NetError::UnsupportedOption(format!(
@@ -1012,11 +1020,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                             .to_string(),
                     ));
                 }
-            }
-            if self.is_memgraph() && db != "memgraph" {
-                return Err(NetError::UnsupportedOption(format!(
-                    "Memgraph supports only the 'memgraph' database; got '{db}'"
-                )));
             }
         }
 

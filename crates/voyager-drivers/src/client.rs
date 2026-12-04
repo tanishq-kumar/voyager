@@ -20,7 +20,7 @@ use crate::stream::{ResultStream, StreamOptions};
 use crate::uri::{DatabaseProtocol, ParsedUri};
 
 /// Extra connection intent that is not encoded in the URI.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectOptions {
     /// Run Apache AGE setup (`LOAD 'age'; SET search_path = ...`) on every
     /// PostgreSQL connection, even when the URI has no AGE scheme or parameters.
@@ -31,6 +31,8 @@ pub struct ConnectOptions {
     /// driver default (128). `Some(0)` disables caching, which is required
     /// behind a transaction-pooling PgBouncer.
     pub prepared_statement_cache_size: Option<usize>,
+    /// Overrides the target database or graph name from the URI.
+    pub database: Option<String>,
 }
 
 /// Asynchronously connects to any supported database protocol based on the URI scheme.
@@ -49,16 +51,25 @@ pub async fn connect_any_with_options(
     // Parsing already rejects protocols whose Cargo feature is disabled, with an
     // error that names the missing feature.
     let parsed = ParsedUri::parse(uri)?;
+    let db_override = options
+        .database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match parsed.protocol {
         DatabaseProtocol::Bolt => {
             #[cfg(feature = "bolt")]
             {
-                let config = ConnectionConfig::from_uri(uri);
+                let mut config = ConnectionConfig::from_uri(uri);
+                if let Some(db) = db_override {
+                    config.database = Some(db.to_string());
+                }
                 let conn = BoltConnection::connect(&config).await?;
                 Ok(Box::new(conn))
             }
             #[cfg(not(feature = "bolt"))]
             {
+                let _ = db_override;
                 Err(NetError::ProtocolError(
                     "voyager-drivers was built without the `bolt` feature; cannot open Bolt connections"
                         .to_string(),
@@ -68,6 +79,10 @@ pub async fn connect_any_with_options(
         DatabaseProtocol::Postgres => {
             #[cfg(feature = "postgres")]
             {
+                let mut parsed = parsed;
+                if let Some(db) = db_override {
+                    parsed.database = Some(db.to_string());
+                }
                 let mut conn = PostgresConnection::connect_with_age(&parsed, options.age).await?;
                 if let Some(cache_size) = options.prepared_statement_cache_size {
                     conn.set_prepared_statement_cache_size(cache_size);
@@ -77,7 +92,7 @@ pub async fn connect_any_with_options(
             #[cfg(not(feature = "postgres"))]
             {
                 // AGE setup only applies to PostgreSQL connections.
-                let _ = options;
+                let _ = (&options, db_override);
                 Err(NetError::ProtocolError(
                     "voyager-drivers was built without the `postgres` feature; cannot open PostgreSQL connections"
                         .to_string(),
@@ -87,11 +102,18 @@ pub async fn connect_any_with_options(
         DatabaseProtocol::Redis => {
             #[cfg(feature = "redis")]
             {
+                let mut parsed = parsed;
+                if let Some(db) = db_override {
+                    parsed.database = Some(db.to_string());
+                    parsed.params.insert("graph".to_string(), db.to_string());
+                    parsed.params.remove("graph_name");
+                }
                 let conn = RedisConnection::connect(&parsed).await?;
                 Ok(Box::new(conn))
             }
             #[cfg(not(feature = "redis"))]
             {
+                let _ = db_override;
                 Err(NetError::ProtocolError(
                     "voyager-drivers was built without the `redis` feature; cannot open Redis/FalkorDB connections"
                         .to_string(),
@@ -134,7 +156,8 @@ impl NativeClient {
 
         let pool = ConnectionPool::from_fn(config, move || {
             let u = uri_factory.clone();
-            async move { connect_any_with_options(&u, options).await }
+            let opts = options.clone();
+            async move { connect_any_with_options(&u, opts).await }
         });
 
         Ok(Self {

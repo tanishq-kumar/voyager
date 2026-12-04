@@ -146,7 +146,7 @@ impl SchemaBuilder {
     /// Records a node label.
     pub fn add_label(&mut self, label: impl Into<String>) {
         let label = label.into();
-        if !label.is_empty() {
+        if !label.is_empty() && !voyager_ogm::migrations::is_internal_migration_entity(&label) {
             self.labels.insert(label);
         }
     }
@@ -154,7 +154,8 @@ impl SchemaBuilder {
     /// Records a relationship type.
     pub fn add_relationship_type(&mut self, rel_type: impl Into<String>) {
         let rel_type = rel_type.into();
-        if !rel_type.is_empty() {
+        if !rel_type.is_empty() && !voyager_ogm::migrations::is_internal_migration_entity(&rel_type)
+        {
             self.rel_types.insert(rel_type);
         }
     }
@@ -209,6 +210,9 @@ impl SchemaBuilder {
 
     /// Records a constraint.
     pub fn add_constraint(&mut self, constraint: ConstraintEntry) {
+        if voyager_ogm::migrations::is_internal_migration_entity(&constraint.label_or_type) {
+            return;
+        }
         match constraint.entity {
             EntityKind::Node => self.add_label(constraint.label_or_type.clone()),
             EntityKind::Relationship => {
@@ -220,6 +224,13 @@ impl SchemaBuilder {
 
     /// Records an index.
     pub fn add_index(&mut self, index: IndexEntry) {
+        if index
+            .labels_or_types
+            .iter()
+            .any(|owner| voyager_ogm::migrations::is_internal_migration_entity(owner))
+        {
+            return;
+        }
         for owner in &index.labels_or_types {
             match index.entity {
                 EntityKind::Node => self.add_label(owner.clone()),
@@ -236,6 +247,13 @@ impl SchemaBuilder {
     /// label discovery and constraints.
     #[cfg(feature = "bolt")]
     pub(crate) fn add_index_without_creating_labels(&mut self, index: IndexEntry) {
+        if index
+            .labels_or_types
+            .iter()
+            .any(|owner| voyager_ogm::migrations::is_internal_migration_entity(owner))
+        {
+            return;
+        }
         if index.entity == EntityKind::Relationship {
             for owner in &index.labels_or_types {
                 self.add_relationship_type(owner.clone());
@@ -662,5 +680,48 @@ mod tests {
             message.starts_with("Dialect 'DuckDB' does not support"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn schema_builder_skips_internal_migration_bookkeeping() {
+        let mut builder = SchemaBuilder::new();
+        builder.add_label(voyager_ogm::migrations::MIGRATION_NODE_LABEL);
+        builder.add_label(voyager_ogm::migrations::MIGRATION_LOCK_LABEL);
+        builder.add_label(voyager_ogm::migrations::MIGRATION_PROGRESS_LABEL);
+        builder.add_label("ZzMig120KeepLabel");
+        builder.add_relationship_type("__VoyagerMigrationRel");
+        builder.add_constraint(ConstraintEntry {
+            entity: EntityKind::Node,
+            label_or_type: voyager_ogm::migrations::MIGRATION_LOCK_LABEL.to_string(),
+            properties: vec!["lock_id".to_string()],
+            kind: ConstraintKind::Unique,
+            property_type: None,
+            name: None,
+            engine_type: "UNIQUENESS".to_string(),
+            confidence: None,
+        });
+        builder.add_index(IndexEntry {
+            entity: EntityKind::Node,
+            labels_or_types: vec![voyager_ogm::migrations::MIGRATION_PG_TABLE.to_string()],
+            properties: vec!["id".to_string()],
+            index_type: "BTREE".to_string(),
+            name: None,
+            owning_constraint: None,
+            engine_type: "BTREE".to_string(),
+            options: None,
+            confidence: None,
+        });
+        let doc = builder.finish(SourceInfo {
+            engine: "neo4j".to_string(),
+            server_version: None,
+            edition: None,
+            database: None,
+            sample_size: 1000,
+        });
+        let labels: Vec<&str> = doc.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(labels, vec!["ZzMig120KeepLabel"]);
+        assert!(doc.relationships.is_empty());
+        assert!(doc.constraints.is_empty());
+        assert!(doc.indexes.is_empty());
     }
 }

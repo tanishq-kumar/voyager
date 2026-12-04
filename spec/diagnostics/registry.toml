@@ -551,6 +551,139 @@ example = """
 session.execute("SELECT 1 AS n")
 """
 
+[[diagnostic]]
+code = "MIGRATION_ERROR"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A schema migration definition, ordering chain, or step execution failed."
+why = "The migrations directory had an invalid revision file, broken parent chain, duplicate revision id, cycle, missing target revision, or failed DDL execution."
+fix = "Run `voyager migrate lint` or `voyager migrate validate` to inspect the revision graph and step definitions."
+engines = ["all"]
+example = """
+# Validate migration files before applying:
+# voyager migrate validate --dir migrations
+"""
+
+[[diagnostic]]
+code = "MIGRATION_CHECKSUM_MISMATCH"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A migration file's SHA-256 checksum does not match `voyager.sum` or the checksum recorded in the database."
+why = "An already-applied migration revision or `voyager.sum` entry was modified after recording, or a referenced raw step file changed."
+fix = "Revert the edit to the applied migration (create a new forward revision instead), or regenerate `voyager.sum` for unapplied local revisions."
+engines = ["all"]
+example = """
+# Create a new revision instead of editing an already-applied revision file.
+"""
+
+[[diagnostic]]
+code = "MIGRATION_LOCKED"
+severity = "error"
+area = "schema"
+cause_kind = "transient"
+raised_as = "exception"
+summary = "Another migration runner currently holds an active lease lock on the target database."
+why = "Two migration processes attempted to mutate the same database or graph concurrently before the active lease expired."
+fix = "Wait for the other migration run to finish or for its lease TTL to expire before retrying."
+engines = ["all"]
+example = """
+# Retry after the active migration lock lease completes or expires.
+"""
+
+[[diagnostic]]
+code = "MIGRATION_GUARDRAIL_BLOCKED"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A migration run was refused by a configured safety guardrail."
+why = "The operation attempted a change in `read_only` mode, included destructive steps in `protected` mode without explicit allowance, or supplied a `--plan-hash` that did not match the computed plan."
+fix = "Review `voyager migrate plan`, pass the matching `--plan-hash`, or explicitly allow destructive steps when not in `read_only` mode."
+engines = ["all"]
+example = """
+# Review the plan hash and pass it explicitly to apply:
+# voyager migrate apply --uri bolt://localhost:7687 --plan-hash sha256:...
+"""
+
+[[diagnostic]]
+code = "MIGRATION_IN_PROGRESS"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+summary = "An interrupted or failed migration run is already recorded in progress on the database."
+why = "A previous migration run recorded partial per-step progress without completing, and this invocation did not pass `--resume`."
+fix = "Inspect `voyager migrate status` and re-run with `--resume` to finish the remaining steps from the recorded checkpoint."
+engines = ["all"]
+example = """
+# Resume an interrupted migration run:
+# voyager migrate apply --uri bolt://localhost:7687 --resume
+"""
+
+[[diagnostic]]
+code = "MIGRATION_CHECK_FAILED"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+summary = "A migration or drift CI check (`--check`) failed because pending changes or drift were found."
+why = "Running `voyager migrate status --check` detected unapplied/in-progress migrations, or `voyager migrate drift --check` detected schema drift against the live database."
+fix = "Apply pending migrations or reconcile declared models with the live database schema."
+engines = ["all"]
+example = """
+# Check migration status and schema drift in CI:
+# voyager migrate drift --uri bolt://localhost:7687 --schema schema.json --check
+"""
+
+[[diagnostic]]
+code = "CONFIG_ERROR"
+severity = "error"
+area = "cli"
+cause_kind = "user"
+raised_as = "exception"
+summary = "Loading, merging, or validating a project configuration file or profile failed."
+why = "A `voyager.toml`, `.voyager.local.toml`, `pyproject.toml [tool.voyager]`, or user config file had invalid TOML, conflicting project config files in one directory, a plaintext `password` in `voyager.toml`, or referenced an unknown profile."
+fix = "Fix the configuration file, remove duplicate project config files in the same directory, move plaintext passwords to `password_env` or `.voyager.local.toml`, or select a defined profile."
+engines = ["all"]
+example = """
+# Inspect the resolved project configuration with secrets redacted:
+# voyager config show -f json
+"""
+
+[[diagnostic]]
+code = "UNTRUSTED_SCHEMA_COMMAND"
+severity = "error"
+area = "cli"
+cause_kind = "user"
+raised_as = "exception"
+summary = "Executing `[project] schema_command` requires explicit user trust."
+why = "A project config defines `schema_command`, which executes an external command, and that command has not been trusted for this project root."
+fix = "Inspect `[project] schema_command` and run `voyager trust` once, or pass `--trust-schema-command` for a single invocation."
+engines = ["all"]
+example = """
+# Trust the project schema_command after reviewing voyager.toml:
+# voyager trust
+"""
+
+[[diagnostic]]
+code = "INVALID_SCHEMA"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+summary = "The Schema Spec v1 JSON document failed structural or semantic validation."
+why = "The schema JSON is malformed, specifies an unsupported schema_version, or contains an empty node or relationship name."
+fix = "Fix the Schema Spec v1 JSON document so schema_version is 1 and every node and relationship entry has valid non-empty names."
+engines = ["all"]
+example = """
+schema = voyager_ogm.export_schema([Person])
+diff = voyager_ogm.diff_schemas(schema, schema, engine="postgresql")
+"""
+
 # ============================================================================
 # Python Schema & Bridge Exception Codes
 # ============================================================================
@@ -710,6 +843,38 @@ engines = ["all"]
 example = """
 import voyager_ogm
 voyager_ogm.silence_warning("DRIVER_OPTION_IGNORED")
+"""
+
+[[diagnostic]]
+code = "PROFILE_GUARDRAIL_NOT_ENFORCED"
+severity = "warning"
+area = "driver"
+cause_kind = "user"
+raised_as = "warning"
+rust = false
+summary = "Profile `read_only` or `protected` guardrails are not enforced on `Session` or `AsyncSession` yet."
+why = "A profile loaded through `Session.from_profile` or `AsyncSession.from_profile` sets `read_only = true` or `protected = true`, which currently governs migrations only; Session-level read-only enforcement arrives with #127."
+fix = "Use `MigrationRunner.from_project` for migration guardrails or enforce read-only access at the database user level until Session-level support arrives with #127."
+engines = ["all"]
+example = """
+# Silence if Session guardrails are enforced at the DB-user level:
+voyager_ogm.silence_warning("PROFILE_GUARDRAIL_NOT_ENFORCED")
+"""
+
+[[diagnostic]]
+code = "MIGRATION_STEP_WARNING"
+severity = "warning"
+area = "schema"
+cause_kind = "engine"
+raised_as = "warning"
+rust = false
+summary = "A migration step emitted a non-fatal warning (such as skipping an unsupported construct under `allow_unsupported`)."
+why = "Compiling or executing a migration step skipped an engine-unsupported DDL construct or flagged a non-fatal migration notice."
+fix = "Review the warning details and target engine capabilities, or silence this warning with `voyager_ogm.silence_warning('MIGRATION_STEP_WARNING')`."
+engines = ["all"]
+example = """
+# Silence non-fatal step warnings when skipping unsupported DDL intentionally:
+voyager_ogm.silence_warning("MIGRATION_STEP_WARNING")
 """
 
 [[diagnostic]]
