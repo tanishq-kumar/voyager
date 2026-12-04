@@ -158,6 +158,10 @@ impl AsyncConnection for MockConnection {
         Ok(())
     }
 
+    fn engine_name(&self) -> &'static str {
+        "mock"
+    }
+
     fn is_valid(&self) -> bool {
         self.is_valid
     }
@@ -323,5 +327,97 @@ impl AsyncEngine for MockEngine {
     async fn ping(&self) -> Result<()> {
         let mut conn = self.pool.acquire().await?;
         conn.ping().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExecuteOptions;
+    use crate::engine::ResultMode;
+    use crate::stream::StreamOptions;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn default_execute_options_warn_on_ignored_and_reject_unsupported() {
+        let mut conn = MockConnection::new();
+        let params = HashMap::new();
+
+        let err_db = conn
+            .execute_with_options(
+                "RETURN 1",
+                &params,
+                ResultMode::Rows,
+                &ExecuteOptions {
+                    database: Some("other".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_db, NetError::UnsupportedOption(_)));
+
+        let err_bm = conn
+            .execute_with_options(
+                "RETURN 1",
+                &params,
+                ResultMode::Rows,
+                &ExecuteOptions {
+                    bookmarks: Some(vec!["bm:1".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_bm, NetError::UnsupportedOption(_)));
+
+        let mut meta = HashMap::new();
+        meta.insert("trace".to_string(), ParamValue::from("abc"));
+        let res = conn
+            .execute_with_options(
+                "RETURN 1",
+                &params,
+                ResultMode::Rows,
+                &ExecuteOptions {
+                    timeout: Some(Duration::from_secs(2)),
+                    tx_metadata: Some(meta.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.warnings.len(), 2);
+        assert!(
+            res.warnings
+                .iter()
+                .all(|w| w.code == "DRIVER_OPTION_IGNORED")
+        );
+
+        let tx_warnings = conn
+            .begin_transaction_with_options(&ExecuteOptions {
+                timeout: Some(Duration::from_secs(2)),
+                tx_metadata: Some(meta),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(tx_warnings.len(), 2);
+        assert!(conn.is_in_transaction());
+        conn.rollback_transaction().await.unwrap();
+
+        let (_, stream_warnings) = conn
+            .open_stream_with_options(
+                "RETURN 1",
+                &params,
+                &StreamOptions::default(),
+                &ExecuteOptions {
+                    timeout: Some(Duration::from_secs(1)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_warnings.len(), 1);
+        assert_eq!(stream_warnings[0].code, "DRIVER_OPTION_IGNORED");
     }
 }

@@ -214,4 +214,5 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("DRIVER_OPTION_IGNORED", "engine"),
     ("PROFILE_GUARDRAIL_NOT_ENFORCED", "user"),
     ("MIGRATION_STEP_WARNING", "engine"),
+    ("BRIDGE_CANCEL_UNSUPPORTED", "engine"),
 ];

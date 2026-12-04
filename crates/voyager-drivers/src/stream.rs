@@ -21,6 +21,12 @@ use crate::value::result::ResultValue;
 pub const DEFAULT_STREAM_FETCH_SIZE: usize = 4_000;
 
 /// Configuration for a pull-based query stream.
+///
+/// Any `ExecuteOptions::timeout` passed when opening a stream applies per wire
+/// operation (opening the stream, each chunk pull, and closing the stream)
+/// rather than bounding total Python consumption time across all chunks. On
+/// Bolt auto-commit streams, Neo4j also applies `tx_timeout` server-side across
+/// the query lifetime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StreamOptions {
@@ -276,8 +282,12 @@ impl StreamCursor {
 ///
 /// Buffered protocols release their pooled connection immediately on open. Server-streaming
 /// protocols retain the connection until the final chunk arrives or [`Self::close`] completes.
-/// Dropping an unclosed server-streaming `ResultStream` synchronously marks its connection
-/// broken without blocking I/O so the pool closes the socket and replaces it.
+///
+/// `Drop` never blocks on network I/O: dropping an unclosed server-streaming
+/// `ResultStream` cancels its handle and synchronously marks its connection
+/// broken without blocking so the pool closes the socket and replaces it on
+/// the next acquire. Always call [`Self::close`] before dropping to drain
+/// unread frames cleanly and reuse the pooled connection.
 pub struct ResultStream<C: AsyncConnection + 'static> {
     conn: Option<PooledConnection<C>>,
     cursor: StreamCursor,
@@ -352,6 +362,11 @@ impl<C: AsyncConnection + 'static> ResultStream<C> {
     /// Returns `true` if rows are pulled incrementally from the server over the wire.
     pub fn is_server_streaming(&self) -> bool {
         self.cursor.is_server_streaming()
+    }
+
+    /// Returns `true` if no unread wire protocol exchange remains open on the stream.
+    pub fn is_wire_clean(&self) -> bool {
+        self.cursor.is_wire_clean()
     }
 
     /// Returns `true` once the stream has been exhausted, explicitly closed, or failed.
@@ -551,6 +566,11 @@ impl<'tx, C: AsyncConnection + 'static> TransactionStream<'tx, C> {
     /// Returns `true` if rows are pulled incrementally from the server over the wire.
     pub fn is_server_streaming(&self) -> bool {
         self.cursor.is_server_streaming()
+    }
+
+    /// Returns `true` if no unread wire protocol exchange remains open on the stream.
+    pub fn is_wire_clean(&self) -> bool {
+        self.cursor.is_wire_clean()
     }
 
     /// Returns `true` once the stream has been exhausted, explicitly closed, or failed.

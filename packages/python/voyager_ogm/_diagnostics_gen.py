@@ -69,6 +69,7 @@ WARNING_CODES: frozenset[str] = frozenset(
         "DRIVER_OPTION_IGNORED",
         "PROFILE_GUARDRAIL_NOT_ENFORCED",
         "MIGRATION_STEP_WARNING",
+        "BRIDGE_CANCEL_UNSUPPORTED",
     }
 )
 

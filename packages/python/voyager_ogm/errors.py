@@ -366,6 +366,30 @@ def emit_driver_option_ignored_warning(
     )
 
 
+def emit_bridge_cancel_unsupported_warning(
+    engine: str,
+    *,
+    caller: tuple[str, int, str] | None = None,
+) -> None:
+    """Emits a `BRIDGE_CANCEL_UNSUPPORTED` warning when cancelling an unsupported bridge session."""
+    emit_warning(
+        "BRIDGE_CANCEL_UNSUPPORTED",
+        (
+            f"Session.cancel() cannot interrupt in-flight queries on the '{engine}' Python bridge; "
+            "cancellation is native-only on this bridge (stream.cancel() stops future pulls only)."
+        ),
+        category=VoyagerDriverWarning,
+        area="driver",
+        cause=f"The '{engine}' Python driver bridge has no cross-thread mid-query cancel hook.",
+        fix=(
+            "Use backend='native' (or backend='auto') for mid-flight cancellation, pass timeout= "
+            "to cap execution duration, or use PostgresBridge where Connection.cancel() is supported."
+        ),
+        stacklevel=None,
+        caller=caller,
+    )
+
+
 def silence_warning(code: str) -> None:
     """Silences a specific coded `VoyagerWarning` without affecting other warnings.
 

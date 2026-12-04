@@ -41,6 +41,7 @@ from voyager_ogm.bridge import (
 from voyager_ogm.bridges.base import (
     QuerySummary,
     ServerInfo,
+    _log_query_notifications,
     call_with_supported_options,
     validate_call_options,
 )
@@ -60,6 +61,7 @@ from voyager_ogm.errors import (
     _safe_exc_str,
     _transaction_error,
     capture_caller_location,
+    emit_bridge_cancel_unsupported_warning,
     emit_warning,
     extract_native_error_code,
     with_caller_location,
@@ -91,34 +93,20 @@ from voyager_ogm.transaction import AsyncTransaction, Transaction
 from voyager_ogm.types import serialize_param_value
 from voyager_ogm.unit_of_work import UnitOfWork
 
+_RsCancelHandle: Any = None
+_RsNativeClient: Any = None
+try:
+    from voyager_ogm._voyager_rs import CancelHandle as _CancelHandleCls
+    from voyager_ogm._voyager_rs import NativeClient as _NativeClientCls
+
+    _RsCancelHandle = _CancelHandleCls
+    _RsNativeClient = _NativeClientCls
+except ImportError:  # pragma: no cover - wheel built without native extension
+    pass
+
 logger = logging.getLogger("voyager_ogm.session")
-notification_logger = logging.getLogger("voyager_ogm.notifications")
 _T_Session = TypeVar("_T_Session")
-
-
-def _log_query_notifications(summary: Any) -> None:
-    """Routes server query notifications and PostgreSQL notices through Python logging.
-
-    Uses ``voyager_ogm.notifications`` rather than ``warnings.warn`` so routine
-    server-side ``INFORMATION`` / ``NOTICE`` messages do not trigger
-    ``VoyagerDriverWarning`` or fail ``-W error`` callers while remaining
-    observable via standard Python logging and ``ExecutionResult.summary.notifications``.
-    """
-    notifications = getattr(summary, "notifications", None)
-    if not notifications:
-        return
-    for notif in notifications:
-        sev = str(getattr(notif, "severity", "") or "").upper()
-        code = getattr(notif, "code", "") or ""
-        title = getattr(notif, "title", "") or ""
-        desc = getattr(notif, "description", "") or ""
-        msg = f"[{code}] {title}: {desc}" if title and desc else f"[{code}] {desc or title}"
-        if sev == "WARNING":
-            notification_logger.warning("%s", msg)
-        elif sev in ("DEBUG", "LOG"):
-            notification_logger.debug("%s", msg)
-        else:
-            notification_logger.info("%s", msg)
+_SUPPORTS_CANCEL_CACHE: dict[tuple[type[Any], str], bool] = {}
 
 
 _ModelT = TypeVar("_ModelT")
@@ -421,7 +409,8 @@ class ExecutionResult(list[dict[str, Any]]):
             else:
                 self._records = []
 
-            super().clear()
+            if super().__len__() > 0:
+                super().clear()
             super().extend(self._records)
         return self._records
 
@@ -973,6 +962,12 @@ class _SessionBase:
         self._default_timeout = default_timeout
         self._default_tx_metadata = default_meta
         self._default_bookmarks = default_bookmarks
+        self._has_no_default_options = (
+            default_db is None
+            and default_timeout is None
+            and default_meta is None
+            and default_bookmarks is None
+        )
         cfg = get_config()
         uri_dialect = (
             _default_dialect_for_uri(bridge)
@@ -1154,6 +1149,9 @@ class _SessionBase:
         self._creator_task_txs: dict[int, weakref.ref[Any]] = {}
         self._active_cancels: list[Any] = []
         self._active_cancels_lock = threading.Lock()
+        self._native_client_is_rs = _RsNativeClient is not None and isinstance(
+            self._native_client, _RsNativeClient
+        )
 
         self._is_explicit_mock = (
             bridge is None
@@ -1282,7 +1280,8 @@ class _SessionBase:
         columns = stream_cols if stream_cols is not None else getattr(result, "columns", None)
         last_bookmark = getattr(result, "last_bookmark", None)
         summary = getattr(result, "summary", None)
-        _log_query_notifications(summary)
+        if getattr(result, "has_notifications", True):
+            _log_query_notifications(summary)
         if bool(getattr(result, "has_age_columns", False)):
             dicts = result.to_dicts()
             age_hints = (
@@ -1588,6 +1587,15 @@ class _SessionBase:
         bookmarks: Sequence[str] | None = None,
     ) -> tuple[str | None, float | None, dict[str, Any] | None, tuple[str, ...] | None]:
         """Merges per-call execution options with session defaults and validates values."""
+        if database is None and timeout is None and tx_metadata is None and bookmarks is None:
+            if self._has_no_default_options:
+                return (None, None, None, None)
+            return (
+                self._default_database,
+                self._default_timeout,
+                self._default_tx_metadata,
+                self._default_bookmarks,
+            )
         db_val = database if database is not None else self._default_database
         to_val = timeout if timeout is not None else self._default_timeout
         meta_val = tx_metadata if tx_metadata is not None else self._default_tx_metadata
@@ -1601,12 +1609,9 @@ class _SessionBase:
 
     def _new_native_cancel(self) -> Any:
         """Allocates and tracks a native `CancelHandle` if using `_voyager_rs`."""
-        try:
-            from voyager_ogm._voyager_rs import CancelHandle
-
-            handle = CancelHandle()
-        except Exception:
+        if _RsCancelHandle is None:
             return None
+        handle = _RsCancelHandle()
         with self._active_cancels_lock:
             self._active_cancels.append(handle)
         return handle
@@ -1616,7 +1621,10 @@ class _SessionBase:
         if handle is None:
             return
         with self._active_cancels_lock:
-            self._active_cancels = [h for h in self._active_cancels if h is not handle]
+            try:
+                self._active_cancels.remove(handle)
+            except ValueError:
+                pass
 
     def _native_option_kwargs(
         self,
@@ -1639,20 +1647,23 @@ class _SessionBase:
         if bookmarks is not None:
             kwargs["bookmarks"] = list(bookmarks)
         if cancel is not None:
-            is_rs = getattr(type(self._native_client), "__module__", "").startswith(
-                "voyager_ogm._voyager_rs"
-            )
+            is_rs = _RsNativeClient is not None and isinstance(self._native_client, _RsNativeClient)
             if is_rs:
                 kwargs["cancel"] = cancel
             else:
-                try:
-                    sig = inspect.signature(fn)
-                    if "cancel" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    ):
-                        kwargs["cancel"] = cancel
-                except (TypeError, ValueError):
-                    pass
+                key = (type(self._native_client), getattr(fn, "__name__", str(fn)))
+                supports_cancel = _SUPPORTS_CANCEL_CACHE.get(key)
+                if supports_cancel is None:
+                    try:
+                        sig = inspect.signature(fn)
+                        supports_cancel = "cancel" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        supports_cancel = False
+                    _SUPPORTS_CANCEL_CACHE[key] = supports_cancel
+                if supports_cancel:
+                    kwargs["cancel"] = cancel
         return kwargs
 
     @property
@@ -1707,6 +1718,15 @@ class _SessionBase:
                 stream_cancel = getattr(stream, "cancel", None)
                 if callable(stream_cancel) and stream_cancel():
                     triggered = True
+
+        bridge = self._bridge
+        if not triggered and self.backend == "bridge" and bridge is not None:
+            bridge_cancel = getattr(bridge, "cancel", None)
+            if callable(bridge_cancel):
+                if bridge_cancel():
+                    triggered = True
+            else:
+                emit_bridge_cancel_unsupported_warning(_bridge_engine_name(bridge))
         return triggered
 
     def _get_async_begin_lock(self) -> asyncio.Lock:
@@ -2150,6 +2170,8 @@ class _SessionBase:
         query_or_statement: Query | CompiledQuery | str,
         parameters: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any], Query | CompiledQuery | None]:
+        if type(query_or_statement) is str and not parameters:
+            return query_or_statement, {}, None
         stmt = ""
         params = parameters or {}
         q_obj: Query | CompiledQuery | None = None
@@ -2788,19 +2810,31 @@ class Session(_SessionBase):
             deferred_err: VoyagerError | RuntimeError | None = None
             cancel_handle = self._new_native_cancel()
             try:
-                opt_kwargs = self._native_option_kwargs(
-                    self._native_client.execute_sync,
-                    database=db,
-                    timeout=to,
-                    tx_metadata=meta,
-                    bookmarks=bms,
-                    cancel=cancel_handle,
-                )
-                native_res = (
-                    self._native_client.execute_sync(stmt, params, **opt_kwargs)
-                    if opt_kwargs
-                    else self._native_client.execute_sync(stmt, params)
-                )
+                if (
+                    db is None
+                    and to is None
+                    and meta is None
+                    and bms is None
+                    and _RsNativeClient is not None
+                    and isinstance(self._native_client, _RsNativeClient)
+                ):
+                    native_res = self._native_client.execute_sync(
+                        stmt, params, cancel=cancel_handle
+                    )
+                else:
+                    opt_kwargs = self._native_option_kwargs(
+                        self._native_client.execute_sync,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                        cancel=cancel_handle,
+                    )
+                    native_res = (
+                        self._native_client.execute_sync(stmt, params, **opt_kwargs)
+                        if opt_kwargs
+                        else self._native_client.execute_sync(stmt, params)
+                    )
                 self._record_native_success()
                 return self._native_execution_result(native_res, stmt, q_obj)
             except Exception as e:
@@ -3127,7 +3161,8 @@ class Session(_SessionBase):
             fetch_size: Maximum rows per batch (default 4,000).
             as_format: Batch format: ``"dicts"``, ``"arrow"``, or ``"polars"``.
             database: Optional target database override for this stream.
-            timeout: Optional timeout in seconds for opening and pulling chunks.
+            timeout: Optional per-operation timeout in seconds applied when opening
+                the stream and on each subsequent chunk pull.
             tx_metadata: Optional metadata dictionary for this stream.
             bookmarks: Optional causal bookmarks waited upon before streaming.
 
@@ -4246,19 +4281,31 @@ class AsyncSession(_SessionBase):
             deferred_err: VoyagerError | RuntimeError | None = None
             cancel_handle = self._new_native_cancel()
             try:
-                opt_kwargs = self._native_option_kwargs(
-                    self._native_client.execute,
-                    database=db,
-                    timeout=to,
-                    tx_metadata=meta,
-                    bookmarks=bms,
-                    cancel=cancel_handle,
-                )
-                native_res = await (
-                    self._native_client.execute(stmt, params, **opt_kwargs)
-                    if opt_kwargs
-                    else self._native_client.execute(stmt, params)
-                )
+                if (
+                    db is None
+                    and to is None
+                    and meta is None
+                    and bms is None
+                    and _RsNativeClient is not None
+                    and isinstance(self._native_client, _RsNativeClient)
+                ):
+                    native_res = await self._native_client.execute(
+                        stmt, params, cancel=cancel_handle
+                    )
+                else:
+                    opt_kwargs = self._native_option_kwargs(
+                        self._native_client.execute,
+                        database=db,
+                        timeout=to,
+                        tx_metadata=meta,
+                        bookmarks=bms,
+                        cancel=cancel_handle,
+                    )
+                    native_res = await (
+                        self._native_client.execute(stmt, params, **opt_kwargs)
+                        if opt_kwargs
+                        else self._native_client.execute(stmt, params)
+                    )
                 self._record_native_success()
                 return self._native_execution_result(native_res, stmt, q_obj)
             except Exception as e:
@@ -4587,7 +4634,8 @@ class AsyncSession(_SessionBase):
             fetch_size: Maximum rows per batch (default 4,000).
             as_format: Batch format: ``"dicts"``, ``"arrow"``, or ``"polars"``.
             database: Optional target database override for this stream.
-            timeout: Optional timeout in seconds for opening and pulling chunks.
+            timeout: Optional per-operation timeout in seconds applied when opening
+                the stream and on each subsequent chunk pull.
             tx_metadata: Optional metadata dictionary for this stream.
             bookmarks: Optional causal bookmarks waited upon before streaming.
 

@@ -28,6 +28,7 @@ from typing import Any, Literal
 
 from voyager_ogm.bridges.base import (
     BufferedBridgeStream,
+    _log_query_notifications,
     apply_bridge_options,
     call_with_supported_options,
 )
@@ -249,7 +250,9 @@ class ResultStream:
     Streams are opened by :meth:`Session.stream` (and
     :meth:`Transaction.stream`) before this object is returned, so syntax
     errors surface at the call site and ``columns`` is available immediately.
-    Use it as a context manager so an early ``break`` discards unread
+    When a ``timeout`` was passed to ``stream()``, it applies per operation
+    (to opening the stream and to each subsequent chunk pull). Use it as a
+    context manager so an early ``break`` discards unread
     server-side rows deterministically::
 
         with session.stream(query, fetch_size=1_000) as stream:
@@ -293,6 +296,7 @@ class ResultStream:
         self._closed = False
         self._closed_by_session = False
         self._reader_created = False
+        self._notifications_logged = False
         self._is_native_sync = _is_native_sync_source(source)
         self._next_dicts_sync = (
             getattr(source, "next_dicts_sync", None) if self._is_native_sync else None
@@ -425,6 +429,13 @@ class ResultStream:
             raise StopIteration
         return _format_chunk(chunk, self._as_format)
 
+    def _log_summary_notifications(self) -> None:
+        """Logs server notifications / notices from stream summary at most once."""
+        if self._notifications_logged:
+            return
+        self._notifications_logged = True
+        _log_query_notifications(self.summary)
+
     def _next_dicts_batch(self) -> list[dict[str, Any]] | None:
         """Fast path pulling one native dict batch directly without an ArrowStream wrapper."""
         self._ensure_not_closed_by_session()
@@ -445,6 +456,7 @@ class ResultStream:
             raise
         if batch is None:
             self._closed = True
+            self._log_summary_notifications()
             self._release.release()
             return None
         return batch
@@ -475,6 +487,7 @@ class ResultStream:
             raise
         if chunk is None:
             self._closed = True
+            self._log_summary_notifications()
             self._release.release()
             return None
         return chunk
@@ -629,6 +642,7 @@ class ResultStream:
                     close = getattr(source, "close", None)
                     if callable(close):
                         close()
+                self._log_summary_notifications()
         finally:
             self._release.release()
 
@@ -653,6 +667,14 @@ class ResultStream:
         except Exception:
             pass
         self._closed = True
+        source = self._source
+        if source is not None:
+            suppress = getattr(source, "_suppress_drop_warning", None)
+            if callable(suppress):
+                try:
+                    suppress()
+                except Exception:
+                    pass
         self._source = None
         self._release.release()
 
@@ -670,7 +692,9 @@ class AsyncResultStream:
         stream = await session.stream(query)
 
     ``await stream.open()`` and ``await stream.close()`` are available for
-    manual lifecycle control.
+    manual lifecycle control. When a ``timeout`` was passed to ``stream()``,
+    it applies per operation (to opening the stream and to each subsequent
+    chunk pull).
     """
 
     def __init__(
@@ -711,6 +735,7 @@ class AsyncResultStream:
         self._closed = False
         self._closed_by_session = False
         self._reader_created = False
+        self._notifications_logged = False
         self._is_native_async = False
         self._next_dicts: Callable[[], Any] | None = None
 
@@ -871,6 +896,13 @@ class AsyncResultStream:
             raise StopAsyncIteration
         return _format_chunk(chunk, self._as_format)
 
+    def _log_summary_notifications(self) -> None:
+        """Logs server notifications / notices from stream summary at most once."""
+        if self._notifications_logged:
+            return
+        self._notifications_logged = True
+        _log_query_notifications(self.summary)
+
     async def _next_dicts_batch(self) -> list[dict[str, Any]] | None:
         """Fast path pulling one native dict batch directly without an ArrowStream wrapper."""
         self._ensure_not_closed_by_session()
@@ -891,6 +923,7 @@ class AsyncResultStream:
             raise
         if batch is None:
             self._closed = True
+            self._log_summary_notifications()
             self._release.release()
             return None
         return batch
@@ -924,6 +957,7 @@ class AsyncResultStream:
             raise
         if chunk is None:
             self._closed = True
+            self._log_summary_notifications()
             self._release.release()
             return None
         return chunk
@@ -1030,6 +1064,7 @@ class AsyncResultStream:
                     result = close()
                     if inspect.isawaitable(result):
                         await result
+                self._log_summary_notifications()
         finally:
             if self._opened:
                 self._release.release()
@@ -1066,6 +1101,14 @@ class AsyncResultStream:
         except Exception:
             pass
         self._closed = True
+        source = self._source
+        if source is not None:
+            suppress = getattr(source, "_suppress_drop_warning", None)
+            if callable(suppress):
+                try:
+                    suppress()
+                except Exception:
+                    pass
         self._source = None
         self._release.release()
 

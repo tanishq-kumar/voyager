@@ -106,6 +106,10 @@ class RelateBridge:
     Connects in-process to Relate databases (via relate-db), enabling zero-network,
     in-memory or single-file (.rl) property graph execution with openCypher / Cypher 25
     and zero-copy Apache Arrow / Polars streaming.
+
+    Note:
+        This bridge has no out-of-band query cancellation hook; use ``backend="native"``
+        or stream cancellation instead.
     """
 
     def __init__(self, connection: Any) -> None:

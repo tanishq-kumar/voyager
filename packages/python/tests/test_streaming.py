@@ -387,3 +387,40 @@ def test_neo4j_bridge_stream_requests_driver_fetch_size() -> None:
         assert [len(batch) for batch in stream] == [2, 2, 1]
         assert stream.is_server_streaming is True
     assert driver.closed is True
+
+
+def test_bridge_stream_per_op_timeout_and_session_cancel_warning() -> None:
+    """Timeout applies per chunk pull, and Session.cancel() warns when bridge lacks cancel()."""
+    from voyager_ogm.bridges.base import BridgeStreamChunk, GeneratorBridgeStream
+    from voyager_ogm.errors import VoyagerDriverWarning
+
+    per_op_timeout = 0.08
+    sleep_per_pull = 0.05
+
+    class TimedBridge(MockBridge):
+        def stream(
+            self,
+            statement: str,
+            parameters: dict[str, Any] | None = None,
+            fetch_size: int = 10,
+            *,
+            timeout: float | None = None,
+        ) -> GeneratorBridgeStream:
+            def _gen() -> Any:
+                for idx in range(3):
+                    time.sleep(sleep_per_pull)
+                    if timeout is not None and sleep_per_pull > timeout:
+                        raise TimeoutError("chunk timed out")
+                    yield BridgeStreamChunk([{"i": idx}], columns=["i"])
+
+            return GeneratorBridgeStream(_gen(), columns=["i"], is_server_streaming=True)
+
+    with Session(bridge=TimedBridge(), dialect="cypher") as session:
+        # Three pulls * 0.05s = 0.15s total > 0.08s, yet each pull < 0.08s succeeds.
+        with session.stream("RETURN 1 AS i", fetch_size=1, timeout=per_op_timeout) as stream:
+            rows = [batch[0]["i"] for batch in stream]
+        assert rows == [0, 1, 2]
+
+        # Session.cancel() on a bridge without .cancel() warns with BRIDGE_CANCEL_UNSUPPORTED.
+        with pytest.warns(VoyagerDriverWarning, match="BRIDGE_CANCEL_UNSUPPORTED"):
+            assert session.cancel() is False

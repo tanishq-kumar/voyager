@@ -264,7 +264,14 @@ def _find_constraint_status(
 
 
 class FalkorDBBridge:
-    """FalkorDB driver bridge for graph execution."""
+    """FalkorDB driver bridge for graph execution.
+
+    Note:
+        FalkorDB / Redis RESP has no out-of-band mid-flight cancel command;
+        only per-call server-side ``timeout`` (``TIMEOUT <ms>``) and buffered
+        stream cancellation apply. ``Session.cancel()`` emits a warning when
+        called on this bridge.
+    """
 
     def __init__(self, connection: Any, graph_name: str = "voyager_graph") -> None:
         """Initializes FalkorDBBridge.

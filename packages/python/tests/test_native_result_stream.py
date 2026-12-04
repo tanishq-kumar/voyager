@@ -875,3 +875,38 @@ def test_native_transaction_lifecycle_guards_raise_voyager_transaction_error() -
     finally:
         client.close()
         stub.close()
+
+
+def test_unclosed_native_result_stream_drop_warns_once_and_returns_connection() -> None:
+    """Dropping an unread server-side NativeResultStream emits one ResourceWarning cleanly."""
+    import gc
+    import warnings
+
+    stub = _BoltStreamStub()
+    client = NativeClient(stub.uri, min_idle=0, max_size=1)
+    try:
+        # 1. Direct NativeResultStream dropped unread emits ResourceWarning and releases connection.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            stream = client.stream_sync("ROWS 50", fetch_size=10)
+            assert stream.next_chunk_sync() is not None
+            del stream
+            gc.collect()
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        assert len(resource_warnings) == 1
+        assert "NativeResultStream" in str(resource_warnings[0].message)
+        assert client._pool_metrics()["active_count"] == 0
+        assert client.execute_sync("RETURN 1").to_dicts() == [{"n": 1}]
+
+        # 2. Exhausted stream emits no ResourceWarning on drop.
+        with warnings.catch_warnings(record=True) as exhausted_caught:
+            warnings.simplefilter("always")
+            exhausted = client.stream_sync("ROWS 5", fetch_size=10)
+            while exhausted.next_chunk_sync() is not None:
+                pass
+            del exhausted
+            gc.collect()
+        assert not [w for w in exhausted_caught if issubclass(w.category, ResourceWarning)]
+    finally:
+        client.close()
+        stub.close()

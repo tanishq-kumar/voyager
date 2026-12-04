@@ -4068,6 +4068,12 @@ impl PyNativeQueryResult {
         self.summary.execution_time_ms
     }
 
+    /// Returns whether any server notification or notice was attached to this result.
+    #[getter]
+    fn has_notifications(&self) -> bool {
+        !self.summary.notifications.is_empty()
+    }
+
     /// Non-fatal server notifications, GQL status notices, or PostgreSQL notices.
     #[getter]
     fn notifications(&self) -> Vec<PyQueryNotification> {
@@ -5461,6 +5467,13 @@ impl NativeStreamOwner {
         }
     }
 
+    fn is_wire_clean(&self) -> bool {
+        match self {
+            Self::Standalone(stream) => stream.is_wire_clean(),
+            Self::Transaction { cursor, .. } => cursor.is_wire_clean(),
+        }
+    }
+
     fn clear_tx_active_cancel(&self) {
         if let Self::Transaction {
             tx_active_cancel: Some(slot),
@@ -5865,6 +5878,12 @@ impl Drop for NativeArrowStreamReader {
 }
 
 /// Pull-based native result stream yielding row-backed `ArrowStream` chunks on demand.
+///
+/// Always close server-side streams explicitly (`close_sync()`, `await close()`, or via
+/// `with`/`async with`) so unread wire frames are discarded and the pooled connection is
+/// reused. Dropping an unclosed server-streaming `NativeResultStream` emits a
+/// `ResourceWarning` and synchronously marks the socket broken without blocking I/O so the
+/// pool replaces it on the next acquire.
 #[pyclass(name = "NativeResultStream")]
 pub struct PyNativeResultStream {
     inner: Arc<parking_lot::Mutex<Option<NativeStreamOwner>>>,
@@ -5874,6 +5893,7 @@ pub struct PyNativeResultStream {
     is_server_streaming: bool,
     summary: Arc<parking_lot::Mutex<voyager_drivers::QuerySummary>>,
     consumed: Arc<AtomicBool>,
+    suppress_drop_warning: Arc<AtomicBool>,
     locked_arrow_schema: Arc<parking_lot::Mutex<Option<Arc<arrow_schema::Schema>>>>,
     cancel_handle: voyager_drivers::CancelHandle,
     creator_pid: u32,
@@ -5899,6 +5919,7 @@ impl PyNativeResultStream {
             is_server_streaming,
             summary: Arc::new(parking_lot::Mutex::new(summary)),
             consumed: Arc::new(AtomicBool::new(false)),
+            suppress_drop_warning: Arc::new(AtomicBool::new(false)),
             locked_arrow_schema: Arc::new(parking_lot::Mutex::new(None)),
             cancel_handle,
             creator_pid: std::process::id(),
@@ -5932,6 +5953,7 @@ impl PyNativeResultStream {
             is_server_streaming,
             summary: Arc::new(parking_lot::Mutex::new(summary)),
             consumed: Arc::new(AtomicBool::new(false)),
+            suppress_drop_warning: Arc::new(AtomicBool::new(false)),
             locked_arrow_schema: Arc::new(parking_lot::Mutex::new(None)),
             cancel_handle,
             creator_pid: std::process::id(),
@@ -5948,6 +5970,33 @@ impl PyNativeResultStream {
         let schema = batch.schema();
         *self.locked_arrow_schema.lock() = Some(Arc::clone(&schema));
         Ok(schema)
+    }
+
+    fn maybe_warn_unclosed(&self, py: Python<'_>) {
+        if !self.is_server_streaming || self.state.load(Ordering::Acquire) != STREAM_STATE_ACTIVE {
+            return;
+        }
+        let wire_unclean = self
+            .inner
+            .lock()
+            .as_ref()
+            .is_some_and(|owner| !owner.is_wire_clean());
+        if wire_unclean && !self.suppress_drop_warning.swap(true, Ordering::AcqRel) {
+            let _ = PyErr::warn(
+                py,
+                &py.get_type::<pyo3::exceptions::PyResourceWarning>(),
+                c"Unclosed server-side NativeResultStream; call close() or close_sync() (or use a with/async with block) to reuse its pooled connection",
+                1,
+            );
+        }
+    }
+}
+
+impl Drop for PyNativeResultStream {
+    fn drop(&mut self) {
+        if self.is_server_streaming && self.state.load(Ordering::Acquire) == STREAM_STATE_ACTIVE {
+            Python::try_attach(|py| self.maybe_warn_unclosed(py));
+        }
     }
 }
 
@@ -6030,6 +6079,12 @@ impl PyNativeResultStream {
     #[getter]
     fn execution_time_ms(&self) -> u64 {
         self.summary.lock().execution_time_ms
+    }
+
+    /// Returns whether any server notification or notice was attached to this stream.
+    #[getter]
+    fn has_notifications(&self) -> bool {
+        !self.summary.lock().notifications.is_empty()
     }
 
     /// Non-fatal server notifications, GQL status notices, or PostgreSQL notices.
@@ -6237,6 +6292,11 @@ impl PyNativeResultStream {
             }
             Ok(false)
         })
+    }
+
+    /// Marks this native stream so Python wrappers that already emit ResourceWarning do not duplicate it.
+    fn _suppress_drop_warning(&self) {
+        self.suppress_drop_warning.store(true, Ordering::Release);
     }
 
     /// Exports the stream via the Apache Arrow C Stream PyCapsule protocol with schema locking.
