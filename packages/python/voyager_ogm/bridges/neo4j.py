@@ -32,9 +32,18 @@ from voyager_ogm.codecs import (
     zoneinfo_key,
 )
 from voyager_ogm.entities import convert_driver_value
-from voyager_ogm.errors import _transaction_error, wrap_driver_error
+from voyager_ogm.errors import ReadOnlyViolation, _transaction_error, wrap_driver_error
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json
+
+
+def _bulk_read_only_error() -> ReadOnlyViolation:
+    """Builds the coded error for bulk writes on a read-only bridge."""
+    return ReadOnlyViolation(
+        "bulk execution is not allowed in read-only mode",
+        code="READ_ONLY_VIOLATION",
+        context={"engine": "neo4j", "layer": "bridge"},
+    )
 
 
 def _adapt_bolt_time(val: datetime.time) -> Any:
@@ -450,6 +459,28 @@ def _is_bolt_timeout_exception(exc: BaseException) -> bool:
     )
 
 
+def _is_bolt_read_only_exception(exc: BaseException) -> bool:
+    """Returns whether a Neo4j/Memgraph driver error indicates a read-only access violation."""
+    code = str(getattr(exc, "code", "") or "").lower()
+    msg = str(exc).lower()
+    return (
+        "accessmode" in code
+        or "readonly" in code
+        or "writing in read access mode not allowed" in msg
+        or "accessor type read and query type write are misaligned" in msg
+    )
+
+
+def _neo4j_read_access_mode() -> Any:
+    """Returns ``neo4j.READ_ACCESS`` when ``neo4j`` is importable, else ``'READ'``."""
+    try:
+        import neo4j
+
+        return getattr(neo4j, "READ_ACCESS", "READ")
+    except ImportError:
+        return "READ"
+
+
 def _bolt_execute(
     runner: Any,
     statement: str,
@@ -470,6 +501,10 @@ def _bolt_execute(
         summary = _neo4j_summary_to_voyager(consume_fn()) if callable(consume_fn) else None
         return _bolt_bridge_result(keys, records, summary=summary)
     except Exception as exc:
+        if _is_bolt_read_only_exception(exc):
+            raise wrap_driver_error(
+                exc, code="READ_ONLY_VIOLATION", engine=engine, backend="bridge"
+            ) from exc
         if timeout is not None and _is_bolt_timeout_exception(exc):
             raise wrap_driver_error(exc, code="TIMEOUT", engine=engine, backend="bridge") from exc
         raise
@@ -503,6 +538,10 @@ async def _bolt_execute_async(
         )
         return _bolt_bridge_result(keys, records, summary=summary)
     except Exception as exc:
+        if _is_bolt_read_only_exception(exc):
+            raise wrap_driver_error(
+                exc, code="READ_ONLY_VIOLATION", engine=engine, backend="bridge"
+            ) from exc
         if timeout is not None and _is_bolt_timeout_exception(exc):
             raise wrap_driver_error(exc, code="TIMEOUT", engine=engine, backend="bridge") from exc
         raise
@@ -532,6 +571,7 @@ class Neo4jBoltBridge:
         database: str | None = None,
         *,
         engine: str | None = None,
+        read_only: bool = False,
     ) -> None:
         """Initializes Neo4jBoltBridge.
 
@@ -539,10 +579,12 @@ class Neo4jBoltBridge:
             driver: Neo4j driver instance.
             database: Optional target database name.
             engine: Optional Bolt engine name (``'neo4j'`` or ``'memgraph'``).
+            read_only: Use ``READ`` access mode on Bolt sessions.
         """
         self.driver = driver
         self.database = database
         self.engine = _resolve_bolt_engine(engine)
+        self.read_only = bool(read_only)
 
     def _engine_name(self) -> str:
         """Returns `'memgraph'` for Memgraph Bolt bridges and `'neo4j'` otherwise."""
@@ -597,17 +639,35 @@ class Neo4jBoltBridge:
         session_kwargs: dict[str, Any] = {}
         if effective_db:
             session_kwargs["database"] = effective_db
+        if self.read_only:
+            session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
         bms_config = _neo4j_bookmarks(bms)
         if bms_config is not None:
             session_kwargs["bookmarks"] = bms_config
+        engine = self._engine_name()
         with self.driver.session(**session_kwargs) as session:
+            if self.read_only and engine == "memgraph":
+                # Memgraph ignores mode="r" on auto-commit RUN; explicit BEGIN enforces it.
+                with session.begin_transaction(
+                    **({} if to is None else {"timeout": float(to)})
+                ) as tx:
+                    res = _bolt_execute(
+                        tx.run,
+                        statement,
+                        parameters,
+                        tx_metadata=meta,
+                        timeout=to,
+                        engine=engine,
+                    )
+                    tx.commit()
+                    return res
             return _bolt_execute(
                 session.run,
                 statement,
                 parameters,
                 tx_metadata=meta,
                 timeout=to,
-                engine=self._engine_name(),
+                engine=engine,
             )
 
     def stream(
@@ -639,23 +699,54 @@ class Neo4jBoltBridge:
         session_kwargs: dict[str, Any] = {}
         if effective_db:
             session_kwargs["database"] = effective_db
+        if self.read_only:
+            session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
         bms_config = _neo4j_bookmarks(bms)
         if bms_config is not None:
             session_kwargs["bookmarks"] = bms_config
         session = self.driver.session(fetch_size=fetch_size, **session_kwargs)
         query_arg = _build_neo4j_query(statement, tx_metadata=meta, timeout=to)
-        try:
-            result = session.run(query_arg, _adapt_bolt_parameters(parameters or {}))
-        except BaseException as exc:
-            session.close()
-            if to is not None and _is_bolt_timeout_exception(exc):
-                raise wrap_driver_error(
-                    exc, code="TIMEOUT", engine=self._engine_name(), backend="bridge"
-                ) from exc
-            raise
+        engine = self._engine_name()
+        read_only_tx = None
+        if self.read_only and engine == "memgraph":
+            # Memgraph ignores mode="r" on auto-commit RUN; explicit BEGIN enforces it.
+            begin_kwargs = {} if to is None else {"timeout": float(to)}
+            try:
+                read_only_tx = session.begin_transaction(**begin_kwargs)
+                result = read_only_tx.run(query_arg, _adapt_bolt_parameters(parameters or {}))
+            except BaseException as exc:
+                if read_only_tx is not None:
+                    try:
+                        read_only_tx.rollback()
+                    except Exception:
+                        pass
+                session.close()
+                if _is_bolt_read_only_exception(exc):
+                    raise wrap_driver_error(
+                        exc, code="READ_ONLY_VIOLATION", engine=engine, backend="bridge"
+                    ) from exc
+                if to is not None and _is_bolt_timeout_exception(exc):
+                    raise wrap_driver_error(
+                        exc, code="TIMEOUT", engine=engine, backend="bridge"
+                    ) from exc
+                raise
+        else:
+            try:
+                result = session.run(query_arg, _adapt_bolt_parameters(parameters or {}))
+            except BaseException as exc:
+                session.close()
+                if _is_bolt_read_only_exception(exc):
+                    raise wrap_driver_error(
+                        exc, code="READ_ONLY_VIOLATION", engine=engine, backend="bridge"
+                    ) from exc
+                if to is not None and _is_bolt_timeout_exception(exc):
+                    raise wrap_driver_error(
+                        exc, code="TIMEOUT", engine=engine, backend="bridge"
+                    ) from exc
+                raise
 
         columns = _bolt_result_keys(result)
-        engine = self._engine_name()
+        finished_ok = [False]
         consumed_summary = [False]
 
         def _capture_summary() -> None:
@@ -665,6 +756,18 @@ class Neo4jBoltBridge:
             consume_fn = getattr(result, "consume", None)
             if callable(consume_fn):
                 stream_obj._set_summary(_neo4j_summary_to_voyager(consume_fn()))
+
+        def _finish_read_only_tx(commit: bool) -> None:
+            if read_only_tx is None or finished_ok[0]:
+                return
+            finished_ok[0] = True
+            try:
+                if commit:
+                    read_only_tx.commit()
+                else:
+                    read_only_tx.rollback()
+            except Exception:
+                pass
 
         def _chunks() -> Any:
             buffer: list[dict[str, Any]] = []
@@ -677,7 +780,9 @@ class Neo4jBoltBridge:
                 if buffer:
                     yield BridgeStreamChunk(buffer, columns=columns)
                 _capture_summary()
+                _finish_read_only_tx(True)
             except Exception as exc:
+                _finish_read_only_tx(False)
                 if to is not None and _is_bolt_timeout_exception(exc):
                     raise wrap_driver_error(
                         exc, code="TIMEOUT", engine=engine, backend="bridge"
@@ -687,6 +792,7 @@ class Neo4jBoltBridge:
         def _close() -> None:
             try:
                 _capture_summary()
+                _finish_read_only_tx(True)
             finally:
                 session.close()
 
@@ -756,11 +862,15 @@ class Neo4jBoltBridge:
         Returns:
             BulkExecutionResult summary.
         """
+        if self.read_only:
+            raise _bulk_read_only_error()
         start_time = time.perf_counter()
         statement = ""
         total_records = 0
         total_batches = 0
-        session_kwargs = {"database": self.database} if self.database else {}
+        session_kwargs: dict[str, Any] = {"database": self.database} if self.database else {}
+        if self.read_only:
+            session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
 
         with self.driver.session(**session_kwargs) as session:
             if isinstance(plan_or_statement, str):
@@ -830,6 +940,7 @@ class Neo4jBoltBridge:
             timeout=to,
             tx_metadata=meta,
             bookmarks=bms,
+            read_only=self.read_only,
         )
 
     def close(self) -> None:
@@ -855,6 +966,7 @@ class Neo4jBoltTransaction:
         timeout: float | None = None,
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
+        read_only: bool = False,
     ) -> None:
         self._engine = _resolve_bolt_engine(engine)
         self._database = database
@@ -862,6 +974,8 @@ class Neo4jBoltTransaction:
         session_kwargs: dict[str, Any] = {}
         if database:
             session_kwargs["database"] = database
+        if read_only:
+            session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
         bms_config = _neo4j_bookmarks(bookmarks)
         if bms_config is not None:
             session_kwargs["bookmarks"] = bms_config
@@ -1252,6 +1366,7 @@ class AsyncNeo4jBoltBridge:
         database: str | None = None,
         *,
         engine: str | None = None,
+        read_only: bool = False,
     ) -> None:
         """Initializes AsyncNeo4jBoltBridge.
 
@@ -1259,10 +1374,12 @@ class AsyncNeo4jBoltBridge:
             driver: Async Neo4j driver instance.
             database: Optional target database name.
             engine: Optional Bolt engine name (``'neo4j'`` or ``'memgraph'``).
+            read_only: Use ``READ`` access mode on async Bolt sessions.
         """
         self.driver = driver
         self.database = database
         self.engine = _resolve_bolt_engine(engine)
+        self.read_only = bool(read_only)
 
     def _engine_name(self) -> str:
         """Returns `'memgraph'` for Memgraph Bolt bridges and `'neo4j'` otherwise."""
@@ -1317,17 +1434,34 @@ class AsyncNeo4jBoltBridge:
         session_kwargs: dict[str, Any] = {}
         if effective_db:
             session_kwargs["database"] = effective_db
+        if self.read_only:
+            session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
         bms_config = _neo4j_bookmarks(bms)
         if bms_config is not None:
             session_kwargs["bookmarks"] = bms_config
+        engine = self._engine_name()
         async with self.driver.session(**session_kwargs) as session:
+            if self.read_only and engine == "memgraph":
+                async with await session.begin_transaction(
+                    **({} if to is None else {"timeout": float(to)})
+                ) as tx:
+                    res = await _bolt_execute_async(
+                        tx.run,
+                        statement,
+                        parameters,
+                        tx_metadata=meta,
+                        timeout=to,
+                        engine=engine,
+                    )
+                    await tx.commit()
+                    return res
             return await _bolt_execute_async(
                 session.run,
                 statement,
                 parameters,
                 tx_metadata=meta,
                 timeout=to,
-                engine=self._engine_name(),
+                engine=engine,
             )
 
     async def stream(
@@ -1358,27 +1492,72 @@ class AsyncNeo4jBoltBridge:
         session_kwargs: dict[str, Any] = {}
         if effective_db:
             session_kwargs["database"] = effective_db
+        if self.read_only:
+            session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
         bms_config = _neo4j_bookmarks(bms)
         if bms_config is not None:
             session_kwargs["bookmarks"] = bms_config
         session = self.driver.session(fetch_size=fetch_size, **session_kwargs)
         query_arg = _build_neo4j_query(statement, tx_metadata=meta, timeout=to)
         engine = self._engine_name()
-        try:
-            result = await _await_if_needed(
-                session.run(query_arg, _adapt_bolt_parameters(parameters or {}))
-            )
-            keys = await _await_if_needed(result.keys()) if hasattr(result, "keys") else ()
-        except BaseException as exc:
-            await _await_if_needed(session.close())
-            if to is not None and _is_bolt_timeout_exception(exc):
-                raise wrap_driver_error(
-                    exc, code="TIMEOUT", engine=engine, backend="bridge"
-                ) from exc
-            raise
+        read_only_tx = None
+        if self.read_only and engine == "memgraph":
+            begin_kwargs = {} if to is None else {"timeout": float(to)}
+            try:
+                read_only_tx = await _await_if_needed(session.begin_transaction(**begin_kwargs))
+                result = await _await_if_needed(
+                    read_only_tx.run(query_arg, _adapt_bolt_parameters(parameters or {}))
+                )
+                keys = await _await_if_needed(result.keys()) if hasattr(result, "keys") else ()
+            except BaseException as exc:
+                if read_only_tx is not None:
+                    try:
+                        await _await_if_needed(read_only_tx.rollback())
+                    except Exception:
+                        pass
+                await _await_if_needed(session.close())
+                if _is_bolt_read_only_exception(exc):
+                    raise wrap_driver_error(
+                        exc, code="READ_ONLY_VIOLATION", engine=engine, backend="bridge"
+                    ) from exc
+                if to is not None and _is_bolt_timeout_exception(exc):
+                    raise wrap_driver_error(
+                        exc, code="TIMEOUT", engine=engine, backend="bridge"
+                    ) from exc
+                raise
+        else:
+            try:
+                result = await _await_if_needed(
+                    session.run(query_arg, _adapt_bolt_parameters(parameters or {}))
+                )
+                keys = await _await_if_needed(result.keys()) if hasattr(result, "keys") else ()
+            except BaseException as exc:
+                await _await_if_needed(session.close())
+                if _is_bolt_read_only_exception(exc):
+                    raise wrap_driver_error(
+                        exc, code="READ_ONLY_VIOLATION", engine=engine, backend="bridge"
+                    ) from exc
+                if to is not None and _is_bolt_timeout_exception(exc):
+                    raise wrap_driver_error(
+                        exc, code="TIMEOUT", engine=engine, backend="bridge"
+                    ) from exc
+                raise
 
         columns = tuple(str(key) for key in keys)
+        finished_ok = [False]
         consumed_summary = [False]
+
+        async def _finish_read_only_tx(commit: bool) -> None:
+            if read_only_tx is None or finished_ok[0]:
+                return
+            finished_ok[0] = True
+            try:
+                if commit:
+                    await _await_if_needed(read_only_tx.commit())
+                else:
+                    await _await_if_needed(read_only_tx.rollback())
+            except Exception:
+                pass
 
         async def _capture_summary() -> None:
             if consumed_summary[0]:
@@ -1408,7 +1587,9 @@ class AsyncNeo4jBoltBridge:
                 if buffer:
                     yield BridgeStreamChunk(buffer, columns=columns)
                 await _capture_summary()
+                await _finish_read_only_tx(True)
             except Exception as exc:
+                await _finish_read_only_tx(False)
                 if to is not None and _is_bolt_timeout_exception(exc):
                     raise wrap_driver_error(
                         exc, code="TIMEOUT", engine=engine, backend="bridge"
@@ -1418,6 +1599,7 @@ class AsyncNeo4jBoltBridge:
         async def _close() -> None:
             try:
                 await _capture_summary()
+                await _finish_read_only_tx(True)
             finally:
                 await _await_if_needed(session.close())
 
@@ -1487,11 +1669,15 @@ class AsyncNeo4jBoltBridge:
         Returns:
             BulkExecutionResult metrics.
         """
+        if self.read_only:
+            raise _bulk_read_only_error()
         start_time = time.perf_counter()
         statement = ""
         total_records = 0
         total_batches = 0
-        session_kwargs = {"database": self.database} if self.database else {}
+        session_kwargs: dict[str, Any] = {"database": self.database} if self.database else {}
+        if self.read_only:
+            session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
 
         async with self.driver.session(**session_kwargs) as session:
             if isinstance(plan_or_statement, str):
@@ -1561,6 +1747,8 @@ class AsyncNeo4jBoltBridge:
         session_kwargs: dict[str, Any] = {}
         if effective_db:
             session_kwargs["database"] = effective_db
+        if self.read_only:
+            session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
         bms_config = _neo4j_bookmarks(bms)
         if bms_config is not None:
             session_kwargs["bookmarks"] = bms_config

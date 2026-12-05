@@ -33,7 +33,7 @@ pub const REGISTRY_VERSION: u32 = 1;
 
 /// Retired diagnostic codes from `[meta] retired`.
 pub const REGISTRY_RETIRED: &[&str] = &[
-
+    "PROFILE_GUARDRAIL_NOT_ENFORCED",
 ];
 
 /// Every registered diagnostic entry in registry order.
@@ -624,6 +624,45 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         rust: true,
     },
     DiagnosticEntry {
+        code: "READ_ONLY_UNSUPPORTED",
+        severity: "error",
+        area: "driver",
+        cause_kind: "user",
+        raised_as: "exception",
+        summary: "Read-only enforcement was requested for a backend or caller-supplied handle that cannot enforce it.",
+        why: "The selected backend is embedded (for example an in-memory DuckDB database) or the caller supplied an already-open driver handle that is not read-only, so Voyager cannot guarantee that a write is rejected before execution.",
+        fix: "Pass a connection URI so Voyager can open the connection in read-only mode, use a handle that was created read-only (for example `NativeClient.connect_read_only(...)` or a bridge constructed with `read_only=True`), or run the operation on a writable session.",
+        engines: &["all"],
+        example: "# An in-memory DuckDB database cannot be opened read-only:\nwith Session(\"duckdb://:memory:\", read_only=True) as session:\n    session.execute(\"SELECT 1\")\n",
+        rust: true,
+    },
+    DiagnosticEntry {
+        code: "READ_ONLY_VIOLATION",
+        severity: "error",
+        area: "driver",
+        cause_kind: "user",
+        raised_as: "exception",
+        summary: "A write or schema-mutating operation was rejected because the session or connection is in read-only mode.",
+        why: "The session or underlying driver connection was opened with read-only enforcement (either client-side AST inspection or wire-level read-only access mode on the database server) and received a mutating query or DDL statement.",
+        fix: "Execute only read queries on read-only sessions, or open a writable session without `read_only=True` or a read-only profile.",
+        engines: &["all"],
+        example: "with Session(\"mock://\", read_only=True) as session:\n    session.execute(Query.create().node(labels=[\"Person\"], variable=\"p\"))\n",
+        rust: true,
+    },
+    DiagnosticEntry {
+        code: "DESTRUCTIVE_OPERATION_BLOCKED",
+        severity: "error",
+        area: "driver",
+        cause_kind: "user",
+        raised_as: "exception",
+        summary: "A destructive clause or schema-removal statement was blocked because the session is protected.",
+        why: "The session was configured with `protected=True` (directly or from a `protected` project profile) without `allow_destructive=True`, and received a `DELETE`, `DETACH DELETE`, `REMOVE`, or schema drop statement.",
+        fix: "Either remove destructive clauses from the query, or explicitly opt in by passing `allow_destructive=True` when constructing the session.",
+        engines: &["all"],
+        example: "with Session(uri, protected=True) as session:\n    session.execute(Query.match(p).detach_delete(p))\n",
+        rust: true,
+    },
+    DiagnosticEntry {
         code: "POSTGRES_PGQ_UNAVAILABLE",
         severity: "error",
         area: "driver",
@@ -791,19 +830,6 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         engines: &["all"],
         example: "import voyager_ogm\nvoyager_ogm.silence_warning(\"DRIVER_OPTION_IGNORED\")\n",
         rust: true,
-    },
-    DiagnosticEntry {
-        code: "PROFILE_GUARDRAIL_NOT_ENFORCED",
-        severity: "warning",
-        area: "driver",
-        cause_kind: "user",
-        raised_as: "warning",
-        summary: "Profile `read_only` or `protected` guardrails are not enforced on `Session` or `AsyncSession` yet.",
-        why: "A profile loaded through `Session.from_profile` or `AsyncSession.from_profile` sets `read_only = true` or `protected = true`, which currently governs migrations only; Session-level read-only enforcement arrives with #127.",
-        fix: "Use `MigrationRunner.from_project` for migration guardrails or enforce read-only access at the database user level until Session-level support arrives with #127.",
-        engines: &["all"],
-        example: "# Silence if Session guardrails are enforced at the DB-user level:\nvoyager_ogm.silence_warning(\"PROFILE_GUARDRAIL_NOT_ENFORCED\")\n",
-        rust: false,
     },
     DiagnosticEntry {
         code: "MIGRATION_STEP_WARNING",

@@ -539,6 +539,37 @@ pub enum ErrorCode {
     /// let doc = SchemaDocument::from_json_str(&json_str)?;
     /// ```
     InvalidSchema,
+    /// A write or schema-mutating operation was rejected in read-only mode.
+    ///
+    /// - **Cause (`user`):** A mutating AST query or wire-level write statement was
+    ///   executed on a read-only session or connection.
+    /// - **Engines:** All.
+    /// - **Fix:** Run read-only queries or open a writable session.
+    ///
+    /// ```text
+    /// Use Session(uri, read_only=False) for mutations.
+    /// ```
+    ReadOnlyViolation,
+    /// Read-only enforcement was requested for a backend or caller-supplied handle that cannot enforce it.
+    ///
+    /// - **Cause (`user`):** The backend is embedded (for example in-memory DuckDB) or the caller
+    ///   supplied an already-open handle that is not read-only, so Voyager cannot reject writes
+    ///   before they run.
+    /// - **Engines:** All.
+    /// - **Fix:** Pass a URI so Voyager opens the connection read-only, or use a read-only handle
+    ///   such as `NativeClient.connect_read_only(...)`.
+    ReadOnlyUnsupported,
+    /// A destructive clause or schema drop was blocked on a protected session.
+    ///
+    /// - **Cause (`user`):** A `DELETE`, `DETACH DELETE`, `REMOVE`, or schema drop
+    ///   operation was issued on a `protected` session without `allow_destructive=True`.
+    /// - **Engines:** All.
+    /// - **Fix:** Remove the destructive operation or pass `allow_destructive=True`.
+    ///
+    /// ```text
+    /// Session.from_profile("staging", allow_destructive=True)
+    /// ```
+    DestructiveOperationBlocked,
     /// Cannot execute a SQL/PGQ query because the PostgreSQL server has no SQL/PGQ support.
     ///
     /// - **Cause (`engine`):** The PostgreSQL server does not expose SQL/PGQ catalogs
@@ -637,6 +668,9 @@ impl ErrorCode {
                 | Self::ConfigError
                 | Self::UntrustedSchemaCommand
                 | Self::InvalidSchema
+                | Self::ReadOnlyViolation
+                | Self::ReadOnlyUnsupported
+                | Self::DestructiveOperationBlocked
                 | Self::PostgresPgqUnavailable
                 | Self::FmtCheckFailed
                 | Self::NonInteractivePrompt
@@ -785,6 +819,18 @@ pub enum Error {
     /// Invalid Schema Spec v1 JSON document or structural schema content.
     #[error("Invalid schema document: {0}")]
     InvalidSchema(String),
+
+    /// Read-only enforcement requested for a backend or handle that cannot enforce it.
+    #[error("Read-only enforcement is not supported: {0}")]
+    ReadOnlyUnsupported(String),
+
+    /// Write or schema mutation rejected on a read-only session or connection.
+    #[error("Read-only violation: {0}")]
+    ReadOnlyViolation(String),
+
+    /// Destructive mutation or schema drop blocked on a protected session.
+    #[error("Destructive operation blocked: {0}")]
+    DestructiveOperationBlocked(String),
 }
 
 impl Error {
@@ -817,6 +863,9 @@ impl Error {
             Self::ConfigError(_) => ErrorCode::ConfigError,
             Self::UntrustedSchemaCommand(_) => ErrorCode::UntrustedSchemaCommand,
             Self::InvalidSchema(_) => ErrorCode::InvalidSchema,
+            Self::ReadOnlyUnsupported(_) => ErrorCode::ReadOnlyUnsupported,
+            Self::ReadOnlyViolation(_) => ErrorCode::ReadOnlyViolation,
+            Self::DestructiveOperationBlocked(_) => ErrorCode::DestructiveOperationBlocked,
         }
     }
 }

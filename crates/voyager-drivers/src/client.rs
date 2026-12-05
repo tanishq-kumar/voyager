@@ -33,6 +33,8 @@ pub struct ConnectOptions {
     pub prepared_statement_cache_size: Option<usize>,
     /// Overrides the target database or graph name from the URI.
     pub database: Option<String>,
+    /// Open connections with wire-level read-only access mode enforced.
+    pub read_only: bool,
 }
 
 /// Asynchronously connects to any supported database protocol based on the URI scheme.
@@ -64,6 +66,7 @@ pub async fn connect_any_with_options(
                 if let Some(db) = db_override {
                     config.database = Some(db.to_string());
                 }
+                config.read_only = options.read_only;
                 let conn = BoltConnection::connect(&config).await?;
                 Ok(Box::new(conn))
             }
@@ -83,7 +86,13 @@ pub async fn connect_any_with_options(
                 if let Some(db) = db_override {
                     parsed.database = Some(db.to_string());
                 }
-                let mut conn = PostgresConnection::connect_with_age(&parsed, options.age).await?;
+                let mut conn = PostgresConnection::connect_with_tls_age_and_read_only(
+                    &parsed,
+                    &crate::tls::TlsOptions::new(),
+                    options.age,
+                    options.read_only,
+                )
+                .await?;
                 if let Some(cache_size) = options.prepared_statement_cache_size {
                     conn.set_prepared_statement_cache_size(cache_size);
                 }
@@ -108,7 +117,8 @@ pub async fn connect_any_with_options(
                     parsed.params.insert("graph".to_string(), db.to_string());
                     parsed.params.remove("graph_name");
                 }
-                let conn = RedisConnection::connect(&parsed).await?;
+                let mut conn = RedisConnection::connect(&parsed).await?;
+                conn.set_read_only(options.read_only);
                 Ok(Box::new(conn))
             }
             #[cfg(not(feature = "redis"))]

@@ -1080,6 +1080,406 @@ pub enum AstNode {
     },
 }
 
+/// Procedure-name prefixes known to write to the graph or schema.
+///
+/// Unknown procedures are deliberately not blocked client-side; wire-level read-only
+/// enforcement remains the backstop for them.
+const MUTATING_PROCEDURE_PREFIXES: &[&str] = &[
+    "apoc.create.",
+    "apoc.merge.",
+    "apoc.refactor.",
+    "apoc.periodic.commit",
+    "apoc.periodic.countdown",
+    "apoc.periodic.iterate",
+    "apoc.periodic.repeat",
+    "apoc.periodic.submit",
+    "apoc.nodes.create",
+    "apoc.nodes.delete",
+    "apoc.schema.assert",
+    "apoc.cypher.doit",
+    "apoc.cypher.runwrite",
+    "apoc.cypher.runmanywrite",
+    "apoc.trigger.add",
+    "apoc.trigger.drop",
+    "apoc.trigger.install",
+    "apoc.trigger.remove",
+    "apoc.trigger.start",
+    "apoc.trigger.stop",
+    "apoc.import.",
+    "db.create",
+    "db.index.fulltext.create",
+    "db.index.fulltext.drop",
+    "db.index.vector.create",
+    "db.index.vector.drop",
+    "db.idx.fulltext.create",
+    "db.idx.fulltext.drop",
+    "db.idx.vector.create",
+    "db.idx.vector.drop",
+    "db.constraint.create",
+    "db.constraint.drop",
+    "db.constraints.create",
+    "db.constraints.drop",
+];
+
+/// Procedure-name prefixes treated as destructive for protected sessions.
+const DESTRUCTIVE_PROCEDURE_PREFIXES: &[&str] = &[
+    "apoc.periodic.commit",
+    "apoc.periodic.countdown",
+    "apoc.periodic.iterate",
+    "apoc.periodic.repeat",
+    "apoc.periodic.submit",
+    "apoc.cypher.doit",
+    "apoc.cypher.runwrite",
+    "apoc.cypher.runmanywrite",
+    "apoc.refactor.delete",
+    "apoc.refactor.merge",
+    "apoc.nodes.delete",
+];
+
+fn procedure_full_name(namespace: Option<&str>, procedure: &str) -> String {
+    match namespace {
+        Some(namespace) if !namespace.is_empty() => format!("{namespace}.{procedure}"),
+        _ => procedure.to_string(),
+    }
+}
+
+fn procedure_last_segment(full: &str) -> &str {
+    full.rsplit('.').next().unwrap_or(full)
+}
+
+/// Returns `true` when a procedure call is known to mutate graph data or schema.
+pub(crate) fn procedure_is_mutating(namespace: Option<&str>, procedure: &str) -> bool {
+    let full = procedure_full_name(namespace, procedure).to_ascii_lowercase();
+    if MUTATING_PROCEDURE_PREFIXES
+        .iter()
+        .any(|prefix| full.starts_with(prefix))
+    {
+        return true;
+    }
+    if full.ends_with(".write") || full.ends_with(".mutate") {
+        return true;
+    }
+    let last = procedure_last_segment(&full);
+    last.starts_with("write")
+        || last.starts_with("mutate")
+        || last.starts_with("create")
+        || last.starts_with("update")
+        || last.starts_with("insert")
+        || last.starts_with("delete")
+        || last.starts_with("detach")
+        || last.starts_with("drop")
+        || last.starts_with("remove")
+        || last.starts_with("purge")
+        || last.starts_with("merge")
+        || last.starts_with("set")
+}
+
+/// Returns `true` when a procedure call is known to destroy data or schema.
+pub(crate) fn procedure_is_destructive(namespace: Option<&str>, procedure: &str) -> bool {
+    let full = procedure_full_name(namespace, procedure).to_ascii_lowercase();
+    if DESTRUCTIVE_PROCEDURE_PREFIXES
+        .iter()
+        .any(|prefix| full.starts_with(prefix))
+    {
+        return true;
+    }
+    let last = procedure_last_segment(&full);
+    full.contains(".drop")
+        || last.starts_with("delete")
+        || last.starts_with("detach")
+        || last.starts_with("drop")
+        || last.starts_with("remove")
+        || last.starts_with("purge")
+}
+
+/// Lexical mutation classification for a raw statement string.
+///
+/// This is the classifier used for bulk plans, whose statements are plain text
+/// rather than a built AST. It skips string literals, identifiers and comments
+/// before looking for mutating clauses and procedure calls, so text such as a
+/// property value containing `DELETE` does not count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementMutationInfo {
+    /// Whether the statement contains a known mutating clause or procedure.
+    pub contains_mutation: bool,
+    /// Whether the statement contains a known destructive clause or procedure.
+    pub contains_destructive_mutation: bool,
+    /// Canonical keyword of the first mutating clause, if any.
+    pub mutation_clause: Option<&'static str>,
+    /// Canonical keyword of the first destructive clause, if any.
+    pub destructive_clause: Option<&'static str>,
+    /// Whether at least one known statement or procedure keyword was found.
+    ///
+    /// `false` means the mutation status could not be determined from the text.
+    pub recognized: bool,
+}
+
+fn is_statement_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn skip_statement_quoted(chars: &[char], mut index: usize) -> usize {
+    let quote = chars[index];
+    index += 1;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' if quote != '`' => index += 2,
+            ch if ch == quote => {
+                if index + 1 < chars.len() && chars[index + 1] == quote {
+                    index += 2;
+                } else {
+                    return index + 1;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    index
+}
+
+fn parse_statement_procedure(chars: &[char], mut index: usize) -> (String, usize) {
+    let mut name = String::new();
+    loop {
+        while index < chars.len() && chars[index].is_whitespace() {
+            index += 1;
+        }
+        let start = index;
+        while index < chars.len() && is_statement_word_char(chars[index]) {
+            index += 1;
+        }
+        if start == index {
+            return (name, index);
+        }
+        if !name.is_empty() {
+            name.push('.');
+        }
+        name.extend(chars[start..index].iter());
+        let mut next = index;
+        while next < chars.len() && chars[next].is_whitespace() {
+            next += 1;
+        }
+        if next < chars.len() && chars[next] == '.' {
+            index = next + 1;
+        } else {
+            return (name, next);
+        }
+    }
+}
+
+fn next_statement_word(chars: &[char], mut index: usize) -> (String, usize) {
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    let start = index;
+    while index < chars.len() && is_statement_word_char(chars[index]) {
+        index += 1;
+    }
+    (
+        chars[start..index]
+            .iter()
+            .collect::<String>()
+            .to_ascii_uppercase(),
+        index,
+    )
+}
+
+/// Classifies a raw statement's mutation footprint without executing it.
+///
+/// Statements with no recognized SQL/Cypher keyword return `recognized: false`;
+/// callers that need a fail-closed policy can reject those. Block comments that
+/// nest or never terminate are also unrecognized, because Cypher ends a block
+/// comment at the first `*/` while PostgreSQL nests comments, so the remaining
+/// text cannot be classified safely for both engines.
+pub fn classify_statement_mutations(statement: &str) -> StatementMutationInfo {
+    let chars: Vec<char> = statement.chars().collect();
+    let mut index = 0usize;
+    let mut recognized = false;
+    let mut mutation_clause: Option<&'static str> = None;
+    let mut destructive_clause: Option<&'static str> = None;
+
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch.is_whitespace() || ch == ';' || ch == '(' || ch == ')' || ch == ',' {
+            index += 1;
+            continue;
+        }
+        if ch == '-' && index + 1 < chars.len() && chars[index + 1] == '-' {
+            index += 2;
+            while index < chars.len() && chars[index] != '\n' && chars[index] != '\r' {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '/' && index + 1 < chars.len() && chars[index + 1] == '/' {
+            index += 2;
+            while index < chars.len() && chars[index] != '\n' && chars[index] != '\r' {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == '/' && index + 1 < chars.len() && chars[index + 1] == '*' {
+            let mut depth = 1usize;
+            let mut nested = false;
+            let mut terminated = false;
+            index += 2;
+            while index < chars.len() {
+                if chars[index] == '/' && index + 1 < chars.len() && chars[index + 1] == '*' {
+                    nested = true;
+                    depth += 1;
+                    index += 2;
+                } else if chars[index] == '*' && index + 1 < chars.len() && chars[index + 1] == '/'
+                {
+                    depth -= 1;
+                    index += 2;
+                    if depth == 0 {
+                        terminated = true;
+                        break;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            if nested || !terminated {
+                return StatementMutationInfo {
+                    contains_mutation: false,
+                    contains_destructive_mutation: false,
+                    mutation_clause: None,
+                    destructive_clause: None,
+                    recognized: false,
+                };
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' || ch == '`' {
+            index = skip_statement_quoted(&chars, index);
+            continue;
+        }
+        if ch == '$' {
+            let mut tag_end = index + 1;
+            while tag_end < chars.len() && is_statement_word_char(chars[tag_end]) {
+                tag_end += 1;
+            }
+            if tag_end < chars.len() && chars[tag_end] == '$' {
+                let tag = &chars[index..=tag_end];
+                let mut body_index = tag_end + 1;
+                while body_index + tag.len() <= chars.len() {
+                    if chars[body_index..body_index + tag.len()] == *tag {
+                        index = body_index + tag.len();
+                        break;
+                    }
+                    body_index += 1;
+                }
+                if index != body_index + tag.len() {
+                    index += 1;
+                }
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if is_statement_word_char(ch) {
+            let start = index;
+            while index < chars.len() && is_statement_word_char(chars[index]) {
+                index += 1;
+            }
+            let word: String = chars[start..index]
+                .iter()
+                .collect::<String>()
+                .to_ascii_uppercase();
+            match word.as_str() {
+                "CALL" => {
+                    recognized = true;
+                    let (procedure, next) = parse_statement_procedure(&chars, index);
+                    index = next;
+                    if !procedure.is_empty() {
+                        if procedure_is_mutating(None, &procedure) && mutation_clause.is_none() {
+                            mutation_clause = Some("CALL");
+                        }
+                        if procedure_is_destructive(None, &procedure)
+                            && destructive_clause.is_none()
+                        {
+                            destructive_clause = Some("CALL");
+                        }
+                    }
+                }
+                "DETACH" => {
+                    recognized = true;
+                    let (next_word, next) = next_statement_word(&chars, index);
+                    if next_word == "DELETE" {
+                        index = next;
+                        if mutation_clause.is_none() {
+                            mutation_clause = Some("DETACH DELETE");
+                        }
+                        if destructive_clause.is_none() {
+                            destructive_clause = Some("DETACH DELETE");
+                        }
+                    } else if mutation_clause.is_none() {
+                        mutation_clause = Some("DETACH DELETE");
+                    }
+                }
+                "CREATE" | "MERGE" | "SET" | "INSERT" | "UPDATE" | "UPSERT" | "ALTER" => {
+                    recognized = true;
+                    if mutation_clause.is_none() {
+                        mutation_clause = Some(match word.as_str() {
+                            "CREATE" => "CREATE",
+                            "MERGE" => "MERGE",
+                            "SET" => "SET",
+                            "INSERT" => "INSERT",
+                            "UPDATE" => "UPDATE",
+                            "UPSERT" => "UPSERT",
+                            _ => "ALTER",
+                        });
+                    }
+                }
+                "DELETE" => {
+                    recognized = true;
+                    if mutation_clause.is_none() {
+                        mutation_clause = Some("DELETE");
+                    }
+                    if destructive_clause.is_none() {
+                        destructive_clause = Some("DELETE");
+                    }
+                }
+                "REMOVE" => {
+                    recognized = true;
+                    if mutation_clause.is_none() {
+                        mutation_clause = Some("REMOVE");
+                    }
+                    if destructive_clause.is_none() {
+                        destructive_clause = Some("REMOVE");
+                    }
+                }
+                "DROP" | "TRUNCATE" => {
+                    recognized = true;
+                    if mutation_clause.is_none() {
+                        mutation_clause = Some(if word == "DROP" { "DROP" } else { "TRUNCATE" });
+                    }
+                    if destructive_clause.is_none() {
+                        destructive_clause = Some(if word == "DROP" { "DROP" } else { "TRUNCATE" });
+                    }
+                }
+                "MATCH" | "OPTIONAL" | "UNWIND" | "RETURN" | "WITH" | "LET" | "FILTER" | "LOAD"
+                | "SELECT" | "VALUES" | "YIELD" | "FOREACH" | "USING" | "WHERE" | "ORDER"
+                | "SKIP" | "LIMIT" | "AS" | "DISTINCT" | "UNION" | "CASE" | "WHEN" | "THEN"
+                | "ELSE" | "END" => {
+                    recognized = true;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        index += 1;
+    }
+
+    StatementMutationInfo {
+        contains_mutation: mutation_clause.is_some(),
+        contains_destructive_mutation: destructive_clause.is_some(),
+        mutation_clause,
+        destructive_clause,
+        recognized,
+    }
+}
+
 impl AstNode {
     /// Returns the primary variable name if defined on this node or relationship pattern.
     pub fn variable(&self) -> Option<&str> {
@@ -1112,6 +1512,42 @@ impl AstNode {
             } => expr.collect_labels(),
             _ => Vec::new(),
         }
+    }
+
+    /// Returns the canonical clause keyword if this AST node represents a mutation.
+    pub fn mutation_clause_name(&self) -> Option<&'static str> {
+        match self {
+            Self::CreateClause { .. } => Some("CREATE"),
+            Self::MergeClause { .. } => Some("MERGE"),
+            Self::SetClause { .. } | Self::SetItem { .. } => Some("SET"),
+            Self::DeleteClause { detach: true, .. } => Some("DETACH DELETE"),
+            Self::DeleteClause { detach: false, .. } => Some("DELETE"),
+            Self::RemoveClause { .. } => Some("REMOVE"),
+            Self::ProcedureCall {
+                namespace,
+                procedure,
+                ..
+            } if procedure_is_mutating(namespace.as_deref(), procedure) => Some("CALL"),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this AST node represents any graph mutation clause.
+    pub fn is_mutation(&self) -> bool {
+        self.mutation_clause_name().is_some()
+    }
+
+    /// Returns `true` if this AST node represents a destructive mutation (`DELETE`, `DETACH DELETE`, `REMOVE`).
+    pub fn is_destructive_mutation(&self) -> bool {
+        matches!(self, Self::DeleteClause { .. } | Self::RemoveClause { .. })
+            || matches!(
+                self,
+                Self::ProcedureCall {
+                    namespace,
+                    procedure,
+                    ..
+                } if procedure_is_destructive(namespace.as_deref(), procedure)
+            )
     }
 }
 
@@ -1240,5 +1676,31 @@ impl QueryAstArena {
     #[inline(always)]
     pub fn into_nodes(self) -> Vec<AstNode> {
         self.nodes
+    }
+
+    /// Returns `true` if the arena contains any mutation AST node (`CREATE`, `MERGE`, `SET`, `DELETE`, `DETACH DELETE`, `REMOVE`).
+    pub fn contains_mutation(&self) -> bool {
+        self.first_mutation_clause().is_some()
+    }
+
+    /// Returns `true` if the arena contains any destructive mutation AST node (`DELETE`, `DETACH DELETE`, `REMOVE`).
+    pub fn contains_destructive_mutation(&self) -> bool {
+        self.first_destructive_clause().is_some()
+    }
+
+    /// Returns the canonical keyword of the first mutation clause in the arena, if any.
+    pub fn first_mutation_clause(&self) -> Option<&'static str> {
+        self.nodes.iter().find_map(AstNode::mutation_clause_name)
+    }
+
+    /// Returns the canonical keyword of the first destructive mutation clause in the arena, if any.
+    pub fn first_destructive_clause(&self) -> Option<&'static str> {
+        self.nodes.iter().find_map(|node| {
+            if node.is_destructive_mutation() {
+                node.mutation_clause_name()
+            } else {
+                None
+            }
+        })
     }
 }

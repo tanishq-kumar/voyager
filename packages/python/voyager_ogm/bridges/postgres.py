@@ -41,9 +41,24 @@ from voyager_ogm.codecs import (
     strip_json_markers,
     unwrap_json_marker,
 )
-from voyager_ogm.errors import VoyagerRuntimeError, _transaction_error, wrap_driver_error
+from voyager_ogm.errors import (
+    ReadOnlyViolation,
+    VoyagerInputValueError,
+    VoyagerRuntimeError,
+    _transaction_error,
+    wrap_driver_error,
+)
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json, parse_pg_interval_text
+
+
+def _bulk_read_only_error() -> ReadOnlyViolation:
+    """Builds the coded error for bulk writes on a read-only bridge."""
+    return ReadOnlyViolation(
+        "bulk execution is not allowed in read-only mode",
+        code="READ_ONLY_VIOLATION",
+        context={"engine": "postgres", "layer": "bridge"},
+    )
 
 
 @contextmanager
@@ -123,6 +138,58 @@ def _pg_connection_closed(conn: Any) -> bool:
         return False
 
 
+def _pg_require_read_only_caller_connection(conn: Any) -> None:
+    """Rejects a caller connection that cannot be trusted to start read-only work.
+
+    A connection in psycopg's implicit transaction (``autocommit=False``) or one
+    that another caller already opened work on would make the read-only wrapper
+    skip its ``BEGIN``. Read-only mode never toggles the caller's autocommit flag,
+    so those handles are rejected instead.
+    """
+    autocommit = getattr(conn, "autocommit", None)
+    status = _pg_transaction_status(conn)
+    if autocommit is True and status in (None, "IDLE"):
+        return
+    raise VoyagerInputValueError(
+        "read_only=True requires a caller-supplied PostgreSQL connection with "
+        "autocommit=True that is idle (no open transaction); pass a URI, or a "
+        "connection created with autocommit=True",
+        code="READ_ONLY_UNSUPPORTED",
+        context={"engine": "postgres", "layer": "bridge"},
+    )
+
+
+@contextmanager
+def _pg_read_only_setup_scope(conn: Any) -> Generator[None, None, None]:
+    """Runs bridge setup under ``BEGIN TRANSACTION READ ONLY`` when possible.
+
+    Setup reads (the AGE extension probe and the agtype OID lookup) must not leave
+    an implicit write-capable transaction behind. On an autocommit, idle
+    connection they run inside an explicit read-only transaction. A connection
+    already in a transaction is left alone; the read-only scope reuses it.
+    """
+    if getattr(conn, "autocommit", None) is not True or _pg_transaction_status(conn) not in (
+        None,
+        "IDLE",
+    ):
+        yield
+        return
+    with conn.cursor() as cur:
+        cur.execute("BEGIN TRANSACTION READ ONLY")
+    try:
+        yield
+    except BaseException:
+        try:
+            with conn.cursor() as cur:
+                cur.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    else:
+        with conn.cursor() as cur:
+            cur.execute("COMMIT")
+
+
 _STREAM_CURSOR_IDS = itertools.count(1)
 
 
@@ -136,6 +203,144 @@ def _pg_uses_server_cursor(conn: Any) -> bool:
     if getattr(conn, "autocommit", True) is False:
         return True
     return _pg_transaction_status(conn) in ("INTRANS", "ACTIVE")
+
+
+def _pg_standard_conforming_strings(conn: Any) -> bool:
+    """Returns the connection's ``standard_conforming_strings`` setting.
+
+    PostgreSQL reports the GUC in its parameter status, so this needs no query.
+    Drivers without the accessor default to the modern ``on`` setting.
+    """
+    getters: list[Any] = []
+    legacy_getter = getattr(conn, "get_parameter_status", None)
+    if callable(legacy_getter):
+        getters.append(legacy_getter)
+    info = getattr(conn, "info", None)
+    info_getter = getattr(info, "parameter_status", None)
+    if callable(info_getter):
+        getters.append(info_getter)
+    for getter in getters:
+        try:
+            value = getter("standard_conforming_strings")
+        except Exception:
+            continue
+        if value is not None:
+            return str(value).strip().lower() != "off"
+    return True
+
+
+def _pg_is_escape_string_prefix(statement: str, quote_index: int) -> bool:
+    """Returns whether the quote at ``quote_index`` opens an ``E'...'`` literal.
+
+    The ``E``/``e`` prefix only counts when it is adjacent to the quote and is not
+    the tail of a longer identifier, so ``somee'...'`` stays an ordinary string.
+    """
+    if quote_index == 0 or statement[quote_index - 1] not in "Ee":
+        return False
+    if quote_index >= 2:
+        before_prefix = statement[quote_index - 2]
+        if before_prefix.isalnum() or before_prefix in "_$":
+            return False
+    return True
+
+
+def _pg_has_multiple_statements(statement: str, standard_conforming_strings: bool = True) -> bool:
+    """Returns whether ``statement`` holds more than one top-level SQL command.
+
+    Quotes, dollar-quoted bodies and comments are skipped, so a semicolon
+    inside them does not count as a statement separator. Backslash escapes a
+    quote only inside ``E'...'`` literals, or in every single-quoted literal when
+    the connection runs with ``standard_conforming_strings`` disabled.
+    """
+    i = 0
+    n = len(statement)
+    seen_terminator = False
+    while i < n:
+        ch = statement[i]
+        if ch in ("'", '"'):
+            quote = ch
+            escapes = quote == "'" and (
+                not standard_conforming_strings or _pg_is_escape_string_prefix(statement, i)
+            )
+            i += 1
+            while i < n:
+                if escapes and statement[i] == "\\":
+                    i += 2
+                    continue
+                if statement[i] == quote:
+                    if i + 1 < n and statement[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "-" and statement.startswith("--", i):
+            end = re.search(r"[\r\n]", statement[i + 2 :])
+            if end is None:
+                return False
+            i = i + 2 + end.start() + 1
+            continue
+        if ch == "/" and statement.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < n and depth:
+                if statement.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif statement.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if ch == "$":
+            match = _DOLLAR_QUOTE_RE.match(statement, i)
+            if match is not None:
+                tag = match.group(0)
+                body_end = statement.find(tag, match.end())
+                if body_end == -1:
+                    return False
+                i = body_end + len(tag)
+                continue
+        if ch == ";":
+            seen_terminator = True
+            i += 1
+            continue
+        if seen_terminator and not ch.isspace():
+            return True
+        i += 1
+    return False
+
+
+def _execute_read_only_statement(conn: Any, cursor: Any, stmt: str, params: Any) -> None:
+    """Executes one read-only statement without allowing a multi-statement escape.
+
+    psycopg 3 uses the simple query protocol for ``execute(query)`` without
+    parameters, and that protocol runs every ``;``-separated statement (see
+    ``BaseCursor._execute_send`` in psycopg). A statement such as
+    ``COMMIT; INSERT ...`` would therefore end the read-only transaction first.
+    ``prepare=True`` sends the statement as Parse/Bind/Execute instead, where
+    PostgreSQL rejects multiple commands in a prepared statement. Connections
+    that disabled statement preparation use a one-command pipeline, whose
+    commands always go through ``PQsendQueryParams``.
+    """
+    if hasattr(conn, "pgconn"):
+        if getattr(conn, "prepare_threshold", 0) is None:
+            with conn.pipeline():
+                cursor.execute(stmt, params or None)
+        else:
+            cursor.execute(stmt, params or None, prepare=True)
+        return
+    # psycopg2 only speaks the simple protocol, so a top-level semicolon is the
+    # only way to run several statements in one call.
+    if _pg_has_multiple_statements(stmt, _pg_standard_conforming_strings(conn)):
+        raise ReadOnlyViolation(
+            "multiple statements are not allowed in read-only mode",
+            code="READ_ONLY_VIOLATION",
+            context={"engine": "postgres", "layer": "bridge"},
+        )
+    cursor.execute(stmt, params or None)
 
 
 def _description_type_oid(description: Any) -> int | None:
@@ -173,40 +378,49 @@ def _postgres_agtype_oid(conn: Any) -> int | None:
     return oid if isinstance(oid, int) else None
 
 
-def setup_postgres_age(conn: Any, force: bool = False) -> None:
+def setup_postgres_age(conn: Any, force: bool = False, *, read_only: bool = False) -> None:
     """Configures a PostgreSQL connection for Apache AGE if required or installed.
 
     Executes `LOAD 'age'; SET search_path = ag_catalog, "$user", public;`.
     If `force` is True (e.g. for `age://` schemes), the setup runs unconditionally and raises on failure.
     If `force` is False (e.g. for `postgresql://` schemes or user-supplied connections), it first verifies
     whether the 'age' extension is installed via `SELECT 1 FROM pg_extension WHERE extname = 'age'`;
-    if the extension is absent, plain PostgreSQL remains untouched.
+    if the extension is absent, plain PostgreSQL remains untouched. When `read_only`
+    is true the setup runs inside an explicit read-only transaction and leaves no
+    open transaction behind.
     """
     if conn is None or not hasattr(conn, "cursor"):
         return
     if getattr(conn, "_voyager_age_initialized", False):
         return
 
-    should_setup = force
-    if not should_setup:
-        try:
-            with conn.cursor() as cur:
-                if not hasattr(cur, "fetchone"):
-                    return
-                cur.execute("SELECT 1 FROM pg_extension WHERE extname = 'age'")
-                row = cur.fetchone()
-                if row:
-                    should_setup = True
-        except Exception:
-            return
+    def _setup() -> None:
+        should_setup = force
+        if not should_setup:
+            try:
+                with conn.cursor() as cur:
+                    if not hasattr(cur, "fetchone"):
+                        return
+                    cur.execute("SELECT 1 FROM pg_extension WHERE extname = 'age'")
+                    row = cur.fetchone()
+                    if row:
+                        should_setup = True
+            except Exception:
+                return
 
-    if should_setup:
-        with conn.cursor() as cur:
-            cur.execute("LOAD 'age'; SET search_path = ag_catalog, \"$user\", public;")
-        try:
-            conn._voyager_age_initialized = True
-        except Exception:
-            pass
+        if should_setup:
+            with conn.cursor() as cur:
+                cur.execute("LOAD 'age'; SET search_path = ag_catalog, \"$user\", public;")
+            try:
+                conn._voyager_age_initialized = True
+            except Exception:
+                pass
+
+    if read_only:
+        with _pg_read_only_setup_scope(conn):
+            _setup()
+    else:
+        _setup()
 
 
 def _format_pg_duration_text(dur: Duration) -> str:
@@ -362,12 +576,13 @@ def _escape_age_cypher_percent(statement: str) -> str:
                 i += 1
             out.append(statement[start:i].replace("%", "%%"))
         elif ch == "-" and statement.startswith("--", i):
-            end = statement.find("\n", i + 2)
-            if end == -1:
+            comment_end = re.search(r"[\r\n]", statement[i + 2 :])
+            if comment_end is None:
                 out.append(statement[i:].replace("%", "%%"))
                 break
-            out.append(statement[i : end + 1].replace("%", "%%"))
-            i = end + 1
+            end_index = i + 2 + comment_end.start()
+            out.append(statement[i : end_index + 1].replace("%", "%%"))
+            i = end_index + 1
         elif ch == "/" and statement.startswith("/*", i):
             end = statement.find("*/", i + 2)
             if end == -1:
@@ -520,6 +735,7 @@ class PostgresBridge:
         graph_name: str | None = None,
         *,
         dialect: str | None = None,
+        read_only: bool = False,
     ) -> None:
         """Initializes PostgresBridge.
 
@@ -529,24 +745,36 @@ class PostgresBridge:
             dialect: Optional default query dialect (e.g. ``"age"`` or ``"sql_pgq"``).
                 When omitted, defaults to ``"age"`` if AGE initialization succeeded on
                 ``connection`` and ``"sql_pgq"`` otherwise.
+            read_only: Begin read-only transactions and reject writes on every statement.
         """
         if graph_name is not None:
             validate_graph_name(graph_name)
         self.conn = connection
         self._conn = connection
         self.graph_name = graph_name
-        setup_postgres_age(self.conn, force=False)
+        self.read_only = bool(read_only)
+        if self.read_only:
+            _pg_require_read_only_caller_connection(self.conn)
+        setup_postgres_age(self.conn, force=False, read_only=self.read_only)
         is_age_initialized = getattr(self.conn, "_voyager_age_initialized", False) is True
         self.dialect: str = (
             dialect if dialect is not None else ("age" if is_age_initialized else "sql_pgq")
         )
-        self._agtype_oid = _postgres_agtype_oid(self.conn) if is_age_initialized else None
+        if is_age_initialized and self.read_only:
+            with _pg_read_only_setup_scope(self.conn):
+                self._agtype_oid = _postgres_agtype_oid(self.conn)
+        else:
+            self._agtype_oid = _postgres_agtype_oid(self.conn) if is_age_initialized else None
         self._cancel_lock = threading.Lock()
         self._active_cancel_events: list[threading.Event] = []
 
     def ensure_pgq_support(self) -> None:
         """Ensures the PostgreSQL server supports SQL/PGQ, probing the physical connection."""
-        supported, server_version = _probe_pgq_support_sync(self.conn)
+        if self.read_only:
+            with _pg_read_only_setup_scope(self.conn):
+                supported, server_version = _probe_pgq_support_sync(self.conn)
+        else:
+            supported, server_version = _probe_pgq_support_sync(self.conn)
         if not supported:
             ctx: dict[str, Any] = {"engine": "postgres", "backend": "bridge"}
             if server_version:
@@ -556,6 +784,40 @@ class PostgresBridge:
                 code="POSTGRES_PGQ_UNAVAILABLE",
                 context=ctx,
             )
+
+    @contextmanager
+    def _read_only_scope(self) -> Generator[None, None, None]:
+        """Runs one statement inside ``BEGIN TRANSACTION READ ONLY`` when needed.
+
+        Explicit transactions already start read-only. A caller-owned connection
+        that is already inside a transaction is left alone; the scope never mutates
+        the caller's handle or ends their transaction.
+        """
+        if not self.read_only:
+            yield
+            return
+        status = _pg_transaction_status(self.conn)
+        if status in ("INTRANS", "ACTIVE"):
+            raise VoyagerInputValueError(
+                "read_only=True cannot run inside a transaction opened on the caller's "
+                "PostgreSQL connection; commit or roll back that transaction first",
+                code="READ_ONLY_UNSUPPORTED",
+                context={"engine": "postgres", "layer": "bridge"},
+            )
+        with self.conn.cursor() as cur:
+            cur.execute("BEGIN TRANSACTION READ ONLY")
+        try:
+            yield
+        except BaseException:
+            try:
+                with self.conn.cursor() as cur:
+                    cur.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        else:
+            with self.conn.cursor() as cur:
+                cur.execute("COMMIT")
 
     @contextmanager
     def _track_cancel(self, timeout: float | None) -> Generator[threading.Event, None, None]:
@@ -660,7 +922,7 @@ class PostgresBridge:
 
         if "cypher(" in statement:
             if not getattr(self.conn, "_voyager_age_initialized", False):
-                setup_postgres_age(self.conn, force=True)
+                setup_postgres_age(self.conn, force=True, read_only=self.read_only)
             import json
 
             escaped_stmt = _escape_age_cypher_percent(statement)
@@ -736,26 +998,42 @@ class PostgresBridge:
         """Executes a formatted statement on a psycopg cursor and decodes AGE/interval columns."""
         has_adapters = _configure_pg_adapters(cursor)
         notices: list[QueryNotification] = []
-        with self._collect_notices(self.conn, notices), self._track_cancel(timeout):
-            cursor.execute(stmt, params or None)
-            summary = QuerySummary(notifications=tuple(notices)) if notices else None
-            if cursor.description:
-                cols = [str(d[0]) for d in cursor.description]
-                hints = pg_column_hints_from_description(
-                    cursor.description, agtype_oid=self._agtype_oid, streaming=False
-                )
-                rows = cursor.fetchall()
-                decoded = [
-                    self._decode_row(cursor, row, convert_timedelta=not has_adapters)
-                    for row in rows
-                ]
-                return BridgeResult(
-                    [dict(zip(cols, row, strict=False)) for row in decoded],
-                    columns=cols,
-                    column_hints=hints,
-                    summary=summary,
-                )
-        return BridgeResult([], columns=(), summary=summary)
+        try:
+            with self._collect_notices(self.conn, notices), self._track_cancel(timeout):
+                if self.read_only:
+                    _execute_read_only_statement(self.conn, cursor, stmt, params)
+                else:
+                    cursor.execute(stmt, params or None)
+                summary = QuerySummary(notifications=tuple(notices)) if notices else None
+                if cursor.description:
+                    cols = [str(d[0]) for d in cursor.description]
+                    hints = pg_column_hints_from_description(
+                        cursor.description, agtype_oid=self._agtype_oid, streaming=False
+                    )
+                    rows = cursor.fetchall()
+                    decoded = [
+                        self._decode_row(cursor, row, convert_timedelta=not has_adapters)
+                        for row in rows
+                    ]
+                    return BridgeResult(
+                        [dict(zip(cols, row, strict=False)) for row in decoded],
+                        columns=cols,
+                        column_hints=hints,
+                        summary=summary,
+                    )
+                return BridgeResult([], columns=(), summary=summary)
+        except Exception as exc:
+            if (
+                getattr(exc, "sqlstate", None) == "25006"
+                or type(exc).__name__ == "ReadOnlySqlTransaction"
+            ):
+                raise wrap_driver_error(
+                    exc,
+                    code="READ_ONLY_VIOLATION",
+                    engine=self._pg_engine_name(),
+                    backend="bridge",
+                ) from exc
+            raise
 
     def _pg_engine_name(self) -> str:
         dialect = (getattr(self, "dialect", None) or "").lower()
@@ -818,7 +1096,7 @@ class PostgresBridge:
             database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
         )
         stmt, params = self._format_pgq_statement(statement, parameters or {})
-        with self.conn.cursor() as cur:
+        with self._read_only_scope(), self.conn.cursor() as cur:
             return self._execute_cursor_arrow(cur, stmt, params, timeout=to)
 
     def execute(
@@ -836,7 +1114,7 @@ class PostgresBridge:
             database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
         )
         stmt, params = self._format_pgq_statement(statement, parameters or {})
-        with self.conn.cursor() as cur:
+        with self._read_only_scope(), self.conn.cursor() as cur:
             return self._execute_cursor(cur, stmt, params, timeout=to)
 
     def _open_cursor_stream(
@@ -927,6 +1205,10 @@ class PostgresBridge:
             database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
         )
         fetch_size = max(1, int(fetch_size))
+        if self.read_only:
+            return BufferedBridgeStream.from_records(
+                self.execute(statement, parameters, timeout=to), fetch_size
+            )
         if _pg_uses_server_cursor(self.conn):
             return self._open_cursor_stream(
                 self.conn, statement, parameters or {}, fetch_size, timeout=to
@@ -950,7 +1232,7 @@ class PostgresBridge:
             database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
         )
         stmt, params = self._format_pgq_statement(statement, parameters or {})
-        with self.conn.cursor() as cur:
+        with self._read_only_scope(), self.conn.cursor() as cur:
             return self._execute_cursor_polars(cur, stmt, params, timeout=to)
 
     def execute_bulk(
@@ -967,6 +1249,8 @@ class PostgresBridge:
         Returns:
             BulkExecutionResult metrics.
         """
+        if self.read_only:
+            raise _bulk_read_only_error()
         start_time = time.perf_counter()
         statement = ""
         total_records = 0
@@ -1059,7 +1343,7 @@ class PostgresBridgeTransaction:
         self._bridge = bridge
         self._default_timeout = default_timeout
         conn = bridge.conn
-        setup_postgres_age(conn, force=False)
+        setup_postgres_age(conn, force=False, read_only=getattr(bridge, "read_only", False))
 
         self._original_autocommit = getattr(conn, "autocommit", None)
         if self._original_autocommit is False:
@@ -1069,7 +1353,10 @@ class PostgresBridgeTransaction:
             conn.autocommit = True
 
         try:
-            self._execute_sql("BEGIN", timeout=default_timeout)
+            begin_sql = (
+                "BEGIN TRANSACTION READ ONLY" if getattr(bridge, "read_only", False) else "BEGIN"
+            )
+            self._execute_sql(begin_sql, timeout=default_timeout)
         except Exception:
             self._restore_autocommit()
             raise
@@ -1300,7 +1587,10 @@ class PostgresBridgeTransaction:
                     for b in batch_list:
                         total_records += len(b.get("batch", []))
                         stmt, params = self._bridge._format_pgq_statement(statement, b)
-                        cur.execute(stmt, params or None)
+                        if self._bridge.read_only:
+                            _execute_read_only_statement(self._bridge.conn, cur, stmt, params)
+                        else:
+                            cur.execute(stmt, params or None)
                 else:
                     statement = plan_or_statement.statement
                     for batch_item in plan_or_statement:
@@ -1309,7 +1599,10 @@ class PostgresBridgeTransaction:
                         stmt, params = self._bridge._format_pgq_statement(
                             batch_item.statement, batch_item.parameters
                         )
-                        cur.execute(stmt, params or None)
+                        if self._bridge.read_only:
+                            _execute_read_only_statement(self._bridge.conn, cur, stmt, params)
+                        else:
+                            cur.execute(stmt, params or None)
         except BaseException:
             self._mark_failed()
             raise
@@ -1418,6 +1711,7 @@ class AsyncPostgresBridge:
         graph_name: str | None = None,
         *,
         dialect: str | None = None,
+        read_only: bool = False,
     ) -> None:
         """Initializes AsyncPostgresBridge.
 
@@ -1425,12 +1719,24 @@ class AsyncPostgresBridge:
             connection: PostgreSQL connection instance.
             graph_name: Optional Apache AGE graph name to target.
             dialect: Optional default query dialect (e.g. ``"age"`` or ``"sql_pgq"``).
+            read_only: Enforce PostgreSQL read-only transactions.
         """
         if graph_name is not None:
             validate_graph_name(graph_name)
-        self.sync_bridge = PostgresBridge(connection, graph_name=graph_name, dialect=dialect)
+        self.sync_bridge = PostgresBridge(
+            connection, graph_name=graph_name, dialect=dialect, read_only=read_only
+        )
         self.conn = connection
         self._conn = connection
+
+    @property
+    def read_only(self) -> bool:
+        """Whether PostgreSQL read-only transaction enforcement is enabled."""
+        return self.sync_bridge.read_only
+
+    @read_only.setter
+    def read_only(self, value: bool) -> None:
+        self.sync_bridge.read_only = bool(value)
 
     @property
     def dialect(self) -> str:

@@ -43,6 +43,8 @@ pub struct RedisConnection {
     in_transaction: bool,
     is_valid: bool,
     query_timeout: Option<std::time::Duration>,
+    /// Route queries via `GRAPH.RO_QUERY` and reject `GRAPH.CONSTRAINT` mutations.
+    read_only: bool,
 }
 
 impl RedisConnection {
@@ -122,6 +124,7 @@ impl RedisConnection {
             in_transaction: false,
             is_valid: true,
             query_timeout,
+            read_only: false,
         };
 
         // Perform protocol handshake & authentication
@@ -281,8 +284,40 @@ impl RedisConnection {
         self.query_timeout = timeout;
     }
 
+    /// Returns `true` when this connection enforces wire-level read-only (`GRAPH.RO_QUERY`).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Enables or disables wire-level read-only (`GRAPH.RO_QUERY`) enforcement.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    fn check_read_only_command(&self, args: &[&str]) -> Result<()> {
+        if !self.read_only {
+            return Ok(());
+        }
+        let command = args
+            .first()
+            .map(|command| command.to_ascii_uppercase())
+            .unwrap_or_default();
+        let allowed = matches!(
+            command.as_str(),
+            "GRAPH.RO_QUERY" | "PING" | "INFO" | "GRAPH.LIST" | "COMMAND" | "CLIENT"
+        );
+        if allowed {
+            Ok(())
+        } else {
+            Err(NetError::ReadOnlyViolation(format!(
+                "Redis command {command} is not allowed in read-only mode"
+            )))
+        }
+    }
+
     /// Executes an arbitrary raw Redis / Valkey command and returns the raw [`RespValue`].
     pub async fn execute_raw(&mut self, args: &[&str]) -> Result<RespValue> {
+        self.check_read_only_command(args)?;
         if !self.is_valid {
             return Err(NetError::Closed(
                 "Redis connection is closed or broken".to_string(),
@@ -312,6 +347,7 @@ impl RedisConnection {
         client_timeout: Option<Duration>,
         cancel: Option<&CancelHandle>,
     ) -> Result<RespValue> {
+        self.check_read_only_command(args)?;
         if cancel.is_some_and(CancelHandle::is_cancelled) {
             return Err(NetError::Cancelled(
                 "FalkorDB command cancelled before dispatch".to_string(),
@@ -397,6 +433,11 @@ impl RedisConnection {
         params: &HashMap<String, ParamValue>,
         timeout: Option<Duration>,
     ) -> Result<FalkorQueryResult> {
+        if self.read_only {
+            return Err(NetError::ReadOnlyViolation(
+                "GRAPH.QUERY is not allowed on a read-only FalkorDB connection".to_string(),
+            ));
+        }
         let formatted = format_cypher_with_params(query, params)?;
         let resp = if let Some(ms) = timeout.and_then(ExecuteOptions::duration_to_ms_ceil) {
             let ms_str = ms.to_string();
@@ -452,6 +493,11 @@ impl RedisConnection {
         timeout: Option<Duration>,
         cancel: Option<&CancelHandle>,
     ) -> Result<FalkorCompactResult> {
+        if command != "GRAPH.RO_QUERY" && self.read_only {
+            return Err(NetError::ReadOnlyViolation(format!(
+                "{command} is not allowed on a read-only FalkorDB connection"
+            )));
+        }
         let formatted = format_cypher_with_params(query, params)?;
         let resp = if let Some(ms) = timeout.and_then(ExecuteOptions::duration_to_ms_ceil) {
             let ms_str = ms.to_string();
@@ -997,7 +1043,17 @@ impl RedisConnection {
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
         let warnings = self.validate_execute_options(options)?;
+        let effective_ro = self.read_only || options.read_only == Some(true);
         if let Some(cmd) = parse_falkordb_constraint_command(query)? {
+            if effective_ro {
+                let action_str = match cmd.action {
+                    ConstraintAction::Create => "CREATE",
+                    ConstraintAction::Drop => "DROP",
+                };
+                return Err(NetError::ReadOnlyViolation(format!(
+                    "FalkorDB GRAPH.CONSTRAINT {action_str} is not allowed in read-only mode"
+                )));
+            }
             return self
                 .execute_falkordb_constraint(cmd, options, warnings)
                 .await;
@@ -1010,10 +1066,20 @@ impl RedisConnection {
         let effective_timeout = options.timeout.or(self.query_timeout);
         let cancel = options.cancel.as_ref();
 
-        match self
-            .graph_query_compact_with_options(&graph, query, params, effective_timeout, cancel)
+        let compact_attempt = if effective_ro {
+            self.graph_ro_query_compact_with_options(
+                &graph,
+                query,
+                params,
+                effective_timeout,
+                cancel,
+            )
             .await
-        {
+        } else {
+            self.graph_query_compact_with_options(&graph, query, params, effective_timeout, cancel)
+                .await
+        };
+        match compact_attempt {
             Ok(compact_res) => {
                 // Hold the cached schema by `Arc` so a query never deep-clones
                 // the label/relationship/property lists.
@@ -1293,6 +1359,7 @@ mod tests {
             server_info,
             query_timeout: None,
             graph_schemas: HashMap::new(),
+            read_only: false,
         };
         let info = AsyncConnection::server_info(&conn);
         assert_eq!(info.product.as_deref(), Some("FalkorDB"));
@@ -1335,6 +1402,7 @@ mod tests {
             server_info: HashMap::new(),
             query_timeout: None,
             graph_schemas: HashMap::new(),
+            read_only: false,
         };
 
         let cancel = CancelHandle::new();

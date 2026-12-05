@@ -273,6 +273,7 @@ class ResultStream:
         on_release: Callable[[], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
         on_cancel: Callable[[], None] | None = None,
+        on_finish: Callable[[int], None] | None = None,
     ) -> None:
         """Wraps an already-opened native or bridge stream source.
 
@@ -284,6 +285,8 @@ class ResultStream:
             on_release: Called once when the stream is exhausted, closed, or dropped.
             on_error: Called when a mid-stream pull raises, never for close/exhaustion.
             on_cancel: Optional callback invoked when :meth:`cancel` triggers.
+            on_finish: Called once with the yielded row count when the stream is
+                exhausted, closed, or dropped.
         """
         self._source = source
         self._statement = statement
@@ -292,6 +295,9 @@ class ResultStream:
         self._release = _StreamRelease(on_release)
         self._on_error = on_error
         self._on_cancel = on_cancel
+        self._on_finish = on_finish
+        self._rows_yielded = 0
+        self._finish_called = False
         self._cancelled = False
         self._closed = False
         self._closed_by_session = False
@@ -436,6 +442,16 @@ class ResultStream:
         self._notifications_logged = True
         _log_query_notifications(self.summary)
 
+    def _finish(self) -> None:
+        """Runs the finish callback once with the number of yielded rows."""
+        if self._finish_called:
+            return
+        self._finish_called = True
+        callback = self._on_finish
+        self._on_finish = None
+        if callback is not None:
+            callback(self._rows_yielded)
+
     def _next_dicts_batch(self) -> list[dict[str, Any]] | None:
         """Fast path pulling one native dict batch directly without an ArrowStream wrapper."""
         self._ensure_not_closed_by_session()
@@ -457,8 +473,10 @@ class ResultStream:
         if batch is None:
             self._closed = True
             self._log_summary_notifications()
+            self._finish()
             self._release.release()
             return None
+        self._rows_yielded += len(batch)
         return batch
 
     def _next_chunk(self) -> Any:
@@ -488,8 +506,11 @@ class ResultStream:
         if chunk is None:
             self._closed = True
             self._log_summary_notifications()
+            self._finish()
             self._release.release()
             return None
+        rows = getattr(chunk, "num_rows", 0)
+        self._rows_yielded += int(rows() if callable(rows) else rows)
         return chunk
 
     def iter_rows(self) -> Iterator[dict[str, Any]]:
@@ -644,6 +665,7 @@ class ResultStream:
                         close()
                 self._log_summary_notifications()
         finally:
+            self._finish()
             self._release.release()
 
     def __del__(self) -> None:
@@ -676,6 +698,7 @@ class ResultStream:
                 except Exception:
                     pass
         self._source = None
+        self._finish()
         self._release.release()
 
 
@@ -708,6 +731,7 @@ class AsyncResultStream:
         on_release: Callable[[], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
         on_cancel: Callable[[], None] | None = None,
+        on_finish: Callable[[int], Any] | None = None,
     ) -> None:
         """Creates a lazy async stream that opens on first use.
 
@@ -720,6 +744,8 @@ class AsyncResultStream:
             on_release: Called once when the stream is exhausted, closed, or dropped.
             on_error: Called when a mid-stream pull raises, never for close/exhaustion.
             on_cancel: Optional callback invoked when :meth:`cancel` triggers.
+            on_finish: Called once with the yielded row count when the stream is
+                exhausted, closed, or dropped; may return an awaitable.
         """
         self._opener = opener
         self._statement = statement
@@ -729,6 +755,9 @@ class AsyncResultStream:
         self._release = _StreamRelease(on_release)
         self._on_error = on_error
         self._on_cancel = on_cancel
+        self._on_finish = on_finish
+        self._rows_yielded = 0
+        self._finish_called = False
         self._cancelled = False
         self._source: Any = None
         self._opened = False
@@ -903,6 +932,18 @@ class AsyncResultStream:
         self._notifications_logged = True
         _log_query_notifications(self.summary)
 
+    async def _finish(self) -> None:
+        """Runs the finish callback once with the number of yielded rows."""
+        if self._finish_called:
+            return
+        self._finish_called = True
+        callback = self._on_finish
+        self._on_finish = None
+        if callback is not None:
+            result = callback(self._rows_yielded)
+            if inspect.isawaitable(result):
+                await result
+
     async def _next_dicts_batch(self) -> list[dict[str, Any]] | None:
         """Fast path pulling one native dict batch directly without an ArrowStream wrapper."""
         self._ensure_not_closed_by_session()
@@ -924,8 +965,10 @@ class AsyncResultStream:
         if batch is None:
             self._closed = True
             self._log_summary_notifications()
+            await self._finish()
             self._release.release()
             return None
+        self._rows_yielded += len(batch)
         return batch
 
     async def _next_chunk(self) -> Any:
@@ -958,8 +1001,11 @@ class AsyncResultStream:
         if chunk is None:
             self._closed = True
             self._log_summary_notifications()
+            await self._finish()
             self._release.release()
             return None
+        rows = getattr(chunk, "num_rows", 0)
+        self._rows_yielded += int(rows() if callable(rows) else rows)
         return chunk
 
     async def iter_rows(self) -> AsyncIterator[dict[str, Any]]:
@@ -1067,6 +1113,7 @@ class AsyncResultStream:
                 self._log_summary_notifications()
         finally:
             if self._opened:
+                await self._finish()
                 self._release.release()
 
     async def aclose(self) -> None:

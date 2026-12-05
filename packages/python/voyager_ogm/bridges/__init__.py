@@ -137,6 +137,7 @@ def create_bridge(
     *,
     auth: tuple[str, str] | Any | None = None,
     graph_name: str | None = None,
+    read_only: bool = False,
 ) -> DatabaseBridge: ...
 
 
@@ -159,6 +160,7 @@ def create_bridge(
     *,
     auth: tuple[str, str] | Any | None = None,
     graph_name: str | None = None,
+    read_only: bool = False,
 ) -> DatabaseBridge | AsyncDatabaseBridge: ...
 
 
@@ -169,6 +171,7 @@ def create_bridge(
     *,
     auth: tuple[str, str] | Any | None = None,
     graph_name: str | None = None,
+    read_only: bool = False,
 ) -> DatabaseBridge | AsyncDatabaseBridge:
     """Creates or adapts a database bridge from a user-supplied driver, connection, or URI.
 
@@ -188,6 +191,8 @@ def create_bridge(
             server's named graphs; without it, the graph comes from the URI path
             (``redis://host:6379/<graph>``) or ``?graph=``, and otherwise defaults to
             ``voyager_graph``, the native FalkorDB client's default.
+        read_only: Enforce read-only access on the created bridge (Bolt READ access mode,
+            PostgreSQL read-only transactions, or FalkorDB ``GRAPH.RO_QUERY``).
 
     Returns:
         Configured database bridge adapter.
@@ -236,6 +241,16 @@ def create_bridge(
     ):
         if graph_name is not None and hasattr(driver_or_connection, "graph_name"):
             driver_or_connection.graph_name = graph_name
+        if (
+            read_only
+            and not isinstance(driver_or_connection, AsyncMockBridge)
+            and not bool(getattr(driver_or_connection, "read_only", False))
+        ):
+            raise VoyagerInputValueError(
+                "read_only=True cannot be enforced on a caller-supplied bridge that is not read-only; "
+                "pass a URI or a bridge constructed with read_only=True",
+                code="READ_ONLY_UNSUPPORTED",
+            )
         return driver_or_connection
     if (
         not is_async
@@ -244,13 +259,40 @@ def create_bridge(
     ):
         if graph_name is not None and hasattr(driver_or_connection, "graph_name"):
             driver_or_connection.graph_name = graph_name
+        if (
+            read_only
+            and not isinstance(driver_or_connection, MockBridge)
+            and not bool(getattr(driver_or_connection, "read_only", False))
+        ):
+            raise VoyagerInputValueError(
+                "read_only=True cannot be enforced on a caller-supplied bridge that is not read-only; "
+                "pass a URI or a bridge constructed with read_only=True",
+                code="READ_ONLY_UNSUPPORTED",
+            )
         return driver_or_connection
 
     for matcher, bridge_cls, reg_is_async in _BRIDGE_REGISTRY:
         if reg_is_async == is_async and matcher(driver_or_connection):
-            bridge_inst = bridge_cls(driver_or_connection)
+            if read_only and bridge_cls in (DuckDbBridge, AsyncDuckDbBridge):
+                # A caller-supplied DuckDB connection is already open in writable
+                # mode and cannot be flipped without mutating the caller's handle.
+                raise VoyagerInputValueError(
+                    "read_only=True cannot be enforced on a caller-supplied DuckDB connection; "
+                    "pass a duckdb:// file URI so Voyager can open it read-only",
+                    code="READ_ONLY_UNSUPPORTED",
+                )
+            kwargs: dict[str, Any] = {}
+            if read_only and "read_only" in inspect.signature(bridge_cls).parameters:
+                kwargs["read_only"] = True
+            bridge_inst = bridge_cls(driver_or_connection, **kwargs)
             if graph_name is not None and hasattr(bridge_inst, "graph_name"):
                 bridge_inst.graph_name = graph_name
+            if read_only and not bool(getattr(bridge_inst, "read_only", False)):
+                raise VoyagerInputValueError(
+                    "read_only=True cannot be enforced on this caller-supplied connection; "
+                    "pass a URI or a read-only handle",
+                    code="READ_ONLY_UNSUPPORTED",
+                )
             return bridge_inst
 
     if is_async:
@@ -258,6 +300,12 @@ def create_bridge(
             if not reg_is_async and matcher(driver_or_connection):
                 sync_inst = bridge_cls(driver_or_connection)
                 if isinstance(sync_inst, DuckDbBridge):
+                    if read_only:
+                        raise VoyagerInputValueError(
+                            "read_only=True cannot be enforced on a caller-supplied DuckDB connection; "
+                            "pass a duckdb:// file URI so Voyager can open it read-only",
+                            code="READ_ONLY_UNSUPPORTED",
+                        )
                     return AsyncDuckDbBridge(
                         driver_or_connection,
                         graph_name=graph_name if graph_name is not None else sync_inst.graph_name,
@@ -266,14 +314,22 @@ def create_bridge(
                     return AsyncFalkorDBBridge(
                         driver_or_connection,
                         graph_name=graph_name if graph_name is not None else sync_inst.graph_name,
+                        read_only=read_only,
                     )
                 elif isinstance(sync_inst, RelateBridge):
+                    if read_only:
+                        raise VoyagerInputValueError(
+                            "read_only=True cannot be enforced on a caller-supplied Relate "
+                            "connection; pass a URI for an engine with a read-only mode",
+                            code="READ_ONLY_UNSUPPORTED",
+                        )
                     return AsyncRelateBridge(driver_or_connection)
                 elif isinstance(sync_inst, PostgresBridge):
                     return AsyncPostgresBridge(
                         driver_or_connection,
                         graph_name=graph_name if graph_name is not None else sync_inst.graph_name,
                         dialect=sync_inst.dialect,
+                        read_only=read_only,
                     )
 
     # If a database connection URI string was provided, attempt to auto-instantiate the official driver
@@ -373,10 +429,10 @@ def create_bridge(
 
             if is_async and hasattr(neo4j, "AsyncGraphDatabase"):
                 async_drv = neo4j.AsyncGraphDatabase.driver(bolt_clean_uri, **bolt_kwargs)
-                return AsyncNeo4jBoltBridge(async_drv, engine=bolt_engine)
+                return AsyncNeo4jBoltBridge(async_drv, engine=bolt_engine, read_only=read_only)
             elif hasattr(neo4j, "GraphDatabase"):
                 sync_drv = neo4j.GraphDatabase.driver(bolt_clean_uri, **bolt_kwargs)
-                return Neo4jBoltBridge(sync_drv, engine=bolt_engine)
+                return Neo4jBoltBridge(sync_drv, engine=bolt_engine, read_only=read_only)
             else:
                 if fallback == "mock":
                     return AsyncMockBridge() if is_async else MockBridge()
@@ -406,11 +462,19 @@ def create_bridge(
                 validate_graph_name(resolved_graph)
 
             path = f"{parsed_duck.netloc}{parsed_duck.path}" or ":memory:"
-            duck_conn = duckdb.connect(path)
+            if read_only and path in (":memory:", ""):
+                raise VoyagerInputValueError(
+                    "In-memory DuckDB cannot be opened read-only; use a file-backed duckdb:// URI",
+                    code="READ_ONLY_UNSUPPORTED",
+                )
+            duck_conn = duckdb.connect(path, read_only=True) if read_only else duckdb.connect(path)
             duck_bridge = DuckDbBridge(duck_conn, graph_name=resolved_graph)
-            return (
-                AsyncDuckDbBridge(duck_conn, graph_name=resolved_graph) if is_async else duck_bridge
-            )
+            duck_bridge.read_only = bool(read_only)
+            if is_async:
+                async_bridge = AsyncDuckDbBridge(duck_conn, graph_name=resolved_graph)
+                async_bridge.read_only = bool(read_only)
+                return async_bridge
+            return duck_bridge
         elif scheme in (
             "postgresql",
             "postgres",
@@ -468,6 +532,12 @@ def create_bridge(
             )
 
             pg_kwargs: dict[str, Any] = {"autocommit": True}
+            if read_only:
+                existing_opts = qs.get("options", [""])[0].strip()
+                ro_opt = "-c default_transaction_read_only=on"
+                pg_kwargs["options"] = (
+                    f"{existing_opts} {ro_opt}".strip() if existing_opts else ro_opt
+                )
             if is_ssl_scheme:
                 pg_kwargs["sslmode"] = "require"
 
@@ -481,10 +551,14 @@ def create_bridge(
 
             pg_dialect = "age" if is_age_scheme else "sql_pgq"
             pg_conn = psycopg.connect(clean_pg_uri, **pg_kwargs)
-            setup_postgres_age(pg_conn, force=is_age_scheme)
-            pg_bridge = PostgresBridge(pg_conn, graph_name=resolved_graph, dialect=pg_dialect)
+            setup_postgres_age(pg_conn, force=is_age_scheme, read_only=read_only)
+            pg_bridge = PostgresBridge(
+                pg_conn, graph_name=resolved_graph, dialect=pg_dialect, read_only=read_only
+            )
             return (
-                AsyncPostgresBridge(pg_conn, graph_name=resolved_graph, dialect=pg_dialect)
+                AsyncPostgresBridge(
+                    pg_conn, graph_name=resolved_graph, dialect=pg_dialect, read_only=read_only
+                )
                 if is_async
                 else pg_bridge
             )
@@ -556,11 +630,21 @@ def create_bridge(
             if resolved_graph is not None:
                 validate_graph_name(resolved_graph)
             parsed = FalkorDB.from_url(clean_url, **falkor_kwargs)
-            f_bridge = FalkorDBBridge(parsed, graph_name=resolved_graph)
-            return AsyncFalkorDBBridge(parsed, graph_name=resolved_graph) if is_async else f_bridge
+            f_bridge = FalkorDBBridge(parsed, graph_name=resolved_graph, read_only=read_only)
+            return (
+                AsyncFalkorDBBridge(parsed, graph_name=resolved_graph, read_only=read_only)
+                if is_async
+                else f_bridge
+            )
         elif scheme in ("relate", "relatedb"):
             if auth is not None:
                 raise TypeError("Relate does not accept auth credentials")
+            if read_only:
+                raise VoyagerInputValueError(
+                    "read_only=True cannot be enforced on a relate:// connection; "
+                    "drop read_only or use an engine with a read-only mode",
+                    code="READ_ONLY_UNSUPPORTED",
+                )
             try:
                 import relate
             except ImportError as e:

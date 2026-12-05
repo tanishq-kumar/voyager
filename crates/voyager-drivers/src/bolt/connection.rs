@@ -69,6 +69,7 @@ pub struct BoltStreamCursor {
     pub(crate) wire_clean: bool,
     pub(crate) cancelled_mid_read: bool,
     pub(crate) query_timeout: Option<Duration>,
+    pub(crate) read_only_tx: bool,
 }
 
 impl BoltStreamCursor {
@@ -155,7 +156,9 @@ fn bolt_failure_is_timeout(code: &str, msg: &str) -> bool {
 }
 
 fn bolt_failure_to_error(code: &str, msg: &str) -> NetError {
-    if bolt_failure_is_timeout(code, msg) {
+    if crate::circuit::is_read_only_rejection(Some(code), msg) {
+        NetError::ReadOnlyViolation(format!("{code}: {msg}"))
+    } else if bolt_failure_is_timeout(code, msg) {
         NetError::Timeout(format!("{code}: {msg}"))
     } else {
         NetError::ProtocolError(format!("{code}: {msg}"))
@@ -245,6 +248,8 @@ pub struct BoltConnection<S: AsyncRead + AsyncWrite + Unpin + Send + Sync = NetS
     pub last_metadata: Option<HashMap<String, BoltValue>>,
     /// Client-side execution timeout for individual queries.
     pub query_timeout: Option<Duration>,
+    /// Enforce wire-level read-only access mode (`mode: "r"`) on `RUN` and `BEGIN`.
+    read_only: bool,
 }
 
 impl BoltConnection<NetStream> {
@@ -382,6 +387,7 @@ impl BoltConnection<NetStream> {
             last_bookmark: None,
             last_metadata: None,
             query_timeout: config.query_timeout,
+            read_only: config.read_only,
         };
 
         let is_v51_or_higher = version.major > 5 || (version.major == 5 && version.minor >= 1);
@@ -532,7 +538,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             last_bookmark: None,
             last_metadata: None,
             query_timeout: None,
+            read_only: false,
         }
+    }
+
+    /// Returns `true` when this connection enforces wire-level read-only mode.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Enables or disables wire-level read-only mode (`mode: "r"`).
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
     }
 
     /// Returns the negotiated Bolt protocol version.
@@ -1165,11 +1182,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         };
         let resolved_tx_db = db.map(str::to_string);
         let tx_timeout_ms = effective_timeout.and_then(ExecuteOptions::duration_to_ms_ceil);
+        let effective_ro = self.read_only || options.read_only == Some(true);
         let extra = BoltRunExtra {
             db,
             tx_timeout_ms,
             tx_metadata: options.tx_metadata.as_ref(),
             bookmarks: options.bookmarks.as_deref(),
+            mode: effective_ro.then_some("r"),
         };
 
         clear_reusable_buf(&mut self.write_buf, 256);
@@ -1265,6 +1284,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             let bm_vals: Vec<BoltValue> = bms.into_iter().map(BoltValue::String).collect();
             extra.insert("bookmarks".to_string(), BoltValue::List(bm_vals));
         }
+        if self.read_only {
+            extra.insert("mode".to_string(), BoltValue::String("r".to_string()));
+        }
         self.is_valid = false;
         self.send_request(&BoltRequest::Begin { extra }).await?;
         self.consume_pending_reset().await?;
@@ -1286,7 +1308,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("Begin transaction failed");
                 self.send_deferred_reset().await?;
-                Err(NetError::ProtocolError(format!("{}: {}", code, msg)))
+                Err(bolt_failure_to_error(code, msg))
             }
             other => Err(NetError::ProtocolError(format!(
                 "Unexpected BEGIN response: {:?}",
@@ -1399,6 +1421,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         mode: Option<ResultMode>,
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
+        let effective_ro = crate::engine::resolve_read_only_mode(
+            self.read_only,
+            self.in_transaction,
+            options.read_only,
+        )?;
+        // Memgraph only enforces Bolt `mode: "r"` on explicit `BEGIN` transactions,
+        // silently allowing writes on auto-commit `RUN` frames even with `mode: "r"`.
+        if effective_ro && !self.in_transaction && self.is_memgraph() {
+            let mut tx_warnings = self.begin_tx_with_execute_options(options).await?;
+            let exec_res = self
+                .execute_run_pull_with_options(query, params, mode, options)
+                .await;
+            return match exec_res {
+                Ok(mut res) => {
+                    if !tx_warnings.is_empty() {
+                        let mut combined = std::mem::take(&mut tx_warnings);
+                        combined.append(&mut res.warnings);
+                        res.warnings = combined;
+                    }
+                    self.commit_tx().await?;
+                    Ok(res)
+                }
+                Err(err) => {
+                    if self.in_transaction {
+                        let _ = self.rollback_tx().await;
+                    }
+                    Err(err)
+                }
+            };
+        }
+        self.execute_run_pull_with_options(query, params, mode, options)
+            .await
+    }
+
+    async fn execute_run_pull_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        mode: Option<ResultMode>,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
         let warnings = self.validate_execute_options(options, false)?;
         if !self.is_valid {
             return Err(NetError::Closed(
@@ -1435,11 +1498,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         } else {
             None
         };
+        let effective_ro =
+            !self.in_transaction && (self.read_only || options.read_only == Some(true));
         let extra = BoltRunExtra {
             db,
             tx_timeout_ms,
             tx_metadata,
             bookmarks,
+            mode: effective_ro.then_some("r"),
         };
 
         // 1. Pipeline RUN + PULL in reused buffers (zero intermediate HashMap/BoltValue/String allocs)
@@ -1771,6 +1837,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
 
         let effective_timeout = options.timeout.or(self.query_timeout);
         let cancel = options.cancel.as_ref();
+        let effective_ro = crate::engine::resolve_read_only_mode(
+            self.read_only,
+            self.in_transaction,
+            options.read_only,
+        )?;
+        // Memgraph only enforces Bolt `mode: "r"` on explicit `BEGIN` transactions, so
+        // wrap an auto-commit read-only stream in a read-only transaction that is
+        // committed or rolled back when the stream closes.
+        let wrapped_read_only_tx = effective_ro && !self.in_transaction && self.is_memgraph();
+        if wrapped_read_only_tx {
+            self.begin_tx_with_execute_options(options).await?;
+        }
 
         let temporal_major = if self.uses_utc_datetimes() {
             5
@@ -1797,11 +1875,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         } else {
             None
         };
+        let run_read_only = !self.in_transaction && effective_ro;
         let extra = BoltRunExtra {
             db,
             tx_timeout_ms,
             tx_metadata,
             bookmarks,
+            mode: run_read_only.then_some("r"),
         };
 
         clear_reusable_buf(&mut self.write_buf, 1024);
@@ -1823,8 +1903,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             self.open_stream_encoded_io(fetch_size, options.timeout, &mut wire_state)
         );
         match outcome {
-            Ok(res) => res.map(|cursor| (cursor, warnings)),
-            Err(reason) => Err(self.recover_after_cancel(wire_state, reason).await),
+            Ok(Ok(mut cursor)) => {
+                if wrapped_read_only_tx && let StreamCursor::Bolt(bolt_cursor) = &mut cursor {
+                    bolt_cursor.read_only_tx = true;
+                }
+                Ok((cursor, warnings))
+            }
+            Ok(Err(err)) => {
+                if wrapped_read_only_tx && self.in_transaction {
+                    let _ = self.rollback_tx().await;
+                }
+                Err(err)
+            }
+            Err(reason) => {
+                let err = self.recover_after_cancel(wire_state, reason).await;
+                if wrapped_read_only_tx && self.in_transaction {
+                    let _ = self.rollback_tx().await;
+                }
+                Err(err)
+            }
         }
     }
 
@@ -1919,6 +2016,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             wire_clean: false,
             cancelled_mid_read: false,
             query_timeout: stream_timeout,
+            read_only_tx: false,
         }))
     }
 
@@ -2063,6 +2161,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             if !cursor.has_more {
                 if self.frame_buf.capacity() > MAX_RETAINED_WRITE_BUF_CAPACITY {
                     self.frame_buf = Vec::new();
+                }
+                if cursor.read_only_tx {
+                    cursor.read_only_tx = false;
+                    self.commit_tx().await?;
                 }
                 return Ok(None);
             }
@@ -2295,6 +2397,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         cursor.wire_clean = true;
         cursor.cancelled_mid_read = false;
         self.is_valid = true;
+        if cursor.read_only_tx {
+            cursor.read_only_tx = false;
+            self.commit_tx().await?;
+        }
         if self.frame_buf.capacity() > MAX_RETAINED_WRITE_BUF_CAPACITY {
             self.frame_buf = Vec::new();
         }
@@ -2318,6 +2424,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match res {
             Ok(()) => Ok(()),
             Err(err) => {
+                if cursor.read_only_tx && self.in_transaction {
+                    cursor.read_only_tx = false;
+                    let _ = self.rollback_tx().await;
+                }
                 if !cursor.failed {
                     self.is_valid = false;
                     cursor.mark_failed_broken();
@@ -2670,5 +2780,41 @@ mod tests {
             conn.validate_execute_options(&other_db, false),
             Err(NetError::UnsupportedOption(_))
         ));
+    }
+
+    #[test]
+    fn bolt_run_extra_encodes_read_mode_and_maps_read_only_failures() {
+        let mut buf = BytesMut::new();
+        let params = HashMap::new();
+        let extra = BoltRunExtra {
+            mode: Some("r"),
+            ..Default::default()
+        };
+        encode_run_message("RETURN 1", &params, 5, extra, &mut buf).unwrap();
+        let decoded = crate::bolt::packstream::PackStream::decode(&mut buf.freeze()).unwrap();
+        match decoded {
+            BoltValue::Structure { tag: 0x10, fields } => {
+                assert_eq!(fields.len(), 3);
+                match &fields[2] {
+                    BoltValue::Map(extra) => {
+                        assert_eq!(extra.get("mode"), Some(&BoltValue::String("r".to_string())));
+                    }
+                    other => panic!("Expected RUN extra map, got {other:?}"),
+                }
+            }
+            other => panic!("Expected Bolt RUN structure, got {other:?}"),
+        }
+
+        let err_neo4j = bolt_failure_to_error(
+            "Neo.ClientError.Statement.AccessMode",
+            "Writing in read access mode not allowed",
+        );
+        assert!(matches!(err_neo4j, NetError::ReadOnlyViolation(_)));
+
+        let err_memgraph = bolt_failure_to_error(
+            "Memgraph.ClientError.MemgraphError.MemgraphError",
+            "Accessor type READ and query type WRITE are misaligned!",
+        );
+        assert!(matches!(err_memgraph, NetError::ReadOnlyViolation(_)));
     }
 }

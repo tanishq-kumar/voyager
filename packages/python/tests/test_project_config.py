@@ -12,8 +12,9 @@ from voyager_ogm import (
     MigrationRunner,
     Migrator,
     MockBridge,
+    Query,
+    ReadOnlyViolation,
     Session,
-    VoyagerDriverWarning,
     VoyagerError,
     load_project_config,
 )
@@ -183,18 +184,19 @@ def test_migrator_from_project_and_session_from_profile_opt_in_only(
     assert mock_session.dialect == "cypher"
 
     # Opt-in Session.from_profile and AsyncSession.from_profile apply profile + env_file.
-    with pytest.warns(VoyagerDriverWarning, match="PROFILE_GUARDRAIL_NOT_ENFORCED"):
-        prof_session = Session.from_profile("local", path=tmp_path, env_file=env_file)
+    prof_session = Session.from_profile("local", path=tmp_path, env_file=env_file)
     assert prof_session.dialect == "falkordb"
     assert prof_session.optimize_enabled is False
     assert prof_session.graph_name == "zz_cfg492_graph"
     assert prof_session._default_database == "custom_db"
+    assert prof_session.protected is True
+    assert prof_session.allow_destructive is False
     prof_session.close()
 
-    with pytest.warns(VoyagerDriverWarning, match="PROFILE_GUARDRAIL_NOT_ENFORCED"):
-        async_prof_session = AsyncSession.from_profile("local", path=tmp_path, env_file=env_file)
+    async_prof_session = AsyncSession.from_profile("local", path=tmp_path, env_file=env_file)
     assert async_prof_session.dialect == "falkordb"
     assert async_prof_session.graph_name == "zz_cfg492_graph"
+    assert async_prof_session.protected is True
 
     # Opt-in Migrator.from_project wires directory, custom sum_file, and profile guardrails.
     runner = Migrator.from_project(
@@ -212,11 +214,9 @@ def test_migrator_from_project_and_session_from_profile_opt_in_only(
     assert runner._allow_destructive is False
 
 
-def test_from_project_with_source_skips_missing_credentials_and_session_warns_read_only(
+def test_from_project_with_source_skips_missing_credentials_and_session_enforces_read_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import warnings
-
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -240,17 +240,16 @@ def test_from_project_with_source_skips_missing_credentials_and_session_warns_re
     )
     assert runner._read_only is True
 
-    # Finding #20: Session.from_profile warns when read_only/protected is set.
+    # The profile `read_only` flag is enforced by the session (no warning-only fallback).
     env_file = tmp_path / "ok.env"
     env_file.write_text("UNSET_SECRET_VAR=secret\n", encoding="utf-8")
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        sess = Session.from_profile("ro", path=tmp_path, env_file=env_file)
+    sess = Session.from_profile("ro", path=tmp_path, env_file=env_file)
+    try:
+        assert sess.read_only is True
+        with pytest.raises(ReadOnlyViolation):
+            sess.execute(Query.create().node(labels=["Person"], variable="p"))
+    finally:
         sess.close()
-    assert any(
-        "PROFILE_GUARDRAIL_NOT_ENFORCED" in str(w.message) and "#127" in str(w.message)
-        for w in caught
-    )
 
 
 def test_load_project_config_preserves_uri_with_at_in_query_or_path_and_no_userinfo(
