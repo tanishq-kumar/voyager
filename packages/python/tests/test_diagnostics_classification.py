@@ -609,10 +609,54 @@ class TestDriverErrorContextWrapping:
                 "INVALID_SPEC",
             ),
             (
+                lambda: __import__("neo4j.exceptions", fromlist=["ClientError"]).ClientError(
+                    "Neo.ClientError.Schema.ConstraintValidationFailed: Node(1) already exists with label `Person` and property `email` = 'ada@example.com'"
+                ),
+                "UNIQUE_VIOLATION",
+            ),
+            (
                 lambda: __import__("psycopg.errors", fromlist=["UndefinedTable"]).UndefinedTable(
                     'relation "person" does not exist'
                 ),
                 "UNKNOWN_NODE_LABEL",
+            ),
+            (
+                lambda: __import__("psycopg.errors", fromlist=["UndefinedColumn"]).UndefinedColumn(
+                    'column "email" does not exist'
+                ),
+                "UNKNOWN_PROPERTY",
+            ),
+            (
+                lambda: __import__(
+                    "psycopg.errors", fromlist=["UndefinedFunction"]
+                ).UndefinedFunction("function to_upper(integer) does not exist"),
+                "UNKNOWN_FUNCTION",
+            ),
+            (
+                lambda: __import__("psycopg.errors", fromlist=["UniqueViolation"]).UniqueViolation(
+                    'duplicate key value violates unique constraint "uq_email"'
+                ),
+                "UNIQUE_VIOLATION",
+            ),
+            (
+                lambda: __import__(
+                    "psycopg.errors", fromlist=["NotNullViolation"]
+                ).NotNullViolation('null value in column "name" violates not-null constraint'),
+                "NOT_NULL_VIOLATION",
+            ),
+            (
+                lambda: __import__(
+                    "psycopg.errors", fromlist=["ForeignKeyViolation"]
+                ).ForeignKeyViolation("insert or update violates foreign key constraint"),
+                "INCOMPATIBLE_ENDPOINTS",
+            ),
+            (
+                lambda: __import__(
+                    "psycopg.errors", fromlist=["InvalidTextRepresentation"]
+                ).InvalidTextRepresentation(
+                    'invalid input syntax for type integer: "nope" (SQLSTATE 22P02)'
+                ),
+                "PROPERTY_TYPE_MISMATCH",
             ),
             (
                 lambda: __import__("psycopg.errors", fromlist=["InvalidPassword"]).InvalidPassword(
@@ -630,7 +674,7 @@ class TestDriverErrorContextWrapping:
                 lambda: __import__(
                     "psycopg.errors", fromlist=["InvalidCatalogName"]
                 ).InvalidCatalogName('database "vog" does not exist'),
-                "CONNECTION_FAILED",
+                "UNKNOWN_DATABASE",
             ),
             (
                 lambda: __import__("psycopg", fromlist=["OperationalError"]).OperationalError(
@@ -702,7 +746,14 @@ class TestDriverErrorContextWrapping:
             "voyager-tx-error",
             "neo4j-cypher-syntax",
             "neo4j-semantic-error",
+            "neo4j-constraint-validation-unique",
             "pg-undefined-table",
+            "pg-undefined-column",
+            "pg-undefined-function",
+            "pg-unique-violation",
+            "pg-not-null-violation",
+            "pg-foreign-key-violation",
+            "pg-invalid-text-representation",
             "pg-invalid-password",
             "pg-invalid-authz",
             "pg-invalid-catalog",
@@ -859,6 +910,58 @@ class TestDriverErrorContextWrapping:
         )
         assert (
             NativeCircuitRouter.semantic_error_code("violates unique constraint")
+            == "UNIQUE_VIOLATION"
+        )
+        assert (
+            NativeCircuitRouter.semantic_error_code(
+                'ERROR: column "email" does not exist (SQLSTATE 42703)'
+            )
+            == "UNKNOWN_PROPERTY"
+        )
+        assert (
+            NativeCircuitRouter.semantic_error_code(
+                'ERROR: database "nope" does not exist (SQLSTATE 3D000)'
+            )
+            == "UNKNOWN_DATABASE"
+        )
+        assert (
+            NativeCircuitRouter.semantic_error_code(
+                "ERROR: function missing(integer) does not exist (SQLSTATE 42883)"
+            )
+            == "UNKNOWN_FUNCTION"
+        )
+        assert (
+            NativeCircuitRouter.semantic_error_code(
+                'ERROR: duplicate key value violates unique constraint "uq_email" (SQLSTATE 23505)'
+            )
+            == "UNIQUE_VIOLATION"
+        )
+        assert (
+            NativeCircuitRouter.semantic_error_code(
+                'ERROR: null value in column "name" violates not-null constraint (SQLSTATE 23502)'
+            )
+            == "NOT_NULL_VIOLATION"
+        )
+        assert (
+            NativeCircuitRouter.semantic_error_code(
+                'ERROR: schema "missing" does not exist (SQLSTATE 3F000)'
+            )
+            == "UNKNOWN_GRAPH"
+        )
+        assert (
+            NativeCircuitRouter.semantic_error_code(
+                'ERROR: constraint "missing" does not exist (SQLSTATE 42704)'
+            )
+            == "SCHEMA_ERROR"
+        )
+        assert (
+            NativeCircuitRouter.semantic_error_code('ERROR: widget "missing" does not exist')
+            == "SCHEMA_ERROR"
+        )
+        assert (
+            NativeCircuitRouter.semantic_error_code(
+                'ERROR: invalid input syntax for type integer: "SQLSTATE 23505: x" (SQLSTATE 22P02)'
+            )
             == "PROPERTY_TYPE_MISMATCH"
         )
         assert "UNKNOWN_NODE_LABEL" not in CONFORMANCE_CODES
@@ -1080,6 +1183,40 @@ class TestDriverErrorContextWrapping:
             )
         assert s_dialect_exc.value.code == "UNSUPPORTED_DIALECT"
         assert s_dialect_exc.value.context.get("reason") == "unknown_dialect"
+
+    def test_is_query_semantic_error_consults_native_codes_for_opaque_messages(self) -> None:
+        import psycopg.errors
+        from voyager_ogm.errors import VoyagerError
+        from voyager_ogm.session import _is_query_semantic_error
+
+        # psycopg 3 exposes SQLSTATE as a class attribute; the message is opaque.
+        assert _is_query_semantic_error(psycopg.errors.UndefinedTable("opaque"))
+        assert _is_query_semantic_error(psycopg.errors.UndefinedColumn("opaque"))
+        assert _is_query_semantic_error(psycopg.errors.InvalidTextRepresentation("opaque"))
+        # Connection-class SQLSTATEs stay transient.
+        assert not _is_query_semantic_error(psycopg.errors.ConnectionFailure("opaque"))
+
+        class FakePsycopg2Error(Exception):
+            pgcode = "42703"
+
+        assert _is_query_semantic_error(FakePsycopg2Error("opaque"))
+
+        class _Diag:
+            sqlstate = "42P01"
+
+        class FakeDiagError(Exception):
+            diag = _Diag()
+
+        assert _is_query_semantic_error(FakeDiagError("opaque"))
+
+        class FakeNeoError(Exception):
+            code = "Neo.ClientError.Statement.SyntaxError"
+
+        assert _is_query_semantic_error(FakeNeoError("opaque"))
+
+        protocol_error = VoyagerError("opaque", code="PROTOCOL_ERROR")
+        protocol_error.context = {"native_code": "42P01"}
+        assert _is_query_semantic_error(protocol_error)
 
     @pytest.mark.parametrize(
         ("surface", "dialect", "expected_reason"),

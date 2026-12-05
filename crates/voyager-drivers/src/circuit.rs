@@ -189,7 +189,7 @@ pub const SEMANTIC_PATTERNS: &[SemanticPattern] = &[
     },
     SemanticPattern {
         pattern: "unknown function",
-        code: ErrorCode::UnsupportedFeature,
+        code: ErrorCode::UnknownFunction,
     },
     SemanticPattern {
         pattern: "invalid input",
@@ -200,16 +200,16 @@ pub const SEMANTIC_PATTERNS: &[SemanticPattern] = &[
         code: ErrorCode::SchemaError,
     },
     SemanticPattern {
-        pattern: "does not exist",
-        code: ErrorCode::UnknownNodeLabel,
+        pattern: "violates unique constraint",
+        code: ErrorCode::UniqueViolation,
     },
     SemanticPattern {
-        pattern: "violates unique constraint",
-        code: ErrorCode::PropertyTypeMismatch,
+        pattern: "duplicate key",
+        code: ErrorCode::UniqueViolation,
     },
     SemanticPattern {
         pattern: "violates not-null constraint",
-        code: ErrorCode::PropertyTypeMismatch,
+        code: ErrorCode::NotNullViolation,
     },
     SemanticPattern {
         pattern: "violates foreign key constraint",
@@ -237,11 +237,11 @@ pub const SEMANTIC_PATTERNS: &[SemanticPattern] = &[
     },
     SemanticPattern {
         pattern: "unique constraint violation",
-        code: ErrorCode::PropertyTypeMismatch,
+        code: ErrorCode::UniqueViolation,
     },
     SemanticPattern {
         pattern: "mandatory constraint violation",
-        code: ErrorCode::PropertyTypeMismatch,
+        code: ErrorCode::NotNullViolation,
     },
     SemanticPattern {
         pattern: "writing in read access mode not allowed",
@@ -277,13 +277,179 @@ pub fn find_semantic_pattern(error_msg: &str) -> Option<&'static SemanticPattern
         .find(|sp| lower.contains(sp.pattern))
 }
 
+/// Maps a PostgreSQL-family SQLSTATE to the registered [`ErrorCode`] for that failure.
+///
+/// SQLSTATE is authoritative when present; callers only fall back to message
+/// keywords for engines that do not report a diagnostic code.
+pub fn error_code_for_sqlstate(sqlstate: &str) -> Option<ErrorCode> {
+    let code = sqlstate.trim().to_ascii_uppercase();
+    match code.as_str() {
+        // undefined_table: missing relation/table, which the registry describes as a
+        // missing label/relation/entity.
+        "42P01" => Some(ErrorCode::UnknownNodeLabel),
+        // undefined_column: missing property/column.
+        "42703" => Some(ErrorCode::UnknownProperty),
+        // invalid_catalog_name: missing database.
+        "3D000" => Some(ErrorCode::UnknownDatabase),
+        // undefined_function: missing server-side function.
+        "42883" => Some(ErrorCode::UnknownFunction),
+        // unique_violation.
+        "23505" => Some(ErrorCode::UniqueViolation),
+        // foreign_key_violation: incompatible relation endpoints.
+        "23503" => Some(ErrorCode::IncompatibleEndpoints),
+        // not_null_violation.
+        "23502" => Some(ErrorCode::NotNullViolation),
+        // invalid_text_representation: a value cannot be parsed as its declared type.
+        "22P02" => Some(ErrorCode::PropertyTypeMismatch),
+        // invalid_schema_name: the graph or schema namespace does not exist.
+        "3F000" => Some(ErrorCode::UnknownGraph),
+        // undefined_object: a constraint, index, type, or role does not exist.
+        "42704" => Some(ErrorCode::SchemaError),
+        _ => None,
+    }
+}
+
+/// Maps a Neo4j/Memgraph Bolt status code to the registered [`ErrorCode`] for that status.
+pub fn error_code_for_neo4j_status(status: &str) -> Option<ErrorCode> {
+    let status = status.trim().to_ascii_lowercase();
+    match status.as_str() {
+        "neo.clienterror.statement.syntaxerror" => Some(ErrorCode::InvalidClause),
+        "neo.clienterror.statement.semanticerror" => Some(ErrorCode::InvalidSpec),
+        "neo.clienterror.statement.parametermissing" => Some(ErrorCode::MissingField),
+        "neo.clienterror.statement.typeerror" => Some(ErrorCode::PropertyTypeMismatch),
+        "neo.clienterror.schema.entitynotfound" => Some(ErrorCode::UnknownNodeLabel),
+        "neo.clienterror.schema.constraintvalidationfailed" => {
+            Some(ErrorCode::PropertyTypeMismatch)
+        }
+        "neo.clienterror.database.databasenotfound" => Some(ErrorCode::UnknownDatabase),
+        _ => None,
+    }
+}
+
+fn first_neo4j_status(message: &str) -> Option<&str> {
+    let mut search = message;
+    while let Some(idx) = search.find("Neo.") {
+        let candidate = &search[idx..];
+        let end = candidate
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+            .unwrap_or(candidate.len());
+        let token = candidate[..end].trim_end_matches('.');
+        if error_code_for_neo4j_status(token).is_some() {
+            return Some(token);
+        }
+        search = &search[idx + 4..];
+    }
+    None
+}
+
+/// Extracts the SQLSTATE from the parenthesized suffix that the PostgreSQL
+/// diagnostic formatter appends to a server error.
+///
+/// Only the last `(SQLSTATE XXXXX)` occurrence is used. Value text echoed in the
+/// primary message (for example an invalid integer literal that itself contains
+/// `SQLSTATE 23505`) therefore cannot override the code the server actually
+/// reported, while an appended connection detail after the suffix is tolerated.
+pub fn extract_sqlstate(message: &str) -> Option<&str> {
+    let (_, tail) = message.rsplit_once("(SQLSTATE ")?;
+    let end = tail.find(')')?;
+    let code = &tail[..end];
+    if code.len() == 5
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+fn is_unique_violation_message(lower: &str) -> bool {
+    lower.contains("violates unique constraint")
+        || lower.contains("unique constraint violation")
+        || lower.contains("unique violation")
+        || lower.contains("already exists with label")
+        || lower.contains("already exists with relationship")
+}
+
+fn missing_object_code(lower: &str) -> Option<ErrorCode> {
+    let mentions_missing = lower.contains("does not exist")
+        || lower.contains("undefined table")
+        || lower.contains("undefined column")
+        || lower.contains("undefined database")
+        || lower.contains("undefined function")
+        || lower.contains("no such table")
+        || lower.contains("no such column");
+    if !mentions_missing {
+        return None;
+    }
+    if lower.contains("property graph") {
+        // SQL/PGQ property graph (PostgreSQL 19) or a graph namespace.
+        Some(ErrorCode::UnknownGraph)
+    } else if lower.contains("column ")
+        || lower.contains("property ")
+        || lower.contains("no such column")
+        || lower.contains("undefined column")
+    {
+        Some(ErrorCode::UnknownProperty)
+    } else if lower.contains("database ")
+        || lower.contains("no such database")
+        || lower.contains("undefined database")
+    {
+        Some(ErrorCode::UnknownDatabase)
+    } else if lower.contains("function ")
+        || lower.contains("procedure ")
+        || lower.contains("undefined function")
+    {
+        Some(ErrorCode::UnknownFunction)
+    } else if lower.contains("graph ") || lower.contains("schema ") {
+        Some(ErrorCode::UnknownGraph)
+    } else if lower.contains("relation ")
+        || lower.contains("table ")
+        || lower.contains("label ")
+        || lower.contains("node ")
+        || lower.contains("no such table")
+        || lower.contains("undefined table")
+    {
+        Some(ErrorCode::UnknownNodeLabel)
+    } else {
+        // A missing object we cannot name precisely is still a deterministic
+        // schema error, never a transient transport failure.
+        Some(ErrorCode::SchemaError)
+    }
+}
+
+/// Classifies an error message onto a registered [`ErrorCode`], preferring an
+/// embedded SQLSTATE or Neo4j status code over message keywords.
+pub fn find_semantic_code(error_msg: &str) -> Option<ErrorCode> {
+    if let Some(sqlstate) = extract_sqlstate(error_msg)
+        && let Some(code) = error_code_for_sqlstate(sqlstate)
+    {
+        return Some(code);
+    }
+
+    let lower = error_msg.to_lowercase();
+    if is_unique_violation_message(&lower) {
+        return Some(ErrorCode::UniqueViolation);
+    }
+    if let Some(status) = first_neo4j_status(error_msg)
+        && let Some(code) = error_code_for_neo4j_status(status)
+    {
+        return Some(code);
+    }
+    if let Some(code) = missing_object_code(&lower) {
+        return Some(code);
+    }
+    find_semantic_pattern(error_msg).map(|sp| sp.code)
+}
+
 /// Checks if an error message represents a query syntax, semantic, or constraint error.
 ///
 /// In graph databases and web services, semantic query errors must never trip
 /// the circuit breaker or degrade the connection backend, as the failure is
 /// specific to the query text rather than the network transport.
 pub fn is_semantic_error(error_msg: &str) -> bool {
-    find_semantic_pattern(error_msg).is_some() || is_read_only_rejection(None, error_msg)
+    find_semantic_code(error_msg).is_some() || is_read_only_rejection(None, error_msg)
 }
 
 /// Classifies an error message as either [`ErrorClassification::Semantic`] or [`ErrorClassification::Transient`].
@@ -488,8 +654,33 @@ pub fn classify_driver_exception(
         return ErrorCode::TransactionError;
     }
 
+    // Prefer an explicit SQLSTATE or Bolt status code over message keywords.
+    let code_hint = exc_code
+        .or(native_code)
+        .map(str::trim)
+        .filter(|code| !code.is_empty());
+    // Neo4j's generic constraint-validation status is ambiguous: its unique
+    // "already exists with label" message refines it before the status mapping.
+    if code_hint.is_some_and(|code| {
+        code.eq_ignore_ascii_case("Neo.ClientError.Schema.ConstraintValidationFailed")
+    }) && is_unique_violation_message(&msg)
+    {
+        return ErrorCode::UniqueViolation;
+    }
+    if let Some(status) = code_hint
+        && let Some(code) = error_code_for_neo4j_status(status)
+    {
+        return code;
+    }
+    if let Some(code) = sqlstate.and_then(error_code_for_sqlstate) {
+        return code;
+    }
+    if is_unique_violation_message(&msg) {
+        return ErrorCode::UniqueViolation;
+    }
+
     if has_any_class(mro_names, CONNECTION_ERROR_CLASSES)
-        || sqlstate.is_some_and(|code| code == "3D000" || code.starts_with("08"))
+        || sqlstate.is_some_and(|code| code.starts_with("08"))
         || CONNECTION_ERROR_MARKERS
             .iter()
             .any(|marker| msg.contains(marker))
@@ -502,9 +693,7 @@ pub fn classify_driver_exception(
         Some(code) => format!("{code} {type_name} {message}"),
         None => format!("{type_name} {message}"),
     };
-    find_semantic_pattern(&probe)
-        .map(|sp| sp.code)
-        .unwrap_or(ErrorCode::ExecutionError)
+    find_semantic_code(&probe).unwrap_or(ErrorCode::ExecutionError)
 }
 
 /// Configuration settings for [`CircuitRouter`].
@@ -1153,6 +1342,251 @@ mod tests {
                 None,
             ),
             ErrorCode::ReadOnlyViolation
+        );
+    }
+
+    #[test]
+    fn test_sqlstate_codes_precede_message_keywords() {
+        let cases = [
+            ("42P01", ErrorCode::UnknownNodeLabel),
+            ("42703", ErrorCode::UnknownProperty),
+            ("3D000", ErrorCode::UnknownDatabase),
+            ("42883", ErrorCode::UnknownFunction),
+            ("23505", ErrorCode::UniqueViolation),
+            ("23503", ErrorCode::IncompatibleEndpoints),
+            ("23502", ErrorCode::NotNullViolation),
+            ("22P02", ErrorCode::PropertyTypeMismatch),
+            ("3F000", ErrorCode::UnknownGraph),
+            ("42704", ErrorCode::SchemaError),
+        ];
+
+        for (sqlstate, expected) in cases {
+            let message = format!("ERROR: opaque server failure (SQLSTATE {sqlstate})");
+            assert_eq!(
+                classify_driver_exception(&["ProgrammingError"], &message, None, None),
+                expected,
+                "message-only SQLSTATE {sqlstate}"
+            );
+            assert_eq!(
+                classify_driver_exception(&["ProgrammingError"], "opaque", Some(sqlstate), None),
+                expected,
+                "native_code SQLSTATE {sqlstate}"
+            );
+            assert_eq!(
+                NetError::ExecutionError(message).code(),
+                expected,
+                "NetError SQLSTATE {sqlstate}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sqlstate_keyword_fallbacks_are_narrow() {
+        let cases = [
+            (
+                "column \"missing\" does not exist",
+                ErrorCode::UnknownProperty,
+            ),
+            (
+                "relation \"missing\" does not exist",
+                ErrorCode::UnknownNodeLabel,
+            ),
+            (
+                "database \"missing\" does not exist",
+                ErrorCode::UnknownDatabase,
+            ),
+            (
+                "function missing() does not exist",
+                ErrorCode::UnknownFunction,
+            ),
+            (
+                "duplicate key value violates unique constraint \"uq_email\"",
+                ErrorCode::UniqueViolation,
+            ),
+            ("violates not-null constraint", ErrorCode::NotNullViolation),
+            (
+                "violates foreign key constraint",
+                ErrorCode::IncompatibleEndpoints,
+            ),
+        ];
+
+        for (message, expected) in cases {
+            assert_eq!(
+                classify_driver_exception(&["ProgrammingError"], message, None, None),
+                expected,
+                "fallback for {message}"
+            );
+            assert_eq!(find_semantic_code(message), Some(expected));
+            assert!(is_semantic_error(message));
+        }
+
+        let unique = "duplicate key value violates unique constraint \"uq_email\"";
+        assert_ne!(
+            classify_driver_exception(&["ProgrammingError"], unique, Some("23505"), None),
+            ErrorCode::PropertyTypeMismatch
+        );
+
+        assert_eq!(
+            classify_driver_exception(
+                &["ClientError"],
+                "opaque failure",
+                Some("Neo.ClientError.Statement.SyntaxError"),
+                Some("Neo.ClientError.Statement.SyntaxError"),
+            ),
+            ErrorCode::InvalidClause
+        );
+        assert_eq!(
+            classify_driver_exception(
+                &["ClientError"],
+                "Node(1) already exists with label `Person` and property `email`",
+                Some("Neo.ClientError.Schema.ConstraintValidationFailed"),
+                Some("Neo.ClientError.Schema.ConstraintValidationFailed"),
+            ),
+            ErrorCode::UniqueViolation
+        );
+        assert_eq!(
+            classify_driver_exception(
+                &["ClientError"],
+                "opaque failure",
+                Some("Neo.ClientError.Database.DatabaseNotFound"),
+                Some("Neo.ClientError.Database.DatabaseNotFound"),
+            ),
+            ErrorCode::UnknownDatabase
+        );
+    }
+
+    #[test]
+    fn test_extract_sqlstate_ignores_echoed_values() {
+        // Values echoed by the server can themselves contain "SQLSTATE " text.
+        let cases = [
+            (
+                "ERROR: invalid input syntax for type integer: \"SQLSTATE 23505: x\" (SQLSTATE 22P02)",
+                "22P02",
+            ),
+            (
+                "ERROR: invalid input syntax for type integer: \"SQLSTATE 23505 \" (SQLSTATE 22P02)",
+                "22P02",
+            ),
+            (
+                "ERROR: invalid input syntax for type integer: \"SQLSTATE 3D000, x\" (SQLSTATE 22P02)",
+                "22P02",
+            ),
+            // A later value echo must not beat the trailing code either.
+            (
+                "ERROR: opaque value \"(SQLSTATE 23505)\" (SQLSTATE 42703)",
+                "42703",
+            ),
+        ];
+
+        for (message, expected) in cases {
+            assert_eq!(extract_sqlstate(message), Some(expected), "{message}");
+            let code = find_semantic_code(message).expect("a semantic code");
+            assert_eq!(
+                code,
+                error_code_for_sqlstate(expected).unwrap(),
+                "{message}"
+            );
+        }
+
+        let echoed = "ERROR: opaque \"SQLSTATE 23505: x\" (SQLSTATE 22P02)";
+        assert_eq!(
+            classify_driver_exception(&["ProgrammingError"], echoed, None, None),
+            ErrorCode::PropertyTypeMismatch
+        );
+        assert_eq!(
+            find_semantic_code(echoed),
+            Some(ErrorCode::PropertyTypeMismatch)
+        );
+
+        // Bare, non-parenthesized mentions are not driver diagnostics.
+        assert_eq!(extract_sqlstate("value SQLSTATE 23505 was rejected"), None);
+        assert_eq!(extract_sqlstate("value (SQLSTATE 23505 was rejected"), None);
+        // A connection detail appended after the driver suffix is tolerated.
+        assert_eq!(
+            extract_sqlstate("ERROR: missing (SQLSTATE 3D000) after the plaintext attempt failed"),
+            Some("3D000")
+        );
+    }
+
+    #[test]
+    fn test_missing_objects_stay_semantic() {
+        let cases = [
+            (
+                "ERROR: graph \"missing\" does not exist (SQLSTATE 3F000)",
+                ErrorCode::UnknownGraph,
+            ),
+            (
+                "ERROR: constraint \"missing\" does not exist (SQLSTATE 42704)",
+                ErrorCode::SchemaError,
+            ),
+            (
+                "ERROR: widget \"missing\" does not exist",
+                ErrorCode::SchemaError,
+            ),
+            (
+                "ERROR: property graph 'missing' does not exist (SQLSTATE 3F000)",
+                ErrorCode::UnknownGraph,
+            ),
+        ];
+
+        for (message, expected) in cases {
+            assert_eq!(
+                classify_driver_exception(&["ProgrammingError"], message, None, None),
+                expected,
+                "{message}"
+            );
+            assert_eq!(find_semantic_code(message), Some(expected), "{message}");
+            assert_eq!(classify_error(message), ErrorClassification::Semantic);
+            assert!(is_semantic_error(message));
+            assert_eq!(
+                classify_net_error(&NetError::ProtocolError(message.to_string())),
+                ErrorClassification::Semantic,
+                "{message}"
+            );
+            assert_eq!(
+                classify_net_error(&NetError::ExecutionError(message.to_string())),
+                ErrorClassification::Semantic,
+                "{message}"
+            );
+            assert_eq!(
+                NetError::ExecutionError(message.to_string()).code(),
+                expected,
+                "{message}"
+            );
+        }
+
+        // A precise noun still wins over the generic schema fallback.
+        assert_eq!(
+            find_semantic_code("widget \"x\" does not exist; column \"y\" does not exist"),
+            Some(ErrorCode::UnknownProperty)
+        );
+        // A missing property graph is never reported as a missing property.
+        assert_ne!(
+            find_semantic_code("property graph 'g' does not exist"),
+            Some(ErrorCode::UnknownProperty)
+        );
+    }
+
+    #[test]
+    fn test_sqlstate_beats_unique_message_keyword() {
+        assert_eq!(
+            classify_driver_exception(
+                &["ProgrammingError"],
+                "duplicate key value violates unique constraint",
+                Some("23502"),
+                None,
+            ),
+            ErrorCode::NotNullViolation
+        );
+        // The Neo4j constraint-validation refinement still runs before the status mapping.
+        assert_eq!(
+            classify_driver_exception(
+                &["ClientError"],
+                "Node(1) already exists with label `Person`",
+                Some("Neo.ClientError.Schema.ConstraintValidationFailed"),
+                None,
+            ),
+            ErrorCode::UniqueViolation
         );
     }
 

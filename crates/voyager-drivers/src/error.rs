@@ -98,8 +98,8 @@ impl NetError {
             Self::ProtocolError(msg) => {
                 if msg.contains("exceeds available buffer") {
                     voyager_ogm::ErrorCode::ClaimedSizeExceedsBuffer
-                } else if let Some(sp) = crate::circuit::find_semantic_pattern(msg) {
-                    sp.code
+                } else if let Some(code) = crate::circuit::find_semantic_code(msg) {
+                    code
                 } else {
                     voyager_ogm::ErrorCode::ProtocolError
                 }
@@ -110,8 +110,8 @@ impl NetError {
             Self::TransactionError(_) => voyager_ogm::ErrorCode::TransactionError,
             Self::SchemaError(_) => voyager_ogm::ErrorCode::SchemaError,
             Self::ExecutionError(msg) => {
-                if let Some(sp) = crate::circuit::find_semantic_pattern(msg) {
-                    sp.code
+                if let Some(code) = crate::circuit::find_semantic_code(msg) {
+                    code
                 } else {
                     voyager_ogm::ErrorCode::ExecutionError
                 }
