@@ -157,6 +157,11 @@ path = "tests/live_postgres19_tests.rs"
 required-features = ["postgres"]
 
 [[test]]
+name = "live_sqlstate_tests"
+path = "tests/live_sqlstate_tests.rs"
+required-features = ["postgres"]
+
+[[test]]
 name = "official_age_regress_runner"
 path = "tests/official_age_regress_runner.rs"
 required-features = ["postgres"]

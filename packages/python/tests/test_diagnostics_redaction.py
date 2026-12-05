@@ -389,6 +389,63 @@ class TestCredentialRedaction:
 
         assert _redact_uri_credentials(raw_text) == expected
 
+    @pytest.mark.parametrize(
+        ("raw_text", "expected"),
+        [
+            ("bolt://u:1234 abc@host:7687 refused", "bolt://u:***@host:7687 refused"),
+            ("bolt://u:12 34@host", "bolt://u:***@host"),
+            (
+                "bolt://host:7687 refused by admin@example.com",
+                "bolt://host:***@example.com",
+            ),
+        ],
+    )
+    def test_uri_redaction_masks_numeric_spaced_passwords(
+        self, raw_text: str, expected: str
+    ) -> None:
+        from voyager_ogm.errors import _redact_uri_credentials
+
+        assert _redact_uri_credentials(raw_text) == expected
+
+    @pytest.mark.parametrize(
+        ("raw_text", "expected"),
+        [
+            ("connect failed for bolt://u:my pass", "connect failed for bolt://u:***"),
+            ("failed bolt://u:my pass after 3 retries", "failed bolt://u:***"),
+            (
+                "bolt://u:my pass postgresql://u2:p@h2",
+                "bolt://u:*** postgresql://u2:***@h2",
+            ),
+            ("bolt://host:7687 after 3 retries", "bolt://host:7687 after 3 retries"),
+            ("a€://x", "a€://x"),
+            ("a𝄞://x", "a𝄞://x"),
+            ("éé://host", "éé://host"),
+            ("bolt://üser:päss@hôst", "bolt://üser:***@hôst"),
+        ],
+    )
+    def test_uri_redaction_masks_truncated_and_multibyte_uris(
+        self, raw_text: str, expected: str
+    ) -> None:
+        from voyager_ogm.errors import _redact_uri_credentials
+
+        assert _redact_uri_credentials(raw_text) == expected
+
+    def test_uri_redaction_masks_passwords_beyond_the_lookahead(self) -> None:
+        from voyager_ogm.errors import _redact_uri_credentials
+
+        long_password = f"bolt://u:my {'x' * 2000} @h"
+        assert _redact_uri_credentials(long_password) == "bolt://u:***"
+        inside_lookahead = f"bolt://u:my {'x' * 1000}@h"
+        assert _redact_uri_credentials(inside_lookahead) == "bolt://u:***@h"
+
+    def test_uri_redaction_never_panics_on_utf8_prefixes(self) -> None:
+        from voyager_ogm.errors import _redact_uri_credentials
+
+        text = "démo€𝄞://üser:my päss@hôst:7ß77 postgresql://écrit:mot de passe@hôte/db"
+        for index in range(len(text)):
+            _redact_uri_credentials(text[:index])
+        _redact_uri_credentials(text)
+
     def test_uri_redaction_query_params_and_mask_uri_password(self) -> None:
         from voyager_ogm.bridges.base import mask_uri_password
         from voyager_ogm.errors import wrap_driver_error

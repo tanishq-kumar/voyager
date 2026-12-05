@@ -50,6 +50,17 @@ pub enum ErrorCode {
     /// registry.register_node(person_schema);
     /// ```
     UnknownNodeLabel,
+    /// A graph or schema namespace referenced by the query does not exist on the database.
+    ///
+    /// - **Cause (`user`):** The server could not resolve the requested graph or schema
+    ///   namespace (`3F000` invalid schema name, or a missing SQL/PGQ property graph).
+    /// - **Engines:** All.
+    /// - **Fix:** Create the graph or schema, or correct its name in the query or connection.
+    ///
+    /// ```text
+    /// Match the graph name to a graph registered on the target server.
+    /// ```
+    UnknownGraph,
     /// A relationship type referenced by the query or operation is not registered in the schema.
     ///
     /// - **Cause (`user`):** Schema validation checked the relationship type against the active
@@ -97,6 +108,63 @@ pub enum ErrorCode {
     /// Direction must match Knows(source=Person, target=Person).
     /// ```
     IncompatibleEndpoints,
+    /// A property or column referenced by the query does not exist on the database.
+    ///
+    /// - **Cause (`user`):** The server rejected a reference to a property or column that is not
+    ///   present on the target node, relationship, or table (`42703` undefined column).
+    /// - **Engines:** All.
+    /// - **Fix:** Declare the property on the model or table, or correct the property name in the
+    ///   query.
+    ///
+    /// ```text
+    /// Match the property name to the model schema before executing the query.
+    /// ```
+    UnknownProperty,
+    /// A write violated a unique constraint on the database.
+    ///
+    /// - **Cause (`user`):** The stored data already contains a row or node with the same value for
+    ///   a unique-constrained property or column (`23505` unique violation).
+    /// - **Engines:** All.
+    /// - **Fix:** Use a different value, update the existing record, or remove the duplicate.
+    ///
+    /// ```text
+    /// Choose a unique value for the constrained property before inserting a new record.
+    /// ```
+    UniqueViolation,
+    /// A write omitted a value required by a `NOT NULL` constraint on the database.
+    ///
+    /// - **Cause (`user`):** The stored row or node has no value for a property or column declared
+    ///   as required (`23502` not-null violation).
+    /// - **Engines:** All.
+    /// - **Fix:** Supply a value for the required property or column before writing the record.
+    ///
+    /// ```text
+    /// Include every required property in the create or update payload.
+    /// ```
+    NotNullViolation,
+    /// The database named in the connection URI or statement does not exist on the server.
+    ///
+    /// - **Cause (`user`):** The server could not resolve the requested database catalog
+    ///   (`3D000` invalid catalog name).
+    /// - **Engines:** All.
+    /// - **Fix:** Create the database, or correct the database name in the connection URI.
+    ///
+    /// ```text
+    /// Confirm the database name in the URI matches a catalog on the server.
+    /// ```
+    UnknownDatabase,
+    /// The query calls a function or procedure that the database does not provide.
+    ///
+    /// - **Cause (`engine`):** The server has no function with the requested name and argument
+    ///   types (`42883` undefined function).
+    /// - **Engines:** All.
+    /// - **Fix:** Correct the function name and arguments, install the required extension, or use a
+    ///   function supported by the target engine.
+    ///
+    /// ```text
+    /// Check the function name and argument types against the target engine.
+    /// ```
+    UnknownFunction,
     /// The graph topology schema document uses an unsupported format version.
     ///
     /// - **Cause (`user`):** The serialized topology JSON specifies a schema version that this
@@ -639,10 +707,16 @@ impl ErrorCode {
             Self::UnsupportedDialect
                 | Self::UnsupportedFeature
                 | Self::UnknownNodeLabel
+                | Self::UnknownGraph
                 | Self::UnknownRelationshipType
                 | Self::PropertyTypeMismatch
                 | Self::UndeclaredProperty
                 | Self::IncompatibleEndpoints
+                | Self::UnknownProperty
+                | Self::UniqueViolation
+                | Self::NotNullViolation
+                | Self::UnknownDatabase
+                | Self::UnknownFunction
                 | Self::UnsupportedTopologyVersion
                 | Self::InvalidClause
                 | Self::InvalidSpec
