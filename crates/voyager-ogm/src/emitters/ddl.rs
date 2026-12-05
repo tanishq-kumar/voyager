@@ -1220,116 +1220,28 @@ pub fn emit_pgq_property_graph_ddl_with_dialect(
     let ddl_dialect = parse_table_ddl_dialect(dialect)?;
     let is_duckdb = matches!(ddl_dialect, DdlDialect::DuckDb);
 
-    let mut v_clauses = Vec::new();
-    for node in nodes {
-        let primary_label = node.primary_label();
-        let table_name = pgq_vertex_table_name(primary_label);
-        let q_table = escape_sql_ident(&table_name);
-        let q_label = escape_sql_ident(primary_label);
+    let v_clauses: Vec<String> = nodes
+        .iter()
+        .map(|node| pgq_vertex_table_clause(node, is_duckdb))
+        .collect();
+    let e_clauses: Vec<String> = relationships
+        .iter()
+        .map(|rel| pgq_edge_table_clause(rel, nodes, is_duckdb))
+        .collect::<Result<Vec<_>>>()?;
 
-        if is_duckdb {
-            // DuckPGQ automatically exposes all columns and rejects KEY and PROPERTIES clauses.
-            v_clauses.push(format!("    {q_table} LABEL {q_label}"));
-        } else {
-            let props_clause = if node.fields.is_empty() {
-                String::new()
-            } else {
-                let field_names: Vec<String> =
-                    node.fields.keys().map(|k| escape_sql_ident(k)).collect();
-                format!(" PROPERTIES ({})", field_names.join(", "))
-            };
+    Ok(emit_pgq_property_graph_ddl_from_clauses(
+        graph_name, &v_clauses, &e_clauses,
+    ))
+}
 
-            if let Some(ref pk) = node.primary_key {
-                v_clauses.push(format!(
-                    "    {q_table} KEY ({}) LABEL {q_label}{props_clause}",
-                    escape_sql_ident(pk)
-                ));
-            } else {
-                v_clauses.push(format!("    {q_table} LABEL {q_label}{props_clause}"));
-            }
-        }
-    }
-
-    let mut e_clauses = Vec::new();
-    for rel in relationships {
-        let table_name = pgq_edge_table_name(&rel.type_name);
-        let q_table = escape_sql_ident(&table_name);
-        let q_label = escape_sql_ident(&rel.type_name);
-
-        let src_label = rel
-            .source_labels
-            .first()
-            .map(|s| s.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Error::SchemaError(format!(
-                    "Relationship '{}' is missing source_labels. SQL:2023 PGQ EDGE TABLES require explicit vertex source endpoints.",
-                    rel.name
-                ))
-            })?;
-        let tgt_label = rel
-            .target_labels
-            .first()
-            .map(|s| s.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Error::SchemaError(format!(
-                    "Relationship '{}' is missing target_labels. SQL:2023 PGQ EDGE TABLES require explicit vertex target endpoints.",
-                    rel.name
-                ))
-            })?;
-
-        let src_table = pgq_vertex_table_name(src_label);
-        let tgt_table = pgq_vertex_table_name(tgt_label);
-
-        let src_node_pk = nodes
-            .iter()
-            .find(|n| n.labels.iter().any(|l| l == src_label) || n.name == src_label)
-            .and_then(|n| n.primary_key.as_deref());
-        let tgt_node_pk = nodes
-            .iter()
-            .find(|n| n.labels.iter().any(|l| l == tgt_label) || n.name == tgt_label)
-            .and_then(|n| n.primary_key.as_deref());
-
-        let src_ref_col = src_node_pk.unwrap_or("id");
-        let tgt_ref_col = tgt_node_pk.unwrap_or("id");
-        let src_key = pgq_edge_source_key(src_ref_col);
-        let tgt_key = pgq_edge_destination_key(tgt_ref_col);
-
-        if is_duckdb {
-            // DuckPGQ rejects PROPERTIES clauses on EDGE TABLES.
-            e_clauses.push(format!(
-                "    {q_table}\n      SOURCE KEY ({}) REFERENCES {} ({})\n      DESTINATION KEY ({}) REFERENCES {} ({})\n      LABEL {q_label}",
-                escape_sql_ident(&src_key),
-                escape_sql_ident(&src_table),
-                escape_sql_ident(src_ref_col),
-                escape_sql_ident(&tgt_key),
-                escape_sql_ident(&tgt_table),
-                escape_sql_ident(tgt_ref_col)
-            ));
-        } else {
-            let props_clause = if rel.fields.is_empty() {
-                String::new()
-            } else {
-                let field_names: Vec<String> =
-                    rel.fields.keys().map(|k| escape_sql_ident(k)).collect();
-                format!(" PROPERTIES ({})", field_names.join(", "))
-            };
-
-            e_clauses.push(format!(
-                "    {q_table}\n      SOURCE KEY ({}) REFERENCES {} ({})\n      DESTINATION KEY ({}) REFERENCES {} ({})\n      LABEL {q_label}{props_clause}",
-                escape_sql_ident(&src_key),
-                escape_sql_ident(&src_table),
-                escape_sql_ident(src_ref_col),
-                escape_sql_ident(&tgt_key),
-                escape_sql_ident(&tgt_table),
-                escape_sql_ident(tgt_ref_col)
-            ));
-        }
-    }
-
-    let vertices_block = v_clauses.join(",\n");
-    let edges_block = e_clauses.join(",\n");
+/// Emits a `CREATE PROPERTY GRAPH` statement from already-rendered element clauses.
+pub(crate) fn emit_pgq_property_graph_ddl_from_clauses(
+    graph_name: &str,
+    vertex_clauses: &[String],
+    edge_clauses: &[String],
+) -> String {
+    let vertices_block = vertex_clauses.join(",\n");
+    let edges_block = edge_clauses.join(",\n");
 
     let mut ddl = format!("CREATE PROPERTY GRAPH {graph_name}\n");
     if !vertices_block.is_empty() {
@@ -1339,7 +1251,201 @@ pub fn emit_pgq_property_graph_ddl_with_dialect(
         ddl.push_str(&format!("  EDGE TABLES (\n{edges_block}\n  )"));
     }
     ddl.push(';');
-    Ok(ddl)
+    ddl
+}
+
+pub(crate) fn pgq_vertex_table_clause(node: &NodeSchema, is_duckdb: bool) -> String {
+    let primary_label = node.primary_label();
+    let table_name = pgq_vertex_table_name(primary_label);
+    let q_table = escape_sql_ident(&table_name);
+    let q_label = escape_sql_ident(primary_label);
+
+    if is_duckdb {
+        // DuckPGQ automatically exposes all columns and rejects KEY and PROPERTIES clauses.
+        return format!("    {q_table} LABEL {q_label}");
+    }
+
+    let props_clause = if node.fields.is_empty() {
+        String::new()
+    } else {
+        let field_names: Vec<String> = node.fields.keys().map(|k| escape_sql_ident(k)).collect();
+        format!(" PROPERTIES ({})", field_names.join(", "))
+    };
+
+    if let Some(ref pk) = node.primary_key {
+        format!(
+            "    {q_table} KEY ({}) LABEL {q_label}{props_clause}",
+            escape_sql_ident(pk)
+        )
+    } else {
+        format!("    {q_table} LABEL {q_label}{props_clause}")
+    }
+}
+
+pub(crate) fn pgq_edge_table_clause(
+    rel: &RelationshipSchema,
+    nodes: &[&NodeSchema],
+    is_duckdb: bool,
+) -> Result<String> {
+    let table_name = pgq_edge_table_name(&rel.type_name);
+    let q_table = escape_sql_ident(&table_name);
+    let q_label = escape_sql_ident(&rel.type_name);
+
+    let src_label = rel
+        .source_labels
+        .first()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::SchemaError(format!(
+                "Relationship '{}' is missing source_labels. SQL:2023 PGQ EDGE TABLES require explicit vertex source endpoints.",
+                rel.name
+            ))
+        })?;
+    let tgt_label = rel
+        .target_labels
+        .first()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::SchemaError(format!(
+                "Relationship '{}' is missing target_labels. SQL:2023 PGQ EDGE TABLES require explicit vertex target endpoints.",
+                rel.name
+            ))
+        })?;
+
+    let src_table = pgq_vertex_table_name(src_label);
+    let tgt_table = pgq_vertex_table_name(tgt_label);
+
+    let src_node_pk = nodes
+        .iter()
+        .find(|n| n.labels.iter().any(|l| l == src_label) || n.name == src_label)
+        .and_then(|n| n.primary_key.as_deref());
+    let tgt_node_pk = nodes
+        .iter()
+        .find(|n| n.labels.iter().any(|l| l == tgt_label) || n.name == tgt_label)
+        .and_then(|n| n.primary_key.as_deref());
+
+    let src_ref_col = src_node_pk.unwrap_or("id");
+    let tgt_ref_col = tgt_node_pk.unwrap_or("id");
+    let src_key = pgq_edge_source_key(src_ref_col);
+    let tgt_key = pgq_edge_destination_key(tgt_ref_col);
+
+    if is_duckdb {
+        // DuckPGQ rejects PROPERTIES clauses on EDGE TABLES.
+        Ok(format!(
+            "    {q_table}\n      SOURCE KEY ({}) REFERENCES {} ({})\n      DESTINATION KEY ({}) REFERENCES {} ({})\n      LABEL {q_label}",
+            escape_sql_ident(&src_key),
+            escape_sql_ident(&src_table),
+            escape_sql_ident(src_ref_col),
+            escape_sql_ident(&tgt_key),
+            escape_sql_ident(&tgt_table),
+            escape_sql_ident(tgt_ref_col)
+        ))
+    } else {
+        let props_clause = if rel.fields.is_empty() {
+            String::new()
+        } else {
+            let field_names: Vec<String> = rel.fields.keys().map(|k| escape_sql_ident(k)).collect();
+            format!(" PROPERTIES ({})", field_names.join(", "))
+        };
+
+        Ok(format!(
+            "    {q_table}\n      SOURCE KEY ({}) REFERENCES {} ({})\n      DESTINATION KEY ({}) REFERENCES {} ({})\n      LABEL {q_label}{props_clause}",
+            escape_sql_ident(&src_key),
+            escape_sql_ident(&src_table),
+            escape_sql_ident(src_ref_col),
+            escape_sql_ident(&tgt_key),
+            escape_sql_ident(&tgt_table),
+            escape_sql_ident(tgt_ref_col)
+        ))
+    }
+}
+
+/// Emits `ALTER PROPERTY GRAPH ... ADD VERTEX TABLES` for nodes added to an existing graph.
+pub fn emit_pgq_alter_add_vertex_tables_ddl(
+    graph_name: &str,
+    nodes: &[&NodeSchema],
+    dialect: &str,
+) -> Result<String> {
+    if nodes.is_empty() {
+        return Ok(String::new());
+    }
+    let ddl_dialect = parse_table_ddl_dialect(dialect)?;
+    let is_duckdb = matches!(ddl_dialect, DdlDialect::DuckDb);
+    let clauses: Vec<String> = nodes
+        .iter()
+        .map(|node| pgq_vertex_table_clause(node, is_duckdb))
+        .collect();
+    Ok(emit_pgq_alter_add_vertex_clauses_ddl(graph_name, &clauses))
+}
+
+/// Emits `ALTER PROPERTY GRAPH ... ADD VERTEX TABLES` from rendered element clauses.
+pub(crate) fn emit_pgq_alter_add_vertex_clauses_ddl(
+    graph_name: &str,
+    clauses: &[String],
+) -> String {
+    if clauses.is_empty() {
+        return String::new();
+    }
+    format!(
+        "ALTER PROPERTY GRAPH {graph_name}\n  ADD VERTEX TABLES (\n{}\n  );",
+        clauses.join(",\n")
+    )
+}
+
+/// Emits `ALTER PROPERTY GRAPH ... ADD EDGE TABLES` for relationships added to an existing graph.
+pub fn emit_pgq_alter_add_edge_tables_ddl(
+    graph_name: &str,
+    nodes: &[&NodeSchema],
+    relationships: &[&RelationshipSchema],
+    dialect: &str,
+) -> Result<String> {
+    if relationships.is_empty() {
+        return Ok(String::new());
+    }
+    let ddl_dialect = parse_table_ddl_dialect(dialect)?;
+    let is_duckdb = matches!(ddl_dialect, DdlDialect::DuckDb);
+    let clauses: Vec<String> = relationships
+        .iter()
+        .map(|rel| pgq_edge_table_clause(rel, nodes, is_duckdb))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(emit_pgq_alter_add_edge_clauses_ddl(graph_name, &clauses))
+}
+
+/// Emits `ALTER PROPERTY GRAPH ... ADD EDGE TABLES` from rendered element clauses.
+pub(crate) fn emit_pgq_alter_add_edge_clauses_ddl(graph_name: &str, clauses: &[String]) -> String {
+    if clauses.is_empty() {
+        return String::new();
+    }
+    format!(
+        "ALTER PROPERTY GRAPH {graph_name}\n  ADD EDGE TABLES (\n{}\n  );",
+        clauses.join(",\n")
+    )
+}
+
+/// Emits `ALTER PROPERTY GRAPH ... DROP VERTEX TABLES` for vertex tables removed from a graph.
+pub fn emit_pgq_alter_drop_vertex_tables_ddl(graph_name: &str, tables: &[String]) -> String {
+    if tables.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = tables.iter().map(|t| escape_sql_ident(t)).collect();
+    format!(
+        "ALTER PROPERTY GRAPH {graph_name}\n  DROP VERTEX TABLES ({});",
+        names.join(", ")
+    )
+}
+
+/// Emits `ALTER PROPERTY GRAPH ... DROP EDGE TABLES` for edge tables removed from a graph.
+pub fn emit_pgq_alter_drop_edge_tables_ddl(graph_name: &str, tables: &[String]) -> String {
+    if tables.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = tables.iter().map(|t| escape_sql_ident(t)).collect();
+    format!(
+        "ALTER PROPERTY GRAPH {graph_name}\n  DROP EDGE TABLES ({});",
+        names.join(", ")
+    )
 }
 
 /// Emits full SQL/PGQ schema DDL in the order they must be executed:

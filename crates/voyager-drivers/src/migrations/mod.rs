@@ -1199,6 +1199,9 @@ fn result_rows(res: &QueryResult) -> Vec<Vec<ResultValue>> {
 
 fn statement_supports_idempotent_ddl(stmt: &str, is_drop: bool) -> bool {
     let upper = stmt.trim().to_ascii_uppercase();
+    if upper.starts_with("ALTER PROPERTY GRAPH") {
+        return true;
+    }
     if is_drop {
         upper.starts_with("DROP CONSTRAINT")
             || upper.starts_with("DROP INDEX")
@@ -1224,11 +1227,31 @@ fn is_idempotent_ddl_error(
     is_drop: bool,
     is_raw: bool,
     stmt: &str,
+    replaying_revision: bool,
 ) -> bool {
     if is_raw || !statement_supports_idempotent_ddl(stmt, is_drop) {
         return false;
     }
     let msg = err.to_string().to_ascii_lowercase();
+    let upper = stmt.trim().to_ascii_uppercase();
+    if upper.starts_with("ALTER PROPERTY GRAPH") {
+        // Only a replay of the revision that was interrupted may repeat a graph
+        // element drop or add that already succeeded. A first execution must fail.
+        if !replaying_revision {
+            return false;
+        }
+        if upper.contains(" DROP ") {
+            return msg.contains("sqlstate 42704")
+                || ((msg.contains("vertex") || msg.contains("edge"))
+                    && msg.contains("does not exist"));
+        }
+        if upper.contains(" ADD ") {
+            return msg.contains("sqlstate 42710")
+                || msg.contains("sqlstate 42p07")
+                || msg.contains("already exists");
+        }
+        return false;
+    }
     match backend {
         BackendDialect::Memgraph => {
             if is_drop {
@@ -1741,7 +1764,7 @@ async fn ensure_graph_lock_constraint(
                 "CREATE CONSTRAINT ON (l:{MIGRATION_LOCK_LABEL}) ASSERT l.lock_id IS UNIQUE;"
             );
             if let Err(err) = exec_query(conn, &stmt, &HashMap::new(), exec_opts).await
-                && !is_idempotent_ddl_error(&err, backend, false, false, &stmt)
+                && !is_idempotent_ddl_error(&err, backend, false, false, &stmt, false)
             {
                 return Err(err);
             }
@@ -1749,7 +1772,7 @@ async fn ensure_graph_lock_constraint(
         BackendDialect::FalkorDb => {
             let idx_stmt = format!("CREATE INDEX FOR (l:{MIGRATION_LOCK_LABEL}) ON (l.lock_id)");
             if let Err(err) = exec_query(conn, &idx_stmt, &HashMap::new(), exec_opts).await
-                && !is_idempotent_ddl_error(&err, backend, false, false, &idx_stmt)
+                && !is_idempotent_ddl_error(&err, backend, false, false, &idx_stmt, false)
             {
                 return Err(err);
             }
@@ -1760,7 +1783,7 @@ async fn ensure_graph_lock_constraint(
                 "GRAPH.CONSTRAINT CREATE {target_graph} UNIQUE NODE {MIGRATION_LOCK_LABEL} PROPERTIES 1 lock_id"
             );
             if let Err(err) = exec_query(conn, &cmd, &HashMap::new(), exec_opts).await
-                && !is_idempotent_ddl_error(&err, backend, false, false, &cmd)
+                && !is_idempotent_ddl_error(&err, backend, false, false, &cmd, false)
             {
                 return Err(err);
             }
@@ -3266,6 +3289,7 @@ async fn execute_under_lock(
     }
 
     check_plan_guardrails(&compiled_plan, &compile_opts)?;
+    let repair_statements = ensure_graph_repair(ctx, &compiled_plan, fence).await?;
 
     if compiled_plan.is_empty() && in_progress.is_none() {
         tracing::info!(
@@ -3280,7 +3304,7 @@ async fn execute_under_lock(
             plan: compiled_plan,
             applied_revisions: finalized_revs,
             revision_durations: finalized_timings,
-            executed_statements: 0,
+            executed_statements: repair_statements,
             resumed_from_step: resumed_from_finalized,
             current_revision: from_rev,
         });
@@ -3301,6 +3325,7 @@ async fn execute_under_lock(
         &mut next_seq,
     )
     .await?;
+    result.executed_statements += repair_statements;
 
     if !finalized_revs.is_empty() {
         let mut combined_revs = finalized_revs;
@@ -3314,6 +3339,60 @@ async fn execute_under_lock(
         }
     }
     Ok(result)
+}
+
+/// Returns the query that checks whether a PostgreSQL SQL/PGQ graph exists.
+///
+/// `to_regclass` resolves the name the same way PostgreSQL resolves the unquoted
+/// graph name in `CREATE PROPERTY GRAPH`: it obeys `search_path` and folds
+/// unquoted identifiers, and it also accepts schema-qualified names.
+fn pgq_graph_exists_sql() -> &'static str {
+    "SELECT 1 FROM pg_class c WHERE c.oid = to_regclass($graph) AND c.relkind = 'g' LIMIT 1;"
+}
+
+/// Recreates a missing PostgreSQL SQL/PGQ graph before in-place graph changes run.
+async fn ensure_graph_repair(
+    ctx: &mut LockedRunTarget<'_>,
+    plan: &MigrationPlan,
+    fence: &mut LockFence<'_>,
+) -> Result<usize> {
+    if ctx.backend != BackendDialect::Postgres19 || plan.graph_repair_ddl.is_empty() {
+        return Ok(0);
+    }
+    let Some(graph) = ctx.effective_graph else {
+        return Ok(0);
+    };
+    let mut params = HashMap::new();
+    params.insert(
+        "graph".to_string(),
+        ParamValue::Json(serde_json::Value::String(graph.to_string())),
+    );
+    let exists = exec_query(ctx.conn, pgq_graph_exists_sql(), &params, ctx.exec_opts)
+        .await?
+        .result_rows
+        .as_ref()
+        .is_some_and(|rows| !rows.is_empty());
+    if exists {
+        return Ok(0);
+    }
+    tracing::warn!(
+        graph = %graph,
+        "Property graph is missing before an in-place migration; rebuilding it from the recorded schema"
+    );
+    let mut executed = 0;
+    for stmt in &plan.graph_repair_ddl {
+        fence
+            .ensure_valid(ctx.conn, ctx.backend, ctx.exec_opts)
+            .await?;
+        tracing::info!(
+            graph = %graph,
+            statement = %stmt,
+            "Executing property graph repair statement"
+        );
+        exec_query(ctx.conn, stmt, &HashMap::new(), ctx.exec_opts).await?;
+        executed += 1;
+    }
+    Ok(executed)
 }
 
 async fn execute_plan_locked(
@@ -3351,6 +3430,8 @@ async fn execute_plan_locked(
             } else {
                 0
             };
+            let replaying_revision =
+                resume && in_progress.is_some_and(|prog| prog.revision_id == rev.id);
 
             let remaining_plan_hash = if rev_idx == 0 {
                 plan.plan_hash.clone()
@@ -3416,7 +3497,14 @@ async fn execute_plan_locked(
                     }
                     let res = exec_query(ctx.conn, stmt, &HashMap::new(), ctx.exec_opts).await;
                     if let Err(err) = res {
-                        if is_idempotent_ddl_error(&err, ctx.backend, is_drop, step.is_raw, stmt) {
+                        if is_idempotent_ddl_error(
+                            &err,
+                            ctx.backend,
+                            is_drop,
+                            step.is_raw,
+                            stmt,
+                            replaying_revision,
+                        ) {
                             tracing::debug!(
                                 revision = %rev.id,
                                 step = step.step_index,
@@ -3904,7 +3992,8 @@ mod tests {
             BackendDialect::Memgraph,
             false,
             false,
-            "CREATE CONSTRAINT ON (u:User) ASSERT u.id IS UNIQUE;"
+            "CREATE CONSTRAINT ON (u:User) ASSERT u.id IS UNIQUE;",
+            false
         ));
         let mg_drop = NetError::ExecutionError("No such constraint".into());
         assert!(is_idempotent_ddl_error(
@@ -3912,7 +4001,8 @@ mod tests {
             BackendDialect::Memgraph,
             true,
             false,
-            "DROP CONSTRAINT ON (u:User) ASSERT u.id IS UNIQUE;"
+            "DROP CONSTRAINT ON (u:User) ASSERT u.id IS UNIQUE;",
+            false
         ));
 
         let fk_exists = NetError::ExecutionError("Constraint already exists".into());
@@ -3921,7 +4011,8 @@ mod tests {
             BackendDialect::FalkorDb,
             false,
             false,
-            "GRAPH.CONSTRAINT CREATE g UNIQUE NODE User PROPERTIES 1 id"
+            "GRAPH.CONSTRAINT CREATE g UNIQUE NODE User PROPERTIES 1 id",
+            false
         ));
 
         let pg_exists = NetError::ExecutionError("SQLSTATE 42710: object already exists".into());
@@ -3930,14 +4021,16 @@ mod tests {
             BackendDialect::Postgres19,
             false,
             false,
-            "ALTER TABLE users ADD CONSTRAINT uk UNIQUE (id)"
+            "ALTER TABLE users ADD CONSTRAINT uk UNIQUE (id)",
+            false
         ));
         assert!(!is_idempotent_ddl_error(
             &pg_exists,
             BackendDialect::Neo4j,
             false,
             false,
-            "CREATE CONSTRAINT c FOR (u:User) REQUIRE u.id IS UNIQUE"
+            "CREATE CONSTRAINT c FOR (u:User) REQUIRE u.id IS UNIQUE",
+            false
         ));
 
         // Finding #11: raw steps, non-idempotent DDL, PG 42P01, and broad "not found" must NOT match.
@@ -3946,7 +4039,8 @@ mod tests {
             BackendDialect::Postgres19,
             false,
             true,
-            "ALTER TABLE users ADD CONSTRAINT uk UNIQUE (id)"
+            "ALTER TABLE users ADD CONSTRAINT uk UNIQUE (id)",
+            false
         ));
         let pg_undef_table =
             NetError::ExecutionError("SQLSTATE 42P01: relation \"users\" does not exist".into());
@@ -3955,7 +4049,8 @@ mod tests {
             BackendDialect::Postgres19,
             true,
             false,
-            "DROP INDEX users_email_idx"
+            "DROP INDEX users_email_idx",
+            false
         ));
         let neo_not_found =
             NetError::ExecutionError("Procedure or function not found in registry".into());
@@ -3964,8 +4059,73 @@ mod tests {
             BackendDialect::Neo4j,
             true,
             false,
-            "DROP CONSTRAINT foo"
+            "DROP CONSTRAINT foo",
+            false
         ));
+    }
+
+    #[test]
+    fn alter_property_graph_errors_are_only_swallowed_while_replaying_the_interrupted_revision() {
+        let drop_err = NetError::ExecutionError(
+            "SQLSTATE 42704: property graph element does not exist".into(),
+        );
+        let drop_stmt = "ALTER PROPERTY GRAPH g DROP VERTEX TABLES (\"users\");";
+        assert!(!is_idempotent_ddl_error(
+            &drop_err,
+            BackendDialect::Postgres19,
+            true,
+            false,
+            drop_stmt,
+            false
+        ));
+        assert!(is_idempotent_ddl_error(
+            &drop_err,
+            BackendDialect::Postgres19,
+            true,
+            false,
+            drop_stmt,
+            true
+        ));
+
+        let add_err = NetError::ExecutionError(
+            "SQLSTATE 42710: property graph element already exists".into(),
+        );
+        let add_stmt =
+            "ALTER PROPERTY GRAPH g ADD VERTEX TABLES (\"users\" KEY (\"id\") LABEL \"User\");";
+        assert!(!is_idempotent_ddl_error(
+            &add_err,
+            BackendDialect::Postgres19,
+            false,
+            false,
+            add_stmt,
+            false
+        ));
+        assert!(is_idempotent_ddl_error(
+            &add_err,
+            BackendDialect::Postgres19,
+            false,
+            false,
+            add_stmt,
+            true
+        ));
+
+        // A user raw graph statement stays non-idempotent even during a replay.
+        assert!(!is_idempotent_ddl_error(
+            &add_err,
+            BackendDialect::Postgres19,
+            false,
+            true,
+            add_stmt,
+            true
+        ));
+    }
+
+    #[test]
+    fn pgq_graph_exists_query_uses_search_path_aware_regclass_lookup() {
+        let query = pgq_graph_exists_sql();
+        assert!(query.contains("to_regclass($graph)"));
+        assert!(query.contains("relkind = 'g'"));
+        assert!(!query.contains("relname"));
     }
 
     #[tokio::test]

@@ -12,9 +12,9 @@ pub use checksum::{
     ChecksumManifest, normalize_checksum, sha256_bytes, sha256_hex, sha256_prefixed,
 };
 pub use compiler::{
-    CompileMigrationOptions, MigrationPlan, PlannedRevision, PlannedStep, TargetIdentity,
-    check_plan_guardrails, compile_plan, compute_plan_hash, default_database_for_target,
-    resolve_plan_database, resolve_target_identity_for_engine,
+    CompileMigrationOptions, GraphSyncMode, MigrationPlan, PlannedRevision, PlannedStep,
+    TargetIdentity, check_plan_guardrails, compile_plan, compute_plan_hash,
+    default_database_for_target, resolve_plan_database, resolve_target_identity_for_engine,
 };
 pub use loader::{
     VOYAGER_SUM_FILENAME, lint_migrations, lint_migrations_with_sum, load_migrations_dir,

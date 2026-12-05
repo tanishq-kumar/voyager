@@ -1555,9 +1555,22 @@ fn render_plan_text(plan: &MigrationPlan) -> String {
         let _ = writeln!(out, "allow_unsupported: true");
     }
     let _ = writeln!(out, "plan hash: {}", plan.plan_hash);
+    if !plan.graph_repair_ddl.is_empty() {
+        let _ = writeln!(out, "graph repair (only if the property graph is missing):");
+        for stmt in &plan.graph_repair_ddl {
+            let _ = writeln!(out, "  {stmt}");
+        }
+    }
     let _ = writeln!(out, "revisions ({}):", plan.revisions.len());
     for rev in &plan.revisions {
-        let _ = writeln!(out, "  {} [{}]", rev.id, rev.checksum);
+        match rev.graph_mode {
+            Some(mode) => {
+                let _ = writeln!(out, "  {} [{}] graph: {}", rev.id, rev.checksum, mode);
+            }
+            None => {
+                let _ = writeln!(out, "  {} [{}]", rev.id, rev.checksum);
+            }
+        }
         for step in &rev.steps {
             let _ = writeln!(
                 out,

@@ -42,3 +42,7 @@ harness = false
 [[bench]]
 name = "emitter_bench"
 harness = false
+
+[[bench]]
+name = "migrations_bench"
+harness = false
