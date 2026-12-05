@@ -2886,6 +2886,7 @@ impl PyQueryBuilder {
         let options = CompileOptions {
             graph_name,
             optimization_level: opt_level,
+            ..CompileOptions::default()
         };
 
         let compiled = match voyager_ogm::compile(&self.inner, parsed_dialect.clone(), &options) {
@@ -3319,6 +3320,12 @@ fn clear_query_cache() {
 #[pyfunction]
 fn version() -> &'static str {
     voyager_ogm::VERSION
+}
+
+/// Returns the shared SQL/PGQ guidance for a PostgreSQL server without SQL/PGQ support.
+#[pyfunction]
+fn pgq_unavailable_guidance(server_version: Option<String>) -> String {
+    voyager_drivers::introspect::pgq_unavailable_guidance(server_version.as_deref())
 }
 
 /// Native In-Memory Unit of Work for dirty entity state management.
@@ -4429,6 +4436,23 @@ impl PyNativeClient {
         })
     }
 
+    /// Synchronously ensures a PostgreSQL server supports SQL/PGQ (cached per physical connection).
+    fn ensure_pgq_support_sync(&self, py: Python<'_>) -> PyResult<()> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
+        let client = self.client.clone();
+        py.detach(|| get_tokio_runtime().block_on(async move { client.ensure_pgq_support().await }))
+            .map_err(net_err_to_py)
+    }
+
+    /// Asynchronously ensures a PostgreSQL server supports SQL/PGQ (cached per physical connection).
+    fn ensure_pgq_support<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeClient")?;
+        let client = self.client.clone();
+        tokio_future_into_py(py, async move {
+            client.ensure_pgq_support().await.map_err(net_err_to_py)
+        })
+    }
+
     /// Synchronously executes a query releasing the Python GIL during network I/O.
     ///
     /// Returns a row-backed result: decoded [`voyager_drivers::ResultValue`] rows
@@ -4884,6 +4908,35 @@ impl PyNativeTransaction {
         } else {
             false
         }
+    }
+
+    /// Synchronously ensures a PostgreSQL transaction supports SQL/PGQ (cached per physical connection).
+    fn ensure_pgq_support_sync(&self, py: Python<'_>) -> PyResult<()> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
+        self.ensure_active()?;
+        let mut tx = self.take()?;
+        let (tx, result) = py.detach(|| {
+            let result = get_tokio_runtime().block_on(async { tx.ensure_pgq_support().await });
+            (tx, result)
+        });
+        self.sync_state_from_handle(&tx);
+        self.put(tx);
+        result.map_err(net_err_to_py)
+    }
+
+    /// Asynchronously ensures a PostgreSQL transaction supports SQL/PGQ (cached per physical connection).
+    fn ensure_pgq_support<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        ensure_same_process(self.creator_pid, "NativeTransaction")?;
+        self.ensure_active()?;
+        let mut tx = self.take()?;
+        let inner = self.inner.clone();
+        let state = self.state.clone();
+        tokio_future_into_py(py, async move {
+            let result = tx.ensure_pgq_support().await;
+            state.store(native_transaction_state_code(tx.state()), Ordering::Release);
+            *inner.lock() = Some(tx);
+            result.map_err(net_err_to_py)
+        })
     }
 
     /// Synchronously executes a statement inside the transaction.
@@ -9606,6 +9659,7 @@ mod mig_tracing {
 #[pymodule]
 fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(pgq_unavailable_guidance, m)?)?;
     m.add_function(wrap_pyfunction!(enable_migration_logging, m)?)?;
     m.add_function(wrap_pyfunction!(generate_synthetic_stream, m)?)?;
     m.add_function(wrap_pyfunction!(compile_query_from_spec, m)?)?;

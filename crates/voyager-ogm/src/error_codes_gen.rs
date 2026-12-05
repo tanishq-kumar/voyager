@@ -49,6 +49,10 @@ impl ErrorCode {
         Self::ConfigError,
         Self::UntrustedSchemaCommand,
         Self::InvalidSchema,
+        Self::PostgresPgqUnavailable,
+        Self::FmtCheckFailed,
+        Self::NonInteractivePrompt,
+        Self::InvalidInput,
     ];
 
     /// Returns the static screaming-snake-case representation of this error code.
@@ -99,6 +103,10 @@ impl ErrorCode {
             Self::ConfigError => "CONFIG_ERROR",
             Self::UntrustedSchemaCommand => "UNTRUSTED_SCHEMA_COMMAND",
             Self::InvalidSchema => "INVALID_SCHEMA",
+            Self::PostgresPgqUnavailable => "POSTGRES_PGQ_UNAVAILABLE",
+            Self::FmtCheckFailed => "FMT_CHECK_FAILED",
+            Self::NonInteractivePrompt => "NON_INTERACTIVE_PROMPT",
+            Self::InvalidInput => "INVALID_INPUT",
         }
     }
 
@@ -151,6 +159,10 @@ impl ErrorCode {
             Self::ConfigError => "user",
             Self::UntrustedSchemaCommand => "user",
             Self::InvalidSchema => "user",
+            Self::PostgresPgqUnavailable => "engine",
+            Self::FmtCheckFailed => "user",
+            Self::NonInteractivePrompt => "user",
+            Self::InvalidInput => "user",
         }
     }
 }
@@ -202,6 +214,9 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("CONFIG_ERROR", "user"),
     ("UNTRUSTED_SCHEMA_COMMAND", "user"),
     ("INVALID_SCHEMA", "user"),
+    ("POSTGRES_PGQ_UNAVAILABLE", "engine"),
+    ("FMT_CHECK_FAILED", "user"),
+    ("NON_INTERACTIVE_PROMPT", "user"),
     ("SCHEMA_VALIDATION_ERROR", "user"),
     ("FIELD_CONSTRAINT_ERROR", "user"),
     ("DUCKDB_MULTISTATEMENT_PARAMS", "engine"),
@@ -215,4 +230,5 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("PROFILE_GUARDRAIL_NOT_ENFORCED", "user"),
     ("MIGRATION_STEP_WARNING", "engine"),
     ("BRIDGE_CANCEL_UNSUPPORTED", "engine"),
+    ("POSTGRES_PGQ_UNSUPPORTED", "engine"),
 ];

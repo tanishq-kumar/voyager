@@ -536,3 +536,37 @@ fn init_pyproject_force_preserves_other_sections_and_rejects_conflict() {
     assert!(!conflict.status.success());
     assert!(stderr(&conflict).contains("CONFIG_ERROR"));
 }
+
+#[test]
+fn config_show_json_uses_the_shared_warning_object_shape() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("voyager.toml"),
+        "[profiles.danger]\nallow_destructive = true\n",
+    )
+    .unwrap();
+
+    let output = base_cmd(&repo, &home)
+        .args(["config", "show", "--profile", "danger", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).expect("config show JSON");
+    let warnings = payload["warnings"].as_array().expect("warnings array");
+    assert!(!warnings.is_empty(), "{payload}");
+    for warning in warnings {
+        assert!(warning.is_object(), "warning must be an object: {warning}");
+        assert_eq!(warning["severity"], "warning", "{warning}");
+        assert!(
+            warning["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("allow_destructive")),
+            "{warning}"
+        );
+    }
+}

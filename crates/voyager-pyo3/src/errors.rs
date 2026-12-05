@@ -43,6 +43,7 @@ pub(crate) struct ConvertedError {
     pub(crate) path: Option<String>,
     pub(crate) reason: Option<&'static str>,
     pub(crate) warnings: Vec<String>,
+    pub(crate) extra_context: Vec<(&'static str, String)>,
 }
 
 fn is_connection_error_code(code: ErrorCode) -> bool {
@@ -227,6 +228,7 @@ pub(crate) fn prepare_err(
         path,
         reason,
         warnings,
+        extra_context: Vec::new(),
     }
 }
 
@@ -260,7 +262,7 @@ pub(crate) fn prepare_net_err_with_message(
 ) -> ConvertedError {
     let msg_str = msg.into();
     let native_code = native_code_for_net_error(err, Some(&msg_str));
-    prepare_err(
+    let mut converted = prepare_err(
         err.code(),
         msg_str,
         native_code,
@@ -268,7 +270,18 @@ pub(crate) fn prepare_net_err_with_message(
         None,
         Vec::new(),
         false,
-    )
+    );
+    if let voyager_drivers::NetError::PostgresPgqUnavailable { server_version, .. } = err {
+        converted
+            .extra_context
+            .push(("engine", "postgres".to_string()));
+        if let Some(version) = server_version {
+            converted
+                .extra_context
+                .push(("server_version", version.clone()));
+        }
+    }
+    converted
 }
 
 pub(crate) fn prepare_spec_err(error: &voyager_ogm::spec::SpecError) -> ConvertedError {
@@ -349,6 +362,9 @@ pub(crate) fn build_py_err(converted: ConvertedError) -> PyErr {
         }
         if let Some(reason) = converted.reason {
             let _ = ctx.set_item("reason", reason);
+        }
+        for (key, value) in &converted.extra_context {
+            let _ = ctx.set_item(key, value.as_str());
         }
 
         let _ = val.setattr("context", ctx);
@@ -521,6 +537,29 @@ mod tests {
         assert_eq!(tx_converted.kind, PyErrorKind::Transaction);
         assert_eq!(tx_converted.code, ErrorCode::TransactionError);
         assert_eq!(tx_converted.backend, Some("native"));
+    }
+
+    #[test]
+    fn prepare_pgq_unavailable_carries_engine_and_server_version_context() {
+        let err = voyager_drivers::NetError::PostgresPgqUnavailable {
+            message: "guidance".to_string(),
+            server_version: Some("18.4".to_string()),
+        };
+        let converted = prepare_net_err_with_message(&err, err.to_string());
+        assert_eq!(converted.code, ErrorCode::PostgresPgqUnavailable);
+        assert_eq!(converted.backend, Some("native"));
+        assert!(
+            converted
+                .extra_context
+                .iter()
+                .any(|(key, value)| *key == "engine" && value == "postgres")
+        );
+        assert!(
+            converted
+                .extra_context
+                .iter()
+                .any(|(key, value)| *key == "server_version" && value == "18.4")
+        );
     }
 
     #[test]

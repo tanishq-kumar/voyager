@@ -191,7 +191,11 @@ fn compile_json_includes_warnings_when_the_consumer_returns_them() {
         "warnings missing from {}",
         stdout(&output)
     );
-    assert!(stderr(&output).contains("warning:"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).is_empty(),
+        "JSON mode must not print warning text: {}",
+        stderr(&output)
+    );
 }
 
 #[test]
@@ -276,9 +280,20 @@ fn missing_input_file_exits_four() {
 }
 
 #[test]
-fn usage_errors_exit_two() {
-    let output = run(&["compile"]);
-    assert_eq!(output.status.code(), Some(2));
+fn usage_errors_exit_two_and_implicit_stdin_parses() {
+    // Empty implicit stdin is a usage error rather than an invalid spec.
+    let empty_stdin = run(&["compile"]);
+    assert_eq!(
+        empty_stdin.status.code(),
+        Some(2),
+        "{}",
+        stderr(&empty_stdin)
+    );
+    assert!(
+        stderr(&empty_stdin).contains("empty"),
+        "{}",
+        stderr(&empty_stdin)
+    );
 
     let valid = repo_root().join("spec/vectors/valid/basic-match-return.json");
     let output = run(&[
@@ -295,7 +310,7 @@ fn compile_unknown_dialect_emits_coded_unsupported_dialect() {
     let valid_str = valid.to_str().expect("vector path");
 
     let text_out = run(&["compile", valid_str, "--dialect", "not_a_dialect"]);
-    assert_eq!(text_out.status.code(), Some(1), "{}", stderr(&text_out));
+    assert_eq!(text_out.status.code(), Some(2), "{}", stderr(&text_out));
     let err = stderr(&text_out);
     assert!(
         err.contains("Unsupported query dialect: 'not_a_dialect'"),
@@ -311,7 +326,7 @@ fn compile_unknown_dialect_emits_coded_unsupported_dialect() {
         "--format",
         "json",
     ]);
-    assert_eq!(json_out.status.code(), Some(1), "{}", stderr(&json_out));
+    assert_eq!(json_out.status.code(), Some(2), "{}", stderr(&json_out));
     let payload: Value =
         serde_json::from_slice(&json_out.stderr).expect("JSON error payload on stderr");
     assert_eq!(payload["code"], "UNSUPPORTED_DIALECT");
@@ -336,6 +351,50 @@ fn doctor_without_uri_reports_only_build_facts() {
     );
     assert!(text.contains("query spec: v1 revision 1"), "{text}");
     assert!(!text.contains("latency:"), "no connection was made: {text}");
+}
+
+fn run_in_dir(args: &[&str], dir: &Path) -> Output {
+    Command::new(bin())
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run voyager binary in directory")
+}
+
+#[test]
+fn doctor_json_carries_config_safety_warnings_in_the_payload() {
+    let dir = std::env::temp_dir().join(format!(
+        "voyager-config-warning-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("voyager.toml"),
+        "[profiles.danger]\nallow_destructive = true\n",
+    )
+    .unwrap();
+
+    let text = run_in_dir(&["doctor", "--profile", "danger"], &dir);
+    assert!(text.status.success(), "{}", stderr(&text));
+    assert!(
+        stderr(&text).contains("Profile 'danger' enables allow_destructive=true"),
+        "{}",
+        stderr(&text)
+    );
+
+    let json = run_in_dir(&["doctor", "--profile", "danger", "--format", "json"], &dir);
+    assert!(json.status.success(), "{}", stderr(&json));
+    assert!(stderr(&json).is_empty(), "{}", stderr(&json));
+    let payload: Value = serde_json::from_str(&stdout(&json)).expect("doctor JSON");
+    let warnings = payload["warnings"].as_array().expect("warnings array");
+    assert!(
+        warnings.iter().any(|warning| warning["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Profile 'danger'"))),
+        "{payload}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -441,6 +500,9 @@ fn help_documents_exit_codes_for_the_root_and_subcommands() {
         vec!["compile", "--help"],
         vec!["validate", "--help"],
         vec!["introspect", "--help"],
+        vec!["fmt", "--help"],
+        vec!["errors", "--help"],
+        vec!["completions", "--help"],
     ] {
         let output = run(&args);
         assert!(output.status.success(), "{}", stderr(&output));
@@ -744,8 +806,9 @@ mod pg_stub_tests {
         out
     }
 
-    fn spawn_pg_without_pgq(
+    fn spawn_pg_with_pgq_flag(
         server_version: &'static str,
+        pgq_supported: bool,
     ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -770,7 +833,12 @@ mod pg_stub_tests {
                 let reply = if query.contains("SHOW server_version") {
                     pg_single_text_row("server_version", server_version)
                 } else if query.contains("pg_propgraph_element") {
-                    pg_single_text_row("json_build_object", r#"{"pgq": false, "age": false}"#)
+                    let body = if pgq_supported {
+                        r#"{"pgq": true, "age": false}"#
+                    } else {
+                        r#"{"pgq": false, "age": false}"#
+                    };
+                    pg_single_text_row("json_build_object", body)
                 } else {
                     pg_single_text_row("?column?", "1")
                 };
@@ -780,6 +848,56 @@ mod pg_stub_tests {
             }
         });
         (addr, handle)
+    }
+
+    fn spawn_pg_without_pgq(
+        server_version: &'static str,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        spawn_pg_with_pgq_flag(server_version, false)
+    }
+
+    #[test]
+    fn doctor_json_reports_coded_pgq_warning_or_clean_pgq_support() {
+        let (addr_no, h_no) = spawn_pg_with_pgq_flag("19.0", false);
+        let out_no = run(&[
+            "doctor",
+            "--uri",
+            &format!("postgresql://postgres:zz@{addr_no}/voyager_graph"),
+            "--format",
+            "json",
+        ]);
+        let _ = h_no.join();
+        assert!(out_no.status.success(), "{}", stderr(&out_no));
+        assert!(stderr(&out_no).is_empty(), "stderr: {}", stderr(&out_no));
+        let payload_no: Value = serde_json::from_str(&stdout(&out_no)).expect("doctor json");
+        assert_eq!(payload_no["status"], "ok");
+        assert_eq!(payload_no["server_version"], "19.0");
+        assert_eq!(payload_no["pgq_supported"], Value::Bool(false));
+        let warnings = payload_no["warnings"].as_array().expect("warnings array");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["code"], "POSTGRES_PGQ_UNSUPPORTED");
+        assert_eq!(warnings[0]["severity"], "warning");
+        let wmsg = warnings[0]["message"].as_str().expect("warning message");
+        assert!(wmsg.contains("DuckPGQ"), "{wmsg}");
+
+        let (addr_yes, h_yes) = spawn_pg_with_pgq_flag("19beta3", true);
+        let out_yes = run(&[
+            "doctor",
+            "--uri",
+            &format!("postgresql://postgres:zz@{addr_yes}/voyager_graph"),
+            "--format",
+            "json",
+        ]);
+        let _ = h_yes.join();
+        assert!(out_yes.status.success(), "{}", stderr(&out_yes));
+        let payload_yes: Value = serde_json::from_str(&stdout(&out_yes)).expect("doctor json");
+        assert_eq!(payload_yes["status"], "ok");
+        assert_eq!(payload_yes["server_version"], "19beta3");
+        assert_eq!(payload_yes["pgq_supported"], Value::Bool(true));
+        assert_eq!(
+            payload_yes["warnings"].as_array().expect("warnings").len(),
+            0
+        );
     }
 
     #[test]
@@ -799,15 +917,15 @@ mod pg_stub_tests {
         );
         let err = stderr(&doctor);
         assert!(
-            err.contains("warning: PostgreSQL 19.0 does not support SQL/PGQ"),
+            err.contains("warning: PostgreSQL 19.0 has no SQL/PGQ support"),
             "{err}"
         );
         assert!(
-            err.contains("SQL/PGQ queries will fail on this server"),
+            err.contains("DuckPGQ (the only generally available SQL/PGQ target)"),
             "{err}"
         );
         assert!(
-            err.contains("experimental: PostgreSQL 19 Beta 1-3 and 20 development builds"),
+            err.contains("PostgreSQL 19 Beta 1-3 or 20 development build"),
             "{err}"
         );
 
@@ -821,11 +939,7 @@ mod pg_stub_tests {
         assert_eq!(introspect.status.code(), Some(5), "{}", stderr(&introspect));
         let err = stderr(&introspect);
         assert!(
-            err.contains("PostgreSQL 19.0 does not support SQL/PGQ"),
-            "{err}"
-        );
-        assert!(
-            err.contains("experimental: PostgreSQL 19 Beta 1-3 and 20 development builds"),
+            err.contains("PostgreSQL 19.0 has no SQL/PGQ support"),
             "{err}"
         );
     }
@@ -1071,6 +1185,9 @@ fn short_and_long_help_share_summary_and_hide_internals() {
         Some("introspect"),
         Some("compile"),
         Some("validate"),
+        Some("fmt"),
+        Some("errors"),
+        Some("completions"),
     ] {
         let short_args: Vec<&str> = subcommand.into_iter().chain(["-h"]).collect();
         let long_args: Vec<&str> = subcommand.into_iter().chain(["--help"]).collect();
@@ -1096,4 +1213,519 @@ fn short_and_long_help_share_summary_and_hide_internals() {
             }
         }
     }
+}
+
+fn contains_spinner_or_ansi(text: &str) -> bool {
+    const SPINNER_CHARS: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    text.contains('\x1b') || text.contains('\r') || text.chars().any(|c| SPINNER_CHARS.contains(&c))
+}
+
+#[test]
+fn piped_output_never_emits_ansi_or_spinner_frames() {
+    let spec = r#"{"spec_version":1,"matches":[{"paths":[[["node","p",["Person"]]]]}],"projections":[["field","p","name",null]]}"#;
+
+    let commands: Vec<Output> = vec![
+        run(&["doctor"]),
+        run(&["doctor", "--format", "json"]),
+        run(&["errors"]),
+        run(&["errors", "INVALID_SPEC"]),
+        run_with_stdin(&["compile", "-d", "cypher"], spec.as_bytes()),
+        run_with_stdin(&["validate", "--format", "json"], spec.as_bytes()),
+        run_with_stdin(&["fmt"], spec.as_bytes()),
+    ];
+    for output in commands {
+        let out = stdout(&output);
+        let err = stderr(&output);
+        assert!(
+            !contains_spinner_or_ansi(&out),
+            "unexpected ANSI/spinner in stdout: {out:?}"
+        );
+        assert!(
+            !contains_spinner_or_ansi(&err),
+            "unexpected ANSI/spinner in stderr: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn color_flags_and_no_color_env_work_as_documented() {
+    let auto_piped = run(&["doctor"]);
+    assert!(auto_piped.status.success());
+    assert!(!stdout(&auto_piped).contains('\x1b'));
+
+    let forced_color = run(&["--color", "always", "doctor"]);
+    assert!(forced_color.status.success());
+    assert!(
+        stdout(&forced_color).contains("\x1b["),
+        "expected ANSI escapes with --color always: {:?}",
+        stdout(&forced_color)
+    );
+
+    let never_color = run(&["--color", "never", "doctor"]);
+    assert!(never_color.status.success());
+    assert!(!stdout(&never_color).contains('\x1b'));
+
+    let no_color_env = Command::new(bin())
+        .args(["doctor"])
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run voyager doctor");
+    assert!(no_color_env.status.success());
+    assert!(!stdout(&no_color_env).contains('\x1b'));
+
+    // Even with --color always, --format json stdout remains valid JSON with zero ANSI.
+    let json_with_color = run(&["--color", "always", "doctor", "--format", "json"]);
+    assert!(json_with_color.status.success());
+    let json_out = stdout(&json_with_color);
+    assert!(!json_out.contains('\x1b'), "{json_out}");
+    let parsed: Value = serde_json::from_str(&json_out).expect("valid JSON");
+    assert_eq!(parsed["status"], "ok");
+}
+
+#[test]
+fn doctor_and_validate_json_modes_cover_success_and_coded_failures() {
+    let doc_ok = run(&["doctor", "--format", "json"]);
+    assert!(doc_ok.status.success(), "{}", stderr(&doc_ok));
+    let doc_json: Value = serde_json::from_str(&stdout(&doc_ok)).expect("doctor JSON");
+    assert_eq!(doc_json["status"], "ok");
+    assert!(doc_json["version"].is_string());
+    assert!(doc_json["supported_dialects"].is_array());
+
+    // Connection failure in doctor --format json returns coded JSON on stderr.
+    let doc_err = run(&["doctor", "--uri", "bolt://127.0.0.1:1", "--format", "json"]);
+    assert_eq!(doc_err.status.code(), Some(3));
+    let doc_err_json: Value = serde_json::from_str(&stderr(&doc_err)).expect("doctor err JSON");
+    assert_eq!(doc_err_json["severity"], "error");
+    assert!(doc_err_json["code"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(doc_err_json["cause_kind"].is_string());
+
+    // Usage error in JSON mode also emits coded JSON (INVALID_INPUT) and exits 2.
+    let usage_err = run(&["doctor", "--unknown-flag", "--format", "json"]);
+    assert_eq!(usage_err.status.code(), Some(2));
+    let usage_json: Value = serde_json::from_str(&stderr(&usage_err)).expect("usage err JSON");
+    assert_eq!(usage_json["code"], "INVALID_INPUT");
+    assert_eq!(usage_json["severity"], "error");
+
+    // Validate JSON success & failure with implicit stdin.
+    let valid_spec = r#"{"spec_version":1,"matches":[{"paths":[[["node","p",["Person"]]]]}],"projections":[["field","p","name",null]]}"#;
+    let val_ok = run_with_stdin(&["validate", "--format", "json"], valid_spec.as_bytes());
+    assert!(val_ok.status.success(), "{}", stderr(&val_ok));
+    let val_json: Value = serde_json::from_str(&stdout(&val_ok)).expect("validate JSON");
+    assert_eq!(val_json["valid"], Value::Bool(true));
+
+    let invalid_spec = r#"{"spec_version":1,"bogus":true}"#;
+    let val_err = run_with_stdin(&["validate", "--format", "json"], invalid_spec.as_bytes());
+    assert_eq!(val_err.status.code(), Some(1));
+    let val_err_json: Value = serde_json::from_str(&stderr(&val_err)).expect("validate err JSON");
+    assert_eq!(val_err_json["code"], "INVALID_SPEC");
+    assert_eq!(val_err_json["severity"], "error");
+}
+
+#[test]
+fn multi_dialect_compile_and_explain_optimizations() {
+    // Query with redundant equality WHERE that predicate pushdown optimizes into inline property pattern.
+    let spec = serde_json::json!({
+        "spec_version": 1,
+        "matches": [{
+            "paths": [[["node", "p", ["Person"]]]],
+            "where": ["bin", "eq", ["prop", "p", "city"], ["lit", "London"]]
+        }],
+        "projections": [["field", "p", "name", null]]
+    });
+    let input_bytes = serde_json::to_vec(&spec).unwrap();
+
+    let text_out = run_with_stdin(
+        &[
+            "compile",
+            "--dialect",
+            "cypher,sql_pgq,iso_gql,duck_pgq",
+            "--explain-optimizations",
+        ],
+        &input_bytes,
+    );
+    assert!(text_out.status.success(), "{}", stderr(&text_out));
+    let out = stdout(&text_out);
+    for section in [
+        "-- [cypher]",
+        "-- [sql_pgq]",
+        "-- [iso_gql]",
+        "-- [duck_pgq]",
+    ] {
+        assert!(out.contains(section), "missing {section} in:\n{out}");
+    }
+    let err = stderr(&text_out);
+    assert!(err.contains("Optimizations [cypher]"), "{err}");
+
+    let json_out = run_with_stdin(
+        &[
+            "compile",
+            "--dialect",
+            "cypher,sql_pgq",
+            "--format",
+            "json",
+            "--explain-optimizations",
+        ],
+        &input_bytes,
+    );
+    assert!(json_out.status.success(), "{}", stderr(&json_out));
+    let payload: Value = serde_json::from_str(&stdout(&json_out)).expect("multi-dialect JSON");
+    for dialect in ["cypher", "sql_pgq"] {
+        assert!(payload[dialect]["statement"].is_string(), "{payload}");
+        let changes = payload[dialect]["optimizations"]["changes"]
+            .as_array()
+            .expect("optimizations.changes array");
+        assert!(
+            !changes.is_empty(),
+            "expected non-empty optimization report for {dialect}"
+        );
+    }
+
+    // Invalid dialect inside comma list reports coded UNSUPPORTED_DIALECT.
+    let bad = run_with_stdin(
+        &[
+            "compile",
+            "--dialect",
+            "cypher,unknown_engine",
+            "--format",
+            "json",
+        ],
+        &input_bytes,
+    );
+    assert_eq!(bad.status.code(), Some(2));
+    let bad_json: Value = serde_json::from_str(&stderr(&bad)).expect("bad dialect JSON");
+    assert_eq!(bad_json["code"], "UNSUPPORTED_DIALECT");
+    assert_eq!(bad_json["context"]["dialect"], "unknown_engine");
+}
+
+#[test]
+fn completions_generates_scripts_for_all_four_shells() {
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let output = run(&["completions", shell]);
+        assert!(
+            output.status.success(),
+            "completions {shell}: {}",
+            stderr(&output)
+        );
+        let text = stdout(&output);
+        assert!(
+            text.contains("voyager"),
+            "completions {shell} missing binary name"
+        );
+    }
+}
+
+#[test]
+fn fmt_roundtrip_check_idempotence_and_preserves_property_order() {
+    let dir = std::env::temp_dir().join(format!("voyager-fmt-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec_path = dir.join("query.spec.json");
+    let raw = r#"{"projections":[["field","p","name",null]],"matches":[{"paths":[[["node","p",["Person"],{"z":["lit",1],"a":["lit",2]}]]]}],"spec_version":1}"#;
+    std::fs::write(&spec_path, raw).unwrap();
+    let path_str = spec_path.to_str().unwrap();
+
+    // `--check` fails on unformatted input with FMT_CHECK_FAILED.
+    let check_fail = run(&["fmt", path_str, "--check", "--format", "json"]);
+    assert_eq!(check_fail.status.code(), Some(1));
+    let err_json: Value = serde_json::from_str(&stderr(&check_fail)).expect("fmt check JSON error");
+    assert_eq!(err_json["code"], "FMT_CHECK_FAILED");
+
+    // Formatting updates in-place cleanly.
+    let fmt_ok = run(&["fmt", path_str]);
+    assert!(fmt_ok.status.success(), "{}", stderr(&fmt_ok));
+    let once = std::fs::read_to_string(&spec_path).unwrap();
+    assert!(once.ends_with('\n'));
+    assert!(once.contains("  \"spec_version\": 1"));
+    // Property map key order ("z" before "a") MUST be preserved for $p0/$p1 parameter numbering.
+    let z_pos = once.find("\"z\"").unwrap();
+    let a_pos = once.find("\"a\"").unwrap();
+    assert!(z_pos < a_pos, "property map order mutated:\n{once}");
+
+    // Second pass is idempotent and `--check` now succeeds.
+    let fmt_twice = run(&["fmt", path_str]);
+    assert!(fmt_twice.status.success());
+    assert_eq!(std::fs::read_to_string(&spec_path).unwrap(), once);
+    let check_pass = run(&["fmt", path_str, "--check"]);
+    assert!(check_pass.status.success(), "{}", stderr(&check_pass));
+
+    // Implicit piped stdin formats to stdout without mutating disk.
+    let stdin_fmt = run_with_stdin(&["fmt"], raw.as_bytes());
+    assert!(stdin_fmt.status.success(), "{}", stderr(&stdin_fmt));
+    assert_eq!(stdout(&stdin_fmt), once);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fmt_stdout_json_includes_formatted_content_without_touching_the_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "voyager-fmt-stdout-json-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec_path = dir.join("query.spec.json");
+    let raw = r#"{"projections":[["field","p","name",null]],"matches":[{"paths":[[["node","p",["Person"]]]]}],"spec_version":1}"#;
+    std::fs::write(&spec_path, raw).unwrap();
+    let path_str = spec_path.to_str().unwrap();
+
+    let output = run(&["fmt", path_str, "--stdout", "--format", "json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).expect("fmt stdout JSON");
+    assert_eq!(payload["changed"], Value::Bool(true));
+    let content = payload["content"].as_str().expect("formatted content");
+    assert!(content.contains("  \"spec_version\": 1"), "{content}");
+    assert_eq!(std::fs::read_to_string(&spec_path).unwrap(), raw);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn fmt_resolves_symlinks_and_keeps_the_link() {
+    use std::os::unix::fs::symlink;
+
+    let dir = std::env::temp_dir().join(format!("voyager-fmt-symlink-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("target.json");
+    let link = dir.join("link.json");
+    let raw = r#"{"projections":[["field","p","name",null]],"matches":[{"paths":[[["node","p",["Person"]]]]}],"spec_version":1}"#;
+    std::fs::write(&target, raw).unwrap();
+    symlink(&target, &link).unwrap();
+
+    let output = run(&["fmt", link.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "fmt replaced the symlink itself"
+    );
+    let formatted = std::fs::read_to_string(&target).unwrap();
+    assert!(formatted.contains("  \"spec_version\": 1"), "{formatted}");
+    assert_ne!(formatted, raw);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn fmt_refuses_to_replace_a_read_only_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir =
+        std::env::temp_dir().join(format!("voyager-fmt-readonly-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec_path = dir.join("query.spec.json");
+    let raw = r#"{"projections":[["field","p","name",null]],"matches":[{"paths":[[["node","p",["Person"]]]]}],"spec_version":1}"#;
+    std::fs::write(&spec_path, raw).unwrap();
+    std::fs::set_permissions(&spec_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let output = run(&["fmt", spec_path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(&spec_path).unwrap(), raw);
+    assert!(
+        std::fs::read_dir(&dir).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("voyager-tmp-")
+        }),
+        "temporary file left behind"
+    );
+
+    std::fs::set_permissions(&spec_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn duplicate_dialects_are_deduplicated_with_a_json_warning() {
+    let document = valid_vector("basic-match-return.json");
+    let spec = serde_json::to_vec(&document["spec"]).expect("serialize spec");
+    let output = run_with_stdin(
+        &["compile", "--dialect", "cypher,cypher", "--format", "json"],
+        &spec,
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).expect("compile JSON");
+    assert!(payload["statement"].is_string(), "{payload}");
+    let warnings = payload["warnings"].as_array().expect("warnings array");
+    assert_eq!(warnings.len(), 1, "{payload}");
+    assert_eq!(warnings[0]["severity"], "warning");
+    assert!(
+        warnings[0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("more than once")),
+        "{payload}"
+    );
+
+    let text = run_with_stdin(&["compile", "--dialect", "cypher,cypher"], &spec);
+    assert!(text.status.success(), "{}", stderr(&text));
+    assert!(!stdout(&text).contains("-- [cypher]"));
+    assert!(stderr(&text).contains("warning:"), "{}", stderr(&text));
+}
+
+#[test]
+fn json_compile_failure_carries_warnings_into_the_error_payload() {
+    let document = valid_vector("projection-exists-subquery.json");
+    let mut spec = document["spec"].clone();
+    spec["matches"][0]["path_mode"] = Value::String("trail".to_string());
+    let output = run_with_stdin(
+        &["compile", "--dialect", "falkordb", "--format", "json"],
+        spec.to_string().as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        !stderr(&output).contains("warning:"),
+        "stderr must contain only the JSON error: {}",
+        stderr(&output)
+    );
+    let payload: Value = serde_json::from_str(&stderr(&output)).expect("failure JSON");
+    let warnings = payload["warnings"].as_array().expect("failure warnings");
+    assert!(!warnings.is_empty(), "{payload}");
+    assert_eq!(warnings[0]["severity"], "warning");
+    assert!(
+        warnings[0]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("path search modes")),
+        "{payload}"
+    );
+}
+
+#[test]
+fn attached_short_format_value_selects_json_for_usage_errors() {
+    let output = run(&["compile", "--bogus", "-fjson"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stderr(&output)).expect("usage error JSON");
+    assert_eq!(payload["severity"], "error");
+    assert!(payload["code"].is_string(), "{payload}");
+}
+
+#[test]
+fn combined_short_flags_select_json_for_usage_errors() {
+    for args in [
+        vec!["compile", "-qfjson", "--bogus"],
+        vec!["compile", "-qf", "json", "--bogus"],
+    ] {
+        let output = run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        let payload: Value = serde_json::from_str(&stderr(&output)).expect("usage error JSON");
+        assert_eq!(payload["severity"], "error", "{args:?}: {payload}");
+        assert!(payload["code"].is_string(), "{args:?}: {payload}");
+    }
+}
+
+#[test]
+fn doctor_json_records_the_uri_only_option_warning() {
+    let env_file = std::env::temp_dir().join(format!(
+        "voyager-doctor-uri-only-{}.env",
+        std::process::id()
+    ));
+    std::fs::write(&env_file, "").unwrap();
+    let env_file = env_file.to_str().unwrap().to_string();
+
+    for args in [
+        vec!["doctor", "--username", "bob", "--format", "json"],
+        vec![
+            "doctor",
+            "--username",
+            "bob",
+            "--format",
+            "json",
+            "--env-file",
+            env_file.as_str(),
+        ],
+    ] {
+        let output = run(&args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        assert!(stderr(&output).is_empty(), "{args:?}: {}", stderr(&output));
+        let payload: Value = serde_json::from_str(&stdout(&output)).expect("doctor JSON");
+        let warnings = payload["warnings"].as_array().expect("warnings array");
+        assert!(
+            warnings.iter().any(|warning| warning["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("only apply to doctor --uri"))),
+            "{args:?}: {payload}"
+        );
+    }
+
+    let _ = std::fs::remove_file(&env_file);
+}
+
+#[test]
+fn errors_subcommand_lists_all_and_looks_up_every_registered_code() {
+    let list_json_out = run(&["errors", "--format", "json"]);
+    assert!(list_json_out.status.success(), "{}", stderr(&list_json_out));
+    let list_payload: Value = serde_json::from_str(&stdout(&list_json_out)).expect("errors list");
+    let entries = list_payload["diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    assert!(!entries.is_empty());
+
+    let registry_text = std::fs::read_to_string(repo_root().join("spec/diagnostics/registry.toml"))
+        .expect("read registry.toml");
+    let registered_codes: Vec<String> = registry_text
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_prefix("code = \"")
+                .and_then(|rest| rest.strip_suffix('"'))
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(entries.len(), registered_codes.len());
+
+    for code in &registered_codes {
+        let out_json = run(&["errors", code, "--format", "json"]);
+        assert!(
+            out_json.status.success(),
+            "voyager errors {code} failed: {}",
+            stderr(&out_json)
+        );
+        let entry: Value = serde_json::from_str(&stdout(&out_json)).expect("error entry JSON");
+        assert_eq!(entry["code"].as_str(), Some(code.as_str()));
+        assert!(!entry["summary"].as_str().unwrap_or("").is_empty());
+        assert!(!entry["why"].as_str().unwrap_or("").is_empty());
+        assert!(!entry["fix"].as_str().unwrap_or("").is_empty());
+    }
+
+    let missing = run(&["errors", "NO_SUCH_CODE_XYZ", "--format", "json"]);
+    assert_eq!(missing.status.code(), Some(1));
+    let err_json: Value = serde_json::from_str(&stderr(&missing)).expect("unknown code JSON");
+    assert_eq!(err_json["code"], "INVALID_INPUT");
+}
+
+#[test]
+fn non_interactive_prompt_fails_fast_with_yes_hint() {
+    let dir = std::env::temp_dir().join(format!("voyager-prompt-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_str = dir.to_str().unwrap();
+
+    let first = run(&["init", "--dir", dir_str]);
+    assert!(first.status.success(), "{}", stderr(&first));
+
+    let blocked = run(&[
+        "--non-interactive",
+        "init",
+        "--dir",
+        dir_str,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(blocked.status.code(), Some(2));
+    let err_json: Value = serde_json::from_str(&stderr(&blocked)).expect("prompt err JSON");
+    assert_eq!(err_json["code"], "NON_INTERACTIVE_PROMPT");
+    let msg = err_json["message"].as_str().unwrap_or("");
+    assert!(msg.contains("--yes"), "{msg}");
+
+    let confirmed = run(&["--yes", "init", "--dir", dir_str]);
+    assert!(confirmed.status.success(), "{}", stderr(&confirmed));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

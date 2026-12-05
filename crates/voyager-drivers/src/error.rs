@@ -7,6 +7,7 @@ pub type Result<T> = std::result::Result<T, NetError>;
 
 /// Represents errors that can occur during network transport, connection pooling, and protocol parsing.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum NetError {
     /// Failed to establish a physical socket connection to the target database host.
     #[error("{0}")]
@@ -71,6 +72,15 @@ pub enum NetError {
     /// Caller passed an execution option unsupported by the target backend.
     #[error("Unsupported option: {0}")]
     UnsupportedOption(String),
+
+    /// Target PostgreSQL server lacks SQL/PGQ property graph support.
+    #[error("{message}")]
+    PostgresPgqUnavailable {
+        /// Actionable guidance naming supported alternatives.
+        message: String,
+        /// PostgreSQL server version reported by the probe, when known.
+        server_version: Option<String>,
+    },
 }
 
 impl NetError {
@@ -107,6 +117,7 @@ impl NetError {
             Self::ArrowError(_) => voyager_ogm::ErrorCode::ArrowError,
             Self::Cancelled(_) => voyager_ogm::ErrorCode::Cancelled,
             Self::UnsupportedOption(_) => voyager_ogm::ErrorCode::UnsupportedOption,
+            Self::PostgresPgqUnavailable { .. } => voyager_ogm::ErrorCode::PostgresPgqUnavailable,
         }
     }
 }
