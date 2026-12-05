@@ -919,6 +919,11 @@ _NON_TRANSPORT_ERROR_CODES: frozenset[str] = frozenset(
         "UNKNOWN_RELATIONSHIP_TYPE",
         "PROPERTY_TYPE_MISMATCH",
         "INCOMPATIBLE_ENDPOINTS",
+        "UNKNOWN_PROPERTY",
+        "UNIQUE_VIOLATION",
+        "NOT_NULL_VIOLATION",
+        "UNKNOWN_DATABASE",
+        "UNKNOWN_FUNCTION",
         "UNSUPPORTED_TOPOLOGY_VERSION",
         "INVALID_CLAUSE",
         "INVALID_SPEC",
@@ -952,6 +957,15 @@ _NON_TRANSPORT_ERROR_CODES: frozenset[str] = frozenset(
 )
 
 
+def _native_code_is_semantic(native_code: str) -> bool:
+    """Classifies a native SQLSTATE or Neo4j status as a non-transport query error."""
+    if native_code.startswith("Neo.ClientError."):
+        return True
+    return len(native_code) == 5 and not (
+        native_code.startswith(("08", "53")) or native_code in ("57P01", "57P02", "57P03")
+    )
+
+
 def _is_query_semantic_error(exc: Exception) -> bool:
     """Checks if the exception represents a query syntax, semantic, or constraint error.
 
@@ -968,14 +982,14 @@ def _is_query_semantic_error(exc: Exception) -> bool:
         if code == "PROTOCOL_ERROR":
             ctx = getattr(exc, "context", None)
             native_code = ctx.get("native_code") if isinstance(ctx, dict) else None
-            if isinstance(native_code, str):
-                if native_code.startswith("Neo.ClientError."):
-                    return True
-                if len(native_code) == 5 and not (
-                    native_code.startswith(("08", "53"))
-                    or native_code in ("57P01", "57P02", "57P03")
-                ):
-                    return True
+            if isinstance(native_code, str) and _native_code_is_semantic(native_code):
+                return True
+
+    # Driver exceptions carry their server code in `sqlstate`, `pgcode`, `diag.sqlstate`,
+    # or a Neo4j `code` attribute even when their message text is opaque.
+    native_code = extract_native_error_code(exc)
+    if native_code is not None and _native_code_is_semantic(native_code):
+        return True
 
     raw, _ = _safe_exc_str(exc)
     if NativeCircuitRouter.is_semantic_error(raw):

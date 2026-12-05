@@ -794,7 +794,7 @@ fn pgq_sync_coalesces_once_per_revision_and_100_node_chain_compiles() {
             upgrade: vec![MigrationStep::AddIndex {
                 entity: EntityKind::Node,
                 labels_or_types: vec!["ZzA".to_string()],
-                properties: vec!["tag".to_string()],
+                properties: vec!["id".to_string()],
                 index_type: "BTREE".to_string(),
                 name: None,
                 options: None,
@@ -868,6 +868,226 @@ fn pgq_sync_coalesces_once_per_revision_and_100_node_chain_compiles() {
     )
     .unwrap();
     assert_eq!(big_plan.revisions.len(), 100);
+}
+
+#[test]
+fn pgq_100_revision_chain_uses_one_rebuild_then_in_place_alters() {
+    let tmp = tempdir().expect("tempdir");
+    let mut prev: Option<String> = None;
+    for i in 0..100 {
+        let id = format!("{i:04}_n");
+        let label = format!("ZzPgqChain{i}");
+        write_json(
+            tmp.path(),
+            &format!("{id}.json"),
+            &MigrationRevision {
+                schema_version: MIGRATION_SCHEMA_VERSION,
+                id: id.clone(),
+                parent: prev.clone(),
+                description: None,
+                upgrade: vec![MigrationStep::CreateNode(NodeStepSpec {
+                    name: label.clone(),
+                    labels: vec![label],
+                    primary_key: Some("id".to_string()),
+                    properties: BTreeMap::from([(
+                        "id".to_string(),
+                        PropertyStepSpec {
+                            type_name: Some("STRING".to_string()),
+                            nullable: false,
+                            primary_key: true,
+                            ..PropertyStepSpec::default()
+                        },
+                    )]),
+                    fulltext_indexes: Vec::new(),
+                    description: None,
+                })],
+                downgrade: Vec::new(),
+            },
+        );
+        prev = Some(id);
+    }
+
+    let chain = load_migrations_dir(tmp.path()).unwrap();
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Postgres19,
+        &CompileMigrationOptions {
+            graph_name: Some("zz_pgq531_chain".to_string()),
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+
+    let statements: Vec<&str> = plan.all_statements();
+    let creates = statements
+        .iter()
+        .filter(|s| s.contains("CREATE PROPERTY GRAPH"))
+        .count();
+    let alters = statements
+        .iter()
+        .filter(|s| s.trim_start().starts_with("ALTER PROPERTY GRAPH"))
+        .count();
+    assert_eq!(creates, 1, "one full graph rebuild per run");
+    assert_eq!(alters, 99, "later revisions use in-place graph changes");
+    assert_eq!(plan.revisions[0].graph_mode, Some(GraphSyncMode::Rebuild));
+    assert!(
+        plan.revisions[1..]
+            .iter()
+            .all(|rev| rev.graph_mode == Some(GraphSyncMode::InPlace))
+    );
+    assert!(
+        plan.revisions[0]
+            .steps
+            .iter()
+            .flat_map(|s| &s.statements)
+            .any(|s| s.contains("CREATE PROPERTY GRAPH zz_pgq531_chain"))
+    );
+    assert!(plan.revisions[1..].iter().all(|rev| {
+        rev.steps
+            .iter()
+            .flat_map(|s| &s.statements)
+            .all(|s| !s.contains("CREATE PROPERTY GRAPH"))
+    }));
+}
+
+#[test]
+fn pgq_property_change_uses_in_place_drop_and_add_without_recreate() {
+    let tmp = tempdir().expect("tempdir");
+    write_json(tmp.path(), "0001_node.json", &sample_rev1());
+    write_json(
+        tmp.path(),
+        "0002_prop.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0002_prop".to_string(),
+            parent: Some("0001_user".to_string()),
+            description: None,
+            upgrade: vec![MigrationStep::AddProperty {
+                entity: EntityKind::Node,
+                label_or_type: "ZzMig120User".to_string(),
+                property: "nickname".to_string(),
+                spec: PropertyStepSpec {
+                    type_name: Some("STRING".to_string()),
+                    ..PropertyStepSpec::default()
+                },
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+
+    let chain = load_migrations_dir(tmp.path()).unwrap();
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Postgres19,
+        &CompileMigrationOptions {
+            graph_name: Some("zz_pgq531_prop".to_string()),
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(plan.revisions[1].graph_mode, Some(GraphSyncMode::InPlace));
+    let rev2: Vec<&str> = plan.revisions[1]
+        .steps
+        .iter()
+        .flat_map(|s| s.statements.iter().map(String::as_str))
+        .collect();
+    assert!(!rev2.iter().any(|s| s.contains("CREATE PROPERTY GRAPH")));
+    assert!(
+        rev2.iter()
+            .any(|s| s.contains("DROP VERTEX TABLES") && s.contains("zzmig120user"))
+    );
+    assert!(
+        rev2.iter()
+            .any(|s| s.contains("ADD VERTEX TABLES") && s.contains("nickname"))
+    );
+}
+
+#[test]
+fn pgq_resumed_plan_hash_matches_remaining_revisions_and_has_graph_repair() {
+    let tmp = tempdir().expect("tempdir");
+    let mut prev: Option<String> = None;
+    for i in 0..3 {
+        let id = format!("{i:04}_n");
+        let label = format!("ZzPgqResume{i}");
+        let node = NodeStepSpec {
+            name: label.clone(),
+            labels: vec![label],
+            primary_key: Some("id".to_string()),
+            properties: BTreeMap::from([(
+                "id".to_string(),
+                PropertyStepSpec {
+                    type_name: Some("STRING".to_string()),
+                    nullable: false,
+                    primary_key: true,
+                    ..PropertyStepSpec::default()
+                },
+            )]),
+            fulltext_indexes: Vec::new(),
+            description: None,
+        };
+        write_json(
+            tmp.path(),
+            &format!("{id}.json"),
+            &MigrationRevision {
+                schema_version: MIGRATION_SCHEMA_VERSION,
+                id: id.clone(),
+                parent: prev.clone(),
+                description: None,
+                upgrade: vec![MigrationStep::CreateNode(node)],
+                downgrade: Vec::new(),
+            },
+        );
+        prev = Some(id);
+    }
+
+    let chain = load_migrations_dir(tmp.path()).unwrap();
+    let opts = CompileMigrationOptions {
+        graph_name: Some("zz_pgq531_resume".to_string()),
+        ..CompileMigrationOptions::default()
+    };
+    let full = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Postgres19,
+        &opts,
+    )
+    .unwrap();
+    assert!(full.graph_repair_ddl.is_empty());
+    assert_eq!(full.revisions[0].graph_mode, Some(GraphSyncMode::Rebuild));
+    assert_eq!(full.revisions[1].graph_mode, Some(GraphSyncMode::InPlace));
+
+    let resumed = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        Some("0000_n"),
+        None,
+        EngineTarget::Postgres19,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(resumed.revisions, full.revisions[1..]);
+    assert!(!resumed.graph_repair_ddl.is_empty());
+    assert_eq!(
+        resumed.plan_hash,
+        compute_plan_hash(
+            MigrationDirection::Upgrade,
+            EngineTarget::Postgres19,
+            Some("0000_n"),
+            Some("0002_n"),
+            Some("zz_pgq531_resume"),
+            Some("postgres"),
+            &full.revisions[1..],
+        )
+    );
 }
 
 #[test]
@@ -1259,4 +1479,705 @@ fn target_identity_and_raw_dialect_aliases_derive_from_engine_target() {
     )
     .expect_err("gql raw step dialect must be rejected");
     assert_eq!(err.code(), ErrorCode::UnsupportedDialect);
+}
+
+fn pgq_test_node(label: &str, primary_key: &str, extra: &[&str]) -> NodeStepSpec {
+    let mut properties = BTreeMap::new();
+    properties.insert(
+        primary_key.to_string(),
+        PropertyStepSpec {
+            type_name: Some("INTEGER".to_string()),
+            nullable: false,
+            primary_key: true,
+            ..PropertyStepSpec::default()
+        },
+    );
+    for name in extra {
+        properties.insert(
+            (*name).to_string(),
+            PropertyStepSpec {
+                type_name: Some("STRING".to_string()),
+                ..PropertyStepSpec::default()
+            },
+        );
+    }
+    NodeStepSpec {
+        name: label.to_string(),
+        labels: vec![label.to_string()],
+        primary_key: Some(primary_key.to_string()),
+        properties,
+        fulltext_indexes: Vec::new(),
+        description: None,
+    }
+}
+
+fn pgq_test_rel(type_name: &str, source: &str, target: &str) -> RelationshipStepSpec {
+    RelationshipStepSpec {
+        name: type_name.to_string(),
+        type_name: type_name.to_string(),
+        source_labels: vec![source.to_string()],
+        target_labels: vec![target.to_string()],
+        directed: true,
+        properties: BTreeMap::new(),
+        fulltext_indexes: Vec::new(),
+        description: None,
+    }
+}
+
+fn pgq_test_loaded(
+    id: &str,
+    parent: Option<&str>,
+    upgrade: Vec<MigrationStep>,
+    downgrade: Vec<MigrationStep>,
+) -> LoadedRevision {
+    LoadedRevision {
+        revision: MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: id.to_string(),
+            parent: parent.map(str::to_string),
+            description: None,
+            upgrade,
+            downgrade,
+        },
+        checksum: format!("sha256:{id}"),
+        source_path: PathBuf::from(format!("{id}.json")),
+        raw_files: BTreeMap::new(),
+    }
+}
+
+fn pgq_test_constraint(
+    label: &str,
+    properties: &[&str],
+    constraint_kind: crate::ConstraintKind,
+) -> (MigrationStep, MigrationStep) {
+    let add = MigrationStep::AddConstraint {
+        entity: EntityKind::Node,
+        label_or_type: label.to_string(),
+        properties: properties.iter().map(|p| (*p).to_string()).collect(),
+        constraint_kind,
+        property_type: Some("STRING".to_string()),
+        name: None,
+    };
+    let drop = MigrationStep::DropConstraint {
+        entity: EntityKind::Node,
+        label_or_type: label.to_string(),
+        properties: properties.iter().map(|p| (*p).to_string()).collect(),
+        constraint_kind,
+        name: None,
+    };
+    (add, drop)
+}
+
+fn pgq_test_index(label: &str, add: bool) -> MigrationStep {
+    let shared = || {
+        (
+            vec![label.to_string()],
+            vec!["id".to_string()],
+            "BTREE".to_string(),
+        )
+    };
+    let (labels_or_types, properties, index_type) = shared();
+    if add {
+        MigrationStep::AddIndex {
+            entity: EntityKind::Node,
+            labels_or_types,
+            properties,
+            index_type,
+            name: None,
+            options: None,
+        }
+    } else {
+        MigrationStep::DropIndex {
+            entity: EntityKind::Node,
+            labels_or_types,
+            properties,
+            index_type,
+            name: None,
+        }
+    }
+}
+
+fn graph_ddl_statement(stmt: &str) -> bool {
+    let upper = stmt.trim_start().to_ascii_uppercase();
+    upper.starts_with("CREATE PROPERTY GRAPH")
+        || upper.starts_with("DROP PROPERTY GRAPH")
+        || upper.starts_with("ALTER PROPERTY GRAPH")
+}
+
+fn drop_table_names(stmt: &str, marker: &str) -> Vec<String> {
+    let Some(rest) = stmt.split_once(marker).map(|(_, rest)| rest) else {
+        return Vec::new();
+    };
+    let Some(start) = rest.find('(') else {
+        return Vec::new();
+    };
+    let Some(end) = rest.rfind(')') else {
+        return Vec::new();
+    };
+    rest[start + 1..end]
+        .split(',')
+        .map(|name| name.trim().trim_matches('"').to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn apply_graph_ddl(
+    graph: &mut super::compiler::GraphClauses,
+    stmt: &str,
+    after: &super::compiler::GraphClauses,
+) {
+    let trimmed = stmt.trim_start();
+    if trimmed.starts_with("DROP PROPERTY GRAPH") {
+        graph.vertices.clear();
+        graph.edges.clear();
+        return;
+    }
+    if trimmed.starts_with("CREATE PROPERTY GRAPH") {
+        graph.vertices.clear();
+        graph.edges.clear();
+        for (table, clause) in &after.vertices {
+            if stmt.contains(clause.trim()) {
+                graph.vertices.insert(table.clone(), clause.clone());
+            }
+        }
+        for (table, clause) in &after.edges {
+            if stmt.contains(clause.trim()) {
+                graph.edges.insert(table.clone(), clause.clone());
+            }
+        }
+        return;
+    }
+    if !trimmed.starts_with("ALTER PROPERTY GRAPH") {
+        return;
+    }
+    if trimmed.contains("DROP VERTEX TABLES") {
+        for table in drop_table_names(trimmed, "DROP VERTEX TABLES") {
+            graph.vertices.remove(&table);
+        }
+    }
+    if trimmed.contains("DROP EDGE TABLES") {
+        for table in drop_table_names(trimmed, "DROP EDGE TABLES") {
+            graph.edges.remove(&table);
+        }
+    }
+    if trimmed.contains("ADD VERTEX TABLES") {
+        for (table, clause) in &after.vertices {
+            if stmt.contains(clause.trim()) {
+                graph.vertices.insert(table.clone(), clause.clone());
+            }
+        }
+    }
+    if trimmed.contains("ADD EDGE TABLES") {
+        for (table, clause) in &after.edges {
+            if stmt.contains(clause.trim()) {
+                graph.edges.insert(table.clone(), clause.clone());
+            }
+        }
+    }
+}
+
+fn assert_graph_elements_eq(
+    actual: &super::compiler::GraphClauses,
+    expected: &super::compiler::GraphClauses,
+    label: &str,
+    revision: &str,
+    boundary: &str,
+) {
+    assert_eq!(
+        actual.vertices, expected.vertices,
+        "{label}: revision {revision} {boundary} vertex elements"
+    );
+    assert_eq!(
+        actual.edges, expected.edges,
+        "{label}: revision {revision} {boundary} edge elements"
+    );
+}
+
+/// Checks that replaying the plan's graph DDL reproduces, at every revision boundary,
+/// the element set a full `CREATE PROPERTY GRAPH` from the cumulative schema would create.
+fn assert_graph_invariant(
+    chain: &MigrationChain,
+    direction: MigrationDirection,
+    from_revision: Option<&str>,
+    to_revision: Option<&str>,
+    label: &str,
+) {
+    let opts = CompileMigrationOptions {
+        graph_name: Some("zz_pgq531_invariant".to_string()),
+        ..CompileMigrationOptions::default()
+    };
+    let (plan, states) = super::compiler::compile_plan_with_graph_states(
+        chain,
+        direction,
+        from_revision,
+        to_revision,
+        EngineTarget::Postgres19,
+        &opts,
+    )
+    .expect("compile invariant plan");
+    assert_eq!(plan.revisions.len(), states.len(), "{label}");
+    let mut graph = states
+        .first()
+        .map(|state| state.before.clone())
+        .unwrap_or_default();
+    for (revision, state) in plan.revisions.iter().zip(&states) {
+        assert_graph_elements_eq(&graph, &state.before, label, &revision.id, "before");
+        for statement in revision
+            .steps
+            .iter()
+            .flat_map(|step| step.statements.iter())
+        {
+            apply_graph_ddl(&mut graph, statement, &state.after);
+        }
+        assert_graph_elements_eq(&graph, &state.after, label, &revision.id, "after");
+
+        let empty_diff = state.before.vertices == state.after.vertices
+            && state.before.edges == state.after.edges
+            && state.recreated_vertices.is_empty()
+            && state.recreated_edges.is_empty();
+        if empty_diff {
+            assert!(
+                !revision
+                    .steps
+                    .iter()
+                    .flat_map(|step| step.statements.iter())
+                    .any(|statement| graph_ddl_statement(statement)),
+                "{label}: revision {} emitted graph DDL for an empty diff",
+                revision.id
+            );
+        }
+    }
+}
+
+fn check_graph_sequence(revisions: Vec<LoadedRevision>, label: &str) {
+    let head = revisions
+        .last()
+        .map(|revision| revision.revision.id.clone())
+        .expect("sequence has a head");
+    let chain = MigrationChain { revisions };
+    assert_graph_invariant(&chain, MigrationDirection::Upgrade, None, None, label);
+    assert_graph_invariant(
+        &chain,
+        MigrationDirection::Downgrade,
+        Some(&head),
+        None,
+        label,
+    );
+}
+
+#[test]
+fn pgq_graph_invariant_holds_after_node_drop_and_recreate() {
+    let a = pgq_test_node("ZzInvNodeA", "id", &["name"]);
+    let b = pgq_test_node("ZzInvNodeB", "id", &[]);
+    let rel = pgq_test_rel("ZzInvRel", "ZzInvNodeA", "ZzInvNodeB");
+    check_graph_sequence(
+        vec![
+            pgq_test_loaded(
+                "0001_a",
+                None,
+                vec![MigrationStep::CreateNode(a.clone())],
+                vec![MigrationStep::DropNode(a.clone())],
+            ),
+            pgq_test_loaded(
+                "0002_b",
+                Some("0001_a"),
+                vec![MigrationStep::CreateNode(b.clone())],
+                vec![MigrationStep::DropNode(b.clone())],
+            ),
+            pgq_test_loaded(
+                "0003_rel",
+                Some("0002_b"),
+                vec![MigrationStep::CreateRelationship(rel.clone())],
+                vec![MigrationStep::DropRelationship(rel.clone())],
+            ),
+            pgq_test_loaded(
+                "0004_drop_a",
+                Some("0003_rel"),
+                vec![MigrationStep::DropNode(a.clone())],
+                vec![MigrationStep::CreateNode(a.clone())],
+            ),
+            pgq_test_loaded(
+                "0005_recreate_a",
+                Some("0004_drop_a"),
+                vec![MigrationStep::CreateNode(a.clone())],
+                vec![MigrationStep::DropNode(a)],
+            ),
+        ],
+        "node drop/recreate",
+    );
+}
+
+#[test]
+fn pgq_graph_invariant_holds_for_key_constraint_changes() {
+    let a = pgq_test_node("ZzInvKey", "id", &["email"]);
+    let (add_id, drop_id) = pgq_test_constraint("ZzInvKey", &["id"], crate::ConstraintKind::Key);
+    let (add_email, drop_email) =
+        pgq_test_constraint("ZzInvKey", &["email"], crate::ConstraintKind::Key);
+    check_graph_sequence(
+        vec![
+            pgq_test_loaded(
+                "0001_keyed",
+                None,
+                vec![MigrationStep::CreateNode(a.clone())],
+                vec![MigrationStep::DropNode(a)],
+            ),
+            pgq_test_loaded(
+                "0002_drop_key",
+                Some("0001_keyed"),
+                vec![drop_id],
+                vec![add_id],
+            ),
+            pgq_test_loaded(
+                "0003_add_key",
+                Some("0002_drop_key"),
+                vec![add_email],
+                vec![drop_email],
+            ),
+        ],
+        "key constraint change",
+    );
+}
+
+#[test]
+fn pgq_graph_invariant_holds_for_property_changes() {
+    let a = pgq_test_node("ZzInvProp", "id", &[]);
+    let add_prop = MigrationStep::AddProperty {
+        entity: EntityKind::Node,
+        label_or_type: "ZzInvProp".to_string(),
+        property: "nickname".to_string(),
+        spec: PropertyStepSpec {
+            type_name: Some("STRING".to_string()),
+            ..PropertyStepSpec::default()
+        },
+    };
+    let drop_prop = MigrationStep::DropProperty {
+        entity: EntityKind::Node,
+        label_or_type: "ZzInvProp".to_string(),
+        property: "nickname".to_string(),
+    };
+    check_graph_sequence(
+        vec![
+            pgq_test_loaded(
+                "0001_prop",
+                None,
+                vec![MigrationStep::CreateNode(a.clone())],
+                vec![MigrationStep::DropNode(a)],
+            ),
+            pgq_test_loaded(
+                "0002_add_prop",
+                Some("0001_prop"),
+                vec![add_prop.clone()],
+                vec![drop_prop.clone()],
+            ),
+            pgq_test_loaded(
+                "0003_drop_prop",
+                Some("0002_add_prop"),
+                vec![drop_prop],
+                vec![add_prop],
+            ),
+        ],
+        "property add/drop",
+    );
+}
+
+#[test]
+fn pgq_graph_invariant_holds_for_relationship_changes() {
+    let a = pgq_test_node("ZzInvRelA", "id", &[]);
+    let b = pgq_test_node("ZzInvRelB", "id", &[]);
+    let rel = pgq_test_rel("ZzInvRelE", "ZzInvRelA", "ZzInvRelB");
+    check_graph_sequence(
+        vec![
+            pgq_test_loaded(
+                "0001_rel_a",
+                None,
+                vec![MigrationStep::CreateNode(a.clone())],
+                vec![MigrationStep::DropNode(a)],
+            ),
+            pgq_test_loaded(
+                "0002_rel_b",
+                Some("0001_rel_a"),
+                vec![MigrationStep::CreateNode(b.clone())],
+                vec![MigrationStep::DropNode(b)],
+            ),
+            pgq_test_loaded(
+                "0003_add_rel",
+                Some("0002_rel_b"),
+                vec![MigrationStep::CreateRelationship(rel.clone())],
+                vec![MigrationStep::DropRelationship(rel.clone())],
+            ),
+            pgq_test_loaded(
+                "0004_drop_rel",
+                Some("0003_add_rel"),
+                vec![MigrationStep::DropRelationship(rel.clone())],
+                vec![MigrationStep::CreateRelationship(rel)],
+            ),
+        ],
+        "relationship add/drop",
+    );
+}
+
+#[test]
+fn pgq_graph_invariant_skips_index_only_revisions() {
+    let a = pgq_test_node("ZzInvIndex", "id", &[]);
+    check_graph_sequence(
+        vec![
+            pgq_test_loaded(
+                "0001_index_node",
+                None,
+                vec![MigrationStep::CreateNode(a.clone())],
+                vec![MigrationStep::DropNode(a)],
+            ),
+            pgq_test_loaded(
+                "0002_add_index",
+                Some("0001_index_node"),
+                vec![pgq_test_index("ZzInvIndex", true)],
+                vec![pgq_test_index("ZzInvIndex", false)],
+            ),
+            pgq_test_loaded(
+                "0003_drop_index",
+                Some("0002_add_index"),
+                vec![pgq_test_index("ZzInvIndex", false)],
+                vec![pgq_test_index("ZzInvIndex", true)],
+            ),
+        ],
+        "index-only revisions",
+    );
+}
+
+#[test]
+fn pgq_graph_invariant_holds_across_empty_and_non_empty_states() {
+    let a = pgq_test_node("ZzInvEmptyA", "id", &[]);
+    let b = pgq_test_node("ZzInvEmptyB", "id", &[]);
+    check_graph_sequence(
+        vec![
+            pgq_test_loaded(
+                "0001_empty_a",
+                None,
+                vec![MigrationStep::CreateNode(a.clone())],
+                vec![MigrationStep::DropNode(a.clone())],
+            ),
+            pgq_test_loaded(
+                "0002_empty_drop",
+                Some("0001_empty_a"),
+                vec![MigrationStep::DropNode(a.clone())],
+                vec![MigrationStep::CreateNode(a)],
+            ),
+            pgq_test_loaded(
+                "0003_empty_b",
+                Some("0002_empty_drop"),
+                vec![MigrationStep::CreateNode(b.clone())],
+                vec![MigrationStep::DropNode(b)],
+            ),
+        ],
+        "empty/non-empty transitions",
+    );
+}
+
+#[test]
+fn pgq_graph_sync_never_changes_non_postgresql_plans() {
+    let a = NodeStepSpec {
+        name: "ZzInvEngine".to_string(),
+        labels: vec!["ZzInvEngine".to_string()],
+        primary_key: None,
+        properties: BTreeMap::from([(
+            "id".to_string(),
+            PropertyStepSpec {
+                type_name: Some("INTEGER".to_string()),
+                ..PropertyStepSpec::default()
+            },
+        )]),
+        fulltext_indexes: Vec::new(),
+        description: None,
+    };
+    let chain = MigrationChain {
+        revisions: vec![pgq_test_loaded(
+            "0001_engine",
+            None,
+            vec![MigrationStep::CreateNode(a.clone())],
+            vec![MigrationStep::DropNode(a)],
+        )],
+    };
+    let opts = CompileMigrationOptions {
+        graph_name: Some("zz_pgq531_engine".to_string()),
+        allow_unsupported: true,
+        ..CompileMigrationOptions::default()
+    };
+    for engine in [
+        EngineTarget::Neo4jCommunity,
+        EngineTarget::Neo4jEnterprise,
+        EngineTarget::Memgraph,
+        EngineTarget::FalkorDb,
+        EngineTarget::DuckPgq,
+    ] {
+        let plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            engine,
+            &opts,
+        )
+        .unwrap();
+        assert!(
+            plan.all_statements()
+                .iter()
+                .all(|statement| !statement.contains("PROPERTY GRAPH")),
+            "{engine:?} must not receive synthesized graph DDL"
+        );
+        assert!(
+            plan.revisions
+                .iter()
+                .all(|revision| revision.graph_mode.is_none()),
+            "{engine:?} must not report a graph sync mode"
+        );
+        assert!(
+            plan.revisions
+                .iter()
+                .all(|revision| revision.steps.len() == 1),
+            "{engine:?} must not gain graph-sync steps"
+        );
+        assert_eq!(
+            plan.plan_hash,
+            compute_plan_hash(
+                MigrationDirection::Upgrade,
+                engine,
+                None,
+                Some("0001_engine"),
+                plan.graph_name.as_deref(),
+                plan.database.as_deref(),
+                &plan.revisions,
+            ),
+            "{engine:?} plan hash payload must stay the unchanged revision/statement payload"
+        );
+    }
+}
+
+#[test]
+fn pgq_same_revision_drop_and_recreate_re_adds_graph_element() {
+    let a = pgq_test_node("ZzInvRecreate", "id", &[]);
+    let revision = pgq_test_loaded(
+        "0002_recreate",
+        Some("0001_recreate"),
+        vec![
+            MigrationStep::DropNode(a.clone()),
+            MigrationStep::CreateNode(a.clone()),
+        ],
+        vec![MigrationStep::DropNode(a.clone())],
+    );
+    let chain = MigrationChain {
+        revisions: vec![
+            pgq_test_loaded(
+                "0001_recreate",
+                None,
+                vec![MigrationStep::CreateNode(a.clone())],
+                vec![MigrationStep::DropNode(a)],
+            ),
+            revision,
+        ],
+    };
+    let opts = CompileMigrationOptions {
+        graph_name: Some("zz_pgq531_invariant".to_string()),
+        ..CompileMigrationOptions::default()
+    };
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Postgres19,
+        &opts,
+    )
+    .unwrap();
+    let statements: Vec<&str> = plan.revisions[1]
+        .steps
+        .iter()
+        .flat_map(|step| step.statements.iter().map(String::as_str))
+        .collect();
+    assert!(
+        statements
+            .iter()
+            .any(|s| s.contains("DROP VERTEX TABLES") && s.contains("zzinvrecreate")),
+        "same-revision recreate must explicitly drop the graph element: {statements:?}"
+    );
+    assert!(
+        statements
+            .iter()
+            .any(|s| s.contains("ADD VERTEX TABLES") && s.contains("zzinvrecreate")),
+        "same-revision recreate must re-add the graph element: {statements:?}"
+    );
+}
+
+#[test]
+fn pgq_graph_sync_in_a_raw_revision_uses_non_raw_steps() {
+    let a = pgq_test_node("ZzInvRaw", "id", &[]);
+    let raw = |statement: &str| MigrationStep::Raw {
+        dialect: None,
+        statement: Some(statement.to_string()),
+        statements: Vec::new(),
+        statements_by_dialect: BTreeMap::new(),
+        safety: None,
+    };
+    let add_prop = MigrationStep::AddProperty {
+        entity: EntityKind::Node,
+        label_or_type: "ZzInvRaw".to_string(),
+        property: "nickname".to_string(),
+        spec: PropertyStepSpec {
+            type_name: Some("STRING".to_string()),
+            ..PropertyStepSpec::default()
+        },
+    };
+    let chain = MigrationChain {
+        revisions: vec![
+            pgq_test_loaded(
+                "0001_raw",
+                None,
+                vec![MigrationStep::CreateNode(a.clone())],
+                vec![MigrationStep::DropNode(a)],
+            ),
+            pgq_test_loaded(
+                "0002_raw",
+                Some("0001_raw"),
+                vec![raw("SELECT 'before'; "), add_prop, raw("SELECT 'after'; ")],
+                Vec::new(),
+            ),
+        ],
+    };
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Postgres19,
+        &CompileMigrationOptions {
+            graph_name: Some("zz_pgq531_raw".to_string()),
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .unwrap();
+    let revision = &plan.revisions[1];
+    assert!(
+        revision.steps.iter().any(|step| step.is_raw),
+        "user raw steps must stay raw"
+    );
+    for step in &revision.steps {
+        if step.is_raw {
+            assert!(
+                !step
+                    .statements
+                    .iter()
+                    .any(|statement| graph_ddl_statement(statement)),
+                "graph sync statements must not inherit a raw step: {step:?}"
+            );
+        }
+    }
+    assert!(
+        revision
+            .steps
+            .iter()
+            .filter(|step| !step.is_raw)
+            .flat_map(|step| step.statements.iter())
+            .any(|statement| statement.contains("ALTER PROPERTY GRAPH")),
+        "synthesized graph statements must live in non-raw steps: {:?}",
+        revision.steps
+    );
 }

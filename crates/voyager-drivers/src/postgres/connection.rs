@@ -804,6 +804,11 @@ impl PostgresConnection {
                     break;
                 }
                 BackendMessage::ErrorResponse(diag) => {
+                    // A missing database is a deterministic configuration error, not an
+                    // authentication failure, so keep its semantic diagnostic code.
+                    if diag.code == "3D000" {
+                        return Err(NetError::ExecutionError(diag.format_error()));
+                    }
                     return Err(NetError::AuthenticationFailed(diag.format_error()));
                 }
                 BackendMessage::NoticeResponse(_) => {

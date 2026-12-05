@@ -2,6 +2,7 @@
 //! guardrail checks, and deterministic plan hashing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -10,11 +11,13 @@ use crate::emitters::ddl::{
     cypher_constraint_name, cypher_index_name, cypher_rel_constraint_name, cypher_rel_index_name,
     emit_node_constraint_ddl_with_graph, emit_node_drop_constraint_ddl_with_graph,
     emit_node_drop_index_ddl_with_graph, emit_node_index_ddl_with_graph, emit_node_table_ddl,
-    emit_pgq_drop_property_graph_ddl, emit_pgq_property_graph_ddl_with_dialect,
+    emit_pgq_alter_add_edge_clauses_ddl, emit_pgq_alter_add_vertex_clauses_ddl,
+    emit_pgq_alter_drop_edge_tables_ddl, emit_pgq_alter_drop_vertex_tables_ddl,
+    emit_pgq_drop_property_graph_ddl, emit_pgq_property_graph_ddl_from_clauses,
     emit_rel_constraint_ddl_with_graph, emit_rel_drop_constraint_ddl_with_graph,
     emit_rel_drop_index_ddl_with_graph, emit_rel_index_ddl_with_graph, emit_rel_table_ddl,
     escape_sql_ident, field_type_to_neo4j, field_type_to_pgq, field_type_to_sql,
-    pgq_edge_table_name, pgq_vertex_table_name,
+    pgq_edge_table_clause, pgq_edge_table_name, pgq_vertex_table_clause, pgq_vertex_table_name,
 };
 use crate::error::{Error, Result};
 use crate::schema::{
@@ -72,6 +75,35 @@ pub struct PlannedStep {
     pub is_raw: bool,
 }
 
+/// How a revision synchronizes the PostgreSQL SQL/PGQ property graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GraphSyncMode {
+    /// Drop the graph and recreate it from the complete schema state.
+    Rebuild,
+    /// Change the existing graph in place with `ALTER PROPERTY GRAPH`.
+    InPlace,
+    /// Drop the graph because no vertex or edge tables remain.
+    Drop,
+}
+
+impl GraphSyncMode {
+    /// Canonical lowercase label shown by `migrate plan`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rebuild => "rebuild",
+            Self::InPlace => "in-place",
+            Self::Drop => "drop",
+        }
+    }
+}
+
+impl fmt::Display for GraphSyncMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// One compiled revision inside a [`MigrationPlan`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedRevision {
@@ -84,6 +116,9 @@ pub struct PlannedRevision {
     /// Optional revision description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Property-graph synchronization mode for this revision, when it changes graph tables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_mode: Option<GraphSyncMode>,
     /// Ordered steps in this revision.
     pub steps: Vec<PlannedStep>,
 }
@@ -121,6 +156,12 @@ pub struct MigrationPlan {
     /// Optional target database name bound into the plan hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<String>,
+    /// Graph DDL executed only when an in-place run finds the property graph missing.
+    ///
+    /// This is a safety net, not part of the normal revision statements, so it is
+    /// deliberately excluded from `plan_hash` and from resume parity checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graph_repair_ddl: Vec<String>,
     /// Deterministic SHA-256 digest of this exact plan (`sha256:<hex>`).
     pub plan_hash: String,
 }
@@ -683,6 +724,13 @@ impl SchemaState {
                             }
                             ConstraintKind::Type => {}
                         }
+                    }
+                    if *constraint_kind == ConstraintKind::Key
+                        && *entity == EntityKind::Node
+                        && let Some(node) = self.nodes.get_mut(label_or_type)
+                        && node.primary_key.as_deref() == Some(prop.as_str())
+                    {
+                        node.primary_key = None;
                     }
                 }
             }
@@ -2346,27 +2394,6 @@ fn compile_single_step(
     })
 }
 
-fn step_changes_pgq_tables(step: &MigrationStep) -> bool {
-    matches!(
-        step,
-        MigrationStep::CreateNode(_)
-            | MigrationStep::DropNode(_)
-            | MigrationStep::CreateRelationship(_)
-            | MigrationStep::DropRelationship(_)
-            | MigrationStep::AddProperty { .. }
-            | MigrationStep::DropProperty { .. }
-    )
-}
-
-fn step_drops_pgq_table_or_column(step: &MigrationStep) -> bool {
-    matches!(
-        step,
-        MigrationStep::DropNode(_)
-            | MigrationStep::DropRelationship(_)
-            | MigrationStep::DropProperty { .. }
-    )
-}
-
 fn compile_revision_steps(
     loaded: &LoadedRevision,
     direction: MigrationDirection,
@@ -2378,18 +2405,13 @@ fn compile_revision_steps(
         MigrationDirection::Upgrade => &loaded.revision.upgrade,
         MigrationDirection::Downgrade => &loaded.revision.downgrade,
     };
-    let (_, ddl_dialect) = ddl_dialect_for_engine(target);
-    let graph_name = opts.graph_name.as_deref().filter(|g| !g.trim().is_empty());
 
     let mut steps = Vec::with_capacity(raw_steps.len());
-    let mut pgq_tables_changed = false;
-    let mut pgq_dropped_before_ddl = false;
-    let mut last_table_step_idx: Option<usize> = None;
 
     for (idx, step) in raw_steps.iter().enumerate() {
         let before_snapshot = EntitySnapshot::capture(state, step);
         state.apply_step(step);
-        let mut planned = compile_single_step(
+        steps.push(compile_single_step(
             idx,
             step,
             &loaded.raw_files,
@@ -2397,42 +2419,7 @@ fn compile_revision_steps(
             state,
             target,
             opts,
-        )?;
-        if ddl_dialect == DdlDialect::Sql && step_changes_pgq_tables(step) {
-            pgq_tables_changed = true;
-            last_table_step_idx = Some(idx);
-            if step_drops_pgq_table_or_column(step)
-                && !pgq_dropped_before_ddl
-                && let Some(graph) = graph_name
-            {
-                planned
-                    .statements
-                    .insert(0, emit_pgq_drop_property_graph_ddl(graph));
-                pgq_dropped_before_ddl = true;
-            }
-        }
-        steps.push(planned);
-    }
-
-    if ddl_dialect == DdlDialect::Sql
-        && pgq_tables_changed
-        && let Some(graph) = graph_name
-        && let Some(last_idx) = last_table_step_idx
-    {
-        if !pgq_dropped_before_ddl {
-            steps[last_idx]
-                .statements
-                .push(emit_pgq_drop_property_graph_ddl(graph));
-        }
-        if !state.nodes.is_empty() {
-            let node_refs: Vec<&NodeSchema> = state.nodes.values().collect();
-            let rel_refs: Vec<&RelationshipSchema> = state.relationships.values().collect();
-            steps[last_idx]
-                .statements
-                .push(emit_pgq_property_graph_ddl_with_dialect(
-                    graph, &node_refs, &rel_refs, "postgres",
-                )?);
-        }
+        )?);
     }
 
     Ok(PlannedRevision {
@@ -2440,8 +2427,353 @@ fn compile_revision_steps(
         parent: loaded.revision.parent.clone(),
         checksum: loaded.checksum.clone(),
         description: loaded.revision.description.clone(),
+        graph_mode: None,
         steps,
     })
+}
+
+/// Rendered graph elements before and after one revision, used to plan property-graph updates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GraphClauses {
+    /// Vertex table name to `VERTEX TABLES` clause.
+    pub(crate) vertices: BTreeMap<String, String>,
+    /// Edge table name to `EDGE TABLES` clause. Only edges whose endpoints exist are present.
+    pub(crate) edges: BTreeMap<String, String>,
+    /// Edge table name to the vertex tables referenced by its endpoints.
+    pub(crate) edge_endpoints: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Graph clauses recorded per revision so the delta can be planned without retaining schema clones.
+#[derive(Debug, Clone)]
+pub(crate) struct RevisionGraphState {
+    pub(crate) before: GraphClauses,
+    pub(crate) after: GraphClauses,
+    pub(crate) recreated_vertices: BTreeSet<String>,
+    pub(crate) recreated_edges: BTreeSet<String>,
+}
+
+fn compile_revision_with_graph(
+    loaded: &LoadedRevision,
+    direction: MigrationDirection,
+    state: &mut SchemaState,
+    target: EngineTarget,
+    opts: &CompileMigrationOptions,
+    graph_states: &mut Vec<RevisionGraphState>,
+) -> Result<PlannedRevision> {
+    let track_graph = ddl_dialect_for_engine(target).1 == DdlDialect::Sql
+        && opts
+            .graph_name
+            .as_deref()
+            .is_some_and(|g| !g.trim().is_empty());
+    let before = if track_graph {
+        graph_clauses(state)
+    } else {
+        GraphClauses::default()
+    };
+    let raw_steps = match direction {
+        MigrationDirection::Upgrade => &loaded.revision.upgrade,
+        MigrationDirection::Downgrade => &loaded.revision.downgrade,
+    };
+    let (recreated_vertices, recreated_edges) = if track_graph {
+        recreated_graph_tables(raw_steps)
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
+    let planned = compile_revision_steps(loaded, direction, state, target, opts)?;
+    graph_states.push(RevisionGraphState {
+        before,
+        after: if track_graph {
+            graph_clauses(state)
+        } else {
+            GraphClauses::default()
+        },
+        recreated_vertices,
+        recreated_edges,
+    });
+    Ok(planned)
+}
+
+/// Returns the vertex and edge tables a revision drops and then recreates with the same name.
+///
+/// PostgreSQL `DROP TABLE ... CASCADE` removes a graph element, so a same-revision
+/// drop+recreate needs an explicit graph element re-add even when its clause is unchanged.
+fn recreated_graph_tables(steps: &[MigrationStep]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut dropped_vertices = BTreeSet::new();
+    let mut recreated_vertices = BTreeSet::new();
+    let mut dropped_edges = BTreeSet::new();
+    let mut recreated_edges = BTreeSet::new();
+    for step in steps {
+        match step {
+            MigrationStep::DropNode(spec) => {
+                dropped_vertices.insert(pgq_vertex_table_name(spec.primary_label()));
+            }
+            MigrationStep::CreateNode(spec) => {
+                let table = pgq_vertex_table_name(spec.primary_label());
+                if dropped_vertices.remove(&table) {
+                    recreated_vertices.insert(table);
+                }
+            }
+            MigrationStep::DropRelationship(spec) => {
+                dropped_edges.insert(pgq_edge_table_name(spec.resolved_type_name()));
+            }
+            MigrationStep::CreateRelationship(spec) => {
+                let table = pgq_edge_table_name(&spec.type_name);
+                if dropped_edges.remove(&table) {
+                    recreated_edges.insert(table);
+                }
+            }
+            _ => {}
+        }
+    }
+    (recreated_vertices, recreated_edges)
+}
+
+fn pgq_vertex_clauses(state: &SchemaState) -> BTreeMap<String, String> {
+    state
+        .nodes
+        .values()
+        .map(|node| {
+            (
+                pgq_vertex_table_name(node.primary_label()),
+                pgq_vertex_table_clause(node, false),
+            )
+        })
+        .collect()
+}
+
+fn rel_endpoint_tables(rel: &RelationshipSchema) -> BTreeSet<String> {
+    let mut endpoints = BTreeSet::new();
+    if let Some(src) = rel.source_labels.first().filter(|s| !s.is_empty()) {
+        endpoints.insert(pgq_vertex_table_name(src));
+    }
+    if let Some(tgt) = rel.target_labels.first().filter(|s| !s.is_empty()) {
+        endpoints.insert(pgq_vertex_table_name(tgt));
+    }
+    endpoints
+}
+
+/// Rendered graph elements for a cumulative schema.
+///
+/// An edge element only exists when both of its endpoint vertex tables exist, so a
+/// relationship left dangling by a node drop is not part of the graph.
+fn graph_clauses(state: &SchemaState) -> GraphClauses {
+    let vertices = pgq_vertex_clauses(state);
+    let vertex_tables: BTreeSet<&String> = vertices.keys().collect();
+    let nodes: Vec<&NodeSchema> = state.nodes.values().collect();
+    let mut edges = BTreeMap::new();
+    let mut edge_endpoints = BTreeMap::new();
+    for rel in state.relationships.values() {
+        let endpoints = rel_endpoint_tables(rel);
+        if endpoints.is_empty() || !endpoints.iter().all(|t| vertex_tables.contains(t)) {
+            continue;
+        }
+        let table = pgq_edge_table_name(&rel.type_name);
+        if let Ok(clause) = pgq_edge_table_clause(rel, &nodes, false) {
+            edges.insert(table.clone(), clause);
+            edge_endpoints.insert(table, endpoints);
+        }
+    }
+    GraphClauses {
+        vertices,
+        edges,
+        edge_endpoints,
+    }
+}
+
+/// Plans property-graph synchronization across a compiled revision run.
+///
+/// A revision that moves from an empty schema to a non-empty one creates the
+/// graph once; one that removes the last table drops it; every other table
+/// change uses in-place `ALTER PROPERTY GRAPH` statements. The strategy depends
+/// only on the cumulative state before/after a revision, not on where the run
+/// starts, so resumed plans keep the same hash.
+fn apply_graph_sync(
+    revisions: &mut [PlannedRevision],
+    states: &[RevisionGraphState],
+    target: EngineTarget,
+    opts: &CompileMigrationOptions,
+) -> Result<()> {
+    let (_, ddl_dialect) = ddl_dialect_for_engine(target);
+    if ddl_dialect != DdlDialect::Sql {
+        return Ok(());
+    }
+    let Some(graph) = opts.graph_name.as_deref().filter(|g| !g.trim().is_empty()) else {
+        return Ok(());
+    };
+    for (idx, state) in states.iter().enumerate() {
+        let before = &state.before;
+        let after = &state.after;
+        let before_empty = before.vertices.is_empty();
+        let after_empty = after.vertices.is_empty();
+        let unchanged = before.vertices == after.vertices && before.edges == after.edges;
+        if unchanged && state.recreated_vertices.is_empty() && state.recreated_edges.is_empty() {
+            continue;
+        }
+        if before_empty && after_empty {
+            continue;
+        }
+        let revision = &mut revisions[idx];
+        if before_empty || after_empty {
+            // A rebuild (or a final drop) starts by removing the old graph before
+            // any table DDL, then recreates it from the state after this revision.
+            let mut before_statements = Vec::new();
+            if !before_empty {
+                before_statements.push(emit_pgq_drop_property_graph_ddl(graph));
+            }
+            if after_empty {
+                attach_graph_statements(revision, before_statements, Vec::new());
+                revision.graph_mode = Some(GraphSyncMode::Drop);
+            } else {
+                let vertex_clauses: Vec<String> = after.vertices.values().cloned().collect();
+                let edge_clauses: Vec<String> = after.edges.values().cloned().collect();
+                let create =
+                    emit_pgq_property_graph_ddl_from_clauses(graph, &vertex_clauses, &edge_clauses);
+                attach_graph_statements(revision, before_statements, vec![create]);
+                revision.graph_mode = Some(GraphSyncMode::Rebuild);
+            }
+            continue;
+        }
+
+        let mut dropped_vertices: BTreeSet<String> = before
+            .vertices
+            .iter()
+            .filter(|(table, clause)| after.vertices.get(*table) != Some(*clause))
+            .map(|(table, _)| table.clone())
+            .collect();
+        let mut added_vertices: BTreeSet<String> = after
+            .vertices
+            .iter()
+            .filter(|(table, clause)| before.vertices.get(*table) != Some(*clause))
+            .map(|(table, _)| table.clone())
+            .collect();
+        dropped_vertices.extend(state.recreated_vertices.iter().cloned());
+        added_vertices.extend(state.recreated_vertices.iter().cloned());
+
+        let mut dropped_edges: BTreeSet<String> = before
+            .edges
+            .iter()
+            .filter(|(table, clause)| after.edges.get(*table) != Some(*clause))
+            .map(|(table, _)| table.clone())
+            .collect();
+        dropped_edges.extend(state.recreated_edges.iter().cloned());
+        for (edge_table, endpoints) in &before.edge_endpoints {
+            if !endpoints.is_disjoint(&dropped_vertices) {
+                dropped_edges.insert(edge_table.clone());
+            }
+        }
+
+        let mut added_edges: BTreeSet<String> = after
+            .edges
+            .iter()
+            .filter(|(table, clause)| before.edges.get(*table) != Some(*clause))
+            .map(|(table, _)| table.clone())
+            .collect();
+        added_edges.extend(state.recreated_edges.iter().cloned());
+        for (edge_table, endpoints) in &after.edge_endpoints {
+            if !endpoints.is_disjoint(&dropped_vertices) {
+                added_edges.insert(edge_table.clone());
+            }
+        }
+
+        let mut before_statements = Vec::new();
+        if !dropped_edges.is_empty() {
+            before_statements.push(emit_pgq_alter_drop_edge_tables_ddl(
+                graph,
+                &dropped_edges.iter().cloned().collect::<Vec<_>>(),
+            ));
+        }
+        if !dropped_vertices.is_empty() {
+            before_statements.push(emit_pgq_alter_drop_vertex_tables_ddl(
+                graph,
+                &dropped_vertices.iter().cloned().collect::<Vec<_>>(),
+            ));
+        }
+
+        let mut after_statements = Vec::new();
+        let add_vertex_clauses: Vec<String> = added_vertices
+            .iter()
+            .filter_map(|table| after.vertices.get(table).cloned())
+            .collect();
+        let add_vertex = emit_pgq_alter_add_vertex_clauses_ddl(graph, &add_vertex_clauses);
+        if !add_vertex.is_empty() {
+            after_statements.push(add_vertex);
+        }
+        let add_edge_clauses: Vec<String> = added_edges
+            .iter()
+            .filter_map(|table| after.edges.get(table).cloned())
+            .collect();
+        let add_edge = emit_pgq_alter_add_edge_clauses_ddl(graph, &add_edge_clauses);
+        if !add_edge.is_empty() {
+            after_statements.push(add_edge);
+        }
+        attach_graph_statements(revision, before_statements, after_statements);
+        revision.graph_mode = Some(GraphSyncMode::InPlace);
+    }
+    Ok(())
+}
+
+/// Attaches synthesized graph statements without inheriting a user raw step's `is_raw` marker.
+///
+/// Graph synchronization statements must stay resume-idempotent even when the revision
+/// contains raw steps, so they are inserted into dedicated non-raw steps at the revision
+/// boundaries instead of a raw step that happens to be first or last.
+fn attach_graph_statements(
+    revision: &mut PlannedRevision,
+    before: Vec<String>,
+    after: Vec<String>,
+) {
+    if !before.is_empty() {
+        match revision.steps.first_mut() {
+            Some(first) if !first.is_raw => {
+                for (offset, stmt) in before.into_iter().enumerate() {
+                    first.statements.insert(offset, stmt);
+                }
+            }
+            _ => {
+                let safety = revision
+                    .steps
+                    .first()
+                    .map(|step| step.safety)
+                    .unwrap_or(StepSafety::Safe);
+                revision.steps.insert(
+                    0,
+                    PlannedStep {
+                        step_index: 0,
+                        description: "property graph synchronization (before)".to_string(),
+                        safety,
+                        statements: before,
+                        warnings: Vec::new(),
+                        unsupported: Vec::new(),
+                        is_raw: false,
+                    },
+                );
+            }
+        }
+    }
+    if !after.is_empty() {
+        match revision.steps.last_mut() {
+            Some(last) if !last.is_raw => last.statements.extend(after),
+            _ => {
+                let safety = revision
+                    .steps
+                    .last()
+                    .map(|step| step.safety)
+                    .unwrap_or(StepSafety::Safe);
+                revision.steps.push(PlannedStep {
+                    step_index: revision.steps.len(),
+                    description: "property graph synchronization (after)".to_string(),
+                    safety,
+                    statements: after,
+                    warnings: Vec::new(),
+                    unsupported: Vec::new(),
+                    is_raw: false,
+                });
+            }
+        }
+    }
+    for (idx, step) in revision.steps.iter_mut().enumerate() {
+        step.step_index = idx;
+    }
 }
 
 /// Returns the default database name used by drivers when no database is named in a URI or profile.
@@ -2550,6 +2882,31 @@ pub fn compile_plan(
     engine: EngineTarget,
     opts: &CompileMigrationOptions,
 ) -> Result<MigrationPlan> {
+    compile_plan_with_states(chain, direction, from_revision, to_revision, engine, opts)
+        .map(|(plan, _)| plan)
+}
+
+/// Compiles a plan and also returns the per-revision graph clause maps used to plan it.
+#[cfg(test)]
+pub(crate) fn compile_plan_with_graph_states(
+    chain: &MigrationChain,
+    direction: MigrationDirection,
+    from_revision: Option<&str>,
+    to_revision: Option<&str>,
+    engine: EngineTarget,
+    opts: &CompileMigrationOptions,
+) -> Result<(MigrationPlan, Vec<RevisionGraphState>)> {
+    compile_plan_with_states(chain, direction, from_revision, to_revision, engine, opts)
+}
+
+fn compile_plan_with_states(
+    chain: &MigrationChain,
+    direction: MigrationDirection,
+    from_revision: Option<&str>,
+    to_revision: Option<&str>,
+    engine: EngineTarget,
+    opts: &CompileMigrationOptions,
+) -> Result<(MigrationPlan, Vec<RevisionGraphState>)> {
     let _span = tracing::info_span!(
         "compile_plan",
         direction = %direction,
@@ -2570,7 +2927,9 @@ pub fn compile_plan(
     let opts = &effective_opts;
 
     let mut state = SchemaState::default();
+    let from_state: SchemaState;
     let mut planned_revisions = Vec::new();
+    let mut graph_states = Vec::new();
     let resolved_to: Option<String>;
 
     match direction {
@@ -2604,7 +2963,8 @@ pub fn compile_plan(
                             planned_revisions,
                             opts,
                             identity,
-                        );
+                        )
+                        .map(|plan| (plan, Vec::new()));
                     }
                     chain.revisions.len() - 1
                 }
@@ -2621,14 +2981,16 @@ pub fn compile_plan(
                 )));
             }
 
+            from_state = state.clone();
             if start_idx <= end_inclusive {
                 for rev in &chain.revisions[start_idx..=end_inclusive] {
-                    planned_revisions.push(compile_revision_steps(
+                    planned_revisions.push(compile_revision_with_graph(
                         rev,
                         MigrationDirection::Upgrade,
                         &mut state,
                         engine,
                         opts,
+                        &mut graph_states,
                     )?);
                 }
                 resolved_to = Some(chain.revisions[end_inclusive].revision.id.clone());
@@ -2647,7 +3009,8 @@ pub fn compile_plan(
                     Vec::new(),
                     opts,
                     identity,
-                );
+                )
+                .map(|plan| (plan, Vec::new()));
             };
             let current_idx = chain.index_of(from_id).ok_or_else(|| {
                 Error::MigrationError(format!(
@@ -2661,6 +3024,7 @@ pub fn compile_plan(
                     state.apply_step(step);
                 }
             }
+            from_state = state.clone();
 
             let target_keep_idx: Option<usize> = match to_revision {
                 None | Some("base") => None,
@@ -2690,12 +3054,13 @@ pub fn compile_plan(
                             rev.revision.id
                         )));
                     }
-                    planned_revisions.push(compile_revision_steps(
+                    planned_revisions.push(compile_revision_with_graph(
                         rev,
                         MigrationDirection::Downgrade,
                         &mut state,
                         engine,
                         opts,
+                        &mut graph_states,
                     )?);
                 }
             }
@@ -2703,7 +3068,9 @@ pub fn compile_plan(
         }
     }
 
-    finalize_plan(
+    apply_graph_sync(&mut planned_revisions, &graph_states, engine, opts)?;
+
+    let mut plan = finalize_plan(
         direction,
         engine,
         from_revision.map(str::to_string),
@@ -2711,7 +3078,25 @@ pub fn compile_plan(
         planned_revisions,
         opts,
         identity,
-    )
+    )?;
+
+    let has_in_place = plan
+        .revisions
+        .iter()
+        .any(|rev| rev.graph_mode == Some(GraphSyncMode::InPlace));
+    if has_in_place && let Some(graph) = plan.graph_name.as_deref() {
+        let repair_clauses = graph_clauses(&from_state);
+        if !repair_clauses.vertices.is_empty() {
+            let vertex_clauses: Vec<String> = repair_clauses.vertices.values().cloned().collect();
+            let edge_clauses: Vec<String> = repair_clauses.edges.values().cloned().collect();
+            plan.graph_repair_ddl = vec![
+                emit_pgq_drop_property_graph_ddl(graph),
+                emit_pgq_property_graph_ddl_from_clauses(graph, &vertex_clauses, &edge_clauses),
+            ];
+        }
+    }
+
+    Ok((plan, graph_states))
 }
 
 fn finalize_plan(
@@ -2768,6 +3153,7 @@ fn finalize_plan(
         allow_unsupported: opts.allow_unsupported,
         graph_name: identity.graph_name,
         database: identity.database,
+        graph_repair_ddl: Vec::new(),
         plan_hash,
     })
 }

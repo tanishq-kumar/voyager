@@ -6637,7 +6637,7 @@ impl PyNativeCircuitRouter {
     /// Returns the registered diagnostic code for a semantic query error string, if any.
     #[staticmethod]
     fn semantic_error_code(error_msg: &str) -> Option<&'static str> {
-        voyager_drivers::circuit::find_semantic_pattern(error_msg).map(|sp| sp.code.as_str())
+        voyager_drivers::circuit::find_semantic_code(error_msg).map(|code| code.as_str())
     }
 
     /// Classifies a Python driver exception onto its registered diagnostic code.
