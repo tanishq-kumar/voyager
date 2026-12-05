@@ -869,7 +869,16 @@ async fn test_live_postgres19_stream_lifecycle_early_close_tx_and_timeout_cancel
     let ok1 = err_stream.next_chunk().await.unwrap().unwrap();
     assert_eq!(ok1.num_rows(), 100);
     let mid_err = err_stream.next_chunk().await.unwrap_err();
-    assert!(matches!(mid_err, NetError::ProtocolError(_)));
+    assert!(
+        matches!(mid_err, NetError::DatabaseError(ref details) if details.message.contains("division by zero")),
+        "got: {mid_err}"
+    );
+    assert_eq!(
+        mid_err
+            .database_details()
+            .and_then(|details| details.statement.as_deref()),
+        Some("SELECT 1000 / (150 - g) AS q FROM generate_series(1, 300) AS g")
+    );
     assert_eq!(fetch_pid(&client).await, initial_pid);
     assert_eq!(client.pool().metrics().connections_created, 1);
 

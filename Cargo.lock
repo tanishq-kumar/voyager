@@ -2669,6 +2669,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "portable-pty",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

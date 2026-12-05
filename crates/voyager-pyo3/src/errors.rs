@@ -46,6 +46,9 @@ pub(crate) struct ConvertedError {
     pub(crate) reason: Option<&'static str>,
     pub(crate) warnings: Vec<String>,
     pub(crate) extra_context: Vec<(&'static str, String)>,
+    pub(crate) statement: Option<String>,
+    pub(crate) hint: Option<String>,
+    pub(crate) position: Option<voyager_drivers::NotificationPosition>,
 }
 
 fn is_connection_error_code(code: ErrorCode) -> bool {
@@ -139,6 +142,7 @@ fn should_extract_native_code(err: &voyager_drivers::NetError) -> bool {
     matches!(
         err,
         voyager_drivers::NetError::ExecutionError(_)
+            | voyager_drivers::NetError::DatabaseError(_)
             | voyager_drivers::NetError::ProtocolError(_)
             | voyager_drivers::NetError::AuthenticationFailed(_)
     )
@@ -233,6 +237,9 @@ pub(crate) fn prepare_err(
         reason,
         warnings,
         extra_context: Vec::new(),
+        statement: None,
+        hint: None,
+        position: None,
     }
 }
 
@@ -284,6 +291,17 @@ pub(crate) fn prepare_net_err_with_message(
                 .extra_context
                 .push(("server_version", version.clone()));
         }
+    }
+    if let Some(details) = err.database_details() {
+        converted.statement = details
+            .statement
+            .as_deref()
+            .map(|statement| redact_message(err.code(), statement));
+        converted.hint = details
+            .hint
+            .as_deref()
+            .map(|hint| redact_message(err.code(), hint));
+        converted.position = details.position.clone();
     }
     converted
 }
@@ -358,6 +376,20 @@ pub(crate) fn build_py_err(converted: ConvertedError) -> PyErr {
         let val = py_err.value(py);
         let _ = val.setattr("code", converted.code.as_str());
         let _ = val.setattr("severity", "error");
+        let _ = val.setattr("statement", converted.statement.clone());
+        let _ = val.setattr("hint", converted.hint.clone());
+        match &converted.position {
+            Some(position) => {
+                let payload = PyDict::new(py);
+                let _ = payload.set_item("offset", position.offset);
+                let _ = payload.set_item("line", position.line);
+                let _ = payload.set_item("column", position.column);
+                let _ = val.setattr("position", payload);
+            }
+            None => {
+                let _ = val.setattr("position", py.None());
+            }
+        }
 
         let ctx = PyDict::new(py);
         if let Some(backend) = converted.backend {
@@ -547,6 +579,29 @@ mod tests {
         assert_eq!(tx_converted.kind, PyErrorKind::Transaction);
         assert_eq!(tx_converted.code, ErrorCode::TransactionError);
         assert_eq!(tx_converted.backend, Some("native"));
+    }
+
+    #[test]
+    fn prepare_database_error_carries_sqlstate_for_python_classification() {
+        let transient = voyager_drivers::NetError::DatabaseError(Box::new(
+            voyager_drivers::DatabaseErrorDetails::new(
+                "FATAL: sorry, too many clients already (SQLSTATE 53300)",
+            ),
+        ));
+        let converted = prepare_net_err_with_message(&transient, transient.to_string());
+        assert_eq!(converted.code, ErrorCode::ExecutionError);
+        assert_eq!(converted.backend, Some("native"));
+        assert_eq!(converted.native_code.as_deref(), Some("53300"));
+
+        let semantic = voyager_drivers::NetError::DatabaseError(Box::new(
+            voyager_drivers::DatabaseErrorDetails::new(
+                "ERROR: syntax error at or near \"SELEC\" (SQLSTATE 42601)",
+            ),
+        ));
+        let converted = prepare_net_err_with_message(&semantic, semantic.to_string());
+        assert_eq!(converted.code, ErrorCode::InvalidClause);
+        assert_eq!(converted.backend, Some("native"));
+        assert_eq!(converted.native_code.as_deref(), Some("42601"));
     }
 
     #[test]

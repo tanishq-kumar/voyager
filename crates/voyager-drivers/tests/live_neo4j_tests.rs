@@ -671,7 +671,16 @@ async fn test_live_neo4j_stream_lifecycle_early_close_tx_qid_and_timeout_cancel(
     assert_eq!(ok1.num_rows(), 1);
     assert_eq!(ok2.num_rows(), 1);
     let mid_err = err_stream.next_chunk().await.unwrap_err();
-    assert!(matches!(mid_err, NetError::ProtocolError(_)));
+    assert!(
+        matches!(mid_err, NetError::DatabaseError(ref details) if details.message.contains("/ by zero")),
+        "got: {mid_err}"
+    );
+    assert_eq!(
+        mid_err
+            .database_details()
+            .and_then(|details| details.statement.as_deref()),
+        Some("UNWIND [1, 2, 0] AS x RETURN 10 / x AS q")
+    );
     let after_err = client
         .execute_rows("RETURN 7 AS ok", &HashMap::new())
         .await

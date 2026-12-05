@@ -20,6 +20,8 @@ use std::hash::RandomState;
 use std::sync::Arc;
 
 use crate::bolt::packstream::MAX_PACKSTREAM_DEPTH;
+#[cfg(feature = "bolt")]
+use crate::bolt::packstream::PackStream;
 use crate::error::{NetError, Result};
 use crate::value::result::{
     ResultDateTime, ResultMap, ResultNode, ResultPath, ResultRelationship, ResultStructure,
@@ -1225,6 +1227,7 @@ pub(crate) struct RunSuccessMeta {
     pub(crate) columns: Vec<String>,
     pub(crate) qid: Option<i64>,
     pub(crate) t_first: Option<u64>,
+    pub(crate) plan: Option<String>,
 }
 
 /// Metadata decoded from a Bolt `PULL` or `DISCARD` `SUCCESS` (`0x70`) frame without intermediate maps.
@@ -1283,6 +1286,23 @@ pub(crate) fn decode_run_success_metadata(frame: &[u8]) -> Result<Option<RunSucc
                     skip_packstream_value(&mut cursor, 2)?;
                 }
             }
+            "plan" | "profile" => {
+                let remaining = &cursor.data[cursor.pos..];
+                let mut bytes = bytes::Bytes::copy_from_slice(remaining);
+                let before = bytes.len();
+                match PackStream::decode(&mut bytes) {
+                    Ok(value) => {
+                        cursor.pos += before - bytes.len();
+                        let json = crate::bolt::bolt_value_to_canonical_json(&value);
+                        if let Ok(text) = serde_json::to_string(&json) {
+                            meta.plan = Some(text);
+                        }
+                    }
+                    Err(_) => {
+                        cursor.pos = cursor.data.len();
+                    }
+                }
+            }
             _ => skip_packstream_value(&mut cursor, 2)?,
         }
     }
@@ -1293,8 +1313,8 @@ pub(crate) fn decode_run_success_metadata(frame: &[u8]) -> Result<Option<RunSucc
 /// materializing an intermediate metadata `HashMap` or `BoltValue` tree.
 ///
 /// Returns `Ok(None)` when the frame tag is not `0x70` (for example `0x7F FAILURE`).
-#[cfg(feature = "bolt")]
-pub(crate) fn decode_run_success_columns(frame: &[u8]) -> Result<Option<Vec<String>>> {
+#[cfg(all(feature = "bolt", test))]
+fn decode_run_success_columns(frame: &[u8]) -> Result<Option<Vec<String>>> {
     Ok(decode_run_success_metadata(frame)?.map(|m| m.columns))
 }
 
@@ -1614,6 +1634,23 @@ pub(crate) fn decode_pull_success_metadata(frame: &[u8]) -> Result<Option<PullSu
                     }
                 } else {
                     skip_packstream_value(&mut cursor, 2)?;
+                }
+            }
+            "plan" | "profile" => {
+                let remaining = &cursor.data[cursor.pos..];
+                let mut bytes = bytes::Bytes::copy_from_slice(remaining);
+                let before = bytes.len();
+                match PackStream::decode(&mut bytes) {
+                    Ok(value) => {
+                        cursor.pos += before - bytes.len();
+                        let json = crate::bolt::bolt_value_to_canonical_json(&value);
+                        if let Ok(text) = serde_json::to_string(&json) {
+                            summary.plan = Some(text);
+                        }
+                    }
+                    Err(_) => {
+                        cursor.pos = cursor.data.len();
+                    }
                 }
             }
             "notifications" => {

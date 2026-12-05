@@ -501,6 +501,7 @@ pub fn pgq_unavailable_guidance(server_version: Option<&str>) -> String {
 pub(crate) fn is_missing_pgq_error(error: &NetError) -> bool {
     let msg = match error {
         NetError::ProtocolError(msg) | NetError::ExecutionError(msg) => msg,
+        NetError::DatabaseError(details) => &details.message,
         _ => return false,
     };
     let lower = msg.to_ascii_lowercase();

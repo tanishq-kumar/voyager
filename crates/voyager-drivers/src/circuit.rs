@@ -168,6 +168,10 @@ pub const SEMANTIC_PATTERNS: &[SemanticPattern] = &[
         code: ErrorCode::InvalidClause,
     },
     SemanticPattern {
+        pattern: "mismatched input",
+        code: ErrorCode::InvalidClause,
+    },
+    SemanticPattern {
         pattern: "semanticerror",
         code: ErrorCode::InvalidSpec,
     },
@@ -374,6 +378,7 @@ fn is_unique_violation_message(lower: &str) -> bool {
 
 fn missing_object_code(lower: &str) -> Option<ErrorCode> {
     let mentions_missing = lower.contains("does not exist")
+        || lower.contains("doesn't exist")
         || lower.contains("undefined table")
         || lower.contains("undefined column")
         || lower.contains("undefined database")
@@ -1141,6 +1146,13 @@ mod tests {
         assert!(is_semantic_error("TypeError: expected integer"));
         assert!(is_semantic_error("EntityNotFound: Node not found"));
         assert!(is_semantic_error("column c.name does not exist"));
+        assert!(is_semantic_error(
+            "Error on line 1 position 11. The underlying parsing error is mismatched input 'RETRUN'"
+        ));
+        assert_eq!(
+            find_semantic_code("Function 'zz_missing' doesn't exist."),
+            Some(ErrorCode::UnknownFunction)
+        );
 
         assert!(!is_semantic_error("Connection reset by peer"));
         assert!(!is_semantic_error("Timed out waiting for connection"));
