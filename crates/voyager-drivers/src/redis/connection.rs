@@ -12,7 +12,7 @@ use crate::engine::{
     AsyncConnection, DriverWarning, ExecuteOptions, QueryResult, QuerySummary, ResultMode,
     ServerInfo,
 };
-use crate::error::{NetError, Result};
+use crate::error::{DatabaseErrorDetails, NetError, Result};
 use crate::params::ParamValue;
 use crate::redis::codec::{read_resp_value, write_command};
 use crate::redis::graph::{FalkorCompactResult, FalkorGraphSchema, FalkorQueryResult};
@@ -1117,10 +1117,22 @@ impl RedisConnection {
                     }
                     return Ok(empty);
                 }
-                Err(e)
+                Err(redis_query_error(e, query))
             }
         }
     }
+}
+
+fn redis_query_error(error: NetError, statement: &str) -> NetError {
+    if let NetError::ExecutionError(message) = error {
+        let position = crate::error::position_from_error_message(&message);
+        let mut details = DatabaseErrorDetails::new(message).with_statement(statement);
+        if let Some(position) = position {
+            details = details.with_position(position);
+        }
+        return NetError::DatabaseError(Box::new(details));
+    }
+    error
 }
 
 #[async_trait]

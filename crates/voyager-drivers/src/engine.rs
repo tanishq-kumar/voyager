@@ -222,6 +222,8 @@ pub struct QuerySummary {
     pub execution_time_ms: u64,
     /// Non-fatal server notifications, GQL status notices, or PostgreSQL `NOTICE` messages.
     pub notifications: Vec<QueryNotification>,
+    /// Canonical JSON text of the Bolt `plan`/`profile` summary metadata, when the engine returned one.
+    pub plan: Option<String>,
 }
 
 impl QuerySummary {

@@ -55,7 +55,7 @@ pub use engine::{
     ExecuteOptions, FnConnectionFactory, NotificationPosition, QueryNotification, QueryResult,
     QuerySummary, ResultMode, ServerInfo,
 };
-pub use error::{NetError, Result};
+pub use error::{DatabaseErrorDetails, NetError, Result};
 pub use introspect::{GraphSchema, IntrospectOptions, introspect};
 #[cfg(feature = "testkit")]
 pub use mock::{MockConnection, MockConnectionFactory, MockEngine};

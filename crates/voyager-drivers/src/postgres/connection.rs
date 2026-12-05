@@ -13,10 +13,10 @@ use tracing::debug;
 use crate::cancel::CancelHandle;
 use crate::config::Auth;
 use crate::engine::{
-    AsyncConnection, DriverWarning, ExecuteOptions, QueryNotification, QueryResult, QuerySummary,
-    ResultMode, ServerInfo,
+    AsyncConnection, DriverWarning, ExecuteOptions, NotificationPosition, QueryNotification,
+    QueryResult, QuerySummary, ResultMode, ServerInfo,
 };
-use crate::error::{NetError, Result};
+use crate::error::{DatabaseErrorDetails, NetError, Result};
 use crate::params::ParamValue;
 use crate::postgres::agtype::{
     PgRowDecoder, rows_to_record_batch_with_column_metadata_and_bolt_rows,
@@ -260,14 +260,34 @@ pub struct PostgresConnection {
     pgq_supported: Option<bool>,
 }
 
-fn pg_diag_to_error(diag: &PgDiagnostic) -> NetError {
+fn pg_diag_to_error(diag: &PgDiagnostic, statement: Option<&str>) -> NetError {
     if diag.code == "25006"
         || crate::circuit::is_read_only_rejection(Some(diag.code.as_str()), &diag.message)
     {
-        NetError::ReadOnlyViolation(diag.format_error())
-    } else {
-        NetError::ProtocolError(diag.format_error())
+        return NetError::ReadOnlyViolation(diag.format_error());
     }
+    if diag.position.is_none() && diag.hint.is_none() {
+        return NetError::ProtocolError(diag.format_error());
+    }
+    let mut details = DatabaseErrorDetails::new(diag.format_error());
+    if let Some(statement) = statement {
+        details = details.with_statement(statement);
+    }
+    if let Some(hint) = diag.hint.as_deref().filter(|hint| !hint.is_empty()) {
+        details = details.with_hint(hint);
+    }
+    if let Some(offset) = diag
+        .position
+        .as_deref()
+        .and_then(|position| position.parse::<u64>().ok())
+    {
+        details = details.with_position(NotificationPosition {
+            offset: Some(offset.saturating_sub(1)),
+            line: None,
+            column: None,
+        });
+    }
+    NetError::DatabaseError(Box::new(details))
 }
 
 /// The 8-byte SSLRequest packet: length 8 and the request code 80877103.
@@ -1065,7 +1085,7 @@ impl PostgresConnection {
                 }
                 BackendMessage::ErrorResponse(diag) => {
                     if query_error.is_none() {
-                        query_error = Some(pg_diag_to_error(&diag));
+                        query_error = Some(pg_diag_to_error(&diag, Some(query)));
                     }
                 }
                 BackendMessage::ParameterStatus { name, value } => {
@@ -1180,7 +1200,7 @@ impl PostgresConnection {
                 }
                 BackendMessage::ErrorResponse(diag) => {
                     if query_error.is_none() {
-                        query_error = Some(pg_diag_to_error(&diag));
+                        query_error = Some(pg_diag_to_error(&diag, Some(query)));
                     }
                 }
                 BackendMessage::EmptyQueryResponse => {}
@@ -1699,7 +1719,7 @@ impl PostgresConnection {
                 BackendMessage::CloseComplete | BackendMessage::NoticeResponse(_) => {}
                 BackendMessage::ErrorResponse(diag) => {
                     if close_error.is_none() {
-                        close_error = Some(pg_diag_to_error(&diag));
+                        close_error = Some(pg_diag_to_error(&diag, None));
                     }
                 }
                 BackendMessage::ParameterStatus { name, value } => {
@@ -1907,15 +1927,23 @@ impl PostgresConnection {
                                 force_fresh = true;
                                 break;
                             }
-                            return Err(pg_diag_to_error(&diag));
+                            return Err(pg_diag_to_error(&diag, Some(query)));
                         }
                         if code == SQLSTATE_SYNTAX_ERROR {
-                            return Err(NetError::ProtocolError(format!(
-                                "{} (stream() accepts a single SQL statement)",
-                                diag.format_error()
-                            )));
+                            let mut err = pg_diag_to_error(&diag, Some(query));
+                            if let NetError::DatabaseError(details) = &mut err {
+                                details
+                                    .message
+                                    .push_str(" (stream() accepts a single SQL statement)");
+                            } else {
+                                err = NetError::ProtocolError(format!(
+                                    "{} (stream() accepts a single SQL statement)",
+                                    diag.format_error()
+                                ));
+                            }
+                            return Err(err);
                         }
-                        return Err(pg_diag_to_error(&diag));
+                        return Err(pg_diag_to_error(&diag, Some(query)));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(
@@ -1987,7 +2015,7 @@ impl PostgresConnection {
                         cursor.failed = true;
                         cursor.wire_clean = true;
                         cursor.cancelled_mid_read = false;
-                        return Err(pg_diag_to_error(&diag));
+                        return Err(pg_diag_to_error(&diag, None));
                     }
                     BackendMessage::NoticeResponse(diag) => {
                         cursor
@@ -2211,7 +2239,7 @@ impl PostgresConnection {
                         cursor.failed = true;
                         cursor.wire_clean = true;
                         cursor.cancelled_mid_read = false;
-                        return Err(pg_diag_to_error(&diag));
+                        return Err(pg_diag_to_error(&diag, None));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(
@@ -2870,7 +2898,7 @@ where
                 // transaction state there.
                 if response.error.is_none() {
                     response.error_code = Some(diag.code.clone());
-                    response.error = Some(pg_diag_to_error(&diag));
+                    response.error = Some(pg_diag_to_error(&diag, None));
                 }
             }
             BackendMessage::NoticeResponse(diag) => {

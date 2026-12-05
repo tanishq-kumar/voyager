@@ -233,7 +233,7 @@ impl OutputWriter {
         }
     }
 
-    fn warning_values(&self) -> Vec<Value> {
+    pub(crate) fn warning_values(&self) -> Vec<Value> {
         self.warnings
             .lock()
             .map(|warnings| warnings.iter().map(CodedWarning::to_json_value).collect())
@@ -354,12 +354,16 @@ impl OutputWriter {
     }
 
     pub(crate) fn table(&self, headers: &[&str], rows: &[Vec<String>]) {
+        let rendered = self.render_table(headers, rows);
+        self.stdout_str(&rendered);
+    }
+
+    /// Renders a table using the active TTY and color rules without writing it.
+    pub(crate) fn render_table(&self, headers: &[&str], rows: &[Vec<String>]) -> String {
         if self.settings.stdout_tty {
-            let rendered = render_unicode_table(headers, rows, self.settings.stdout_color);
-            self.stdout_str(&rendered);
+            render_unicode_table(headers, rows, self.settings.stdout_color)
         } else {
-            let rendered = render_plain_table(headers, rows, self.settings.stdout_color);
-            self.stdout_str(&rendered);
+            render_plain_table(headers, rows, self.settings.stdout_color)
         }
     }
 

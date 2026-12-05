@@ -11,8 +11,8 @@ use tokio::time::timeout;
 use tracing::debug;
 
 use super::decode_result::{
-    BoltResultDecoder, PullSuccessMeta, decode_pull_success_metadata, decode_run_success_columns,
-    decode_run_success_metadata, peek_bolt_message_tag,
+    BoltResultDecoder, PullSuccessMeta, decode_pull_success_metadata, decode_run_success_metadata,
+    peek_bolt_message_tag,
 };
 use super::messages::{
     BoltRequest, BoltResponse, BoltRunExtra, encode_begin_message, encode_discard_message,
@@ -28,7 +28,7 @@ use crate::engine::{
     AsyncConnection, DriverWarning, ExecuteOptions, NotificationPosition, QueryNotification,
     QueryResult, QuerySummary, ResultMode, ServerInfo,
 };
-use crate::error::{NetError, Result};
+use crate::error::{DatabaseErrorDetails, NetError, Result};
 use crate::params::ParamValue;
 use crate::stream::{ResultChunk, StreamCursor, StreamOptions};
 use crate::tls::{NetStream, TlsVerification};
@@ -163,6 +163,79 @@ fn bolt_failure_to_error(code: &str, msg: &str) -> NetError {
     } else {
         NetError::ProtocolError(format!("{code}: {msg}"))
     }
+}
+
+fn parse_bolt_failure_position(map: &HashMap<String, BoltValue>) -> NotificationPosition {
+    let read_u64 = |key: &str| match map.get(key) {
+        Some(BoltValue::Integer(n)) => Some((*n).max(0) as u64),
+        _ => None,
+    };
+    NotificationPosition {
+        offset: read_u64("offset"),
+        line: read_u64("line"),
+        column: read_u64("column"),
+    }
+}
+
+/// Converts a Bolt `FAILURE` metadata map into a structured database error.
+///
+/// Neo4j and Memgraph report the status code in `code`/`neo4j_code`/`gql_status`
+/// and may attach a `diagnostic_record` with a `_position` map.
+fn bolt_failure_metadata_to_error(
+    metadata: &HashMap<String, BoltValue>,
+    statement: Option<&str>,
+) -> NetError {
+    let code = metadata
+        .get("code")
+        .and_then(BoltValue::as_str)
+        .or_else(|| metadata.get("neo4j_code").and_then(BoltValue::as_str))
+        .or_else(|| metadata.get("gql_status").and_then(BoltValue::as_str))
+        .unwrap_or("Neo.ClientError.Statement.SyntaxError");
+    let msg = metadata
+        .get("message")
+        .and_then(BoltValue::as_str)
+        .or_else(|| metadata.get("description").and_then(BoltValue::as_str))
+        .or_else(|| {
+            metadata
+                .get("status_description")
+                .and_then(BoltValue::as_str)
+        })
+        .unwrap_or("Query failed");
+    if crate::circuit::is_read_only_rejection(Some(code), msg) {
+        return NetError::ReadOnlyViolation(format!("{code}: {msg}"));
+    }
+    if bolt_failure_is_timeout(code, msg) {
+        return NetError::Timeout(format!("{code}: {msg}"));
+    }
+    let diag = match metadata.get("diagnostic_record") {
+        Some(BoltValue::Map(map)) => Some(map),
+        _ => None,
+    };
+    let hint = metadata
+        .get("hint")
+        .and_then(BoltValue::as_str)
+        .or_else(|| {
+            diag.and_then(|d| d.get("_hint"))
+                .and_then(BoltValue::as_str)
+        });
+    let position = diag
+        .and_then(|d| d.get("_position"))
+        .and_then(|value| match value {
+            BoltValue::Map(map) => Some(parse_bolt_failure_position(map)),
+            _ => None,
+        })
+        .or_else(|| crate::error::position_from_error_message(msg));
+    let mut details = DatabaseErrorDetails::new(format!("{code}: {msg}"));
+    if let Some(statement) = statement {
+        details = details.with_statement(statement);
+    }
+    if let Some(hint) = hint {
+        details = details.with_hint(hint);
+    }
+    if let Some(position) = position {
+        details = details.with_position(position);
+    }
+    NetError::DatabaseError(Box::new(details))
 }
 
 macro_rules! await_bolt_cancellable {
@@ -645,6 +718,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             metadata.get("t_last").or_else(|| metadata.get("t_first"))
         {
             summary.execution_time_ms = *time as u64;
+        }
+
+        if let Some(plan) = metadata.get("plan").or_else(|| metadata.get("profile")) {
+            summary.plan = Some(
+                serde_json::to_string(&crate::bolt::bolt_value_to_canonical_json(plan))
+                    .unwrap_or_default(),
+            );
         }
 
         if let Some(BoltValue::List(notifs)) = metadata.get("notifications") {
@@ -1525,7 +1605,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             cancel,
             effective_timeout,
             "Query execution",
-            self.execute_encoded_io(mode, &mut wire_state)
+            self.execute_encoded_io(query, mode, &mut wire_state)
         );
 
         let mut result = match outcome {
@@ -1540,6 +1620,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
 
     async fn execute_encoded_io(
         &mut self,
+        query: &str,
         mode: Option<ResultMode>,
         wire_state: &mut BoltWireCancelState,
     ) -> Result<QueryResult> {
@@ -1559,7 +1640,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         }
 
         // 2. Receive RUN response (Expect SUCCESS with column fields)
-        let columns: Vec<String> = {
+        let (columns, run_plan): (Vec<String>, Option<String>) = {
             let run_frame = read_message_frame_borrowed(
                 &mut self.stream,
                 &mut self.read_buf,
@@ -1567,37 +1648,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             )
             .await?;
             wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
-            if let Some(cols) = decode_run_success_columns(&run_frame)? {
-                cols
+            if let Some(meta) = decode_run_success_metadata(&run_frame)? {
+                (meta.columns, meta.plan)
             } else {
                 let mut owned_frame = bytes::Bytes::copy_from_slice(&run_frame);
                 drop(run_frame);
                 let run_resp = BoltResponse::decode(&mut owned_frame)?;
                 match run_resp {
-                    BoltResponse::Success { ref metadata } => metadata
-                        .get("fields")
-                        .and_then(|v| v.as_list())
-                        .map(|l| {
-                            l.iter()
-                                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                                .collect::<Vec<String>>()
-                        })
-                        .unwrap_or_default(),
+                    BoltResponse::Success { ref metadata } => {
+                        let columns = metadata
+                            .get("fields")
+                            .and_then(|v| v.as_list())
+                            .map(|l| {
+                                l.iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                    .collect::<Vec<String>>()
+                            })
+                            .unwrap_or_default();
+                        let plan = metadata
+                            .get("plan")
+                            .or_else(|| metadata.get("profile"))
+                            .and_then(|value| {
+                                serde_json::to_string(&crate::bolt::bolt_value_to_canonical_json(
+                                    value,
+                                ))
+                                .ok()
+                            });
+                        (columns, plan)
+                    }
                     BoltResponse::Failure { metadata } => {
-                        let code = metadata
-                            .get("code")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("QueryError");
-                        let msg = metadata
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Query failed");
                         // Consume in-flight IGNORED response from pipelined PULL
                         self.receive_response().await?;
                         wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
                         // Write RESET now; its acknowledgement is consumed by the next request.
                         self.send_deferred_reset().await?;
-                        return Err(bolt_failure_to_error(code, msg));
+                        return Err(bolt_failure_metadata_to_error(&metadata, Some(query)));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(
@@ -1614,7 +1699,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         let mut query_bookmark: Option<String> = None;
         self.decoder.clear();
 
-        let summary = loop {
+        let mut summary = loop {
             let frame = read_message_frame_borrowed(
                 &mut self.stream,
                 &mut self.read_buf,
@@ -1662,16 +1747,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 }
                 BoltResponse::Failure { metadata } => {
                     wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
-                    let code = metadata
-                        .get("code")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("StreamError");
-                    let msg = metadata
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Stream record failed");
                     self.send_deferred_reset().await?;
-                    return Err(bolt_failure_to_error(code, msg));
+                    return Err(bolt_failure_metadata_to_error(&metadata, Some(query)));
                 }
                 other => {
                     return Err(NetError::ProtocolError(format!(
@@ -1681,6 +1758,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 }
             }
         };
+        if summary.plan.is_none() {
+            summary.plan = run_plan;
+        }
 
         // 4. Produce ResultMode::Rows, ResultMode::Arrow, or legacy execute() output
         let mut result = match mode {
@@ -1900,7 +1980,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             cancel,
             effective_timeout,
             "Opening stream",
-            self.open_stream_encoded_io(fetch_size, options.timeout, &mut wire_state)
+            self.open_stream_encoded_io(query, fetch_size, options.timeout, &mut wire_state)
         );
         match outcome {
             Ok(Ok(mut cursor)) => {
@@ -1927,6 +2007,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
 
     async fn open_stream_encoded_io(
         &mut self,
+        query: &str,
         fetch_size: i64,
         stream_timeout: Option<Duration>,
         wire_state: &mut BoltWireCancelState,
@@ -1976,18 +2057,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     (cols, qid, t_first)
                 }
                 BoltResponse::Failure { metadata } => {
-                    let code = metadata
-                        .get("code")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("QueryError");
-                    let msg = metadata
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Query failed");
                     self.receive_response().await?;
                     wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
                     self.send_deferred_reset().await?;
-                    return Err(bolt_failure_to_error(code, msg));
+                    return Err(bolt_failure_metadata_to_error(&metadata, Some(query)));
                 }
                 other => {
                     return Err(NetError::ProtocolError(format!(

@@ -46,6 +46,9 @@ pub(crate) struct ConvertedError {
     pub(crate) reason: Option<&'static str>,
     pub(crate) warnings: Vec<String>,
     pub(crate) extra_context: Vec<(&'static str, String)>,
+    pub(crate) statement: Option<String>,
+    pub(crate) hint: Option<String>,
+    pub(crate) position: Option<voyager_drivers::NotificationPosition>,
 }
 
 fn is_connection_error_code(code: ErrorCode) -> bool {
@@ -139,6 +142,7 @@ fn should_extract_native_code(err: &voyager_drivers::NetError) -> bool {
     matches!(
         err,
         voyager_drivers::NetError::ExecutionError(_)
+            | voyager_drivers::NetError::DatabaseError(_)
             | voyager_drivers::NetError::ProtocolError(_)
             | voyager_drivers::NetError::AuthenticationFailed(_)
     )
@@ -233,6 +237,9 @@ pub(crate) fn prepare_err(
         reason,
         warnings,
         extra_context: Vec::new(),
+        statement: None,
+        hint: None,
+        position: None,
     }
 }
 
@@ -284,6 +291,14 @@ pub(crate) fn prepare_net_err_with_message(
                 .extra_context
                 .push(("server_version", version.clone()));
         }
+    }
+    if let Some(details) = err.database_details() {
+        converted.statement = details
+            .statement
+            .as_deref()
+            .map(|statement| redact_message(err.code(), statement));
+        converted.hint = details.hint.clone();
+        converted.position = details.position.clone();
     }
     converted
 }
@@ -358,6 +373,20 @@ pub(crate) fn build_py_err(converted: ConvertedError) -> PyErr {
         let val = py_err.value(py);
         let _ = val.setattr("code", converted.code.as_str());
         let _ = val.setattr("severity", "error");
+        let _ = val.setattr("statement", converted.statement.clone());
+        let _ = val.setattr("hint", converted.hint.clone());
+        match &converted.position {
+            Some(position) => {
+                let payload = PyDict::new(py);
+                let _ = payload.set_item("offset", position.offset);
+                let _ = payload.set_item("line", position.line);
+                let _ = payload.set_item("column", position.column);
+                let _ = val.setattr("position", payload);
+            }
+            None => {
+                let _ = val.setattr("position", py.None());
+            }
+        }
 
         let ctx = PyDict::new(py);
         if let Some(backend) = converted.backend {

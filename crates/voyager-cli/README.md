@@ -12,14 +12,18 @@ The command-line interface for Voyager OGM. It is a single binary, `voyager`
 - `doctor` reports build facts, or checks a database connection with `--uri`.
 - `introspect` prints a live database's graph schema.
 - `compile` compiles a Query Spec v1 JSON document to one or more dialects (`--dialect cypher,sql_pgq`).
+- `exec` runs a raw query, a Query Spec document, or `compile -f json` output against a profile and streams rows as a table, JSON, JSONL, or CSV.
+- `explain` prints an engine query plan (`EXPLAIN`, `PROFILE`, or `EXPLAIN ANALYZE`).
 - `validate` checks a Query Spec v1 document without emitting a statement.
 - `fmt` canonically formats a Query Spec v1 JSON document (or checks formatting with `--check`).
 - `errors` looks up registered diagnostic codes offline (or lists all registered codes).
 - `completions` generates shell completion scripts (`bash`, `zsh`, `fish`, `powershell`).
 - `migrate`, `init`, `config`, and `trust` manage project configuration and schema migrations.
 
-Query input is always Query Spec v1 JSON. The CLI does not parse openCypher,
-ISO GQL or SQL/PGQ text; use the Rust or Python query builders for that.
+`compile`, `validate`, and `fmt` take Query Spec v1 JSON. They do not parse
+openCypher, ISO GQL or SQL/PGQ text; use the Rust or Python query builders for
+that. `exec` and `explain` also accept a raw statement, which is sent to the
+database unchanged.
 
 ## Install
 
@@ -92,9 +96,10 @@ Every subcommand documents the same exit codes in `--help`:
 | `0` | Success |
 | `1` | Invalid Query Spec document, malformed JSON, a compilation the dialect rejects, a failed `fmt --check`, or an unknown `errors` code |
 | `2` | Usage error, including unknown flags, a missing input, empty piped stdin, an unknown or empty dialect list, and a non-interactive confirmation prompt (`NON_INTERACTIVE_PROMPT`) |
-| `3` | Connection, check or catalog query failure in `doctor` or `introspect` (invalid URI, unsupported protocol, connect/auth/ping failure, missing property graph) |
-| `4` | Input/output error, such as an unreadable spec file |
+| `3` | Connection, check, catalog query or execution failure in `doctor`, `introspect`, `exec` or `explain` (invalid URI, unsupported protocol, connect/auth/ping failure, missing property graph, rejected statement) |
+| `4` | Input/output error, such as an unreadable spec or query file |
 | `5` | `introspect` does not support the engine (Apache AGE, DuckDB, PostgreSQL without SQL/PGQ) |
+| `130` | `exec` or `explain` was cancelled by Ctrl-C |
 
 `--format` is a per-subcommand option (not a global flag), so place it after
 the subcommand: `voyager compile --format json`, not `voyager --format json
@@ -177,6 +182,82 @@ canonical dialect name, for example:
 A single dialect keeps the flat `statement`/`parameters`/`columns` shape. A
 dialect listed twice (`--dialect cypher,cypher`) is de-duplicated in its
 original order and reported once in the `warnings` array.
+
+## `voyager exec`
+
+`exec` has exactly three mutually exclusive input modes; an ambiguous or empty
+invocation exits `2` instead of guessing:
+
+```bash
+# 1. Raw query or file, with optional parameters
+voyager exec -p local 'MATCH (p:Person) RETURN p.name'
+voyager exec -p local --file query.cypher --params '{"name":"Ada"}'
+voyager exec -p local --file query.cypher --params-file params.json
+
+# 2. Query Spec (compiled with the profile/default dialect)
+voyager exec -p local --spec query.spec.json
+
+# 3. The JSON emitted by `voyager compile -f json`
+voyager compile query.spec.json -f json | voyager exec --compiled - -p local
+```
+
+`--params` and `--params-file` apply only to a raw query or `--file`; `--spec`
+and `--compiled` already carry their parameters. They are usage errors with
+`--spec` or `--compiled`.
+
+Connection resolution matches `introspect`: `--profile` / `-p`, then
+`VOYAGER_URI`, then project defaults in `voyager.toml`. A profile with
+`read_only = true` opens a wire-level read-only connection on Neo4j, Memgraph,
+PostgreSQL, Apache AGE and FalkorDB, so writes are rejected by the server. Pass
+`--read-only` to tighten a writable profile; it never loosens one. A `protected`
+profile blocks destructive statements from compiled input.
+
+Output formats:
+
+- `--format table` (default) renders an aligned table after buffering up to the
+  row cap.
+- `--format json` emits one object with `columns`, `rows` (objects keyed by
+  column), `row_count`, `truncated`, and the shared top-level `warnings` array.
+- `--format jsonl` writes one JSON object per row.
+- `--format csv` writes a header row followed by comma-separated values.
+
+Rows stream as they arrive; JSONL and CSV do not buffer the full result. Stdout
+stops at `[defaults] limit` (100) rows by default: JSON sets `"truncated": true`,
+while JSONL and CSV print one coded warning to stderr. Use `--limit 0` or
+`--all` to read every row. `--limit <N>` sets an explicit cap. `--output <file>`
+/ `-o` writes the same format to a file atomically (sibling temporary file then
+rename) and is unlimited unless `--limit` is explicit.
+
+`--timeout <duration>` accepts `500ms`, `5s`, `2m`, or plain seconds and is
+passed to the driver's execution timeout. Ctrl-C cancels the running query
+through the driver cancel handle, closes an in-progress JSON document, and
+exits `130`.
+
+Database errors carry `statement`, `hint`, and `position` (`offset`, `line`,
+`column`) in JSON output. Text output prints the failing statement with a caret
+under the reported position. `--params` values are never printed, and
+credentials in statements are redacted.
+
+## `voyager explain`
+
+`explain` accepts the same input modes and connection flags as `exec`:
+
+```bash
+voyager explain -p local 'MATCH (p:Person) RETURN p.name'
+voyager explain -p local --spec query.spec.json
+voyager explain -p local --analyze 'MATCH (p:Person) RETURN p.name'
+```
+
+Neo4j and Memgraph use `EXPLAIN`, and `--analyze` uses `PROFILE`. PostgreSQL,
+Apache AGE and PostgreSQL 19 use `EXPLAIN (FORMAT JSON)`, and `--analyze` uses
+`EXPLAIN (ANALYZE, FORMAT JSON)`. Because `ANALYZE` executes the statement it is
+refused on a read-only profile unless the statement is read-only, and a
+protected profile refuses destructive statements. FalkorDB uses
+`GRAPH.EXPLAIN`, and `--analyze` uses `GRAPH.PROFILE`.
+
+Text output prints the plan; `--format json` returns it under `plan` (structured
+where the engine provides structure) with `engine`, `mode`, `statement`, and the
+shared `warnings` array.
 
 ## `voyager validate`
 

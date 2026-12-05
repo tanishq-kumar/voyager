@@ -34,6 +34,12 @@ from voyager_ogm._voyager_rs import (
     redact_uri_credentials as _redact_uri_credentials,
 )
 
+# Every VoyagerError exposes these fields; database errors populate them.
+for _error_attribute in ("statement", "hint", "position"):
+    if not hasattr(VoyagerError, _error_attribute):
+        setattr(VoyagerError, _error_attribute, None)
+del _error_attribute
+
 
 class VoyagerRuntimeError(VoyagerError, RuntimeError):
     """Voyager OGM runtime error carrying a structured error code."""
@@ -887,6 +893,59 @@ def extract_native_error_code(exc: BaseException) -> str | None:
     return None
 
 
+def _line_column_from_offset(statement: str, offset: int) -> tuple[int, int]:
+    """Returns 1-based line and column values for a 0-based character offset."""
+    offset = max(0, min(offset, len(statement)))
+    before = statement[:offset]
+    return before.count("\n") + 1, len(before.rsplit("\n", 1)[-1]) + 1
+
+
+def _error_statement_hint_position(
+    exc: BaseException,
+    statement: str | None,
+) -> tuple[str | None, str | None, dict[str, int | None] | None]:
+    """Extracts statement, hint and source position from a driver exception's diagnostics."""
+    diag = getattr(exc, "diag", None)
+    hint = getattr(diag, "message_hint", None) or getattr(exc, "hint", None)
+    if hint is not None and not isinstance(hint, str):
+        hint = None
+    resolved_statement = statement
+    if resolved_statement is None:
+        for attr in ("statement", "query"):
+            candidate = getattr(exc, attr, None)
+            if isinstance(candidate, str) and candidate:
+                resolved_statement = candidate
+                break
+    if resolved_statement is None:
+        resolved_statement = getattr(exc, "_query", None)
+        if not isinstance(resolved_statement, str):
+            resolved_statement = None
+
+    raw_position = getattr(diag, "statement_position", None)
+    if raw_position is None:
+        raw_position = getattr(exc, "position", None)
+    position: dict[str, int | None] | None = None
+    if isinstance(raw_position, dict):
+        position = {
+            "offset": raw_position.get("offset"),
+            "line": raw_position.get("line"),
+            "column": raw_position.get("column"),
+        }
+    elif raw_position is not None:
+        try:
+            # PostgreSQL reports a 1-based character offset; store 0-based offsets.
+            offset = max(0, int(raw_position) - 1)
+        except (TypeError, ValueError):
+            offset = None
+        if offset is not None:
+            line: int | None = None
+            column: int | None = None
+            if resolved_statement is not None:
+                line, column = _line_column_from_offset(resolved_statement, offset)
+            position = {"offset": offset, "line": line, "column": column}
+    return resolved_statement, hint, position
+
+
 def wrap_driver_error(
     exc: BaseException,
     *,
@@ -899,11 +958,13 @@ def wrap_driver_error(
     dialect: str | None = None,
     extra_context: dict[str, Any] | None = None,
     redact_dsn: bool | None = None,
+    statement: str | None = None,
 ) -> VoyagerError:
     """Wraps a driver exception in a `VoyagerError` with `__cause__` and structured `.context`.
 
     Automatically extracts `native_code` (SQLSTATE or Neo4j status code) from ``exc`` when
-    present. When ``exc`` contains URI credentials (or libpq key/value DSN passwords on
+    present, and fills ``err.statement``, ``err.hint`` and ``err.position`` from the optional
+    ``statement`` argument and the driver diagnostic fields. When ``exc`` contains URI credentials (or libpq key/value DSN passwords on
     connection/constructor errors), ``__cause__`` is replaced with a redacted stand-in and
     ``__suppress_context__`` is set so tracebacks do not leak secrets. Callers inside an
     ``except`` block should raise the returned error outside the ``except`` block with
@@ -936,6 +997,10 @@ def wrap_driver_error(
         err = ReadOnlyViolation(formatted, code=code, context=ctx, docs_url=None)
     else:
         err = VoyagerError(formatted, code=code, context=ctx, docs_url=None)
+    resolved_statement, hint, position = _error_statement_hint_position(exc, statement)
+    err.statement = redact_fn(resolved_statement) if resolved_statement is not None else None
+    err.hint = hint
+    err.position = position
     cause_exc = _redact_exception(exc, redact_dsn=use_dsn_redaction)
     err.__cause__ = cause_exc
     if cause_exc is not exc:
