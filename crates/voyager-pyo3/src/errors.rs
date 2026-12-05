@@ -297,7 +297,10 @@ pub(crate) fn prepare_net_err_with_message(
             .statement
             .as_deref()
             .map(|statement| redact_message(err.code(), statement));
-        converted.hint = details.hint.clone();
+        converted.hint = details
+            .hint
+            .as_deref()
+            .map(|hint| redact_message(err.code(), hint));
         converted.position = details.position.clone();
     }
     converted
@@ -576,6 +579,29 @@ mod tests {
         assert_eq!(tx_converted.kind, PyErrorKind::Transaction);
         assert_eq!(tx_converted.code, ErrorCode::TransactionError);
         assert_eq!(tx_converted.backend, Some("native"));
+    }
+
+    #[test]
+    fn prepare_database_error_carries_sqlstate_for_python_classification() {
+        let transient = voyager_drivers::NetError::DatabaseError(Box::new(
+            voyager_drivers::DatabaseErrorDetails::new(
+                "FATAL: sorry, too many clients already (SQLSTATE 53300)",
+            ),
+        ));
+        let converted = prepare_net_err_with_message(&transient, transient.to_string());
+        assert_eq!(converted.code, ErrorCode::ExecutionError);
+        assert_eq!(converted.backend, Some("native"));
+        assert_eq!(converted.native_code.as_deref(), Some("53300"));
+
+        let semantic = voyager_drivers::NetError::DatabaseError(Box::new(
+            voyager_drivers::DatabaseErrorDetails::new(
+                "ERROR: syntax error at or near \"SELEC\" (SQLSTATE 42601)",
+            ),
+        ));
+        let converted = prepare_net_err_with_message(&semantic, semantic.to_string());
+        assert_eq!(converted.code, ErrorCode::InvalidClause);
+        assert_eq!(converted.backend, Some("native"));
+        assert_eq!(converted.native_code.as_deref(), Some("42601"));
     }
 
     #[test]

@@ -948,4 +948,17 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         example: "# Check a PostgreSQL server for SQL/PGQ support:\n# voyager doctor --uri postgresql://postgres@localhost:5455/voyager_graph\n",
         rust: false,
     },
+    DiagnosticEntry {
+        code: "ROW_LIMIT_REACHED",
+        severity: "warning",
+        area: "cli",
+        cause_kind: "user",
+        raised_as: "warning",
+        summary: "Query output stopped at the configured row cap and dropped at least one row.",
+        why: "`voyager exec` applies `[defaults] limit` (100 by default) to stdout, so a larger result set is cut off after the cap.",
+        fix: "Pass `--limit 0` or `--all` to read every row, or `--limit <N>` to choose an explicit cap.",
+        engines: &["all"],
+        example: "# Raise the CLI row cap so no rows are dropped:\n# voyager exec -p local --all 'MATCH (n) RETURN n'\n",
+        rust: true,
+    },
 ];

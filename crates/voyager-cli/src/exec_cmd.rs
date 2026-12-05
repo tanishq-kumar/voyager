@@ -6,7 +6,6 @@
 //! usage errors and are never guessed.
 
 use std::collections::HashMap;
-use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -16,18 +15,15 @@ use clap::{Args, ValueEnum};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use voyager_drivers::{
-    AsyncConnection, CancelHandle, CompiledQueryDriverExt, ConnectOptions, ExecuteOptions,
-    NativeClient, ParamValue, ParsedUri, ResultMode, ResultStream, StreamOptions,
+    AsyncConnection, CancelHandle, CompiledQueryDriverExt, ConnectOptions, DatabaseProtocol,
+    ExecuteOptions, NativeClient, ParamValue, ParsedUri, ResultMode, ResultStream, StreamOptions,
 };
 use voyager_ogm::CompiledQuery;
 use voyager_ogm::ast::{ExecutionMode, LiteralValue, classify_statement_mutations};
 use voyager_ogm::spec::SpecCompileOptions;
 
 use crate::output::OutputWriter;
-use crate::{
-    EXIT_CANCELLED, EXIT_CHECK, EXIT_USAGE, Failure, OutputFormat, config_cmd,
-    connection_uri_with_config,
-};
+use crate::{EXIT_CANCELLED, EXIT_CHECK, EXIT_INVALID_SPEC, EXIT_USAGE, Failure, OutputFormat};
 
 /// Query output format for `exec` and `explain`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -108,7 +104,7 @@ struct QueryInputArgs {
 #[derive(Args, Debug)]
 struct ConnectionArgs {
     /// Connection URI (bolt://, neo4j://, postgresql://, age://, redis://, falkordb://)
-    #[arg(long, env = "VOYAGER_URI", required_unless_present_any = ["profile", "env_file"])]
+    #[arg(long)]
     uri: Option<String>,
 
     /// Named configuration profile from voyager.toml / pyproject.toml
@@ -126,6 +122,10 @@ struct ConnectionArgs {
     /// Enforce wire-level read-only access (can only tighten a read-only profile)
     #[arg(long)]
     read_only: bool,
+
+    /// Allow destructive clauses on a protected profile (including raw --analyze)
+    #[arg(long)]
+    allow_destructive: bool,
 }
 
 #[derive(Args, Debug)]
@@ -170,6 +170,7 @@ const fn query_format_output(format: QueryFormat) -> OutputFormat {
     }
 }
 
+#[derive(Debug)]
 struct ResolvedInput {
     statement: String,
     params: HashMap<String, ParamValue>,
@@ -249,6 +250,9 @@ pub(crate) async fn run_exec(
         args.output.output.is_some(),
         resolved.cfg.effective.limit,
     );
+    // Validate and create the destination before executing anything so a bad path
+    // cannot run (or mutate) the database first.
+    let mut sink = RowSink::new(args.output.output.as_deref()).map_err(io_failure)?;
 
     let client = NativeClient::new_with_options(
         &resolved.parsed.raw,
@@ -284,9 +288,9 @@ pub(crate) async fn run_exec(
             &exec_options,
         )
         .await
-        .map_err(|error| net_failure("exec", error))?;
+        .map_err(|error| net_failure_with_statement("exec", error, &input.statement))?;
 
-    let result = write_rows(&mut stream, format, cap, args.output.output.as_deref(), out).await;
+    let result = write_rows(&mut stream, format, cap, &input.statement, out, &mut sink).await;
     let _ = stream.close().await;
     let _ = client.close().await;
     result
@@ -306,6 +310,7 @@ pub(crate) async fn run_explain(
     enforce_analyze_governance(&resolved, &input, args.analyze)?;
 
     let timeout = args.timeout.as_deref().map(parse_duration).transpose()?;
+    let mut sink = RowSink::new(args.output.as_deref()).map_err(io_failure)?;
     let cancel = CancelHandle::new();
     let _active = ActiveCancelGuard::install(cancel.clone());
     let mut options = ExecuteOptions::default().with_cancel(cancel);
@@ -334,7 +339,6 @@ pub(crate) async fn run_explain(
     );
     payload.insert("plan".to_string(), plan.clone());
 
-    let mut sink = RowSink::new(args.output.as_deref()).map_err(io_failure)?;
     match format {
         QueryFormat::Json => {
             let mut document = payload;
@@ -387,55 +391,20 @@ fn resolve_connection(
     env_file: Option<PathBuf>,
     out: &OutputWriter,
 ) -> Result<ResolvedConnection, Failure> {
-    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+    let crate::ConnectionTarget { cfg, parsed } = crate::resolve_connection_target(
+        command,
+        connection.uri.clone(),
+        connection.profile.clone(),
+        connection.username.clone(),
+        connection.password_env.clone(),
         env_file,
-        profile: connection.profile.clone(),
-        uri: connection.uri.clone(),
-        username: connection.username.clone(),
-        password_env: connection.password_env.clone(),
-        read_only: connection.read_only.then_some(true),
-        ..voyager_ogm::config::ConfigLoadOptions::default()
-    })
-    .map_err(|error| config_cmd::map_config_err(command, error))?;
-
-    for warning in &cfg.warnings {
-        out.warn(warning);
-    }
-
-    let target_uri = cfg.effective.uri.as_deref().ok_or_else(|| {
-        config_cmd::map_config_err(
-            command,
-            voyager_ogm::Error::ConfigError(
-                "No connection URI provided: pass --uri, set VOYAGER_URI, or pass --profile"
-                    .to_string(),
-            ),
-        )
-    })?;
-    let mut parsed = connection_uri_with_config(command, target_uri, &cfg)?;
-    if let Some(graph) = &cfg.effective.graph_name
-        && matches!(
-            parsed.protocol,
-            voyager_drivers::DatabaseProtocol::Redis | voyager_drivers::DatabaseProtocol::Postgres
-        )
-    {
-        parsed.params.insert("graph".to_string(), graph.clone());
-        if parsed.protocol == voyager_drivers::DatabaseProtocol::Redis {
-            parsed.database = Some(graph.clone());
-        }
-    }
-    if parsed.protocol == voyager_drivers::DatabaseProtocol::Postgres
-        && cfg.effective.dialect.eq_ignore_ascii_case("age")
-    {
-        parsed
-            .params
-            .insert("dialect".to_string(), "age".to_string());
-    }
-    if let Some(database) = &cfg.effective.database
-        && parsed.protocol != voyager_drivers::DatabaseProtocol::Redis
-    {
-        parsed.database = Some(database.clone());
-    }
+        out,
+    )?;
     let read_only = cfg.effective.read_only || connection.read_only;
+    let mut cfg = cfg;
+    if connection.allow_destructive {
+        cfg.effective.allow_destructive = true;
+    }
     Ok(ResolvedConnection {
         cfg,
         parsed,
@@ -492,6 +461,11 @@ fn resolve_input(
         }
         let _ = stdin_consumed;
         let text = crate::read_input(spec)?;
+        if text.trim().is_empty() {
+            return Err(usage_error(format!(
+                "{command}: the Query Spec input is empty; pass a document or a file path"
+            )));
+        }
         let parsed = crate::parse_spec_input(&text)?;
         let options = SpecCompileOptions {
             graph_name: cfg.effective.graph_name.clone(),
@@ -517,6 +491,11 @@ fn resolve_input(
     }
     if let Some(path) = &input.compiled {
         let text = crate::read_input(path)?;
+        if text.trim().is_empty() {
+            return Err(usage_error(format!(
+                "{command}: the compiled input is empty; pass the JSON from `voyager compile -f json` or a file path"
+            )));
+        }
         let compiled = parse_compiled_input(&text)?;
         let params = compiled
             .driver_params()
@@ -569,10 +548,11 @@ fn read_raw_params(
 }
 
 fn parse_compiled_input(text: &str) -> Result<CompiledQuery, Failure> {
-    let value: Value = serde_json::from_str(text)
-        .map_err(|error| usage_error(format!("--compiled input is not valid JSON: {error}")))?;
+    let value: Value = serde_json::from_str(text).map_err(|error| {
+        input_document_error(format!("--compiled input is not valid JSON: {error}"))
+    })?;
     if !value.is_object() || value.get("statement").is_none() {
-        return Err(usage_error(
+        return Err(input_document_error(
             "--compiled expects the JSON object produced by `voyager compile -f json` for one dialect",
         ));
     }
@@ -580,7 +560,7 @@ fn parse_compiled_input(text: &str) -> Result<CompiledQuery, Failure> {
         return Ok(compiled);
     }
     let payload: CompiledPayload = serde_json::from_value(value)
-        .map_err(|error| usage_error(format!("--compiled JSON is invalid: {error}")))?;
+        .map_err(|error| input_document_error(format!("--compiled JSON is invalid: {error}")))?;
     let parameters = payload
         .parameters
         .into_iter()
@@ -683,34 +663,67 @@ fn enforce_analyze_governance(
     if !analyze {
         return Ok(());
     }
-    let classification = classify_statement_mutations(&input.statement);
-    let (has_mutation, has_destructive, mutation_clause, destructive_clause) =
-        match input.compiled.as_ref() {
-            Some(compiled) => (
-                compiled
-                    .contains_mutation
-                    .unwrap_or(classification.contains_mutation),
-                compiled
-                    .contains_destructive_mutation
-                    .unwrap_or(classification.contains_destructive_mutation),
-                compiled
-                    .mutation_clause
-                    .clone()
-                    .or_else(|| classification.mutation_clause.map(str::to_string)),
-                compiled
-                    .destructive_clause
-                    .clone()
-                    .or_else(|| classification.destructive_clause.map(str::to_string)),
-            ),
-            None => (
-                classification.contains_mutation,
-                classification.contains_destructive_mutation,
-                classification.mutation_clause.map(str::to_string),
-                classification.destructive_clause.map(str::to_string),
-            ),
-        };
+    let allow_destructive = connection.cfg.effective.allow_destructive;
+    let protected = connection.cfg.effective.protected;
+
+    if input.compiled.is_none() {
+        // A raw statement cannot be proven non-mutating: the lexical classifier skips
+        // string and dollar-quoted bodies, and a SELECT wrapper can still execute a
+        // write. Fail closed on protected profiles and on engines whose PROFILE path
+        // has no read-only server-side mode.
+        let classification = classify_statement_mutations(&input.statement);
+        if protected && !allow_destructive {
+            let message = "explain: --analyze executes a raw statement that cannot be proven non-mutating; destructive clauses are blocked on a protected profile (use --compiled for verified input or --allow-destructive)".to_string();
+            return Err(Failure::new(
+                EXIT_CHECK,
+                voyager_ogm::ErrorCode::DestructiveOperationBlocked,
+                message.clone(),
+            )
+            .with_text_message(format!("{message} (DESTRUCTIVE_OPERATION_BLOCKED)"))
+            .with_context(
+                "clause",
+                Value::String(
+                    classification
+                        .destructive_clause
+                        .or(classification.mutation_clause)
+                        .unwrap_or("raw statement")
+                        .to_string(),
+                ),
+            ));
+        }
+        if connection.read_only && connection.parsed.protocol == DatabaseProtocol::Redis {
+            let message = "explain: --analyze uses FalkorDB GRAPH.PROFILE, which executes the statement and has no read-only server-side mode; pass --compiled with non-mutating metadata instead".to_string();
+            return Err(Failure::new(
+                EXIT_CHECK,
+                voyager_ogm::ErrorCode::ReadOnlyViolation,
+                message.clone(),
+            )
+            .with_text_message(format!("{message} (READ_ONLY_VIOLATION)"))
+            .with_context("clause", Value::String("GRAPH.PROFILE".to_string())));
+        }
+        if connection.read_only && classification.contains_mutation {
+            let clause = classification.mutation_clause.unwrap_or("mutation");
+            let message = format!(
+                "explain: --analyze executes the statement; mutating query ({clause}) is refused on a read-only profile"
+            );
+            return Err(Failure::new(
+                EXIT_CHECK,
+                voyager_ogm::ErrorCode::ReadOnlyViolation,
+                message.clone(),
+            )
+            .with_text_message(format!("{message} (READ_ONLY_VIOLATION)"))
+            .with_context("clause", Value::String(clause.to_string())));
+        }
+        return Ok(());
+    }
+
+    let compiled = input.compiled.as_ref().expect("compiled input present");
+    // Unknown mutation metadata is treated as mutating so older or forged compiled
+    // documents cannot bypass the read-only guardrail.
+    let has_mutation = compiled.contains_mutation.unwrap_or(true);
+    let has_destructive = compiled.contains_destructive_mutation.unwrap_or(true);
     if connection.read_only && has_mutation {
-        let clause = mutation_clause.as_deref().unwrap_or("mutation");
+        let clause = compiled.mutation_clause.as_deref().unwrap_or("mutation");
         let message = format!(
             "explain: --analyze executes the statement; mutating query ({clause}) is refused on a read-only profile"
         );
@@ -722,11 +735,9 @@ fn enforce_analyze_governance(
         .with_text_message(format!("{message} (READ_ONLY_VIOLATION)"))
         .with_context("clause", Value::String(clause.to_string())));
     }
-    if connection.cfg.effective.protected
-        && !connection.cfg.effective.allow_destructive
-        && has_destructive
-    {
-        let clause = destructive_clause
+    if protected && !allow_destructive && has_destructive {
+        let clause = compiled
+            .destructive_clause
             .as_deref()
             .unwrap_or("destructive clause");
         let message = format!(
@@ -747,23 +758,24 @@ async fn write_rows(
     stream: &mut ResultStream<Box<dyn AsyncConnection>>,
     format: QueryFormat,
     cap: Option<u64>,
-    output: Option<&Path>,
+    statement: &str,
     out: &OutputWriter,
+    sink: &mut RowSink,
 ) -> Result<(), Failure> {
     let columns = stream.columns().to_vec();
+    let (json_columns, renamed_columns) = disambiguate_columns(&columns);
+    if renamed_columns {
+        out.warn("duplicate column names were disambiguated with numeric suffixes in JSON output");
+    }
     let max_rows = cap.and_then(|cap| usize::try_from(cap).ok());
-    let mut sink = RowSink::new(output).map_err(io_failure)?;
     let mut row_count = 0usize;
     let mut truncated = false;
     let mut buffered = Vec::new();
 
     match format {
         QueryFormat::Json => {
-            let columns_json = serde_json::to_string(&columns).unwrap_or_else(|_| "[]".into());
-            write_sink(
-                &mut sink,
-                &format!("{{\"columns\":{columns_json},\"rows\":["),
-            )?;
+            let columns_json = serde_json::to_string(&json_columns).unwrap_or_else(|_| "[]".into());
+            write_sink(sink, &format!("{{\"columns\":{columns_json},\"rows\":["))?;
         }
         QueryFormat::Csv => {
             let mut header = String::new();
@@ -774,7 +786,7 @@ async fn write_rows(
                 header.push_str(&csv_field(column));
             }
             header.push('\n');
-            write_sink(&mut sink, &header)?;
+            write_sink(sink, &header)?;
         }
         QueryFormat::Jsonl | QueryFormat::Table => {}
     }
@@ -788,14 +800,9 @@ async fn write_rows(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(error) => {
-                if format == QueryFormat::Json {
-                    let _ = write_sink(
-                        &mut sink,
-                        &format!("],\"row_count\":{row_count},\"truncated\":true}}\n"),
-                    );
-                    let _ = sink.commit();
-                }
-                return Err(net_failure("exec", error));
+                let failure = net_failure_with_statement("exec", error, statement);
+                close_json_after_error(sink, format, row_count, out, &failure);
+                return Err(failure);
             }
         };
         if chunk.rows.is_empty() {
@@ -810,19 +817,19 @@ async fn write_rows(
             match format {
                 QueryFormat::Json => {
                     if !first_json_row {
-                        write_sink(&mut sink, ",")?;
+                        write_sink(sink, ",")?;
                     }
                     first_json_row = false;
-                    let object = row_object(&columns, &row);
+                    let object = row_object(&json_columns, &row);
                     write_sink(
-                        &mut sink,
+                        sink,
                         &serde_json::to_string(&object).unwrap_or_else(|_| "{}".into()),
                     )?;
                 }
                 QueryFormat::Jsonl => {
-                    let object = row_object(&columns, &row);
+                    let object = row_object(&json_columns, &row);
                     write_sink(
-                        &mut sink,
+                        sink,
                         &format!(
                             "{}\n",
                             serde_json::to_string(&object).unwrap_or_else(|_| "{}".into())
@@ -838,7 +845,7 @@ async fn write_rows(
                         line.push_str(&csv_field(&cell_text(value, "")));
                     }
                     line.push('\n');
-                    write_sink(&mut sink, &line)?;
+                    write_sink(sink, &line)?;
                 }
                 QueryFormat::Table => {
                     buffered.push(
@@ -856,18 +863,30 @@ async fn write_rows(
         sink.flush().map_err(sink_error)?;
     }
 
+    // Only report truncation when a row was actually dropped: peek past the cap
+    // instead of guessing from the wire state.
     if !truncated && max_rows.is_some_and(|max| row_count >= max) {
-        if stream.is_server_streaming() {
-            truncated = !stream.is_wire_clean();
-        } else if let Ok(Some(chunk)) = stream.next_chunk().await {
-            truncated = !chunk.rows.is_empty();
+        loop {
+            match stream.next_chunk().await {
+                Ok(Some(chunk)) if chunk.rows.is_empty() => continue,
+                Ok(Some(_)) => {
+                    truncated = true;
+                    break;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let failure = net_failure_with_statement("exec", error, statement);
+                    close_json_after_error(sink, format, row_count, out, &failure);
+                    return Err(failure);
+                }
+            }
         }
     }
 
     match format {
         QueryFormat::Json => {
             write_sink(
-                &mut sink,
+                sink,
                 &format!(
                     "],\"row_count\":{row_count},\"truncated\":{},\"warnings\":{}}}\n",
                     truncated,
@@ -884,15 +903,71 @@ async fn write_rows(
             );
         }
         QueryFormat::Table => {
+            if truncated {
+                out.warn_coded(
+                    "ROW_LIMIT_REACHED",
+                    &format!(
+                        "output truncated at {row_count} rows; use --limit 0 or --all to read every row"
+                    ),
+                );
+            }
             let headers = columns.iter().map(String::as_str).collect::<Vec<_>>();
-            let rendered = out.render_table(&headers, &buffered);
-            write_sink(&mut sink, &rendered)?;
+            let rendered = if sink.is_stdout() {
+                out.render_table(&headers, &buffered)
+            } else {
+                out.render_table_plain(&headers, &buffered)
+            };
+            write_sink(sink, &rendered)?;
         }
         _ => {}
     }
     sink.flush().map_err(sink_error)?;
     sink.commit().map_err(sink_error)?;
     Ok(())
+}
+
+fn close_json_after_error(
+    sink: &mut RowSink,
+    format: QueryFormat,
+    row_count: usize,
+    out: &OutputWriter,
+    failure: &Failure,
+) {
+    if format != QueryFormat::Json || !sink.is_stdout() {
+        return;
+    }
+    // Standard output cannot be rolled back: close the array and carry the coded
+    // failure in the shared error shape so the document stays valid JSON.
+    let suffix = format!(
+        "],\"row_count\":{row_count},\"truncated\":false,\"warnings\":{},\"error\":{}}}\n",
+        crate::render_json(&Value::Array(out.warning_values())),
+        crate::render_json(&failure.to_json_value())
+    );
+    let _ = sink.write_all(suffix.as_bytes());
+    let _ = sink.flush();
+}
+
+fn disambiguate_columns(columns: &[String]) -> (Vec<String>, bool) {
+    let mut used = std::collections::HashSet::new();
+    let mut renamed = false;
+    let mut output = Vec::with_capacity(columns.len());
+    for column in columns {
+        if used.insert(column.clone()) {
+            output.push(column.clone());
+            continue;
+        }
+        renamed = true;
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{column}_{suffix}");
+            if used.insert(candidate.clone()) {
+                output.push(candidate);
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    (output, renamed)
 }
 
 fn sink_error(error: io::Error) -> Failure {
@@ -921,8 +996,21 @@ fn cell_text(value: &voyager_drivers::ResultValue, null: &str) -> String {
         ResultValue::Null => null.to_string(),
         ResultValue::Str(value) | ResultValue::Decimal(value) => value.to_string(),
         ResultValue::TypedText(value) => value.text.to_string(),
-        ResultValue::Json(raw) => raw.to_string(),
-        other => serde_json::to_string(&other.as_canonical_json()).unwrap_or_default(),
+        ResultValue::Json(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::String(text)) => text,
+            _ => raw.to_string(),
+        },
+        ResultValue::Uuid(_)
+        | ResultValue::Date(_)
+        | ResultValue::LocalTime(_)
+        | ResultValue::Time { .. }
+        | ResultValue::LocalDateTime { .. }
+        | ResultValue::DateTime(_)
+        | ResultValue::Duration(_) => match value.to_canonical_json() {
+            Value::String(text) => text,
+            other => other.to_string(),
+        },
+        other => serde_json::to_string(&other.to_canonical_json()).unwrap_or_default(),
     }
 }
 
@@ -961,7 +1049,13 @@ fn parse_duration(raw: &str) -> Result<Duration, Failure> {
             )));
         }
     };
-    Ok(Duration::from_secs_f64(seconds))
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return Err(usage_error(
+            "--timeout is out of range; use a finite duration",
+        ));
+    }
+    Duration::try_from_secs_f64(seconds)
+        .map_err(|_| usage_error("--timeout is out of range; use a finite duration"))
 }
 
 fn row_cap(limit: Option<u64>, all: bool, to_file: bool, default_limit: u64) -> Option<u64> {
@@ -1008,7 +1102,7 @@ async fn explain_plan(
 ) -> Result<Value, Failure> {
     match connection.parsed.protocol {
         voyager_drivers::DatabaseProtocol::Redis => {
-            explain_falkordb(connection, input, analyze).await
+            explain_falkordb(connection, input, analyze, options).await
         }
         voyager_drivers::DatabaseProtocol::Bolt => {
             let statement = format!(
@@ -1082,7 +1176,7 @@ async fn execute_plan_rows(
     let result = conn
         .execute_with_options(statement, params, ResultMode::Rows, options)
         .await
-        .map_err(|error| net_failure("explain", error))
+        .map_err(|error| net_failure_with_statement("explain", error, statement))
         .map(|result| {
             let plan = result.summary.plan.clone();
             let rows = result
@@ -1123,10 +1217,15 @@ async fn explain_falkordb(
     connection: &ResolvedConnection,
     input: &ResolvedInput,
     analyze: bool,
+    options: &ExecuteOptions,
 ) -> Result<Value, Failure> {
     let mut conn = voyager_drivers::RedisConnection::connect(&connection.parsed)
         .await
         .map_err(|error| net_failure("explain", error))?;
+    // GRAPH.PROFILE executes the statement and has no read-only server-side mode.
+    // The CLI governance only lets a read-only profile reach this path for compiled
+    // input whose metadata proves it is non-mutating; EXPLAIN itself is read-only.
+    conn.set_read_only(connection.read_only && !analyze);
     let graph = connection
         .parsed
         .params
@@ -1134,18 +1233,17 @@ async fn explain_falkordb(
         .cloned()
         .or_else(|| connection.parsed.database.clone())
         .unwrap_or_else(|| conn.default_graph().to_string());
-    let formatted =
-        voyager_drivers::redis::format_cypher_with_params(&input.statement, &input.params)
-            .map_err(|error| net_failure("explain", error))?;
-    let command = if analyze {
-        "GRAPH.PROFILE"
-    } else {
-        "GRAPH.EXPLAIN"
-    };
     let response = conn
-        .execute_raw(&[command, &graph, &formatted])
+        .graph_explain_with_options(
+            &graph,
+            &input.statement,
+            &input.params,
+            analyze,
+            options.timeout,
+            options.cancel.as_ref(),
+        )
         .await
-        .map_err(|error| net_failure("explain", error));
+        .map_err(|error| net_failure_with_statement("explain", error, &input.statement));
     let _ = conn.close().await;
     let response = response?;
     Ok(resp_plan_value(&response))
@@ -1156,6 +1254,7 @@ async fn explain_falkordb(
     _connection: &ResolvedConnection,
     _input: &ResolvedInput,
     _analyze: bool,
+    _options: &ExecuteOptions,
 ) -> Result<Value, Failure> {
     Err(Failure::new(
         EXIT_USAGE,
@@ -1194,7 +1293,37 @@ fn resp_plan_value(value: &voyager_drivers::RespValue) -> Value {
     }
 }
 
+fn redact_error_text(code: voyager_ogm::ErrorCode, text: &str) -> String {
+    match code {
+        voyager_ogm::ErrorCode::InvalidUri
+        | voyager_ogm::ErrorCode::ConnectionFailed
+        | voyager_ogm::ErrorCode::AuthenticationFailed
+        | voyager_ogm::ErrorCode::TlsError
+        | voyager_ogm::ErrorCode::Timeout
+        | voyager_ogm::ErrorCode::PoolExhausted => {
+            voyager_drivers::redact::redact_connection_credentials(text)
+        }
+        _ => voyager_drivers::redact::redact_uri_credentials(text),
+    }
+}
+
 fn net_failure(command: &str, error: voyager_drivers::NetError) -> Failure {
+    net_failure_inner(command, error, None)
+}
+
+fn net_failure_with_statement(
+    command: &str,
+    error: voyager_drivers::NetError,
+    statement: &str,
+) -> Failure {
+    net_failure_inner(command, error, Some(statement))
+}
+
+fn net_failure_inner(
+    command: &str,
+    error: voyager_drivers::NetError,
+    known_statement: Option<&str>,
+) -> Failure {
     let code = error.code();
     let exit = if code == voyager_ogm::ErrorCode::Cancelled {
         EXIT_CANCELLED
@@ -1208,7 +1337,7 @@ fn net_failure(command: &str, error: voyager_drivers::NetError) -> Failure {
     } else {
         EXIT_CHECK
     };
-    let message = error.to_string();
+    let message = redact_error_text(code, &error.to_string());
     let mut text = format!("{command}: {message} ({code})");
     let mut failure = Failure::new(exit, code, format!("{command}: {message}"));
     if let Some(details) = error.database_details() {
@@ -1219,8 +1348,9 @@ fn net_failure(command: &str, error: voyager_drivers::NetError) -> Failure {
             failure = failure.with_statement(statement);
         }
         if let Some(hint) = &details.hint {
+            let hint = redact_error_text(code, hint);
             text.push_str(&format!("\nhint: {hint}"));
-            failure = failure.with_hint(hint.clone());
+            failure = failure.with_hint(hint);
         }
         if let Some(position) = &details.position {
             failure = failure.with_position(json!({
@@ -1229,6 +1359,22 @@ fn net_failure(command: &str, error: voyager_drivers::NetError) -> Failure {
                 "column": position.column,
             }));
         }
+    } else if let Some(statement) = known_statement.filter(|_| {
+        !matches!(
+            code,
+            voyager_ogm::ErrorCode::InvalidUri
+                | voyager_ogm::ErrorCode::ConnectionFailed
+                | voyager_ogm::ErrorCode::AuthenticationFailed
+                | voyager_ogm::ErrorCode::PoolExhausted
+                | voyager_ogm::ErrorCode::TlsError
+                | voyager_ogm::ErrorCode::MissingCredentials
+                | voyager_ogm::ErrorCode::Cancelled
+                | voyager_ogm::ErrorCode::UnsupportedOption
+        )
+    }) {
+        let statement = voyager_drivers::redact::redact_uri_credentials(statement);
+        text.push_str(&format!("\nstatement: {statement}"));
+        failure = failure.with_statement(statement);
     }
     failure.with_text_message(text)
 }
@@ -1262,92 +1408,51 @@ fn usage_error(message: impl Into<String>) -> Failure {
     .with_text_message(format!("{message} (INVALID_INPUT)"))
 }
 
+fn input_document_error(message: impl Into<String>) -> Failure {
+    let message = message.into();
+    Failure::new(
+        EXIT_INVALID_SPEC,
+        voyager_ogm::ErrorCode::InvalidSpec,
+        message.clone(),
+    )
+    .with_text_message(format!("{message} (INVALID_SPEC)"))
+}
+
 enum RowSink {
     Stdout(io::Stdout),
-    File {
-        writer: io::BufWriter<fs::File>,
-        temp: PathBuf,
-        target: PathBuf,
-        committed: bool,
-    },
+    File(crate::output::AtomicFileWriter),
 }
 
 impl RowSink {
     fn new(output: Option<&Path>) -> io::Result<Self> {
         match output {
             None => Ok(Self::Stdout(io::stdout())),
-            Some(path) => {
-                static SEQUENCE: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                let parent = target
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let name = target
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "voyager-output".to_string());
-                let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let temp = parent.join(format!(
-                    ".{name}.voyager-tmp-{}-{sequence}",
-                    std::process::id()
-                ));
-                let file = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temp)?;
-                Ok(Self::File {
-                    writer: io::BufWriter::new(file),
-                    temp,
-                    target,
-                    committed: false,
-                })
-            }
+            Some(path) => Ok(Self::File(crate::output::open_atomic_file(path)?)),
         }
+    }
+
+    fn is_stdout(&self) -> bool {
+        matches!(self, Self::Stdout(_))
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Stdout(stdout) => stdout.write_all(bytes),
-            Self::File { writer, .. } => writer.write_all(bytes),
+            Self::File(writer) => writer.write_all(bytes),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Stdout(stdout) => stdout.flush(),
-            Self::File { writer, .. } => writer.flush(),
+            Self::File(writer) => writer.flush(),
         }
     }
 
     fn commit(&mut self) -> io::Result<()> {
         match self {
             Self::Stdout(stdout) => stdout.flush(),
-            Self::File {
-                writer,
-                temp,
-                target,
-                committed,
-            } => {
-                writer.flush()?;
-                writer.get_ref().sync_all()?;
-                fs::rename(temp, target)?;
-                *committed = true;
-                Ok(())
-            }
-        }
-    }
-}
-
-impl Drop for RowSink {
-    fn drop(&mut self) {
-        if let Self::File {
-            temp, committed, ..
-        } = self
-            && !*committed
-        {
-            let _ = fs::remove_file(temp);
+            Self::File(writer) => writer.commit(),
         }
     }
 }
@@ -1355,6 +1460,7 @@ impl Drop for RowSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn duration_units_and_plain_seconds() {
@@ -1364,6 +1470,13 @@ mod tests {
         assert_eq!(parse_duration("1").unwrap(), Duration::from_secs(1));
         assert!(parse_duration("0s").is_err());
         assert!(parse_duration("3d").is_err());
+    }
+
+    #[test]
+    fn out_of_range_timeout_is_a_coded_usage_error() {
+        let error = parse_duration(&"9".repeat(400)).expect_err("overflow must fail");
+        assert_eq!(error.code, EXIT_USAGE, "{error:?}");
+        assert_eq!(error.error_code, voyager_ogm::ErrorCode::InvalidInput);
     }
 
     #[test]
@@ -1401,6 +1514,71 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_columns_are_disambiguated_deterministically() {
+        let columns = vec![
+            "x".to_string(),
+            "x".to_string(),
+            "x_2".to_string(),
+            "x".to_string(),
+        ];
+        assert_eq!(
+            disambiguate_columns(&columns),
+            (
+                vec![
+                    "x".to_string(),
+                    "x_2".to_string(),
+                    "x_2_2".to_string(),
+                    "x_3".to_string()
+                ],
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn csv_text_forms_are_plain_for_temporal_uuid_and_json_strings() {
+        use voyager_drivers::ResultValue;
+        assert_eq!(cell_text(&ResultValue::Date(0), ""), "1970-01-01");
+        assert_eq!(
+            cell_text(
+                &ResultValue::Uuid([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,]),
+                ""
+            ),
+            "01020304-0506-0708-090a-0b0c0d0e0f10"
+        );
+        assert_eq!(
+            cell_text(
+                &ResultValue::LocalDateTime {
+                    seconds: 0,
+                    nanoseconds: 0,
+                },
+                ""
+            ),
+            "1970-01-01T00:00:00"
+        );
+        assert_eq!(
+            cell_text(
+                &ResultValue::Duration(Box::new(voyager_drivers::value::DurationParts {
+                    months: 1,
+                    days: 2,
+                    seconds: 3,
+                    nanoseconds: 0,
+                })),
+                ""
+            ),
+            "P1M2DT3S"
+        );
+        assert_eq!(
+            cell_text(&ResultValue::Json("\"plain text\"".into()), ""),
+            "plain text"
+        );
+        assert_eq!(
+            cell_text(&ResultValue::Json("{\"a\":1}".into()), ""),
+            "{\"a\":1}"
+        );
+    }
+
+    #[test]
     fn text_error_caret_points_at_the_reported_position() {
         let details = voyager_drivers::DatabaseErrorDetails::new("syntax error")
             .with_statement("MATCH (n) RETRUN n")
@@ -1411,6 +1589,33 @@ mod tests {
             });
         let rendered = render_statement_position("MATCH (n) RETRUN n", &details);
         assert_eq!(rendered, "  1 | MATCH (n) RETRUN n\n    |           ^");
+    }
+
+    #[test]
+    fn database_error_message_and_hint_are_redacted() {
+        let details = voyager_drivers::DatabaseErrorDetails::new(
+            "connection to bolt://user:supersecret@host failed (SQLSTATE 42601)",
+        )
+        .with_statement("RETURN 'bolt://user:supersecret@host'")
+        .with_hint("retry bolt://user:supersecret@host");
+        let failure = net_failure(
+            "exec",
+            voyager_drivers::NetError::DatabaseError(Box::new(details)),
+        );
+        assert!(
+            !failure.message.contains("supersecret"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            !failure.text().contains("supersecret"),
+            "{}",
+            failure.text()
+        );
+        let hint = failure.hint.as_deref().expect("hint");
+        assert!(!hint.contains("supersecret"), "{hint}");
+        let statement = failure.statement.as_deref().expect("statement");
+        assert!(!statement.contains("supersecret"), "{statement}");
     }
 
     fn compiled_destructive() -> CompiledQuery {
@@ -1470,6 +1675,113 @@ mod tests {
             .expect("read-only query is allowed");
     }
 
+    fn raw_input(statement: &str) -> ResolvedInput {
+        ResolvedInput {
+            statement: statement.to_string(),
+            params: HashMap::new(),
+            compiled: None,
+        }
+    }
+
+    fn compiled_input(compiled: CompiledQuery) -> ResolvedInput {
+        ResolvedInput {
+            statement: compiled.statement.clone(),
+            params: HashMap::new(),
+            compiled: Some(compiled),
+        }
+    }
+
+    #[test]
+    fn protected_profile_refuses_raw_analyze_even_when_the_classifier_misses_a_write() {
+        let connection =
+            connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nprotected = true\n");
+        let input =
+            raw_input("SELECT * FROM cypher('g', $$ CREATE (n:ZzExec494Hidden) $$) AS (v agtype)");
+        let error = enforce_analyze_governance(&connection, &input, true)
+            .expect_err("raw --analyze must fail closed on a protected profile");
+        assert_eq!(
+            error.error_code,
+            voyager_ogm::ErrorCode::DestructiveOperationBlocked
+        );
+
+        let mut allowed = connection;
+        allowed.cfg.effective.allow_destructive = true;
+        enforce_analyze_governance(&allowed, &input, true)
+            .expect("--allow-destructive lifts the protected block");
+    }
+
+    #[test]
+    fn read_only_falkordb_refuses_raw_analyze() {
+        let mut connection = connection_from_config(
+            "[profiles.p]\nuri = \"falkordb://localhost\"\nread_only = true\n",
+        );
+        connection.parsed = ParsedUri::parse("falkordb://localhost").expect("URI");
+        let error = enforce_analyze_governance(&connection, &raw_input("MATCH (n) RETURN n"), true)
+            .expect_err("FalkorDB PROFILE has no read-only mode");
+        assert_eq!(error.error_code, voyager_ogm::ErrorCode::ReadOnlyViolation);
+    }
+
+    #[test]
+    fn read_only_bolt_allows_read_only_raw_analyze_because_the_server_enforces_it() {
+        let mut connection =
+            connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nread_only = true\n");
+        connection.parsed = ParsedUri::parse("bolt://localhost").expect("URI");
+        enforce_analyze_governance(&connection, &raw_input("MATCH (n) RETURN n"), true)
+            .expect("Bolt mode r backstops a read-only ANALYZE");
+        let error = enforce_analyze_governance(&connection, &raw_input("CREATE (n)"), true)
+            .expect_err("a recognized mutation stays refused");
+        assert_eq!(error.error_code, voyager_ogm::ErrorCode::ReadOnlyViolation);
+    }
+
+    #[test]
+    fn compiled_analyze_governance_treats_unknown_mutation_as_mutating() {
+        let connection =
+            connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nread_only = true\n");
+        let unknown = compiled_input(CompiledQuery::new(
+            "MATCH (n) RETURN n".to_string(),
+            HashMap::new(),
+        ));
+        let error = enforce_analyze_governance(&connection, &unknown, true)
+            .expect_err("unknown mutation metadata must fail closed");
+        assert_eq!(error.error_code, voyager_ogm::ErrorCode::ReadOnlyViolation);
+
+        let mut read_only = CompiledQuery::new("MATCH (n) RETURN n".to_string(), HashMap::new());
+        read_only.contains_mutation = Some(false);
+        read_only.contains_destructive_mutation = Some(false);
+        enforce_analyze_governance(&connection, &compiled_input(read_only), true)
+            .expect("verified non-mutating compiled input is allowed");
+    }
+
+    #[test]
+    fn empty_and_malformed_input_documents_use_documented_codes() {
+        let dir = test_temp_dir();
+        let empty = dir.join("empty.json");
+        let malformed = dir.join("malformed.json");
+        fs::write(&empty, "\n  \n").expect("empty");
+        fs::write(&malformed, "not json").expect("malformed");
+        let cfg = connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\n").cfg;
+        let out = test_output();
+        let input = |spec: Option<&Path>, compiled: Option<&Path>| QueryInputArgs {
+            query: None,
+            file: None,
+            spec: spec.map(|path| path.to_string_lossy().into_owned()),
+            compiled: compiled.map(|path| path.to_string_lossy().into_owned()),
+            params: None,
+            params_file: None,
+        };
+
+        let error =
+            resolve_input("exec", &input(Some(&empty), None), &cfg, &out).expect_err("empty spec");
+        assert_eq!(error.code, EXIT_USAGE);
+        let error = resolve_input("exec", &input(None, Some(&empty)), &cfg, &out)
+            .expect_err("empty compiled");
+        assert_eq!(error.code, EXIT_USAGE);
+        let error = resolve_input("exec", &input(None, Some(&malformed)), &cfg, &out)
+            .expect_err("malformed compiled");
+        assert_eq!(error.code, EXIT_INVALID_SPEC);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn parse_exec(args: &[&str]) -> Result<crate::Commands, clap::Error> {
         use clap::Parser as _;
         crate::Cli::try_parse_from(std::iter::once("voyager").chain(args.iter().copied()))
@@ -1510,6 +1822,15 @@ mod tests {
         match parse_exec(&["exec", "--uri", "bolt://localhost", "--compiled", "-"]).unwrap() {
             crate::Commands::Exec(args) => {
                 assert_eq!(args.input.compiled.as_deref(), Some("-"));
+            }
+            other => panic!("expected exec, got {other:?}"),
+        }
+        // A project default profile or VOYAGER_PROFILE alone must satisfy clap;
+        // the connection resolver reports a missing URI after config loads.
+        match parse_exec(&["exec", "RETURN 1"]).unwrap() {
+            crate::Commands::Exec(args) => {
+                assert_eq!(args.connection.uri, None);
+                assert_eq!(args.input.query.as_deref(), Some("RETURN 1"));
             }
             other => panic!("expected exec, got {other:?}"),
         }
@@ -1625,9 +1946,16 @@ mod tests {
                 vec![voyager_drivers::ResultValue::Int(3)],
             ],
         );
-        write_rows(&mut stream, QueryFormat::Json, Some(2), Some(&path), &out)
-            .await
-            .expect("write JSON");
+        write_rows(
+            &mut stream,
+            QueryFormat::Json,
+            Some(2),
+            "TEST",
+            &out,
+            &mut { RowSink::new(Some(&path)).expect("sink") },
+        )
+        .await
+        .expect("write JSON");
         let text = fs::read_to_string(&path).expect("read JSON");
         let payload: Value = serde_json::from_str(&text).expect("parse JSON");
         assert_eq!(payload["row_count"], 2);
@@ -1651,9 +1979,16 @@ mod tests {
                 vec![voyager_drivers::ResultValue::Int(3)],
             ],
         );
-        write_rows(&mut stream, QueryFormat::Jsonl, Some(2), Some(&path), &out)
-            .await
-            .expect("write JSONL");
+        write_rows(
+            &mut stream,
+            QueryFormat::Jsonl,
+            Some(2),
+            "TEST",
+            &out,
+            &mut { RowSink::new(Some(&path)).expect("sink") },
+        )
+        .await
+        .expect("write JSONL");
         let text = fs::read_to_string(&path).expect("read JSONL");
         assert_eq!(text.lines().count(), 2);
         let warnings = out.warning_values();
@@ -1674,11 +2009,179 @@ mod tests {
                 voyager_drivers::ResultValue::Str("say \"hi\"".into()),
             ]],
         );
-        write_rows(&mut stream, QueryFormat::Csv, None, Some(&path), &out)
-            .await
-            .expect("write CSV");
+        write_rows(&mut stream, QueryFormat::Csv, None, "TEST", &out, &mut {
+            RowSink::new(Some(&path)).expect("sink")
+        })
+        .await
+        .expect("write CSV");
         let text = fs::read_to_string(&path).expect("read CSV");
         assert_eq!(text, "name,note\n\"a,b\",\"say \"\"hi\"\"\"\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn duplicate_json_columns_are_disambiguated_with_a_warning() {
+        let dir = test_temp_dir();
+        let path = dir.join("out.json");
+        let out = test_output();
+        let mut stream = sample_stream(
+            vec!["x", "x"],
+            vec![vec![
+                voyager_drivers::ResultValue::Int(1),
+                voyager_drivers::ResultValue::Int(2),
+            ]],
+        );
+        write_rows(&mut stream, QueryFormat::Json, None, "TEST", &out, &mut {
+            RowSink::new(Some(&path)).expect("sink")
+        })
+        .await
+        .expect("write JSON");
+        let payload: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read JSON")).expect("parse");
+        assert_eq!(payload["columns"], json!(["x", "x_2"]));
+        assert_eq!(payload["rows"][0]["x"], 1);
+        assert_eq!(payload["rows"][0]["x_2"], 2);
+        assert!(
+            payload["warnings"]
+                .as_array()
+                .is_some_and(|warnings| warnings.iter().any(|warning| warning["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("duplicate column")))),
+            "{payload}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exact_cap_that_drops_nothing_is_not_marked_truncated() {
+        let dir = test_temp_dir();
+        let path = dir.join("out.json");
+        let out = test_output();
+        let mut stream = sample_stream(
+            vec!["x"],
+            vec![
+                vec![voyager_drivers::ResultValue::Int(1)],
+                vec![voyager_drivers::ResultValue::Int(2)],
+            ],
+        );
+        write_rows(
+            &mut stream,
+            QueryFormat::Json,
+            Some(2),
+            "TEST",
+            &out,
+            &mut { RowSink::new(Some(&path)).expect("sink") },
+        )
+        .await
+        .expect("write JSON");
+        let payload: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read JSON")).expect("parse");
+        assert_eq!(payload["row_count"], 2);
+        assert_eq!(payload["truncated"], false, "{payload}");
+        assert!(
+            !out.warning_values()
+                .iter()
+                .any(|warning| warning["code"] == "ROW_LIMIT_REACHED"),
+            "exact cap must not warn"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn table_output_warns_when_the_cap_drops_rows() {
+        let dir = test_temp_dir();
+        let path = dir.join("out.txt");
+        let out = test_output();
+        let mut stream = sample_stream(
+            vec!["x"],
+            vec![
+                vec![voyager_drivers::ResultValue::Int(1)],
+                vec![voyager_drivers::ResultValue::Int(2)],
+                vec![voyager_drivers::ResultValue::Int(3)],
+            ],
+        );
+        write_rows(
+            &mut stream,
+            QueryFormat::Table,
+            Some(2),
+            "TEST",
+            &out,
+            &mut { RowSink::new(Some(&path)).expect("sink") },
+        )
+        .await
+        .expect("write table");
+        let warnings = out.warning_values();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["code"], "ROW_LIMIT_REACHED");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn file_table_output_is_plain_without_ansi_even_on_a_tty() {
+        let dir = test_temp_dir();
+        let path = dir.join("out.txt");
+        let mut settings = crate::output::OutputSettings::resolve(
+            OutputFormat::Text,
+            crate::output::ColorChoice::Always,
+            true,
+            false,
+            true,
+            Some(true),
+        );
+        settings.stdout_tty = true;
+        settings.stdout_color = true;
+        let out = OutputWriter::new(settings);
+        let mut stream = sample_stream(vec!["x"], vec![vec![voyager_drivers::ResultValue::Int(1)]]);
+        write_rows(&mut stream, QueryFormat::Table, None, "TEST", &out, &mut {
+            RowSink::new(Some(&path)).expect("sink")
+        })
+        .await
+        .expect("write table");
+        let text = fs::read_to_string(&path).expect("read table");
+        assert!(!text.contains('\u{1b}'), "ANSI in file: {text:?}");
+        assert!(!text.contains('┌'), "Unicode box drawing in file: {text:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_output_preserves_permissions_and_refuses_read_only_targets() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = test_temp_dir();
+        let path = dir.join("out.json");
+        fs::write(&path, "old").expect("write old");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        {
+            let mut sink = RowSink::new(Some(&path)).expect("sink");
+            sink.write_all(b"new").expect("write");
+            sink.commit().expect("commit");
+        }
+        assert_eq!(fs::read_to_string(&path).expect("read"), "new");
+        assert_eq!(
+            fs::metadata(&path).expect("metadata").permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).expect("readonly");
+        assert!(
+            RowSink::new(Some(&path)).is_err(),
+            "read-only target accepted"
+        );
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropping_an_uncommitted_sink_leaves_the_target_untouched() {
+        let dir = test_temp_dir();
+        let path = dir.join("out.txt");
+        fs::write(&path, "previous").expect("write previous");
+        {
+            let mut sink = RowSink::new(Some(&path)).expect("sink");
+            sink.write_all(b"partial").expect("write partial");
+        }
+        assert_eq!(fs::read_to_string(&path).expect("read"), "previous");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "temp file leaked");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -999,7 +999,7 @@ def wrap_driver_error(
         err = VoyagerError(formatted, code=code, context=ctx, docs_url=None)
     resolved_statement, hint, position = _error_statement_hint_position(exc, statement)
     err.statement = redact_fn(resolved_statement) if resolved_statement is not None else None
-    err.hint = hint
+    err.hint = redact_fn(hint) if hint is not None else None
     err.position = position
     cause_exc = _redact_exception(exc, redact_dsn=use_dsn_redaction)
     err.__cause__ = cause_exc

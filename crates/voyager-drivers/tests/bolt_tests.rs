@@ -1842,8 +1842,13 @@ async fn test_bolt_stream_mid_stream_failure_sends_deferred_reset_and_recovers()
         .await
         .expect_err("chunk 2 must return mid-stream FAILURE");
     assert!(
-        matches!(err, NetError::ProtocolError(ref m) if m.contains("/ by zero")),
+        matches!(err, NetError::DatabaseError(ref details) if details.message.contains("/ by zero")),
         "unexpected error: {err:?}"
+    );
+    let details = err.database_details().expect("database details");
+    assert_eq!(
+        details.statement.as_deref(),
+        Some("STREAM ROWS 500 FAIL_MID_STREAM 150")
     );
     assert!(stream.is_closed());
     // Connection returns to pool with pending_reset=true; prepare_for_reuse consumes it

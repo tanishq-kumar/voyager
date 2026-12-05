@@ -2,7 +2,9 @@
 
 use std::env;
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{self, BufRead, IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -367,6 +369,11 @@ impl OutputWriter {
         }
     }
 
+    /// Renders a plain ASCII table with no ANSI escapes, for file destinations.
+    pub(crate) fn render_table_plain(&self, headers: &[&str], rows: &[Vec<String>]) -> String {
+        render_plain_table(headers, rows, false)
+    }
+
     pub(crate) fn spinner(&self, label: &str) -> SpinnerGuard {
         if !self.settings.show_spinners {
             return SpinnerGuard::noop();
@@ -514,6 +521,99 @@ fn render_unicode_table(headers: &[&str], rows: &[Vec<String>], color: bool) -> 
     }
     out.push_str(&border('└', '┴', '┘'));
     out
+}
+
+/// Streaming atomic file writer shared by `fmt` and `exec --output`.
+///
+/// Writes to a sibling temporary file and renames it over the resolved target on
+/// commit. Symlinks are followed so the link survives, an existing target's
+/// permissions are preserved, and a read-only target is refused.
+pub(crate) struct AtomicFileWriter {
+    writer: io::BufWriter<fs::File>,
+    temp: PathBuf,
+    target: PathBuf,
+    permissions: Option<fs::Permissions>,
+    committed: bool,
+}
+
+/// Opens a streaming atomic writer for `path`.
+pub(crate) fn open_atomic_file(path: &Path) -> io::Result<AtomicFileWriter> {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    // Write through symlinks so the link itself survives and the target is updated.
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let permissions = match fs::metadata(&target) {
+        Ok(metadata) => {
+            if metadata.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} is read-only", target.display()),
+                ));
+            }
+            Some(metadata.permissions())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "voyager-output".to_string());
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = parent.join(format!(
+        ".{name}.voyager-tmp-{}-{sequence}",
+        std::process::id()
+    ));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    if let Some(permissions) = permissions.clone() {
+        fs::set_permissions(&temp, permissions)?;
+    }
+    Ok(AtomicFileWriter {
+        writer: io::BufWriter::new(file),
+        temp,
+        target,
+        permissions,
+        committed: false,
+    })
+}
+
+impl AtomicFileWriter {
+    /// Writes bytes to the temporary file.
+    pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.writer.write_all(bytes)
+    }
+
+    /// Flushes buffered bytes to the temporary file.
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+
+    /// Flushes, syncs and renames the temporary file over the target.
+    pub(crate) fn commit(&mut self) -> io::Result<()> {
+        self.writer.flush()?;
+        self.writer.get_ref().sync_all()?;
+        if let Some(permissions) = self.permissions.clone() {
+            fs::set_permissions(&self.temp, permissions)?;
+        }
+        fs::rename(&self.temp, &self.target)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicFileWriter {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.temp);
+        }
+    }
 }
 
 fn render_plain_table(headers: &[&str], rows: &[Vec<String>], color: bool) -> String {

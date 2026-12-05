@@ -70,6 +70,7 @@ pub struct BoltStreamCursor {
     pub(crate) cancelled_mid_read: bool,
     pub(crate) query_timeout: Option<Duration>,
     pub(crate) read_only_tx: bool,
+    pub(crate) statement: String,
 }
 
 impl BoltStreamCursor {
@@ -2090,6 +2091,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             cancelled_mid_read: false,
             query_timeout: stream_timeout,
             read_only_tx: false,
+            statement: query.to_string(),
         }))
     }
 
@@ -2185,14 +2187,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     }
                     BoltResponse::Failure { metadata } => {
                         wire_state.pending_replies = 0;
-                        let code = metadata
-                            .get("code")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("StreamError");
-                        let msg = metadata
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Stream record failed");
                         cursor.pull_in_flight = false;
                         cursor.has_more = false;
                         cursor.finished = true;
@@ -2200,7 +2194,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                         cursor.cancelled_mid_read = false;
                         self.send_deferred_reset().await?;
                         cursor.wire_clean = true;
-                        return Err(bolt_failure_to_error(code, msg));
+                        return Err(bolt_failure_metadata_to_error(
+                            &metadata,
+                            Some(&cursor.statement),
+                        ));
                     }
                     BoltResponse::Ignored { .. } => {
                         return Err(NetError::ProtocolError(
@@ -2382,14 +2379,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     break;
                 }
                 BoltResponse::Failure { metadata } => {
-                    let code = metadata
-                        .get("code")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("StreamError");
-                    let msg = metadata
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Stream failed during close");
                     cursor.pull_in_flight = false;
                     cursor.has_more = false;
                     cursor.finished = true;
@@ -2397,7 +2386,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     cursor.cancelled_mid_read = false;
                     self.send_deferred_reset().await?;
                     cursor.wire_clean = true;
-                    return Err(bolt_failure_to_error(code, msg));
+                    return Err(bolt_failure_metadata_to_error(
+                        &metadata,
+                        Some(&cursor.statement),
+                    ));
                 }
                 other => {
                     return Err(NetError::ProtocolError(format!(
@@ -2438,21 +2430,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                         self.update_bookmark_from_map(&metadata);
                     }
                     BoltResponse::Failure { metadata } => {
-                        let code = metadata
-                            .get("code")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("DiscardError");
-                        let msg = metadata
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("DISCARD failed");
                         cursor.has_more = false;
                         cursor.finished = true;
                         cursor.failed = true;
                         cursor.cancelled_mid_read = false;
                         self.send_deferred_reset().await?;
                         cursor.wire_clean = true;
-                        return Err(bolt_failure_to_error(code, msg));
+                        return Err(bolt_failure_metadata_to_error(
+                            &metadata,
+                            Some(&cursor.statement),
+                        ));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(

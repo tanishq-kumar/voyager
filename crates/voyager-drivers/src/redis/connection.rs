@@ -304,7 +304,13 @@ impl RedisConnection {
             .unwrap_or_default();
         let allowed = matches!(
             command.as_str(),
-            "GRAPH.RO_QUERY" | "PING" | "INFO" | "GRAPH.LIST" | "COMMAND" | "CLIENT"
+            "GRAPH.RO_QUERY"
+                | "GRAPH.EXPLAIN"
+                | "PING"
+                | "INFO"
+                | "GRAPH.LIST"
+                | "COMMAND"
+                | "CLIENT"
         );
         if allowed {
             Ok(())
@@ -601,6 +607,37 @@ impl RedisConnection {
             .await?
         };
         FalkorQueryResult::parse(resp)
+    }
+
+    /// Executes `GRAPH.EXPLAIN` or `GRAPH.PROFILE`, honoring a timeout and cooperative cancellation.
+    ///
+    /// `GRAPH.PROFILE` executes the statement, so it is refused on a read-only connection;
+    /// `GRAPH.EXPLAIN` is read-only and is allowed. Errors are wrapped with the failing
+    /// statement so callers get the same structured details as `exec`.
+    pub async fn graph_explain_with_options(
+        &mut self,
+        graph: &str,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        analyze: bool,
+        timeout: Option<Duration>,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<RespValue> {
+        if analyze && self.read_only {
+            return Err(NetError::ReadOnlyViolation(
+                "GRAPH.PROFILE is not allowed on a read-only FalkorDB connection".to_string(),
+            ));
+        }
+        let formatted = format_cypher_with_params(query, params)?;
+        let command = if analyze {
+            "GRAPH.PROFILE"
+        } else {
+            "GRAPH.EXPLAIN"
+        };
+        let effective_timeout = timeout.or(self.query_timeout);
+        self.execute_raw_with_options(&[command, graph, &formatted], effective_timeout, cancel)
+            .await
+            .map_err(|error| redis_query_error(error, query))
     }
 
     /// Deletes an entire graph from FalkorDB via `GRAPH.DELETE`.

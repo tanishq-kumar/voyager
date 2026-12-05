@@ -966,24 +966,37 @@ def _native_code_is_semantic(native_code: str) -> bool:
     )
 
 
+def _native_code_from_voyager_error(exc: VoyagerError) -> str | None:
+    """Returns the native server code attached to a coded Voyager error, if any."""
+    ctx = getattr(exc, "context", None)
+    native_code = ctx.get("native_code") if isinstance(ctx, dict) else None
+    if isinstance(native_code, str) and native_code:
+        return native_code
+    return extract_native_error_code(exc)
+
+
+_NATIVE_CODE_FIRST_ERROR_CODES: frozenset[str] = frozenset({"EXECUTION_ERROR", "PROTOCOL_ERROR"})
+
+
 def _is_query_semantic_error(exc: Exception) -> bool:
     """Checks if the exception represents a query syntax, semantic, or constraint error.
 
     In async web servers, semantic query errors must NEVER trigger permanent backend degradation,
     as they are query-specific defects that would fail identically across all drivers.
     Delegates to coded Voyager diagnostics, SQLSTATE/Neo4j native codes, and voyager-drivers.
+    A native code attached to an execution/protocol error is authoritative: connection-class
+    codes are transport failures even when the high-level diagnostic code is generic.
     """
     from voyager_ogm._voyager_rs import NativeCircuitRouter
 
     if isinstance(exc, VoyagerError):
         code = getattr(exc, "code", None)
+        if code in _NATIVE_CODE_FIRST_ERROR_CODES:
+            native_code = _native_code_from_voyager_error(exc)
+            if native_code is not None:
+                return _native_code_is_semantic(native_code)
         if code in _NON_TRANSPORT_ERROR_CODES:
             return True
-        if code == "PROTOCOL_ERROR":
-            ctx = getattr(exc, "context", None)
-            native_code = ctx.get("native_code") if isinstance(ctx, dict) else None
-            if isinstance(native_code, str) and _native_code_is_semantic(native_code):
-                return True
 
     # Driver exceptions carry their server code in `sqlstate`, `pgcode`, `diag.sqlstate`,
     # or a Neo4j `code` attribute even when their message text is opaque.

@@ -1737,6 +1737,10 @@ async fn test_pg_stream_portal_suspended_early_close_errors_and_hints() {
             mid_err.to_string().contains("division by zero"),
             "got: {mid_err}"
         );
+        let details = mid_err
+            .database_details()
+            .expect("mid-stream error carries database details");
+        assert_eq!(details.statement.as_deref(), Some("SELECT 10 / x"));
         assert!(cur.is_wire_clean());
         assert!(l.is_valid());
     }

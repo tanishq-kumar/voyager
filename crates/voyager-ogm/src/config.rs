@@ -376,7 +376,7 @@ pub struct ConfigSources {
 pub struct EffectiveSettings {
     /// Selected active profile name, if any.
     pub profile: Option<String>,
-    /// Effective connection URI (`CLI > VOYAGER_URI > active profile.uri`).
+    /// Effective connection URI (`CLI --uri > explicit profile > VOYAGER_URI > active profile.uri`).
     pub uri: Option<String>,
     /// Effective username.
     pub username: Option<String>,
@@ -1461,9 +1461,15 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
         None => None,
     };
 
-    // Layer 5: CLI overrides > env vars > active profile > defaults
+    // Layer 5: CLI overrides > explicit profile > env vars > active profile > defaults
     let prof = active_profile_obj.unwrap_or_default();
-    let effective_uri = options.uri.clone().or(env_uri).or(prof.uri);
+    let effective_uri = options.uri.clone().or_else(|| {
+        if explicit_profile_request.is_some() {
+            prof.uri.clone().or(env_uri.clone())
+        } else {
+            env_uri.clone().or(prof.uri.clone())
+        }
+    });
     let effective_dialect = options
         .dialect
         .clone()
@@ -2306,7 +2312,8 @@ allow_destructive = true
             Some("bolt://local-user:***@127.0.0.1:7687")
         );
 
-        // 2) Env vars override local/project/user layers
+        // 2) Env vars select the profile and override non-URI settings. An explicit
+        // profile (including VOYAGER_PROFILE) wins over VOYAGER_URI for the URI.
         let mut env_overrides = BTreeMap::new();
         env_overrides.insert("VOYAGER_PROFILE".to_string(), "prod".to_string());
         env_overrides.insert(
@@ -2330,13 +2337,31 @@ allow_destructive = true
         assert_eq!(resolved_env.active_profile.as_deref(), Some("prod"));
         assert_eq!(
             resolved_env.effective.uri.as_deref(),
-            Some("neo4j://env-host:7687")
+            Some("neo4j://prod-host:7687")
         );
         assert_eq!(resolved_env.effective.dialect, "sql_pgq");
         assert!(resolved_env.effective.optimize);
         assert_eq!(resolved_env.effective.optimization_level, "aggressive");
         assert!(!resolved_env.effective.color);
         assert!(resolved_env.effective.read_only);
+
+        // Without an explicit profile selector, VOYAGER_URI still wins over the
+        // project's profiles.
+        let mut uri_only = env_overrides.clone();
+        uri_only.remove("VOYAGER_PROFILE");
+        let resolved_uri_only = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(sub.clone()),
+            user_config_path: Some(user_cfg.clone()),
+            trust_file_path: Some(trust_path.clone()),
+            env_overrides: uri_only,
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect("load env URI layer");
+        assert_eq!(
+            resolved_uri_only.effective.uri.as_deref(),
+            Some("neo4j://env-host:7687")
+        );
 
         // 3) CLI overrides win over env vars
         let resolved_cli = load_project_config(&ConfigLoadOptions {

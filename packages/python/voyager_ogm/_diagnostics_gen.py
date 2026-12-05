@@ -82,6 +82,7 @@ WARNING_CODES: frozenset[str] = frozenset(
         "MIGRATION_STEP_WARNING",
         "BRIDGE_CANCEL_UNSUPPORTED",
         "POSTGRES_PGQ_UNSUPPORTED",
+        "ROW_LIMIT_REACHED",
     }
 )
 

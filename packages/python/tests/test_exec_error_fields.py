@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import socket
+from collections.abc import Callable
 
 import pytest
 from conftest import get_test_host
@@ -46,6 +47,28 @@ def _assert_error_fields(uri: str, statement: str) -> None:
     if error.position["line"] is not None and error.position["column"] is not None:
         assert error.position["line"] >= 1
         assert error.position["column"] >= 1
+
+
+def test_bridge_transaction_passes_statement_to_error_boundary() -> None:
+    from voyager_ogm.transaction import Transaction
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self._bridge = None
+            self.seen_statement: str | None = None
+
+        def _call_wrapped_fallback(
+            self, _driver: object, fn: Callable[[], int], *, statement=None
+        ) -> int:
+            self.seen_statement = statement
+            return fn()
+
+    session = FakeSession()
+    transaction = object.__new__(Transaction)
+    transaction._session = session
+    transaction._driver_tx = object()
+    assert transaction._call_bridge_tx(lambda: 1, statement="MATCH (n) RETURN n") == 1
+    assert session.seen_statement == "MATCH (n) RETURN n"
 
 
 def test_wrap_driver_error_extracts_psycopg_diagnostic_fields() -> None:
@@ -101,6 +124,52 @@ def test_live_psycopg_diagnostic_fields() -> None:
     assert error.position["column"] >= 1, error.position
 
 
+def test_wrap_driver_error_redacts_message_and_hint() -> None:
+    class Diagnostic:
+        message_hint = "retry with bolt://user:supersecret@host"
+
+    class PsycopgError(Exception):
+        diag = Diagnostic()
+
+    error = wrap_driver_error(
+        PsycopgError(
+            "connection to bolt://user:supersecret@host failed; hint: bolt://user:supersecret@host"
+        ),
+        code="EXECUTION_ERROR",
+        engine="postgres",
+        backend="bridge",
+        statement="RETURN 'bolt://user:supersecret@host'",
+    )
+    assert "supersecret" not in str(error)
+    assert "supersecret" not in (error.hint or "")
+    assert "***" in (error.hint or "")
+    assert "supersecret" not in (error.statement or "")
+
+
+@pytest.mark.live
+def test_live_postgres_constraint_error_fields() -> None:
+    _require(PG19_PORT, "PostgreSQL 19")
+    session = Session(
+        f"postgresql://postgres:voyagerpass123@{HOST}:{PG19_PORT}/voyager_graph",
+        backend="native",
+    )
+    table = "zz_exec494_py_unique"
+    statement = f"INSERT INTO {table} VALUES (2, 'zz_exec494@example.com')"
+    try:
+        session.execute(f"DROP TABLE IF EXISTS {table}")
+        session.execute(f"CREATE TABLE {table} (id int primary key, email text unique not null)")
+        session.execute(f"INSERT INTO {table} VALUES (1, 'zz_exec494@example.com')")
+        with pytest.raises(VoyagerError) as exc_info:
+            session.execute(statement)
+        error = exc_info.value
+        assert error.code == "UNIQUE_VIOLATION", error
+        assert error.statement == statement, error
+        assert error.position is None, error.position
+    finally:
+        session.execute(f"DROP TABLE IF EXISTS {table}")
+        session.close()
+
+
 @pytest.mark.live
 def test_live_neo4j_syntax_error_fields() -> None:
     _require(NEO4J_PORT, "Neo4j")
@@ -122,10 +191,21 @@ def test_live_memgraph_syntax_error_fields() -> None:
 @pytest.mark.live
 def test_live_falkordb_syntax_error_fields() -> None:
     _require(FALKOR_PORT, "FalkorDB")
-    _assert_error_fields(
-        f"falkordb://{HOST}:{FALKOR_PORT}?graph=zz_exec494_py_errors",
-        "MATCH (n) RETRUN n",
-    )
+    graph = f"zz_exec494_py_errors_{os.getpid()}"
+    try:
+        _assert_error_fields(
+            f"falkordb://{HOST}:{FALKOR_PORT}?graph={graph}",
+            "MATCH (n) RETRUN n",
+        )
+    finally:
+        try:
+            import redis
+
+            client = redis.Redis(host=HOST, port=FALKOR_PORT)
+            client.execute_command("GRAPH.DELETE", graph)
+            client.close()
+        except Exception:
+            pass
 
 
 @pytest.mark.live

@@ -205,12 +205,14 @@ voyager compile query.spec.json -f json | voyager exec --compiled - -p local
 and `--compiled` already carry their parameters. They are usage errors with
 `--spec` or `--compiled`.
 
-Connection resolution matches `introspect`: `--profile` / `-p`, then
-`VOYAGER_URI`, then project defaults in `voyager.toml`. A profile with
+Connection resolution matches `introspect`: an explicit `--profile` / `-p`, then
+`VOYAGER_URI`, then project defaults in `voyager.toml`. `VOYAGER_PROFILE` and
+`[project] default_profile` work without `--profile` or `--uri`. A profile with
 `read_only = true` opens a wire-level read-only connection on Neo4j, Memgraph,
 PostgreSQL, Apache AGE and FalkorDB, so writes are rejected by the server. Pass
 `--read-only` to tighten a writable profile; it never loosens one. A `protected`
-profile blocks destructive statements from compiled input.
+profile blocks destructive statements from compiled input and raw `explain
+--analyze`; pass `--allow-destructive` to lift that block for one invocation.
 
 Output formats:
 
@@ -221,12 +223,19 @@ Output formats:
 - `--format jsonl` writes one JSON object per row.
 - `--format csv` writes a header row followed by comma-separated values.
 
-Rows stream as they arrive; JSONL and CSV do not buffer the full result. Stdout
-stops at `[defaults] limit` (100) rows by default: JSON sets `"truncated": true`,
-while JSONL and CSV print one coded warning to stderr. Use `--limit 0` or
-`--all` to read every row. `--limit <N>` sets an explicit cap. `--output <file>`
-/ `-o` writes the same format to a file atomically (sibling temporary file then
-rename) and is unlimited unless `--limit` is explicit.
+Rows stream as they arrive from Neo4j, Memgraph, PostgreSQL and Apache AGE;
+JSONL and CSV do not buffer the full result there. The FalkorDB driver parses a
+whole RESP reply before rows are written, so FalkorDB output is buffered in the
+driver and `--limit` bounds the output (and the rows encoded into it) rather than
+server memory. Stdout stops at `[defaults] limit` (100) rows by default: JSON
+sets `"truncated": true`, while table, JSONL and CSV print one coded
+`ROW_LIMIT_REACHED` warning to stderr. Use `--limit 0` or `--all` to read every
+row. `--limit <N>` sets an explicit cap. `--output <file>` / `-o` writes the same
+format to a file atomically (sibling temporary file then rename), preserves the
+existing file's permissions, refuses a read-only target, writes a plain ASCII
+table, and is unlimited unless `--limit` is explicit. On an error or Ctrl-C the
+temporary file is discarded and the previous target is left untouched; stdout
+JSON is closed with a coded error object so it stays valid JSON.
 
 `--timeout <duration>` accepts `500ms`, `5s`, `2m`, or plain seconds and is
 passed to the driver's execution timeout. Ctrl-C cancels the running query
@@ -252,8 +261,15 @@ Neo4j and Memgraph use `EXPLAIN`, and `--analyze` uses `PROFILE`. PostgreSQL,
 Apache AGE and PostgreSQL 19 use `EXPLAIN (FORMAT JSON)`, and `--analyze` uses
 `EXPLAIN (ANALYZE, FORMAT JSON)`. Because `ANALYZE` executes the statement it is
 refused on a read-only profile unless the statement is read-only, and a
-protected profile refuses destructive statements. FalkorDB uses
-`GRAPH.EXPLAIN`, and `--analyze` uses `GRAPH.PROFILE`.
+protected profile refuses destructive statements. A raw statement (positional or
+`--file`) with `--analyze` fails closed: a protected profile blocks it unless
+`--allow-destructive` is given, and a read-only FalkorDB profile refuses it
+because `GRAPH.PROFILE` has no read-only server-side mode (use `--compiled` with
+verified non-mutating metadata instead). Bolt `mode: "r"` and the PostgreSQL
+read-only transaction still reject writes hidden inside `--analyze` on Neo4j,
+Memgraph, PostgreSQL and Apache AGE. FalkorDB uses `GRAPH.EXPLAIN`, and
+`--analyze` uses `GRAPH.PROFILE`; `explain` honours `--timeout` and Ctrl-C on
+every engine.
 
 Text output prints the plan; `--format json` returns it under `plan` (structured
 where the engine provides structure) with `engine`, `mode`, `statement`, and the
