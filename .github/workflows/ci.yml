@@ -34,7 +34,7 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       python: ${{ steps.filter.outputs.python }}
       net: ${{ steps.filter.outputs.net }}
-      full_ci: ${{ steps.labels.outputs.full_ci == 'true' }}
+      full_ci: ${{ steps.labels.outputs.full_ci == 'true' || steps.filter.outputs.cli_code == 'true' }}
       skip_changelog: ${{ steps.labels.outputs.skip_changelog == 'true' }}
     steps:
       # Read the PR's labels live rather than from the event payload: labels added
@@ -63,6 +63,7 @@ jobs:
         id: filter
         with:
           token: ${{ github.token }}
+          predicate-quantifier: 'some-with-excludes'
           filters: |
             rust:
               - 'crates/**'
@@ -81,6 +82,9 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain*'
               - '.github/workflows/ci.yml'
+            cli_code:
+              - 'crates/voyager-cli/**'
+              - '!crates/voyager-cli/**/*.md'
             python:
               - 'crates/**'
               - 'packages/python/**'
@@ -325,6 +329,16 @@ jobs:
       - name: Run Rust Doctests
         if: matrix.os == 'ubuntu-latest'
         run: cargo test --doc --workspace
+
+      - name: Install just
+        if: matrix.os == 'ubuntu-latest'
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: just
+
+      - name: Check CLI startup with a 1 MiB main-thread stack
+        if: matrix.os == 'ubuntu-latest'
+        run: just cli-stack-check
 
   # =========================================================================
   # 4. Python SDK Multi-Python & Multi-OS Test Matrix
