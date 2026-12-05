@@ -33,6 +33,7 @@ voyager-ogm = { workspace = true, features = ["serde", "arrow"] }
 voyager-drivers = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

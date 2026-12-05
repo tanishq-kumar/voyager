@@ -569,7 +569,8 @@ class Transaction:
                     tx_metadata=tx_metadata,
                     bookmarks=bookmarks,
                     in_transaction=True,
-                )
+                ),
+                statement=statement,
             )
         stream_obj = ResultStream(
             source,
@@ -590,11 +591,11 @@ class Transaction:
             track(stream_obj)
         return stream_obj
 
-    def _call_bridge_tx(self, fn: Callable[[], Any]) -> Any:
+    def _call_bridge_tx(self, fn: Callable[[], Any], *, statement: str | None = None) -> Any:
         """Runs a bridge transaction call through the parent session's error boundary."""
         wrapper = getattr(self._session, "_call_wrapped_fallback", None)
         if callable(wrapper):
-            return wrapper(self._driver_tx, fn)
+            return wrapper(self._driver_tx, fn, statement=statement)
         return fn()
 
     def _execute_sync(
@@ -630,7 +631,8 @@ class Transaction:
                     tx_metadata=tx_metadata,
                     bookmarks=bookmarks,
                     in_transaction=True,
-                )
+                ),
+                statement=statement,
             )
 
     def _execute_to_polars_sync(
@@ -677,7 +679,8 @@ class Transaction:
                     tx_metadata=tx_metadata,
                     bookmarks=bookmarks,
                     in_transaction=True,
-                )
+                ),
+                statement=statement,
             )
 
     def _execute_to_arrow_sync(
@@ -728,7 +731,8 @@ class Transaction:
                         tx_metadata=tx_metadata,
                         bookmarks=bookmarks,
                         in_transaction=True,
-                    )
+                    ),
+                    statement=statement,
                 )
             from voyager_ogm._arrow_builder import records_to_arrow
 
@@ -743,7 +747,8 @@ class Transaction:
                     tx_metadata=tx_metadata,
                     bookmarks=bookmarks,
                     in_transaction=True,
-                )
+                ),
+                statement=statement,
             )
             return records_to_arrow(
                 result,

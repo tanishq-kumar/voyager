@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 
 mod config_cmd;
 mod errors_cmd;
+mod exec_cmd;
 mod logging;
 mod migrate;
 mod output;
@@ -48,15 +49,18 @@ const EXIT_CHECK: u8 = 3;
 const EXIT_IO: u8 = 4;
 /// Exit code for an engine that `introspect` does not support.
 const EXIT_UNSUPPORTED: u8 = 5;
+/// Exit code for a query cancelled by Ctrl-C.
+const EXIT_CANCELLED: u8 = 130;
 
 const EXIT_HELP: &str = "\
 Exit codes:
   0  success
   1  invalid Query Spec document or rejected compilation (compile, validate, fmt, errors)
   2  usage error (bad arguments, missing/empty input, non-interactive confirmation)
-  3  connection, check or catalog query failure (doctor, introspect)
-  4  input/output error (cannot read the spec file or stdin)
-  5  engine not supported by introspect (Apache AGE, DuckDB, PostgreSQL without SQL/PGQ)";
+  3  connection, check or catalog query failure (doctor, introspect) and execution failure (exec, explain)
+  4  input/output error (cannot read the spec file, query file, or stdin)
+  5  engine not supported by introspect (Apache AGE, DuckDB, PostgreSQL without SQL/PGQ)
+  130 cancelled by Ctrl-C (exec, explain)";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -176,7 +180,7 @@ enum Commands {
     )]
     Introspect {
         /// Connection URI (bolt://, neo4j://, redis://, falkordb://, postgresql://...?graph=<name>)
-        #[arg(long, env = "VOYAGER_URI", required_unless_present_any = ["profile", "env_file"])]
+        #[arg(long)]
         uri: Option<String>,
 
         /// Named configuration profile from voyager.toml / pyproject.toml
@@ -199,6 +203,45 @@ enum Commands {
         #[arg(long, value_name = "N", default_value_t = DEFAULT_SAMPLE_SIZE)]
         sample_size: usize,
     },
+
+    /// Run a raw query, Query Spec, or compiled query and stream the rows
+    #[command(
+        long_about = "Run a raw query, Query Spec, or compiled query and stream the rows\n\n\
+                      Choose exactly one input mode: a positional query string (or --file with \
+                      --params/--params-file), a Query Spec v1 document with --spec (compiled with \
+                      the project dialect), or the JSON emitted by `voyager compile -f json` with \
+                      --compiled. Text output defaults to a table; --format json, jsonl, and csv \
+                      stream rows as they arrive from Bolt and PostgreSQL, while FalkorDB buffers \
+                      the whole RESP reply in the driver. Stdout stops at the project row cap \
+                      (default `[defaults] limit`, 100): JSON adds `\"truncated\": true`, while \
+                      table, jsonl and csv print one `ROW_LIMIT_REACHED` warning to stderr. \
+                      --limit 0 or --all disables the cap, and -o writes a plain ASCII output \
+                      to a file atomically without a cap unless --limit is explicit. On error \
+                      or Ctrl-C the -o target is not replaced and stdout JSON closes with a \
+                      coded error object.\n\n\
+                      A profile's read_only guardrail uses wire-level read-only access mode on \
+                      Neo4j, Memgraph, PostgreSQL, Apache AGE and FalkorDB; --read-only can only \
+                      tighten it. protected profiles block destructive compiled statements.\n\n\
+                      --timeout bounds the query, and Ctrl-C cancels it and exits 130.",
+        after_help = EXIT_HELP
+    )]
+    Exec(exec_cmd::ExecArgs),
+
+    /// Print a query plan with EXPLAIN or PROFILE
+    #[command(
+        long_about = "Print a query plan with EXPLAIN or PROFILE\n\n\
+                      Accepts the same input modes and connection flags as exec. Neo4j and Memgraph \
+                      use EXPLAIN, and --analyze uses PROFILE. PostgreSQL, Apache AGE and PostgreSQL \
+                      19 use EXPLAIN (FORMAT JSON), and --analyze uses EXPLAIN (ANALYZE, FORMAT JSON). \
+                      Because ANALYZE executes the statement it fails closed: a raw statement on a \
+                      protected profile is refused unless --allow-destructive is given, a read-only \
+                      FalkorDB profile refuses raw --analyze (GRAPH.PROFILE has no read-only mode), and \
+                      compiled input uses its mutation flags (unknown means mutating). Bolt mode `r` \
+                      and PostgreSQL read-only transactions still reject hidden writes on the other \
+                      engines. FalkorDB uses GRAPH.EXPLAIN, and --analyze uses GRAPH.PROFILE.",
+        after_help = EXIT_HELP
+    )]
+    Explain(exec_cmd::ExplainArgs),
 
     /// Compile a Query Spec v1 document to a dialect
     #[command(
@@ -342,6 +385,9 @@ struct FailureInner {
     message: String,
     text_message: Option<String>,
     context: Map<String, Value>,
+    statement: Option<String>,
+    hint: Option<String>,
+    position: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -381,6 +427,9 @@ impl Failure {
             message: message.into(),
             text_message: None,
             context: Map::new(),
+            statement: None,
+            hint: None,
+            position: None,
         }))
     }
 
@@ -391,6 +440,21 @@ impl Failure {
 
     fn with_context(mut self, key: impl Into<String>, value: Value) -> Self {
         self.0.context.insert(key.into(), value);
+        self
+    }
+
+    fn with_statement(mut self, statement: impl Into<String>) -> Self {
+        self.0.statement = Some(statement.into());
+        self
+    }
+
+    fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.0.hint = Some(hint.into());
+        self
+    }
+
+    fn with_position(mut self, position: Value) -> Self {
+        self.0.position = Some(position);
         self
     }
 
@@ -412,6 +476,15 @@ impl Failure {
         );
         document.insert("context".to_string(), Value::Object(self.context.clone()));
         document.insert("docs_url".to_string(), Value::Null);
+        if let Some(statement) = &self.statement {
+            document.insert("statement".to_string(), Value::String(statement.clone()));
+        }
+        if let Some(hint) = &self.hint {
+            document.insert("hint".to_string(), Value::String(hint.clone()));
+        }
+        if let Some(position) = &self.position {
+            document.insert("position".to_string(), position.clone());
+        }
         Value::Object(document)
     }
 
@@ -475,6 +548,8 @@ impl Cli {
             | Commands::Compile { format, .. }
             | Commands::Validate { format, .. }
             | Commands::Fmt { format, .. } => *format,
+            Commands::Exec(args) => args.output_format(),
+            Commands::Explain(args) => args.output_format(),
             Commands::Errors(args) => args.format,
             Commands::Migrate(args) => args.output_format(),
             Commands::Init(args) => args.format,
@@ -593,8 +668,14 @@ fn raw_args_color_choice() -> ColorChoice {
 #[tokio::main]
 pub(crate) async fn main() -> ExitCode {
     output::install_panic_hook();
-    tokio::spawn(async {
-        if tokio::signal::ctrl_c().await.is_ok() {
+    tokio::spawn(async move {
+        loop {
+            if tokio::signal::ctrl_c().await.is_err() {
+                break;
+            }
+            if exec_cmd::request_active_cancel() {
+                continue;
+            }
             output::clear_spinner_and_exit_130();
         }
     });
@@ -699,6 +780,8 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
             )
             .await
         }
+        Commands::Exec(args) => exec_cmd::run_exec(args, env_file, out).await,
+        Commands::Explain(args) => exec_cmd::run_explain(args, env_file, out).await,
         Commands::Compile {
             input,
             dialect,
@@ -838,6 +921,23 @@ fn compile_result_to_json(
         })
         .collect();
     document.insert("columns".to_string(), Value::Array(columns));
+    let optional_bool = |value: Option<bool>| value.map(Value::Bool).unwrap_or(Value::Null);
+    document.insert(
+        "contains_mutation".to_string(),
+        optional_bool(result.compiled.contains_mutation),
+    );
+    document.insert(
+        "contains_destructive_mutation".to_string(),
+        optional_bool(result.compiled.contains_destructive_mutation),
+    );
+    document.insert(
+        "mutation_clause".to_string(),
+        json_optional(&result.compiled.mutation_clause),
+    );
+    document.insert(
+        "destructive_clause".to_string(),
+        json_optional(&result.compiled.destructive_clause),
+    );
     if unwrapped {
         document.insert("envelope_unwrapped".to_string(), Value::Bool(true));
     }
@@ -1289,51 +1389,9 @@ fn run_fmt(
 /// Writes `bytes` to a sibling temporary file and renames it over the resolved target,
 /// resolving symlinks and preserving the original file's permissions.
 fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write as _;
-    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-    // Write through symlinks so the link itself survives and the target is updated.
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let metadata = fs::metadata(&target)?;
-    if metadata.permissions().readonly() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} is read-only", target.display()),
-        ));
-    }
-
-    let parent = target.parent().filter(|p| !p.as_os_str().is_empty());
-    let file_name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "query-spec.json".to_string());
-    let directory = parent.unwrap_or_else(|| std::path::Path::new("."));
-    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp_path = directory.join(format!(
-        ".{file_name}.voyager-tmp-{}-{sequence}",
-        std::process::id()
-    ));
-
-    let result = (|| {
-        let mut temp = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        temp.write_all(bytes)?;
-        temp.sync_all()?;
-        drop(temp);
-        fs::set_permissions(&temp_path, metadata.permissions())?;
-        fs::rename(&temp_path, &target)
-    })();
-    if result.is_err() {
-        remove_temp_file(&temp_path);
-    }
-    result
-}
-
-/// Removes a temporary file after a failed write.
-fn remove_temp_file(path: &std::path::Path) {
-    let _ = fs::remove_file(path);
+    let mut writer = output::open_atomic_file(path)?;
+    writer.write_all(bytes)?;
+    writer.commit()
 }
 
 async fn run_doctor(
@@ -1430,6 +1488,78 @@ pub(crate) fn connection_uri_with_config(
     Ok(parsed)
 }
 
+/// Connection target resolved from CLI flags, environment variables, and project config.
+pub(crate) struct ConnectionTarget {
+    pub(crate) cfg: voyager_ogm::config::ResolvedVoyagerConfig,
+    pub(crate) parsed: ParsedUri,
+}
+
+/// Resolves a connection URI with the same precedence for every networked command.
+///
+/// An explicit `--profile` wins over `VOYAGER_URI`, then project defaults apply;
+/// `VOYAGER_PROFILE` and `[project] default_profile` work without `--profile` or
+/// `--uri` because clap no longer treats `--uri` as mandatory.
+pub(crate) fn resolve_connection_target(
+    command: &str,
+    uri: Option<String>,
+    profile: Option<String>,
+    username: Option<String>,
+    password_env: Option<String>,
+    env_file: Option<PathBuf>,
+    out: &OutputWriter,
+) -> Result<ConnectionTarget, Failure> {
+    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+        env_file,
+        profile,
+        uri,
+        username,
+        password_env,
+        ..voyager_ogm::config::ConfigLoadOptions::default()
+    })
+    .map_err(|error| config_cmd::map_config_err(command, error))?;
+
+    for warning in &cfg.warnings {
+        out.warn(warning);
+    }
+
+    let Some(target_uri) = cfg.effective.uri.as_deref() else {
+        let message = format!(
+            "{command}: no connection URI provided: pass --uri, set VOYAGER_URI, or configure a profile"
+        );
+        return Err(Failure::new(
+            EXIT_USAGE,
+            voyager_ogm::ErrorCode::InvalidInput,
+            message.clone(),
+        )
+        .with_text_message(format!("{message} (INVALID_INPUT)")));
+    };
+    let mut parsed = connection_uri_with_config(command, target_uri, &cfg)?;
+    if let Some(graph) = &cfg.effective.graph_name
+        && matches!(
+            parsed.protocol,
+            DatabaseProtocol::Redis | DatabaseProtocol::Postgres
+        )
+    {
+        parsed.params.insert("graph".to_string(), graph.clone());
+        if parsed.protocol == DatabaseProtocol::Redis {
+            parsed.database = Some(graph.clone());
+        }
+    }
+    if parsed.protocol == DatabaseProtocol::Postgres
+        && cfg.effective.dialect.eq_ignore_ascii_case("age")
+    {
+        parsed
+            .params
+            .insert("dialect".to_string(), "age".to_string());
+    }
+    if let Some(database) = &cfg.effective.database
+        && parsed.protocol != DatabaseProtocol::Redis
+    {
+        parsed.database = Some(database.clone());
+    }
+    Ok(ConnectionTarget { cfg, parsed })
+}
+
 struct IntrospectRequest {
     uri: Option<String>,
     profile: Option<String>,
@@ -1450,48 +1580,15 @@ async fn run_introspect(req: IntrospectRequest, out: &OutputWriter) -> Result<()
         sample_size,
         env_file,
     } = req;
-    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
-        env_file,
-        profile,
+    let ConnectionTarget { parsed, .. } = resolve_connection_target(
+        "introspect",
         uri,
+        profile,
         username,
         password_env,
-        ..voyager_ogm::config::ConfigLoadOptions::default()
-    })
-    .map_err(|err| config_cmd::map_config_err("introspect", err))?;
-
-    for warning in &cfg.warnings {
-        out.warn(warning);
-    }
-
-    let target_uri = cfg.effective.uri.as_deref().ok_or_else(|| {
-        config_cmd::map_config_err(
-            "introspect",
-            voyager_ogm::Error::ConfigError(
-                "No connection URI provided: pass --uri, set VOYAGER_URI, or pass --profile"
-                    .to_string(),
-            ),
-        )
-    })?;
-    let mut parsed = connection_uri_with_config("introspect", target_uri, &cfg)?;
-    if let Some(ref g) = cfg.effective.graph_name
-        && matches!(
-            parsed.protocol,
-            DatabaseProtocol::Redis | DatabaseProtocol::Postgres
-        )
-    {
-        parsed.params.insert("graph".to_string(), g.clone());
-        if parsed.protocol == DatabaseProtocol::Redis {
-            parsed.database = Some(g.clone());
-        }
-    }
-    if parsed.protocol == DatabaseProtocol::Postgres
-        && cfg.effective.dialect.eq_ignore_ascii_case("age")
-    {
-        parsed
-            .params
-            .insert("dialect".to_string(), "age".to_string());
-    }
+        env_file,
+        out,
+    )?;
     let options = IntrospectOptions { sample_size };
     let schema = {
         let _spin = out.spinner("Introspecting database schema...");

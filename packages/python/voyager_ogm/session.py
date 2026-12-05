@@ -966,24 +966,37 @@ def _native_code_is_semantic(native_code: str) -> bool:
     )
 
 
+def _native_code_from_voyager_error(exc: VoyagerError) -> str | None:
+    """Returns the native server code attached to a coded Voyager error, if any."""
+    ctx = getattr(exc, "context", None)
+    native_code = ctx.get("native_code") if isinstance(ctx, dict) else None
+    if isinstance(native_code, str) and native_code:
+        return native_code
+    return extract_native_error_code(exc)
+
+
+_NATIVE_CODE_FIRST_ERROR_CODES: frozenset[str] = frozenset({"EXECUTION_ERROR", "PROTOCOL_ERROR"})
+
+
 def _is_query_semantic_error(exc: Exception) -> bool:
     """Checks if the exception represents a query syntax, semantic, or constraint error.
 
     In async web servers, semantic query errors must NEVER trigger permanent backend degradation,
     as they are query-specific defects that would fail identically across all drivers.
     Delegates to coded Voyager diagnostics, SQLSTATE/Neo4j native codes, and voyager-drivers.
+    A native code attached to an execution/protocol error is authoritative: connection-class
+    codes are transport failures even when the high-level diagnostic code is generic.
     """
     from voyager_ogm._voyager_rs import NativeCircuitRouter
 
     if isinstance(exc, VoyagerError):
         code = getattr(exc, "code", None)
+        if code in _NATIVE_CODE_FIRST_ERROR_CODES:
+            native_code = _native_code_from_voyager_error(exc)
+            if native_code is not None:
+                return _native_code_is_semantic(native_code)
         if code in _NON_TRANSPORT_ERROR_CODES:
             return True
-        if code == "PROTOCOL_ERROR":
-            ctx = getattr(exc, "context", None)
-            native_code = ctx.get("native_code") if isinstance(ctx, dict) else None
-            if isinstance(native_code, str) and _native_code_is_semantic(native_code):
-                return True
 
     # Driver exceptions carry their server code in `sqlstate`, `pgcode`, `diag.sqlstate`,
     # or a Neo4j `code` attribute even when their message text is opaque.
@@ -1630,7 +1643,9 @@ class _SessionBase:
                 raise
         raise wrapped_err from wrapped_err.__cause__
 
-    def _prepare_fallback_bridge_error(self, bridge: Any, exc: Exception) -> VoyagerError | None:
+    def _prepare_fallback_bridge_error(
+        self, bridge: Any, exc: Exception, statement: str | None = None
+    ) -> VoyagerError | None:
         """Builds a coded `VoyagerError` for a fallback driver exception, or ``None``."""
         if isinstance(exc, (VoyagerError, StopIteration, StopAsyncIteration)):
             return None
@@ -1646,6 +1661,7 @@ class _SessionBase:
                     engine="duckdb",
                     backend="bridge",
                     redact_dsn=True,
+                    statement=statement,
                 )
             raw_msg, _ = _safe_exc_str(exc)
             if _DUCKDB_MULTISTATEMENT_PARAMS_MARKER in raw_msg.lower():
@@ -1658,6 +1674,7 @@ class _SessionBase:
                     engine="duckdb",
                     backend="bridge",
                     extra_context={"native_error_type": type(exc).__name__},
+                    statement=statement,
                 )
             return None
         if isinstance(exc, (TypeError, ValueError)):
@@ -1680,6 +1697,7 @@ class _SessionBase:
                 engine=self._fallback_engine_name(bridge),
                 backend="bridge",
                 redact_dsn=True,
+                statement=statement,
             )
         native_failed = (
             self._circuit_router.state != "closed" or self._circuit_router.consecutive_failures > 0
@@ -1696,26 +1714,39 @@ class _SessionBase:
             engine=self._fallback_engine_name(bridge),
             backend="bridge",
             redact_dsn=True,
+            statement=statement,
         )
 
-    def _call_wrapped_fallback(self, bridge: Any, fn: Callable[[], Any]) -> Any:
+    def _call_wrapped_fallback(
+        self,
+        bridge: Any,
+        fn: Callable[[], Any],
+        *,
+        statement: str | None = None,
+    ) -> Any:
         """Executes ``fn()`` and raises any wrapped fallback error outside ``except``."""
         wrapped_err: VoyagerError | None = None
         try:
             return fn()
         except Exception as bridge_exc:
-            wrapped_err = self._prepare_fallback_bridge_error(bridge, bridge_exc)
+            wrapped_err = self._prepare_fallback_bridge_error(bridge, bridge_exc, statement)
             if wrapped_err is None:
                 raise
         raise wrapped_err from wrapped_err.__cause__
 
-    async def _acall_wrapped_fallback(self, bridge: Any, fn: Callable[[], Awaitable[Any]]) -> Any:
+    async def _acall_wrapped_fallback(
+        self,
+        bridge: Any,
+        fn: Callable[[], Awaitable[Any]],
+        *,
+        statement: str | None = None,
+    ) -> Any:
         """Awaits ``fn()`` and raises any wrapped fallback error outside ``except``."""
         wrapped_err: VoyagerError | None = None
         try:
             return await fn()
         except Exception as bridge_exc:
-            wrapped_err = self._prepare_fallback_bridge_error(bridge, bridge_exc)
+            wrapped_err = self._prepare_fallback_bridge_error(bridge, bridge_exc, statement)
             if wrapped_err is None:
                 raise
         raise wrapped_err from wrapped_err.__cause__
@@ -3586,6 +3617,7 @@ class Session(_SessionBase):
                 tx_metadata=meta,
                 bookmarks=bms,
             ),
+            statement=stmt,
         )
         summary = getattr(raw_records, "summary", None)
         _log_query_notifications(summary)
@@ -3788,6 +3820,7 @@ class Session(_SessionBase):
                 tx_metadata=meta,
                 bookmarks=bms,
             ),
+            statement=stmt,
         )
 
     def execute_to_arrow(
@@ -3979,6 +4012,7 @@ class Session(_SessionBase):
                     tx_metadata=meta,
                     bookmarks=bms,
                 ),
+                statement=stmt,
             )
         res = self.execute(
             query_or_statement,
@@ -4191,6 +4225,7 @@ class Session(_SessionBase):
                 tx_metadata=meta,
                 bookmarks=bms,
             ),
+            statement=stmt,
         )
         stream = ResultStream(
             source,

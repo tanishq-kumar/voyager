@@ -710,6 +710,17 @@ fn redact_migration_net_error(err: NetError, is_sql: bool) -> NetError {
         NetError::ExecutionError(m) => {
             NetError::ExecutionError(redact_statement_fragments_for_dialect(&m, is_sql))
         }
+        NetError::DatabaseError(mut details) => {
+            details.message = redact_statement_fragments_for_dialect(&details.message, is_sql);
+            if let Some(statement) = details.statement.take() {
+                details.statement =
+                    Some(redact_statement_fragments_for_dialect(&statement, is_sql));
+            }
+            if let Some(hint) = details.hint.take() {
+                details.hint = Some(redact_statement_fragments_for_dialect(&hint, is_sql));
+            }
+            NetError::DatabaseError(details)
+        }
         NetError::ProtocolError(m) => {
             NetError::ProtocolError(redact_statement_fragments_for_dialect(&m, is_sql))
         }
@@ -5405,6 +5416,35 @@ mod tests {
         assert!(has_rev_duration, "{captured_spans:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_error_details_are_redacted_for_progress_logs() {
+        let details = NetError::DatabaseError(Box::new(
+            crate::error::DatabaseErrorDetails::new(
+                "ERROR: insert failed for 'SUPER_SECRET_PW_999' (SQLSTATE 23505)",
+            )
+            .with_statement("INSERT INTO t VALUES ('SUPER_SECRET_PW_999')")
+            .with_hint("check 'SUPER_SECRET_PW_999'"),
+        ));
+        let redacted = redact_migration_net_error(details, true);
+        let text = redacted.to_string();
+        assert!(!text.contains("SUPER_SECRET_PW_999"), "{text}");
+        let details = redacted.database_details().expect("details");
+        assert!(
+            !details
+                .statement
+                .as_deref()
+                .unwrap_or_default()
+                .contains("SUPER_SECRET_PW_999")
+        );
+        assert!(
+            !details
+                .hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("SUPER_SECRET_PW_999")
+        );
     }
 
     #[test]

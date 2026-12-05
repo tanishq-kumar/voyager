@@ -13,10 +13,10 @@ use tracing::debug;
 use crate::cancel::CancelHandle;
 use crate::config::Auth;
 use crate::engine::{
-    AsyncConnection, DriverWarning, ExecuteOptions, QueryNotification, QueryResult, QuerySummary,
-    ResultMode, ServerInfo,
+    AsyncConnection, DriverWarning, ExecuteOptions, NotificationPosition, QueryNotification,
+    QueryResult, QuerySummary, ResultMode, ServerInfo,
 };
-use crate::error::{NetError, Result};
+use crate::error::{DatabaseErrorDetails, NetError, Result};
 use crate::params::ParamValue;
 use crate::postgres::agtype::{
     PgRowDecoder, rows_to_record_batch_with_column_metadata_and_bolt_rows,
@@ -198,6 +198,7 @@ pub struct PostgresStreamCursor {
     pub(crate) start_time: Instant,
     pub(crate) query_timeout: Option<Duration>,
     pub(crate) read_only_tx: bool,
+    pub(crate) statement: String,
 }
 
 impl PostgresStreamCursor {
@@ -260,14 +261,31 @@ pub struct PostgresConnection {
     pgq_supported: Option<bool>,
 }
 
-fn pg_diag_to_error(diag: &PgDiagnostic) -> NetError {
+fn pg_diag_to_error(diag: &PgDiagnostic, statement: Option<&str>) -> NetError {
     if diag.code == "25006"
         || crate::circuit::is_read_only_rejection(Some(diag.code.as_str()), &diag.message)
     {
-        NetError::ReadOnlyViolation(diag.format_error())
-    } else {
-        NetError::ProtocolError(diag.format_error())
+        return NetError::ReadOnlyViolation(diag.format_error());
     }
+    let Some(statement) = statement else {
+        return NetError::ProtocolError(diag.format_error());
+    };
+    let mut details = DatabaseErrorDetails::new(diag.format_error()).with_statement(statement);
+    if let Some(hint) = diag.hint.as_deref().filter(|hint| !hint.is_empty()) {
+        details = details.with_hint(hint);
+    }
+    if let Some(offset) = diag
+        .position
+        .as_deref()
+        .and_then(|position| position.parse::<u64>().ok())
+    {
+        details = details.with_position(NotificationPosition {
+            offset: Some(offset.saturating_sub(1)),
+            line: None,
+            column: None,
+        });
+    }
+    NetError::DatabaseError(Box::new(details))
 }
 
 /// The 8-byte SSLRequest packet: length 8 and the request code 80877103.
@@ -967,7 +985,7 @@ impl PostgresConnection {
                     && status != TransactionStatus::FailedTransaction
                     && let Err(_close_err) = tokio::time::timeout(
                         PG_CANCEL_DRAIN_TIMEOUT,
-                        self.close_portal_and_sync(&portal_name),
+                        self.close_portal_and_sync(&portal_name, None),
                     )
                     .await
                 {
@@ -1070,7 +1088,7 @@ impl PostgresConnection {
                 }
                 BackendMessage::ErrorResponse(diag) => {
                     if query_error.is_none() {
-                        query_error = Some(pg_diag_to_error(&diag));
+                        query_error = Some(pg_diag_to_error(&diag, Some(query)));
                     }
                 }
                 BackendMessage::ParameterStatus { name, value } => {
@@ -1185,7 +1203,7 @@ impl PostgresConnection {
                 }
                 BackendMessage::ErrorResponse(diag) => {
                     if query_error.is_none() {
-                        query_error = Some(pg_diag_to_error(&diag));
+                        query_error = Some(pg_diag_to_error(&diag, Some(query)));
                     }
                 }
                 BackendMessage::EmptyQueryResponse => {}
@@ -1684,7 +1702,11 @@ impl PostgresConnection {
         }
     }
 
-    async fn close_portal_and_sync(&mut self, portal_name: &str) -> Result<Option<NetError>> {
+    async fn close_portal_and_sync(
+        &mut self,
+        portal_name: &str,
+        statement: Option<&str>,
+    ) -> Result<Option<NetError>> {
         write_frontend_messages(
             &mut self.stream,
             &[
@@ -1704,7 +1726,7 @@ impl PostgresConnection {
                 BackendMessage::CloseComplete | BackendMessage::NoticeResponse(_) => {}
                 BackendMessage::ErrorResponse(diag) => {
                     if close_error.is_none() {
-                        close_error = Some(pg_diag_to_error(&diag));
+                        close_error = Some(pg_diag_to_error(&diag, statement));
                     }
                 }
                 BackendMessage::ParameterStatus { name, value } => {
@@ -1860,6 +1882,7 @@ impl PostgresConnection {
                             start_time,
                             query_timeout: stream_timeout,
                             read_only_tx: false,
+                            statement: query.to_string(),
                         }));
                     }
                     BackendMessage::NoData => {
@@ -1887,6 +1910,7 @@ impl PostgresConnection {
                             start_time,
                             query_timeout: stream_timeout,
                             read_only_tx: false,
+                            statement: query.to_string(),
                         }));
                     }
                     BackendMessage::ErrorResponse(diag) => {
@@ -1912,15 +1936,23 @@ impl PostgresConnection {
                                 force_fresh = true;
                                 break;
                             }
-                            return Err(pg_diag_to_error(&diag));
+                            return Err(pg_diag_to_error(&diag, Some(query)));
                         }
                         if code == SQLSTATE_SYNTAX_ERROR {
-                            return Err(NetError::ProtocolError(format!(
-                                "{} (stream() accepts a single SQL statement)",
-                                diag.format_error()
-                            )));
+                            let mut err = pg_diag_to_error(&diag, Some(query));
+                            if let NetError::DatabaseError(details) = &mut err {
+                                details
+                                    .message
+                                    .push_str(" (stream() accepts a single SQL statement)");
+                            } else {
+                                err = NetError::ProtocolError(format!(
+                                    "{} (stream() accepts a single SQL statement)",
+                                    diag.format_error()
+                                ));
+                            }
+                            return Err(err);
                         }
-                        return Err(pg_diag_to_error(&diag));
+                        return Err(pg_diag_to_error(&diag, Some(query)));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(
@@ -1992,7 +2024,7 @@ impl PostgresConnection {
                         cursor.failed = true;
                         cursor.wire_clean = true;
                         cursor.cancelled_mid_read = false;
-                        return Err(pg_diag_to_error(&diag));
+                        return Err(pg_diag_to_error(&diag, Some(&cursor.statement)));
                     }
                     BackendMessage::NoticeResponse(diag) => {
                         cursor
@@ -2015,7 +2047,7 @@ impl PostgresConnection {
             if let Some(err) = decode_error {
                 cursor.decoder.discard_partial_chunk();
                 if self
-                    .close_portal_and_sync(&cursor.portal_name)
+                    .close_portal_and_sync(&cursor.portal_name, Some(&cursor.statement))
                     .await
                     .is_ok()
                 {
@@ -2030,7 +2062,9 @@ impl PostgresConnection {
             }
 
             if !cursor.has_more {
-                let close_err = self.close_portal_and_sync(&cursor.portal_name).await?;
+                let close_err = self
+                    .close_portal_and_sync(&cursor.portal_name, Some(&cursor.statement))
+                    .await?;
                 wire_state.needs_sync = false;
                 cursor.summary.execution_time_ms = cursor.start_time.elapsed().as_millis() as u64;
                 cursor.finished = true;
@@ -2216,7 +2250,7 @@ impl PostgresConnection {
                         cursor.failed = true;
                         cursor.wire_clean = true;
                         cursor.cancelled_mid_read = false;
-                        return Err(pg_diag_to_error(&diag));
+                        return Err(pg_diag_to_error(&diag, Some(&cursor.statement)));
                     }
                     other => {
                         return Err(NetError::ProtocolError(format!(
@@ -2228,7 +2262,9 @@ impl PostgresConnection {
             }
         }
 
-        let close_err = self.close_portal_and_sync(&cursor.portal_name).await?;
+        let close_err = self
+            .close_portal_and_sync(&cursor.portal_name, Some(&cursor.statement))
+            .await?;
         cursor.summary.execution_time_ms = cursor.start_time.elapsed().as_millis() as u64;
         cursor.has_more = false;
         cursor.execute_in_flight = false;
@@ -2875,7 +2911,7 @@ where
                 // transaction state there.
                 if response.error.is_none() {
                     response.error_code = Some(diag.code.clone());
-                    response.error = Some(pg_diag_to_error(&diag));
+                    response.error = Some(pg_diag_to_error(&diag, None));
                 }
             }
             BackendMessage::NoticeResponse(diag) => {
