@@ -17,8 +17,8 @@ pub enum ErrorCode {
     /// - **Cause (`engine`):** An unrecognised dialect name was passed, or the chosen dialect has
     ///   no emitter for the requested statement or DDL.
     /// - **Engines:** All.
-    /// - **Fix:** Use a supported dialect name (`cypher`, `falkordb`, `age`, `iso_gql`, `sql_pgq`,
-    ///   `duck_pgq`) or switch to a dialect that supports the operation.
+    /// - **Fix:** Use a supported dialect name (`cypher`, `cypher_25`, `falkordb`, `age`,
+    ///   `iso_gql`, `sql_pgq`, `duck_pgq`) or switch to a dialect that supports the operation.
     ///
     /// ```rust,ignore
     /// let compiled = query.compile("cypher")?;

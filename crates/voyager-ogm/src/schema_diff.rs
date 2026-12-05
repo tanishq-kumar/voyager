@@ -78,7 +78,7 @@ impl EngineTarget {
             | "sql_pgq" | "pgq" => Ok(Self::Postgres19),
             "duckdb" | "duckpgq" | "duck_pgq" => Ok(Self::DuckPgq),
             "age" | "apache_age" | "postgres_age" => Ok(Self::Age),
-            "neo4j" | "cypher" | "opencypher" => match ed.as_deref() {
+            "neo4j" | "cypher" | "cypher_25" | "opencypher" => match ed.as_deref() {
                 Some("enterprise") => Ok(Self::Neo4jEnterprise),
                 _ => Ok(Self::Neo4jCommunity),
             },

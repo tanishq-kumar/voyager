@@ -32,7 +32,7 @@ pub(crate) struct InitArgs {
     #[arg(long)]
     pub(crate) name: Option<String>,
 
-    /// Default query dialect (`cypher`, `falkordb`, `age`, `iso_gql`, `sql_pgq`, `duck_pgq`)
+    /// Default query dialect (`cypher`, `cypher_25`, `falkordb`, `age`, `iso_gql`, `sql_pgq`, `duck_pgq`)
     #[arg(long, default_value = "cypher")]
     pub(crate) dialect: String,
 

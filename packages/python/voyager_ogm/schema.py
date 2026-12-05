@@ -67,7 +67,7 @@ _ENTERPRISE_ONLY_MARKER = "requires neo4j enterprise edition"
 # DDL dialect families and aliases. Keep in sync with the shared alias table in
 # `DdlDialect::parse_str` (crates/voyager-ogm/src/schema.rs), which also backs
 # query compilation and the native index/constraint DDL emitters.
-_CYPHER_DIALECTS = frozenset({"cypher", "opencypher", "neo4j"})
+_CYPHER_DIALECTS = frozenset({"cypher", "cypher_25", "opencypher", "neo4j"})
 _MEMGRAPH_DIALECTS = frozenset({"memgraph"})
 _GQL_DIALECTS = frozenset({"gql", "iso_gql"})
 _PGQ_DIALECTS = frozenset({"sql", "sql_pgq", "pgq", "postgres", "postgresql"})
@@ -75,7 +75,7 @@ _DUCKDB_DIALECTS = frozenset({"duckdb", "duckpgq", "duck_pgq"})
 _AGE_DIALECTS = frozenset({"age", "apache_age", "postgres_age"})
 _FALKORDB_DIALECTS = frozenset({"falkordb", "falkor"})
 _DDL_DIALECT_CHOICES = (
-    "cypher, memgraph, gql, sql_pgq, duckdb, falkordb, or age "
+    "cypher, cypher_25, memgraph, gql, sql_pgq, duckdb, falkordb, or age "
     "(including their documented aliases such as duck_pgq, postgres_age, "
     "opencypher, pgq, and apache_age)"
 )

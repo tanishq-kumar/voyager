@@ -19,6 +19,10 @@ const DIALECTS: [(&str, &str); 5] = [
     ("duck_pgq", "duckpgq"),
 ];
 
+/// Cypher 25 output equals openCypher except for constructs with a dedicated
+/// Cypher 25 spelling, where a vector records `expected.cypher_25`.
+const CYPHER_25: &str = "cypher_25";
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -88,47 +92,65 @@ fn options() -> SpecCompileOptions {
     }
 }
 
+fn assert_recorded(name: &str, vector_key: &str, dialect: &str, spec: &Value, expected: &Value) {
+    let result = compile(spec, dialect, &options());
+    if let Some(expected_code) = expected.get("error").and_then(Value::as_str) {
+        let error = result
+            .err()
+            .unwrap_or_else(|| panic!("{name}/{vector_key}: expected {expected_code}"));
+        assert_eq!(
+            error.code().as_str(),
+            expected_code,
+            "{name}/{vector_key}: {}",
+            error.message()
+        );
+        return;
+    }
+    let compiled = result.unwrap_or_else(|error| {
+        panic!(
+            "{name}/{vector_key}: {} at {:?}",
+            error.message(),
+            error.path()
+        )
+    });
+    assert_eq!(
+        compiled.compiled.statement,
+        expected["statement"].as_str().expect("statement"),
+        "{name}/{vector_key}"
+    );
+    assert_eq!(
+        compiled.compiled.parameters,
+        parameters(&expected["parameters"]),
+        "{name}/{vector_key}"
+    );
+}
+
 #[test]
 fn valid_vectors_compile_as_recorded() {
     for (name, document) in load_documents("valid") {
         let spec = &document["spec"];
         let expected = document["expected"].as_object().expect("expected object");
-        assert_eq!(expected.len(), DIALECTS.len(), "{name}: dialect keys");
+        assert!(
+            DIALECTS.iter().all(|(key, _)| expected.contains_key(*key)),
+            "{name}: missing dialect keys"
+        );
+        for key in expected.keys() {
+            assert!(
+                key == CYPHER_25 || DIALECTS.iter().any(|(dialect_key, _)| dialect_key == key),
+                "{name}: unexpected expected key {key:?}"
+            );
+        }
         for (vector_key, dialect) in DIALECTS {
             let expected = expected
                 .get(vector_key)
                 .unwrap_or_else(|| panic!("{name}: missing expected.{vector_key}"));
-            let result = compile(spec, dialect, &options());
-            if let Some(expected_code) = expected.get("error").and_then(Value::as_str) {
-                let error = result
-                    .err()
-                    .unwrap_or_else(|| panic!("{name}/{vector_key}: expected {expected_code}"));
-                assert_eq!(
-                    error.code().as_str(),
-                    expected_code,
-                    "{name}/{vector_key}: {}",
-                    error.message()
-                );
-                continue;
-            }
-            let compiled = result.unwrap_or_else(|error| {
-                panic!(
-                    "{name}/{vector_key}: {} at {:?}",
-                    error.message(),
-                    error.path()
-                )
-            });
-            assert_eq!(
-                compiled.compiled.statement,
-                expected["statement"].as_str().expect("statement"),
-                "{name}/{vector_key}"
-            );
-            assert_eq!(
-                compiled.compiled.parameters,
-                parameters(&expected["parameters"]),
-                "{name}/{vector_key}"
-            );
+            assert_recorded(&name, vector_key, dialect, spec, expected);
         }
+        let expected_25 = expected
+            .get(CYPHER_25)
+            .or_else(|| expected.get("cypher"))
+            .expect("expected.cypher");
+        assert_recorded(&name, CYPHER_25, CYPHER_25, spec, expected_25);
     }
 }
 

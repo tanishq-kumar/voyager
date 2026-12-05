@@ -8,8 +8,35 @@ use crate::error::{Error, Result};
 use crate::visitor::{AstVisitor, ColumnMeta, CompiledQuery};
 use std::collections::HashMap;
 
+/// Returns `true` when `name` is a GQL function alias that only Cypher 25 defines
+/// and that the `cypher` emitter cannot lower to an openCypher equivalent.
+///
+/// `lower`, `char_length`, `character_length` and `upper` are not listed: they keep
+/// their openCypher rewrites on `cypher`, and the first two keep their GQL spelling
+/// on `cypher_25` because Neo4j 2026.04 accepts them. The listed aliases are rejected
+/// on `cypher` with [`Error::UnsupportedFeature`]; on `cypher_25` the four temporal
+/// spellings are rewritten to the openCypher names and the rest are emitted as
+/// written.
+fn is_cypher_25_only_function_alias(name: &str) -> bool {
+    matches!(
+        name,
+        "ceiling"
+            | "ln"
+            | "local_time"
+            | "local_datetime"
+            | "zoned_time"
+            | "zoned_datetime"
+            | "duration_between"
+            | "collect_list"
+            | "percentile_cont"
+            | "percentile_disc"
+            | "stdev_samp"
+            | "stdev_pop"
+    )
+}
+
 /// Emits standardized, parameterized openCypher 9 and Cypher 25 query strings.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CypherEmitter {
     param_counter: usize,
     parameters: HashMap<String, LiteralValue>,
@@ -20,6 +47,8 @@ pub struct CypherEmitter {
     age_aggregates: bool,
     age_where_pushed_predicates: bool,
     falkordb: bool,
+    cypher_25: bool,
+    dialect_name: &'static str,
 }
 
 impl CypherEmitter {
@@ -35,7 +64,32 @@ impl CypherEmitter {
             age_aggregates: false,
             age_where_pushed_predicates: false,
             falkordb: false,
+            cypher_25: false,
+            dialect_name: "cypher",
         }
+    }
+
+    /// Emits the Cypher 25 forms of constructs that have a dedicated Cypher 25 spelling.
+    ///
+    /// Label predicates become `IS LABELED`, and the GQL function aliases Neo4j
+    /// 2026.04 accepts (`path_length`, `collect_list`, `duration_between`, `ceiling`,
+    /// `ln`, `percentile_cont`, `percentile_disc`, `stdev_samp`, `stdev_pop`, `lower`
+    /// and `char_length`) keep their GQL spelling. The temporal aliases Neo4j 2026.04
+    /// rejects (`local_datetime`, `local_time`, `zoned_datetime`, `zoned_time`) are
+    /// rewritten to `localdatetime`, `localtime`, `datetime` and `time`, and
+    /// `cardinality` becomes `size`; `character_length` and `upper` keep their
+    /// `size`/`toUpper` rewrites. The output therefore needs Neo4j 2026.04 or later.
+    /// Every other construct keeps the openCypher output.
+    pub fn for_cypher_25(mut self) -> Self {
+        self.cypher_25 = true;
+        self.dialect_name = "cypher_25";
+        self
+    }
+
+    /// Overrides the dialect name used in [`Error::UnsupportedFeature`] messages.
+    pub fn with_dialect_name(mut self, name: &'static str) -> Self {
+        self.dialect_name = name;
+        self
     }
 
     /// Configures the emitter to ignore execution mode prefixes (used by subqueries and outer wrappers like Apache AGE).
@@ -77,6 +131,7 @@ impl CypherEmitter {
     /// producing a statement the server rejects.
     pub fn for_falkordb(mut self) -> Self {
         self.falkordb = true;
+        self.dialect_name = "falkordb";
         self
     }
 
@@ -311,6 +366,17 @@ impl CypherEmitter {
                 Ok(())
             }
             AstNode::LabelPredicate { variable, labels } => {
+                if self.cypher_25 {
+                    self.buffer.push_str(variable);
+                    self.buffer.push_str(" IS LABELED ");
+                    for (index, label) in labels.iter().enumerate() {
+                        if index > 0 {
+                            self.buffer.push('&');
+                        }
+                        self.buffer.push_str(label);
+                    }
+                    return Ok(());
+                }
                 if self.age_label_predicates {
                     let wrap = nested && labels.len() > 1;
                     if wrap {
@@ -419,12 +485,27 @@ impl CypherEmitter {
                     self.buffer.push(')');
                     return Ok(());
                 }
-                let cypher_func = match name.to_ascii_lowercase().as_str() {
+                let lower_name = name.to_ascii_lowercase();
+                if !self.cypher_25 && is_cypher_25_only_function_alias(&lower_name) {
+                    return Err(Error::UnsupportedFeature {
+                        dialect: self.dialect_name.to_string(),
+                        feature: format!(
+                            "the GQL function alias '{name}(...)' is Cypher 25 syntax; \
+                             compile with dialect 'cypher_25'"
+                        ),
+                    });
+                }
+                let cypher_func = match lower_name.as_str() {
                     "cardinality" => "size",
-                    "char_length" | "character_length" => "size",
-                    "lower" => "toLower",
+                    "char_length" if !self.cypher_25 => "size",
+                    "character_length" => "size",
+                    "lower" if !self.cypher_25 => "toLower",
                     "upper" => "toUpper",
-                    "path_length" => "length",
+                    "path_length" if !self.cypher_25 => "length",
+                    "local_datetime" if self.cypher_25 => "localdatetime",
+                    "local_time" if self.cypher_25 => "localtime",
+                    "zoned_datetime" if self.cypher_25 => "datetime",
+                    "zoned_time" if self.cypher_25 => "time",
                     "distance" | "point.distance" | "point_distance" => "point.distance",
                     _ => name.as_str(),
                 };
@@ -557,6 +638,8 @@ impl CypherEmitter {
                 nested_emitter.age_aggregates = self.age_aggregates;
                 nested_emitter.age_where_pushed_predicates = self.age_where_pushed_predicates;
                 nested_emitter.falkordb = self.falkordb;
+                nested_emitter.cypher_25 = self.cypher_25;
+                nested_emitter.dialect_name = self.dialect_name;
                 nested_emitter.param_counter = self.param_counter;
                 let compiled = nested_emitter.visit_query(arena, handle)?;
                 self.buffer.push_str(&compiled.statement);
@@ -1005,6 +1088,12 @@ impl CypherEmitter {
                 "Expected WithClause, got {node:?}"
             )))
         }
+    }
+}
+
+impl Default for CypherEmitter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

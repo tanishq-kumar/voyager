@@ -1,0 +1,31 @@
+{
+  "id": "p1-filtering/cypher-25-is-labeled",
+  "pack": "p1-filtering",
+  "description": "Compile a label predicate as IS LABELED on Cypher 25 and as the Cypher label test on openCypher.",
+  "source": {
+    "kind": "voyager",
+    "feature": "cypher_25",
+    "scenario": "IS LABELED label predicate"
+  },
+  "params": {},
+  "fixture": "c25501-is-labeled",
+  "rows": "ordered",
+  "targets": {
+    "cypher": {
+      "status": "supported"
+    },
+    "cypher_25": {
+      "status": "supported"
+    },
+    "age": {
+      "status": "supported"
+    },
+    "gql": {
+      "status": "supported"
+    },
+    "sqlpgq": {
+      "status": "unsupported",
+      "reason": "UNSUPPORTED_FEATURE: SQL/PGQ only accepts a label test inside an element pattern, not in a WHERE clause."
+    }
+  }
+}

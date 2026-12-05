@@ -69,6 +69,7 @@
       "additionalProperties": false,
       "properties": {
         "cypher": { "$ref": "#/$defs/Target" },
+        "cypher_25": { "$ref": "#/$defs/Target" },
         "age": { "$ref": "#/$defs/Target" },
         "gql": { "$ref": "#/$defs/Target" },
         "sqlpgq": { "$ref": "#/$defs/Target" }

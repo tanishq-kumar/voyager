@@ -27,6 +27,9 @@ pub enum Dialect {
     /// Standard openCypher (Neo4j, Memgraph).
     #[default]
     Cypher,
+    /// Neo4j Cypher 25. Emitted `cypher_25` output needs Neo4j 2026.04 or later,
+    /// the only version floor (`IS LABELED`).
+    Cypher25,
     /// FalkorDB openCypher subset (rejects `EXISTS { MATCH ... }` subqueries).
     FalkorDb,
     /// Apache AGE (PostgreSQL embedded Cypher) targeting a named graph.
@@ -54,6 +57,7 @@ impl Dialect {
     pub fn canonical_name(&self) -> &'static str {
         match self {
             Self::Cypher => "cypher",
+            Self::Cypher25 => "cypher_25",
             Self::FalkorDb => "falkordb",
             Self::Age { .. } => "age",
             Self::IsoGql => "iso_gql",
@@ -63,9 +67,9 @@ impl Dialect {
     }
 
     /// Returns `true` when this dialect uses the openCypher emitter family
-    /// (openCypher or FalkorDB).
+    /// (openCypher, Cypher 25 or FalkorDB).
     pub fn is_cypher_family(&self) -> bool {
-        matches!(self, Self::Cypher | Self::FalkorDb)
+        matches!(self, Self::Cypher | Self::Cypher25 | Self::FalkorDb)
     }
 
     /// Collects non-fatal dialect warnings for the given path search mode.
@@ -101,6 +105,7 @@ impl FromStr for Dialect {
         let trimmed = s.trim();
         match trimmed.to_ascii_lowercase().as_str() {
             "cypher" | "opencypher" | "neo4j" | "memgraph" => Ok(Self::Cypher),
+            "cypher_25" => Ok(Self::Cypher25),
             "falkordb" | "falkor" => Ok(Self::FalkorDb),
             "age" | "apache_age" | "postgres_age" => Ok(Self::Age {
                 graph_name: DEFAULT_AGE_GRAPH.to_string(),
@@ -304,6 +309,10 @@ pub(crate) fn compile_with_warnings_and_report(
     let mut compiled = match dialect {
         Dialect::Cypher => {
             let mut emitter = CypherEmitter::new();
+            emitter.visit_query(&arena, root)
+        }
+        Dialect::Cypher25 => {
+            let mut emitter = CypherEmitter::new().for_cypher_25();
             emitter.visit_query(&arena, root)
         }
         Dialect::FalkorDb => {

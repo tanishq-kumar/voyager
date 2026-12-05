@@ -384,6 +384,7 @@ impl AstVisitor for AgeEmitter {
 
         let mut cypher_emitter = CypherEmitter::new()
             .without_execution_mode()
+            .with_dialect_name("age")
             .with_age_label_predicates()
             .with_age_aggregates()
             .with_age_where_pushed_predicates();

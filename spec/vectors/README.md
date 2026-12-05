@@ -28,18 +28,21 @@ error code that dialect raises because it does not support the construct:
 
 ```json
 {
-  "cypher":   { "statement": "MATCH (p:Person) RETURN p.name", "parameters": {} },
-  "age":      { "statement": "SELECT * FROM cypher(...)", "parameters": {} },
-  "iso_gql":  { "statement": "MATCH (p:Person) RETURN p.name", "parameters": {} },
-  "sql_pgq":  { "statement": "SELECT * FROM GRAPH_TABLE (...)", "parameters": {} },
-  "duck_pgq": { "statement": "SELECT * FROM GRAPH_TABLE (...)", "parameters": {} }
+  "cypher":     { "statement": "MATCH (p:Person) RETURN p.name", "parameters": {} },
+  "cypher_25":  { "statement": "MATCH (p:Person) RETURN p.name", "parameters": {} },
+  "age":        { "statement": "SELECT * FROM cypher(...)", "parameters": {} },
+  "iso_gql":    { "statement": "MATCH (p:Person) RETURN p.name", "parameters": {} },
+  "sql_pgq":    { "statement": "SELECT * FROM GRAPH_TABLE (...)", "parameters": {} },
+  "duck_pgq":   { "statement": "SELECT * FROM GRAPH_TABLE (...)", "parameters": {} }
 }
 ```
 
 An unsupported construct is recorded as `{"error": "<VoyagerError code>"}`, for
 example `{"error": "UNSUPPORTED_FEATURE"}`. The harness maps `duck_pgq` to the
-consumer's `duckpgq` dialect alias; the other four keys are consumer dialect
-names.
+consumer's `duckpgq` dialect alias; `cypher_25` is optional and, when absent, the
+vector reuses `expected.cypher` because Cypher 25 output equals openCypher except
+for constructs with a dedicated Cypher 25 spelling. The other five keys are
+consumer dialect names.
 
 ## Invalid vectors
 

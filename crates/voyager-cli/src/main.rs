@@ -214,7 +214,7 @@ enum Commands {
         /// Query Spec v1 JSON file, `-` for stdin, or omit when piping stdin
         input: Option<String>,
 
-        /// Target dialect or comma-separated list (cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq)
+        /// Target dialect or comma-separated list (cypher, cypher_25, falkordb, age, iso_gql, sql_pgq, duck_pgq)
         #[arg(short, long, value_name = "DIALECT[,...]")]
         dialect: Option<String>,
 

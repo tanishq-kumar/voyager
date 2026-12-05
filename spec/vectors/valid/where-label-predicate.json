@@ -68,6 +68,12 @@
         "p0": "te"
       }
     },
+    "cypher_25": {
+      "statement": "MATCH (root:Root)-[]-(i) WHERE (i.var > $p0) AND i IS LABELED TextNode RETURN i.var",
+      "parameters": {
+        "p0": "te"
+      }
+    },
     "age": {
       "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (root:Root)-[]-(i) WHERE (i.var > $p0) AND label(i) = 'TextNode' RETURN i.var $$, %s) AS (\"var\" agtype)",
       "parameters": {

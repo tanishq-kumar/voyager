@@ -155,7 +155,10 @@ def elements(path: Any) -> FunctionExpr:
 
 
 def path_length(path: Any) -> FunctionExpr:
-    """Emits `path_length(path)` (GQL standard path length; emitted as `length(path)` in Cypher)."""
+    """Emits `path_length(path)` (GQL standard path length).
+
+    `cypher` lowers it to `length(path)`; `cypher_25` keeps the GQL spelling.
+    """
     from voyager_ogm.expressions import IdentExpr
 
     arg = IdentExpr(path) if isinstance(path, str) else to_expression(path)

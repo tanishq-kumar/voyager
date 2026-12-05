@@ -346,7 +346,9 @@ fn doctor_without_uri_reports_only_build_facts() {
     assert!(text.contains("voyager-ogm"), "{text}");
     assert!(text.contains("driver protocol features:"), "{text}");
     assert!(
-        text.contains("supported dialects: cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq"),
+        text.contains(
+            "supported dialects: cypher, cypher_25, falkordb, age, iso_gql, sql_pgq, duck_pgq"
+        ),
         "{text}"
     );
     assert!(text.contains("query spec: v1 revision 1"), "{text}");

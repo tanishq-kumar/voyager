@@ -2102,7 +2102,7 @@ class Query:
         """Compiles the AST query into a parameterized dialect query statement.
 
         Args:
-            dialect: Target dialect name ('cypher', 'sql_pgq', 'iso_gql', 'age', 'apache_age').
+            dialect: Target dialect name ('cypher', 'cypher_25', 'sql_pgq', 'iso_gql', 'age', 'apache_age').
             graph_name: Optional graph name for SQL:2023 PGQ or Apache AGE queries.
             optimize: Optional override to enable/disable AST optimization.
             optimization_level: Optional override for optimization level ('none', 'standard', 'aggressive').

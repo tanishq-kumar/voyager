@@ -1,0 +1,33 @@
+{
+  "id": "p3-aggregation/cypher-25-collect-list",
+  "pack": "p3-aggregation",
+  "description": "Compile the GQL aggregate alias collect_list on Cypher 25 and reject it on openCypher.",
+  "source": {
+    "kind": "voyager",
+    "feature": "cypher_25",
+    "scenario": "GQL aggregate alias collect_list"
+  },
+  "params": {},
+  "fixture": "c25501-collect-list",
+  "rows": "unordered",
+  "targets": {
+    "cypher": {
+      "status": "unsupported",
+      "reason": "UNSUPPORTED_FEATURE: openCypher has no collect_list aggregate alias; compile it with dialect 'cypher_25'."
+    },
+    "cypher_25": {
+      "status": "supported"
+    },
+    "age": {
+      "status": "unsupported",
+      "reason": "UNSUPPORTED_FEATURE: Apache AGE speaks openCypher and has no collect_list aggregate alias; compile it with dialect 'cypher_25'."
+    },
+    "gql": {
+      "status": "supported"
+    },
+    "sqlpgq": {
+      "status": "known-diff",
+      "reason": "SQL/PGQ has no collect_list function, so the statement is recorded as compile-only output."
+    }
+  }
+}
