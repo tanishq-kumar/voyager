@@ -589,6 +589,13 @@ class TestGovernanceCoverage:
 
 
 class TestReadOnlyConstruction:
+    def test_relate_uri_cannot_be_read_only(self) -> None:
+        from voyager_ogm.bridges import create_bridge
+
+        with pytest.raises(VoyagerError) as exc_info:
+            create_bridge("relate://:memory:", read_only=True)
+        assert exc_info.value.code == "READ_ONLY_UNSUPPORTED"
+
     def test_in_memory_duckdb_cannot_be_read_only(self) -> None:
         with pytest.raises(VoyagerError) as exc_info:
             Session("duckdb://:memory:", read_only=True)
@@ -687,3 +694,225 @@ class TestBridgeReadOnly:
         with pytest.raises(ReadOnlyViolation) as exc_info:
             bridge.execute_bulk(_bulk_plan())
         assert exc_info.value.code == "READ_ONLY_VIOLATION"
+
+
+def _destructive_bulk_plan(statement: str = "MATCH (n) DETACH DELETE n") -> BulkIngestionPlan:
+    return BulkIngestionPlan(
+        statement=statement,
+        total_records=1,
+        batch_size=1,
+        dialect="cypher",
+        batches_data=[[{"name": "a"}]],
+    )
+
+
+class TestBulkGovernance:
+    def test_protected_blocks_destructive_bulk_plan(self) -> None:
+        session = Session(_ExplodingBridge(), protected=True)
+        try:
+            with pytest.raises(VoyagerError) as exc_info:
+                session.run_bulk(_destructive_bulk_plan())
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+        finally:
+            session.close()
+
+    def test_protected_blocks_destructive_batch_statement(self) -> None:
+        plan = BulkIngestionPlan(
+            statement="CREATE (p:Person)",
+            total_records=2,
+            batch_size=1,
+            dialect="cypher",
+            batches_data=[[{"name": "a"}], [{"name": "b"}]],
+            batch_statements=["CREATE (p:Person)", "MATCH (n) DETACH DELETE n"],
+        )
+        session = Session(_ExplodingBridge(), protected=True)
+        try:
+            with pytest.raises(VoyagerError) as exc_info:
+                session.run_bulk(plan)
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+        finally:
+            session.close()
+
+    def test_protected_allows_non_destructive_bulk_plan(self) -> None:
+        session = Session(MockBridge(), protected=True)
+        try:
+            metrics = session.run_bulk(_bulk_plan())
+            assert metrics.total_records == 3
+        finally:
+            session.close()
+
+    def test_allow_destructive_permits_destructive_bulk_plan(self) -> None:
+        session = Session(MockBridge(), protected=True, allow_destructive=True)
+        try:
+            metrics = session.run_bulk(_destructive_bulk_plan())
+            assert metrics.statement == "MATCH (n) DETACH DELETE n"
+        finally:
+            session.close()
+
+    def test_protected_unknown_bulk_statement_fails_closed(self) -> None:
+        session = Session(_ExplodingBridge(), protected=True)
+        try:
+            with pytest.raises(VoyagerError) as exc_info:
+                session.run_bulk(_destructive_bulk_plan("FROB (n)"))
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+        finally:
+            session.close()
+
+    def test_protected_nested_block_comment_bulk_statement_fails_closed(self) -> None:
+        session = Session(_ExplodingBridge(), protected=True)
+        try:
+            with pytest.raises(VoyagerError) as exc_info:
+                session.run_bulk(_destructive_bulk_plan("MATCH (n) /* /* */ DETACH DELETE n"))
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+        finally:
+            session.close()
+
+    def test_bulk_dry_run_fires_hooks_with_dry_marker(self) -> None:
+        events: list[tuple[str, Any]] = []
+        session = Session(_ExplodingBridge())
+        try:
+            session.add_hook(
+                before_execute=lambda stmt, params: events.append(("before", stmt)),
+                after_execute=lambda stmt, result, ms: events.append(("after", result)),
+            )
+            metrics = session.run_bulk(_bulk_plan(), dry_run=True)
+        finally:
+            session.close()
+        assert metrics.simulated is True
+        assert [kind for kind, _ in events] == ["before", "after", "before", "after"]
+        after_results = [value for kind, value in events if kind == "after"]
+        assert all(result.dry_run is True for result in after_results)
+
+    def test_async_bulk_dry_run_fires_hooks_with_dry_marker(self) -> None:
+        async def run() -> list[tuple[str, Any]]:
+            events: list[tuple[str, Any]] = []
+            session = AsyncSession(bridge=AsyncMockBridge(), dialect="cypher")
+
+            async def before(stmt: str, params: dict) -> None:
+                events.append(("before", stmt))
+
+            def after(stmt: str, result: Any, ms: float) -> None:
+                events.append(("after", result))
+
+            try:
+                session.add_hook(before_execute=before, after_execute=after)
+                metrics = await session.run_bulk(_bulk_plan(), dry_run=True)
+                assert metrics.simulated is True
+            finally:
+                await session.close()
+            return events
+
+        events = asyncio.run(run())
+        assert [kind for kind, _ in events] == ["before", "after", "before", "after"]
+        assert all(value.dry_run is True for kind, value in events if kind == "after")
+
+
+class TestTransactionHooks:
+    def test_direct_sync_transaction_stream_and_columnar_fire_hooks(self) -> None:
+        events: list[str] = []
+        session = Session(MockBridge())
+        try:
+            session.add_hook(
+                before_execute=lambda stmt, params: events.append("before"),
+                after_execute=lambda stmt, result, ms: events.append("after"),
+            )
+            with session.transaction() as tx:
+                tx.execute("RETURN 1")
+                tx.execute_to_polars("RETURN 1")
+                tx.execute_to_arrow("RETURN 1")
+                with tx.stream("RETURN 1") as stream:
+                    list(stream)
+        finally:
+            session.close()
+        assert events.count("before") == 4
+        assert events.count("after") == 4
+
+    def test_direct_transaction_stream_before_hook_can_veto(self) -> None:
+        session = Session(MockBridge())
+        try:
+            session.add_hook(
+                before_execute=lambda stmt, params: (_ for _ in ()).throw(RuntimeError("veto"))
+            )
+            with session.transaction() as tx:
+                with pytest.raises(RuntimeError, match="veto"):
+                    tx.stream("RETURN 1")
+        finally:
+            session.close()
+
+    def test_async_transaction_stream_and_columnar_fire_hooks(self) -> None:
+        import duckdb
+
+        async def run() -> list[str]:
+            events: list[str] = []
+            session = AsyncSession(bridge=duckdb.connect(), dialect="duckpgq")
+
+            async def before(stmt: str, params: dict) -> None:
+                events.append("before")
+
+            async def after(stmt: str, result: Any, ms: float) -> None:
+                events.append("after")
+
+            try:
+                session.add_hook(before_execute=before, after_execute=after)
+                async with session.transaction() as tx:
+                    await tx.execute("SELECT 1 AS n")
+                    await tx.execute_to_polars("SELECT 1 AS n")
+                    await tx.execute_to_arrow("SELECT 1 AS n")
+                    async with tx.stream("SELECT 1 AS n") as stream:
+                        [batch async for batch in stream]
+                    async with session.stream("SELECT 1 AS n") as stream:
+                        [batch async for batch in stream]
+            finally:
+                await session.close()
+            return events
+
+        events = asyncio.run(run())
+        assert events.count("before") == 5
+        assert events.count("after") == 5
+
+    def test_async_transaction_stream_before_hook_can_veto(self) -> None:
+        import duckdb
+
+        async def run() -> None:
+            session = AsyncSession(bridge=duckdb.connect(), dialect="duckpgq")
+
+            async def before(stmt: str, params: dict) -> None:
+                raise RuntimeError("veto")
+
+            try:
+                session.add_hook(before_execute=before)
+                async with session.transaction() as tx:
+                    with pytest.raises(RuntimeError, match="veto"):
+                        await tx.stream("SELECT 1 AS n")
+            finally:
+                await session.close()
+
+        asyncio.run(run())
+
+
+class TestPerCallReadOnlyPaths:
+    def test_stream_polars_and_arrow_accept_read_only_only_tightening(self) -> None:
+        session = Session(MockBridge())
+        try:
+            with pytest.raises(VoyagerError) as exc_info:
+                session.stream(_read_query(), read_only=True)
+            assert exc_info.value.code == "READ_ONLY_UNSUPPORTED"
+            with pytest.raises(VoyagerError) as exc_info:
+                session.execute_to_polars(_read_query(), read_only=True)
+            assert exc_info.value.code == "READ_ONLY_UNSUPPORTED"
+            with pytest.raises(VoyagerError) as exc_info:
+                session.execute_to_arrow(_read_query(), read_only=True)
+            assert exc_info.value.code == "READ_ONLY_UNSUPPORTED"
+            with pytest.raises(ReadOnlyViolation):
+                session.stream(Query.create().node(labels=["Person"], variable="p"), read_only=True)
+        finally:
+            session.close()
+
+        read_only_session = Session(MockBridge(), read_only=True)
+        try:
+            with read_only_session.stream(_read_query(), read_only=False) as stream:
+                list(stream)
+            read_only_session.execute_to_polars(_read_query(), read_only=False)
+            read_only_session.execute_to_arrow(_read_query(), read_only=False)
+        finally:
+            read_only_session.close()

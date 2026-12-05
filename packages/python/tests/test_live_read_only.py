@@ -402,6 +402,56 @@ def test_session_guc_cannot_escape_read_only(engine: str, backend: str) -> None:
 
 
 @pytest.mark.parametrize("engine", ["age", "postgres19"])
+def test_caller_supplied_psycopg_default_autocommit_is_rejected(engine: str) -> None:
+    _require(engine)
+    import psycopg
+
+    dsn = (
+        AGE_DSN
+        if engine == "age"
+        else (
+            f"host={HOST} port={PG19_PORT} user=postgres password=voyagerpass123 "
+            "dbname=voyager_graph connect_timeout=2"
+        )
+    )
+    conn = psycopg.connect(dsn)
+    try:
+        assert conn.autocommit is False
+        with pytest.raises(VoyagerError) as exc_info:
+            Session(conn, read_only=True)
+        assert exc_info.value.code == "READ_ONLY_UNSUPPORTED"
+        assert conn.autocommit is False, "read-only construction must not toggle autocommit"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("engine", ["age", "postgres19"])
+def test_caller_supplied_psycopg_intrans_connection_is_rejected(engine: str) -> None:
+    _require(engine)
+    import psycopg
+
+    dsn = (
+        AGE_DSN
+        if engine == "age"
+        else (
+            f"host={HOST} port={PG19_PORT} user=postgres password=voyagerpass123 "
+            "dbname=voyager_graph connect_timeout=2"
+        )
+    )
+    conn = psycopg.connect(dsn, autocommit=True)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("BEGIN")
+            cur.execute("SELECT 1")
+            assert cur.fetchone() == (1,)
+        with pytest.raises(VoyagerError) as exc_info:
+            Session(conn, read_only=True)
+        assert exc_info.value.code == "READ_ONLY_UNSUPPORTED"
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("engine", ["age", "postgres19"])
 def test_caller_supplied_psycopg_connection_is_not_mutated(engine: str) -> None:
     _require(engine)
     import psycopg
@@ -579,6 +629,7 @@ if PSYCOPG2_AVAILABLE:
             )
         )
         conn = psycopg2.connect(dsn)
+        conn.autocommit = True
         bridge = PostgresBridge(
             conn,
             graph_name=graph,

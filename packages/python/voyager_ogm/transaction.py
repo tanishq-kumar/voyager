@@ -504,7 +504,9 @@ class Transaction:
         stmt, params, _ = self._session._prepare_statement(query_or_statement, parameters)
         if self._session._is_postgres_sql_pgq_query(query_or_statement):
             self._session._ensure_tx_pgq_support_sync(self)
-        return self._stream_prepared(
+        start_time = time.perf_counter()
+        self._session._run_before_hooks_sync(stmt, params)
+        stream_obj = self._stream_prepared(
             stmt,
             params,
             fetch_size=fetch_size,
@@ -514,6 +516,13 @@ class Transaction:
             tx_metadata=meta,
             bookmarks=bms,
         )
+        if hasattr(stream_obj, "_on_finish"):
+            stream_obj._on_finish = lambda rows: self._session._run_after_hooks_sync(
+                stmt,
+                self._session._hook_result_for_batch(stmt, params, int(rows)),
+                (time.perf_counter() - start_time) * 1000.0,
+            )
+        return stream_obj
 
     def _stream_prepared(
         self,
@@ -1286,6 +1295,19 @@ class AsyncTransaction:
         effective_timeout = to if to is not None else self._effective_timeout
         stmt, params, _ = self._session._prepare_statement(query_or_statement, parameters)
         ensure_pgq = self._session._is_postgres_sql_pgq_query(query_or_statement)
+        start_time: list[float] = [0.0]
+
+        async def _before() -> None:
+            start_time[0] = time.perf_counter()
+            await self._session._run_before_hooks_async(stmt, params)
+
+        async def _after(rows: int) -> None:
+            await self._session._run_after_hooks_async(
+                stmt,
+                self._session._hook_result_for_batch(stmt, params, int(rows)),
+                (time.perf_counter() - start_time[0]) * 1000.0,
+            )
+
         return self._stream_prepared(
             stmt,
             params,
@@ -1296,6 +1318,8 @@ class AsyncTransaction:
             tx_metadata=meta,
             bookmarks=bms,
             ensure_pgq=ensure_pgq,
+            before_hook=_before,
+            after_hook=_after,
         )
 
     def _stream_prepared(
@@ -1310,6 +1334,8 @@ class AsyncTransaction:
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: tuple[str, ...] | None = None,
         ensure_pgq: bool = False,
+        before_hook: Callable[[], Any] | None = None,
+        after_hook: Callable[[int], Any] | None = None,
     ) -> AsyncResultStream:
         """Builds a lazy stream for an already-prepared statement and parameters."""
         self._ensure_can_execute()
@@ -1322,6 +1348,10 @@ class AsyncTransaction:
 
         async def opener() -> Any:
             self._ensure_can_execute()
+            if before_hook is not None:
+                hook_result = before_hook()
+                if inspect.isawaitable(hook_result):
+                    await hook_result
             if ensure_pgq:
                 await self._session._ensure_tx_pgq_support(self)
             if self.backend == "native":
@@ -1364,6 +1394,7 @@ class AsyncTransaction:
                 and getattr(self._session, "_requested_backend", "auto") == "auto"
                 else None
             ),
+            on_finish=after_hook,
         )
         track = getattr(self._session, "_track_stream", None)
         if callable(track):

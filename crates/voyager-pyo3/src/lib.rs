@@ -2071,6 +2071,25 @@ fn extract_topology_from_query<'py>(query: &str, py: Python<'py>) -> PyResult<Bo
     topology_to_py_dict(&topology, py)
 }
 
+/// Classifies a raw statement's mutation footprint for bulk-plan governance.
+#[pyfunction]
+fn classify_statement_mutations<'py>(
+    statement: &str,
+    py: Python<'py>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let info = voyager_ogm::ast::classify_statement_mutations(statement);
+    let result = PyDict::new(py);
+    result.set_item("contains_mutation", info.contains_mutation)?;
+    result.set_item(
+        "contains_destructive_mutation",
+        info.contains_destructive_mutation,
+    )?;
+    result.set_item("mutation_clause", info.mutation_clause)?;
+    result.set_item("destructive_clause", info.destructive_clause)?;
+    result.set_item("recognized", info.recognized)?;
+    Ok(result)
+}
+
 fn conformance_report_to_py_dict<'py>(
     report: &ConformanceReport,
     py: Python<'py>,
@@ -9745,6 +9764,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(generate_synthetic_stream, m)?)?;
     m.add_function(wrap_pyfunction!(compile_query_from_spec, m)?)?;
     m.add_function(wrap_pyfunction!(extract_topology_from_query, m)?)?;
+    m.add_function(wrap_pyfunction!(classify_statement_mutations, m)?)?;
     m.add_function(wrap_pyfunction!(validate_query_against_schema, m)?)?;
     m.add_function(wrap_pyfunction!(compile_bulk_create, m)?)?;
     m.add_function(wrap_pyfunction!(compile_bulk_merge, m)?)?;

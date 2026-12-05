@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from typing import Any
 
 import pytest
-from voyager_ogm import AsyncPostgresBridge, PostgresBridge, ReadOnlyViolation
+from voyager_ogm import AsyncPostgresBridge, PostgresBridge, ReadOnlyViolation, VoyagerError
 from voyager_ogm.bridges.postgres import (
     _pg_has_multiple_statements,
     _pg_standard_conforming_strings,
@@ -267,6 +267,48 @@ def test_standard_conforming_strings_defaults_to_on_without_parameter_status() -
     assert _pg_standard_conforming_strings(object()) is True
 
 
+def test_read_only_rejects_caller_connection_without_autocommit() -> None:
+    conn = _FakeConn()
+    conn.autocommit = False
+    with pytest.raises(VoyagerError) as exc_info:
+        PostgresBridge(conn, dialect="sql_pgq", read_only=True)
+    assert exc_info.value.code == "READ_ONLY_UNSUPPORTED"
+    assert conn.executed == [], "a rejected connection must not run setup statements"
+
+
+def test_read_only_rejects_caller_connection_inside_transaction() -> None:
+    conn = _FakeConn()
+    conn.info.transaction_status = "INTRANS"
+    with pytest.raises(VoyagerError) as exc_info:
+        PostgresBridge(conn, dialect="sql_pgq", read_only=True)
+    assert exc_info.value.code == "READ_ONLY_UNSUPPORTED"
+    assert conn.executed == []
+
+
+def test_read_only_execution_rejects_transaction_opened_after_construction() -> None:
+    conn = _FakeConn()
+    bridge = PostgresBridge(conn, dialect="sql_pgq", read_only=True)
+    conn.info.transaction_status = "INTRANS"
+
+    with pytest.raises(VoyagerError) as exc_info:
+        bridge.execute("SELECT 1 AS n")
+    assert exc_info.value.code == "READ_ONLY_UNSUPPORTED"
+    assert _user_calls(conn) == []
+
+
+def test_read_only_setup_runs_inside_a_read_only_transaction() -> None:
+    conn = _FakeConn()
+    conn._voyager_age_initialized = False
+    PostgresBridge(conn, dialect="age", read_only=True)
+
+    statements = [stmt for stmt, _params, _kwargs in conn.executed]
+    begin = statements.index("BEGIN TRANSACTION READ ONLY")
+    probe = statements.index("SELECT 1 FROM pg_extension WHERE extname = 'age'")
+    load = next(i for i, stmt in enumerate(statements) if stmt.startswith("LOAD 'age'"))
+    commit = statements.index("COMMIT")
+    assert begin < probe < load < commit
+
+
 @pytest.mark.parametrize(
     ("statement", "expected"),
     [
@@ -298,6 +340,11 @@ def test_standard_conforming_strings_defaults_to_on_without_parameter_status() -
         (r"SELECT 1 /* outer /* inner ; */ still outer ; */", False),
         (r"SELECT 1 /* outer /* inner ; */ still outer */; SELECT 2", True),
         ("SELECT 1;   \n\t-- only comments\n/* and a block */  \n", False),
+        # PostgreSQL line comments end at CR as well as LF.
+        ("SELECT 1; -- x\rCOMMIT; INSERT INTO t VALUES (1)", True),
+        ("SELECT 1; -- x\r\nCOMMIT; INSERT INTO t VALUES (1)", True),
+        ("SELECT 1; -- x\r", False),
+        ("SELECT 1 -- x\rSELECT 2", False),
     ],
 )
 def test_multiple_statement_detection(statement: str, expected: bool) -> None:

@@ -90,7 +90,9 @@ class CompiledQuery:
         execution_mode: Query execution mode ('normal', 'explain', 'profile', 'explain_and_profile').
         columns: List of projected column metadata items.
         contains_mutation: Whether the compiled AST has a mutating clause, or ``None``
-            when the value was hand-built or deserialized without mutation metadata.
+            when the value was hand-built or its serialized field is absent. An explicit
+            serialized ``false`` is trusted; ``None`` is treated like a raw statement by
+            protected and read-only sessions (wire enforcement only).
         contains_destructive_mutation: Whether the compiled AST has a destructive clause,
             or ``None`` when unknown.
         mutation_clause: Canonical keyword of the first mutating clause, if known.

@@ -106,8 +106,9 @@ pub struct CompiledQuery {
     /// Whether the compiled AST contains any mutating clause (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`).
     ///
     /// `None` means the metadata is unknown, for example for a hand-built value or a
-    /// document deserialized without the field. Unknown is treated like a raw statement:
-    /// only wire-level enforcement applies.
+    /// document whose field is absent (`serde(default)`). An explicit serialized
+    /// `false` is trusted as known. Protected and read-only sessions treat `None`
+    /// like a raw statement: only wire-level enforcement applies.
     #[cfg_attr(feature = "serde", serde(default))]
     pub contains_mutation: Option<bool>,
     /// Whether the compiled AST contains any destructive clause (`DELETE`, `DETACH DELETE`, `REMOVE`).

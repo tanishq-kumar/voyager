@@ -977,3 +977,102 @@ fn test_procedure_calls_classify_known_mutations_and_destruction() {
     assert_eq!(compiled.contains_mutation, Some(true));
     assert_eq!(compiled.contains_destructive_mutation, Some(true));
 }
+
+#[test]
+fn test_read_only_procedures_are_not_classified_as_mutations() {
+    let read_only = [
+        "gds.graph.project",
+        "gds.graph.project.cypher",
+        "gds.pageRank.stream",
+        "gds.pageRank.stats",
+        "gds.wcc.stats",
+        "apoc.index.search",
+        "apoc.trigger.list",
+        "apoc.periodic.list",
+        "apoc.meta.schema",
+        "apoc.meta.stats",
+        "db.labels",
+        "db.schema.visualization",
+        "db.schema.nodeTypeProperties",
+        "dbms.components",
+    ];
+    for procedure in read_only {
+        let mut builder = QueryBuilder::new();
+        builder.call_procedure(procedure, vec![]);
+        assert!(
+            !builder.has_mutations(),
+            "{procedure} must not count as a mutation"
+        );
+        assert!(
+            !builder.has_destructive_mutations(),
+            "{procedure} must not count as destructive"
+        );
+    }
+}
+
+#[test]
+fn test_write_procedures_are_classified_precisely() {
+    let cases = [
+        ("gds.pageRank.write", true, false),
+        ("gds.nodeSimilarity.mutate", true, false),
+        ("gds.graph.drop", true, true),
+        ("gds.graph.project", false, false),
+        ("apoc.periodic.iterate", true, true),
+        ("apoc.periodic.commit", true, true),
+        ("apoc.periodic.submit", true, true),
+        ("apoc.periodic.repeat", true, true),
+        ("apoc.periodic.countdown", true, true),
+        ("apoc.periodic.list", false, false),
+        ("apoc.trigger.add", true, false),
+        ("apoc.trigger.install", true, false),
+        ("apoc.trigger.remove", true, true),
+        ("apoc.trigger.drop", true, true),
+        ("apoc.trigger.start", true, false),
+        ("apoc.trigger.stop", true, false),
+        ("apoc.index.search", false, false),
+    ];
+    for (procedure, mutating, destructive) in cases {
+        let mut builder = QueryBuilder::new();
+        builder.call_procedure(procedure, vec![]);
+        assert_eq!(
+            builder.has_mutations(),
+            mutating,
+            "unexpected mutation classification for {procedure}"
+        );
+        assert_eq!(
+            builder.has_destructive_mutations(),
+            destructive,
+            "unexpected destructive classification for {procedure}"
+        );
+    }
+}
+
+#[test]
+fn test_classify_nested_block_comment_is_unrecognized() {
+    let info = classify_statement_mutations("MATCH (n) /* /* */ DETACH DELETE n");
+    assert!(!info.recognized);
+    assert!(!info.contains_mutation);
+    assert!(!info.contains_destructive_mutation);
+    assert_eq!(info.mutation_clause, None);
+    assert_eq!(info.destructive_clause, None);
+}
+
+#[test]
+fn test_classify_unterminated_block_comment_is_unrecognized() {
+    let info = classify_statement_mutations("MATCH (n) /* DELETE");
+    assert!(!info.recognized);
+    assert!(!info.contains_mutation);
+    assert!(!info.contains_destructive_mutation);
+    assert_eq!(info.mutation_clause, None);
+    assert_eq!(info.destructive_clause, None);
+}
+
+#[test]
+fn test_classify_plain_block_comment_before_read_is_recognized() {
+    let info = classify_statement_mutations("/* note */ MATCH (n) RETURN n");
+    assert!(info.recognized);
+    assert!(!info.contains_mutation);
+    assert!(!info.contains_destructive_mutation);
+    assert_eq!(info.mutation_clause, None);
+    assert_eq!(info.destructive_clause, None);
+}

@@ -317,6 +317,12 @@ def create_bridge(
                         read_only=read_only,
                     )
                 elif isinstance(sync_inst, RelateBridge):
+                    if read_only:
+                        raise VoyagerInputValueError(
+                            "read_only=True cannot be enforced on a caller-supplied Relate "
+                            "connection; pass a URI for an engine with a read-only mode",
+                            code="READ_ONLY_UNSUPPORTED",
+                        )
                     return AsyncRelateBridge(driver_or_connection)
                 elif isinstance(sync_inst, PostgresBridge):
                     return AsyncPostgresBridge(
@@ -545,7 +551,7 @@ def create_bridge(
 
             pg_dialect = "age" if is_age_scheme else "sql_pgq"
             pg_conn = psycopg.connect(clean_pg_uri, **pg_kwargs)
-            setup_postgres_age(pg_conn, force=is_age_scheme)
+            setup_postgres_age(pg_conn, force=is_age_scheme, read_only=read_only)
             pg_bridge = PostgresBridge(
                 pg_conn, graph_name=resolved_graph, dialect=pg_dialect, read_only=read_only
             )
@@ -633,6 +639,12 @@ def create_bridge(
         elif scheme in ("relate", "relatedb"):
             if auth is not None:
                 raise TypeError("Relate does not accept auth credentials")
+            if read_only:
+                raise VoyagerInputValueError(
+                    "read_only=True cannot be enforced on a relate:// connection; "
+                    "drop read_only or use an engine with a read-only mode",
+                    code="READ_ONLY_UNSUPPORTED",
+                )
             try:
                 import relate
             except ImportError as e:

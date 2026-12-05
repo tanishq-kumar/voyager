@@ -1590,7 +1590,14 @@ impl PostgresConnection {
         );
         match outcome {
             Ok(res) => res,
-            Err(reason) => Err(self.recover_after_cancel(wire_state, reason).await),
+            Err(reason) => {
+                let reason = self.recover_after_cancel(wire_state, reason).await;
+                // A cancel or timeout aborts the pipelined statement, so PostgreSQL
+                // skips the queued COMMIT and leaves the transaction failed. Roll it
+                // back so a standalone connection is reusable afterwards.
+                self.rollback_failed_autocommit_read_only().await;
+                Err(reason)
+            }
         }
     }
 
@@ -3370,6 +3377,113 @@ mod tests {
         .expect_err("a read-only write must fail");
         assert!(matches!(error, NetError::ReadOnlyViolation(_)));
         assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_autocommit_execute_rolls_back_after_cancel_and_is_reusable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let batch = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(batch.syncs, 1, "one Sync closes the pipeline");
+            assert_eq!(
+                batch.parses,
+                vec![
+                    "BEGIN TRANSACTION READ ONLY".to_string(),
+                    "SELECT pg_sleep(10)".to_string(),
+                    "COMMIT".to_string(),
+                ]
+            );
+
+            // The client cancels while the server is still executing the statement.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut response = Vec::new();
+            response.extend_from_slice(&frame(b'1', &[]));
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&frame(b'C', b"BEGIN\0"));
+            response.extend_from_slice(&error_frame_with_code(
+                "57014",
+                "canceling statement due to user request",
+            ));
+            response.extend_from_slice(&ready_frame(b'E'));
+            socket.write_all(&response).await.unwrap();
+
+            let rollback = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(rollback.queries, vec!["ROLLBACK;".to_string()]);
+            let mut rollback_response = Vec::new();
+            rollback_response.extend_from_slice(&frame(b'C', b"ROLLBACK\0"));
+            rollback_response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&rollback_response).await.unwrap();
+
+            let retry = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(
+                retry.parses,
+                vec![
+                    "BEGIN TRANSACTION READ ONLY".to_string(),
+                    "SELECT 1".to_string(),
+                    "COMMIT".to_string(),
+                ]
+            );
+            let mut retry_response = Vec::new();
+            retry_response.extend_from_slice(&frame(b'1', &[]));
+            retry_response.extend_from_slice(&frame(b'2', &[]));
+            retry_response.extend_from_slice(&frame(b'C', b"BEGIN\0"));
+            retry_response.extend_from_slice(&frame(b'1', &[]));
+            retry_response.extend_from_slice(&frame(b'2', &[]));
+            retry_response.extend_from_slice(&frame(b'n', &[]));
+            retry_response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            retry_response.extend_from_slice(&frame(b'1', &[]));
+            retry_response.extend_from_slice(&frame(b'2', &[]));
+            retry_response.extend_from_slice(&frame(b'C', b"COMMIT\0"));
+            retry_response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&retry_response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, true).await;
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+        let options = ExecuteOptions {
+            cancel: Some(cancel),
+            ..ExecuteOptions::default()
+        };
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            conn.execute_with_options(
+                "SELECT pg_sleep(10)",
+                &HashMap::new(),
+                ResultMode::Rows,
+                &options,
+            ),
+        )
+        .await
+        .expect("execute timed out")
+        .expect_err("a cancelled statement must fail");
+        canceller.await.unwrap();
+        assert!(matches!(error, NetError::Cancelled(_)), "{error:?}");
+        assert_eq!(conn.transaction_status(), TransactionStatus::Idle);
+        assert!(conn.is_valid(), "the cancelled connection must be reusable");
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            conn.execute_with_options(
+                "SELECT 1",
+                &HashMap::new(),
+                ResultMode::Rows,
+                &ExecuteOptions::default(),
+            ),
+        )
+        .await
+        .expect("retry timed out")
+        .expect("the connection must be reusable after a cancelled read-only execute");
+        assert!(result.columns.is_empty());
+        assert_eq!(conn.last_command_tag(), Some("SELECT 1"));
         server.await.unwrap();
     }
 }
