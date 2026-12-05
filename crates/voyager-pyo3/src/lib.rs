@@ -56,6 +56,7 @@ fn build_execute_options<'py>(
     tx_metadata: Option<Bound<'py, PyDict>>,
     bookmarks: Option<Bound<'py, PyAny>>,
     cancel: Option<PyCancelHandle>,
+    read_only: Option<bool>,
 ) -> PyResult<voyager_drivers::ExecuteOptions> {
     let mut opts = voyager_drivers::ExecuteOptions::new();
     opts.database = database;
@@ -96,6 +97,7 @@ fn build_execute_options<'py>(
     if let Some(ch) = cancel {
         opts.cancel = Some(ch.inner);
     }
+    opts.read_only = read_only;
     Ok(opts)
 }
 
@@ -107,6 +109,7 @@ fn execute_options_from_kwargs<'py>(
     let mut tx_metadata = None;
     let mut bookmarks = None;
     let mut cancel = None;
+    let mut read_only = None;
     if let Some(dict) = kwargs {
         for (key, value) in dict.iter() {
             match key.extract::<&str>()? {
@@ -119,13 +122,14 @@ fn execute_options_from_kwargs<'py>(
                         .extract::<Option<PyRef<'py, PyCancelHandle>>>()
                         .map(|opt| opt.map(|handle| handle.clone()))?
                 }
+                "read_only" => read_only = value.extract::<Option<bool>>()?,
                 other => {
                     return Err(make_unexpected_option_err(other));
                 }
             }
         }
     }
-    build_execute_options(database, timeout, tx_metadata, bookmarks, cancel)
+    build_execute_options(database, timeout, tx_metadata, bookmarks, cancel, read_only)
 }
 /// Path to an element of a Python builder argument.
 ///
@@ -282,6 +286,13 @@ fn compiled_query_to_py_dict<'py>(
         cols_list.append(col_dict)?;
     }
     dict.set_item("columns", cols_list)?;
+    dict.set_item("contains_mutation", compiled.contains_mutation)?;
+    dict.set_item(
+        "contains_destructive_mutation",
+        compiled.contains_destructive_mutation,
+    )?;
+    dict.set_item("mutation_clause", &compiled.mutation_clause)?;
+    dict.set_item("destructive_clause", &compiled.destructive_clause)?;
 
     Ok(dict)
 }
@@ -2060,6 +2071,25 @@ fn extract_topology_from_query<'py>(query: &str, py: Python<'py>) -> PyResult<Bo
     topology_to_py_dict(&topology, py)
 }
 
+/// Classifies a raw statement's mutation footprint for bulk-plan governance.
+#[pyfunction]
+fn classify_statement_mutations<'py>(
+    statement: &str,
+    py: Python<'py>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let info = voyager_ogm::ast::classify_statement_mutations(statement);
+    let result = PyDict::new(py);
+    result.set_item("contains_mutation", info.contains_mutation)?;
+    result.set_item(
+        "contains_destructive_mutation",
+        info.contains_destructive_mutation,
+    )?;
+    result.set_item("mutation_clause", info.mutation_clause)?;
+    result.set_item("destructive_clause", info.destructive_clause)?;
+    result.set_item("recognized", info.recognized)?;
+    Ok(result)
+}
+
 fn conformance_report_to_py_dict<'py>(
     report: &ConformanceReport,
     py: Python<'py>,
@@ -2152,6 +2182,18 @@ impl PyQueryBuilder {
 
     fn has_mutations(&self) -> bool {
         self.inner.has_mutations()
+    }
+
+    fn has_destructive_mutations(&self) -> bool {
+        self.inner.has_destructive_mutations()
+    }
+
+    fn first_mutation_clause(&self) -> Option<&'static str> {
+        self.inner.first_mutation_clause()
+    }
+
+    fn first_destructive_clause(&self) -> Option<&'static str> {
+        self.inner.first_destructive_clause()
     }
 
     fn explain(&mut self) {
@@ -4329,6 +4371,65 @@ fn ensure_same_process(creator_pid: u32, handle_name: &str) -> PyResult<()> {
 pub struct PyNativeClient {
     client: voyager_drivers::NativeClient,
     creator_pid: u32,
+    read_only: bool,
+}
+
+struct NativeClientBuild {
+    uri: String,
+    min_idle: usize,
+    max_size: usize,
+    age: bool,
+    test_on_acquire: bool,
+    test_on_idle_after: Option<f64>,
+    acquire_timeout: Option<f64>,
+    read_only: bool,
+}
+
+impl NativeClientBuild {
+    fn build(self) -> PyResult<PyNativeClient> {
+        let test_on_idle_after = match self.test_on_idle_after {
+            Some(secs) if secs.is_finite() && secs >= 0.0 => {
+                Some(std::time::Duration::from_secs_f64(secs))
+            }
+            Some(_) => {
+                return Err(PyValueError::new_err(
+                    "test_on_idle_after must be a non-negative finite number of seconds or None",
+                ));
+            }
+            None => None,
+        };
+        let mut pool_config = voyager_drivers::PoolConfig {
+            min_idle: self.min_idle,
+            max_size: self.max_size,
+            test_on_acquire: self.test_on_acquire,
+            test_on_idle_after,
+            ..Default::default()
+        };
+        if let Some(secs) = self.acquire_timeout {
+            if secs.is_finite() && secs >= 0.0 {
+                pool_config.acquire_timeout = std::time::Duration::from_secs_f64(secs);
+            } else {
+                return Err(PyValueError::new_err(
+                    "acquire_timeout must be a non-negative finite number of seconds or None",
+                ));
+            }
+        }
+        let client = voyager_drivers::NativeClient::new_with_options(
+            &self.uri,
+            Some(pool_config),
+            voyager_drivers::ConnectOptions {
+                age: self.age,
+                read_only: self.read_only,
+                ..Default::default()
+            },
+        )
+        .map_err(net_err_to_py)?;
+        Ok(PyNativeClient {
+            client,
+            creator_pid: std::process::id(),
+            read_only: self.read_only,
+        })
+    }
 }
 
 #[pymethods]
@@ -4352,46 +4453,45 @@ impl PyNativeClient {
         test_on_idle_after: Option<f64>,
         acquire_timeout: Option<f64>,
     ) -> PyResult<Self> {
-        let test_on_idle_after = match test_on_idle_after {
-            Some(secs) if secs.is_finite() && secs >= 0.0 => {
-                Some(std::time::Duration::from_secs_f64(secs))
-            }
-            Some(_) => {
-                return Err(PyValueError::new_err(
-                    "test_on_idle_after must be a non-negative finite number of seconds or None",
-                ));
-            }
-            None => None,
-        };
-        let mut pool_config = voyager_drivers::PoolConfig {
+        NativeClientBuild {
+            uri: uri.to_string(),
             min_idle,
             max_size,
+            age,
             test_on_acquire,
             test_on_idle_after,
-            ..Default::default()
-        };
-        if let Some(secs) = acquire_timeout {
-            if secs.is_finite() && secs >= 0.0 {
-                pool_config.acquire_timeout = std::time::Duration::from_secs_f64(secs);
-            } else {
-                return Err(PyValueError::new_err(
-                    "acquire_timeout must be a non-negative finite number of seconds or None",
-                ));
-            }
+            acquire_timeout,
+            read_only: false,
         }
-        let client = voyager_drivers::NativeClient::new_with_options(
-            uri,
-            Some(pool_config),
-            voyager_drivers::ConnectOptions {
-                age,
-                ..Default::default()
-            },
-        )
-        .map_err(net_err_to_py)?;
-        Ok(Self {
-            client,
-            creator_pid: std::process::id(),
-        })
+        .build()
+    }
+
+    /// Creates a `NativeClient` with wire-level read-only enforcement on every connection.
+    #[staticmethod]
+    #[pyo3(signature = (uri, max_size=10, age=false, acquire_timeout=None))]
+    fn connect_read_only(
+        uri: &str,
+        max_size: usize,
+        age: bool,
+        acquire_timeout: Option<f64>,
+    ) -> PyResult<Self> {
+        NativeClientBuild {
+            uri: uri.to_string(),
+            min_idle: 1,
+            max_size,
+            age,
+            test_on_acquire: false,
+            test_on_idle_after: Some(30.0),
+            acquire_timeout,
+            read_only: true,
+        }
+        .build()
+    }
+
+    /// Returns whether the client was constructed with wire-level read-only enforcement.
+    #[getter]
+    fn read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Returns the target connection URI.
@@ -9664,6 +9764,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(generate_synthetic_stream, m)?)?;
     m.add_function(wrap_pyfunction!(compile_query_from_spec, m)?)?;
     m.add_function(wrap_pyfunction!(extract_topology_from_query, m)?)?;
+    m.add_function(wrap_pyfunction!(classify_statement_mutations, m)?)?;
     m.add_function(wrap_pyfunction!(validate_query_against_schema, m)?)?;
     m.add_function(wrap_pyfunction!(compile_bulk_create, m)?)?;
     m.add_function(wrap_pyfunction!(compile_bulk_merge, m)?)?;

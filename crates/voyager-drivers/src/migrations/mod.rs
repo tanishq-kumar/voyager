@@ -1036,6 +1036,7 @@ async fn open_connection_full(
         age: is_age,
         prepared_statement_cache_size: None,
         database: effective_uri.database.clone(),
+        ..Default::default()
     };
     let mut conn = connect_any_with_options(&connect_uri, connect_opts.clone()).await?;
 

@@ -73,6 +73,10 @@ pub enum NetError {
     #[error("Unsupported option: {0}")]
     UnsupportedOption(String),
 
+    /// Write or schema-mutating operation rejected in read-only mode.
+    #[error("Read-only violation: {0}")]
+    ReadOnlyViolation(String),
+
     /// Target PostgreSQL server lacks SQL/PGQ property graph support.
     #[error("{message}")]
     PostgresPgqUnavailable {
@@ -117,6 +121,7 @@ impl NetError {
             Self::ArrowError(_) => voyager_ogm::ErrorCode::ArrowError,
             Self::Cancelled(_) => voyager_ogm::ErrorCode::Cancelled,
             Self::UnsupportedOption(_) => voyager_ogm::ErrorCode::UnsupportedOption,
+            Self::ReadOnlyViolation(_) => voyager_ogm::ErrorCode::ReadOnlyViolation,
             Self::PostgresPgqUnavailable { .. } => voyager_ogm::ErrorCode::PostgresPgqUnavailable,
         }
     }

@@ -1268,6 +1268,9 @@ class SchemaManager:
         Raises:
             NotImplementedError: If the session dialect does not support openCypher DROP constraint DDL.
         """
+        check = getattr(session, "_check_destructive_operation", None)
+        if callable(check):
+            check("schema drop")
         dialect = getattr(session, "dialect", getattr(session, "_dialect", "cypher"))
         if dialect.strip().lower() in _FALKORDB_DIALECTS:
             if not models:
@@ -1343,6 +1346,9 @@ class SchemaManager:
         Returns:
             The executed DROP statement.
         """
+        check = getattr(session, "_check_destructive_operation", None)
+        if callable(check):
+            check("DROP PROPERTY GRAPH")
         ddl = cls.generate_pgq_drop_ddl(graph_name)
         session.execute(ddl)
         return ddl

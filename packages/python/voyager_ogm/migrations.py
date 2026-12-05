@@ -21,7 +21,7 @@ from voyager_ogm._voyager_rs import (
 from voyager_ogm._voyager_rs import (
     enable_migration_logging as _enable_migration_logging,
 )
-from voyager_ogm.errors import VoyagerMigrationWarning, emit_warning
+from voyager_ogm.errors import ReadOnlyViolation, VoyagerMigrationWarning, emit_warning
 from voyager_ogm.schema_export import DEFAULT_SAMPLE_SIZE, _introspection_uri, export_schema
 
 logging.getLogger("voyager_ogm.migrations").addHandler(logging.NullHandler())
@@ -279,7 +279,10 @@ class MigrationRunner:
             )
         self._uri = _introspection_uri(source)
         self._migrations_dir = os.fspath(migrations_dir)
-        self._read_only = read_only
+        # A read-only source (Session or NativeClient) keeps its guardrail: never
+        # silently reopen the URI read-write for apply/downgrade.
+        self._source_read_only = bool(getattr(source, "read_only", False))
+        self._read_only = bool(read_only) or self._source_read_only
         self._protected = protected
         self._allow_destructive = allow_destructive
         self._allow_unsupported = allow_unsupported
@@ -450,13 +453,22 @@ class MigrationRunner:
         owner_id: str | None,
     ) -> dict[str, Any]:
         effective_to = self._default_target if to is None and direction == "upgrade" else to
+        effective_read_only = (
+            self._read_only if read_only is None else (bool(read_only) or self._read_only)
+        )
+        if self._source_read_only and not dry_run:
+            raise ReadOnlyViolation(
+                f"Cannot {direction} migrations with a read-only source",
+                code="READ_ONLY_VIOLATION",
+                context={"direction": direction, "layer": "migration"},
+            )
         options = {
             "direction": direction,
             "to": effective_to,
             "dry_run": dry_run,
             "plan_hash": plan_hash,
             "resume": resume,
-            "read_only": self._read_only if read_only is None else read_only,
+            "read_only": effective_read_only,
             "protected": self._protected if protected is None else protected,
             "allow_destructive": (
                 self._allow_destructive if allow_destructive is None else allow_destructive

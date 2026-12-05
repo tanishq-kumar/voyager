@@ -243,6 +243,30 @@ pub const SEMANTIC_PATTERNS: &[SemanticPattern] = &[
         pattern: "mandatory constraint violation",
         code: ErrorCode::PropertyTypeMismatch,
     },
+    SemanticPattern {
+        pattern: "writing in read access mode not allowed",
+        code: ErrorCode::ReadOnlyViolation,
+    },
+    SemanticPattern {
+        pattern: "accessor type read and query type write are misaligned",
+        code: ErrorCode::ReadOnlyViolation,
+    },
+    SemanticPattern {
+        pattern: "graph.ro_query is to be executed only on read-only queries",
+        code: ErrorCode::ReadOnlyViolation,
+    },
+    SemanticPattern {
+        pattern: "database is opened in read-only mode",
+        code: ErrorCode::ReadOnlyViolation,
+    },
+    SemanticPattern {
+        pattern: "database is in read-only mode",
+        code: ErrorCode::ReadOnlyViolation,
+    },
+    SemanticPattern {
+        pattern: "which is attached in read-only mode",
+        code: ErrorCode::ReadOnlyViolation,
+    },
 ];
 
 /// Finds the first matching semantic pattern in an error message.
@@ -259,7 +283,7 @@ pub fn find_semantic_pattern(error_msg: &str) -> Option<&'static SemanticPattern
 /// the circuit breaker or degrade the connection backend, as the failure is
 /// specific to the query text rather than the network transport.
 pub fn is_semantic_error(error_msg: &str) -> bool {
-    find_semantic_pattern(error_msg).is_some()
+    find_semantic_pattern(error_msg).is_some() || is_read_only_rejection(None, error_msg)
 }
 
 /// Classifies an error message as either [`ErrorClassification::Semantic`] or [`ErrorClassification::Transient`].
@@ -357,6 +381,37 @@ fn has_any_class(mro_names: &[&str], targets: &[&str]) -> bool {
     mro_names.iter().any(|name| targets.contains(name))
 }
 
+/// Returns `true` if a server code (SQLSTATE or Bolt status) or error message is the
+/// exact read-only rejection reported by a supported engine.
+///
+/// Only the known engine signals are recognised; an unrelated error that merely
+/// mentions "read-only" is not classified as a read-only rejection.
+pub fn is_read_only_rejection(code: Option<&str>, msg: &str) -> bool {
+    if let Some(code_str) = code {
+        let trimmed = code_str.trim();
+        if trimmed == "25006"
+            || trimmed.eq_ignore_ascii_case("Neo.ClientError.Statement.AccessMode")
+        {
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("Memgraph.ClientError.MemgraphError.MemgraphError")
+            && msg
+                .to_ascii_lowercase()
+                .contains("accessor type read and query type write are misaligned")
+        {
+            return true;
+        }
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("writing in read access mode not allowed")
+        || lower.contains("accessor type read and query type write are misaligned")
+        || lower.contains("graph.ro_query is to be executed only on read-only queries")
+        || lower.contains("database is opened in read-only mode")
+        || lower.contains("database is in read-only mode")
+        || lower.contains("which is attached in read-only mode")
+        || lower.contains("attempt to write a readonly database")
+}
+
 /// Classifies an external driver exception (by class MRO names, message, native
 /// diagnostic code / SQLSTATE, and optional `code` attribute) onto a registered
 /// [`ErrorCode`].
@@ -415,6 +470,13 @@ pub fn classify_driver_exception(
         || msg.contains("could not serialize access")
     {
         return ErrorCode::ExecutionError;
+    }
+
+    if sqlstate == Some("25006")
+        || has_any_class(mro_names, &["ReadOnlySqlTransaction"])
+        || is_read_only_rejection(exc_code.or(sqlstate), &msg)
+    {
+        return ErrorCode::ReadOnlyViolation;
     }
 
     if has_any_class(mro_names, TRANSACTION_ERROR_CLASSES)
@@ -1056,5 +1118,86 @@ mod tests {
             classify_driver_exception(&["RuntimeError"], "opaque driver failure", None, None),
             ErrorCode::ExecutionError
         );
+        assert_eq!(
+            classify_driver_exception(
+                &["ReadOnlySqlTransaction", "InternalError"],
+                "cannot execute CREATE TABLE in a read-only transaction",
+                Some("25006"),
+                None
+            ),
+            ErrorCode::ReadOnlyViolation
+        );
+        assert_eq!(
+            classify_driver_exception(
+                &["ClientError"],
+                "Writing in read access mode not allowed",
+                Some("Neo.ClientError.Statement.AccessMode"),
+                Some("Neo.ClientError.Statement.AccessMode"),
+            ),
+            ErrorCode::ReadOnlyViolation
+        );
+        assert_eq!(
+            classify_driver_exception(
+                &["ClientError"],
+                "Accessor type READ and query type WRITE are misaligned!",
+                Some("Memgraph.ClientError.MemgraphError.MemgraphError"),
+                Some("Memgraph.ClientError.MemgraphError.MemgraphError"),
+            ),
+            ErrorCode::ReadOnlyViolation
+        );
+        assert_eq!(
+            classify_driver_exception(
+                &["ResponseError"],
+                "graph.RO_QUERY is to be executed only on read-only queries",
+                None,
+                None,
+            ),
+            ErrorCode::ReadOnlyViolation
+        );
+    }
+
+    #[test]
+    fn test_is_read_only_rejection_requires_exact_engine_signals() {
+        assert!(is_read_only_rejection(Some("25006"), "anything"));
+        assert!(is_read_only_rejection(
+            Some("Neo.ClientError.Statement.AccessMode"),
+            "Writing in read access mode not allowed"
+        ));
+        assert!(is_read_only_rejection(
+            Some("Memgraph.ClientError.MemgraphError.MemgraphError"),
+            "Accessor type READ and query type WRITE are misaligned!"
+        ));
+        assert!(is_read_only_rejection(
+            None,
+            "graph.RO_QUERY is to be executed only on read-only queries"
+        ));
+        assert!(is_read_only_rejection(
+            None,
+            "database is opened in read-only mode"
+        ));
+
+        // Negative cases: unrelated errors that merely mention read-only wording.
+        assert!(!is_read_only_rejection(None, "syntax error near read-only"));
+        assert!(!is_read_only_rejection(
+            Some("42501"),
+            "permission denied for relation read_only"
+        ));
+        assert!(!is_read_only_rejection(
+            None,
+            "session is read-only because maintenance is in progress"
+        ));
+        assert!(!is_read_only_rejection(
+            None,
+            "cannot execute statement of type SELECT in a read-only session"
+        ));
+        assert!(!is_read_only_rejection(
+            Some("Memgraph.ClientError.MemgraphError.MemgraphError"),
+            "some unrelated Memgraph error"
+        ));
+        assert!(!is_read_only_rejection(None, "relation does not exist"));
+        assert!(!is_read_only_rejection(
+            None,
+            "current transaction is aborted"
+        ));
     }
 }

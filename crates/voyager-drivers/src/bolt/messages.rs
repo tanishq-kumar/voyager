@@ -370,6 +370,7 @@ pub(crate) struct BoltRunExtra<'a> {
     pub tx_timeout_ms: Option<i64>,
     pub tx_metadata: Option<&'a HashMap<String, ParamValue>>,
     pub bookmarks: Option<&'a [String]>,
+    pub mode: Option<&'a str>,
 }
 
 fn encode_extra_map(temporal_major: u8, extra: BoltRunExtra<'_>, buf: &mut BytesMut) -> Result<()> {
@@ -378,7 +379,8 @@ fn encode_extra_map(temporal_major: u8, extra: BoltRunExtra<'_>, buf: &mut Bytes
     let extra_len = usize::from(extra.db.is_some())
         + usize::from(extra.tx_timeout_ms.is_some())
         + usize::from(has_metadata)
-        + usize::from(has_bookmarks);
+        + usize::from(has_bookmarks)
+        + usize::from(extra.mode.is_some());
     PackStream::encode_map_header(extra_len, buf);
     if let Some(db_name) = extra.db {
         PackStream::encode_string("db", buf);
@@ -398,6 +400,10 @@ fn encode_extra_map(temporal_major: u8, extra: BoltRunExtra<'_>, buf: &mut Bytes
         for bm in bms {
             PackStream::encode_string(bm, buf);
         }
+    }
+    if let Some(mode) = extra.mode {
+        PackStream::encode_string("mode", buf);
+        PackStream::encode_string(mode, buf);
     }
     Ok(())
 }

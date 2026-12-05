@@ -39,6 +39,32 @@ class VoyagerRuntimeError(VoyagerError, RuntimeError):
     """Voyager OGM runtime error carrying a structured error code."""
 
 
+class ReadOnlyViolationError(VoyagerRuntimeError):
+    """Raised when a mutating operation is rejected in read-only mode."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *args: Any,
+        code: str = "READ_ONLY_VIOLATION",
+        context: dict[str, Any] | None = None,
+        docs_url: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            message,
+            *args,
+            code=code,
+            context=context,
+            docs_url=docs_url,
+            **kwargs,
+        )
+
+
+# Public name used by the issue's API and by the native error bridge.
+ReadOnlyViolation = ReadOnlyViolationError
+
+
 class VoyagerInputValueError(VoyagerError, ValueError):
     """Voyager OGM input validation error carrying a structured error code."""
 
@@ -905,7 +931,11 @@ def wrap_driver_error(
         raw_summary, _ = _safe_exc_str(exc)
         summary = redact_fn(raw_summary)
     formatted = format_diagnostic(code, summary, cause=cause, fix=fix) if code else summary
-    err = VoyagerError(formatted, code=code, context=ctx, docs_url=None)
+    err: VoyagerError
+    if code == "READ_ONLY_VIOLATION":
+        err = ReadOnlyViolation(formatted, code=code, context=ctx, docs_url=None)
+    else:
+        err = VoyagerError(formatted, code=code, context=ctx, docs_url=None)
     cause_exc = _redact_exception(exc, redact_dsn=use_dsn_redaction)
     err.__cause__ = cause_exc
     if cause_exc is not exc:
@@ -933,6 +963,7 @@ __all__ = [
     "DIAGNOSTIC_CODES",
     "ERROR_CODES",
     "FieldConstraintError",
+    "ReadOnlyViolation",
     "SchemaValidationError",
     "VoyagerDriverWarning",
     "VoyagerError",

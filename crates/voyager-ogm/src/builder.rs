@@ -2647,6 +2647,36 @@ impl QueryBuilder {
                 self.clause_mode,
                 Some(ClauseMode::Create | ClauseMode::Merge)
             )
+            || self.arena.contains_mutation()
+    }
+
+    /// Returns true if this query builder contains any destructive mutation clauses (`DELETE`, `DETACH DELETE`, `REMOVE`).
+    pub fn has_destructive_mutations(&self) -> bool {
+        self.arena.contains_destructive_mutation()
+    }
+
+    /// Returns the canonical keyword of the first mutation clause in this query builder, if any.
+    pub fn first_mutation_clause(&self) -> Option<&'static str> {
+        if let Some(clause) = self.arena.first_mutation_clause() {
+            return Some(clause);
+        }
+        match self.clause_mode {
+            Some(ClauseMode::Create) => return Some("CREATE"),
+            Some(ClauseMode::Merge) => return Some("MERGE"),
+            _ => {}
+        }
+        if !self.current_set_items.is_empty()
+            || !self.current_on_create_set.is_empty()
+            || !self.current_on_match_set.is_empty()
+        {
+            return Some("SET");
+        }
+        None
+    }
+
+    /// Returns the canonical keyword of the first destructive mutation clause in this query builder, if any.
+    pub fn first_destructive_clause(&self) -> Option<&'static str> {
+        self.arena.first_destructive_clause()
     }
 
     /// Imports match path patterns and associated filters from another QueryBuilder into this builder.

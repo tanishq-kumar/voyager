@@ -41,7 +41,7 @@ class TestVoyagerWarningsAndSilencing:
             assert issubclass(cls, UserWarning)
         assert DIAGNOSTIC_CODES == ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES
         assert "DUCKDB_UNION_POLARS_FALLBACK" in WARNING_CODES
-        assert "PROFILE_GUARDRAIL_NOT_ENFORCED" in WARNING_CODES
+        assert "PROFILE_GUARDRAIL_NOT_ENFORCED" not in WARNING_CODES
         assert "MIGRATION_STEP_WARNING" in WARNING_CODES
         assert "UNDECLARED_PROPERTY" in CONFORMANCE_CODES
         assert "UNDIRECTED_TRAVERSAL" in CONFORMANCE_CODES
