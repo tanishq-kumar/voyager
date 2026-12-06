@@ -83,6 +83,7 @@ WARNING_CODES: frozenset[str] = frozenset(
         "BRIDGE_CANCEL_UNSUPPORTED",
         "POSTGRES_PGQ_UNSUPPORTED",
         "ROW_LIMIT_REACHED",
+        "PROFILE_GUARDRAIL_OVERRIDDEN",
     }
 )
 
