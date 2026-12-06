@@ -27,6 +27,9 @@ mod output;
 
 use output::{CodedWarning, ColorChoice, OutputSettings, OutputWriter, StyleRole};
 use voyager_drivers::introspect::{DEFAULT_SAMPLE_SIZE, GraphSchema, IntrospectOptions};
+#[cfg(feature = "shell")]
+mod shell;
+
 #[cfg(feature = "postgres")]
 use voyager_drivers::introspect::{
     PGQ_UNSUPPORTED_WARNING_CODE, PgqSupport, pgq_unavailable_guidance, probe_pgq_support,
@@ -56,8 +59,8 @@ const EXIT_HELP: &str = "\
 Exit codes:
   0  success
   1  invalid Query Spec document or rejected compilation (compile, validate, fmt, errors)
-  2  usage error (bad arguments, missing/empty input, non-interactive confirmation)
-  3  connection, check or catalog query failure (doctor, introspect) and execution failure (exec, explain)
+  2  usage error (bad arguments, missing/empty input, non-interactive confirmation, non-interactive shell)
+  3  connection, check or catalog query failure (doctor, introspect) and execution failure (exec, explain, shell)
   4  input/output error (cannot read the spec file, query file, or stdin)
   5  engine not supported by introspect (Apache AGE, DuckDB, PostgreSQL without SQL/PGQ)
   130 cancelled by Ctrl-C (exec, explain)";
@@ -242,6 +245,27 @@ enum Commands {
         after_help = EXIT_HELP
     )]
     Explain(exec_cmd::ExplainArgs),
+
+    /// Start an interactive multi-engine REPL with history, highlighting and schema autocomplete
+    #[command(
+        long_about = "Start an interactive multi-engine REPL with history, highlighting and schema autocomplete\n\n\
+                      Connects with the same URI, profile and credential flags as exec, then reads \
+                      statements until a line ends with `;` outside strings and comments (multiline \
+                      editing otherwise). Ctrl-C cancels a running query or clears the prompt, and \
+                      Ctrl-D exits. History is stored per profile under the platform data directory \
+                      (never in the project), with mode 0600, and lines that look like they contain \
+                      credentials are not recorded.\n\n\
+                      Meta-commands: :schema :labels :rels :indexes :profile :format :params \
+                      :begin :commit :rollback :compile :explain :timing :limit :export :refresh \
+                      :help :quit. Run :help inside the shell for usage. Schema autocomplete uses \
+                      catalog introspection with sample_size = 0 on connect and on :refresh, so it \
+                      never scans graph data.\n\n\
+                      Shell requires an interactive terminal; with piped stdin or stdout it fails \
+                      immediately with a usage error pointing at `voyager exec`. A build without the \
+                      shell Cargo feature keeps the subcommand but reports that support is missing.",
+        after_help = EXIT_HELP
+    )]
+    Shell(exec_cmd::ShellArgs),
 
     /// Compile a Query Spec v1 document to a dialect
     #[command(
@@ -550,6 +574,7 @@ impl Cli {
             | Commands::Fmt { format, .. } => *format,
             Commands::Exec(args) => args.output_format(),
             Commands::Explain(args) => args.output_format(),
+            Commands::Shell(_) => Some(OutputFormat::Text),
             Commands::Errors(args) => args.format,
             Commands::Migrate(args) => args.output_format(),
             Commands::Init(args) => args.format,
@@ -676,6 +701,9 @@ pub(crate) async fn main() -> ExitCode {
             if exec_cmd::request_active_cancel() {
                 continue;
             }
+            if exec_cmd::shell_active() {
+                continue;
+            }
             output::clear_spinner_and_exit_130();
         }
     });
@@ -782,6 +810,24 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
         }
         Commands::Exec(args) => exec_cmd::run_exec(args, env_file, out).await,
         Commands::Explain(args) => exec_cmd::run_explain(args, env_file, out).await,
+        Commands::Shell(args) => {
+            #[cfg(feature = "shell")]
+            {
+                shell::run_shell(args, env_file, out).await
+            }
+            #[cfg(not(feature = "shell"))]
+            {
+                let _ = (args, env_file);
+                Err(Failure::new(
+                    EXIT_USAGE,
+                    voyager_ogm::ErrorCode::UnsupportedFeature,
+                    "shell: this build was compiled without shell support (enable the shell Cargo feature)",
+                )
+                .with_text_message(
+                    "shell: this build was compiled without shell support (enable the shell Cargo feature) (UNSUPPORTED_FEATURE)",
+                ))
+            }
+        }
         Commands::Compile {
             input,
             dialect,
@@ -1619,7 +1665,7 @@ async fn run_introspect(req: IntrospectRequest, out: &OutputWriter) -> Result<()
 }
 
 /// Renders a schema as an indented text summary.
-fn render_schema_text(schema: &GraphSchema) -> String {
+pub(crate) fn render_schema_text(schema: &GraphSchema) -> String {
     use std::fmt::Write as _;
     use voyager_drivers::introspect::{EntityKind, PropertyEntry};
 

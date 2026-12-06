@@ -21,7 +21,9 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["bolt", "postgres", "redis", "tls"]
+default = ["bolt", "postgres", "redis", "tls", "shell"]
+# Interactive `voyager shell` REPL (reedline). Disable for minimal binaries.
+shell = ["dep:reedline", "dep:nu-ansi-term"]
 bolt = ["voyager-drivers/bolt"]
 postgres = ["voyager-drivers/postgres"]
 redis = ["voyager-drivers/redis"]
@@ -37,6 +39,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+unicode-width = "0.2"
+# Pinned to the last release whose declared MSRV (1.63) is below the workspace MSRV.
+reedline = { version = "=0.48.0", optional = true }
+nu-ansi-term = { version = "0.50", optional = true }
 
 [dev-dependencies]
 voyager-drivers = { workspace = true, features = ["test-utils"] }

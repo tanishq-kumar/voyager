@@ -242,6 +242,15 @@ impl OutputWriter {
             .unwrap_or_default()
     }
 
+    /// Drops warnings recorded for an earlier result so the shell can scope them
+    /// to the document it is about to render.
+    #[cfg(feature = "shell")]
+    pub(crate) fn clear_warnings(&self) {
+        if let Ok(mut warnings) = self.warnings.lock() {
+            warnings.clear();
+        }
+    }
+
     pub(crate) fn style_stdout(&self, role: StyleRole, text: &str) -> String {
         apply_style(self.settings.stdout_color, role, text)
     }
@@ -274,6 +283,7 @@ impl OutputWriter {
         if self.settings.format == OutputFormat::Json || self.settings.quiet {
             return;
         }
+        let message = sanitize_terminal_text(message, false);
         let prefix = self.style_stderr(StyleRole::Warning, "warning:");
         write_stderr_line(self.settings.stderr_color, &format!("{prefix} {message}"));
     }
@@ -283,6 +293,7 @@ impl OutputWriter {
         if self.settings.format == OutputFormat::Json || self.settings.quiet {
             return;
         }
+        let message = sanitize_terminal_text(message, false);
         let prefix = self.style_stderr(StyleRole::Warning, "warning:");
         let code_badge = self.style_stderr(StyleRole::Dim, &format!("({code})"));
         write_stderr_line(
@@ -299,10 +310,11 @@ impl OutputWriter {
     }
 
     pub(crate) fn err_line(&self, message: &str) {
+        let message = sanitize_terminal_text(message, false);
         let styled = if let Some(rest) = message.strip_prefix("error:") {
             format!("{}{}", self.style_stderr(StyleRole::Error, "error:"), rest)
         } else {
-            message.to_string()
+            message
         };
         write_stderr_line(self.settings.stderr_color, &styled);
     }
@@ -310,15 +322,15 @@ impl OutputWriter {
     pub(crate) fn emit_failure(&self, failure: &Failure) {
         match self.settings.format {
             OutputFormat::Text => {
-                let text = failure.text();
+                let text = sanitize_terminal_text(failure.text(), false);
                 let rendered = if self.settings.stderr_color {
                     if let Some((head, tail)) = text.split_once(':') {
                         format!("{}:{tail}", self.style_stderr(StyleRole::Error, head))
                     } else {
-                        self.style_stderr(StyleRole::Error, text)
+                        self.style_stderr(StyleRole::Error, &text)
                     }
                 } else {
-                    text.to_string()
+                    text
                 };
                 write_stderr_line(self.settings.stderr_color, &rendered);
             }
@@ -427,8 +439,48 @@ fn apply_style(enabled: bool, role: StyleRole, text: &str) -> String {
     format!("{}{text}\x1b[0m", role.sgr_prefix())
 }
 
+/// Escapes terminal control characters in database-provided text.
+///
+/// `table` additionally renders embedded newlines as `\n` so a cell cannot
+/// break the table layout. Tabs, printable characters and non-control Unicode
+/// (including zero-width and double-width glyphs) are kept as-is.
+pub(crate) fn sanitize_terminal_text(text: &str, table: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\t' => out.push('\t'),
+            '\n' if !table => out.push('\n'),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{1b}' => out.push_str("\\u{1b}"),
+            '\u{7f}' => out.push_str("\\u{7f}"),
+            '\u{00}'..='\u{1f}' | '\u{80}'..='\u{9f}' => {
+                let _ = write!(out, "\\u{{{:x}}}", ch as u32);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sanitize_table_rows(headers: &[&str], rows: &[Vec<String>]) -> (Vec<String>, Vec<Vec<String>>) {
+    let headers = headers
+        .iter()
+        .map(|header| sanitize_terminal_text(header, true))
+        .collect();
+    let rows = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| sanitize_terminal_text(cell, true))
+                .collect()
+        })
+        .collect();
+    (headers, rows)
+}
+
 fn display_width(text: &str) -> usize {
-    text.chars().count()
+    unicode_width::UnicodeWidthStr::width(text)
 }
 
 fn pad_right(text: &str, width: usize) -> String {
@@ -466,7 +518,9 @@ fn render_unicode_table(headers: &[&str], rows: &[Vec<String>], color: bool) -> 
     if headers.is_empty() {
         return String::new();
     }
-    let widths = compute_col_widths(headers, rows);
+    let (headers, rows) = sanitize_table_rows(headers, rows);
+    let headers = headers.iter().map(String::as_str).collect::<Vec<_>>();
+    let widths = compute_col_widths(&headers, &rows);
     let mut out = String::new();
 
     let border = |left: char, mid: char, right: char| -> String {
@@ -620,7 +674,9 @@ fn render_plain_table(headers: &[&str], rows: &[Vec<String>], color: bool) -> St
     if headers.is_empty() {
         return String::new();
     }
-    let widths = compute_col_widths(headers, rows);
+    let (headers, rows) = sanitize_table_rows(headers, rows);
+    let headers = headers.iter().map(String::as_str).collect::<Vec<_>>();
+    let widths = compute_col_widths(&headers, &rows);
     let mut out = String::new();
 
     for (i, header) in headers.iter().enumerate() {
