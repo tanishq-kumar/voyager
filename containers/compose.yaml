@@ -38,6 +38,32 @@ services:
       retries: 10
       start_period: 20s
 
+  # Neo4j 2026.04 (Cypher 25 by default), for the cypher_25 dialect live tests only.
+  # Opt-in: not started by a plain `up`; start it with `--profile cypher25` or by naming it.
+  neo4j2026:
+    image: docker.io/library/neo4j:${NEO4J_2026_TAG:-2026.04.0-community}
+    container_name: voyager-neo4j-2026
+    profiles: ["cypher25"]
+    ports:
+      - "7691:7687"
+    environment:
+      - NEO4J_AUTH=neo4j/voyagerpass123
+      - NEO4J_server_memory_pagecache_size=128M
+      - NEO4J_server_memory_heap_initial__size=256M
+      - NEO4J_server_memory_heap_max__size=768M
+    volumes:
+      - neo4j_2026_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "cypher-shell -u neo4j -p voyagerpass123 'RETURN 1;' || exit 1",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 30s
+
   # Memgraph In-Memory Graph Database (Bolt Protocol with MAGE)
   memgraph:
     image: docker.io/memgraph/memgraph-mage:${MEMGRAPH_TAG:-3.14.0}
@@ -115,6 +141,7 @@ volumes:
   neo4j_logs_community:
   neo4j_data_enterprise:
   neo4j_logs_enterprise:
+  neo4j_2026_data:
   memgraph_data:
   memgraph_logs:
   age_data:

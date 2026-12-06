@@ -73,7 +73,7 @@ pub struct RawMigrationsSection {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawDefaultsSection {
-    /// Default query dialect (`cypher`, `falkordb`, `age`, `iso_gql`, `sql_pgq`, `duck_pgq`).
+    /// Default query dialect (`cypher`, `cypher_25`, `falkordb`, `age`, `iso_gql`, `sql_pgq`, `duck_pgq`).
     pub dialect: Option<String>,
     /// Global default query limit (`100` by default).
     pub limit: Option<u64>,

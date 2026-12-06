@@ -1,0 +1,43 @@
+{
+  "spec_version": 1,
+  "matches": [
+    {
+      "paths": [
+        [
+          [
+            "node",
+            "n",
+            [
+              "ZzC25501Person"
+            ]
+          ]
+        ]
+      ],
+      "where": [
+        "label",
+        "n",
+        [
+          "ZzC25501Person"
+        ]
+      ]
+    }
+  ],
+  "projections": [
+    [
+      "field",
+      "n",
+      "name",
+      "name"
+    ]
+  ],
+  "order_by": [
+    [
+      [
+        "prop",
+        "n",
+        "name"
+      ],
+      "ASC"
+    ]
+  ]
+}

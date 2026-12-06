@@ -4595,8 +4595,9 @@ fn map_compile_error(error: crate::error::Error) -> SpecError {
 /// Compiles a Query Spec v1 JSON document for a dialect.
 ///
 /// `dialect` accepts the consumer aliases: `cypher`, `opencypher`, `neo4j`,
-/// `memgraph`, `falkordb`, `falkor`, `sql_pgq`, `pgq`, `duckpgq`, `sql`,
-/// `iso_gql`, `gql`, `age`, `apache_age`, and `postgres_age`. The returned
+/// `memgraph`, `cypher_25`, `falkordb`, `falkor`, `sql_pgq`, `pgq`,
+/// `duckpgq`, `sql`, `iso_gql`, `gql`, `age`, `apache_age`, and
+/// `postgres_age`. The returned
 /// [`SpecCompileResult`] carries the compiled statement and any non-fatal
 /// warning the caller should surface.
 ///

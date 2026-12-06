@@ -1,0 +1,21 @@
+{
+  "description": "Two labelled people and one node with another label for the label predicate.",
+  "nodes": [
+    {
+      "id": "a",
+      "labels": ["ZzC25501Person"],
+      "properties": {"name": "Alice"}
+    },
+    {
+      "id": "b",
+      "labels": ["ZzC25501Person"],
+      "properties": {"name": "Bob"}
+    },
+    {
+      "id": "o",
+      "labels": ["ZzC25501Other"],
+      "properties": {"name": "Carol"}
+    }
+  ],
+  "relationships": []
+}

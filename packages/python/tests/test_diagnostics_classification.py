@@ -257,7 +257,7 @@ class TestDriverErrorContextWrapping:
         with pytest.raises(VoyagerError) as exc_info:
             Query().compile("mongodb")
         msg = str(exc_info.value)
-        for name in ("cypher", "falkordb", "age", "iso_gql", "sql_pgq", "duck_pgq"):
+        for name in ("cypher", "cypher_25", "falkordb", "age", "iso_gql", "sql_pgq", "duck_pgq"):
             assert name in msg
 
         spec = {
@@ -846,7 +846,15 @@ class TestDriverErrorContextWrapping:
         assert bulk_exc.value.code == "UNSUPPORTED_DIALECT"
         bulk_msg = str(bulk_exc.value)
         assert "mongodb does not support" not in bulk_msg
-        for canonical in ("cypher", "falkordb", "age", "iso_gql", "sql_pgq", "duck_pgq"):
+        for canonical in (
+            "cypher",
+            "cypher_25",
+            "falkordb",
+            "age",
+            "iso_gql",
+            "sql_pgq",
+            "duck_pgq",
+        ):
             assert canonical in bulk_msg
 
         # R10: memgraph:// fallback reports engine='memgraph' with deterministic bridge failure

@@ -1,0 +1,1 @@
+MATCH (p:ZzC25501Person) RETURN collect_list(p.name) AS names

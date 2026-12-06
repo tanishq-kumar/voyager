@@ -32,6 +32,10 @@
       "statement": "MATCH (p:Person) RETURN p.name",
       "parameters": {}
     },
+    "cypher_25": {
+      "statement": "MATCH DIFFERENT RELATIONSHIPS (p:Person) RETURN p.name",
+      "parameters": {}
+    },
     "age": {
       "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN p.name $$) AS (\"name\" agtype)",
       "parameters": {}

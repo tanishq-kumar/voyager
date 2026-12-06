@@ -274,7 +274,7 @@ impl TryFrom<crate::Dialect> for DdlDialect {
 
     fn try_from(dialect: crate::Dialect) -> Result<Self> {
         match dialect {
-            crate::Dialect::Cypher => Ok(Self::Cypher),
+            crate::Dialect::Cypher | crate::Dialect::Cypher25 => Ok(Self::Cypher),
             crate::Dialect::FalkorDb => Ok(Self::FalkorDb),
             crate::Dialect::Age { .. } => Ok(Self::Age),
             crate::Dialect::SqlPgq => Ok(Self::Sql),

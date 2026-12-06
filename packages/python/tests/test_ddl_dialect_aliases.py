@@ -15,15 +15,17 @@ from voyager_ogm import (
     Node,
     Relationship,
     SchemaManager,
+    Session,
     VectorProperty,
     node,
     relationship,
 )
+from voyager_ogm.bridge import MockBridge
 
 PGQ_ALIASES = ("sql", "sql_pgq", "pgq", "postgres", "postgresql")
 DUCKDB_ALIASES = ("duckdb", "duckpgq", "duck_pgq")
 AGE_ALIASES = ("age", "apache_age", "postgres_age")
-CYPHER_ALIASES = ("cypher", "opencypher", "neo4j")
+CYPHER_ALIASES = ("cypher", "cypher_25", "opencypher", "neo4j")
 
 
 @node(label="ZzBh15User")
@@ -110,6 +112,27 @@ def test_generate_drop_ddl_keeps_cypher_aliases_working() -> None:
     assert any("DROP CONSTRAINT" in statement for statement in reference)
     for alias in CYPHER_ALIASES:
         assert SchemaManager.generate_drop_ddl(ZzBh15User, dialect=alias) == reference, alias
+
+
+def test_create_and_drop_all_accept_a_cypher_25_session() -> None:
+    reference = SchemaManager.generate_ddl(ZzBh15User, dialect="cypher")
+    bridge = MockBridge()
+    session = Session(bridge=bridge, dialect="cypher_25")
+
+    created = SchemaManager.create_all(session, ZzBh15User)
+    assert created == reference
+    assert any("CREATE CONSTRAINT" in statement for statement in created)
+
+    dropped = SchemaManager.drop_all(session, ZzBh15User)
+    assert any("DROP CONSTRAINT" in statement for statement in dropped)
+
+    constraints = SchemaManager.create_constraints(session, ZzBh15User)
+    assert constraints
+    assert all("CREATE CONSTRAINT" in statement for statement in constraints)
+
+    indexes = SchemaManager.create_indexes(session, ZzBh15User)
+    assert indexes
+    assert all("CREATE INDEX" in statement for statement in indexes)
 
 
 def test_index_and_constraint_ddl_accept_duck_pgq_alias() -> None:

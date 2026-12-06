@@ -25,6 +25,7 @@ QUERY_SPEC_SCHEMA_PATH = REPO_ROOT / "spec" / "query_spec.v1.schema.json"
 
 TARGET_DIALECT_MAP: dict[str, str] = {
     "cypher": "cypher",
+    "cypher_25": "cypher_25",
     "age": "age",
     "gql": "iso_gql",
     "sqlpgq": "sql_pgq",
@@ -32,6 +33,7 @@ TARGET_DIALECT_MAP: dict[str, str] = {
 
 TARGET_FILE_MAP: dict[str, str] = {
     "cypher": "expected.cypher",
+    "cypher_25": "expected.cypher_25",
     "age": "expected.age.sql",
     "gql": "expected.gql",
     "sqlpgq": "expected.sqlpgq.sql",
@@ -70,8 +72,11 @@ def discover_compile_cases() -> list[tuple[str, str, Path]]:
     """Discover all (scenario_id, target_name, scenario_dir) cases."""
     cases = []
     for scenario_id, scenario_dir in ALL_SCENARIOS:
-        for target_name in ("cypher", "age", "gql", "sqlpgq"):
-            cases.append((scenario_id, target_name, scenario_dir))
+        scenario = load_json(scenario_dir / "scenario.json")
+        targets = list(scenario.get("targets", {}))
+        for target_name in ("cypher", "age", "gql", "sqlpgq", "cypher_25"):
+            if target_name in targets:
+                cases.append((scenario_id, target_name, scenario_dir))
     return cases
 
 
@@ -179,12 +184,18 @@ def test_scenario_compile(scenario_id: str, target_name: str, scenario_dir: Path
         assert reason, (
             f"Target '{target_name}' is unsupported but missing required reason in {scenario_id}"
         )
+        expected_code = reason.split(":", 1)[0].strip()
         with pytest.raises(VoyagerError) as exc_info:
             compile_query_from_spec(spec_doc, dialect)
-        # Ensure an error code is recorded
-        assert exc_info.value.code, (
-            f"VoyagerError code missing for unsupported target {target_name}"
+        assert exc_info.value.code == expected_code, (
+            f"Expected {expected_code} for unsupported target {target_name} in {scenario_id}, "
+            f"got {exc_info.value.code}: {exc_info.value}"
         )
+        if "cypher_25" in reason:
+            assert "cypher_25" in str(exc_info.value), (
+                f"Unsupported {target_name} error for {scenario_id} must name cypher_25: "
+                f"{exc_info.value}"
+            )
 
     elif status == "known-diff":
         reason = target_info.get("reason", "")

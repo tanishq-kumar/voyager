@@ -1,0 +1,11 @@
+{
+  "description": "One person so the collect_list result has a stable single-element list.",
+  "nodes": [
+    {
+      "id": "p",
+      "labels": ["ZzC25501Person"],
+      "properties": {"name": "Alice"}
+    }
+  ],
+  "relationships": []
+}

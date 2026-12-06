@@ -23,7 +23,14 @@ fn vector_node() -> NodeSchema {
 
 #[test]
 fn parse_str_accepts_every_query_dialect_alias() {
-    for alias in ["cypher", "opencypher", "neo4j", "CYPHER", "  Neo4j  "] {
+    for alias in [
+        "cypher",
+        "cypher_25",
+        "opencypher",
+        "neo4j",
+        "CYPHER",
+        "  Neo4j  ",
+    ] {
         assert_eq!(
             DdlDialect::parse_str(alias),
             Some(DdlDialect::Cypher),
@@ -66,7 +73,7 @@ fn parse_str_accepts_every_query_dialect_alias() {
 
 #[test]
 fn ensure_ddl_supported_routes_aliases_to_the_same_family() {
-    for alias in ["cypher", "opencypher", "neo4j"] {
+    for alias in ["cypher", "cypher_25", "opencypher", "neo4j"] {
         assert_eq!(
             ensure_ddl_supported(alias, DdlOp::CreateIndex).unwrap(),
             DdlDialect::Cypher

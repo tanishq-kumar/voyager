@@ -130,7 +130,7 @@ input is omitted, `compile`, `validate` and `fmt` read piped stdin; a terminal
 stdin with no positional input exits `2` instead of blocking, and empty piped
 stdin also exits `2`.
 
-Dialects are `cypher` (default), `age`, `iso_gql`, `sql_pgq` and `duck_pgq`.
+Dialects are `cypher` (default), `cypher_25`, `falkordb`, `age`, `iso_gql`, `sql_pgq` and `duck_pgq`.
 
 ### `--format text` (default)
 
@@ -299,7 +299,7 @@ voyager 0.4.0
 voyager-ogm 0.4.0
 driver protocol features: bolt, postgres, redis
 TLS: enabled (rustls; bolt+s, rediss, PostgreSQL sslmode)
-supported dialects: cypher, age, iso_gql, sql_pgq, duck_pgq
+supported dialects: cypher, cypher_25, falkordb, age, iso_gql, sql_pgq, duck_pgq
 connection checks: run `voyager doctor --uri <URI>`
 ```
 

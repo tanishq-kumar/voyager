@@ -476,6 +476,18 @@ Voyager is verified against 6 database backends:
 | **FalkorDB**         | openCypher                                              | Redis RESP / Bolt        |
 | **PostgreSQL**       | Relational / Recursive SQL (14–19)<br>SQL:2023 PGQ (PostgreSQL 19 Beta 1-3 and 20 development builds only; PostgreSQL 19 GA shipped without SQL/PGQ) | PostgreSQL Wire Protocol |
 
+Cypher compatibility per engine:
+
+| Engine | Cypher it accepts | Voyager dialect |
+| :--- | :--- | :--- |
+| **Neo4j 2026.04+** | Cypher 25 by default on new 2026.02+ databases (callers on Cypher-5-default databases must prepend `CYPHER 25 `); `cypher_25` output needs 2026.04 or later | `cypher_25` (default `cypher` output also runs) |
+| **Neo4j 5** | Cypher 5 | `cypher` |
+| **Memgraph** | openCypher | `cypher` |
+| **Apache AGE** | openCypher subset | `age` |
+| **FalkorDB** | openCypher | `cypher`, `falkordb` |
+
+The `cypher` dialect keeps emitting the openCypher subset every engine accepts. `cypher_25` emits the Cypher 25 form of constructs that have one: label predicates use `IS LABELED`, linear `LetClause`/`FilterClause` statements emit native `LET var = expr` and `FILTER pred`, path modes emit `ACYCLIC`, `DIFFERENT RELATIONSHIPS` (`trail`), and bounded `REPEATABLE ELEMENTS` (`walk`, keeping the omission warning on unbounded patterns and `simple`), and the GQL function aliases Neo4j 2026.04 accepts (`path_length`, `collect_list`, `duration_between`, `ceiling`, `ln`, `percentile_cont`, `percentile_disc`, `stdev_samp`, `stdev_pop`, `lower`, `upper`, `char_length`, `character_length`, plus `local_datetime`/`local_time`/`zoned_datetime`/`zoned_time` when called with arguments) keep their GQL spelling. Zero-argument calls to `local_datetime()`, `local_time()`, `zoned_datetime()`, and `zoned_time()` are rewritten to `localdatetime()`, `localtime()`, `datetime()`, and `time()` because Neo4j 2026.04 defines only 1- and 2-argument overloads for the GQL names, and `cardinality` is rewritten to `size` (Neo4j added `cardinality()` in 2026.07). Emitted `cypher_25` statements assume a Cypher-25-default database (new Neo4j 2026.02+ databases) and need Neo4j 2026.04 or later (`IS LABELED`); callers running against Cypher-5-default databases (such as Neo4j 2025.06–2026.01 or upgraded 2026.02+ instances) must prepend `CYPHER 25 `. GQL function aliases that openCypher lacks (`ceiling`, `ln`, `local_time`, `local_datetime`, `zoned_time`, `zoned_datetime`, `duration_between`, `collect_list`, `percentile_cont`, `percentile_disc`, `stdev_samp`, `stdev_pop`) are rejected on `cypher` with `UNSUPPORTED_FEATURE` and a hint to compile with `cypher_25`.
+
 > **SQL/PGQ target availability:** DuckPGQ (`duckdb://`, `duck_pgq`) is the only generally available SQL/PGQ target today. PostgreSQL SQL/PGQ (`sql_pgq`) works only on PostgreSQL 19 Beta 1-3 and PostgreSQL 20 development builds (PostgreSQL 19 GA shipped without it). Voyager probes server catalog support (`pg_catalog.pg_propgraph_element`) rather than checking version numbers: `voyager doctor` emits a coded warning (`POSTGRES_PGQ_UNSUPPORTED`) and `Session.execute()` raises `POSTGRES_PGQ_UNAVAILABLE` when you execute a compiled `sql_pgq` query against a PostgreSQL server without SQL/PGQ. Raw SQL strings passed to `Session.execute()` are not capability-checked, because plain text carries no dialect metadata; compile the query with `dialect="sql_pgq"` to get the coded error.
 
 > **FalkorDB graph names:** one FalkorDB server holds several independent named graphs, and Voyager runs every query against one of them. Name it in the URI path (`redis://localhost:6379/social`), with `?graph=social`, or with `graph_name="social"`. Without a name, both the native client and the `falkordb` driver bridge use `voyager_graph`.

@@ -667,7 +667,7 @@ Mutation tuples within `mutations`:
 
 ## 7. Target Dialect Parity
 
-Any valid `spec` compiled with `compile_query_from_spec(spec, dialect="cypher" | "iso_gql" | "sql_pgq" | "apache_age")` produces the exact same parameter-isolated SQL/Cypher statement as the fluent `Query` builder API.
+Any valid `spec` compiled with `compile_query_from_spec(spec, dialect="cypher" | "cypher_25" | "iso_gql" | "sql_pgq" | "apache_age")` produces the exact same parameter-isolated SQL/Cypher statement as the fluent `Query` builder API.
 
 ### Dialect names
 
@@ -676,6 +676,7 @@ The `dialect` argument is matched case-insensitively and accepts these aliases:
 | Emitter | Accepted names |
 | :--- | :--- |
 | openCypher | `cypher`, `opencypher`, `neo4j`, `memgraph`, `falkordb`, `falkor` |
+| Cypher 25 | `cypher_25` |
 | ISO GQL | `iso_gql`, `gql` |
 | SQL:PGQ | `sql_pgq`, `pgq`, `duckpgq`, `sql` |
 | Apache AGE | `age`, `apache_age`, `postgres_age` |

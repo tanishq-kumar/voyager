@@ -3737,7 +3737,7 @@ fn inspect_native_wire(
     let converted = py_dict_to_params(params)?;
     let norm = dialect.trim().to_ascii_lowercase();
     let payload = match norm.as_str() {
-        "neo4j" | "memgraph" | "bolt" | "cypher" => {
+        "neo4j" | "memgraph" | "bolt" | "cypher" | "cypher_25" => {
             let mut values = serde_json::Map::new();
             let mut sorted: Vec<_> = converted.iter().collect();
             sorted.sort_by(|a, b| a.0.cmp(b.0));
