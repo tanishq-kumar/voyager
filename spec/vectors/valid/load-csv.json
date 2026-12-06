@@ -13,11 +13,25 @@
           [
             [
               "node",
-              "row",
+              "p",
               [
                 "Person"
               ]
             ]
+          ]
+        ],
+        "where": [
+          "bin",
+          "eq",
+          [
+            "prop",
+            "p",
+            "name"
+          ],
+          [
+            "prop",
+            "row",
+            "name"
           ]
         ]
       }
@@ -25,7 +39,7 @@
     "projections": [
       [
         "field",
-        "row",
+        "p",
         "name",
         null
       ]
@@ -33,13 +47,13 @@
   },
   "expected": {
     "cypher": {
-      "statement": "LOAD CSV WITH HEADERS FROM $__v0 AS row MATCH (row:Person) RETURN row.name",
+      "statement": "LOAD CSV WITH HEADERS FROM $__v0 AS row MATCH (p:Person) WHERE p.name = row.name RETURN p.name",
       "parameters": {
         "__v0": "https://example.com/nodes.csv"
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ LOAD CSV WITH HEADERS FROM $__v0 AS row MATCH (row:Person) RETURN row.name $$, %s) AS (\"name\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ LOAD CSV WITH HEADERS FROM $__v0 AS row MATCH (p:Person) WHERE p.name = row.name RETURN p.name $$, %s) AS (\"name\" agtype)",
       "parameters": {
         "__v0": "https://example.com/nodes.csv"
       }

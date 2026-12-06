@@ -19,6 +19,7 @@ CORPUS_DIR = REPO_ROOT / "spec" / "corpus"
 
 TARGET_DIALECT_MAP: dict[str, str] = {
     "cypher": "cypher",
+    "cypher_25": "cypher_25",
     "age": "age",
     "gql": "iso_gql",
     "sqlpgq": "sql_pgq",
@@ -26,6 +27,7 @@ TARGET_DIALECT_MAP: dict[str, str] = {
 
 TARGET_FILE_MAP: dict[str, str] = {
     "cypher": "expected.cypher",
+    "cypher_25": "expected.cypher_25",
     "age": "expected.age.sql",
     "gql": "expected.gql",
     "sqlpgq": "expected.sqlpgq.sql",

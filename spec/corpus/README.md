@@ -32,7 +32,7 @@ spec/corpus/
 
 ## `scenario.json` Fields
 
-Every scenario is described by a `scenario.json` file conforming to `scenario.schema.json`:
+Every scenario is described by a `scenario.json` file conforming to `scenario.schema.json`. The `cypher_25` target is optional and only appears in scenarios that exercise a Cypher 25 form:
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -65,6 +65,7 @@ Live engine coverage per target:
 | Target | Compilation dialect | Live engine(s) |
 | --- | --- | --- |
 | `cypher` | `cypher` | Neo4j (reference), Memgraph, FalkorDB |
+| `cypher_25` (optional) | `cypher_25` | Compile check only; no Cypher 25 server is available |
 | `age` | `age` | Apache AGE |
 | `sqlpgq` | `sql_pgq` | PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) |
 | `gql` | `iso_gql` | Compile check only; no GQL engine is available |

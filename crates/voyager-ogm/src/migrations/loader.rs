@@ -34,6 +34,51 @@ fn validate_revision_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+fn display_relative(dir: &Path, path: &Path) -> String {
+    path.strip_prefix(dir).unwrap_or(path).display().to_string()
+}
+
+/// Canonicalizes a migration file and requires it to stay inside `canonical_dir` as a regular file.
+///
+/// The error names only the path relative to the migrations directory, never the file body.
+fn canonical_file_inside(
+    dir: &Path,
+    canonical_dir: &Path,
+    path: &Path,
+    label: &str,
+    context: &str,
+) -> Result<PathBuf> {
+    let rel = display_relative(dir, path);
+    let canonical = fs::canonicalize(path).map_err(|err| {
+        Error::MigrationError(format!(
+            "Cannot read {label} '{rel}'{context}: path cannot be resolved ({err})"
+        ))
+    })?;
+    if !canonical.starts_with(canonical_dir) {
+        return Err(Error::MigrationError(format!(
+            "Refusing to read {label} '{rel}'{context}: path resolves outside the migrations directory"
+        )));
+    }
+    let metadata = fs::metadata(&canonical).map_err(|err| {
+        Error::MigrationError(format!("Cannot read {label} '{rel}'{context}: {err}"))
+    })?;
+    if !metadata.is_file() {
+        return Err(Error::MigrationError(format!(
+            "Refusing to read {label} '{rel}'{context}: not a regular file"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            return Err(Error::MigrationError(format!(
+                "Refusing to read {label} '{rel}'{context}: file has multiple hard links"
+            )));
+        }
+    }
+    Ok(canonical)
+}
+
 fn validate_relative_path(rel: &str) -> Result<()> {
     let p = Path::new(rel);
     if p.is_absolute() {
@@ -169,25 +214,71 @@ fn parse_raw_header(content: &str, path: &Path) -> Result<Option<RawFileHeader>>
     }))
 }
 
-fn parse_dollar_quote_tag(chars: &[char], start: usize) -> Option<usize> {
-    if chars.get(start) != Some(&'$') {
+/// Lexical category of a token returned by [`scan_sql_statements`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlTokenKind {
+    /// Unquoted identifier or keyword.
+    Ident,
+    /// Double-quoted identifier (`"..."` or `U&"..."`).
+    QuotedIdent,
+    /// Single-quoted or dollar-quoted string literal (`'...'`, `E'...'`, `U&'...'`, `$$...$$`, ...).
+    StringLiteral,
+    /// Opening parenthesis `(`.
+    LParen,
+    /// Closing parenthesis `)`.
+    RParen,
+    /// Any other non-whitespace, non-comment token.
+    Other,
+}
+
+/// One lexical token within a scanned statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqlToken<'a> {
+    /// Lexical category of the token.
+    pub kind: SqlTokenKind,
+    /// Slice of the original input text for this token.
+    pub text: &'a str,
+}
+
+#[inline]
+fn is_pg_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
+}
+
+#[inline]
+fn is_pg_ident_cont(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
+}
+
+#[inline]
+fn is_dollar_tag_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
+}
+
+#[inline]
+fn is_dollar_tag_cont(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+}
+
+fn parse_dollar_quote_tag_bytes(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') {
         return None;
     }
-    let len = chars.len();
-    if start + 1 < len && chars[start + 1] == '$' {
+    let len = bytes.len();
+    if start + 1 < len && bytes[start + 1] == b'$' {
         return Some(start + 2);
     }
-    let first = *chars.get(start + 1)?;
-    if !(first.is_ascii_alphabetic() || first == '_') {
+    let first = *bytes.get(start + 1)?;
+    if !is_dollar_tag_start(first) {
         return None;
     }
     let mut i = start + 2;
     while i < len {
-        let ch = chars[i];
-        if ch == '$' {
+        let byte = bytes[i];
+        if byte == b'$' {
             return Some(i + 1);
         }
-        if !(ch.is_ascii_alphanumeric() || ch == '_') {
+        if !is_dollar_tag_cont(byte) {
             return None;
         }
         i += 1;
@@ -195,27 +286,310 @@ fn parse_dollar_quote_tag(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
+fn scan_quoted_literal(
+    bytes: &[u8],
+    content_start: usize,
+    quote: u8,
+    allow_backslash: bool,
+) -> usize {
+    let mut i = content_start;
+    let len = bytes.len();
+    while i < len {
+        let byte = bytes[i];
+        if allow_backslash && byte == b'\\' {
+            if i + 1 < len {
+                // Skip the backslash and the full UTF-8 character it escapes.
+                i += 2;
+                while i < len && (bytes[i] & 0xC0) == 0x80 {
+                    i += 1;
+                }
+                continue;
+            }
+            return len;
+        }
+        if byte == quote {
+            if (quote == b'\'' || quote == b'"' || quote == b'`')
+                && bytes.get(i + 1) == Some(&quote)
+            {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    len
+}
+
+#[inline]
+fn is_pg_whitespace(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || byte == 0x0B
+}
+
+fn scan_statements_core<'a>(
+    text: &'a str,
+    cypher_escapes: bool,
+    collect_text: bool,
+) -> (Vec<String>, Vec<Vec<SqlToken<'a>>>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let mut stmts_text = Vec::new();
+    let mut current_text = String::new();
+    let mut stmts_tokens: Vec<Vec<SqlToken<'a>>> = Vec::new();
+    let mut current_tokens: Vec<SqlToken<'a>> = Vec::new();
+
+    while i < len {
+        let byte = bytes[i];
+
+        if is_pg_whitespace(byte) {
+            if collect_text && !current_text.is_empty() {
+                current_text.push(byte as char);
+            }
+            i += 1;
+            continue;
+        }
+
+        // Line comments: `-- ...` (and `// ...` in Cypher-family dialects).
+        // PostgreSQL `scan.l` terminates `--` comments at either `\n` or `\r`.
+        if (byte == b'-' && bytes.get(i + 1) == Some(&b'-'))
+            || (cypher_escapes && byte == b'/' && bytes.get(i + 1) == Some(&b'/'))
+        {
+            i += 2;
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            if collect_text
+                && !current_text.ends_with(char::is_whitespace)
+                && !current_text.is_empty()
+            {
+                current_text.push(' ');
+            }
+            continue;
+        }
+
+        // Nested block comments: `/* ... */`
+        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if collect_text
+                && !current_text.ends_with(char::is_whitespace)
+                && !current_text.is_empty()
+            {
+                current_text.push(' ');
+            }
+            continue;
+        }
+
+        // Statement delimiter
+        if byte == b';' {
+            if collect_text {
+                let trimmed = current_text.trim();
+                if !trimmed.is_empty() {
+                    stmts_text.push(trimmed.to_string());
+                }
+                current_text.clear();
+            } else if !current_tokens.is_empty() {
+                stmts_tokens.push(std::mem::take(&mut current_tokens));
+            }
+            i += 1;
+            continue;
+        }
+
+        // Prefixed string/identifier literals and unquoted identifiers (`$` continues identifiers).
+        if is_pg_ident_start(byte) {
+            if !cypher_escapes {
+                // `E'...'` / `e'...'`: escape string literal (honours backslash escapes).
+                if matches!(byte, b'E' | b'e') && bytes.get(i + 1) == Some(&b'\'') {
+                    let end = scan_quoted_literal(bytes, i + 2, b'\'', true);
+                    if collect_text {
+                        current_text.push_str(&text[i..end]);
+                    } else {
+                        current_tokens.push(SqlToken {
+                            kind: SqlTokenKind::StringLiteral,
+                            text: &text[i..end],
+                        });
+                    }
+                    i = end;
+                    continue;
+                }
+                // `U&'...'` / `u&'...'` and `U&"..."` / `u&"..."`: Unicode escape literals/idents.
+                if matches!(byte, b'U' | b'u')
+                    && bytes.get(i + 1) == Some(&b'&')
+                    && matches!(bytes.get(i + 2), Some(&b'\'' | &b'"'))
+                {
+                    let quote = bytes[i + 2];
+                    let end = scan_quoted_literal(bytes, i + 3, quote, false);
+                    let kind = if quote == b'\'' {
+                        SqlTokenKind::StringLiteral
+                    } else {
+                        SqlTokenKind::QuotedIdent
+                    };
+                    if collect_text {
+                        current_text.push_str(&text[i..end]);
+                    } else {
+                        current_tokens.push(SqlToken {
+                            kind,
+                            text: &text[i..end],
+                        });
+                    }
+                    i = end;
+                    continue;
+                }
+                // `B'...'`, `X'...'`, `N'...'`
+                if matches!(byte, b'B' | b'b' | b'X' | b'x' | b'N' | b'n')
+                    && bytes.get(i + 1) == Some(&b'\'')
+                {
+                    let end = scan_quoted_literal(bytes, i + 2, b'\'', false);
+                    if collect_text {
+                        current_text.push_str(&text[i..end]);
+                    } else {
+                        current_tokens.push(SqlToken {
+                            kind: SqlTokenKind::StringLiteral,
+                            text: &text[i..end],
+                        });
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+
+            let start = i;
+            i += 1;
+            while i < len && is_pg_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            if collect_text {
+                current_text.push_str(&text[start..i]);
+            } else {
+                current_tokens.push(SqlToken {
+                    kind: SqlTokenKind::Ident,
+                    text: &text[start..i],
+                });
+            }
+            continue;
+        }
+
+        // Dollar-quoted strings (`$$...$$` or `$tag$...$tag$`), only when `$` is not
+        // part of a preceding identifier (already consumed above).
+        if byte == b'$'
+            && let Some(tag_end) = parse_dollar_quote_tag_bytes(bytes, i)
+        {
+            let tag = &bytes[i..tag_end];
+            let tag_len = tag.len();
+            let mut scan = tag_end;
+            let mut end = len;
+            while scan + tag_len <= len {
+                if &bytes[scan..scan + tag_len] == tag {
+                    end = scan + tag_len;
+                    break;
+                }
+                scan += 1;
+            }
+            if collect_text {
+                current_text.push_str(&text[i..end]);
+            } else {
+                current_tokens.push(SqlToken {
+                    kind: SqlTokenKind::StringLiteral,
+                    text: &text[i..end],
+                });
+            }
+            i = end;
+            continue;
+        }
+
+        // Standard single-quoted string, double-quoted identifier, or Cypher backtick identifier.
+        if byte == b'\'' || byte == b'"' || (cypher_escapes && byte == b'`') {
+            let allow_backslash = cypher_escapes && (byte == b'\'' || byte == b'"');
+            let end = scan_quoted_literal(bytes, i + 1, byte, allow_backslash);
+            let kind = if byte == b'\'' {
+                SqlTokenKind::StringLiteral
+            } else {
+                SqlTokenKind::QuotedIdent
+            };
+            if collect_text {
+                current_text.push_str(&text[i..end]);
+            } else {
+                current_tokens.push(SqlToken {
+                    kind,
+                    text: &text[i..end],
+                });
+            }
+            i = end;
+            continue;
+        }
+
+        if byte == b'(' || byte == b')' {
+            let kind = if byte == b'(' {
+                SqlTokenKind::LParen
+            } else {
+                SqlTokenKind::RParen
+            };
+            if collect_text {
+                current_text.push(byte as char);
+            } else {
+                current_tokens.push(SqlToken {
+                    kind,
+                    text: &text[i..i + 1],
+                });
+            }
+            i += 1;
+            continue;
+        }
+
+        // Numbers and remaining punctuation/operators (only ASCII reaches here because
+        // bytes >= 0x80 are handled by `is_pg_ident_start`).
+        let start = i;
+        if byte.is_ascii_digit() {
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+        if collect_text {
+            current_text.push_str(&text[start..i]);
+        } else {
+            current_tokens.push(SqlToken {
+                kind: SqlTokenKind::Other,
+                text: &text[start..i],
+            });
+        }
+    }
+
+    if collect_text {
+        let tail = current_text.trim();
+        if !tail.is_empty() {
+            stmts_text.push(tail.to_string());
+        }
+    } else if !current_tokens.is_empty() {
+        stmts_tokens.push(current_tokens);
+    }
+
+    (stmts_text, stmts_tokens)
+}
+
+/// Scans SQL text into per-statement token vectors using PostgreSQL lexical rules.
+pub fn scan_sql_statements(text: &str) -> Vec<Vec<SqlToken<'_>>> {
+    scan_statements_core(text, false, false).1
+}
+
 fn is_cypher_family_dialect(dialect: Option<&str>) -> bool {
     dialect
         .and_then(|raw| EngineTarget::parse(raw, None).ok())
         .is_some_and(EngineTarget::is_cypher_family)
-}
-
-fn is_escape_string_prefix(chars: &[char], quote_idx: usize) -> bool {
-    if quote_idx == 0 || chars[quote_idx] != '\'' {
-        return false;
-    }
-    let prev = chars[quote_idx - 1];
-    if prev != 'E' && prev != 'e' {
-        return false;
-    }
-    if quote_idx >= 2 {
-        let before = chars[quote_idx - 2];
-        if before.is_ascii_alphanumeric() || before == '_' {
-            return false;
-        }
-    }
-    true
 }
 
 /// Splits raw SQL or Cypher text on `;` outside quotes, dollar-quoted strings, line comments, and block comments.
@@ -228,124 +602,8 @@ pub fn split_raw_statements(text: &str) -> Vec<String> {
 
 /// Dialect-aware version of [`split_raw_statements`].
 pub fn split_raw_statements_for_dialect(text: &str, dialect: Option<&str>) -> Vec<String> {
-    let mut stmts = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
-    let mut quote: Option<(char, bool)> = None;
     let cypher_escapes = is_cypher_family_dialect(dialect);
-
-    while i < len {
-        let ch = chars[i];
-        if let Some((q, allow_backslash)) = quote {
-            current.push(ch);
-            if allow_backslash && ch == '\\' && i + 1 < len {
-                current.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            if ch == q {
-                if (q == '\'' || q == '"') && i + 1 < len && chars[i + 1] == q {
-                    current.push(q);
-                    i += 2;
-                    continue;
-                }
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-
-        // Line comments: // ... or -- ...
-        if (ch == '/' && i + 1 < len && chars[i + 1] == '/')
-            || (ch == '-' && i + 1 < len && chars[i + 1] == '-')
-        {
-            while i < len && chars[i] != '\n' {
-                i += 1;
-            }
-            if !current.ends_with(char::is_whitespace) && !current.is_empty() {
-                current.push(' ');
-            }
-            continue;
-        }
-
-        // Block comments: /* ... */ (supports nesting)
-        if ch == '/' && i + 1 < len && chars[i + 1] == '*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < len && depth > 0 {
-                if chars[i] == '/' && i + 1 < len && chars[i + 1] == '*' {
-                    depth += 1;
-                    i += 2;
-                } else if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if !current.ends_with(char::is_whitespace) && !current.is_empty() {
-                current.push(' ');
-            }
-            continue;
-        }
-
-        // PostgreSQL dollar-quoted strings: $$...$$ or $tag$...$tag$
-        if ch == '$'
-            && let Some(tag_end) = parse_dollar_quote_tag(&chars, i)
-        {
-            let tag: Vec<char> = chars[i..tag_end].to_vec();
-            let tag_len = tag.len();
-            for &tc in &tag {
-                current.push(tc);
-            }
-            i = tag_end;
-            while i < len {
-                if i + tag_len <= len && chars[i..i + tag_len] == tag[..] {
-                    for &tc in &tag {
-                        current.push(tc);
-                    }
-                    i += tag_len;
-                    break;
-                }
-                current.push(chars[i]);
-                i += 1;
-            }
-            continue;
-        }
-
-        if ch == '\'' || ch == '"' || ch == '`' {
-            let allow_backslash = match ch {
-                '`' => false,
-                '"' => cypher_escapes,
-                '\'' => cypher_escapes || is_escape_string_prefix(&chars, i),
-                _ => false,
-            };
-            quote = Some((ch, allow_backslash));
-            current.push(ch);
-            i += 1;
-            continue;
-        }
-
-        if ch == ';' {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                stmts.push(trimmed.to_string());
-            }
-            current.clear();
-            i += 1;
-            continue;
-        }
-
-        current.push(ch);
-        i += 1;
-    }
-    let tail = current.trim();
-    if !tail.is_empty() {
-        stmts.push(tail.to_string());
-    }
-    stmts
+    scan_statements_core(text, cypher_escapes, true).0
 }
 
 /// Loads and validates a linear revision chain from `dir`.
@@ -363,13 +621,16 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
         )));
     }
 
+    let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut json_paths = Vec::new();
     let mut raw_paths = Vec::new();
 
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
+        // Real directories are not migration files; symlinks (including links to
+        // directories) are still checked below so a link cannot hide an escape.
+        if fs::symlink_metadata(&path)?.is_dir() {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -388,7 +649,9 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
     let mut claimed_raw_files: HashSet<PathBuf> = HashSet::new();
 
     for path in json_paths {
-        let content = fs::read_to_string(&path)?;
+        let canonical =
+            canonical_file_inside(dir, &canonical_dir, &path, "migration revision file", "")?;
+        let content = fs::read_to_string(&canonical)?;
         let rev: MigrationRevision = serde_json::from_str(&content).map_err(|err| {
             Error::MigrationError(format!(
                 "Invalid migration JSON in '{}': {err}",
@@ -411,16 +674,21 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
         for rel in rel_raw_paths {
             validate_relative_path(&rel)?;
             let target = dir.join(&rel);
-            let body = fs::read_to_string(&target).map_err(|err| {
+            let context = format!(" referenced by '{}'", rev.id);
+            let canonical = canonical_file_inside(
+                dir,
+                &canonical_dir,
+                &target,
+                "raw migration file",
+                &context,
+            )?;
+            let body = fs::read_to_string(&canonical).map_err(|err| {
                 Error::MigrationError(format!(
-                    "Cannot read raw migration file '{}' referenced by '{}': {err}",
-                    target.display(),
+                    "Cannot read raw migration file '{rel}' referenced by '{}': {err}",
                     rev.id
                 ))
             })?;
-            if let Ok(canon) = fs::canonicalize(&target) {
-                claimed_raw_files.insert(canon);
-            }
+            claimed_raw_files.insert(canonical);
             raw_files.insert(rel, body);
         }
 
@@ -442,12 +710,12 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
     }
     let mut standalone_by_id: BTreeMap<String, Vec<PendingRaw>> = BTreeMap::new();
     for path in raw_paths {
-        if let Ok(canon) = fs::canonicalize(&path)
-            && claimed_raw_files.contains(&canon)
-        {
+        let canonical =
+            canonical_file_inside(dir, &canonical_dir, &path, "migration revision file", "")?;
+        if claimed_raw_files.contains(&canonical) {
             continue;
         }
-        let content = fs::read_to_string(&path)?;
+        let content = fs::read_to_string(&canonical)?;
         let Some(header) = parse_raw_header(&content, &path)? else {
             continue;
         };
@@ -644,23 +912,108 @@ pub fn resolve_sum_path(dir: &Path, sum_file: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Validates a checksum manifest path against symlink, file-type, hardlink, and containment rules.
+fn validate_sum_target(
+    sum_path: &Path,
+    action: &str,
+    enclosing_dir: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let meta = match fs::symlink_metadata(sum_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(Error::IoError(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(Error::MigrationError(format!(
+            "Refusing to {action} checksum manifest '{}': target is a symbolic link",
+            sum_path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(Error::MigrationError(format!(
+            "Refusing to {action} checksum manifest '{}': target is not a regular file",
+            sum_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(Error::MigrationError(format!(
+                "Refusing to {action} checksum manifest '{}': file has multiple hard links",
+                sum_path.display()
+            )));
+        }
+    }
+    let canonical = fs::canonicalize(sum_path).map_err(|err| {
+        Error::MigrationError(format!(
+            "Cannot {action} checksum manifest '{}': path cannot be resolved ({err})",
+            sum_path.display()
+        ))
+    })?;
+    let canonical_meta = fs::metadata(&canonical)?;
+    if !canonical_meta.is_file() {
+        return Err(Error::MigrationError(format!(
+            "Refusing to {action} checksum manifest '{}': target is not a regular file",
+            sum_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if canonical_meta.nlink() > 1 {
+            return Err(Error::MigrationError(format!(
+                "Refusing to {action} checksum manifest '{}': file has multiple hard links",
+                sum_path.display()
+            )));
+        }
+    }
+    if let Some(dir) = enclosing_dir {
+        let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !canonical.starts_with(&canonical_dir) {
+            return Err(Error::MigrationError(format!(
+                "Refusing to {action} checksum manifest '{}': path resolves outside the migrations directory",
+                sum_path.display()
+            )));
+        }
+    } else if let Some(parent) = sum_path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(canonical_parent) = fs::canonicalize(parent)
+        && !canonical.starts_with(&canonical_parent)
+    {
+        return Err(Error::MigrationError(format!(
+            "Refusing to {action} checksum manifest '{}': path resolves outside its parent directory",
+            sum_path.display()
+        )));
+    }
+    Ok(Some(canonical))
+}
+
 /// Loads `voyager.sum` from `dir` if it exists (`None` when absent).
 pub fn load_voyager_sum(dir: &Path) -> Result<Option<ChecksumManifest>> {
-    load_voyager_sum_at(&dir.join(VOYAGER_SUM_FILENAME))
+    let sum_path = dir.join(VOYAGER_SUM_FILENAME);
+    let Some(canonical) = validate_sum_target(&sum_path, "read", Some(dir))? else {
+        return Ok(None);
+    };
+    let text = fs::read_to_string(canonical)?;
+    Ok(Some(ChecksumManifest::parse(&text)?))
 }
 
 /// Loads a checksum manifest from an explicit `sum_path` if it exists (`None` when absent).
 pub fn load_voyager_sum_at(sum_path: &Path) -> Result<Option<ChecksumManifest>> {
-    if !sum_path.exists() {
+    let Some(canonical) = validate_sum_target(sum_path, "read", None)? else {
         return Ok(None);
-    }
-    let text = fs::read_to_string(sum_path)?;
+    };
+    let text = fs::read_to_string(canonical)?;
     Ok(Some(ChecksumManifest::parse(&text)?))
 }
 
 /// Verifies `voyager.sum` against `chain` if `voyager.sum` is present.
 pub fn verify_voyager_sum_if_present(dir: &Path, chain: &MigrationChain) -> Result<bool> {
-    verify_voyager_sum_at_if_present(&dir.join(VOYAGER_SUM_FILENAME), chain)
+    let Some(manifest) = load_voyager_sum(dir)? else {
+        return Ok(false);
+    };
+    manifest.verify(&chain.checksum_map(), true)?;
+    Ok(true)
 }
 
 /// Verifies an explicit checksum manifest against `chain` if present.
@@ -678,14 +1031,39 @@ pub fn write_voyager_sum(dir: &Path, chain: &MigrationChain) -> Result<PathBuf> 
 }
 
 /// Writes a checksum manifest for `chain` to `sum_path`.
+///
+/// The write is atomic (sibling temporary file plus rename) and refuses a target that is a
+/// symbolic link, not a regular file, or has multiple hard links on Unix.
 pub fn write_voyager_sum_at(sum_path: &Path, chain: &MigrationChain) -> Result<PathBuf> {
     let manifest = ChecksumManifest {
         entries: chain.checksum_map(),
     };
-    if let Some(parent) = sum_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+    let _ = validate_sum_target(sum_path, "write", None)?;
+    let parent = sum_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp = parent.join(format!(".voyager.sum.tmp.{}.{nanos}", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(manifest.render().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, sum_path)
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(Error::IoError(err));
     }
-    fs::write(sum_path, manifest.render())?;
     Ok(sum_path.to_path_buf())
 }
 
@@ -706,7 +1084,12 @@ pub fn lint_migrations_with_sum(
     let mut has_error = false;
 
     let sum_path = resolve_sum_path(dir, sum_file);
-    let checksum_manifest_present = match load_voyager_sum_at(&sum_path)? {
+    let loaded_sum = if sum_file.is_none() {
+        load_voyager_sum(dir)?
+    } else {
+        load_voyager_sum_at(&sum_path)?
+    };
+    let checksum_manifest_present = match loaded_sum {
         Some(manifest) => {
             if let Err(err) = manifest.verify(&chain.checksum_map(), true) {
                 has_error = true;

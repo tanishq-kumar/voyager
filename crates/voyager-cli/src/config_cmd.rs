@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use voyager_drivers::redact::redact_uri;
 use voyager_ogm::config::{
     ConfigLoadOptions, InitProjectOptions, ResolvedVoyagerConfig, init_project,
-    list_trusted_commands, load_project_config, revoke_schema_command, trust_schema_command,
+    list_trusted_commands, load_project_config, revoke_schema_command,
+    schema_command_trust_mismatch, trust_project_with_bindings,
 };
 
 use crate::output::OutputWriter;
@@ -32,7 +33,7 @@ pub(crate) struct InitArgs {
     #[arg(long)]
     pub(crate) name: Option<String>,
 
-    /// Default query dialect (`cypher`, `falkordb`, `age`, `iso_gql`, `sql_pgq`, `duck_pgq`)
+    /// Default query dialect (`cypher`, `cypher_25`, `falkordb`, `age`, `iso_gql`, `sql_pgq`, `duck_pgq`)
     #[arg(long, default_value = "cypher")]
     pub(crate) dialect: String,
 
@@ -84,11 +85,11 @@ pub(crate) struct TrustArgs {
     #[arg(long, value_name = "DIR")]
     pub(crate) dir: Option<PathBuf>,
 
-    /// Remove trust for this project's `schema_command`
+    /// Remove trust for this project's `schema_command` and committed `password_env` variables
     #[arg(long, conflicts_with = "list")]
     pub(crate) revoke: bool,
 
-    /// List all trusted `schema_command` entries
+    /// List all trusted project entries
     #[arg(long)]
     pub(crate) list: bool,
 
@@ -169,13 +170,40 @@ pub(crate) fn run_config(
             dir,
             format,
         } => {
-            let resolved = load_project_config(&ConfigLoadOptions {
+            let mut resolved = load_project_config(&ConfigLoadOptions {
                 start_dir: dir,
                 env_file,
                 profile,
+                allow_outside_committed_paths: true,
                 ..ConfigLoadOptions::default()
             })
             .map_err(|err| map_config_err("config show", err))?;
+
+            let mut stale_reason: Option<String> = None;
+            if resolved.project.schema_command_trusted
+                && let (Some(root), Some(cmd)) = (
+                    resolved.project_root.as_deref(),
+                    resolved.project.schema_command.as_deref(),
+                )
+            {
+                match schema_command_trust_mismatch(root, cmd, None) {
+                    Ok(None) => {}
+                    Ok(Some(changed)) => {
+                        resolved.project.schema_command_trusted = false;
+                        resolved.warnings.push(format!(
+                            "Trust record for [project] schema_command is stale ({changed}); run `voyager trust`"
+                        ));
+                        stale_reason = Some(changed);
+                    }
+                    Err(err) => {
+                        resolved.project.schema_command_trusted = false;
+                        resolved.warnings.push(format!(
+                            "Trust record for [project] schema_command could not be verified ({err}); run `voyager trust`"
+                        ));
+                        stale_reason = Some("unverified".to_string());
+                    }
+                }
+            }
 
             let fmt = format.unwrap_or(out.settings().format);
             for warning in &resolved.warnings {
@@ -191,11 +219,33 @@ pub(crate) fn run_config(
                     // list and let `out.json` add the converted warnings.
                     if let Some(document) = payload.as_object_mut() {
                         document.remove("warnings");
+                        if let Some(proj) =
+                            document.get_mut("project").and_then(|v| v.as_object_mut())
+                            && redacted.project.schema_command.is_some()
+                        {
+                            let status = if stale_reason.is_some() {
+                                "stale"
+                            } else if redacted.project.schema_command_trusted {
+                                "trusted"
+                            } else {
+                                "untrusted"
+                            };
+                            proj.insert(
+                                "schema_command_trust_status".to_string(),
+                                Value::String(status.to_string()),
+                            );
+                            if let Some(reason) = &stale_reason {
+                                proj.insert(
+                                    "schema_command_stale_inputs".to_string(),
+                                    Value::String(reason.clone()),
+                                );
+                            }
+                        }
                     }
                     out.json(&payload);
                 }
                 OutputFormat::Text => {
-                    out.stdout_str(&render_config_text(&redacted));
+                    out.stdout_str(&render_config_text(&redacted, stale_reason.as_deref()));
                 }
             }
             Ok(())
@@ -218,6 +268,7 @@ pub(crate) fn run_trust(
                     "project_root": e.project_root,
                     "command": voyager_ogm::config::redact_command(&e.command),
                     "sha256": e.sha256,
+                    "password_env": e.allowed_env,
                 })
             })
             .collect();
@@ -227,7 +278,7 @@ pub(crate) fn run_trust(
             }
             OutputFormat::Text => {
                 if entries.is_empty() {
-                    out.stdout_line("No trusted schema commands.");
+                    out.stdout_line("No trusted projects.");
                 } else {
                     let rows: Vec<Vec<String>> = entries
                         .iter()
@@ -255,6 +306,8 @@ pub(crate) fn run_trust(
     let resolved = load_project_config(&ConfigLoadOptions {
         start_dir: args.dir.clone(),
         env_file,
+        allow_untrusted_committed_env: true,
+        allow_outside_committed_paths: true,
         ..ConfigLoadOptions::default()
     })
     .map_err(|err| map_config_err("trust", err))?;
@@ -277,10 +330,7 @@ pub(crate) fn run_trust(
             }
             OutputFormat::Text => {
                 if removed {
-                    out.stdout_line(&format!(
-                        "Revoked schema_command trust for {}",
-                        root.display()
-                    ));
+                    out.stdout_line(&format!("Revoked trust for {}", root.display()));
                 } else {
                     out.stdout_line(&format!("No trust entry found for {}", root.display()));
                 }
@@ -289,40 +339,65 @@ pub(crate) fn run_trust(
         return Ok(());
     }
 
-    let Some(command) = resolved.project.schema_command else {
+    let command = resolved.project.schema_command.clone();
+    if command.is_none() && resolved.committed_password_env.is_empty() {
         return Err(map_config_err(
             "trust",
             voyager_ogm::Error::ConfigError(
-                "No [project] schema_command is configured in this project".to_string(),
+                "No [project] schema_command or committed password_env is configured in this project"
+                    .to_string(),
             ),
         ));
-    };
+    }
 
-    let store_path =
-        trust_schema_command(&root, &command, None).map_err(|err| map_config_err("trust", err))?;
-    let redacted_cmd = voyager_ogm::config::redact_command(&command);
+    let store_path = trust_project_with_bindings(
+        &root,
+        command.as_deref(),
+        &resolved.committed_env_bindings,
+        None,
+    )
+    .map_err(|err| map_config_err("trust", err))?;
+    let redacted_cmd = command
+        .as_deref()
+        .map(voyager_ogm::config::redact_command)
+        .unwrap_or_default();
     match fmt {
         OutputFormat::Json => {
             out.json(&json!({
                 "project_root": root,
                 "command": redacted_cmd,
+                "password_env": resolved.committed_password_env,
                 "trusted": true,
                 "trust_store": store_path,
             }));
         }
         OutputFormat::Text => {
-            out.stdout_line(&format!(
-                "Trusted schema_command '{}' for {} (stored in {})",
-                redacted_cmd,
-                root.display(),
-                store_path.display()
-            ));
+            if command.is_some() {
+                out.stdout_line(&format!(
+                    "Trusted schema_command '{}' for {} (stored in {})",
+                    redacted_cmd,
+                    root.display(),
+                    store_path.display()
+                ));
+            } else {
+                out.stdout_line(&format!(
+                    "Trusted committed credentials for {} (stored in {})",
+                    root.display(),
+                    store_path.display()
+                ));
+            }
+            if !resolved.committed_password_env.is_empty() {
+                out.stdout_line(&format!(
+                    "Allowed committed password_env: {}",
+                    resolved.committed_password_env.join(", ")
+                ));
+            }
         }
     }
     Ok(())
 }
 
-fn render_config_text(cfg: &ResolvedVoyagerConfig) -> String {
+fn render_config_text(cfg: &ResolvedVoyagerConfig, stale_reason: Option<&str>) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -377,11 +452,18 @@ fn render_config_text(cfg: &ResolvedVoyagerConfig) -> String {
         let _ = writeln!(out, "  default_profile = {dp:?}");
     }
     if let Some(cmd) = &cfg.project.schema_command {
-        let _ = writeln!(
-            out,
-            "  schema_command = {cmd:?} (trusted = {})",
-            cfg.project.schema_command_trusted
-        );
+        if let Some(reason) = stale_reason {
+            let _ = writeln!(
+                out,
+                "  schema_command = {cmd:?} (trusted = false, stale: {reason})"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  schema_command = {cmd:?} (trusted = {})",
+                cfg.project.schema_command_trusted
+            );
+        }
     }
 
     let _ = writeln!(out, "\n[migrations]");

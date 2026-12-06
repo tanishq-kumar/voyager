@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -71,8 +72,8 @@ def test_load_project_config_precedence_and_redaction(
 
     repo = tmp_path / "repo"
     nested = repo / "app" / "sub"
-    (repo / ".git").mkdir(parents=True)
     nested.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
 
     (user_cfg_dir / "config.toml").write_text(
         '[defaults]\nlimit = 300\ndialect = "age"\n\n[profiles.dev]\nusername = "user_name"\n',
@@ -163,13 +164,13 @@ def test_migrator_from_project_and_session_from_profile_opt_in_only(
     _write_sample_chain(mig_dir)
 
     env_file = tmp_path / "secrets.env"
-    env_file.write_text("TEST_DB_PASS=env_file_secret\n", encoding="utf-8")
+    env_file.write_text("VOYAGER_TEST_DB_PASSWORD=env_file_secret\n", encoding="utf-8")
 
     (tmp_path / "voyager.toml").write_text(
         '[project]\ndefault_profile = "local"\n\n'
         '[migrations]\ndirectory = "custom_migrations"\nsum_file = "custom.sum"\n\n'
         '[defaults]\ndialect = "age"\noptimize = false\nlimit = 12\n\n'
-        '[profiles.local]\nuri = "mock://localhost"\nusername = "tester"\npassword_env = "TEST_DB_PASS"\n'
+        '[profiles.local]\nuri = "mock://localhost"\nusername = "tester"\npassword_env = "VOYAGER_TEST_DB_PASSWORD"\n'
         'dialect = "falkordb"\ngraph_name = "zz_cfg492_graph"\ndatabase = "custom_db"\n'
         "protected = true\nallow_destructive = false\n",
         encoding="utf-8",
@@ -221,14 +222,14 @@ def test_from_project_with_source_skips_missing_credentials_and_session_enforces
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    monkeypatch.delenv("UNSET_SECRET_VAR", raising=False)
+    monkeypatch.delenv("VOYAGER_UNSET_PASSWORD", raising=False)
 
     mig_dir = tmp_path / "migrations"
     mig_dir.mkdir()
     _write_sample_chain(mig_dir)
 
     (tmp_path / "voyager.toml").write_text(
-        '[profiles.ro]\nuri = "mock://localhost"\nusername = "u"\npassword_env = "UNSET_SECRET_VAR"\nread_only = true\n',
+        '[profiles.ro]\nuri = "mock://localhost"\nusername = "u"\npassword_env = "VOYAGER_UNSET_PASSWORD"\nread_only = true\n',
         encoding="utf-8",
     )
 
@@ -242,7 +243,7 @@ def test_from_project_with_source_skips_missing_credentials_and_session_enforces
 
     # The profile `read_only` flag is enforced by the session (no warning-only fallback).
     env_file = tmp_path / "ok.env"
-    env_file.write_text("UNSET_SECRET_VAR=secret\n", encoding="utf-8")
+    env_file.write_text("VOYAGER_UNSET_PASSWORD=secret\n", encoding="utf-8")
     sess = Session.from_profile("ro", path=tmp_path, env_file=env_file)
     try:
         assert sess.read_only is True

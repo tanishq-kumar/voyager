@@ -30,6 +30,10 @@ DIALECTS = {
     "duck_pgq": "duckpgq",
 }
 
+# Cypher 25 output equals openCypher except for constructs with a dedicated
+# Cypher 25 spelling; a vector records ``expected.cypher_25`` in that case.
+CYPHER_25 = "cypher_25"
+
 
 def load_json(path: Path) -> dict[str, Any]:
     """Load one schema or vector JSON document."""
@@ -58,7 +62,8 @@ def test_valid_vector(path: Path) -> None:
     document = load_json(path)
     Draft202012Validator(SCHEMA).validate(document["spec"])
 
-    assert set(document["expected"]) == set(DIALECTS), path.name
+    expected_dialects = set(document["expected"])
+    assert set(DIALECTS) <= expected_dialects <= set(DIALECTS) | {CYPHER_25}, path.name
     for key, dialect in DIALECTS.items():
         expected = document["expected"][key]
         if "error" in expected:
@@ -70,6 +75,18 @@ def test_valid_vector(path: Path) -> None:
         compiled = compile_query_from_spec(document["spec"], dialect)
         assert compiled["statement"] == expected["statement"], (path.name, key)
         assert compiled["parameters"] == expected["parameters"], (path.name, key)
+
+    # The Cypher 25 consumer accepts every valid vector. Unless the vector
+    # records a Cypher-25-specific form, its output matches openCypher.
+    expected_25 = document["expected"].get(CYPHER_25, document["expected"]["cypher"])
+    if "error" in expected_25:
+        with pytest.raises(VoyagerError) as exc_info:
+            compile_query_from_spec(document["spec"], CYPHER_25)
+        assert exc_info.value.code == expected_25["error"], (path.name, CYPHER_25)
+    else:
+        compiled_25 = compile_query_from_spec(document["spec"], CYPHER_25)
+        assert compiled_25["statement"] == expected_25["statement"], (path.name, CYPHER_25)
+        assert compiled_25["parameters"] == expected_25["parameters"], (path.name, CYPHER_25)
 
 
 @pytest.mark.parametrize("path", INVALID_VECTORS, ids=lambda path: path.stem)

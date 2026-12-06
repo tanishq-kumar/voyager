@@ -39,6 +39,10 @@
       "statement": "MATCH (i:Node) WHERE i:A:B RETURN i.name",
       "parameters": {}
     },
+    "cypher_25": {
+      "statement": "MATCH (i:Node) WHERE i IS LABELED A&B RETURN i.name",
+      "parameters": {}
+    },
     "age": {
       "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (i:Node) WHERE label(i) = 'A' AND label(i) = 'B' RETURN i.name $$) AS (\"name\" agtype)",
       "parameters": {}

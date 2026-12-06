@@ -59,6 +59,13 @@
         "__v0": 30
       }
     },
+    "cypher_25": {
+      "statement": "MATCH (p:Person) LET threshold = $__v0 FILTER threshold > $__v1 RETURN p.name",
+      "parameters": {
+        "__v0": 30,
+        "__v1": 0
+      }
+    },
     "age": {
       "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WITH *, $__v0 AS threshold WHERE threshold > $__v1 RETURN p.name $$, %s) AS (\"name\" agtype)",
       "parameters": {

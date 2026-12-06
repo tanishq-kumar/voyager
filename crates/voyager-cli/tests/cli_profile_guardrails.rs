@@ -380,6 +380,17 @@ fn config_show_and_doctor_never_leak_a_password_fragment_as_a_host() {
     fs::create_dir_all(&home).expect("create home");
     let home_text = home.to_str().expect("utf-8 home");
     let envs = [("HOME", home_text), ("XDG_CONFIG_HOME", home_text)];
+    // An untracked `.voyager.local.toml` may embed credentials; outside a git
+    // repository its tracking status is unknown and it counts as committed.
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .output()
+            .expect("run git init")
+            .status
+            .success()
+    );
 
     for (pw, fragments) in [
         ("S3cr3t pa@ss#w0rd", vec!["S3cr3t", "pa@ss", "ss#w0rd"]),

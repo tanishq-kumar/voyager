@@ -1,0 +1,62 @@
+{
+  "description": "The GQL aggregate alias collect_list is Cypher 25 syntax; openCypher uses collect, so the cypher target rejects it.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "expr",
+        [
+          "fn",
+          "collect_list",
+          [
+            [
+              "prop",
+              "p",
+              "name"
+            ]
+          ]
+        ],
+        "names"
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "cypher_25": {
+      "statement": "MATCH (p:Person) RETURN collect_list(p.name) AS names",
+      "parameters": {}
+    },
+    "age": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) RETURN collect_list(p.name) AS names",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS (collect_list(p.name) AS \"names\"))",
+      "parameters": {}
+    },
+    "duck_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS (collect_list(p.name) AS \"names\"))",
+      "parameters": {}
+    }
+  }
+}

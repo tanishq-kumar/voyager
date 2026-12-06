@@ -1150,3 +1150,414 @@ fn live_exec_ctrl_c_cancels_and_exits_130() {
         "cancelled output must carry the coded error: {payload}"
     );
 }
+
+#[test]
+fn live_explain_refuses_a_second_statement_on_postgres_and_age() {
+    for (port, dialect) in [(5455u16, "age"), (5456u16, "sql_pgq")] {
+        if !is_reachable(port) {
+            eprintln!(
+                "[SKIP] PostgreSQL/AGE is not reachable on {}:{port}",
+                host()
+            );
+            continue;
+        }
+        let temp = TempDir::new();
+        let dir = temp.path();
+        let host = host();
+        let raw_uri = format!("postgresql://postgres:voyagerpass123@{host}:{port}/voyager_graph");
+        let profile_uri = format!("postgresql://{host}:{port}/voyager_graph");
+        fs::write(
+            dir.join("voyager.toml"),
+            format!(
+                "[profiles.fixsec_protected]\nuri = \"{profile_uri}\"\nusername = \"postgres\"\npassword_env = \"VOYAGER_EXEC494_PASSWORD\"\nprotected = true\ndialect = \"{dialect}\"\n\n"
+            ),
+        )
+        .expect("write voyager.toml");
+        let table = unique_prefix("zz_fixsec_explain");
+        let statement = format!("SELECT 1; CREATE TABLE {table}(a int)");
+
+        for args in [
+            vec![
+                "explain",
+                "--uri",
+                raw_uri.as_str(),
+                statement.as_str(),
+                "-f",
+                "json",
+            ],
+            vec![
+                "explain",
+                "-p",
+                "fixsec_protected",
+                statement.as_str(),
+                "-f",
+                "json",
+            ],
+        ] {
+            let output = run_cli(dir, &args, &[]);
+            assert!(
+                !output.status.success(),
+                "explain accepted a second statement on port {port}: {}\n{}",
+                stdout(&output),
+                stderr(&output)
+            );
+            let payload = json_stderr(&output);
+            assert_eq!(payload["code"], "READ_ONLY_VIOLATION", "{payload}");
+        }
+
+        let check = run_cli(
+            dir,
+            &[
+                "exec",
+                "--uri",
+                &raw_uri,
+                &format!("SELECT to_regclass('{table}') AS created"),
+                "-f",
+                "json",
+            ],
+            &[],
+        );
+        assert!(check.status.success(), "check: {}", stderr(&check));
+        let payload = json_stdout(&check);
+        assert!(
+            payload["rows"][0]["created"].is_null(),
+            "explain created {table}: {payload}"
+        );
+
+        // R2: `$` in identifier (`x$$`), `E'\''` escape string, and transaction-control statements
+        // must all be refused and never create tables (with or without --analyze).
+        let table2 = unique_prefix("zz_fixsec2_c1");
+        let dollar_payload =
+            format!("SELECT 1 AS x$$ ; COMMIT; CREATE TABLE {table2}(a int); SELECT $$p$$");
+        let esc_payload = format!("SELECT E'\\''; COMMIT; CREATE TABLE {table2}(a int)");
+        for payload_stmt in [dollar_payload.as_str(), esc_payload.as_str()] {
+            for args in [
+                vec![
+                    "explain",
+                    "--uri",
+                    raw_uri.as_str(),
+                    payload_stmt,
+                    "-f",
+                    "json",
+                ],
+                vec![
+                    "explain",
+                    "--uri",
+                    raw_uri.as_str(),
+                    "--analyze",
+                    payload_stmt,
+                    "-f",
+                    "json",
+                ],
+                vec![
+                    "explain",
+                    "-p",
+                    "fixsec_protected",
+                    payload_stmt,
+                    "-f",
+                    "json",
+                ],
+            ] {
+                let output = run_cli(dir, &args, &[]);
+                assert!(
+                    !output.status.success(),
+                    "explain accepted bypass payload on port {port} ({args:?}): {}\n{}",
+                    stdout(&output),
+                    stderr(&output)
+                );
+                let err_payload = json_stderr(&output);
+                assert_eq!(err_payload["code"], "READ_ONLY_VIOLATION", "{err_payload}");
+            }
+        }
+
+        // Transaction-control statements in explain input are also refused.
+        for tx_stmt in [
+            "COMMIT",
+            "BEGIN",
+            "START TRANSACTION",
+            "END",
+            "ABORT",
+            "ROLLBACK",
+            "SAVEPOINT s1",
+            "RELEASE SAVEPOINT s1",
+            "SET TRANSACTION READ ONLY",
+            "PREPARE TRANSACTION 'zz_fixsec2_tx'",
+        ] {
+            let output = run_cli(
+                dir,
+                &["explain", "--uri", &raw_uri, tx_stmt, "-f", "json"],
+                &[],
+            );
+            assert!(
+                !output.status.success(),
+                "explain accepted tx control '{tx_stmt}' on port {port}"
+            );
+            let err_payload = json_stderr(&output);
+            assert_eq!(err_payload["code"], "READ_ONLY_VIOLATION", "{err_payload}");
+        }
+
+        let check2 = run_cli(
+            dir,
+            &[
+                "exec",
+                "--uri",
+                &raw_uri,
+                &format!("SELECT to_regclass('{table2}') AS created"),
+                "-f",
+                "json",
+            ],
+            &[],
+        );
+        assert!(check2.status.success(), "check2: {}", stderr(&check2));
+        let payload2 = json_stdout(&check2);
+        assert!(
+            payload2["rows"][0]["created"].is_null(),
+            "explain created {table2}: {payload2}"
+        );
+
+        // R2 server-side proof: even if the client splitter were bypassed, PostgreSQL's extended
+        // query protocol (`Parse`/`Bind`/`Execute`) itself rejects multiple commands in one statement.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let table3 = unique_prefix("zz_fixsec2_ext");
+        rt.block_on(async {
+            let mut conn = voyager_drivers::connect_any(&raw_uri)
+                .await
+                .expect("connect");
+            let ext_stmt = format!(
+                "EXPLAIN (FORMAT JSON) SELECT 1 AS x$$ ; COMMIT; CREATE TABLE {table3}(a int); SELECT $$p$$"
+            );
+            let err = conn
+                .execute_single_statement_with_options(
+                    &ext_stmt,
+                    &std::collections::HashMap::new(),
+                    voyager_drivers::ResultMode::Rows,
+                    &voyager_drivers::ExecuteOptions::default(),
+                )
+                .await
+                .expect_err("extended protocol Parse must reject multi-command statement");
+            assert!(
+                !err.to_string().is_empty(),
+                "expected server rejection for multi-command Parse"
+            );
+            let verify = conn
+                .execute_with_mode(
+                    &format!("SELECT to_regclass('{table3}') AS created"),
+                    &std::collections::HashMap::new(),
+                    voyager_drivers::ResultMode::Rows,
+                )
+                .await
+                .expect("verify table absent");
+            assert!(
+                verify.result_rows.as_ref().is_some_and(|r| r[0][0] == voyager_drivers::ResultValue::Null),
+                "extended protocol created {table3}: {verify:?}"
+            );
+            let _ = conn.close().await;
+        });
+
+        let _ = run_cli(
+            dir,
+            &[
+                "exec",
+                "--uri",
+                &raw_uri,
+                &format!("DROP TABLE IF EXISTS {table}, {table2}, {table3}"),
+            ],
+            &[],
+        );
+    }
+}
+
+#[test]
+fn live_postgres_read_only_refuses_copy_and_do_client_side() {
+    for (port, dialect) in [(5455u16, "age"), (5456u16, "sql_pgq")] {
+        if !is_reachable(port) {
+            eprintln!(
+                "[SKIP] PostgreSQL/AGE is not reachable on {}:{port}",
+                host()
+            );
+            continue;
+        }
+        let temp = TempDir::new();
+        let dir = temp.path();
+        let host = host();
+        let profile_uri = format!("postgresql://{host}:{port}/voyager_graph");
+        fs::write(
+            dir.join("voyager.toml"),
+            format!(
+                "[profiles.fixsec_read_only]\nuri = \"{profile_uri}\"\nusername = \"postgres\"\npassword_env = \"VOYAGER_EXEC494_PASSWORD\"\nread_only = true\ndialect = \"{dialect}\"\n\n[profiles.fixsec_rw]\nuri = \"{profile_uri}\"\nusername = \"postgres\"\npassword_env = \"VOYAGER_EXEC494_PASSWORD\"\ndialect = \"{dialect}\"\n\n"
+            ),
+        )
+        .expect("write voyager.toml");
+
+        for statement in [
+            "COPY (SELECT 1) TO PROGRAM 'exit 7'",
+            "SELECT 1 AS x$$ ; COPY (SELECT 1) TO PROGRAM 'exit 7'; SELECT $$p$$",
+            "SELECT E'\\''; COPY (SELECT 1) TO PROGRAM 'exit 8'",
+            "SELECT 1 -- x\r; COPY (SELECT 1) TO PROGRAM 'exit 20'",
+            "COPY pg_class TO 'zz_fixsec2_nope.csv'",
+            "COPY pg_class FROM 'zz_fixsec2_nope.csv'",
+            "DO $$ BEGIN PERFORM 1; END $$",
+            "EXPLAIN (ANALYZE) COPY (SELECT 1) TO PROGRAM 'exit 7'",
+        ] {
+            let output = run_cli(
+                dir,
+                &["exec", "-p", "fixsec_read_only", statement, "-f", "json"],
+                &[],
+            );
+            assert!(
+                !output.status.success(),
+                "read-only profile accepted {statement} on port {port}: {}\n{}",
+                stdout(&output),
+                stderr(&output)
+            );
+            let payload = json_stderr(&output);
+            assert_eq!(payload["code"], "READ_ONLY_VIOLATION", "{payload}");
+            assert!(
+                payload["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("read-only")),
+                "{payload}"
+            );
+        }
+
+        // `explain` on a read-only profile must also refuse the same COPY/DO payloads.
+        for statement in [
+            "COPY (SELECT 1) TO PROGRAM 'exit 7'",
+            "DO $$ BEGIN PERFORM 1; END $$",
+        ] {
+            let output = run_cli(
+                dir,
+                &["explain", "-p", "fixsec_read_only", statement, "-f", "json"],
+                &[],
+            );
+            assert!(
+                !output.status.success(),
+                "read-only explain accepted {statement} on port {port}"
+            );
+            let payload = json_stderr(&output);
+            assert_eq!(payload["code"], "READ_ONLY_VIOLATION", "{payload}");
+        }
+
+        // N2: `COPY ... TO STDOUT` and `COPY ... FROM STDIN` are refused client-side on EVERY
+        // connection (read-only or writable) with `UNSUPPORTED_FEATURE` and a hint to use `SELECT`.
+        for profile in ["fixsec_read_only", "fixsec_rw"] {
+            for copy_stmt in ["COPY (SELECT 1) TO STDOUT", "COPY pg_class FROM STDIN"] {
+                let output = run_cli(dir, &["exec", "-p", profile, copy_stmt, "-f", "json"], &[]);
+                assert!(
+                    !output.status.success(),
+                    "profile {profile} accepted unsupported {copy_stmt} on port {port}"
+                );
+                let combined = format!("{}\n{}", stdout(&output), stderr(&output));
+                assert!(
+                    combined.contains("UNSUPPORTED_FEATURE"),
+                    "expected UNSUPPORTED_FEATURE for {copy_stmt} ({profile}): {combined}"
+                );
+                assert!(
+                    combined.contains("SELECT"),
+                    "expected SELECT hint for {copy_stmt} ({profile}): {combined}"
+                );
+            }
+        }
+
+        // N1 + N2 live driver checks inside explicit transactions and on reusable connections.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let uri = format!("postgresql://postgres:voyagerpass123@{host}:{port}/voyager_graph");
+        rt.block_on(async {
+            for read_only in [true, false] {
+                let mut conn = voyager_drivers::connect_any_with_options(
+                    &uri,
+                    voyager_drivers::ConnectOptions {
+                        read_only,
+                        ..voyager_drivers::ConnectOptions::default()
+                    },
+                )
+                .await
+                .expect("connect");
+
+                for copy_stmt in ["COPY (SELECT 1) TO STDOUT", "COPY pg_class FROM STDIN"] {
+                    let err = conn
+                        .execute(copy_stmt, &std::collections::HashMap::new())
+                        .await
+                        .expect_err("COPY streaming must be refused");
+                    assert_eq!(
+                        err.code(),
+                        voyager_ogm::ErrorCode::UnsupportedFeature,
+                        "read_only={read_only} {copy_stmt}: {err:?}"
+                    );
+                    assert!(err.to_string().contains("SELECT"), "{err}");
+                }
+
+                // Connection stays usable after client-side COPY refusal.
+                let ok = conn
+                    .execute("SELECT 1 AS ok", &std::collections::HashMap::new())
+                    .await
+                    .expect("connection must stay usable after COPY refusal");
+                assert_eq!(ok.batches.first().map(|b| b.num_rows()), Some(1));
+                let _ = conn.close().await;
+            }
+
+            // N1: CR payloads inside an explicit read-only transaction must be refused and leave no table.
+            let mut ro_conn = voyager_drivers::connect_any_with_options(
+                &uri,
+                voyager_drivers::ConnectOptions {
+                    read_only: true,
+                    ..voyager_drivers::ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("connect read-only");
+            ro_conn.begin_transaction().await.expect("begin ro tx");
+            let err_cr_copy = ro_conn
+                .execute(
+                    "SELECT 1 -- x\r; COPY (SELECT 1) TO PROGRAM 'exit 20'",
+                    &std::collections::HashMap::new(),
+                )
+                .await
+                .expect_err("CR + COPY TO PROGRAM inside tx must fail");
+            assert!(
+                matches!(err_cr_copy, voyager_drivers::NetError::ReadOnlyViolation(_)),
+                "expected ReadOnlyViolation, got: {err_cr_copy:?}"
+            );
+
+            let err_cr_write = ro_conn
+                .execute(
+                    "SELECT 1 -- x\r; SET default_transaction_read_only = off; COMMIT; CREATE TABLE zz_fixsec_cr4(a int); INSERT INTO zz_fixsec_cr4 VALUES (42)",
+                    &std::collections::HashMap::new(),
+                )
+                .await
+                .expect_err("CR write bypass inside tx must be rejected by extended protocol");
+            assert!(
+                !matches!(err_cr_write, voyager_drivers::NetError::IoError(_)),
+                "{err_cr_write:?}"
+            );
+            let _ = ro_conn.rollback_transaction().await;
+            let _ = ro_conn.close().await;
+
+            // Verify zz_fixsec_cr4 was NOT created.
+            let mut verify_conn = voyager_drivers::connect_any_with_options(
+                &uri,
+                voyager_drivers::ConnectOptions {
+                    read_only: true,
+                    ..voyager_drivers::ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("connect verify");
+            let check = verify_conn
+                .execute_with_mode(
+                    "SELECT to_regclass('zz_fixsec_cr4')::text AS c",
+                    &std::collections::HashMap::new(),
+                    voyager_drivers::ResultMode::Rows,
+                )
+                .await
+                .expect("check zz_fixsec_cr4");
+            let rows = check.result_rows.expect("rows");
+            assert_eq!(
+                rows[0][0],
+                voyager_drivers::ResultValue::Null,
+                "zz_fixsec_cr4 must not exist!"
+            );
+            let _ = verify_conn.close().await;
+        });
+    }
+}

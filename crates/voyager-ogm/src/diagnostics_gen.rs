@@ -46,7 +46,7 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         raised_as: "exception",
         summary: "The target dialect is unknown or does not support the requested operation.",
         why: "Either an unrecognised dialect name was passed (context[\"reason\"] = \"unknown_dialect\"), or the chosen dialect has no emitter for the requested statement or DDL (context[\"reason\"] = \"unsupported_feature\"). Both share cause_kind = \"engine\" under this single error code.",
-        fix: "Use a supported dialect name (cypher, falkordb, age, iso_gql, sql_pgq, duck_pgq) or switch to a dialect that supports the operation.",
+        fix: "Use a supported dialect name (cypher, cypher_25, falkordb, age, iso_gql, sql_pgq, duck_pgq) or switch to a dialect that supports the operation.",
         engines: &["all"],
         example: "# Pass a supported dialect name instead of an unknown dialect (e.g. \"mongodb\"):\ncompiled = query.compile(dialect=\"cypher\")\n",
         rust: true,

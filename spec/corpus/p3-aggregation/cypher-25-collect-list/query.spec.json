@@ -1,0 +1,35 @@
+{
+  "spec_version": 1,
+  "matches": [
+    {
+      "paths": [
+        [
+          [
+            "node",
+            "p",
+            [
+              "ZzC25501Person"
+            ]
+          ]
+        ]
+      ]
+    }
+  ],
+  "projections": [
+    [
+      "expr",
+      [
+        "fn",
+        "collect_list",
+        [
+          [
+            "prop",
+            "p",
+            "name"
+          ]
+        ]
+      ],
+      "names"
+    ]
+  ]
+}

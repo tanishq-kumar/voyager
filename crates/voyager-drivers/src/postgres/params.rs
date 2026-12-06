@@ -379,6 +379,13 @@ fn rewrite_age_parameter_placeholders(query: &str) -> (String, usize) {
 
     while i < bytes.len() {
         match bytes[i] {
+            b'E' | b'e'
+                if bytes.get(i + 1) == Some(&b'\'') && !is_preceded_by_ident_cont(bytes, i) =>
+            {
+                let end = skip_escape_single_quoted(bytes, i + 2);
+                push_slice(&mut out, query, i, end);
+                i = end;
+            }
             b'\'' => {
                 let end = skip_single_quoted(bytes, i);
                 push_slice(&mut out, query, i, end);
@@ -440,6 +447,13 @@ fn rewrite_named_placeholders(
 
     while i < bytes.len() {
         match bytes[i] {
+            b'E' | b'e'
+                if bytes.get(i + 1) == Some(&b'\'') && !is_preceded_by_ident_cont(bytes, i) =>
+            {
+                let end = skip_escape_single_quoted(bytes, i + 2);
+                push_slice(&mut out, query, i, end);
+                i = end;
+            }
             b'\'' => {
                 let end = skip_single_quoted(bytes, i);
                 push_slice(&mut out, query, i, end);
@@ -919,6 +933,39 @@ fn push_char(out: &mut String, query: &str, index: usize) {
     }
 }
 
+fn is_preceded_by_ident_cont(bytes: &[u8], pos: usize) -> bool {
+    pos > 0
+        && (bytes[pos - 1].is_ascii_alphanumeric()
+            || bytes[pos - 1] == b'_'
+            || bytes[pos - 1] == b'$'
+            || bytes[pos - 1] >= 0x80)
+}
+
+fn skip_escape_single_quoted(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 < bytes.len() {
+                i += 2;
+                while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                    i += 1;
+                }
+                continue;
+            }
+            return bytes.len();
+        }
+        if bytes[i] == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
 fn skip_single_quoted(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 1;
     while i < bytes.len() {
@@ -952,7 +999,7 @@ fn skip_double_quoted(bytes: &[u8], start: usize) -> usize {
 fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 2;
     while i < bytes.len() {
-        if bytes[i] == b'\n' {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
             return i + 1;
         }
         i += 1;
@@ -980,10 +1027,26 @@ fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-/// Detects a PostgreSQL dollar-quote opener (`$$` or `$tag$`).
+/// Detects a PostgreSQL dollar-quote opener (`$$` or `$tag$`), rejecting `$` that continues an identifier.
 fn dollar_quote_opener(bytes: &[u8], start: usize) -> Option<(usize, String)> {
     if bytes.get(start) != Some(&b'$') {
         return None;
+    }
+    if start > 0 {
+        let mut back = start;
+        while back > 0
+            && (bytes[back - 1].is_ascii_alphanumeric()
+                || bytes[back - 1] == b'_'
+                || bytes[back - 1] == b'$'
+                || bytes[back - 1] >= 0x80)
+        {
+            back -= 1;
+        }
+        if back < start
+            && (bytes[back].is_ascii_alphabetic() || bytes[back] == b'_' || bytes[back] >= 0x80)
+        {
+            return None;
+        }
     }
     let mut i = start + 1;
     if bytes.get(i) == Some(&b'$') {
@@ -991,12 +1054,12 @@ fn dollar_quote_opener(bytes: &[u8], start: usize) -> Option<(usize, String)> {
     }
     if !bytes
         .get(i)
-        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b >= 0x80)
     {
         return None;
     }
     i += 1;
-    while i < bytes.len() && is_placeholder_name_byte(bytes[i]) {
+    while i < bytes.len() && (is_placeholder_name_byte(bytes[i]) || bytes[i] >= 0x80) {
         i += 1;
     }
     if bytes.get(i) == Some(&b'$') {
@@ -1012,6 +1075,163 @@ fn dollar_quote_end(query: &str, body_start: usize, delimiter: &str) -> usize {
         Some(offset) => body_start + offset + delimiter.len(),
         None => query.len(),
     }
+}
+
+/// Returns the leading keyword of every top-level SQL statement in `query`.
+///
+/// Scanning uses the shared PostgreSQL-compatible lexer so string literals (`'...'`,
+/// `E'...'`, `U&'...'`, `$$...$$`), quoted identifiers, `$`-in-identifiers (`x$$`),
+/// and line or nested block comments are handled consistently.
+pub fn sql_statement_leading_keywords(query: &str) -> Vec<String> {
+    use voyager_ogm::migrations::{SqlTokenKind, scan_sql_statements};
+    scan_sql_statements(query)
+        .into_iter()
+        .filter_map(|tokens| {
+            tokens
+                .first()
+                .filter(|tok| tok.kind == SqlTokenKind::Ident)
+                .map(|tok| tok.text.to_ascii_uppercase())
+        })
+        .collect()
+}
+
+/// Unwraps a leading `EXPLAIN [options]` prefix so the explained inner statement can be inspected.
+fn unwrap_explain_tokens<'a>(
+    tokens: &'a [voyager_ogm::migrations::SqlToken<'a>],
+) -> &'a [voyager_ogm::migrations::SqlToken<'a>] {
+    use voyager_ogm::migrations::SqlTokenKind;
+    let Some(first) = tokens.first() else {
+        return tokens;
+    };
+    if first.kind != SqlTokenKind::Ident || !first.text.eq_ignore_ascii_case("EXPLAIN") {
+        return tokens;
+    }
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok.kind == SqlTokenKind::LParen {
+            let mut depth = 1usize;
+            i += 1;
+            while i < tokens.len() && depth > 0 {
+                match tokens[i].kind {
+                    SqlTokenKind::LParen => depth += 1,
+                    SqlTokenKind::RParen => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if tok.kind == SqlTokenKind::Ident {
+            let upper = tok.text.to_ascii_uppercase();
+            if upper == "FORMAT" {
+                i = (i + 2).min(tokens.len());
+                continue;
+            }
+            if matches!(
+                upper.as_str(),
+                "ANALYZE"
+                    | "ANALYSE"
+                    | "VERBOSE"
+                    | "COSTS"
+                    | "SETTINGS"
+                    | "GENERIC_PLAN"
+                    | "BUFFERS"
+                    | "SERIALIZE"
+                    | "WAL"
+                    | "TIMING"
+                    | "SUMMARY"
+                    | "MEMORY"
+            ) {
+                i += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    &tokens[i..]
+}
+
+/// Checks whether a PostgreSQL query uses `COPY ... TO STDOUT` or `COPY ... FROM STDIN`.
+///
+/// The PostgreSQL wire driver does not implement `CopyOut` / `CopyIn` streaming, so these
+/// statements are refused client-side before sending on every connection.
+pub fn unsupported_copy_reason(query: &str) -> Option<String> {
+    use voyager_ogm::migrations::{SqlTokenKind, scan_sql_statements};
+    for stmt in scan_sql_statements(query) {
+        let effective = unwrap_explain_tokens(&stmt);
+        let Some(first) = effective.first() else {
+            continue;
+        };
+        if first.kind != SqlTokenKind::Ident || !first.text.eq_ignore_ascii_case("COPY") {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut i = 1usize;
+        while i < effective.len() {
+            match effective[i].kind {
+                SqlTokenKind::LParen => depth += 1,
+                SqlTokenKind::RParen => depth = depth.saturating_sub(1),
+                SqlTokenKind::Ident if depth == 0 => {
+                    if effective[i].text.eq_ignore_ascii_case("FROM")
+                        && effective.get(i + 1).is_some_and(|next| {
+                            next.kind == SqlTokenKind::Ident
+                                && next.text.eq_ignore_ascii_case("STDIN")
+                        })
+                    {
+                        return Some(
+                            "COPY ... FROM STDIN streaming is not supported by the PostgreSQL driver; use SELECT or parameterized queries instead"
+                                .to_string(),
+                        );
+                    }
+                    if effective[i].text.eq_ignore_ascii_case("TO")
+                        && effective.get(i + 1).is_some_and(|next| {
+                            next.kind == SqlTokenKind::Ident
+                                && next.text.eq_ignore_ascii_case("STDOUT")
+                        })
+                    {
+                        return Some(
+                            "COPY ... TO STDOUT streaming is not supported by the PostgreSQL driver; use SELECT to query rows instead"
+                                .to_string(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Checks whether a PostgreSQL query contains statements refused on a read-only connection.
+///
+/// Refuses `COPY ... FROM`, `COPY ... TO PROGRAM`, file-target `COPY`, and `DO` blocks
+/// (including inside `EXPLAIN`) because `DO` bodies can call functions with side effects.
+pub fn read_only_violation_reason(query: &str) -> Option<String> {
+    use voyager_ogm::migrations::{SqlTokenKind, scan_sql_statements};
+    for stmt in scan_sql_statements(query) {
+        let effective = unwrap_explain_tokens(&stmt);
+        let Some(first) = effective.first() else {
+            continue;
+        };
+        if first.kind != SqlTokenKind::Ident {
+            continue;
+        }
+        if first.text.eq_ignore_ascii_case("DO") {
+            return Some(
+                "DO statements are refused on a read-only connection because DO bodies can call functions with side effects; read_only is a client-side guardrail, not a sandbox, so use a least-privilege database role for isolation"
+                    .to_string(),
+            );
+        }
+        if first.text.eq_ignore_ascii_case("COPY") {
+            return Some(
+                "COPY statements with FROM, PROGRAM, or file targets are refused on a read-only connection; read_only is a client-side guardrail, not a sandbox, so use a least-privilege database role for isolation"
+                    .to_string(),
+            );
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1660,5 +1880,89 @@ mod tests {
                 "u": "12345678-1234-5678-1234-567812345678",
             })
         );
+    }
+
+    #[test]
+    fn statement_keywords_skip_comments_quotes_and_dollar_bodies() {
+        assert_eq!(
+            sql_statement_leading_keywords("SELECT 1; CREATE TABLE t(a int)"),
+            vec!["SELECT", "CREATE"]
+        );
+        assert_eq!(
+            sql_statement_leading_keywords("/* COPY */ SELECT 'COPY; DO' AS x -- DO\n"),
+            vec!["SELECT"]
+        );
+        assert_eq!(
+            sql_statement_leading_keywords("DO $$ BEGIN PERFORM 1; END $$;"),
+            vec!["DO"]
+        );
+        assert_eq!(
+            sql_statement_leading_keywords(
+                "select 1;\n/* nested /* DO */ */ Copy t to program 'true'"
+            ),
+            vec!["SELECT", "COPY"]
+        );
+        assert_eq!(
+            sql_statement_leading_keywords("SELECT \" COPY\" FROM t"),
+            vec!["SELECT"]
+        );
+        assert_eq!(
+            sql_statement_leading_keywords(
+                "SELECT 1 AS x$$ ; COPY (SELECT 1) TO PROGRAM 'exit 7'; SELECT $$p$$"
+            ),
+            vec!["SELECT", "COPY", "SELECT"]
+        );
+        assert_eq!(
+            sql_statement_leading_keywords("SELECT E'\\''; COPY (SELECT 1) TO PROGRAM 'exit 8'"),
+            vec!["SELECT", "COPY"]
+        );
+    }
+
+    #[test]
+    fn copy_stdout_and_stdin_are_flagged_unsupported_and_unsafe_copy_do_refused_on_read_only() {
+        for unsupported in [
+            "COPY (SELECT 1) TO STDOUT",
+            "COPY (SELECT * FROM users) TO STDOUT WITH (FORMAT csv)",
+            "COPY \"from\" (id) TO STDOUT",
+            "COPY users FROM STDIN",
+            "SELECT 1; COPY users FROM STDIN",
+            "SELECT 1 -- cr\r; COPY (SELECT 1) TO STDOUT",
+        ] {
+            let reason = unsupported_copy_reason(unsupported)
+                .unwrap_or_else(|| panic!("expected unsupported COPY for: {unsupported}"));
+            assert!(
+                reason.contains("SELECT"),
+                "expected hint to use SELECT in: {reason}"
+            );
+        }
+        assert!(unsupported_copy_reason("COPY (SELECT 1) TO PROGRAM 'exit 7'").is_none());
+        assert!(unsupported_copy_reason("COPY users TO '/tmp/out.csv'").is_none());
+        assert!(unsupported_copy_reason("SELECT 1").is_none());
+
+        for blocked in [
+            "COPY (SELECT 1) TO PROGRAM 'exit 7'",
+            "COPY users TO '/tmp/out.csv'",
+            "COPY users FROM '/etc/passwd'",
+            "COPY users FROM PROGRAM 'id'",
+            "COPY (SELECT 1) TO \"STDOUT\"",
+            "SELECT 1 AS x$$ ; COPY (SELECT 1) TO PROGRAM 'exit 7'; SELECT $$p$$",
+            "SELECT E'\\''; COPY (SELECT 1) TO PROGRAM 'exit 8'",
+            "SELECT 1 -- x\r; COPY (SELECT 1) TO PROGRAM 'exit 20'",
+            "EXPLAIN COPY (SELECT 1) TO PROGRAM 'exit 7'",
+            "EXPLAIN (FORMAT JSON) DO $$ BEGIN PERFORM 1; END $$",
+            "DO $$ BEGIN PERFORM 1; END $$",
+        ] {
+            assert!(
+                read_only_violation_reason(blocked).is_some(),
+                "expected read-only refusal for: {blocked}"
+            );
+        }
+
+        // CR comment termination and E'...' escaping in parameter rewriter.
+        let p = params(&[("p", json!(1))]);
+        let prep_cr = prepare_postgres_statement("SELECT 1 -- x\r; SELECT $p", &p).unwrap();
+        assert_eq!(prep_cr.statement, "SELECT 1 -- x\r; SELECT $1");
+        let prep_e = prepare_postgres_statement("SELECT E'\\'$p', $p", &p).unwrap();
+        assert_eq!(prep_e.statement, "SELECT E'\\'$p', $1");
     }
 }

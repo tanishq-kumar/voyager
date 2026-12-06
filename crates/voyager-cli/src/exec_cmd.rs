@@ -1317,21 +1317,53 @@ pub(crate) async fn explain_plan(
                 input.statement
             );
             let (rows, summary_plan) =
-                execute_plan_rows(connection, &statement, &input.params, options).await?;
+                execute_plan_rows(connection, &statement, &input.params, options, false, false)
+                    .await?;
             if let Some(plan) = summary_plan {
                 return Ok(serde_json::from_str(&plan).unwrap_or(Value::Null));
             }
             Ok(Value::Array(rows.into_iter().flat_map(plan_cells).collect()))
         }
         voyager_drivers::DatabaseProtocol::Postgres => {
+            // Keep the client splitter as an early, friendlier error before sending the
+            // statement through PostgreSQL's extended query protocol (`Parse`/`Bind`/`Execute`),
+            // where the server itself also rejects more than one command.
+            let scanned = voyager_ogm::migrations::scan_sql_statements(&input.statement);
+            if scanned.len() > 1 {
+                let message = "explain: PostgreSQL input must contain exactly one statement; refusing to run a second statement".to_string();
+                return Err(Failure::new(
+                    EXIT_CHECK,
+                    voyager_ogm::ErrorCode::ReadOnlyViolation,
+                    message.clone(),
+                )
+                .with_text_message(format!("{message} (READ_ONLY_VIOLATION)"))
+                .with_context("statement_count", Value::from(scanned.len())));
+            }
+            if scanned.iter().any(|stmt| is_explain_tx_control(stmt)) {
+                let message = "explain: transaction-control statements are refused in explain input"
+                    .to_string();
+                return Err(Failure::new(
+                    EXIT_CHECK,
+                    voyager_ogm::ErrorCode::ReadOnlyViolation,
+                    message.clone(),
+                )
+                .with_text_message(format!("{message} (READ_ONLY_VIOLATION)")));
+            }
             let format = if analyze {
                 "EXPLAIN (ANALYZE, FORMAT JSON)"
             } else {
                 "EXPLAIN (FORMAT JSON)"
             };
             let statement = format!("{format} {}", input.statement);
-            let (rows, _) =
-                execute_plan_rows(connection, &statement, &input.params, options).await?;
+            let (rows, _) = execute_plan_rows(
+                connection,
+                &statement,
+                &input.params,
+                options,
+                !analyze,
+                true,
+            )
+            .await?;
             let mut plan = rows
                 .iter()
                 .flat_map(|row| plan_cells(row.clone()))
@@ -1362,11 +1394,36 @@ pub(crate) async fn explain_plan(
     }
 }
 
+fn is_explain_tx_control(tokens: &[voyager_ogm::migrations::SqlToken<'_>]) -> bool {
+    use voyager_ogm::migrations::SqlTokenKind;
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    if first.kind != SqlTokenKind::Ident {
+        return false;
+    }
+    let upper = first.text.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "BEGIN" | "START" | "COMMIT" | "END" | "ABORT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
+    ) {
+        return true;
+    }
+    if matches!(upper.as_str(), "SET" | "PREPARE") {
+        return tokens.get(1).is_some_and(|second| {
+            second.kind == SqlTokenKind::Ident && second.text.eq_ignore_ascii_case("TRANSACTION")
+        });
+    }
+    false
+}
+
 async fn execute_plan_rows(
     connection: &ResolvedConnection,
     statement: &str,
     params: &HashMap<String, ParamValue>,
     options: &ExecuteOptions,
+    rollback_after: bool,
+    single_statement_protocol: bool,
 ) -> Result<(Vec<Vec<voyager_drivers::ResultValue>>, Option<String>), Failure> {
     let mut conn = voyager_drivers::connect_any_with_options(
         &connection.parsed.raw,
@@ -1379,9 +1436,18 @@ async fn execute_plan_rows(
     )
     .await
     .map_err(|error| net_failure("explain", error))?;
-    let result = conn
-        .execute_with_options(statement, params, ResultMode::Rows, options)
-        .await
+    if rollback_after && let Err(error) = conn.begin_transaction().await {
+        let _ = conn.close().await;
+        return Err(net_failure("explain", error));
+    }
+    let exec_res = if single_statement_protocol {
+        conn.execute_single_statement_with_options(statement, params, ResultMode::Rows, options)
+            .await
+    } else {
+        conn.execute_with_options(statement, params, ResultMode::Rows, options)
+            .await
+    };
+    let result = exec_res
         .map_err(|error| net_failure_with_statement("explain", error, statement))
         .map(|result| {
             let plan = result.summary.plan.clone();
@@ -1391,6 +1457,9 @@ async fn execute_plan_rows(
                 .unwrap_or_default();
             (rows, plan)
         });
+    if rollback_after {
+        let _ = conn.rollback_transaction().await;
+    }
     let _ = conn.close().await;
     result
 }

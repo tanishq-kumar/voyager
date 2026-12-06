@@ -30,7 +30,13 @@ pub use sql_pgq::{SqlPgqEmitter, SqlPgqFlavor};
 
 /// Canonical query dialect names accepted by query compilation and CLI tools.
 pub const SUPPORTED_QUERY_DIALECTS: &[&str] = &[
-    "cypher", "falkordb", "age", "iso_gql", "sql_pgq", "duck_pgq",
+    "cypher",
+    "cypher_25",
+    "falkordb",
+    "age",
+    "iso_gql",
+    "sql_pgq",
+    "duck_pgq",
 ];
 
 /// Accepted aliases for [`SUPPORTED_QUERY_DIALECTS`] in query compilation.
