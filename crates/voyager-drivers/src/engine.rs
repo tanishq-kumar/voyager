@@ -507,6 +507,19 @@ pub trait AsyncConnection: Send + Sync {
         Ok(result)
     }
 
+    /// Executes a single statement using the backend's extended/prepared query protocol when
+    /// available, so the server itself rejects multi-statement payloads.
+    async fn execute_single_statement_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        mode: ResultMode,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        self.execute_with_options(query, params, mode, options)
+            .await
+    }
+
     /// Returns a short lowercase engine identifier used in option diagnostics.
     fn engine_name(&self) -> &'static str {
         "generic"
@@ -792,6 +805,18 @@ impl AsyncConnection for Box<dyn AsyncConnection> {
     ) -> Result<QueryResult> {
         (**self)
             .execute_with_options(query, params, mode, options)
+            .await
+    }
+
+    async fn execute_single_statement_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        mode: ResultMode,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        (**self)
+            .execute_single_statement_with_options(query, params, mode, options)
             .await
     }
 

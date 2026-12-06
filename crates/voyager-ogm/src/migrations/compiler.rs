@@ -1105,7 +1105,7 @@ fn normalize_raw_for_safety(stmt: &str) -> String {
         if (ch == '/' && i + 1 < len && chars[i + 1] == '/')
             || (ch == '-' && i + 1 < len && chars[i + 1] == '-')
         {
-            while i < len && chars[i] != '\n' {
+            while i < len && chars[i] != '\n' && chars[i] != '\r' {
                 i += 1;
             }
             out.push(' ');

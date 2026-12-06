@@ -604,7 +604,7 @@ def test_live_neo4j_project_config_guardrails_and_session_from_profile(
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    monkeypatch.setenv("ZZ_CFG492_NEO4J_PW", "voyagerpass123")
+    monkeypatch.setenv("VOYAGER_ZZ_CFG492_NEO4J_PASSWORD", "voyagerpass123")
 
     mig_dir = tmp_path / "db_migrations"
     mig_dir.mkdir()
@@ -636,8 +636,8 @@ def test_live_neo4j_project_config_guardrails_and_session_from_profile(
     bolt_uri = f"bolt://{HOST}:7687"
     (tmp_path / "voyager.toml").write_text(
         f'[migrations]\ndirectory = "db_migrations"\nsum_file = "db_migrations/custom.sum"\n\n'
-        f'[profiles.ro]\nuri = "{bolt_uri}"\nusername = "neo4j"\npassword_env = "ZZ_CFG492_NEO4J_PW"\nread_only = true\n\n'
-        f'[profiles.prod]\nuri = "{bolt_uri}"\nusername = "neo4j"\npassword_env = "ZZ_CFG492_NEO4J_PW"\nprotected = true\nallow_destructive = false\n',
+        f'[profiles.ro]\nuri = "{bolt_uri}"\nusername = "neo4j"\npassword_env = "VOYAGER_ZZ_CFG492_NEO4J_PASSWORD"\nread_only = true\n\n'
+        f'[profiles.prod]\nuri = "{bolt_uri}"\nusername = "neo4j"\npassword_env = "VOYAGER_ZZ_CFG492_NEO4J_PASSWORD"\nprotected = true\nallow_destructive = false\n',
         encoding="utf-8",
     )
 

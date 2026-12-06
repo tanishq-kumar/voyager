@@ -38,9 +38,9 @@ pub fn normalize_checksum(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     let hex_part = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
     if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::MigrationError(format!(
-            "Invalid SHA-256 digest '{raw}': expected 'sha256:<64 hex chars>'"
-        )));
+        return Err(Error::MigrationError(
+            "Invalid SHA-256 digest: expected 'sha256:<64 hex chars>'".to_string(),
+        ));
     }
     Ok(format!("sha256:{}", hex_part.to_ascii_lowercase()))
 }
@@ -61,26 +61,29 @@ impl ChecksumManifest {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            let line_no = line_idx + 1;
             let mut parts = line.split_whitespace();
             let Some(rev_id) = parts.next() else {
                 continue;
             };
             let Some(digest) = parts.next() else {
                 return Err(Error::MigrationChecksumMismatch(format!(
-                    "Malformed voyager.sum line {}: expected '<revision_id> <sha256:...>'",
-                    line_idx + 1
+                    "Malformed voyager.sum: invalid entry on line {line_no}: expected '<revision_id> <sha256:...>'"
                 )));
             };
             if parts.next().is_some() {
                 return Err(Error::MigrationChecksumMismatch(format!(
-                    "Malformed voyager.sum line {}: unexpected trailing tokens",
-                    line_idx + 1
+                    "Malformed voyager.sum: invalid entry on line {line_no}: unexpected trailing tokens"
                 )));
             }
-            let normalized = normalize_checksum(digest)?;
+            let normalized = normalize_checksum(digest).map_err(|_| {
+                Error::MigrationChecksumMismatch(format!(
+                    "Malformed voyager.sum: invalid entry on line {line_no}: expected 'sha256:<64 hex chars>'"
+                ))
+            })?;
             if entries.insert(rev_id.to_string(), normalized).is_some() {
                 return Err(Error::MigrationChecksumMismatch(format!(
-                    "Duplicate revision '{rev_id}' in voyager.sum"
+                    "Malformed voyager.sum: invalid entry on line {line_no}: duplicate revision"
                 )));
             }
         }

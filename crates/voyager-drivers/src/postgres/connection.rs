@@ -1003,7 +1003,15 @@ impl PostgresConnection {
 
     /// Executes a simple query string via PostgreSQL Simple Query Protocol (`'Q'`).
     pub async fn execute_simple(&mut self, query: &str) -> Result<QueryResult> {
-        self.execute_simple_with_timeout(query, None, &ExecuteOptions::default())
+        let options = ExecuteOptions::default();
+        reject_unsupported_copy_sql(query)?;
+        enforce_read_only_sql_guard(
+            self.read_only,
+            self.transaction_status != TransactionStatus::Idle,
+            &options,
+            query,
+        )?;
+        self.execute_simple_with_timeout(query, None, &options)
             .await
     }
 
@@ -1013,6 +1021,13 @@ impl PostgresConnection {
         mode: Option<ResultMode>,
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
+        reject_unsupported_copy_sql(query)?;
+        enforce_read_only_sql_guard(
+            self.read_only,
+            self.transaction_status != TransactionStatus::Idle,
+            options,
+            query,
+        )?;
         let effective_timeout = options.timeout.or(self.query_timeout);
         let cancel = options.cancel.as_ref();
         let mut wire_state = PgWireCancelState::default();
@@ -1439,6 +1454,13 @@ impl PostgresConnection {
         mode: Option<ResultMode>,
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
+        reject_unsupported_copy_sql(&prepared.statement)?;
+        enforce_read_only_sql_guard(
+            self.read_only,
+            self.transaction_status != TransactionStatus::Idle,
+            options,
+            &prepared.statement,
+        )?;
         let effective_timeout = options.timeout.or(self.query_timeout);
         let cancel = options.cancel.as_ref();
         let mut wire_state = PgWireCancelState::default();
@@ -1602,6 +1624,13 @@ impl PostgresConnection {
         mode: Option<ResultMode>,
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
+        reject_unsupported_copy_sql(&prepared.statement)?;
+        enforce_read_only_sql_guard(
+            self.read_only,
+            self.transaction_status != TransactionStatus::Idle,
+            options,
+            &prepared.statement,
+        )?;
         let effective_timeout = options.timeout.or(self.query_timeout);
         let cancel = options.cancel.as_ref();
         let mut wire_state = PgWireCancelState::default();
@@ -2340,6 +2369,48 @@ impl PostgresConnection {
     }
 }
 
+/// Refuses `COPY ... TO STDOUT` and `COPY ... FROM STDIN` streaming on every PostgreSQL
+/// connection before any bytes are sent on the wire so the protocol cannot desync.
+fn reject_unsupported_copy_sql(statement: &str) -> Result<()> {
+    if let Some(feature) = crate::postgres::params::unsupported_copy_reason(statement) {
+        return Err(NetError::CoreError(
+            voyager_ogm::Error::UnsupportedFeature {
+                dialect: "postgresql".to_string(),
+                feature,
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses server-side program or side-effect execution that a read-only transaction does not block.
+///
+/// `DO` bodies are always refused on read-only connections because they can invoke functions with
+/// side effects; `COPY ... FROM`, `COPY ... TO PROGRAM`, and file-target `COPY` are refused.
+fn reject_read_only_unsafe_sql(statement: &str) -> Result<()> {
+    if let Some(reason) = crate::postgres::params::read_only_violation_reason(statement) {
+        return Err(NetError::ReadOnlyViolation(reason));
+    }
+    Ok(())
+}
+
+fn enforce_read_only_sql_guard(
+    connection_read_only: bool,
+    in_transaction: bool,
+    options: &ExecuteOptions,
+    statement: &str,
+) -> Result<bool> {
+    let effective_read_only = crate::engine::resolve_read_only_mode(
+        connection_read_only,
+        in_transaction,
+        options.read_only,
+    )?;
+    if effective_read_only {
+        reject_read_only_unsafe_sql(statement)?;
+    }
+    Ok(effective_read_only)
+}
+
 #[async_trait]
 impl AsyncConnection for PostgresConnection {
     async fn execute(
@@ -2349,12 +2420,22 @@ impl AsyncConnection for PostgresConnection {
     ) -> Result<QueryResult> {
         let prepared = prepare_postgres_statement(query, params)?;
         let options = ExecuteOptions::default();
+        reject_unsupported_copy_sql(&prepared.statement)?;
+        let effective_ro = enforce_read_only_sql_guard(
+            self.read_only,
+            self.transaction_status != TransactionStatus::Idle,
+            &options,
+            &prepared.statement,
+        )?;
         if self.needs_autocommit_read_only(&options)? {
             return self
                 .execute_extended_read_only_autocommit_with_timeout(&prepared, None, &options)
                 .await;
         }
-        if !prepared.is_parameterized() {
+        // Read-only connections always use the extended query protocol (even inside an
+        // explicit transaction for non-parameterized input) so the server enforces single-statement
+        // execution instead of running semicolon-separated commands.
+        if !prepared.is_parameterized() && !effective_ro {
             return self
                 .execute_simple_with_timeout(&prepared.statement, None, &options)
                 .await;
@@ -2382,13 +2463,49 @@ impl AsyncConnection for PostgresConnection {
     ) -> Result<QueryResult> {
         let warnings = self.validate_execute_options(options)?;
         let prepared = prepare_postgres_statement(query, params)?;
+        reject_unsupported_copy_sql(&prepared.statement)?;
+        let effective_ro = enforce_read_only_sql_guard(
+            self.read_only,
+            self.transaction_status != TransactionStatus::Idle,
+            options,
+            &prepared.statement,
+        )?;
         let mut result = if self.needs_autocommit_read_only(options)? {
             // Non-parameterized statements also take the extended path: a simple
             // query string could carry `COMMIT; INSERT ...` past the transaction.
             self.execute_extended_read_only_autocommit_with_timeout(&prepared, Some(mode), options)
                 .await?
-        } else if !prepared.is_parameterized() {
+        } else if !prepared.is_parameterized() && !effective_ro {
             self.execute_simple_with_timeout(&prepared.statement, Some(mode), options)
+                .await?
+        } else {
+            self.execute_extended_with_timeout(&prepared, Some(mode), options)
+                .await?
+        };
+        if !warnings.is_empty() {
+            result.warnings.extend(warnings);
+        }
+        Ok(result)
+    }
+
+    async fn execute_single_statement_with_options(
+        &mut self,
+        query: &str,
+        params: &HashMap<String, ParamValue>,
+        mode: ResultMode,
+        options: &ExecuteOptions,
+    ) -> Result<QueryResult> {
+        let warnings = self.validate_execute_options(options)?;
+        let prepared = prepare_postgres_statement(query, params)?;
+        reject_unsupported_copy_sql(&prepared.statement)?;
+        enforce_read_only_sql_guard(
+            self.read_only,
+            self.transaction_status != TransactionStatus::Idle,
+            options,
+            &prepared.statement,
+        )?;
+        let mut result = if self.needs_autocommit_read_only(options)? {
+            self.execute_extended_read_only_autocommit_with_timeout(&prepared, Some(mode), options)
                 .await?
         } else {
             self.execute_extended_with_timeout(&prepared, Some(mode), options)
@@ -2583,6 +2700,13 @@ impl AsyncConnection for PostgresConnection {
         exec_options: &ExecuteOptions,
     ) -> Result<(StreamCursor, Vec<DriverWarning>)> {
         let warnings = self.validate_execute_options(exec_options)?;
+        reject_unsupported_copy_sql(query)?;
+        enforce_read_only_sql_guard(
+            self.read_only,
+            self.transaction_status != TransactionStatus::Idle,
+            exec_options,
+            query,
+        )?;
         let fetch_size = i32::try_from(options.validate_fetch_size()?)
             .map_err(|_| NetError::ProtocolError("Stream fetch_size overflows i32".to_string()))?;
 
@@ -3525,6 +3649,87 @@ mod tests {
         .expect("the connection must be reusable after a cancelled read-only execute");
         assert!(result.columns.is_empty());
         assert_eq!(conn.last_command_tag(), Some("SELECT 1"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_in_transaction_execute_uses_extended_protocol() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let batch = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(batch.syncs, 1);
+            assert!(
+                batch.queries.is_empty(),
+                "read-only in-transaction execute must never use simple query: {:?}",
+                batch.queries
+            );
+            assert_eq!(batch.parses, vec!["SELECT 1".to_string()]);
+
+            let mut response = Vec::new();
+            response.extend_from_slice(&frame(b'1', &[]));
+            response.extend_from_slice(&frame(b'2', &[]));
+            response.extend_from_slice(&frame(b'n', &[]));
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&ready_frame(b'T'));
+            socket.write_all(&response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, true).await;
+        conn.transaction_status = TransactionStatus::InTransaction;
+        let result = conn
+            .execute("SELECT 1", &HashMap::new())
+            .await
+            .expect("in-tx extended select");
+        assert!(result.columns.is_empty());
+        assert_eq!(conn.transaction_status(), TransactionStatus::InTransaction);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn copy_stdout_and_stdin_refused_before_wire_and_connection_stays_usable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Only the final `SELECT 1` should reach the wire!
+            let batch = read_frontend_batch(&mut socket).await.unwrap();
+            assert_eq!(batch.queries, vec!["SELECT 1".to_string()]);
+            let mut response = Vec::new();
+            response.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+            response.extend_from_slice(&ready_frame(b'I'));
+            socket.write_all(&response).await.unwrap();
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut conn = fake_connection(client, false).await;
+        for copy_sql in ["COPY (SELECT 1) TO STDOUT", "COPY t FROM STDIN"] {
+            let err_exec = conn
+                .execute(copy_sql, &HashMap::new())
+                .await
+                .expect_err("COPY streaming must fail");
+            assert_eq!(
+                err_exec.code(),
+                voyager_ogm::ErrorCode::UnsupportedFeature,
+                "{err_exec:?}"
+            );
+            assert!(err_exec.to_string().contains("SELECT"), "{err_exec}");
+            let err_stream = conn
+                .open_stream(copy_sql, &HashMap::new(), &StreamOptions::default())
+                .await
+                .expect_err("COPY streaming in open_stream must fail");
+            assert_eq!(
+                err_stream.code(),
+                voyager_ogm::ErrorCode::UnsupportedFeature,
+                "{err_stream:?}"
+            );
+        }
+
+        conn.execute("SELECT 1", &HashMap::new())
+            .await
+            .expect("connection stays usable after client-side COPY refusal");
         server.await.unwrap();
     }
 }

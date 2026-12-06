@@ -18,7 +18,7 @@ pub struct PostgresTransaction<'a> {
 impl<'a> PostgresTransaction<'a> {
     /// Begins a new transaction on the given PostgreSQL connection.
     pub async fn begin(conn: &'a mut PostgresConnection) -> Result<Self> {
-        conn.execute_simple("BEGIN;").await?;
+        conn.begin_transaction().await?;
         Ok(Self {
             conn,
             is_active: true,
