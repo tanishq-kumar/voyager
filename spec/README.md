@@ -370,7 +370,7 @@ position: each value must be a tagged expression such as `["lit", "Alice"]` or
 `["lit", value]` hint. Inline properties compile to the equivalent pattern in
 openCypher, Apache AGE and ISO GQL; SQL:PGQ renders the same values as
 `WHERE` predicates inside its node/edge pattern (for example
-`(p IS Person WHERE p.name = $p0)`).
+`(p IS Person WHERE p.name = $__v0)`).
 
 ---
 
@@ -629,7 +629,7 @@ the filter in the `WITH` that defines the alias:
 }
 ```
 
-That compiles to `MATCH (p:Person) WITH p.name AS n WHERE n > $p0 RETURN n`.
+That compiles to `MATCH (p:Person) WITH p.name AS n WHERE n > $__v0 RETURN n`.
 
 ### Mutations after `WITH`
 

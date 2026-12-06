@@ -63,21 +63,21 @@
   },
   "expected": {
     "cypher": {
-      "statement": "MATCH (root:Root)-[]-(i) WHERE (i.var > $p0) AND i:TextNode RETURN i.var",
+      "statement": "MATCH (root:Root)-[]-(i) WHERE (i.var > $__v0) AND i:TextNode RETURN i.var",
       "parameters": {
-        "p0": "te"
+        "__v0": "te"
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (root:Root)-[]-(i) WHERE (i.var > $p0) AND label(i) = 'TextNode' RETURN i.var $$, %s) AS (\"var\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (root:Root)-[]-(i) WHERE (i.var > $__v0) AND label(i) = 'TextNode' RETURN i.var $$, %s) AS (\"var\" agtype)",
       "parameters": {
-        "p0": "te"
+        "__v0": "te"
       }
     },
     "iso_gql": {
-      "statement": "MATCH (root:Root)-[]-(i) WHERE (i.var > $p0) AND i IS TextNode RETURN i.var",
+      "statement": "MATCH (root:Root)-[]-(i) WHERE (i.var > $__v0) AND i IS TextNode RETURN i.var",
       "parameters": {
-        "p0": "te"
+        "__v0": "te"
       }
     },
     "sql_pgq": {

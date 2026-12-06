@@ -1,0 +1,80 @@
+{
+  "description": "A projection-only query has no graph pattern; SQL/PGQ emits a plain SELECT without GRAPH_TABLE.",
+  "spec": {
+    "spec_version": 1,
+    "projections": [
+      [
+        "expr",
+        [
+          "lit",
+          1
+        ],
+        "x"
+      ],
+      [
+        "expr",
+        [
+          "bin",
+          "add",
+          [
+            "lit",
+            2
+          ],
+          [
+            "lit",
+            3
+          ]
+        ],
+        "y"
+      ]
+    ],
+    "distinct": true,
+    "order_by": [
+      [
+        [
+          "ident",
+          "x"
+        ],
+        true
+      ]
+    ],
+    "limit": 5
+  },
+  "expected": {
+    "cypher": {
+      "statement": " RETURN DISTINCT $__v0 AS x, $__v1 AS y ORDER BY x ASC LIMIT 5",
+      "parameters": {
+        "__v0": 1,
+        "__v1": 5
+      }
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$  RETURN DISTINCT $__v0 AS x, $__v1 AS y ORDER BY x ASC LIMIT 5 $$, %s) AS (\"x\" agtype, \"y\" agtype)",
+      "parameters": {
+        "__v0": 1,
+        "__v1": 5
+      }
+    },
+    "iso_gql": {
+      "statement": " RETURN DISTINCT $__v0 AS x, $__v1 AS y ORDER BY x ASC LIMIT 5",
+      "parameters": {
+        "__v1": 5,
+        "__v0": 1
+      }
+    },
+    "sql_pgq": {
+      "statement": "SELECT DISTINCT $__v0 AS \"x\", $__v1 AS \"y\" ORDER BY \"x\" ASC NULLS LAST LIMIT 5",
+      "parameters": {
+        "__v0": 1,
+        "__v1": 5
+      }
+    },
+    "duck_pgq": {
+      "statement": "SELECT DISTINCT $__v0 AS \"x\", $__v1 AS \"y\" ORDER BY \"x\" ASC NULLS LAST LIMIT 5",
+      "parameters": {
+        "__v1": 5,
+        "__v0": 1
+      }
+    }
+  }
+}

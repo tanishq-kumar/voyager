@@ -355,7 +355,7 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
             .where(Person.alias("p").age > 1)
             .return_("name")
         ),
-        "MATCH (p:Person) WITH p.name AS name WHERE p.age > $p0 RETURN name",
+        "MATCH (p:Person) WITH p.name AS name WHERE p.age > $__v0 RETURN name",
     ),
     (
         "with-where-on-a-projected-alias",
@@ -365,7 +365,7 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
             .where(col("n") == "Alice")
             .return_(col("n"))
         ),
-        "MATCH (p:Person) WITH p.name AS n WHERE n = $p0 RETURN n",
+        "MATCH (p:Person) WITH p.name AS n WHERE n = $__v0 RETURN n",
     ),
     (
         "with-order-by-on-an-earlier-variable",
@@ -397,7 +397,7 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
             .set(Person.alias("p").age == 30)
             .return_(Person.alias("p").name)
         ),
-        "MATCH (p:Person) WITH p SET p.age = $p0 RETURN p.name",
+        "MATCH (p:Person) WITH p SET p.age = $__v0 RETURN p.name",
     ),
     (
         "with-projects-load-csv-and-unwind-names",
@@ -408,7 +408,7 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
             .with_(Person.alias("p"), "row", "item")
             .return_("row.name")
         ),
-        "LOAD CSV WITH HEADERS FROM $p0 AS row UNWIND $batch AS item MATCH (p:Person) WITH p, row, item RETURN row.name",
+        "LOAD CSV WITH HEADERS FROM $__v0 AS row UNWIND $batch AS item MATCH (p:Person) WITH p, row, item RETURN row.name",
     ),
     (
         "linear-let-binds-from-its-own-entry-onward",
@@ -418,7 +418,7 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
             .linear_filter(col("limit") > 0)
             .return_(Person.alias("p").name)
         ),
-        "MATCH (p:Person) WITH *, $p0 AS limit WHERE limit > $p1 RETURN p.name",
+        "MATCH (p:Person) WITH *, $__v0 AS limit WHERE limit > $__v1 RETURN p.name",
     ),
     (
         "list-comprehension-variable-is-local",
@@ -431,11 +431,11 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
         "pattern-comprehension-variable-is-local",
         lambda: Query.match(Person.alias("p")).return_(
             friends=pattern_comprehension(
-                path=Query.match(Person.alias("friend")),
+                path=Query.match(Person.alias("p")).to("KNOWS").node(Person.alias("friend")),
                 proj=Person.alias("friend").name,
             )
         ),
-        "MATCH (p:Person) RETURN [(friend:Person) | friend.name] AS friends",
+        "MATCH (p:Person) RETURN [(p:Person)-[:KNOWS]->(friend:Person) | friend.name] AS friends",
     ),
     (
         "exists-subquery-can-read-outer-variables",
@@ -459,7 +459,7 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
             .where(Person.alias("p").age > param("min_age"))
             .return_(one=lit(1))
         ),
-        "MATCH (p:Person) WHERE p.age > $min_age RETURN $p0 AS one",
+        "MATCH (p:Person) WHERE p.age > $min_age RETURN $__v0 AS one",
     ),
     (
         "root-order-by-sees-return-projection-aliases",
@@ -557,7 +557,7 @@ def test_issue_287_corrected_with_where_still_compiles() -> None:
     p = Person.alias("p")
     compiled = Query.match(p).with_(name=p.name).where(p.age > 1).return_("name").compile("cypher")
     assert compiled.statement == (
-        "MATCH (p:Person) WITH p.name AS name WHERE p.age > $p0 RETURN name"
+        "MATCH (p:Person) WITH p.name AS name WHERE p.age > $__v0 RETURN name"
     )
 
 
@@ -583,7 +583,7 @@ DISTINCT_ORDER_BY_CASES: list[tuple[str, Callable[[], Query], Any]] = [
             .return_(Person.alias("p").city, distinct=True)
             .order_by(Person.alias("p").city + 1)
         ),
-        "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.city + $p0 ASC",
+        "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.city + $__v0 ASC",
     ),
     (
         "distinct-return-order-by-aliased-projected-field",

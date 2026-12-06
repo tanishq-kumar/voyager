@@ -1342,7 +1342,10 @@ mod tests {
     fn pattern_comprehension_variable_does_not_leak() {
         let mut builder = person_match();
         let friend = builder.subquery(|q| {
-            q.r#match().node(Some("friend"), vec!["Person"]);
+            q.r#match()
+                .node_var("p")
+                .to_types(vec!["KNOWS"])
+                .node(Some("friend"), vec!["Person"]);
         });
         let projected = builder.ident("friend");
         let comprehension = builder.pattern_comprehension(friend, None, projected);
@@ -1352,7 +1355,10 @@ mod tests {
 
         let mut builder = person_match();
         let friend = builder.subquery(|q| {
-            q.r#match().node(Some("friend"), vec!["Person"]);
+            q.r#match()
+                .node_var("p")
+                .to_types(vec!["KNOWS"])
+                .node(Some("friend"), vec!["Person"]);
         });
         let projected = builder.ident("friend");
         let comprehension = builder.pattern_comprehension(friend, None, projected);

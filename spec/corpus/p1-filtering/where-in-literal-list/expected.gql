@@ -1,1 +1,1 @@
-MATCH (n:Person) WHERE n.name IN [$p0, $p1, $p2] RETURN n.name
+MATCH (n:Person) WHERE n.name IN [$__v0, $__v1, $__v2] RETURN n.name

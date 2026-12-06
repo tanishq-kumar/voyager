@@ -32,7 +32,7 @@ Architectural Analysis of Engine Planner Behavior:
    - Unoptimized queries with top-level WHERE clauses require the engine to scan all label
      nodes before filtering downstream.
    - AstOptimizer automatically hoists single-node predicates into inline pattern maps
-     e.g., `(p:Person {city: $p0})`.
+     e.g., `(p:Person {city: $__v0})`.
    - The engine uses the node property index immediately at Hop 0 to narrow starting candidate
      nodes before executing edge expansions, resulting in up to 1.79x faster execution.
 
@@ -287,7 +287,7 @@ class TestNeo4jLiveMatrix:
 
         res1 = session.execute(q1)
         # Verify optimizer hoisted predicate into pattern property map
-        assert "MATCH (u:MatrixUser {city: $p0})" in res1.statement
+        assert "MATCH (u:MatrixUser {city: $__v0})" in res1.statement
         assert "WHERE" not in res1.statement
 
         # Verify live database execution returned exact matching records
@@ -314,10 +314,10 @@ class TestNeo4jLiveMatrix:
         res2 = session.execute(q2)
         # Verify start and end nodes have hoisted property patterns, with range filter in WHERE
         assert (
-            "MATCH (a:MatrixUser {city: $p0})-[r:MATRIX_FOLLOWS]->(b:MatrixUser {city: $p1})"
+            "MATCH (a:MatrixUser {city: $__v0})-[r:MATRIX_FOLLOWS]->(b:MatrixUser {city: $__v1})"
             in res2.statement
         )
-        assert "WHERE a.age > $p2" in res2.statement
+        assert "WHERE a.age > $__v2" in res2.statement
 
         # Verify live database returned exact relationship match
         records2 = res2.mappings().all()

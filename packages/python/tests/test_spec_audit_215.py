@@ -415,7 +415,7 @@ def test_alias_name_takes_effect_in_an_expr_projection() -> None:
     compiled = compile_cypher(
         {**BASE, "projections": [("expr", ("alias", ("lit", 1), "one"), None)]}
     )
-    assert compiled["statement"] == "MATCH (p:Person) RETURN $p0 AS one"
+    assert compiled["statement"] == "MATCH (p:Person) RETURN $__v0 AS one"
 
 
 def test_alias_name_outside_projection_is_rejected() -> None:
@@ -441,7 +441,7 @@ def test_wrapped_expression_and_nested_subqueries_still_compile() -> None:
             "projections": [("expr", {"spec_version": 1, "expr": ("lit", 7)}, None)],
         }
     )
-    assert wrapped["statement"] == "MATCH (p:Person) RETURN $p0"
+    assert wrapped["statement"] == "MATCH (p:Person) RETURN $__v0"
     exists = compile_cypher(
         {
             **BASE,
@@ -497,8 +497,17 @@ def test_sql_pgq_unsupported_feature_keeps_its_code() -> None:
     ("expression", "fragment"),
     [
         (
-            ("pattern_comp", (("node", "f", ["Person"]),), None, ("prop", "f", "name")),
-            "[(f:Person) | f.name]",
+            (
+                "pattern_comp",
+                (
+                    ("node", "p", []),
+                    ("edge", "outgoing", ["KNOWS"], None),
+                    ("node", "f", ["Person"]),
+                ),
+                None,
+                ("prop", "f", "name"),
+            ),
+            "[(p)-[:KNOWS]->(f:Person) | f.name]",
         ),
         (
             ("exists", (("node", "f", ["Person"]),)),

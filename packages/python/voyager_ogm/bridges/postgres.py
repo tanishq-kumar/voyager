@@ -552,7 +552,7 @@ def _escape_age_cypher_percent(statement: str) -> str:
     """Escapes ``%`` inside AGE Cypher dollar-quoted bodies and literals for psycopg.
 
     psycopg treats any unescaped ``%`` in a parameterized statement as a format
-    placeholder, so a Cypher modulo operator (``p.age % $p0``) or ``%`` inside a
+    placeholder, so a Cypher modulo operator (``p.age % $__v0``) or ``%`` inside a
     Cypher string literal would crash unless doubled to ``%%``, while the outer
     ``cypher(..., %s)`` parameter placeholder outside ``$$ ... $$`` must stay
     ``%s``.

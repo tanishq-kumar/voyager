@@ -92,26 +92,26 @@ def test_create_relationship_compiles_exact_statements_for_all_dialects() -> Non
 
     cypher = query.compile("cypher")
     assert cypher.statement == (
-        "MATCH (a:Feat192Person {id: $p0}) "
-        "MATCH (b:Feat192Person {id: $p1}) "
-        "CREATE (a)-[:FEAT192_KNOWS {since: $p2}]->(b)"
+        "MATCH (a:Feat192Person {id: $__v0}) "
+        "MATCH (b:Feat192Person {id: $__v1}) "
+        "CREATE (a)-[:FEAT192_KNOWS {since: $__v2}]->(b)"
     )
-    assert cypher.parameters == {"p0": 1, "p1": 2, "p2": 2024}
+    assert cypher.parameters == {"__v0": 1, "__v1": 2, "__v2": 2024}
 
     gql = query.compile("iso_gql")
     assert gql.statement == (
-        "MATCH (a:Feat192Person {id: $p0}) "
-        "MATCH (b:Feat192Person {id: $p1}) "
-        "INSERT (a)-[:FEAT192_KNOWS {since: $p2}]->(b)"
+        "MATCH (a:Feat192Person {id: $__v0}) "
+        "MATCH (b:Feat192Person {id: $__v1}) "
+        "INSERT (a)-[:FEAT192_KNOWS {since: $__v2}]->(b)"
     )
     assert gql.parameters == cypher.parameters
 
     age = query.compile("age", graph_name="feat192_graph")
     assert age.statement == (
         "SELECT * FROM cypher('feat192_graph', $$ "
-        "MATCH (a:Feat192Person) WHERE a.id = $p0 "
-        "MATCH (b:Feat192Person) WHERE b.id = $p1 "
-        "CREATE (a)-[:FEAT192_KNOWS {since: $p2}]->(b)"
+        "MATCH (a:Feat192Person) WHERE a.id = $__v0 "
+        "MATCH (b:Feat192Person) WHERE b.id = $__v1 "
+        "CREATE (a)-[:FEAT192_KNOWS {since: $__v2}]->(b)"
         ' $$, %s) AS ("result" agtype)'
     )
     assert age.parameters == cypher.parameters
@@ -133,9 +133,9 @@ def test_create_relationship_accepts_alias_strings_and_optional_variable() -> No
     compiled = query.compile("cypher")
     assert compiled.statement == (
         "MATCH (a:Feat192Person) MATCH (b:Feat192Person) "
-        "CREATE (a)-[r:FEAT192_KNOWS {since: $p0}]->(b)"
+        "CREATE (a)-[r:FEAT192_KNOWS {since: $__v0}]->(b)"
     )
-    assert compiled.parameters == {"p0": 2024}
+    assert compiled.parameters == {"__v0": 2024}
 
 
 def test_create_relationship_uses_explicit_instance_alias() -> None:
@@ -152,7 +152,7 @@ def test_create_relationship_uses_explicit_instance_alias() -> None:
     )
     assert compiled.statement == (
         "MATCH (a:Feat192Person) MATCH (b:Feat192Person) "
-        "CREATE (a)-[r:FEAT192_KNOWS {since: $p0}]->(b) RETURN r.since"
+        "CREATE (a)-[r:FEAT192_KNOWS {since: $__v0}]->(b) RETURN r.since"
     )
 
 
@@ -167,7 +167,7 @@ def test_create_relationship_respects_direction() -> None:
     )
     assert incoming.statement == (
         "MATCH (a:Feat192Person) MATCH (b:Feat192Person) "
-        "CREATE (a)<-[:FEAT192_INCOMING {since: $p0}]-(b)"
+        "CREATE (a)<-[:FEAT192_INCOMING {since: $__v0}]-(b)"
     )
 
     undirected = (
@@ -178,7 +178,7 @@ def test_create_relationship_respects_direction() -> None:
     )
     assert undirected.statement == (
         "MATCH (a:Feat192Person) MATCH (b:Feat192Person) "
-        "CREATE (a)-[:FEAT192_UNDIRECTED {since: $p0}]->(b)"
+        "CREATE (a)-[:FEAT192_UNDIRECTED {since: $__v0}]->(b)"
     )
 
 
@@ -191,9 +191,9 @@ def test_create_relationship_writes_relationship_defaults() -> None:
     compiled = Query.match(a).match(b).create_relationship(a, rel, b).compile("cypher")
     assert compiled.statement == (
         "MATCH (a:Feat192Person) MATCH (b:Feat192Person) "
-        "CREATE (a)-[:FEAT192_DEFAULTED {since: $p0, note: $p1}]->(b)"
+        "CREATE (a)-[:FEAT192_DEFAULTED {since: $__v0, note: $__v1}]->(b)"
     )
-    assert compiled.parameters == {"p0": 2024, "p1": "default"}
+    assert compiled.parameters == {"__v0": 2024, "__v1": "default"}
 
 
 def test_create_relationship_rejects_unbound_alias() -> None:
@@ -222,10 +222,10 @@ def test_merge_relationship_uses_key_policy_and_sets() -> None:
     cypher = query.compile("cypher")
     assert cypher.statement == (
         "MATCH (a:Feat192Person) MATCH (b:Feat192Person) "
-        "MERGE (a)-[r:FEAT192_MERGE {key: $p0, note: $p1}]->(b) "
-        "ON CREATE SET r.score = $p2"
+        "MERGE (a)-[r:FEAT192_MERGE {key: $__v0, note: $__v1}]->(b) "
+        "ON CREATE SET r.score = $__v2"
     )
-    assert cypher.parameters == {"p0": "k1", "p1": "n", "p2": 5}
+    assert cypher.parameters == {"__v0": "k1", "__v1": "n", "__v2": 5}
 
     with pytest.raises(ValueError, match="ON CREATE SET / ON MATCH SET"):
         query.compile("iso_gql")
@@ -238,12 +238,12 @@ def test_merge_relationship_without_variable_uses_instance_alias() -> None:
     compiled = Query.match(a).match(b).merge_relationship(a, rel, b).compile("cypher")
     assert compiled.statement == (
         "MATCH (a:Feat192Person) MATCH (b:Feat192Person) "
-        f"MERGE (a)-[{rel.alias}:FEAT192_MERGE_KEYED {{key: $p0}}]->(b) "
-        f"ON CREATE SET {rel.alias}.note = $p1, {rel.alias}.score = $p2 "
-        f"ON MATCH SET {rel.alias}.note = $p1"
+        f"MERGE (a)-[{rel.alias}:FEAT192_MERGE_KEYED {{key: $__v0}}]->(b) "
+        f"ON CREATE SET {rel.alias}.note = $__v1, {rel.alias}.score = $__v2 "
+        f"ON MATCH SET {rel.alias}.note = $__v1"
     )
     assert rel.alias == "_feat192_merge_keyed_0"
-    assert compiled.parameters == {"p0": "k1", "p1": "n", "p2": 5}
+    assert compiled.parameters == {"__v0": "k1", "__v1": "n", "__v2": 5}
 
 
 def test_merge_relationship_key_only_omits_auto_alias() -> None:
@@ -254,7 +254,7 @@ def test_merge_relationship_key_only_omits_auto_alias() -> None:
     )
     assert compiled.statement == (
         "MATCH (a:Feat192Person) MATCH (b:Feat192Person) "
-        "MERGE (a)-[:FEAT192_KNOWS {since: $p0}]->(b)"
+        "MERGE (a)-[:FEAT192_KNOWS {since: $__v0}]->(b)"
     )
 
 
@@ -265,9 +265,9 @@ def test_merge_relationship_uses_explicit_instance_alias_without_variable() -> N
     compiled = Query.match(a).match(b).merge_relationship(a, rel, b, variable="r").compile("cypher")
     assert compiled.statement == (
         "MATCH (a:Feat192Person) MATCH (b:Feat192Person) "
-        "MERGE (a)-[r:FEAT192_MERGE_KEYED {key: $p0}]->(b) "
-        "ON CREATE SET r.note = $p1, r.score = $p2 "
-        "ON MATCH SET r.note = $p1"
+        "MERGE (a)-[r:FEAT192_MERGE_KEYED {key: $__v0}]->(b) "
+        "ON CREATE SET r.note = $__v1, r.score = $__v2 "
+        "ON MATCH SET r.note = $__v1"
     )
 
 

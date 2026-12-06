@@ -1,1 +1,1 @@
-MATCH (n {name: $p0}) RETURN n
+MATCH (n {name: $__v0}) RETURN n

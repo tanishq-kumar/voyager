@@ -62,24 +62,24 @@ def test_consumer_emits_native_label_test_per_dialect() -> None:
     cypher = compile_query_from_spec(MATCH_WHERE_5_SPEC, "cypher")
     assert (
         cypher["statement"]
-        == "MATCH (root:Root)-[]-(i) WHERE (i.var > $p0) AND i:TextNode RETURN i.var"
+        == "MATCH (root:Root)-[]-(i) WHERE (i.var > $__v0) AND i:TextNode RETURN i.var"
     )
-    assert cypher["parameters"] == {"p0": "te"}
+    assert cypher["parameters"] == {"__v0": "te"}
 
     age = compile_query_from_spec(MATCH_WHERE_5_SPEC, "age")
     assert (
         age["statement"] == "SELECT * FROM cypher('age_graph', $$ MATCH (root:Root)-[]-(i) "
-        "WHERE (i.var > $p0) AND label(i) = 'TextNode' RETURN i.var $$, %s) "
+        "WHERE (i.var > $__v0) AND label(i) = 'TextNode' RETURN i.var $$, %s) "
         'AS ("var" agtype)'
     )
-    assert age["parameters"] == {"p0": "te"}
+    assert age["parameters"] == {"__v0": "te"}
 
     gql = compile_query_from_spec(MATCH_WHERE_5_SPEC, "iso_gql")
     assert (
         gql["statement"]
-        == "MATCH (root:Root)-[]-(i) WHERE (i.var > $p0) AND i IS TextNode RETURN i.var"
+        == "MATCH (root:Root)-[]-(i) WHERE (i.var > $__v0) AND i IS TextNode RETURN i.var"
     )
-    assert gql["parameters"] == {"p0": "te"}
+    assert gql["parameters"] == {"__v0": "te"}
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])

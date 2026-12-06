@@ -587,6 +587,20 @@ fn check_spec_arity_bounded(
     Ok(())
 }
 
+/// Converts a compiler validation error into an `INVALID_SPEC` error at `path`.
+fn clause_error_at(path: &SpecPath, err: crate::error::Error) -> SpecError {
+    match err {
+        crate::error::Error::InvalidClause(message) => make_spec_err(path, message),
+        other => make_spec_err(path, other.to_string()),
+    }
+}
+
+/// Rejects a parameter name that is not a portable ASCII identifier or that uses
+/// the reserved compiler-generated prefix, reporting the exact JSON Pointer.
+fn check_spec_param_name(name: &str, path: &SpecPath) -> Result<(), SpecError> {
+    crate::emitters::validate_parameter_name(name).map_err(|err| clause_error_at(path, err))
+}
+
 /// Strips one leading `$` from a parameter name.
 fn strip_leading_dollar(name: String) -> String {
     match name.strip_prefix('$') {
@@ -782,6 +796,7 @@ fn handle_param_tuple(
             "Invalid 'param': the parameter name must be a non-empty string.",
         ));
     }
+    check_spec_param_name(&name, &path.index(1))?;
     Ok(builder.param(name))
 }
 
@@ -952,6 +967,8 @@ fn handle_pattern_comp_tuple(
         "[pattern_comp, path_spec, where_filter, proj_expr]",
     )?;
     let path_handle = build_path(builder, &array[1], depth + 1, &path.index(1))?;
+    crate::emitters::validate_pattern_comprehension_path(builder.arena(), path_handle)
+        .map_err(|err| clause_error_at(&path.index(1), err))?;
     let where_filter = if array[2].is_null() {
         None
     } else {
@@ -3510,6 +3527,7 @@ fn parse_pagination(
                 format!("Invalid '{field}': the parameter name must be a non-empty string."),
             ));
         }
+        check_spec_param_name(&name, &path.index(1))?;
         return Ok(PaginationValue::Parameter(name));
     }
     Ok(PaginationValue::Count(parse_non_negative(
@@ -3751,6 +3769,7 @@ fn build_query_internal(
                     "Invalid 'unwinds entry': the parameter name must be a non-empty string.",
                 ));
             }
+            check_spec_param_name(&param_name, &item_path.index(0))?;
             let alias = extract_string(&array[1], &item_path.index(1), "a string alias")?;
             builder.unwind_param(param_name, alias);
             produced_clause = true;
@@ -5127,7 +5146,7 @@ mod tests {
         let result = compile_cypher(&spec).unwrap();
         assert_eq!(
             result.compiled.statement,
-            "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.city + $p0 ASC"
+            "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.city + $__v0 ASC"
         );
     }
 
@@ -5276,7 +5295,7 @@ mod tests {
         let compiled = compile_cypher(&spec).unwrap();
         assert_eq!(
             compiled.compiled.statement,
-            "MATCH (p:Person) WHERE p.age > $p0 WITH p.name AS n RETURN n"
+            "MATCH (p:Person) WHERE p.age > $__v0 WITH p.name AS n RETURN n"
         );
     }
 
@@ -5422,7 +5441,7 @@ mod tests {
         let compiled = compile_cypher(&spec).unwrap();
         assert_eq!(
             compiled.compiled.statement,
-            "MATCH (p:Person) RETURN $p0 AS one"
+            "MATCH (p:Person) RETURN $__v0 AS one"
         );
     }
 

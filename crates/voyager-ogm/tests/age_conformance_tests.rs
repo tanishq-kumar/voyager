@@ -26,23 +26,23 @@ fn test_age_single_node_and_projections() {
     let mut age = AgeEmitter::new("social_graph");
     let res = age.visit_query(&arena, root).unwrap();
 
-    let expected = "SELECT * FROM cypher('social_graph', $$ MATCH (p:Person) WHERE p.age > $p0 RETURN p.name, p.age $$, %s) AS (\"name\" agtype, \"age\" agtype)";
+    let expected = "SELECT * FROM cypher('social_graph', $$ MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name, p.age $$, %s) AS (\"name\" agtype, \"age\" agtype)";
     assert_eq!(res.statement, expected);
-    assert_eq!(res.parameters.get("p0"), Some(&LiteralValue::Int64(30)));
+    assert_eq!(res.parameters.get("__v0"), Some(&LiteralValue::Int64(30)));
 }
 
 #[test]
 fn test_age_all_operators_and_like_translations() {
     let ops = [
-        (BinaryOp::Eq, "p.age = $p0", LiteralValue::Int64(30)),
-        (BinaryOp::Neq, "p.age <> $p0", LiteralValue::Int64(30)),
-        (BinaryOp::Gt, "p.age > $p0", LiteralValue::Int64(21)),
-        (BinaryOp::Gte, "p.age >= $p0", LiteralValue::Int64(21)),
-        (BinaryOp::Lt, "p.age < $p0", LiteralValue::Int64(65)),
-        (BinaryOp::Lte, "p.age <= $p0", LiteralValue::Int64(65)),
+        (BinaryOp::Eq, "p.age = $__v0", LiteralValue::Int64(30)),
+        (BinaryOp::Neq, "p.age <> $__v0", LiteralValue::Int64(30)),
+        (BinaryOp::Gt, "p.age > $__v0", LiteralValue::Int64(21)),
+        (BinaryOp::Gte, "p.age >= $__v0", LiteralValue::Int64(21)),
+        (BinaryOp::Lt, "p.age < $__v0", LiteralValue::Int64(65)),
+        (BinaryOp::Lte, "p.age <= $__v0", LiteralValue::Int64(65)),
         (
             BinaryOp::In,
-            "p.age IN $p0",
+            "p.age IN $__v0",
             LiteralValue::List(vec![
                 LiteralValue::String("London".into()),
                 LiteralValue::String("Paris".into()),
@@ -50,22 +50,22 @@ fn test_age_all_operators_and_like_translations() {
         ),
         (
             BinaryOp::NotIn,
-            "NOT (p.age IN $p0)",
+            "NOT (p.age IN $__v0)",
             LiteralValue::List(vec![LiteralValue::String("Rome".into())]),
         ),
         (
             BinaryOp::Contains,
-            "p.age CONTAINS $p0",
+            "p.age CONTAINS $__v0",
             LiteralValue::String("don".into()),
         ),
         (
             BinaryOp::StartsWith,
-            "p.age STARTS WITH $p0",
+            "p.age STARTS WITH $__v0",
             LiteralValue::String("Al".into()),
         ),
         (
             BinaryOp::EndsWith,
-            "p.age ENDS WITH $p0",
+            "p.age ENDS WITH $__v0",
             LiteralValue::String("ce".into()),
         ),
     ];
@@ -86,7 +86,7 @@ fn test_age_all_operators_and_like_translations() {
             "Failed for AGE op {op:?}: {}",
             res.statement
         );
-        assert_eq!(res.parameters.get("p0"), Some(&lit));
+        assert_eq!(res.parameters.get("__v0"), Some(&lit));
     }
 }
 
@@ -105,10 +105,10 @@ fn test_age_directed_traversal_with_aliases() {
     let mut age = AgeEmitter::new("age_graph");
     let res = age.visit_query(&arena, root).unwrap();
 
-    let expected = "SELECT * FROM cypher('age_graph', $$ MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.name = $p0 RETURN a.name AS source, b.name AS target $$, %s) AS (\"source\" agtype, \"target\" agtype)";
+    let expected = "SELECT * FROM cypher('age_graph', $$ MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.name = $__v0 RETURN a.name AS source, b.name AS target $$, %s) AS (\"source\" agtype, \"target\" agtype)";
     assert_eq!(res.statement, expected);
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&LiteralValue::String("Alice".to_string()))
     );
 }
@@ -199,10 +199,10 @@ fn test_age_mutation_wrappers() {
     assert!(
         res_m
             .statement
-            .contains("MERGE (p:Person) ON CREATE SET p.name = $p0")
+            .contains("MERGE (p:Person) ON CREATE SET p.name = $__v0")
     );
     assert_eq!(
-        res_m.parameters.get("p0"),
+        res_m.parameters.get("__v0"),
         Some(&LiteralValue::String("Eva".into()))
     );
 }

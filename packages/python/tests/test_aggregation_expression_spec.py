@@ -102,7 +102,8 @@ def _make_list_comp() -> Expression:
 
 
 def _make_pattern_comp() -> Expression:
-    return PatternCompExpr(Query.match(_person()), PropExpr("p", "name"))
+    path = Query.match(_person()).to("KNOWS").node(_person("f"))
+    return PatternCompExpr(path, PropExpr("p", "name"))
 
 
 def _make_exists() -> Expression:

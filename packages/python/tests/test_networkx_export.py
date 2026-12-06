@@ -244,7 +244,7 @@ def test_session_query_fluent_to_networkx():
     assert graph.number_of_nodes() == 2
     assert 1 in graph.nodes or "1" in graph.nodes
     assert len(bridge.executed_queries) == 1
-    assert "WHERE p.age > $p0" in bridge.executed_queries[0][0]
+    assert "WHERE p.age > $__v0" in bridge.executed_queries[0][0]
 
 
 @pytest.mark.asyncio

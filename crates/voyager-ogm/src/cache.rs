@@ -2,7 +2,7 @@
 //!
 //! Provides an in-memory, thread-safe Least Recently Used (LRU) query compilation cache.
 //! Eliminates repetitive AST traversals and string allocations for high-frequency queries
-//! while preserving deterministic parameter keys (`$p0`, `$p1`) to maximize server-side
+//! while preserving deterministic parameter keys (`$__v0`, `$__v1`) to maximize server-side
 //! database execution plan cache hit rates.
 
 use std::collections::{HashMap, VecDeque};

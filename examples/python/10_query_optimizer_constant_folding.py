@@ -93,7 +93,7 @@ def main():
     # -------------------------------------------------------------------------
     # 3. Predicate Pushdown Enabled via Constant Folding
     # -------------------------------------------------------------------------
-    # In openCypher/GQL, inline patterns {age: $p0} cannot contain binary operators.
+    # In openCypher/GQL, inline patterns {age: $__v0} cannot contain binary operators.
     # Constant folding reduces (10 + 15) to 25, enabling Pass 2 to hoist the property!
     q3 = Query.match(u).where(u.age == (10 + 15)).return_(u.name)
     unopt3 = q3.compile("cypher", optimize=False)
@@ -102,7 +102,7 @@ def main():
     print("[3] Index Seek Predicate Pushdown Hoisting:")
     print(f"  Unoptimized Cypher :\n    {unopt3.statement}")
     print(f"  Optimized Cypher   :\n    {opt3.statement}")
-    print("  -> Hoisted {age: $p0} directly into node pattern for O(1) B-tree/hash index seek.\n")
+    print("  -> Hoisted {age: $__v0} directly into node pattern for O(1) B-tree/hash index seek.\n")
 
     # -------------------------------------------------------------------------
     # 4. Multi-Dialect Optimized Emission

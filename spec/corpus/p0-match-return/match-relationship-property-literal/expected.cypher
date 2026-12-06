@@ -1,1 +1,1 @@
-MATCH (node)-[r:KNOWS {name: $p0}]->(a) RETURN a
+MATCH (node)-[r:KNOWS {name: $__v0}]->(a) RETURN a

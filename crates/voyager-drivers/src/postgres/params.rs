@@ -9,7 +9,7 @@
 //! * Apache AGE compiled statements keep a single driver `%s` placeholder for
 //!   the agtype parameter map outside their `$$ ... $$` Cypher body. It becomes
 //!   `$1` and the entire parameter map is bound as one JSON text value.
-//! * Everything else uses the compiled `$name` placeholders (`$p0`, `$batch`,
+//! * Everything else uses the compiled `$name` placeholders (`$__v0`, `$batch`,
 //!   ...). They become `$1`, `$2`, ... in order of first appearance. Repeated
 //!   names reuse the same positional placeholder.
 //!

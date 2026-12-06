@@ -3,7 +3,7 @@
 Ingests and validates official Apache AGE regression scenarios:
 1. SELECT * FROM cypher('graph_name', $$ MATCH ... $$) AS (...) wrapper generation
 2. agtype composite projection mapping for single & multi-column queries
-3. Parameter isolation ($p0, $p1) across PostgreSQL SQL/Cypher boundary
+3. Parameter isolation ($__v0, $__v1) across PostgreSQL SQL/Cypher boundary
 4. Multi-hop path chains: (a)-[:KNOWS]->(b)-[:WORKS_AT]->(c)
 5. Variable-length path repetition: [:KNOWS*1..3]
 6. Directed, incoming, and undirected traversals
@@ -72,21 +72,25 @@ def _reset():
 @pytest.mark.parametrize(
     ("expr_builder", "expected_fragment", "expected_params"),
     [
-        (lambda p: p.age == 30, "p.age = $p0", {"p0": 30}),
-        (lambda p: p.age != 30, "p.age <> $p0", {"p0": 30}),
-        (lambda p: p.age > 21, "p.age > $p0", {"p0": 21}),
-        (lambda p: p.age >= 21, "p.age >= $p0", {"p0": 21}),
-        (lambda p: p.age < 65, "p.age < $p0", {"p0": 65}),
-        (lambda p: p.age <= 65, "p.age <= $p0", {"p0": 65}),
-        (lambda p: p.city.in_(["London", "Paris"]), "p.city IN $p0", {"p0": ["London", "Paris"]}),
+        (lambda p: p.age == 30, "p.age = $__v0", {"__v0": 30}),
+        (lambda p: p.age != 30, "p.age <> $__v0", {"__v0": 30}),
+        (lambda p: p.age > 21, "p.age > $__v0", {"__v0": 21}),
+        (lambda p: p.age >= 21, "p.age >= $__v0", {"__v0": 21}),
+        (lambda p: p.age < 65, "p.age < $__v0", {"__v0": 65}),
+        (lambda p: p.age <= 65, "p.age <= $__v0", {"__v0": 65}),
+        (
+            lambda p: p.city.in_(["London", "Paris"]),
+            "p.city IN $__v0",
+            {"__v0": ["London", "Paris"]},
+        ),
         (
             lambda p: p.city.not_in(["Rome", "Tokyo"]),
-            "NOT (p.city IN $p0)",
-            {"p0": ["Rome", "Tokyo"]},
+            "NOT (p.city IN $__v0)",
+            {"__v0": ["Rome", "Tokyo"]},
         ),
-        (lambda p: p.city.contains("don"), "p.city CONTAINS $p0", {"p0": "don"}),
-        (lambda p: p.name.startswith("Al"), "p.name STARTS WITH $p0", {"p0": "Al"}),
-        (lambda p: p.name.endswith("ce"), "p.name ENDS WITH $p0", {"p0": "ce"}),
+        (lambda p: p.city.contains("don"), "p.city CONTAINS $__v0", {"__v0": "don"}),
+        (lambda p: p.name.startswith("Al"), "p.name STARTS WITH $__v0", {"__v0": "Al"}),
+        (lambda p: p.name.endswith("ce"), "p.name ENDS WITH $__v0", {"__v0": "ce"}),
     ],
     ids=[
         "age_eq",
@@ -138,14 +142,14 @@ def test_age_multi_hop_traversal_chain():
 
     expected_cypher = (
         "MATCH (a:Person)-[r1:KNOWS]->(b:Person)-[r2:WORKS_AT]->(c:Company) "
-        "WHERE a.name = $p0 "
+        "WHERE a.name = $__v0 "
         "RETURN a.name AS person, b.name AS colleague, c.name AS company"
     )
     assert (
         f'SELECT * FROM cypher(\'corp_graph\', $$ {expected_cypher} $$, %s) AS ("person" agtype, "colleague" agtype, "company" agtype)'
         == compiled.statement
     )
-    assert compiled.parameters == {"p0": "Alice"}
+    assert compiled.parameters == {"__v0": "Alice"}
 
 
 @pytest.mark.parametrize(
@@ -239,9 +243,10 @@ def test_age_dml_mutations():
     q_merge = Query.merge(p).on_create_set(p.name == "Eva").on_match_set(p.age == 30)
     c_merge = q_merge.compile("apache_age", graph_name="age_graph")
     assert (
-        "MERGE (p:Person) ON CREATE SET p.name = $p0 ON MATCH SET p.age = $p1" in c_merge.statement
+        "MERGE (p:Person) ON CREATE SET p.name = $__v0 ON MATCH SET p.age = $__v1"
+        in c_merge.statement
     )
-    assert c_merge.parameters == {"p0": "Eva", "p1": 30}
+    assert c_merge.parameters == {"__v0": "Eva", "__v1": 30}
 
     # SET properties
     q_set = (
@@ -249,22 +254,22 @@ def test_age_dml_mutations():
     )
     c_set = q_set.compile("apache_age", graph_name="age_graph")
     assert (
-        "MATCH (p:Person) WHERE p.name = $p0 SET p.age = $p1, p.city = $p2 RETURN p.name"
+        "MATCH (p:Person) WHERE p.name = $__v0 SET p.age = $__v1, p.city = $__v2 RETURN p.name"
         in c_set.statement
     )
     assert 'AS ("name" agtype)' in c_set.statement
-    assert c_set.parameters == {"p0": "Dan", "p1": 45, "p2": "Oxford"}
+    assert c_set.parameters == {"__v0": "Dan", "__v1": 45, "__v2": "Oxford"}
 
     # REMOVE property
     q_rem = Query.match(p).where(p.name == "Dan").remove(p.city)
     c_rem = q_rem.compile("apache_age", graph_name="age_graph")
-    assert "MATCH (p:Person) WHERE p.name = $p0 REMOVE p.city" in c_rem.statement
+    assert "MATCH (p:Person) WHERE p.name = $__v0 REMOVE p.city" in c_rem.statement
 
     # DETACH DELETE
     q_del = Query.match(p).where(p.age < 18).detach_delete(p)
     c_del = q_del.compile("apache_age", graph_name="age_graph")
-    assert "MATCH (p:Person) WHERE p.age < $p0 DETACH DELETE p" in c_del.statement
-    assert c_del.parameters == {"p0": 18}
+    assert "MATCH (p:Person) WHERE p.age < $__v0 DETACH DELETE p" in c_del.statement
+    assert c_del.parameters == {"__v0": 18}
 
 
 # ---------------------------------------------------------------------------
@@ -385,9 +390,9 @@ def test_live_age_pushed_equality_preserves_list_and_map_semantics():
 
             # Default optimization keeps pushed filters in WHERE for AGE
             assert (
-                "WHERE p.tags = $p0" in q_sub_tags.compile("age", graph_name=graph_name).statement
+                "WHERE p.tags = $__v0" in q_sub_tags.compile("age", graph_name=graph_name).statement
             )
-            assert "WHERE p.m = $p0" in q_sub_map.compile("age", graph_name=graph_name).statement
+            assert "WHERE p.m = $__v0" in q_sub_map.compile("age", graph_name=graph_name).statement
 
             assert len(session.execute(q_sub_tags).all()) == 0
             assert len(session.execute(q_sub_map).all()) == 0

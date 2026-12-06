@@ -126,7 +126,7 @@ query = (
 cypher = query.compile("cypher")
 print(cypher.statement)
 # MATCH (p:Person)-[w:WORKS_AT]->(c:Company)
-# WHERE (p.age >= $p0) AND (c.name = $p1)
+# WHERE (p.age >= $__v0) AND (c.name = $__v1)
 # RETURN p.name, p.age, c.name AS company_name
 # ORDER BY p.name ASC LIMIT 10
 

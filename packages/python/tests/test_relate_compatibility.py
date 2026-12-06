@@ -311,9 +311,9 @@ def test_relate_and_neo4j_query_parity():
     compiled = q.compile("cypher")
     assert (
         compiled.statement
-        == "MATCH (_relateperson_0:RelatePerson)-[r:LIVES_IN]->(_relatecity_0:RelateCity {name: $p0}) WHERE _relateperson_0.age > $p1 RETURN _relateperson_0.name, _relatecity_0.name"
+        == "MATCH (_relateperson_0:RelatePerson)-[r:LIVES_IN]->(_relatecity_0:RelateCity {name: $__v0}) WHERE _relateperson_0.age > $__v1 RETURN _relateperson_0.name, _relatecity_0.name"
     )
-    assert compiled.parameters == {"p0": "London", "p1": 21}
+    assert compiled.parameters == {"__v0": "London", "__v1": 21}
 
 
 def test_relate_neo4j_kernel_metadata_parity(relate_conn):

@@ -1,1 +1,1 @@
-MATCH (a:Person {name: $p0})-[r1:KNOWS]-(b:Person)-[r2:KNOWS]-(c:Person) RETURN b.name AS b_name, c.name AS c_name
+MATCH (a:Person {name: $__v0})-[r1:KNOWS]-(b:Person)-[r2:KNOWS]-(c:Person) RETURN b.name AS b_name, c.name AS c_name

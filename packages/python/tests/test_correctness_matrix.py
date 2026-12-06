@@ -59,11 +59,11 @@ def test_multi_label_node_generation_and_compilation():
 
     cypher = query.compile("cypher")
     assert "MATCH (p:Person:Actor:Producer)" in cypher.statement
-    assert cypher.parameters == {"p0": 30}
+    assert cypher.parameters == {"__v0": 30}
 
     gql = query.compile("iso_gql")
     assert "MATCH (p:Person&Actor&Producer)" in gql.statement
-    assert gql.parameters == {"p0": 30}
+    assert gql.parameters == {"__v0": 30}
 
 
 def test_deep_20_hop_linear_path_compilation():
@@ -89,22 +89,24 @@ def test_all_comparison_operators_correctness():
     p = MultiLabelPerson.alias("p")
 
     q1 = Query.match(p).where(p.age == 25).return_(p.name).compile("cypher")
-    assert "(p:Person:Actor:Producer {age: $p0})" in q1.statement and q1.parameters == {"p0": 25}
+    assert "(p:Person:Actor:Producer {age: $__v0})" in q1.statement and q1.parameters == {
+        "__v0": 25
+    }
 
     q2 = Query.match(p).where(p.age > 25).return_(p.name).compile("cypher")
-    assert "WHERE p.age > $p0" in q2.statement and q2.parameters == {"p0": 25}
+    assert "WHERE p.age > $__v0" in q2.statement and q2.parameters == {"__v0": 25}
 
     q3 = Query.match(p).where(p.age >= 25).return_(p.name).compile("cypher")
-    assert "WHERE p.age >= $p0" in q3.statement and q3.parameters == {"p0": 25}
+    assert "WHERE p.age >= $__v0" in q3.statement and q3.parameters == {"__v0": 25}
 
     q4 = Query.match(p).where(p.age < 25).return_(p.name).compile("cypher")
-    assert "WHERE p.age < $p0" in q4.statement and q4.parameters == {"p0": 25}
+    assert "WHERE p.age < $__v0" in q4.statement and q4.parameters == {"__v0": 25}
 
     q5 = Query.match(p).where(p.age <= 25).return_(p.name).compile("cypher")
-    assert "WHERE p.age <= $p0" in q5.statement and q5.parameters == {"p0": 25}
+    assert "WHERE p.age <= $__v0" in q5.statement and q5.parameters == {"__v0": 25}
 
     q6 = Query.match(p).where(p.name.contains("Smith")).return_(p.name).compile("cypher")
-    assert "WHERE p.name CONTAINS $p0" in q6.statement and q6.parameters == {"p0": "Smith"}
+    assert "WHERE p.name CONTAINS $__v0" in q6.statement and q6.parameters == {"__v0": "Smith"}
 
 
 def test_arrow_and_polars_data_integrity_and_null_checks():
@@ -156,9 +158,9 @@ def test_sql_pgq_multi_hop_compilation_accuracy():
     expected = (
         'SELECT * FROM GRAPH_TABLE (hollywood MATCH (p IS "Person") '
         '-[r IS "PRODUCED"]->{1,4} (m IS "Movie") '
-        "WHERE (p.age > $p0) AND (m.budget >= $p1) "
+        "WHERE (p.age > $__v0) AND (m.budget >= $__v1) "
         'COLUMNS (p.name, m.title, m.budget AS "total_budget")) '
         'ORDER BY "name" ASC NULLS LAST LIMIT 25'
     )
     assert compiled.statement == expected
-    assert compiled.parameters == {"p0": 40, "p1": 1000000.0}
+    assert compiled.parameters == {"__v0": 40, "__v1": 1000000.0}

@@ -1,1 +1,1 @@
-MATCH (n:Person) WHERE (n.nickname = $p0) OR (n.age > $p1) RETURN n.name
+MATCH (n:Person) WHERE (n.nickname = $__v0) OR (n.age > $__v1) RETURN n.name
