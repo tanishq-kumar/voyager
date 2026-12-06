@@ -1058,8 +1058,8 @@ async fn live_neo4j_profile_guardrails_block_read_only_and_protected() {
         repo.join("voyager.toml"),
         format!(
             "[migrations]\ndirectory = \"db_migrations\"\nsum_file = \"db_migrations/custom.sum\"\n\n\
-             [profiles.ro]\nuri = {uri:?}\nusername = \"neo4j\"\npassword_env = \"ZZ_CFG492_PW\"\nread_only = true\n\n\
-             [profiles.prod]\nuri = {uri:?}\nusername = \"neo4j\"\npassword_env = \"ZZ_CFG492_PW\"\nprotected = true\nallow_destructive = false\n"
+             [profiles.ro]\nuri = {uri:?}\nusername = \"neo4j\"\npassword_env = \"VOYAGER_ZZ_CFG492_PASSWORD\"\nread_only = true\n\n\
+             [profiles.prod]\nuri = {uri:?}\nusername = \"neo4j\"\npassword_env = \"VOYAGER_ZZ_CFG492_PASSWORD\"\nprotected = true\nallow_destructive = false\n"
         ),
     )
     .unwrap();
@@ -1071,7 +1071,7 @@ async fn live_neo4j_profile_guardrails_block_read_only_and_protected() {
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("VOYAGER_PROFILE")
             .env_remove("VOYAGER_URI")
-            .env("ZZ_CFG492_PW", "voyagerpass123")
+            .env("VOYAGER_ZZ_CFG492_PASSWORD", "voyagerpass123")
             .args(args)
             .output()
             .expect("run voyager binary")
@@ -2171,7 +2171,7 @@ async fn live_pg19_and_neo4j_protected_stale_progress_read_only_and_clear_count(
         fs::write(
             tmp.path().join("voyager.toml"),
             format!(
-                "[profiles.ro]\nuri = \"{ro_uri}\"\nusername = \"postgres\"\npassword_env = \"ZZ_FIX1204_PG_PW\"\nread_only = true\n"
+                "[profiles.ro]\nuri = \"{ro_uri}\"\nusername = \"postgres\"\npassword_env = \"VOYAGER_ZZ_FIX1204_PG_PASSWORD\"\nread_only = true\n"
             ),
         )
         .unwrap();
@@ -2181,7 +2181,7 @@ async fn live_pg19_and_neo4j_protected_stale_progress_read_only_and_clear_count(
                 .args(args)
                 .env("HOME", tmp.path())
                 .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
-                .env("ZZ_FIX1204_PG_PW", "voyagerpass123")
+                .env("VOYAGER_ZZ_FIX1204_PG_PASSWORD", "voyagerpass123")
                 .env_remove("VOYAGER_URI")
                 .env_remove("VOYAGER_PROFILE")
                 .output()
@@ -2708,7 +2708,7 @@ async fn live_falkordb_and_age_target_identity_parity_and_database_retarget() {
         fs::write(
             tmp.path().join("voyager.toml"),
             format!(
-                "[profiles.age_g]\nuri = \"age://postgres@{}:5455/voyager_graph?graph={age_graph}\"\npassword_env = \"ZZ_FIX1206_AGE_PW\"\ndialect = \"age\"\n",
+                "[profiles.age_g]\nuri = \"age://postgres@{}:5455/voyager_graph?graph={age_graph}\"\npassword_env = \"VOYAGER_ZZ_FIX1206_AGE_PASSWORD\"\ndialect = \"age\"\n",
                 host()
             ),
         )
@@ -2720,7 +2720,7 @@ async fn live_falkordb_and_age_target_identity_parity_and_database_retarget() {
                 .args(args)
                 .env("HOME", tmp.path())
                 .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
-                .env("ZZ_FIX1206_AGE_PW", "voyagerpass123")
+                .env("VOYAGER_ZZ_FIX1206_AGE_PASSWORD", "voyagerpass123")
                 .env_remove("VOYAGER_URI")
                 .env_remove("VOYAGER_PROFILE")
                 .env_remove("VOYAGER_DIALECT")

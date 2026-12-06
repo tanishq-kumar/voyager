@@ -2181,3 +2181,383 @@ fn pgq_graph_sync_in_a_raw_revision_uses_non_raw_steps() {
         revision.steps
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn raw_file_symlink_outside_migrations_dir_is_refused_without_reading_it() {
+    let tmp = tempdir().expect("tempdir");
+    let outside = tempdir().expect("outside");
+    fs::write(outside.path().join("secret.cypher"), "TOPSECRET_RAWSYM").unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.cypher"),
+        tmp.path().join("raw.cypher"),
+    )
+    .unwrap();
+    write_json(
+        tmp.path(),
+        "0001_raw.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_raw".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::RawFile {
+                dialect: None,
+                path: "raw.cypher".to_string(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+
+    let err = load_migrations_dir(tmp.path()).expect_err("outside symlink refused");
+    assert_eq!(err.code(), ErrorCode::MigrationError);
+    let message = err.to_string();
+    assert!(message.contains("raw.cypher"), "{message}");
+    assert!(
+        !message.contains("TOPSECRET_RAWSYM"),
+        "leaked file body: {message}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn revision_file_symlink_outside_migrations_dir_is_refused() {
+    let tmp = tempdir().expect("tempdir");
+    let outside = tempdir().expect("outside");
+    fs::write(outside.path().join("secret.json"), "TOPSECRET_REVISION").unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("secret.json"),
+        tmp.path().join("0001.json"),
+    )
+    .unwrap();
+
+    let err = load_migrations_dir(tmp.path()).expect_err("outside revision symlink refused");
+    assert_eq!(err.code(), ErrorCode::MigrationError);
+    let message = err.to_string();
+    assert!(message.contains("0001.json"), "{message}");
+    assert!(
+        !message.contains("TOPSECRET_REVISION"),
+        "leaked file body: {message}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn raw_file_symlink_inside_migrations_dir_keeps_working() {
+    let tmp = tempdir().expect("tempdir");
+    fs::write(tmp.path().join("real.cypher"), "RETURN 1 AS x").unwrap();
+    std::os::unix::fs::symlink(
+        tmp.path().join("real.cypher"),
+        tmp.path().join("link.cypher"),
+    )
+    .unwrap();
+    write_json(
+        tmp.path(),
+        "0001_raw.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_raw".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::RawFile {
+                dialect: None,
+                path: "link.cypher".to_string(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+
+    let chain = load_migrations_dir(tmp.path()).expect("inside symlink stays readable");
+    assert_eq!(chain.revisions.len(), 1);
+    assert!(
+        chain.revisions[0]
+            .raw_files
+            .get("link.cypher")
+            .is_some_and(|body| body.contains("RETURN 1 AS x"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn write_voyager_sum_refuses_a_symlinked_target() {
+    let tmp = tempdir().expect("tempdir");
+    let outside = tempdir().expect("outside");
+    let victim = outside.path().join("victim.txt");
+    fs::write(&victim, "UNTOUCHED").unwrap();
+    std::os::unix::fs::symlink(&victim, tmp.path().join(VOYAGER_SUM_FILENAME)).unwrap();
+    let chain = load_migrations_dir(tmp.path()).expect("empty chain");
+
+    let err = write_voyager_sum(tmp.path(), &chain).expect_err("symlinked sum target refused");
+    assert_eq!(err.code(), ErrorCode::MigrationError);
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED");
+}
+
+#[test]
+fn write_voyager_sum_refuses_a_non_regular_target() {
+    let tmp = tempdir().expect("tempdir");
+    fs::create_dir(tmp.path().join(VOYAGER_SUM_FILENAME)).unwrap();
+    let chain = load_migrations_dir(tmp.path()).expect("empty chain");
+
+    let err = write_voyager_sum(tmp.path(), &chain).expect_err("directory sum target refused");
+    assert_eq!(err.code(), ErrorCode::MigrationError);
+}
+
+#[test]
+fn write_voyager_sum_replaces_a_regular_file_atomically() {
+    let tmp = tempdir().expect("tempdir");
+    fs::write(tmp.path().join(VOYAGER_SUM_FILENAME), "stale").unwrap();
+    let chain = load_migrations_dir(tmp.path()).expect("empty chain");
+
+    write_voyager_sum(tmp.path(), &chain).expect("regular target replaced");
+    let text = fs::read_to_string(tmp.path().join(VOYAGER_SUM_FILENAME)).unwrap();
+    assert!(
+        text.starts_with("# Voyager migrations checksum manifest"),
+        "{text}"
+    );
+    assert!(
+        !fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .contains("voyager.sum.tmp")),
+        "temporary file left behind"
+    );
+}
+
+#[test]
+fn split_raw_statements_handles_pg_dollar_ident_escape_and_unicode_strings() {
+    // `$` continues an identifier (`x$$` is an identifier, not a dollar-quote opener).
+    let dollar_ident = "SELECT 1 AS x$$ ; COMMIT; CREATE TABLE zz_fixsec2_c1(a int); SELECT $$p$$";
+    let stmts = split_raw_statements_for_dialect(dollar_ident, Some("sql"));
+    assert_eq!(stmts.len(), 4, "{stmts:#?}");
+    assert_eq!(stmts[0], "SELECT 1 AS x$$");
+    assert_eq!(stmts[1], "COMMIT");
+    assert_eq!(stmts[2], "CREATE TABLE zz_fixsec2_c1(a int)");
+    assert_eq!(stmts[3], "SELECT $$p$$");
+
+    // `E'...'` honours backslash escapes (`\'`).
+    let esc_variant = "SELECT E'\\''; COMMIT; CREATE TABLE zz_fixsec2_c1(a int)";
+    let esc_stmts = split_raw_statements_for_dialect(esc_variant, Some("sql"));
+    assert_eq!(esc_stmts.len(), 3, "{esc_stmts:#?}");
+    assert_eq!(esc_stmts[0], "SELECT E'\\''");
+
+    // `U&'...'` uses standard `''` escaping rather than backslash escaping.
+    let u_esc = "SELECT U&'a''b;c'; SELECT U&'\\\\'; SELECT 2";
+    let u_stmts = split_raw_statements_for_dialect(u_esc, Some("sql"));
+    assert_eq!(u_stmts.len(), 3, "{u_stmts:#?}");
+
+    // Closing dollar tag must equal the opening tag.
+    let mismatched_tag = "SELECT $a$ foo; $b$ bar; $a$; SELECT 2";
+    let m_stmts = split_raw_statements_for_dialect(mismatched_tag, Some("sql"));
+    assert_eq!(m_stmts.len(), 2, "{m_stmts:#?}");
+    assert_eq!(m_stmts[1], "SELECT 2");
+}
+
+#[cfg(unix)]
+#[test]
+fn load_voyager_sum_refuses_symlinks_and_never_echoes_tokens() {
+    let tmp = tempdir().expect("tempdir");
+    let outside = tempdir().expect("outside");
+    let secret = outside.path().join("leak.txt");
+    fs::write(&secret, "rev1 TOPSECRET_TOKEN\n").unwrap();
+    std::os::unix::fs::symlink(&secret, tmp.path().join(VOYAGER_SUM_FILENAME)).unwrap();
+
+    let err = load_voyager_sum(tmp.path()).expect_err("symlinked sum must be refused");
+    assert_eq!(err.code(), ErrorCode::MigrationError);
+    let msg = err.to_string();
+    assert!(!msg.contains("TOPSECRET_TOKEN"), "leaked token: {msg}");
+
+    let err_at = load_voyager_sum_at(&tmp.path().join(VOYAGER_SUM_FILENAME))
+        .expect_err("explicit symlinked sum must be refused");
+    assert_eq!(err_at.code(), ErrorCode::MigrationError);
+
+    // Direct malformed manifest parse must never echo tokens from the file.
+    let parse_err =
+        ChecksumManifest::parse("rev1 TOPSECRET_TOKEN\n").expect_err("invalid digest must fail");
+    let parse_msg = parse_err.to_string();
+    assert!(parse_msg.contains("invalid entry on line 1"), "{parse_msg}");
+    assert!(
+        !parse_msg.contains("TOPSECRET_TOKEN"),
+        "leaked token: {parse_msg}"
+    );
+    assert!(!parse_msg.contains("rev1"), "leaked rev token: {parse_msg}");
+}
+
+#[cfg(unix)]
+#[test]
+fn hardlinked_migration_and_sum_files_are_refused() {
+    let tmp = tempdir().expect("tempdir");
+    let outside = tempdir().expect("outside");
+    let mig_dir = tmp.path().join("mig");
+    fs::create_dir_all(&mig_dir).unwrap();
+
+    // 1) Hardlinked raw migration file
+    let secret_raw = outside.path().join("secret_raw.cypher");
+    fs::write(&secret_raw, "TOPSECRET_HARDLINK\n").unwrap();
+    fs::hard_link(&secret_raw, mig_dir.join("raw.cypher")).unwrap();
+    write_json(
+        &mig_dir,
+        "0001_raw.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_raw".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::RawFile {
+                dialect: None,
+                path: "raw.cypher".to_string(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+    let err_raw = load_migrations_dir(&mig_dir).expect_err("hardlinked raw file refused");
+    assert_eq!(err_raw.code(), ErrorCode::MigrationError);
+    assert!(!err_raw.to_string().contains("TOPSECRET_HARDLINK"));
+
+    // 2) Hardlinked JSON revision file
+    let mig_json = tmp.path().join("mig_json");
+    fs::create_dir_all(&mig_json).unwrap();
+    let outside_json = outside.path().join("secret.json");
+    fs::write(&outside_json, "{}").unwrap();
+    fs::hard_link(&outside_json, mig_json.join("0001.json")).unwrap();
+    let err_json = load_migrations_dir(&mig_json).expect_err("hardlinked json revision refused");
+    assert_eq!(err_json.code(), ErrorCode::MigrationError);
+
+    // 3) Hardlinked standalone raw revision file
+    let mig_standalone = tmp.path().join("mig_standalone");
+    fs::create_dir_all(&mig_standalone).unwrap();
+    let outside_standalone = outside.path().join("standalone.cypher");
+    fs::write(&outside_standalone, "// @voyager id: 0001\nRETURN 1;\n").unwrap();
+    fs::hard_link(&outside_standalone, mig_standalone.join("0001.cypher")).unwrap();
+    let err_standalone =
+        load_migrations_dir(&mig_standalone).expect_err("hardlinked standalone raw file refused");
+    assert_eq!(err_standalone.code(), ErrorCode::MigrationError);
+
+    // 4) Hardlinked voyager.sum (read and write)
+    let mig_sum = tmp.path().join("mig_sum");
+    fs::create_dir_all(&mig_sum).unwrap();
+    let outside_sum = outside.path().join("victim.sum");
+    fs::write(&outside_sum, "# Voyager migrations checksum manifest v1\n").unwrap();
+    fs::hard_link(&outside_sum, mig_sum.join(VOYAGER_SUM_FILENAME)).unwrap();
+    let err_sum_read = load_voyager_sum(&mig_sum).expect_err("hardlinked sum read refused");
+    assert_eq!(err_sum_read.code(), ErrorCode::MigrationError);
+    let chain = load_migrations_dir(&mig_sum).expect("empty chain");
+    let err_sum_write =
+        write_voyager_sum(&mig_sum, &chain).expect_err("hardlinked sum write refused");
+    assert_eq!(err_sum_write.code(), ErrorCode::MigrationError);
+}
+
+#[test]
+fn scan_sql_statements_matches_postgres_scan_l_tricky_inputs() {
+    let cases: &[(&str, &[&[&str]])] = &[
+        (
+            "SELECT 1 -- comment\r; COPY (SELECT 1) TO PROGRAM 'exit 20'",
+            &[
+                &["SELECT", "1"],
+                &[
+                    "COPY",
+                    "(",
+                    "SELECT",
+                    "1",
+                    ")",
+                    "TO",
+                    "PROGRAM",
+                    "'exit 20'",
+                ],
+            ],
+        ),
+        (
+            "SELECT 1 -- crlf\r\n; CREATE TABLE t(a int)",
+            &[
+                &["SELECT", "1"],
+                &["CREATE", "TABLE", "t", "(", "a", "int", ")"],
+            ],
+        ),
+        (
+            "SELECT 1 /* outer /* inner; */ still comment; */; SELECT 2",
+            &[&["SELECT", "1"], &["SELECT", "2"]],
+        ),
+        (
+            "SELECT 1 /* unterminated /*; CREATE TABLE t(a int)",
+            &[&["SELECT", "1"]],
+        ),
+        (
+            "SELECT E'\\\\'; COPY t FROM '/etc/passwd'",
+            &[
+                &["SELECT", "E'\\\\'"],
+                &["COPY", "t", "FROM", "'/etc/passwd'"],
+            ],
+        ),
+        (
+            "SELECT E'\\''; SELECT E'a''b;c'; SELECT 2",
+            &[
+                &["SELECT", "E'\\''"],
+                &["SELECT", "E'a''b;c'"],
+                &["SELECT", "2"],
+            ],
+        ),
+        (
+            "SELECT U&'a\\'; COPY t FROM '/etc/passwd'",
+            &[
+                &["SELECT", "U&'a\\'"],
+                &["COPY", "t", "FROM", "'/etc/passwd'"],
+            ],
+        ),
+        (
+            "SELECT U&\"a\"\"b;c\"; SELECT \"col\"\";x\" FROM t",
+            &[
+                &["SELECT", "U&\"a\"\"b;c\""],
+                &["SELECT", "\"col\"\";x\"", "FROM", "t"],
+            ],
+        ),
+        (
+            "SELECT 1 AS x$$ ; SELECT 2 AS col$tag$; SELECT $$p$$",
+            &[
+                &["SELECT", "1", "AS", "x$$"],
+                &["SELECT", "2", "AS", "col$tag$"],
+                &["SELECT", "$$p$$"],
+            ],
+        ),
+        (
+            "SELECT 123$$; COPY$$ ; SELECT 2",
+            &[&["SELECT", "123", "$$; COPY$$"], &["SELECT", "2"]],
+        ),
+        (
+            "SELECT $a$ one; $b$ two; $ab$ three; $a$; SELECT 2",
+            &[
+                &["SELECT", "$a$ one; $b$ two; $ab$ three; $a$"],
+                &["SELECT", "2"],
+            ],
+        ),
+        (
+            "SELECT\x0b1;\x0bCOPY\x0bt\x0bFROM\x0b'/x'",
+            &[&["SELECT", "1"], &["COPY", "t", "FROM", "'/x'"]],
+        ),
+        (
+            "SELECT SE'a;b'; SELECT 2",
+            &[&["SELECT", "SE", "'a;b'"], &["SELECT", "2"]],
+        ),
+    ];
+
+    for (sql, expected) in cases {
+        let scanned = scan_sql_statements(sql);
+        let actual: Vec<Vec<&str>> = scanned
+            .iter()
+            .map(|stmt| stmt.iter().map(|tok| tok.text).collect())
+            .collect();
+        let expected_vec: Vec<Vec<&str>> = expected.iter().map(|s| s.to_vec()).collect();
+        assert_eq!(actual, expected_vec, "failed for input: {sql:?}");
+    }
+
+    // `split_raw_statements_for_dialect` also ends `--` comments at `\r`.
+    let cr_split = split_raw_statements_for_dialect(
+        "SELECT 1 -- x\r; SET default_transaction_read_only = off; COMMIT; CREATE TABLE zz(a int)",
+        Some("sql"),
+    );
+    assert_eq!(cr_split.len(), 4, "{cr_split:#?}");
+}

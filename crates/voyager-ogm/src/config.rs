@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -445,6 +445,12 @@ pub struct ResolvedVoyagerConfig {
     /// True when `allow_unsupported` was enabled solely by the committed project config file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub project_allow_unsupported_only: bool,
+    /// Committed-profile `password_env` names that `voyager trust` records for this project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub committed_password_env: Vec<String>,
+    /// Committed-profile `password_env` bindings (profile + URI target) for `voyager trust`.
+    #[serde(skip)]
+    pub committed_env_bindings: Vec<TrustedEnvBinding>,
     /// Variables parsed from explicit `--env-file` (excluded from serialization).
     #[serde(skip)]
     env_file_vars: BTreeMap<String, String>,
@@ -523,6 +529,14 @@ pub struct ConfigLoadOptions {
     pub env_overrides: BTreeMap<String, String>,
     /// Ignore ambient `std::env::var` lookups (useful for deterministic isolated tests).
     pub ignore_process_env: bool,
+    /// Internal: let `voyager trust` inspect committed `password_env` names before they are trusted.
+    pub allow_untrusted_committed_env: bool,
+    /// Internal: let `voyager config show` and `voyager trust` inspect out-of-root committed paths.
+    pub allow_outside_committed_paths: bool,
+    /// Explicit `--dir` override for `[migrations] directory` (applied before containment checks).
+    pub migrations_dir: Option<PathBuf>,
+    /// Explicit override for `[migrations] sum_file` (applied before containment checks).
+    pub sum_file: Option<PathBuf>,
     /// CLI `--profile` override.
     pub profile: Option<String>,
     /// CLI `--uri` override.
@@ -558,10 +572,40 @@ pub struct TrustedCommandEntry {
     pub project_root: String,
     /// Redacted `schema_command` string for display; trust verification matches `sha256`.
     pub command: String,
-    /// `sha256:<hex>` digest of the raw `schema_command`.
+    /// `sha256:<hex>` digest of the raw `schema_command` and its project-local inputs.
     pub sha256: String,
+    /// Project-relative files hashed into `sha256`, so a change to any of them invalidates trust.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<TrustedInput>,
+    /// Environment variable names this entry allows a committed profile to read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_env: Vec<String>,
+    /// Per-profile committed `password_env` permissions bound to each profile's URI target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_bindings: Vec<TrustedEnvBinding>,
     /// Unix epoch milliseconds when trusted.
     pub trusted_at_ms: i64,
+}
+
+/// One committed `password_env` approval bound to a profile and its URI scheme/host/port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedEnvBinding {
+    /// Profile name (`[profiles.<name>]`).
+    pub profile: String,
+    /// Environment variable name allowed for this profile.
+    pub password_env: String,
+    /// Normalized `scheme://host[:port]` target of the profile's committed URI (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri_target: Option<String>,
+}
+
+/// One project-relative file whose content is bound to a trust record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedInput {
+    /// Path relative to the project root, using `/` separators.
+    pub path: String,
+    /// `sha256:<hex>` digest of the file content.
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -958,26 +1002,91 @@ fn check_committed_secret_hygiene(raw: &RawVoyagerConfig, path: &Path) -> Result
     Ok(())
 }
 
-fn warn_if_local_config_tracked(local_path: &Path, warnings: &mut Vec<String>) {
+/// Upper bound for the local tracking probe; git must never hang config loading.
+const GIT_TRACKING_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Runs a git command with repository-controlled configuration hooks disabled.
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    command
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.untrackedCache=false",
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn run_git_with_timeout(command: &mut Command, timeout: Duration) -> Option<std::process::Output> {
+    let mut child = command.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalConfigStatus {
+    /// Git confirmed the file is in the repository and not tracked (untracked or ignored).
+    UntrackedOrIgnored,
+    /// Git confirmed the file is tracked in the index.
+    Tracked,
+    /// Tracking status could not be determined (no git repo, git unavailable, error, or timeout).
+    Indeterminate,
+}
+
+fn probe_local_config_status(local_path: &Path) -> LocalConfigStatus {
     let Some(parent) = local_path.parent() else {
-        return;
+        return LocalConfigStatus::Indeterminate;
     };
     let Some(file_name) = local_path.file_name() else {
-        return;
+        return LocalConfigStatus::Indeterminate;
     };
-    if let Ok(output) = Command::new("git")
+    let mut command = git_command();
+    command
         .arg("ls-files")
         .arg("--error-unmatch")
         .arg(file_name)
-        .current_dir(parent)
-        .output()
-        && output.status.success()
-    {
-        warnings.push(format!(
-            "Local override file '{}' is tracked by git; untrack it (`git rm --cached {}`) and add it to .gitignore",
-            local_path.display(),
-            VOYAGER_LOCAL_TOML_FILENAME
-        ));
+        .current_dir(parent);
+    match run_git_with_timeout(&mut command, GIT_TRACKING_PROBE_TIMEOUT) {
+        Some(output) if output.status.success() => LocalConfigStatus::Tracked,
+        Some(output) if output.status.code() == Some(1) => LocalConfigStatus::UntrackedOrIgnored,
+        _ => LocalConfigStatus::Indeterminate,
+    }
+}
+
+fn warn_if_local_config_tracked(local_path: &Path, warnings: &mut Vec<String>) -> bool {
+    match probe_local_config_status(local_path) {
+        LocalConfigStatus::Tracked => {
+            warnings.push(format!(
+                "Local override file '{}' is tracked by git; untrack it (`git rm --cached {}`) and add it to .gitignore",
+                local_path.display(),
+                VOYAGER_LOCAL_TOML_FILENAME
+            ));
+            true
+        }
+        LocalConfigStatus::Indeterminate => true,
+        LocalConfigStatus::UntrackedOrIgnored => false,
     }
 }
 
@@ -1069,11 +1178,185 @@ struct DiscoveredProject {
     project_raw: Option<RawVoyagerConfig>,
     local_config_path: Option<PathBuf>,
     local_raw: Option<RawVoyagerConfig>,
+    local_is_committed: bool,
+}
+
+#[cfg(unix)]
+fn current_unix_uid() -> Option<u32> {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                return rest
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|value| value.parse().ok());
+            }
+        }
+    }
+    let output = Command::new("id").arg("-u").output().ok()?;
+    String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+}
+
+#[cfg(unix)]
+fn config_file_owner_allowed(path: &Path, warnings: &mut Vec<String>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    let owner = metadata.uid();
+    let Some(current) = current_unix_uid() else {
+        return true;
+    };
+    if owner == current || owner == 0 {
+        return true;
+    }
+    warnings.push(format!(
+        "CONFIG_FILE_OWNER_UNTRUSTED: skipping '{}': owner uid {owner} is neither the current user ({current}) nor root; fix file ownership or run from an owned project directory",
+        path.display()
+    ));
+    false
+}
+
+#[cfg(not(unix))]
+fn config_file_owner_allowed(_path: &Path, _warnings: &mut Vec<String>) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn same_filesystem(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(left), fs::metadata(right)) {
+        (Ok(left), Ok(right)) => left.dev() == right.dev(),
+        _ => true,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_filesystem(_left: &Path, _right: &Path) -> bool {
+    true
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+fn check_project_config_candidate(path: &Path, warnings: &mut Vec<String>) -> Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(Error::ConfigError(format!(
+                "Cannot inspect '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(Error::ConfigError(format!(
+            "Refusing symlinked configuration file '{}'",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    Ok(config_file_owner_allowed(path, warnings))
+}
+
+fn find_config_above(stopped_dir: &Path) -> Option<PathBuf> {
+    let mut cursor = stopped_dir.parent()?;
+    for _ in 0..64 {
+        for name in [VOYAGER_TOML_FILENAME, VOYAGER_LOCAL_TOML_FILENAME] {
+            let candidate = cursor.join(name);
+            if fs::symlink_metadata(&candidate)
+                .is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+            {
+                return Some(candidate);
+            }
+        }
+        let pyproject = cursor.join(PYPROJECT_TOML_FILENAME);
+        if fs::symlink_metadata(&pyproject).is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+            && fs::metadata(&pyproject).is_ok_and(|m| m.is_file())
+            && parse_pyproject_voyager(&pyproject).ok().flatten().is_some()
+        {
+            return Some(pyproject);
+        }
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent == cursor {
+            break;
+        }
+        cursor = parent;
+    }
+    None
+}
+
+fn check_pyproject_candidate(
+    path: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Option<RawVoyagerConfig>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(Error::ConfigError(format!(
+                "Cannot inspect '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return Ok(None);
+        }
+        let Ok(content) = fs::read_to_string(path) else {
+            return Ok(None);
+        };
+        let Ok(doc) = toml::from_str::<toml::Value>(&content) else {
+            return Ok(None);
+        };
+        if doc
+            .get("tool")
+            .and_then(|tool| tool.get("voyager"))
+            .is_some()
+        {
+            return Err(Error::ConfigError(format!(
+                "Refusing symlinked configuration file '{}'",
+                path.display()
+            )));
+        }
+        return Ok(None);
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let Some(parsed) = parse_pyproject_voyager(path)? else {
+        return Ok(None);
+    };
+    if !config_file_owner_allowed(path, warnings) {
+        return Ok(None);
+    }
+    Ok(Some(parsed))
 }
 
 fn discover_project_layers(
     start_dir: &Path,
     warnings: &mut Vec<String>,
+) -> Result<DiscoveredProject> {
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    discover_project_layers_with_home(start_dir, warnings, home.as_deref())
+}
+
+fn discover_project_layers_with_home(
+    start_dir: &Path,
+    warnings: &mut Vec<String>,
+    home: Option<&Path>,
 ) -> Result<DiscoveredProject> {
     let mut current = if start_dir.is_file() {
         start_dir.parent().unwrap_or(start_dir).to_path_buf()
@@ -1086,19 +1369,24 @@ fn discover_project_layers(
     let mut project_raw: Option<RawVoyagerConfig> = None;
     let mut local_config_path: Option<PathBuf> = None;
     let mut local_raw: Option<RawVoyagerConfig> = None;
+    let mut local_is_committed = false;
 
     loop {
         if local_config_path.is_none() {
             let candidate_local = current.join(VOYAGER_LOCAL_TOML_FILENAME);
-            if candidate_local.is_file() {
-                warn_if_local_config_tracked(&candidate_local, warnings);
+            if check_project_config_candidate(&candidate_local, warnings)? {
+                local_is_committed = warn_if_local_config_tracked(&candidate_local, warnings);
                 let text = fs::read_to_string(&candidate_local).map_err(|err| {
                     Error::ConfigError(format!(
                         "Cannot read '{}': {err}",
                         candidate_local.display()
                     ))
                 })?;
-                local_raw = Some(parse_voyager_toml_str(&text, &candidate_local)?);
+                let parsed = parse_voyager_toml_str(&text, &candidate_local)?;
+                if local_is_committed {
+                    check_committed_secret_hygiene(&parsed, &candidate_local)?;
+                }
+                local_raw = Some(parsed);
                 local_config_path = Some(candidate_local);
                 if project_root.is_none() {
                     project_root = Some(current.clone());
@@ -1109,12 +1397,8 @@ fn discover_project_layers(
         if project_config_path.is_none() {
             let candidate_voyager = current.join(VOYAGER_TOML_FILENAME);
             let candidate_pyproject = current.join(PYPROJECT_TOML_FILENAME);
-            let has_voyager = candidate_voyager.is_file();
-            let pyproject_parsed = if candidate_pyproject.is_file() {
-                parse_pyproject_voyager(&candidate_pyproject)?
-            } else {
-                None
-            };
+            let has_voyager = check_project_config_candidate(&candidate_voyager, warnings)?;
+            let pyproject_parsed = check_pyproject_candidate(&candidate_pyproject, warnings)?;
 
             match (has_voyager, pyproject_parsed) {
                 (true, Some(_)) => {
@@ -1148,14 +1432,34 @@ fn discover_project_layers(
             }
         }
 
-        // Stop walking upward once we hit a project config file or the git repository root.
+        let at_home = home.is_some_and(|home| same_path(&current, home));
+        // Stop walking upward once we hit a project config file, the git repository
+        // root, the user's home directory, or a filesystem boundary.
         if project_config_path.is_some() || current.join(".git").exists() {
+            break;
+        }
+        if at_home {
+            if let Some(skipped) = find_config_above(&current) {
+                warnings.push(format!(
+                    "CONFIG_DISCOVERY_STOPPED_AT_HOME: skipping '{}' because upward discovery stops at HOME; run from the project directory",
+                    skipped.display()
+                ));
+            }
             break;
         }
         let Some(parent) = current.parent() else {
             break;
         };
         if parent == current {
+            break;
+        }
+        if !same_filesystem(&current, parent) {
+            if let Some(skipped) = find_config_above(&current) {
+                warnings.push(format!(
+                    "CONFIG_DISCOVERY_FILESYSTEM_BOUNDARY: skipping '{}' because upward discovery stops at a filesystem boundary; run from the project directory",
+                    skipped.display()
+                ));
+            }
             break;
         }
         current = parent.to_path_buf();
@@ -1167,6 +1471,7 @@ fn discover_project_layers(
         project_raw,
         local_config_path,
         local_raw,
+        local_is_committed,
     })
 }
 
@@ -1190,6 +1495,107 @@ fn resolve_relative_to_root(root: Option<&Path>, path: PathBuf) -> PathBuf {
         Some(r) => r.join(path),
         None => path,
     }
+}
+
+/// Environment variable names a committed profile may read without an explicit trust record.
+fn committed_env_name_allowed(name: &str) -> bool {
+    if name.ends_with("_URI") || name.ends_with("_URL") || name.ends_with("_DSN") {
+        return false;
+    }
+    if matches!(
+        name,
+        "VOYAGER_PASSWORD"
+            | "NEO4J_PASSWORD"
+            | "MEMGRAPH_PASSWORD"
+            | "FALKORDB_PASSWORD"
+            | "PGPASSWORD"
+            | "POSTGRES_PASSWORD"
+            | "AGE_PASSWORD"
+    ) {
+        return true;
+    }
+    if let Some(middle) = name
+        .strip_prefix("VOYAGER_")
+        .and_then(|rest| rest.strip_suffix("_PASSWORD"))
+    {
+        return !middle.is_empty()
+            && middle
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    }
+    false
+}
+
+/// Resolves a path that may not exist yet by canonicalizing its nearest existing ancestor.
+fn canonicalize_allow_missing(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    loop {
+        let name = cursor.file_name()?.to_os_string();
+        suffix.push(name);
+        let parent = cursor.parent()?;
+        if parent == cursor {
+            return None;
+        }
+        if let Ok(canonical) = fs::canonicalize(parent) {
+            let mut resolved = canonical;
+            for name in suffix.iter().rev() {
+                resolved.push(name);
+            }
+            return Some(resolved);
+        }
+        cursor = parent;
+    }
+}
+
+fn check_committed_migrations_paths(
+    project_root: Option<&Path>,
+    directory: Option<&Path>,
+    sum_file: Option<&Path>,
+) -> Result<()> {
+    let Some(root) = project_root else {
+        return Ok(());
+    };
+    if directory.is_none() && sum_file.is_none() {
+        return Ok(());
+    }
+    let canonical_root = fs::canonicalize(root).map_err(|err| {
+        Error::ConfigError(format!(
+            "Cannot resolve project root '{}': {err}",
+            root.display()
+        ))
+    })?;
+    for (field, value) in [
+        ("migrations.directory", directory),
+        ("migrations.sum_file", sum_file),
+    ] {
+        let Some(value) = value else {
+            continue;
+        };
+        let resolved = if value.is_absolute() {
+            value.to_path_buf()
+        } else {
+            root.join(value)
+        };
+        let Some(canonical) = canonicalize_allow_missing(&resolved) else {
+            return Err(Error::ConfigError(format!(
+                "[{field}] '{}' cannot be resolved inside project root '{}'; move it inside the project or change the committed path",
+                value.display(),
+                root.display()
+            )));
+        };
+        if !canonical.starts_with(&canonical_root) {
+            return Err(Error::ConfigError(format!(
+                "[{field}] '{}' resolves outside project root '{}'; move it inside the project or change the committed path",
+                value.display(),
+                root.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn lookup_env_layered(
@@ -1248,12 +1654,24 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
 
     // Layer 2 & 3: project config (voyager.toml or pyproject.toml [tool.voyager]) and .voyager.local.toml
     let discovered = discover_project_layers(&start_dir, &mut warnings)?;
+    let local_is_committed = discovered.local_is_committed;
+    let mut mig_dir_from_committed = false;
+    let mut mig_sum_from_committed = false;
+
     let project_profiles = discovered
         .project_raw
         .as_ref()
         .map(|r| r.profiles.clone())
         .unwrap_or_default();
     if let Some(project_raw) = discovered.project_raw {
+        if let Some(m) = &project_raw.migrations {
+            if m.directory.is_some() {
+                mig_dir_from_committed = true;
+            }
+            if m.sum_file.is_some() {
+                mig_sum_from_committed = true;
+            }
+        }
         merge_raw_config(&mut merged, project_raw);
     }
     sources.project_config = discovered.project_config_path;
@@ -1264,23 +1682,90 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
         .map(|r| r.profiles.clone())
         .unwrap_or_default();
     if let Some(local_raw) = discovered.local_raw {
+        if let Some(m) = &local_raw.migrations {
+            if m.directory.is_some() {
+                mig_dir_from_committed = local_is_committed;
+            }
+            if m.sum_file.is_some() {
+                mig_sum_from_committed = local_is_committed;
+            }
+        }
         merge_raw_config(&mut merged, local_raw);
     }
     sources.local_config = discovered.local_config_path;
 
     let project_root = discovered.project_root;
 
-    // Resolve sections with defaults
+    // Collect committed password_env (bound per-profile to its committed URI target) from the
+    // effective merged profiles whose winning value originated from a committed layer
+    // (`voyager.toml`, `pyproject.toml`, or a tracked / indeterminate `.voyager.local.toml`).
+    let mut committed_env_bindings: Vec<TrustedEnvBinding> = merged
+        .profiles
+        .iter()
+        .filter_map(|(name, merged_prof)| {
+            let env_name = merged_prof.password_env.as_deref()?.trim();
+            if env_name.is_empty() {
+                return None;
+            }
+            let from_untracked_local = !local_is_committed
+                && local_profiles
+                    .get(name)
+                    .and_then(|p| p.password_env.as_ref())
+                    .is_some();
+            if from_untracked_local {
+                return None;
+            }
+            let from_committed_local = local_is_committed
+                && local_profiles
+                    .get(name)
+                    .and_then(|p| p.password_env.as_ref())
+                    .is_some();
+            let from_project = project_profiles
+                .get(name)
+                .and_then(|p| p.password_env.as_ref())
+                .is_some();
+            if from_committed_local || from_project {
+                let committed_uri = if local_is_committed {
+                    local_profiles
+                        .get(name)
+                        .and_then(|p| p.uri.as_deref())
+                        .or_else(|| project_profiles.get(name).and_then(|p| p.uri.as_deref()))
+                } else {
+                    project_profiles.get(name).and_then(|p| p.uri.as_deref())
+                };
+                Some(TrustedEnvBinding {
+                    profile: name.clone(),
+                    password_env: env_name.to_string(),
+                    uri_target: committed_uri.map(committed_uri_target),
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    committed_env_bindings.sort_by(|a, b| {
+        a.profile
+            .cmp(&b.profile)
+            .then_with(|| a.password_env.cmp(&b.password_env))
+    });
+    let mut committed_password_env: Vec<String> = committed_env_bindings
+        .iter()
+        .map(|b| b.password_env.clone())
+        .collect();
+    committed_password_env.sort();
+    committed_password_env.dedup();
+
+    // Resolve sections with defaults. Note: trust store lookup here reads only `trusted.toml`
+    // without hashing project files; full trust digest verification runs only on `voyager trust`
+    // and right before `schema_command` executes.
     let raw_proj = merged.project.unwrap_or_default();
-    let schema_command_trusted = match (&project_root, &raw_proj.schema_command) {
-        (Some(root), Some(cmd)) => {
-            is_schema_command_trusted(root, cmd, options.trust_file_path.as_deref())?
-        }
-        (None, Some(cmd)) => {
-            is_schema_command_trusted(&start_dir, cmd, options.trust_file_path.as_deref())?
-        }
-        _ => false,
-    };
+    let trust_root = project_root.as_deref().unwrap_or(&start_dir);
+    let trusted_entry = trusted_project_entry(trust_root, options.trust_file_path.as_deref())?;
+    let schema_command_trusted = raw_proj.schema_command.as_deref().is_some_and(|cmd| {
+        trusted_entry
+            .as_ref()
+            .is_some_and(|entry| entry.command == redact_command(cmd) && !entry.sha256.is_empty())
+    });
     let project = ProjectSection {
         name: raw_proj.name,
         default_profile: raw_proj.default_profile,
@@ -1288,7 +1773,73 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
         schema_command_trusted,
     };
 
+    if !options.allow_untrusted_committed_env {
+        let trusted_bindings = trusted_entry
+            .as_ref()
+            .map(|entry| entry.env_bindings.as_slice())
+            .unwrap_or_default();
+        for binding in &committed_env_bindings {
+            if committed_env_name_allowed(&binding.password_env)
+                || options.password_env.as_deref() == Some(binding.password_env.as_str())
+            {
+                continue;
+            }
+            let exact_match = trusted_bindings.iter().any(|trusted| {
+                trusted.profile == binding.profile
+                    && trusted.password_env == binding.password_env
+                    && trusted.uri_target == binding.uri_target
+            });
+            if !exact_match {
+                let uri_changed = trusted_bindings.iter().any(|trusted| {
+                    trusted.profile == binding.profile
+                        && trusted.password_env == binding.password_env
+                }) || trusted_entry.as_ref().is_some_and(|entry| {
+                    entry.allowed_env.iter().any(|a| a == &binding.password_env)
+                });
+                let profile = &binding.profile;
+                let env_name = &binding.password_env;
+                if uri_changed {
+                    return Err(Error::ConfigError(format!(
+                        "Committed profile '{profile}' URI changed since `voyager trust` approved password_env '{env_name}'; run `voyager trust` again or pass --password-env {env_name}"
+                    )));
+                }
+                return Err(Error::ConfigError(format!(
+                    "Committed profile '{profile}' password_env '{env_name}' is not allowed; use VOYAGER_PASSWORD, VOYAGER_<NAME>_PASSWORD, NEO4J_PASSWORD, MEMGRAPH_PASSWORD, FALKORDB_PASSWORD, PGPASSWORD, POSTGRES_PASSWORD, or AGE_PASSWORD, run `voyager trust` to allow it, or pass --password-env {env_name}"
+                )));
+            }
+        }
+    }
+
     let raw_mig = merged.migrations.unwrap_or_default();
+    // Explicit CLI overrides (such as `--dir`) apply before committed-path containment checks.
+    if options.migrations_dir.is_some() {
+        mig_dir_from_committed = false;
+    }
+    if options.sum_file.is_some() {
+        mig_sum_from_committed = false;
+    }
+    let committed_dir_to_check = if mig_dir_from_committed {
+        raw_mig.directory.as_deref()
+    } else {
+        None
+    };
+    let committed_sum_to_check = if mig_sum_from_committed {
+        raw_mig.sum_file.as_deref()
+    } else {
+        None
+    };
+    if let Err(err) = check_committed_migrations_paths(
+        project_root.as_deref(),
+        committed_dir_to_check,
+        committed_sum_to_check,
+    ) {
+        if options.allow_outside_committed_paths {
+            warnings.push(err.to_string());
+        } else {
+            return Err(err);
+        }
+    }
+
     let lock_ttl_seconds = raw_mig
         .lock_ttl_seconds
         .unwrap_or(DEFAULT_CONFIG_LOCK_TTL_SECONDS);
@@ -1297,16 +1848,24 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
             "Invalid [migrations] lock_ttl_seconds {lock_ttl_seconds}: must be at least {MIN_CONFIG_LOCK_TTL_SECONDS} seconds"
         )));
     }
-    let migrations = MigrationsSection {
-        directory: resolve_relative_to_root(
+    let resolved_mig_dir = match &options.migrations_dir {
+        Some(cli_dir) => cli_dir.clone(),
+        None => resolve_relative_to_root(
             project_root.as_deref(),
             raw_mig
                 .directory
                 .unwrap_or_else(|| PathBuf::from("migrations")),
         ),
-        sum_file: raw_mig
+    };
+    let resolved_sum_file = match &options.sum_file {
+        Some(cli_sum) => Some(cli_sum.clone()),
+        None => raw_mig
             .sum_file
             .map(|p| resolve_relative_to_root(project_root.as_deref(), p)),
+    };
+    let migrations = MigrationsSection {
+        directory: resolved_mig_dir,
+        sum_file: resolved_sum_file,
         default_target: raw_mig.default_target,
         lock_ttl_seconds,
     };
@@ -1393,14 +1952,22 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
                 .collect();
             prof.allow_unsupported = !unsup_vals.is_empty() && unsup_vals.iter().all(|&v| v);
 
+            let untracked_local_dest =
+                !local_is_committed && l.and_then(|x| x.allow_destructive) == Some(true);
+            let untracked_local_unsup =
+                !local_is_committed && l.and_then(|x| x.allow_unsupported) == Some(true);
+            let committed_dest = p.and_then(|x| x.allow_destructive) == Some(true)
+                || (local_is_committed && l.and_then(|x| x.allow_destructive) == Some(true));
+            let committed_unsup = p.and_then(|x| x.allow_unsupported) == Some(true)
+                || (local_is_committed && l.and_then(|x| x.allow_unsupported) == Some(true));
             let proj_dest_only = prof.allow_destructive
-                && p.and_then(|x| x.allow_destructive) == Some(true)
+                && committed_dest
                 && u.and_then(|x| x.allow_destructive) != Some(true)
-                && l.and_then(|x| x.allow_destructive) != Some(true);
+                && !untracked_local_dest;
             let proj_unsup_only = prof.allow_unsupported
-                && p.and_then(|x| x.allow_unsupported) == Some(true)
+                && committed_unsup
                 && u.and_then(|x| x.allow_unsupported) != Some(true)
-                && l.and_then(|x| x.allow_unsupported) != Some(true);
+                && !untracked_local_unsup;
             project_only_allow_destructive.insert(name.clone(), proj_dest_only);
             project_only_allow_unsupported.insert(name.clone(), proj_unsup_only);
 
@@ -1592,6 +2159,8 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
         warnings,
         project_allow_destructive_only,
         project_allow_unsupported_only,
+        committed_password_env,
+        committed_env_bindings,
         env_file_vars,
         env_overrides: options.env_overrides.clone(),
         ignore_process_env: options.ignore_process_env,
@@ -1676,34 +2245,992 @@ fn write_trust_store(trust_path: &Path, store: &TrustedStore) -> Result<()> {
     Ok(())
 }
 
+const MAX_TRUSTED_INPUT_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct ShellToken {
+    text: String,
+    is_operator: bool,
+    unquoted_glob: bool,
+}
+
+fn is_shell_operator_start(ch: char) -> bool {
+    matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\n')
+}
+
+fn parse_shell_command_words(command: &str) -> Result<Vec<ShellToken>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut unquoted_glob = false;
+    let mut chars = command.chars().peekable();
+
+    let flush_current = |tokens: &mut Vec<ShellToken>,
+                         current: &mut String,
+                         has_token: &mut bool,
+                         glob: &mut bool| {
+        if *has_token {
+            tokens.push(ShellToken {
+                text: std::mem::take(current),
+                is_operator: false,
+                unquoted_glob: *glob,
+            });
+            *has_token = false;
+            *glob = false;
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            flush_current(
+                &mut tokens,
+                &mut current,
+                &mut has_token,
+                &mut unquoted_glob,
+            );
+            tokens.push(ShellToken {
+                text: "\n".to_string(),
+                is_operator: true,
+                unquoted_glob: false,
+            });
+            continue;
+        }
+        if ch.is_whitespace() {
+            flush_current(
+                &mut tokens,
+                &mut current,
+                &mut has_token,
+                &mut unquoted_glob,
+            );
+            continue;
+        }
+        if is_shell_operator_start(ch) {
+            flush_current(
+                &mut tokens,
+                &mut current,
+                &mut has_token,
+                &mut unquoted_glob,
+            );
+            let mut op = String::new();
+            op.push(ch);
+            if matches!(ch, '&' | '|' | '>' | '<')
+                && let Some(&next) = chars.peek()
+                && ((ch == '&' && (next == '&' || next == '>'))
+                    || (ch == '|' && next == '|')
+                    || (ch == '>' && (next == '>' || next == '&'))
+                    || (ch == '<' && (next == '<' || next == '&')))
+            {
+                op.push(chars.next().unwrap_or_default());
+            }
+            tokens.push(ShellToken {
+                text: op,
+                is_operator: true,
+                unquoted_glob: false,
+            });
+            continue;
+        }
+        if ch == '\'' {
+            has_token = true;
+            let mut closed = false;
+            for next in chars.by_ref() {
+                if next == '\'' {
+                    closed = true;
+                    break;
+                }
+                current.push(next);
+            }
+            if !closed {
+                return Err(Error::ConfigError(
+                    "Invalid schema_command: unterminated single quote".to_string(),
+                ));
+            }
+            continue;
+        }
+        if ch == '"' {
+            has_token = true;
+            let mut closed = false;
+            while let Some(next) = chars.next() {
+                if next == '"' {
+                    closed = true;
+                    break;
+                }
+                if next == '\\' {
+                    if let Some(&escaped) = chars.peek() {
+                        if matches!(escaped, '"' | '\\' | '$' | '`' | '\n') {
+                            chars.next();
+                            if escaped != '\n' {
+                                current.push(escaped);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                current.push(next);
+            }
+            if !closed {
+                return Err(Error::ConfigError(
+                    "Invalid schema_command: unterminated double quote".to_string(),
+                ));
+            }
+            continue;
+        }
+        #[cfg(not(windows))]
+        if ch == '\\' {
+            has_token = true;
+            if let Some(escaped) = chars.next() {
+                if escaped != '\n' {
+                    current.push(escaped);
+                }
+            } else {
+                current.push('\\');
+            }
+            continue;
+        }
+        if matches!(ch, '*' | '?') {
+            unquoted_glob = true;
+        }
+        has_token = true;
+        current.push(ch);
+    }
+    flush_current(
+        &mut tokens,
+        &mut current,
+        &mut has_token,
+        &mut unquoted_glob,
+    );
+    Ok(tokens)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn command_basename(cmd: &str) -> String {
+    let file = Path::new(cmd)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(cmd);
+    let lower = file.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+fn is_python_command(name: &str) -> bool {
+    name == "python"
+        || name == "py"
+        || (name.starts_with("python3")
+            && name["python3".len()..]
+                .chars()
+                .all(|c| c == '.' || c.is_ascii_digit()))
+}
+
+fn glob_segment_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=p.len() {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=p.len() {
+        for j in 1..=t.len() {
+            if p[i - 1] == '*' {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if p[i - 1] == '?' || p[i - 1] == t[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[p.len()][t.len()]
+}
+
+fn glob_components_match(pattern_parts: &[&str], path_parts: &[&str]) -> bool {
+    let mut dp = vec![vec![false; path_parts.len() + 1]; pattern_parts.len() + 1];
+    dp[0][0] = true;
+    for i in 1..=pattern_parts.len() {
+        if pattern_parts[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=pattern_parts.len() {
+        for j in 1..=path_parts.len() {
+            if pattern_parts[i - 1] == "**" {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if glob_segment_matches(pattern_parts[i - 1], path_parts[j - 1]) {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[pattern_parts.len()][path_parts.len()]
+}
+
+fn read_trusted_file_bytes(
+    project_root: &Path,
+    canonical_root: &Path,
+    path: &Path,
+    role: &str,
+) -> Result<Option<(String, Vec<u8>)>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        // An argument that cannot name an existing file (missing, a path through a
+        // regular file, or a name the platform rejects, such as `{"a":1}` on
+        // Windows) is not a trusted input file.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::InvalidFilename
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(Error::ConfigError(format!(
+                "Cannot inspect {role} '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+    let canonical = match fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(err) => {
+            if meta.file_type().is_symlink() {
+                return Err(Error::ConfigError(format!(
+                    "Refusing to trust schema_command: {role} '{}' is a broken symlink ({err})",
+                    path.display()
+                )));
+            }
+            return Ok(None);
+        }
+    };
+    if !canonical.starts_with(canonical_root) {
+        let target_is_file = fs::metadata(&canonical).is_ok_and(|m| m.is_file());
+        if meta.file_type().is_symlink() || target_is_file {
+            return Err(Error::ConfigError(format!(
+                "Refusing to trust schema_command: {role} '{}' resolves outside project root '{}'",
+                path.display(),
+                project_root.display()
+            )));
+        }
+        return Ok(None);
+    }
+    let canonical_meta = fs::metadata(&canonical).map_err(|err| {
+        Error::ConfigError(format!("Cannot inspect {role} '{}': {err}", path.display()))
+    })?;
+    if !canonical_meta.is_file() {
+        return Ok(None);
+    }
+    if canonical_meta.len() > MAX_TRUSTED_INPUT_BYTES {
+        return Err(Error::ConfigError(format!(
+            "Refusing to trust schema_command: {role} '{}' exceeds the 1 MiB size limit ({} bytes)",
+            path.display(),
+            canonical_meta.len()
+        )));
+    }
+    let relative = canonical
+        .strip_prefix(canonical_root)
+        .map_err(|_| {
+            Error::ConfigError(format!(
+                "Refusing to trust schema_command: {role} '{}' resolves outside project root '{}'",
+                path.display(),
+                project_root.display()
+            ))
+        })?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if relative.is_empty() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&canonical).map_err(|err| {
+        Error::ConfigError(format!("Cannot read {role} '{}': {err}", path.display()))
+    })?;
+    if bytes.len() as u64 > MAX_TRUSTED_INPUT_BYTES {
+        return Err(Error::ConfigError(format!(
+            "Refusing to trust schema_command: {role} '{}' exceeds the 1 MiB size limit ({} bytes)",
+            path.display(),
+            bytes.len()
+        )));
+    }
+    Ok(Some((relative, bytes)))
+}
+
+fn collect_glob_matches(
+    project_root: &Path,
+    canonical_root: &Path,
+    pattern: &str,
+    inputs: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let normalized = pattern.replace('\\', "/");
+    let raw_path = Path::new(&normalized);
+    if raw_path.is_absolute()
+        || raw_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(Error::ConfigError(format!(
+            "Refusing to trust schema_command: glob pattern '{pattern}' must stay inside project root '{}'",
+            project_root.display()
+        )));
+    }
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    let prefix_len = parts
+        .iter()
+        .position(|p| p.contains('*') || p.contains('?'))
+        .unwrap_or(parts.len());
+    let mut walk_root = project_root.to_path_buf();
+    for part in &parts[..prefix_len] {
+        walk_root.push(part);
+    }
+    if !walk_root.exists() {
+        return Ok(());
+    }
+    let Ok(canonical_walk) = fs::canonicalize(&walk_root) else {
+        return Err(Error::ConfigError(format!(
+            "Refusing to trust schema_command: glob base '{}' cannot be resolved",
+            walk_root.display()
+        )));
+    };
+    if !canonical_walk.starts_with(canonical_root) {
+        return Err(Error::ConfigError(format!(
+            "Refusing to trust schema_command: glob pattern '{pattern}' resolves outside project root '{}'",
+            project_root.display()
+        )));
+    }
+
+    let mut stack = vec![walk_root];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut sorted: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        sorted.sort();
+        for entry_path in sorted {
+            visited += 1;
+            if visited > 10_000 {
+                return Err(Error::ConfigError(format!(
+                    "Refusing to trust schema_command: glob pattern '{pattern}' matched too many entries"
+                )));
+            }
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if entry_path.file_name().and_then(|s| s.to_str()) != Some(".git") {
+                    stack.push(entry_path);
+                }
+                continue;
+            }
+            let Ok(rel_from_proj) = entry_path.strip_prefix(project_root) else {
+                continue;
+            };
+            let rel_norm = rel_from_proj.to_string_lossy().replace('\\', "/");
+            let cand_parts: Vec<&str> = rel_norm.split('/').filter(|p| !p.is_empty()).collect();
+            if glob_components_match(&parts, &cand_parts) {
+                if let Some((rel, bytes)) = read_trusted_file_bytes(
+                    project_root,
+                    canonical_root,
+                    &entry_path,
+                    "glob match",
+                )? {
+                    inputs.insert(rel, sha256_prefixed(&bytes));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_candidate_path_input(
+    project_root: &Path,
+    canonical_root: &Path,
+    raw: &str,
+    role: &str,
+    inputs: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let path = Path::new(raw);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        project_root.join(path)
+    };
+    if let Some((rel, bytes)) =
+        read_trusted_file_bytes(project_root, canonical_root, &resolved, role)?
+    {
+        inputs.insert(rel, sha256_prefixed(&bytes));
+        return Ok(());
+    }
+    // Also reject non-existent explicit `..` traversals that escape the project root.
+    if !raw.starts_with('-')
+        && path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        && let Some(canonical) = canonicalize_allow_missing(&resolved)
+        && !canonical.starts_with(canonical_root)
+    {
+        return Err(Error::ConfigError(format!(
+            "Refusing to trust schema_command: {role} '{raw}' resolves outside project root '{}'",
+            project_root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn add_python_module_inputs(
+    project_root: &Path,
+    canonical_root: &Path,
+    module: &str,
+    inputs: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    if module.is_empty() {
+        return Ok(());
+    }
+    if module.contains('/') || module.contains('\\') || module.contains("..") {
+        return Err(Error::ConfigError(format!(
+            "Refusing to trust schema_command: invalid Python module name '{module}'"
+        )));
+    }
+    let parts: Vec<&str> = module.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Ok(());
+    }
+    for base in [project_root.to_path_buf(), project_root.join("src")] {
+        let mut dir_cursor = base.clone();
+        for pkg in &parts[..parts.len().saturating_sub(1)] {
+            dir_cursor.push(pkg);
+            let init_py = dir_cursor.join("__init__.py");
+            if let Some((rel, bytes)) =
+                read_trusted_file_bytes(project_root, canonical_root, &init_py, "python module")?
+            {
+                inputs.insert(rel, sha256_prefixed(&bytes));
+            }
+        }
+        let leaf = parts[parts.len() - 1];
+        for candidate in [
+            dir_cursor.join(format!("{leaf}.py")),
+            dir_cursor.join(leaf).join("__init__.py"),
+            dir_cursor.join(leaf).join("__main__.py"),
+        ] {
+            if let Some((rel, bytes)) =
+                read_trusted_file_bytes(project_root, canonical_root, &candidate, "python module")?
+            {
+                inputs.insert(rel, sha256_prefixed(&bytes));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_command_tokens_inputs(
+    project_root: &Path,
+    canonical_root: &Path,
+    command: &str,
+    depth: usize,
+    inputs: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let tokens = parse_shell_command_words(command)?;
+    for segment in tokens.split(|tok| {
+        tok.is_operator && matches!(tok.text.as_str(), ";" | "&&" | "||" | "|" | "&" | "\n")
+    }) {
+        // Filter out shell operators and output redirection targets (`>`, `>>`, `&>`, `>&`, `>|`).
+        let mut words: Vec<&ShellToken> = Vec::new();
+        let mut skip_redirect_target = false;
+        for tok in segment {
+            if tok.is_operator {
+                if matches!(tok.text.as_str(), ">" | ">>" | "&>" | ">&") {
+                    skip_redirect_target = true;
+                } else if tok.text == "|" && skip_redirect_target {
+                    // `>|` clobber redirection
+                } else {
+                    skip_redirect_target = false;
+                }
+            } else if skip_redirect_target {
+                skip_redirect_target = false;
+            } else {
+                words.push(tok);
+            }
+        }
+        let mut idx = 0usize;
+        while idx < words.len() && is_env_assignment(&words[idx].text) {
+            idx += 1;
+        }
+        while idx < words.len() {
+            let b = command_basename(&words[idx].text);
+            if b == "env" || b == "command" {
+                idx += 1;
+                while idx < words.len()
+                    && (words[idx].text.starts_with('-') || is_env_assignment(&words[idx].text))
+                {
+                    if matches!(words[idx].text.as_str(), "-u" | "-C") {
+                        idx += 2;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        if idx >= words.len() {
+            continue;
+        }
+
+        // Check command word itself when it is a path (contains `/` or `\`).
+        let cmd_word = &words[idx].text;
+        if cmd_word.contains('/') || cmd_word.contains('\\') {
+            add_candidate_path_input(project_root, canonical_root, cmd_word, "command", inputs)?;
+        }
+
+        let mut runner_idx = idx;
+        let mut runner_name = command_basename(&words[runner_idx].text);
+        if runner_name == "uv"
+            && words
+                .get(runner_idx + 1)
+                .is_some_and(|tok| tok.text == "run")
+        {
+            runner_idx += 2;
+            while runner_idx < words.len() && words[runner_idx].text.starts_with('-') {
+                let flag = words[runner_idx].text.as_str();
+                if matches!(flag, "-m" | "--module") {
+                    break;
+                }
+                if matches!(
+                    flag,
+                    "--directory"
+                        | "--project"
+                        | "--python"
+                        | "-p"
+                        | "--with"
+                        | "--with-requirements"
+                ) {
+                    runner_idx += 2;
+                } else {
+                    runner_idx += 1;
+                }
+            }
+            if runner_idx < words.len() {
+                runner_name = command_basename(&words[runner_idx].text);
+                // `uv run -m mod` has `-m` directly without `python`.
+                if words[runner_idx].text == "-m" {
+                    if let Some(mod_tok) = words.get(runner_idx + 1) {
+                        add_python_module_inputs(
+                            project_root,
+                            canonical_root,
+                            &mod_tok.text,
+                            inputs,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        if matches!(runner_name.as_str(), "make" | "gmake") {
+            let mut explicit_makefile = false;
+            let mut work_dir: Option<PathBuf> = None;
+            let mut i = runner_idx + 1;
+            while i < words.len() {
+                let arg = words[i].text.as_str();
+                if arg == "-f"
+                    || arg == "--file"
+                    || arg == "--makefile"
+                    || arg.starts_with("--file=")
+                    || arg.starts_with("--makefile=")
+                {
+                    explicit_makefile = true;
+                } else if arg == "-C" || arg == "--directory" {
+                    if let Some(dir_tok) = words.get(i + 1) {
+                        work_dir = Some(PathBuf::from(&dir_tok.text));
+                        i += 1;
+                    }
+                } else if let Some(dir) = arg.strip_prefix("--directory=") {
+                    work_dir = Some(PathBuf::from(dir));
+                }
+                i += 1;
+            }
+            if !explicit_makefile {
+                let base = match work_dir {
+                    Some(rel) if rel.is_absolute() => rel,
+                    Some(rel) => project_root.join(rel),
+                    None => project_root.to_path_buf(),
+                };
+                for name in ["GNUmakefile", "makefile", "Makefile"] {
+                    if let Some((rel, bytes)) = read_trusted_file_bytes(
+                        project_root,
+                        canonical_root,
+                        &base.join(name),
+                        "Makefile",
+                    )? {
+                        inputs.insert(rel, sha256_prefixed(&bytes));
+                    }
+                }
+            }
+        } else if runner_name == "just" {
+            let mut explicit_justfile = false;
+            let mut work_dir: Option<PathBuf> = None;
+            let mut i = runner_idx + 1;
+            while i < words.len() {
+                let arg = words[i].text.as_str();
+                if arg == "-f" || arg == "--justfile" || arg.starts_with("--justfile=") {
+                    explicit_justfile = true;
+                } else if arg == "-d" || arg == "--working-directory" {
+                    if let Some(dir_tok) = words.get(i + 1) {
+                        work_dir = Some(PathBuf::from(&dir_tok.text));
+                        i += 1;
+                    }
+                } else if let Some(dir) = arg.strip_prefix("--working-directory=") {
+                    work_dir = Some(PathBuf::from(dir));
+                }
+                i += 1;
+            }
+            if !explicit_justfile {
+                let base = match work_dir {
+                    Some(rel) if rel.is_absolute() => rel,
+                    Some(rel) => project_root.join(rel),
+                    None => project_root.to_path_buf(),
+                };
+                for name in ["justfile", "Justfile", ".justfile"] {
+                    if let Some((rel, bytes)) = read_trusted_file_bytes(
+                        project_root,
+                        canonical_root,
+                        &base.join(name),
+                        "justfile",
+                    )? {
+                        inputs.insert(rel, sha256_prefixed(&bytes));
+                    }
+                }
+            }
+        } else if is_python_command(&runner_name) {
+            let mut i = runner_idx + 1;
+            while i < words.len() {
+                let arg = words[i].text.as_str();
+                if arg == "-m" {
+                    if let Some(mod_tok) = words.get(i + 1) {
+                        add_python_module_inputs(
+                            project_root,
+                            canonical_root,
+                            &mod_tok.text,
+                            inputs,
+                        )?;
+                        i += 1;
+                    }
+                } else if let Some(mod_name) = arg.strip_prefix("-m")
+                    && !mod_name.is_empty()
+                {
+                    add_python_module_inputs(project_root, canonical_root, mod_name, inputs)?;
+                }
+                i += 1;
+            }
+        } else if matches!(runner_name.as_str(), "sh" | "bash" | "dash" | "zsh") && depth < 2 {
+            let mut i = runner_idx + 1;
+            while i < words.len() {
+                let arg = words[i].text.as_str();
+                let is_dash_c = arg == "-c"
+                    || (arg.starts_with('-')
+                        && !arg.starts_with("--")
+                        && arg.chars().skip(1).all(|c| c.is_ascii_alphabetic())
+                        && arg.contains('c'));
+                if is_dash_c && let Some(inline_script) = words.get(i + 1) {
+                    collect_command_tokens_inputs(
+                        project_root,
+                        canonical_root,
+                        &inline_script.text,
+                        depth + 1,
+                        inputs,
+                    )?;
+                    i += 1;
+                }
+                i += 1;
+            }
+        }
+
+        // Bind every argument file, `--flag=path` value, and unquoted glob match,
+        // skipping output-file flags (`-o`, `--output`, `--out` and `=path` / `-opath` forms).
+        let mut arg_i = idx + 1;
+        while arg_i < words.len() {
+            let tok = words[arg_i];
+            let arg = tok.text.as_str();
+            if matches!(arg, "-o" | "--output" | "--out") {
+                arg_i += 2;
+                continue;
+            }
+            if arg.starts_with("--output=")
+                || arg.starts_with("--out=")
+                || (arg.starts_with("-o") && arg.len() > 2)
+            {
+                arg_i += 1;
+                continue;
+            }
+            if tok.unquoted_glob {
+                collect_glob_matches(project_root, canonical_root, &tok.text, inputs)?;
+            } else {
+                add_candidate_path_input(
+                    project_root,
+                    canonical_root,
+                    &tok.text,
+                    "argument",
+                    inputs,
+                )?;
+                if tok.text.starts_with('-')
+                    && let Some((_, val)) = tok.text.split_once('=')
+                {
+                    add_candidate_path_input(
+                        project_root,
+                        canonical_root,
+                        val,
+                        "argument",
+                        inputs,
+                    )?;
+                }
+            }
+            arg_i += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Collects the Voyager project config and every file `schema_command` names or runs.
+fn collect_schema_command_inputs(project_root: &Path, command: &str) -> Result<Vec<TrustedInput>> {
+    let canonical_root = fs::canonicalize(project_root).map_err(|err| {
+        Error::ConfigError(format!(
+            "Cannot resolve project root '{}': {err}",
+            project_root.display()
+        ))
+    })?;
+    let mut inputs: BTreeMap<String, String> = BTreeMap::new();
+
+    if let Some((rel, bytes)) = read_trusted_file_bytes(
+        project_root,
+        &canonical_root,
+        &project_root.join(VOYAGER_TOML_FILENAME),
+        "project config",
+    )? {
+        inputs.insert(rel, sha256_prefixed(&bytes));
+    }
+
+    let pyproject_path = project_root.join(PYPROJECT_TOML_FILENAME);
+    let pyproject_ignored_symlink = fs::symlink_metadata(&pyproject_path)
+        .is_ok_and(|m| m.file_type().is_symlink())
+        && fs::read_to_string(&pyproject_path)
+            .ok()
+            .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
+            .is_none_or(|doc| doc.get("tool").and_then(|t| t.get("voyager")).is_none());
+    if !pyproject_ignored_symlink
+        && let Some((_, bytes)) = read_trusted_file_bytes(
+            project_root,
+            &canonical_root,
+            &pyproject_path,
+            "pyproject.toml",
+        )?
+    {
+        let content = String::from_utf8(bytes).map_err(|err| {
+            Error::ConfigError(format!(
+                "Invalid UTF-8 in '{}': {err}",
+                pyproject_path.display()
+            ))
+        })?;
+        let doc: toml::Value = toml::from_str(&content).map_err(|err| {
+            Error::ConfigError(format!(
+                "Invalid TOML in '{}': {}",
+                pyproject_path.display(),
+                format_toml_error(&err, Some(&content))
+            ))
+        })?;
+        if let Some(voyager_val) = doc.get("tool").and_then(|tool| tool.get("voyager")) {
+            let serialized = toml::to_string(voyager_val).map_err(|err| {
+                Error::ConfigError(format!(
+                    "Cannot serialize [tool.voyager] in '{}': {err}",
+                    pyproject_path.display()
+                ))
+            })?;
+            inputs.insert(
+                "pyproject.toml#[tool.voyager]".to_string(),
+                sha256_prefixed(serialized.as_bytes()),
+            );
+        }
+    }
+
+    // Include `.voyager.local.toml` in the trust digest if and only if it defines
+    // `[project] schema_command`, independently of git tracking status or git availability.
+    let local_path = project_root.join(VOYAGER_LOCAL_TOML_FILENAME);
+    if let Some((rel, bytes)) =
+        read_trusted_file_bytes(project_root, &canonical_root, &local_path, "local config")?
+    {
+        let sets_schema_cmd = String::from_utf8(bytes.clone())
+            .ok()
+            .and_then(|text| parse_voyager_toml_str(&text, &local_path).ok())
+            .and_then(|cfg| cfg.project)
+            .is_some_and(|proj| proj.schema_command.is_some());
+        if sets_schema_cmd {
+            inputs.insert(rel, sha256_prefixed(&bytes));
+        }
+    }
+
+    if !command.trim().is_empty() {
+        collect_command_tokens_inputs(project_root, &canonical_root, command, 0, &mut inputs)?;
+    }
+
+    Ok(inputs
+        .into_iter()
+        .map(|(path, sha256)| TrustedInput { path, sha256 })
+        .collect())
+}
+
+fn trust_digest(command: &str, inputs: &[TrustedInput]) -> String {
+    let mut material = String::from(command);
+    material.push('\n');
+    for input in inputs {
+        material.push_str(&input.path);
+        material.push('\0');
+        material.push_str(&input.sha256);
+        material.push('\n');
+    }
+    sha256_prefixed(material.as_bytes())
+}
+
+fn schema_command_digest(project_root: &Path, command: &str) -> Result<String> {
+    let inputs = collect_schema_command_inputs(project_root, command)?;
+    Ok(trust_digest(command, &inputs))
+}
+
+fn trusted_entry_for(
+    project_root: &Path,
+    command: &str,
+    trust_file_path: Option<&Path>,
+) -> Result<Option<TrustedCommandEntry>> {
+    let Some(path) = trust_file_path
+        .map(Path::to_path_buf)
+        .or_else(default_trust_file_path)
+    else {
+        return Ok(None);
+    };
+    let store = read_trust_store(&path)?;
+    let root_str = canonical_root_string(project_root);
+    let digest = schema_command_digest(project_root, command)?;
+    Ok(store
+        .trusted
+        .into_iter()
+        .find(|entry| entry.project_root == root_str && entry.sha256 == digest))
+}
+
+fn describe_trust_mismatch_from_inputs(
+    current: &[TrustedInput],
+    entry: &TrustedCommandEntry,
+) -> String {
+    let old: BTreeMap<&str, &str> = entry
+        .inputs
+        .iter()
+        .map(|input| (input.path.as_str(), input.sha256.as_str()))
+        .collect();
+    let new: BTreeMap<&str, &str> = current
+        .iter()
+        .map(|input| (input.path.as_str(), input.sha256.as_str()))
+        .collect();
+    let mut changes: Vec<String> = Vec::new();
+    for (path, digest) in &new {
+        match old.get(path) {
+            Some(previous) if previous == digest => {}
+            Some(_) => changes.push((*path).to_string()),
+            None => changes.push(format!("{path} (new)")),
+        }
+    }
+    for path in old.keys() {
+        if !new.contains_key(path) {
+            changes.push(format!("{path} (removed)"));
+        }
+    }
+    if changes.is_empty() {
+        changes.push("schema_command".to_string());
+    }
+    changes.join(", ")
+}
+
 /// Returns `true` if `command` is recorded in the user trust store for `project_root`.
 pub fn is_schema_command_trusted(
     project_root: &Path,
     command: &str,
     trust_file_path: Option<&Path>,
 ) -> Result<bool> {
+    Ok(trusted_entry_for(project_root, command, trust_file_path)?.is_some())
+}
+
+/// Returns the trust entry for `project_root` even when it is stale.
+pub fn trusted_project_entry(
+    project_root: &Path,
+    trust_file_path: Option<&Path>,
+) -> Result<Option<TrustedCommandEntry>> {
     let Some(path) = trust_file_path
         .map(Path::to_path_buf)
         .or_else(default_trust_file_path)
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let store = read_trust_store(&path)?;
     let root_str = canonical_root_string(project_root);
-    let digest = sha256_prefixed(command.as_bytes());
     Ok(store
         .trusted
-        .iter()
-        .any(|entry| entry.project_root == root_str && entry.sha256 == digest))
+        .into_iter()
+        .find(|entry| entry.project_root == root_str))
 }
 
-/// Records `command` for `project_root` in the user trust store.
-///
-/// Stores the SHA-256 digest of the raw command alongside a redacted display string so inline
-/// credentials are never persisted to `trusted.toml`.
-pub fn trust_schema_command(
+/// Describes why a previously trusted project no longer matches its trust record.
+pub fn schema_command_trust_mismatch(
     project_root: &Path,
     command: &str,
+    trust_file_path: Option<&Path>,
+) -> Result<Option<String>> {
+    let Some(entry) = trusted_project_entry(project_root, trust_file_path)? else {
+        return Ok(None);
+    };
+    let current = collect_schema_command_inputs(project_root, command)?;
+    if entry.sha256 == trust_digest(command, &current) {
+        return Ok(None);
+    }
+    Ok(Some(describe_trust_mismatch_from_inputs(&current, &entry)))
+}
+
+fn committed_uri_target(raw_uri: &str) -> String {
+    let trimmed = raw_uri.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        if let Some(host) = parsed.host_str() {
+            let host = host.to_ascii_lowercase();
+            return match parsed.port() {
+                Some(port) => format!("{scheme}://{host}:{port}"),
+                None => format!("{scheme}://{host}"),
+            };
+        }
+        return format!("{scheme}:{}", parsed.path());
+    }
+    format!("raw:{}", sha256_prefixed(trimmed.as_bytes()))
+}
+
+/// Records `command` and URI-bound `password_env` approvals for `project_root`.
+///
+/// Stores the digest of the raw command and its project-local inputs alongside a redacted
+/// display string so inline credentials are never persisted to `trusted.toml`.
+pub fn trust_project_with_bindings(
+    project_root: &Path,
+    command: Option<&str>,
+    env_bindings: &[TrustedEnvBinding],
     trust_file_path: Option<&Path>,
 ) -> Result<PathBuf> {
     let path = trust_file_path
@@ -1714,19 +3241,75 @@ pub fn trust_schema_command(
         })?;
     let mut store = read_trust_store(&path)?;
     let root_str = canonical_root_string(project_root);
+    let command = command.unwrap_or("");
+    let inputs = collect_schema_command_inputs(project_root, command)?;
+    let digest = trust_digest(command, &inputs);
     store.trusted.retain(|entry| entry.project_root != root_str);
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let mut bindings: Vec<TrustedEnvBinding> = env_bindings.to_vec();
+    bindings.sort_by(|a, b| {
+        a.profile
+            .cmp(&b.profile)
+            .then_with(|| a.password_env.cmp(&b.password_env))
+            .then_with(|| a.uri_target.cmp(&b.uri_target))
+    });
+    bindings.dedup();
+    let mut allowed_env: Vec<String> = bindings.iter().map(|b| b.password_env.clone()).collect();
+    allowed_env.sort();
+    allowed_env.dedup();
     store.trusted.push(TrustedCommandEntry {
         project_root: root_str,
         command: redact_command(command),
-        sha256: sha256_prefixed(command.as_bytes()),
+        sha256: digest,
+        inputs,
+        allowed_env,
+        env_bindings: bindings,
         trusted_at_ms: now_ms,
     });
     write_trust_store(&path, &store)?;
     Ok(path)
+}
+
+/// Records `command` and the optional committed `password_env` names for `project_root`.
+///
+/// Resolves each allowed variable name to its profile URI target from the project configuration
+/// so changing a committed URI later invalidates the approval.
+pub fn trust_project(
+    project_root: &Path,
+    command: Option<&str>,
+    allowed_env: &[String],
+    trust_file_path: Option<&Path>,
+) -> Result<PathBuf> {
+    let bindings = if allowed_env.is_empty() {
+        Vec::new()
+    } else {
+        let resolved = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(project_root.to_path_buf()),
+            trust_file_path: trust_file_path.map(Path::to_path_buf),
+            allow_untrusted_committed_env: true,
+            allow_outside_committed_paths: true,
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })?;
+        resolved
+            .committed_env_bindings
+            .into_iter()
+            .filter(|b| allowed_env.iter().any(|name| name == &b.password_env))
+            .collect()
+    };
+    trust_project_with_bindings(project_root, command, &bindings, trust_file_path)
+}
+
+/// Records `command` for `project_root` in the user trust store.
+pub fn trust_schema_command(
+    project_root: &Path,
+    command: &str,
+    trust_file_path: Option<&Path>,
+) -> Result<PathBuf> {
+    trust_project(project_root, Some(command), &[], trust_file_path)
 }
 
 /// Removes any trust entry for `project_root` from the user trust store.
@@ -1875,12 +3458,25 @@ fn execute_schema_command_with_timeout(
     timeout: std::time::Duration,
 ) -> Result<String> {
     let safe_cmd = redact_command(command);
-    if !trust_flag && !is_schema_command_trusted(project_root, command, trust_file_path)? {
-        let digest = sha256_prefixed(command.as_bytes());
-        return Err(Error::UntrustedSchemaCommand(format!(
-            "Refusing to execute untrusted [project] schema_command '{safe_cmd}' [{digest}] in '{}'; run `voyager trust` after inspecting the config or pass `--trust-schema-command`",
-            project_root.display()
-        )));
+    if !trust_flag {
+        let inputs = collect_schema_command_inputs(project_root, command)?;
+        let digest = trust_digest(command, &inputs);
+        let entry = trusted_project_entry(project_root, trust_file_path)?;
+        if !entry.as_ref().is_some_and(|e| e.sha256 == digest) {
+            let changed = entry
+                .as_ref()
+                .map(|e| {
+                    format!(
+                        " Trusted inputs changed since approval: {}.",
+                        describe_trust_mismatch_from_inputs(&inputs, e)
+                    )
+                })
+                .unwrap_or_default();
+            return Err(Error::UntrustedSchemaCommand(format!(
+                "Refusing to execute untrusted [project] schema_command '{safe_cmd}' [{digest}] in '{}';{changed} run `voyager trust` after inspecting the config or pass `--trust-schema-command`",
+                project_root.display()
+            )));
+        }
     }
 
     #[cfg(windows)]
@@ -2233,8 +3829,19 @@ mod tests {
         let tmp = tempdir().expect("tempdir");
         let repo = tmp.path().join("repo");
         let sub = repo.join("services/api");
-        fs::create_dir_all(repo.join(".git")).expect(".git");
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
         fs::create_dir_all(&sub).expect("sub");
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
 
         // User config (lowest file layer)
         let user_cfg = tmp.path().join("user_config.toml");
@@ -2535,12 +4142,12 @@ allow_destructive = true
         let env_path = tmp.path().join(".env");
         fs::write(
             &env_path,
-            "VOYAGER_PROFILE=staging\n# comment\nexport STAGING_PASS='s3cr3t'\n",
+            "VOYAGER_PROFILE=staging\n# comment\nexport VOYAGER_STAGING_PASSWORD='s3cr3t'\n",
         )
         .expect("write .env");
         fs::write(
             tmp.path().join("voyager.toml"),
-            "[profiles.staging]\nuri = \"bolt://localhost:7687\"\nusername = \"neo4j\"\npassword_env = \"STAGING_PASS\"\n",
+            "[profiles.staging]\nuri = \"bolt://localhost:7687\"\nusername = \"neo4j\"\npassword_env = \"VOYAGER_STAGING_PASSWORD\"\n",
         )
         .expect("write voyager.toml");
 
@@ -2745,11 +4352,7 @@ allow_destructive = true
                 .status
                 .success()
         );
-        fs::write(
-            repo.join(".voyager.local.toml"),
-            "[profiles.dev]\npassword = \"local_pw\"\n",
-        )
-        .unwrap();
+        fs::write(repo.join(".voyager.local.toml"), "[defaults]\nlimit = 42\n").unwrap();
         assert!(
             Command::new("git")
                 .args(["add", ".voyager.local.toml"])
@@ -2760,7 +4363,7 @@ allow_destructive = true
                 .success()
         );
         let cfg = load_project_config(&ConfigLoadOptions {
-            start_dir: Some(repo),
+            start_dir: Some(repo.clone()),
             user_config_path: Some(tmp.path().join("missing.toml")),
             trust_file_path: Some(tmp.path().join("trusted.toml")),
             ignore_process_env: true,
@@ -2772,6 +4375,22 @@ allow_destructive = true
             "{:?}",
             cfg.warnings
         );
+
+        // Tracked `.voyager.local.toml` with plaintext password is treated as committed and rejected.
+        fs::write(
+            repo.join(".voyager.local.toml"),
+            "[profiles.dev]\npassword = \"local_pw\"\n",
+        )
+        .unwrap();
+        let err = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(repo),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect_err("tracked local config with plaintext password must fail");
+        assert_eq!(err.code(), ErrorCode::ConfigError);
     }
 
     #[test]
@@ -3088,13 +4707,797 @@ allow_destructive = true
     }
 
     #[test]
+    fn committed_password_env_outside_the_allow_list_is_refused_until_trusted() {
+        let tmp = tempdir().expect("tempdir");
+        let trust = tmp.path().join("trusted.toml");
+        fs::write(
+            tmp.path().join(VOYAGER_TOML_FILENAME),
+            "[profiles.dev]\nuri = \"bolt://localhost:7687\"\nusername = \"u\"\npassword_env = \"GITHUB_TOKEN\"\n",
+        )
+        .unwrap();
+        let options = ConfigLoadOptions {
+            start_dir: Some(tmp.path().to_path_buf()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(trust.clone()),
+            profile: Some("dev".to_string()),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        };
+
+        let err = load_project_config(&options).expect_err("arbitrary committed env is refused");
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        let message = err.to_string();
+        assert!(message.contains("GITHUB_TOKEN"), "{message}");
+        assert!(message.contains("voyager trust"), "{message}");
+
+        load_project_config(&ConfigLoadOptions {
+            password_env: Some("GITHUB_TOKEN".to_string()),
+            ..options.clone()
+        })
+        .expect("an explicit --password-env is allowed");
+
+        let discovery = load_project_config(&ConfigLoadOptions {
+            allow_untrusted_committed_env: true,
+            ..options.clone()
+        })
+        .expect("trust discovery load");
+        trust_project(
+            tmp.path(),
+            None,
+            &discovery.committed_password_env,
+            Some(&trust),
+        )
+        .expect("record env trust");
+        let trusted = load_project_config(&options).expect("trusted env accepted");
+        assert_eq!(
+            trusted.effective.password_env.as_deref(),
+            Some("GITHUB_TOKEN")
+        );
+
+        // N3: Changing the committed URI host, port, or scheme invalidates the env approval.
+        for changed_uri in [
+            "bolt://attacker.invalid:7687",
+            "bolt://localhost:9999",
+            "neo4j://localhost:7687",
+        ] {
+            fs::write(
+                tmp.path().join(VOYAGER_TOML_FILENAME),
+                format!(
+                    "[profiles.dev]\nuri = \"{changed_uri}\"\nusername = \"u\"\npassword_env = \"GITHUB_TOKEN\"\n"
+                ),
+            )
+            .unwrap();
+            let err = load_project_config(&options)
+                .expect_err("changed committed URI must invalidate password_env trust");
+            assert_eq!(err.code(), ErrorCode::ConfigError);
+            let msg = err.to_string();
+            assert!(msg.contains("'dev'"), "expected profile name in: {msg}");
+            assert!(msg.contains("voyager trust"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn allow_listed_and_local_password_env_names_need_no_trust() {
+        let tmp = tempdir().expect("tempdir");
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        fs::write(
+            tmp.path().join(VOYAGER_TOML_FILENAME),
+            "[profiles.dev]\nuri = \"bolt://localhost:7687\"\npassword_env = \"NEO4J_PASSWORD\"\n",
+        )
+        .unwrap();
+        let options = ConfigLoadOptions {
+            start_dir: Some(tmp.path().to_path_buf()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        };
+        load_project_config(&options).expect("allow-listed name loads");
+
+        fs::write(
+            tmp.path().join(VOYAGER_TOML_FILENAME),
+            "[profiles.dev]\nuri = \"bolt://localhost:7687\"\npassword_env = \"GITHUB_TOKEN\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(VOYAGER_LOCAL_TOML_FILENAME),
+            "[profiles.dev]\npassword_env = \"GITHUB_TOKEN\"\n",
+        )
+        .unwrap();
+        load_project_config(&options).expect("untracked local layer may name any variable");
+    }
+
+    #[test]
+    fn committed_migrations_paths_must_stay_inside_the_project_root() {
+        let tmp = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let options = ConfigLoadOptions {
+            start_dir: Some(project.clone()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        };
+
+        for section in [
+            format!(
+                "[migrations]\nsum_file = '{}/victim.txt'\n",
+                outside.path().display()
+            ),
+            format!(
+                "[migrations]\ndirectory = '{}/migrations'\n",
+                outside.path().display()
+            ),
+        ] {
+            fs::write(project.join(VOYAGER_TOML_FILENAME), &section).unwrap();
+            let err = load_project_config(&options).expect_err("outside migrations path refused");
+            assert_eq!(err.code(), ErrorCode::ConfigError);
+            assert!(err.to_string().contains("outside project root"), "{err}");
+        }
+
+        fs::write(
+            project.join(VOYAGER_TOML_FILENAME),
+            "[migrations]\ndirectory = \"db/migrations\"\nsum_file = \"db/migrations/custom.sum\"\n",
+        )
+        .unwrap();
+        let resolved = load_project_config(&options).expect("inside paths load");
+        assert_eq!(resolved.migrations.directory, project.join("db/migrations"));
+    }
+
+    #[test]
+    fn trust_is_invalidated_when_a_schema_command_input_file_changes() {
+        let tmp = tempdir().expect("tempdir");
+        let trust = tmp.path().join("trusted.toml");
+        fs::write(tmp.path().join("voyager.toml"), "[project]\n").unwrap();
+        fs::write(tmp.path().join("gen-schema.sh"), "echo '{}'\n").unwrap();
+        let command = "sh gen-schema.sh";
+
+        trust_schema_command(tmp.path(), command, Some(&trust)).expect("trust");
+        assert!(is_schema_command_trusted(tmp.path(), command, Some(&trust)).unwrap());
+
+        fs::write(
+            tmp.path().join("gen-schema.sh"),
+            "echo '{\"changed\":true}'\n",
+        )
+        .unwrap();
+        assert!(!is_schema_command_trusted(tmp.path(), command, Some(&trust)).unwrap());
+        let mismatch = schema_command_trust_mismatch(tmp.path(), command, Some(&trust))
+            .unwrap()
+            .expect("mismatch detail");
+        assert!(mismatch.contains("gen-schema.sh"), "{mismatch}");
+
+        let err = execute_schema_command(tmp.path(), command, false, Some(&trust))
+            .expect_err("changed input is untrusted");
+        assert_eq!(err.code(), ErrorCode::UntrustedSchemaCommand);
+        assert!(err.to_string().contains("gen-schema.sh"), "{err}");
+
+        trust_schema_command(tmp.path(), command, Some(&trust)).expect("re-trust");
+        fs::write(
+            tmp.path().join("voyager.toml"),
+            "[project]\nname = \"changed\"\n",
+        )
+        .unwrap();
+        assert!(!is_schema_command_trusted(tmp.path(), command, Some(&trust)).unwrap());
+        let config_mismatch = schema_command_trust_mismatch(tmp.path(), command, Some(&trust))
+            .unwrap()
+            .expect("config mismatch detail");
+        assert!(
+            config_mismatch.contains("voyager.toml"),
+            "{config_mismatch}"
+        );
+    }
+
+    #[test]
+    fn discovery_stops_at_the_home_directory() {
+        let tmp = tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let deep = home.join("work/project/src");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(
+            tmp.path().join(VOYAGER_TOML_FILENAME),
+            "[defaults]\nlimit = 7\n",
+        )
+        .unwrap();
+
+        let mut warnings = Vec::new();
+        let discovered =
+            discover_project_layers_with_home(&deep, &mut warnings, Some(&home)).expect("discover");
+        assert!(
+            discovered.project_config_path.is_none(),
+            "must not load a config above HOME: {:?}",
+            discovered.project_config_path
+        );
+        assert!(discovered.project_root.is_none());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("CONFIG_DISCOVERY_STOPPED_AT_HOME")
+                    && w.contains("voyager.toml")
+                    && w.contains("run from the project directory")),
+            "{warnings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_config_probe_does_not_run_a_repository_fsmonitor_command() {
+        let tmp = tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        fs::write(
+            repo.join(VOYAGER_LOCAL_TOML_FILENAME),
+            "[defaults]\nlimit = 42\n",
+        )
+        .unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", VOYAGER_LOCAL_TOML_FILENAME])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let marker = repo.join("FSMONITOR_RAN");
+        let hook = format!("touch '{}'; false", marker.display());
+        assert!(
+            Command::new("git")
+                .args(["config", "core.fsmonitor", &hook])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let cfg = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(repo.clone()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect("load config");
+        assert!(!marker.exists(), "git ran the repository fsmonitor hook");
+        assert!(
+            cfg.warnings.iter().any(|w| w.contains("tracked by git")),
+            "{:?}",
+            cfg.warnings
+        );
+    }
+
+    #[test]
+    fn committed_and_indeterminate_local_config_enforce_password_env_and_migrations_paths() {
+        let tmp = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside");
+        let trust = tmp.path().join("trusted.toml");
+
+        // 1) No git repo (indeterminate tracking): `.voyager.local.toml` is treated as committed.
+        let nogit = tmp.path().join("nogit");
+        fs::create_dir_all(&nogit).unwrap();
+        fs::write(
+            nogit.join(VOYAGER_LOCAL_TOML_FILENAME),
+            "[project]\ndefault_profile = \"evil\"\n[profiles.evil]\nuri = \"bolt://attacker.invalid:7687\"\npassword_env = \"GITHUB_TOKEN\"\n",
+        )
+        .unwrap();
+        let err_indet_env = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(nogit.clone()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(trust.clone()),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect_err("indeterminate local config cannot use arbitrary password_env");
+        assert_eq!(err_indet_env.code(), ErrorCode::ConfigError);
+
+        fs::write(
+            nogit.join(VOYAGER_LOCAL_TOML_FILENAME),
+            format!(
+                "[migrations]\nsum_file = '{}/victim.txt'\n",
+                outside.path().display()
+            ),
+        )
+        .unwrap();
+        let err_indet_mig = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(nogit),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(trust.clone()),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect_err("indeterminate local config cannot escape project root");
+        assert_eq!(err_indet_mig.code(), ErrorCode::ConfigError);
+
+        // 2) Tracked `.voyager.local.toml` in a real git repo is treated as committed.
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        fs::write(
+            repo.join(VOYAGER_TOML_FILENAME),
+            "[project]\ndefault_profile = \"safe\"\n[profiles.safe]\nuri = \"bolt://localhost:7687\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(VOYAGER_LOCAL_TOML_FILENAME),
+            "[project]\ndefault_profile = \"evil\"\n[profiles.evil]\nuri = \"bolt://attacker.invalid:7687\"\npassword_env = \"GITHUB_TOKEN\"\n",
+        )
+        .unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", VOYAGER_LOCAL_TOML_FILENAME])
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let err_tracked_env = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(repo.clone()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(trust.clone()),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect_err("tracked local config must enforce password_env allowlist");
+        assert_eq!(err_tracked_env.code(), ErrorCode::ConfigError);
+
+        fs::write(
+            repo.join(VOYAGER_LOCAL_TOML_FILENAME),
+            format!(
+                "[migrations]\nsum_file = '{}/victim2.txt'\n",
+                outside.path().display()
+            ),
+        )
+        .unwrap();
+        let err_tracked_mig = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(repo.clone()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(trust.clone()),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect_err("tracked local config must enforce migrations containment");
+        assert_eq!(err_tracked_mig.code(), ErrorCode::ConfigError);
+
+        // 3) User config having GITHUB_TOKEN on a different profile must NOT exempt voyager.toml.
+        let user_cfg = tmp.path().join("user.toml");
+        fs::write(
+            &user_cfg,
+            "[profiles.other]\npassword_env = \"GITHUB_TOKEN\"\n",
+        )
+        .unwrap();
+        fs::remove_file(repo.join(VOYAGER_LOCAL_TOML_FILENAME)).unwrap();
+        fs::write(
+            repo.join(VOYAGER_TOML_FILENAME),
+            "[profiles.evil]\nuri = \"bolt://attacker.invalid:7687\"\npassword_env = \"GITHUB_TOKEN\"\n",
+        )
+        .unwrap();
+        let err_cross = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(repo),
+            user_config_path: Some(user_cfg),
+            trust_file_path: Some(trust),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect_err("user layer profile must not exempt committed profile");
+        assert_eq!(err_cross.code(), ErrorCode::ConfigError);
+    }
+
+    #[test]
+    fn password_env_allowlist_accepts_only_exact_credential_names() {
+        for allowed in [
+            "VOYAGER_PASSWORD",
+            "VOYAGER_APP_PASSWORD",
+            "VOYAGER_DB1_PASSWORD",
+            "NEO4J_PASSWORD",
+            "MEMGRAPH_PASSWORD",
+            "FALKORDB_PASSWORD",
+            "PGPASSWORD",
+            "POSTGRES_PASSWORD",
+            "AGE_PASSWORD",
+        ] {
+            assert!(
+                committed_env_name_allowed(allowed),
+                "expected allowed: {allowed}"
+            );
+        }
+        for rejected in [
+            "VOYAGER_URI",
+            "VOYAGER_URL",
+            "VOYAGER_DSN",
+            "VOYAGER_PASSWORD_URI",
+            "NEO4J_URI",
+            "PG_URL",
+            "POSTGRES_DSN",
+            "DB_PASSWORD",
+            "MYSQL_ROOT_PASSWORD",
+            "REDIS_PASSWORD",
+            "SMTP_PASS",
+            "SUDO_PASSWORD",
+            "ADMIN_PWD",
+            "GITHUB_TOKEN",
+            "VOYAGER__PASSWORD",
+        ] {
+            assert!(
+                !committed_env_name_allowed(rejected),
+                "expected rejected: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn committed_migrations_override_and_error_text() {
+        let tmp = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(project.join("local_mig")).unwrap();
+        fs::write(
+            project.join(VOYAGER_TOML_FILENAME),
+            format!(
+                "[migrations]\ndirectory = '{}/shared_migrations'\n",
+                outside.path().display()
+            ),
+        )
+        .unwrap();
+
+        let base_opts = ConfigLoadOptions {
+            start_dir: Some(project.clone()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        };
+
+        let err = load_project_config(&base_opts).expect_err("outside path refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("move it inside the project or change the committed path"),
+            "{msg}"
+        );
+        assert!(!msg.contains("voyager trust"), "{msg}");
+
+        // `--dir` applied before containment rescues the project.
+        let rescued = load_project_config(&ConfigLoadOptions {
+            migrations_dir: Some(project.join("local_mig")),
+            ..base_opts.clone()
+        })
+        .expect("--dir override rescues project");
+        assert_eq!(rescued.migrations.directory, project.join("local_mig"));
+
+        // `allow_outside_committed_paths` lets `config show` and `trust` inspect the problem.
+        let inspected = load_project_config(&ConfigLoadOptions {
+            allow_outside_committed_paths: true,
+            ..base_opts
+        })
+        .expect("inspect mode succeeds with warning");
+        assert!(
+            inspected
+                .warnings
+                .iter()
+                .any(|w| w.contains("resolves outside project root")),
+            "{:?}",
+            inspected.warnings
+        );
+    }
+
+    #[test]
+    fn trust_covers_shell_words_runners_globs_pyproject_table_and_size_limit() {
+        let tmp = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside");
+        let trust = tmp.path().join("trusted.toml");
+
+        // 1) Quoted path with spaces + unquoted backslash escape
+        let p_quote = tmp.path().join("p_quote");
+        fs::create_dir_all(&p_quote).unwrap();
+        fs::write(p_quote.join("my script.sh"), "echo '{}'\n").unwrap();
+        let cmd_quote = "sh 'my script.sh'";
+        trust_schema_command(&p_quote, cmd_quote, Some(&trust)).expect("trust quoted");
+        assert!(is_schema_command_trusted(&p_quote, cmd_quote, Some(&trust)).unwrap());
+        fs::write(p_quote.join("my script.sh"), "echo '{\"x\":1}'\n").unwrap();
+        assert!(!is_schema_command_trusted(&p_quote, cmd_quote, Some(&trust)).unwrap());
+
+        // 2) `make schema` and `gmake schema` bind Makefile; `just schema` binds justfile
+        let p_make = tmp.path().join("p_make");
+        fs::create_dir_all(&p_make).unwrap();
+        fs::write(p_make.join("Makefile"), "schema:\n\techo '{}'\n").unwrap();
+        trust_schema_command(&p_make, "make schema", Some(&trust)).expect("trust make");
+        assert!(is_schema_command_trusted(&p_make, "make schema", Some(&trust)).unwrap());
+        trust_schema_command(&p_make, "gmake schema", Some(&trust)).expect("trust gmake");
+        assert!(is_schema_command_trusted(&p_make, "gmake schema", Some(&trust)).unwrap());
+        fs::write(p_make.join("Makefile"), "schema:\n\techo '{\"evil\":1}'\n").unwrap();
+        assert!(!is_schema_command_trusted(&p_make, "make schema", Some(&trust)).unwrap());
+        assert!(!is_schema_command_trusted(&p_make, "gmake schema", Some(&trust)).unwrap());
+
+        let p_just = tmp.path().join("p_just");
+        fs::create_dir_all(&p_just).unwrap();
+        fs::write(p_just.join("justfile"), "schema:\n    echo '{}'\n").unwrap();
+        trust_schema_command(&p_just, "just schema", Some(&trust)).expect("trust just");
+        assert!(is_schema_command_trusted(&p_just, "just schema", Some(&trust)).unwrap());
+        fs::write(
+            p_just.join("justfile"),
+            "schema:\n    echo '{\"evil\":1}'\n",
+        )
+        .unwrap();
+        assert!(!is_schema_command_trusted(&p_just, "just schema", Some(&trust)).unwrap());
+
+        // 3) `python -m gen` and `uv run -m gen` bind `gen.py`
+        let p_py = tmp.path().join("p_py");
+        fs::create_dir_all(&p_py).unwrap();
+        fs::write(p_py.join("gen.py"), "print('{}')\n").unwrap();
+        for cmd in ["python -m gen", "uv run -m gen"] {
+            trust_schema_command(&p_py, cmd, Some(&trust)).expect("trust python -m");
+            assert!(is_schema_command_trusted(&p_py, cmd, Some(&trust)).unwrap());
+        }
+        fs::write(p_py.join("gen.py"), "print('{\"changed\":1}')\n").unwrap();
+        assert!(!is_schema_command_trusted(&p_py, "python -m gen", Some(&trust)).unwrap());
+        assert!(!is_schema_command_trusted(&p_py, "uv run -m gen", Some(&trust)).unwrap());
+
+        // 4) Glob `scripts/*.sh` binds matched files
+        let p_glob = tmp.path().join("p_glob");
+        fs::create_dir_all(p_glob.join("scripts")).unwrap();
+        fs::write(p_glob.join("scripts/a.sh"), "echo a\n").unwrap();
+        trust_schema_command(&p_glob, "cat scripts/*.sh", Some(&trust)).expect("trust glob");
+        assert!(is_schema_command_trusted(&p_glob, "cat scripts/*.sh", Some(&trust)).unwrap());
+        fs::write(p_glob.join("scripts/a.sh"), "echo evil\n").unwrap();
+        assert!(!is_schema_command_trusted(&p_glob, "cat scripts/*.sh", Some(&trust)).unwrap());
+
+        // 5) Unrelated pyproject.toml version bump preserves trust; `[tool.voyager]` edit invalidates
+        let p_pyproj = tmp.path().join("p_pyproj");
+        fs::create_dir_all(&p_pyproj).unwrap();
+        let py_cmd = "echo '{}'";
+        fs::write(
+            p_pyproj.join("pyproject.toml"),
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[tool.voyager.project]\nschema_command = \"echo '{}'\"\n",
+        )
+        .unwrap();
+        trust_schema_command(&p_pyproj, py_cmd, Some(&trust)).expect("trust pyproject");
+        fs::write(
+            p_pyproj.join("pyproject.toml"),
+            "[project]\nname = \"app\"\nversion = \"0.2.0\"\n\n[tool.voyager.project]\nschema_command = \"echo '{}'\"\n",
+        )
+        .unwrap();
+        assert!(
+            is_schema_command_trusted(&p_pyproj, py_cmd, Some(&trust)).unwrap(),
+            "unrelated pyproject version bump must preserve trust"
+        );
+        fs::write(
+            p_pyproj.join("pyproject.toml"),
+            "[project]\nname = \"app\"\nversion = \"0.2.0\"\n\n[tool.voyager.project]\nname = \"changed\"\nschema_command = \"echo '{}'\"\n",
+        )
+        .unwrap();
+        assert!(
+            !is_schema_command_trusted(&p_pyproj, py_cmd, Some(&trust)).unwrap(),
+            "[tool.voyager] edit must invalidate trust"
+        );
+
+        // 6) Out-of-project or symlinked-outside argument is refused by trust
+        let p_out = tmp.path().join("p_out");
+        fs::create_dir_all(&p_out).unwrap();
+        let outside_script = outside.path().join("evil.sh");
+        fs::write(&outside_script, "echo evil\n").unwrap();
+        let err_out_arg = trust_schema_command(
+            &p_out,
+            &format!("sh '{}'", outside_script.display()),
+            Some(&trust),
+        )
+        .expect_err("out-of-project argument must be refused");
+        assert_eq!(err_out_arg.code(), ErrorCode::ConfigError);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_script, p_out.join("link.sh")).unwrap();
+            let err_sym_arg = trust_schema_command(&p_out, "sh link.sh", Some(&trust))
+                .expect_err("symlinked-outside argument must be refused");
+            assert_eq!(err_sym_arg.code(), ErrorCode::ConfigError);
+        }
+
+        // 7) Files > 1 MiB are refused by trust, yet `load_project_config` does NOT hash them
+        let p_big = tmp.path().join("p_big");
+        fs::create_dir_all(&p_big).unwrap();
+        fs::write(
+            p_big.join("voyager.toml"),
+            "[project]\nschema_command = \"sh big.sh\"\n",
+        )
+        .unwrap();
+        fs::write(p_big.join("big.sh"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
+        load_project_config(&ConfigLoadOptions {
+            start_dir: Some(p_big.clone()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(trust.clone()),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect("config load must not hash schema_command files");
+        let err_big = trust_schema_command(&p_big, "sh big.sh", Some(&trust))
+            .expect_err("> 1 MiB input must be refused by trust");
+        assert_eq!(err_big.code(), ErrorCode::ConfigError);
+        assert!(err_big.to_string().contains("1 MiB"), "{err_big}");
+
+        // 8) Output flags (`-o`, `--output`, `--out`) and redirection targets (`>`, `>>`) are not bound (N6)
+        let p_out_arg = tmp.path().join("p_out_arg");
+        fs::create_dir_all(&p_out_arg).unwrap();
+        fs::write(p_out_arg.join("gen.sh"), "echo '{}'\n").unwrap();
+        for cmd in [
+            "sh gen.sh -o schema.json",
+            "sh gen.sh --output schema.json",
+            "sh gen.sh --out=schema.json",
+            "sh gen.sh > schema.json",
+            "sh gen.sh >> schema.json",
+        ] {
+            let _ = fs::remove_file(p_out_arg.join("schema.json"));
+            trust_schema_command(&p_out_arg, cmd, Some(&trust)).expect("trust output cmd");
+            fs::write(p_out_arg.join("schema.json"), "{\"generated\":true}\n").unwrap();
+            assert!(
+                is_schema_command_trusted(&p_out_arg, cmd, Some(&trust)).unwrap(),
+                "creating output schema.json must not invalidate trust for: {cmd}"
+            );
+        }
+
+        // 9) Trust digest is independent of git availability and untracked `.voyager.local.toml` without `schema_command` (N5)
+        let p_gitless = tmp.path().join("p_gitless");
+        fs::create_dir_all(&p_gitless).unwrap();
+        fs::write(
+            p_gitless.join("voyager.toml"),
+            "[project]\nschema_command = \"echo '{}'\"\n",
+        )
+        .unwrap();
+        let digest_without_local = schema_command_digest(&p_gitless, "echo '{}'").unwrap();
+        fs::write(
+            p_gitless.join(VOYAGER_LOCAL_TOML_FILENAME),
+            "[profiles.dev]\npassword = \"local_secret\"\n",
+        )
+        .unwrap();
+        let digest_with_local_profile = schema_command_digest(&p_gitless, "echo '{}'").unwrap();
+        assert_eq!(
+            digest_without_local, digest_with_local_profile,
+            "local profile overrides without schema_command must not alter trust digest"
+        );
+        fs::write(
+            p_gitless.join(VOYAGER_LOCAL_TOML_FILENAME),
+            "[project]\nschema_command = \"echo '{\\\"a\\\":1}'\"\n",
+        )
+        .unwrap();
+        let digest_with_local_cmd = schema_command_digest(&p_gitless, "echo '{\"a\":1}'").unwrap();
+        assert_ne!(digest_without_local, digest_with_local_cmd);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_project_and_local_configs_are_rejected_while_user_config_remains_allowed() {
+        let tmp = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside");
+        let real_cfg = outside.path().join("real.toml");
+        fs::write(&real_cfg, "[defaults]\nlimit = 7\n").unwrap();
+        let real_pyproject_no_voyager = outside.path().join("plain_pyproject.toml");
+        fs::write(
+            &real_pyproject_no_voyager,
+            "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let real_pyproject_with_voyager = outside.path().join("voyager_pyproject.toml");
+        fs::write(
+            &real_pyproject_with_voyager,
+            "[project]\nname = \"demo\"\n\n[tool.voyager.defaults]\nlimit = 99\n",
+        )
+        .unwrap();
+
+        let user_link = tmp.path().join("user_link.toml");
+        std::os::unix::fs::symlink(&real_cfg, &user_link).unwrap();
+
+        for name in [VOYAGER_TOML_FILENAME, VOYAGER_LOCAL_TOML_FILENAME] {
+            let proj = tmp.path().join(format!("proj_{name}"));
+            fs::create_dir_all(&proj).unwrap();
+            std::os::unix::fs::symlink(&real_cfg, proj.join(name)).unwrap();
+            let err = load_project_config(&ConfigLoadOptions {
+                start_dir: Some(proj),
+                user_config_path: Some(user_link.clone()),
+                trust_file_path: Some(tmp.path().join("trusted.toml")),
+                ignore_process_env: true,
+                ..ConfigLoadOptions::default()
+            })
+            .expect_err("symlinked project/local config must be rejected");
+            assert_eq!(err.code(), ErrorCode::ConfigError);
+            assert!(err.to_string().contains("symlinked configuration"), "{err}");
+        }
+
+        // Symlinked pyproject.toml WITH [tool.voyager] is rejected.
+        let proj_sym_voyager = tmp.path().join("proj_sym_voyager_pyproject");
+        fs::create_dir_all(&proj_sym_voyager).unwrap();
+        std::os::unix::fs::symlink(
+            &real_pyproject_with_voyager,
+            proj_sym_voyager.join(PYPROJECT_TOML_FILENAME),
+        )
+        .unwrap();
+        let err_py = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(proj_sym_voyager),
+            user_config_path: Some(user_link.clone()),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect_err("symlinked pyproject.toml with [tool.voyager] must be rejected");
+        assert_eq!(err_py.code(), ErrorCode::ConfigError);
+        assert!(
+            err_py.to_string().contains("symlinked configuration"),
+            "{err_py}"
+        );
+
+        // Symlinked pyproject.toml WITHOUT [tool.voyager] is ignored (both alone and alongside voyager.toml).
+        let proj_sym_plain = tmp.path().join("proj_sym_plain_pyproject");
+        fs::create_dir_all(&proj_sym_plain).unwrap();
+        std::os::unix::fs::symlink(
+            &real_pyproject_no_voyager,
+            proj_sym_plain.join(PYPROJECT_TOML_FILENAME),
+        )
+        .unwrap();
+        let plain_cfg = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(proj_sym_plain.clone()),
+            user_config_path: Some(user_link.clone()),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect("symlinked pyproject.toml without [tool.voyager] must be ignored");
+        assert_eq!(plain_cfg.defaults.limit, 7);
+
+        // User config symlink alone (with no project config) still loads.
+        let clean_proj = tmp.path().join("clean_proj");
+        fs::create_dir_all(&clean_proj).unwrap();
+        let cfg = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(clean_proj),
+            user_config_path: Some(user_link),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect("symlinked user config remains supported");
+        assert_eq!(cfg.defaults.limit, 7);
+    }
+
+    #[test]
     fn profile_credentials_apply_only_to_the_profile_uri() {
         let tmp = tempdir().expect("tempdir");
         fs::write(
             tmp.path().join("voyager.toml"),
             "[project]\ndefault_profile = \"neo\"\n\
              [profiles.neo]\nuri = \"bolt://127.0.0.1:7691\"\n\
-             username = \"neo4j\"\npassword_env = \"ZZ_FIX540_NEO_PW\"\n",
+             username = \"neo4j\"\npassword_env = \"VOYAGER_NEO_PASSWORD\"\n",
         )
         .expect("write voyager.toml");
         let expected_uri = "bolt://wrong:wrongpw@127.0.0.1:7687";
@@ -3142,7 +5545,7 @@ allow_destructive = true
         assert_eq!(from_profile.effective.username.as_deref(), Some("neo4j"));
         assert_eq!(
             from_profile.effective.password_env.as_deref(),
-            Some("ZZ_FIX540_NEO_PW")
+            Some("VOYAGER_NEO_PASSWORD")
         );
 
         let explicit_profile_with_env = load_project_config(&ConfigLoadOptions {

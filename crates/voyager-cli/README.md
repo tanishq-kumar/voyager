@@ -210,7 +210,13 @@ Connection resolution matches `introspect`: an explicit `--profile` / `-p`, then
 `[project] default_profile` work without `--profile` or `--uri`. A profile with
 `read_only = true` opens a wire-level read-only connection on Neo4j, Memgraph,
 PostgreSQL, Apache AGE and FalkorDB, so writes are rejected by the server. Pass
-`--read-only` to tighten a writable profile; it never loosens one. A `protected` profile lexes raw statements using the target engine's syntax rules (PostgreSQL / Apache AGE SQL rules vs Cypher rules), refuses destructive clauses (including `DELETE`, `DETACH DELETE`, `REMOVE`, `DROP`, `TRUNCATE`, property erasure `SET x.p = null`, and replace-all `SET n = ...`, while keeping `SET n += ...` and non-null property assignments allowed) and unknown statement kinds, allows non-destructive `CALL { ... }` subqueries, `CYPHER <version>` prefixes, `PROFILE`, `LET`, `FILTER`, and `FOR`, requires every procedure `CALL` anywhere to name a known read-only procedure (including full-text and vector search procedures), inspects the body of an AGE `cypher()` call, and blocks destructive or metadata-less compiled input; pass `--allow-destructive` to lift that block for one invocation.
+`--read-only` to tighten a writable profile; it never loosens one. `read_only` is a guardrail, not a sandbox: use a least-privilege database role for
+isolation. On PostgreSQL, `COPY ... TO STDOUT` and `COPY ... FROM STDIN` streaming are
+unsupported and refused client-side on every connection with `UNSUPPORTED_FEATURE`
+(use `SELECT` to query rows); read-only connections also route queries through the
+extended protocol (`Parse`/`Bind`/`Execute`) and refuse `COPY ... FROM`,
+`COPY ... TO PROGRAM`, file-target `COPY`, and `DO` blocks because `DO` bodies can
+call functions with side effects. A `protected` profile lexes raw statements using the target engine's syntax rules (PostgreSQL / Apache AGE SQL rules vs Cypher rules), refuses destructive clauses (including `DELETE`, `DETACH DELETE`, `REMOVE`, `DROP`, `TRUNCATE`, property erasure `SET x.p = null`, and replace-all `SET n = ...`, while keeping `SET n += ...` and non-null property assignments allowed) and unknown statement kinds, allows non-destructive `CALL { ... }` subqueries, `CYPHER <version>` prefixes, `PROFILE`, `LET`, `FILTER`, and `FOR`, requires every procedure `CALL` anywhere to name a known read-only procedure (including full-text and vector search procedures), inspects the body of an AGE `cypher()` call, and blocks destructive or metadata-less compiled input and destructive raw `explain --analyze`; pass `--allow-destructive` to lift that block for one invocation.
 Protected is a guardrail, not a sandbox: other function calls inside a read (for
 example an AGE `drop_graph` call) are not inspected.
 
@@ -274,6 +280,43 @@ every engine.
 Text output prints the plan; `--format json` returns it under `plan` (structured
 where the engine provides structure) with `engine`, `mode`, `statement`, and the
 shared `warnings` array.
+
+## Project configuration and `voyager trust`
+
+Upward project config discovery checks `voyager.toml` (or `pyproject.toml`
+`[tool.voyager]`) and `.voyager.local.toml`, stopping at `HOME`, `.git`, and
+filesystem boundaries and emitting a coded hint when a config file lies above
+those boundaries or is skipped on Unix because its owner is neither the current
+user nor root (on non-Unix platforms such as Windows, file-ownership checks are
+not enforced). Symlinked `voyager.toml`, `.voyager.local.toml`, and
+`pyproject.toml` files that define `[tool.voyager]` are rejected with
+`CONFIG_ERROR` (a symlinked `pyproject.toml` without `[tool.voyager]` is ignored;
+the user config layer `~/.config/voyager/config.toml` is unaffected).
+
+A `.voyager.local.toml` that is tracked by git, or whose tracking status cannot
+be determined (for example when `git` is unavailable, failing closed), is treated
+as a committed layer, so plaintext `password` values and non-allowlisted
+`password_env` names are refused there unless `--password-env` or `voyager trust`
+is used. Committed profiles only honour exact credential variable names
+(`VOYAGER_PASSWORD`, `VOYAGER_<NAME>_PASSWORD`, `NEO4J_PASSWORD`,
+`MEMGRAPH_PASSWORD`, `FALKORDB_PASSWORD`, `PGPASSWORD`, `POSTGRES_PASSWORD`,
+`AGE_PASSWORD`, excluding `*_URI`/`*_URL`/`*_DSN`) unless `voyager trust`
+records them (bound per profile to its committed URI scheme and `host:port`, so
+changing a committed URI invalidates approval) or `--password-env` is passed,
+and committed `[migrations]` paths must resolve inside the project root.
+
+`voyager trust` records the `[project] schema_command` text, `voyager.toml` (or
+the `[tool.voyager]` table of `pyproject.toml`), `.voyager.local.toml` when and
+only when it defines `[project] schema_command` (independently of git tracking
+status or git availability, keeping digests identical across developer and
+gitless environments), and the in-project input files the command names or runs
+(shell-parsed arguments excluding output flags `-o` / `--output` / `--out` and
+shell redirection targets `>` / `>>` / `&>`, globs, `Makefile` / `justfile` for
+`make` / `gmake` / `just`, resolved `-m` modules for `python` / `uv run`, and
+scripts passed to `sh` / `bash`). Positional output filenames without `-o` or
+`>` remain bound as arguments, and changing other files that the command reads
+indirectly requires running `voyager trust` again. Files larger than 1 MiB and
+out-of-project or symlinked-outside targets cannot be trusted.
 
 ## `voyager validate`
 

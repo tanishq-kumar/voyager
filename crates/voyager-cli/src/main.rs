@@ -221,7 +221,8 @@ enum Commands {
                       coded error object.\n\n\
                       A profile's read_only guardrail uses wire-level read-only access mode on \
                       Neo4j, Memgraph, PostgreSQL, Apache AGE and FalkorDB; --read-only can only \
-                      tighten it. protected profiles lex raw statements by the target engine's \
+                      tighten it. read_only is a guardrail, not a sandbox: use a least-privilege \
+                      database role for isolation. protected profiles lex raw statements by the target engine's \
                       rules (SQL vs Cypher), refuse destructive clauses (including DELETE, DETACH \
                       DELETE, REMOVE, DROP, TRUNCATE, property erasure SET x.p = null, and \
                       replace-all SET n = ...) and unknown statement kinds, allow CALL { ... } \
@@ -371,7 +372,7 @@ enum Commands {
     #[command(after_help = EXIT_HELP)]
     Config(config_cmd::ConfigArgs),
 
-    /// Manage trust for executing `[project] schema_command`
+    /// Manage trust for `[project] schema_command` and committed `password_env` variables
     #[command(after_help = EXIT_HELP)]
     Trust(config_cmd::TrustArgs),
 }

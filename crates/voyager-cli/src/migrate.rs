@@ -810,6 +810,7 @@ pub(crate) async fn run_migrate(
                     username,
                     password_env,
                     graph_name,
+                    migrations_dir: dir.clone(),
                     ..ConfigLoadOptions::default()
                 },
                 out,
@@ -912,6 +913,7 @@ pub(crate) async fn run_migrate(
                     password_env,
                     graph_name,
                     database,
+                    migrations_dir: dir.clone(),
                     protected: resolve_tri_bool(protected, no_protected),
                     allow_destructive: resolve_tri_bool(allow_destructive, no_allow_destructive),
                     allow_unsupported: resolve_tri_bool(allow_unsupported, no_allow_unsupported),
@@ -1054,6 +1056,7 @@ pub(crate) async fn run_migrate(
                     password_env,
                     graph_name,
                     database,
+                    migrations_dir: dir.clone(),
                     read_only: resolve_tri_bool(read_only, no_read_only),
                     protected: resolve_tri_bool(protected, no_protected),
                     allow_destructive: resolve_tri_bool(allow_destructive, no_allow_destructive),
@@ -1128,6 +1131,7 @@ pub(crate) async fn run_migrate(
                     password_env,
                     graph_name,
                     database,
+                    migrations_dir: dir.clone(),
                     read_only: resolve_tri_bool(read_only, no_read_only),
                     protected: resolve_tri_bool(protected, no_protected),
                     allow_destructive: resolve_tri_bool(allow_destructive, no_allow_destructive),
@@ -1183,6 +1187,7 @@ pub(crate) async fn run_migrate(
                     env_file,
                     profile: profile.clone(),
                     dialect,
+                    migrations_dir: dir.clone(),
                     ..ConfigLoadOptions::default()
                 },
                 out,
@@ -1245,6 +1250,7 @@ pub(crate) async fn run_migrate(
                     username,
                     password_env,
                     graph_name,
+                    migrations_dir: dir.clone(),
                     ..ConfigLoadOptions::default()
                 },
                 out,

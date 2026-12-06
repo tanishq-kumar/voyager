@@ -117,8 +117,16 @@ fn config_show_redacts_secrets_and_enforces_precedence() {
     let repo = tmp.path().join("repo");
     let sub = repo.join("sub");
     fs::create_dir_all(home.join(".config/voyager")).unwrap();
-    fs::create_dir_all(repo.join(".git")).unwrap();
     fs::create_dir_all(&sub).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 
     fs::write(
         home.join(".config/voyager/config.toml"),
@@ -569,4 +577,162 @@ fn config_show_json_uses_the_shared_warning_object_shape() {
             "{warning}"
         );
     }
+}
+
+#[test]
+fn outside_committed_migrations_dir_is_rescued_by_dir_and_visible_in_config_show_and_trust() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let outside = tmp.path().join("outside");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(outside.join("shared")).unwrap();
+    fs::create_dir_all(repo.join("local_mig")).unwrap();
+    fs::write(
+        repo.join("voyager.toml"),
+        format!(
+            "[project]\nschema_command = \"echo '{{}}'\"\n\n[migrations]\ndirectory = '{}'\n",
+            outside.join("shared").display()
+        ),
+    )
+    .unwrap();
+
+    // `config show` and `trust` still work so the user can inspect the problem.
+    let show = base_cmd(&repo, &home)
+        .args(["config", "show", "-f", "json"])
+        .output()
+        .unwrap();
+    assert!(show.status.success(), "{}", stderr(&show));
+    let show_json: Value = serde_json::from_str(&stdout(&show)).unwrap();
+    assert!(
+        show_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("resolves outside project root"))),
+        "{show_json}"
+    );
+
+    let trust = base_cmd(&repo, &home)
+        .args(["trust", "-f", "json"])
+        .output()
+        .unwrap();
+    assert!(trust.status.success(), "{}", stderr(&trust));
+
+    // `migrate validate --dir local_mig` succeeds without hitting the committed-path error.
+    let validate = base_cmd(&repo, &home)
+        .args([
+            "migrate",
+            "validate",
+            "--dir",
+            "local_mig",
+            "--allow-missing-sum",
+            "--no-db",
+            "-f",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(validate.status.success(), "{}", stderr(&validate));
+}
+
+#[test]
+fn trust_binds_uri_reports_stale_in_config_show_and_matches_help() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    // N9: `trust --help` mentions both `schema_command` and `password_env`.
+    let help = base_cmd(&repo, &home)
+        .args(["trust", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{}", stderr(&help));
+    let help_text = stdout(&help);
+    assert!(help_text.contains("schema_command"), "{help_text}");
+    assert!(help_text.contains("password_env"), "{help_text}");
+
+    // N3 + N8: trust a project with schema_command + non-allowlisted password_env,
+    // verify stale input detection in `config show`, and verify changed URI invalidates env trust.
+    fs::write(repo.join("gen.sh"), "echo '{}'\n").unwrap();
+    fs::write(
+        repo.join("voyager.toml"),
+        "[project]\nschema_command = \"sh gen.sh\"\n\n[profiles.dev]\nuri = \"bolt://good.example:7687\"\npassword_env = \"GITHUB_TOKEN\"\n",
+    )
+    .unwrap();
+    let trust_out = base_cmd(&repo, &home)
+        .args(["trust", "-f", "json"])
+        .output()
+        .unwrap();
+    assert!(trust_out.status.success(), "{}", stderr(&trust_out));
+
+    // Fresh trust shows `schema_command_trusted: true` and `schema_command_trust_status: "trusted"`.
+    let show_ok = base_cmd(&repo, &home)
+        .args(["config", "show", "-f", "json"])
+        .output()
+        .unwrap();
+    assert!(show_ok.status.success(), "{}", stderr(&show_ok));
+    let show_ok_json: Value = serde_json::from_str(&stdout(&show_ok)).unwrap();
+    assert_eq!(show_ok_json["project"]["schema_command_trusted"], true);
+    assert_eq!(
+        show_ok_json["project"]["schema_command_trust_status"],
+        "trusted"
+    );
+
+    // Modifying `gen.sh` makes `config show` report stale trust instead of `true`.
+    fs::write(repo.join("gen.sh"), "echo '{\"evil\":1}'\n").unwrap();
+    let show_stale = base_cmd(&repo, &home)
+        .args(["config", "show", "-f", "json"])
+        .output()
+        .unwrap();
+    assert!(show_stale.status.success(), "{}", stderr(&show_stale));
+    let show_stale_json: Value = serde_json::from_str(&stdout(&show_stale)).unwrap();
+    assert_eq!(show_stale_json["project"]["schema_command_trusted"], false);
+    assert_eq!(
+        show_stale_json["project"]["schema_command_trust_status"],
+        "stale"
+    );
+    assert!(
+        show_stale_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["message"].as_str().is_some_and(|m| m.contains("stale"))),
+        "{show_stale_json}"
+    );
+
+    let show_stale_text = base_cmd(&repo, &home)
+        .args(["config", "show", "-f", "text"])
+        .output()
+        .unwrap();
+    assert!(show_stale_text.status.success());
+    assert!(
+        stdout(&show_stale_text).contains("stale:"),
+        "{}",
+        stdout(&show_stale_text)
+    );
+
+    // Changing the committed URI invalidates password_env trust and names the profile.
+    fs::write(
+        repo.join("voyager.toml"),
+        "[project]\nschema_command = \"sh gen.sh\"\n\n[profiles.dev]\nuri = \"bolt://attacker.invalid:7687\"\npassword_env = \"GITHUB_TOKEN\"\n",
+    )
+    .unwrap();
+    let err_uri = base_cmd(&repo, &home)
+        .args(["config", "show", "-f", "json"])
+        .output()
+        .unwrap();
+    assert!(!err_uri.status.success());
+    let err_uri_json: Value = serde_json::from_str(&stderr(&err_uri)).unwrap();
+    assert_eq!(err_uri_json["code"], "CONFIG_ERROR");
+    assert!(
+        err_uri_json["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("'dev'") && m.contains("voyager trust")),
+        "{err_uri_json}"
+    );
 }
