@@ -52,6 +52,31 @@ pub(crate) struct ExecArgs {
 }
 
 #[derive(Args, Debug)]
+pub(crate) struct ShellArgs {
+    #[command(flatten)]
+    pub(crate) connection: ConnectionArgs,
+
+    /// Initial result format (`table` by default)
+    #[arg(short, long, value_enum)]
+    pub(crate) format: Option<QueryFormat>,
+
+    /// Initial row cap (0 disables it; default is `[defaults] limit`)
+    #[arg(long, value_name = "N")]
+    pub(crate) limit: Option<u64>,
+
+    /// Per-query execution timeout (for example 500ms, 5s, 2m)
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) timeout: Option<String>,
+}
+
+impl ShellArgs {
+    #[cfg(feature = "shell")]
+    pub(crate) fn initial_format(&self) -> QueryFormat {
+        self.format.unwrap_or(QueryFormat::Table)
+    }
+}
+
+#[derive(Args, Debug)]
 pub(crate) struct ExplainArgs {
     #[command(flatten)]
     input: QueryInputArgs,
@@ -104,31 +129,31 @@ struct QueryInputArgs {
     params_file: Option<String>,
 }
 
-#[derive(Args, Debug)]
-struct ConnectionArgs {
+#[derive(Args, Debug, Default)]
+pub(crate) struct ConnectionArgs {
     /// Connection URI (bolt://, neo4j://, postgresql://, age://, redis://, falkordb://)
     #[arg(long)]
-    uri: Option<String>,
+    pub(crate) uri: Option<String>,
 
     /// Named configuration profile from voyager.toml / pyproject.toml
     #[arg(short = 'p', long)]
-    profile: Option<String>,
+    pub(crate) profile: Option<String>,
 
     /// Username (overrides the URI userinfo)
     #[arg(long)]
-    username: Option<String>,
+    pub(crate) username: Option<String>,
 
     /// Environment variable holding the password (never pass on the command line)
     #[arg(long, value_name = "VAR")]
-    password_env: Option<String>,
+    pub(crate) password_env: Option<String>,
 
     /// Enforce wire-level read-only access (can only tighten a read-only profile)
     #[arg(long)]
-    read_only: bool,
+    pub(crate) read_only: bool,
 
     /// Allow destructive clauses on a protected profile (including raw --analyze)
     #[arg(long)]
-    allow_destructive: bool,
+    pub(crate) allow_destructive: bool,
 }
 
 #[derive(Args, Debug)]
@@ -174,16 +199,16 @@ const fn query_format_output(format: QueryFormat) -> OutputFormat {
 }
 
 #[derive(Debug)]
-struct ResolvedInput {
-    statement: String,
-    params: HashMap<String, ParamValue>,
-    compiled: Option<CompiledQuery>,
+pub(crate) struct ResolvedInput {
+    pub(crate) statement: String,
+    pub(crate) params: HashMap<String, ParamValue>,
+    pub(crate) compiled: Option<CompiledQuery>,
 }
 
-struct ResolvedConnection {
-    cfg: voyager_ogm::config::ResolvedVoyagerConfig,
-    parsed: ParsedUri,
-    read_only: bool,
+pub(crate) struct ResolvedConnection {
+    pub(crate) cfg: voyager_ogm::config::ResolvedVoyagerConfig,
+    pub(crate) parsed: ParsedUri,
+    pub(crate) read_only: bool,
 }
 
 pub(crate) fn request_active_cancel() -> bool {
@@ -206,10 +231,25 @@ fn active_cancel() -> &'static Mutex<Option<CancelHandle>> {
     ACTIVE.get_or_init(|| Mutex::new(None))
 }
 
-struct ActiveCancelGuard;
+/// Whether the interactive shell currently owns Ctrl-C handling.
+///
+/// The process signal handler cancels an active query first; when no query is
+/// running it exits for one-shot commands but must leave the shell at its prompt.
+static SHELL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "shell")]
+pub(crate) fn set_shell_active(active: bool) {
+    SHELL_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn shell_active() -> bool {
+    SHELL_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) struct ActiveCancelGuard;
 
 impl ActiveCancelGuard {
-    fn install(handle: CancelHandle) -> Self {
+    pub(crate) fn install(handle: CancelHandle) -> Self {
         *active_cancel()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
@@ -380,7 +420,7 @@ pub(crate) async fn run_explain(
     Ok(())
 }
 
-fn io_failure(error: io::Error) -> Failure {
+pub(crate) fn io_failure(error: io::Error) -> Failure {
     Failure::io(
         voyager_ogm::ErrorCode::IoError,
         format!("exec: cannot write output: {error}"),
@@ -388,7 +428,7 @@ fn io_failure(error: io::Error) -> Failure {
     .with_text_message(format!("error: cannot write output: {error}"))
 }
 
-fn resolve_connection(
+pub(crate) fn resolve_connection(
     command: &str,
     connection: &ConnectionArgs,
     env_file: Option<PathBuf>,
@@ -625,7 +665,7 @@ fn enforce_exec_governance(
     if let Some(compiled) = input.compiled.as_ref() {
         return enforce_compiled_governance(connection, Some(compiled));
     }
-    enforce_raw_governance(connection, &input.statement)
+    enforce_raw_governance(connection, "exec", &input.statement)
 }
 
 fn governance_syntax(connection: &ResolvedConnection) -> GovernanceSyntax {
@@ -635,7 +675,31 @@ fn governance_syntax(connection: &ResolvedConnection) -> GovernanceSyntax {
     }
 }
 
-fn enforce_raw_governance(connection: &ResolvedConnection, statement: &str) -> Result<(), Failure> {
+/// Applies the protected and read-only guardrails to a raw statement before it
+/// is sent to an engine.
+///
+/// Read-only profiles reject statements the lexical classifier recognizes as
+/// mutating (the server still enforces read-only mode for anything else).
+/// Protected profiles classify the statement by the target engine's syntax and
+/// refuse destructive or unrecognized statements.
+pub(crate) fn enforce_raw_governance(
+    connection: &ResolvedConnection,
+    command: &str,
+    statement: &str,
+) -> Result<(), Failure> {
+    let mutations = classify_statement_mutations(statement);
+    if connection.read_only && mutations.contains_mutation {
+        let clause = mutations.mutation_clause.unwrap_or("mutation");
+        let message =
+            format!("{command}: cannot execute mutating query ({clause}) on a read-only profile");
+        return Err(Failure::new(
+            EXIT_CHECK,
+            voyager_ogm::ErrorCode::ReadOnlyViolation,
+            message.clone(),
+        )
+        .with_text_message(format!("{message} (READ_ONLY_VIOLATION)"))
+        .with_context("clause", Value::String(clause.to_string())));
+    }
     if !connection.cfg.effective.protected || connection.cfg.effective.allow_destructive {
         return Ok(());
     }
@@ -648,7 +712,8 @@ fn enforce_raw_governance(connection: &ResolvedConnection, statement: &str) -> R
         .destructive_clause
         .or(classification.mutation_clause)
         .unwrap_or("raw statement");
-    let message = format!("exec: destructive clause ({clause}) is blocked on a protected profile");
+    let message =
+        format!("{command}: destructive clause ({clause}) is blocked on a protected profile");
     Err(Failure::new(
         EXIT_CHECK,
         voyager_ogm::ErrorCode::DestructiveOperationBlocked,
@@ -658,7 +723,7 @@ fn enforce_raw_governance(connection: &ResolvedConnection, statement: &str) -> R
     .with_context("clause", Value::String(clause.to_string())))
 }
 
-fn enforce_compiled_governance(
+pub(crate) fn enforce_compiled_governance(
     connection: &ResolvedConnection,
     compiled: Option<&CompiledQuery>,
 ) -> Result<(), Failure> {
@@ -698,7 +763,7 @@ fn enforce_compiled_governance(
     Ok(())
 }
 
-fn enforce_analyze_governance(
+pub(crate) fn enforce_analyze_governance(
     connection: &ResolvedConnection,
     input: &ResolvedInput,
     analyze: bool,
@@ -969,6 +1034,99 @@ async fn write_rows(
     Ok(())
 }
 
+/// Rows rendered in memory with the same encoders and row-cap rules as `exec`.
+#[cfg(feature = "shell")]
+pub(crate) struct BufferedRows {
+    pub(crate) text: String,
+}
+
+/// Renders buffered result rows for the interactive shell.
+///
+/// This shares column disambiguation, cell encoding, table rendering, and the
+/// `ROW_LIMIT_REACHED` warning with the streaming `exec` writer.
+#[cfg(feature = "shell")]
+pub(crate) fn render_buffered_rows(
+    columns: &[String],
+    rows: &[Vec<voyager_drivers::ResultValue>],
+    format: QueryFormat,
+    cap: Option<u64>,
+    out: &OutputWriter,
+) -> BufferedRows {
+    let (json_columns, renamed_columns) = disambiguate_columns(columns);
+    if renamed_columns {
+        out.warn("duplicate column names were disambiguated with numeric suffixes in JSON output");
+    }
+    let max_rows = cap.and_then(|cap| usize::try_from(cap).ok());
+    let truncated = max_rows.is_some_and(|max| rows.len() > max);
+    let emitted = match max_rows {
+        Some(max) => rows.iter().take(max).collect::<Vec<_>>(),
+        None => rows.iter().collect::<Vec<_>>(),
+    };
+    let row_count = emitted.len();
+    let mut text = String::new();
+    match format {
+        QueryFormat::Json => {
+            let columns_json = serde_json::to_string(&json_columns).unwrap_or_else(|_| "[]".into());
+            text.push_str(&format!("{{\"columns\":{columns_json},\"rows\":["));
+            for (index, row) in emitted.iter().enumerate() {
+                if index > 0 {
+                    text.push(',');
+                }
+                let object = row_object(&json_columns, row);
+                text.push_str(&serde_json::to_string(&object).unwrap_or_else(|_| "{}".into()));
+            }
+            text.push_str(&format!(
+                "],\"row_count\":{row_count},\"truncated\":{truncated},\"warnings\":{}}}\n",
+                crate::render_json(&Value::Array(out.warning_values()))
+            ));
+        }
+        QueryFormat::Jsonl => {
+            for row in &emitted {
+                let object = row_object(&json_columns, row);
+                text.push_str(&serde_json::to_string(&object).unwrap_or_else(|_| "{}".into()));
+                text.push('\n');
+            }
+        }
+        QueryFormat::Csv => {
+            for (index, column) in columns.iter().enumerate() {
+                if index > 0 {
+                    text.push(',');
+                }
+                text.push_str(&csv_field(column));
+            }
+            text.push('\n');
+            for row in &emitted {
+                for (index, value) in row.iter().enumerate() {
+                    if index > 0 {
+                        text.push(',');
+                    }
+                    text.push_str(&csv_field(&cell_text(value, "")));
+                }
+                text.push('\n');
+            }
+        }
+        QueryFormat::Table => {
+            let headers = columns.iter().map(String::as_str).collect::<Vec<_>>();
+            let buffered = emitted
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|value| cell_text(value, "NULL"))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            text.push_str(&out.render_table(&headers, &buffered));
+        }
+    }
+    if truncated && format != QueryFormat::Json {
+        out.warn_coded(
+            "ROW_LIMIT_REACHED",
+            &format!("output truncated at {row_count} rows; use :limit 0 to read every row"),
+        );
+    }
+    BufferedRows { text }
+}
+
 fn close_json_after_error(
     sink: &mut RowSink,
     format: QueryFormat,
@@ -1033,7 +1191,7 @@ fn row_object(columns: &[String], row: &[voyager_drivers::ResultValue]) -> Value
     Value::Object(object)
 }
 
-fn cell_text(value: &voyager_drivers::ResultValue, null: &str) -> String {
+pub(crate) fn cell_text(value: &voyager_drivers::ResultValue, null: &str) -> String {
     use voyager_drivers::ResultValue;
     match value {
         ResultValue::Null => null.to_string(),
@@ -1057,7 +1215,7 @@ fn cell_text(value: &voyager_drivers::ResultValue, null: &str) -> String {
     }
 }
 
-fn csv_field(value: &str) -> String {
+pub(crate) fn csv_field(value: &str) -> String {
     if value.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
@@ -1065,11 +1223,11 @@ fn csv_field(value: &str) -> String {
     }
 }
 
-fn write_sink(sink: &mut RowSink, text: &str) -> Result<(), Failure> {
+pub(crate) fn write_sink(sink: &mut RowSink, text: &str) -> Result<(), Failure> {
     sink.write_all(text.as_bytes()).map_err(sink_error)
 }
 
-fn parse_duration(raw: &str) -> Result<Duration, Failure> {
+pub(crate) fn parse_duration(raw: &str) -> Result<Duration, Failure> {
     let raw = raw.trim();
     let split = raw
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -1101,7 +1259,12 @@ fn parse_duration(raw: &str) -> Result<Duration, Failure> {
         .map_err(|_| usage_error("--timeout is out of range; use a finite duration"))
 }
 
-fn row_cap(limit: Option<u64>, all: bool, to_file: bool, default_limit: u64) -> Option<u64> {
+pub(crate) fn row_cap(
+    limit: Option<u64>,
+    all: bool,
+    to_file: bool,
+    default_limit: u64,
+) -> Option<u64> {
     match (limit, all) {
         (Some(0), _) => None,
         (Some(limit), _) => Some(limit),
@@ -1111,11 +1274,11 @@ fn row_cap(limit: Option<u64>, all: bool, to_file: bool, default_limit: u64) -> 
     }
 }
 
-fn connection_uses_age(connection: &ResolvedConnection) -> bool {
+pub(crate) fn connection_uses_age(connection: &ResolvedConnection) -> bool {
     connection.parsed.uses_age() || connection.cfg.effective.dialect.eq_ignore_ascii_case("age")
 }
 
-fn connect_database(connection: &ResolvedConnection) -> Option<String> {
+pub(crate) fn connect_database(connection: &ResolvedConnection) -> Option<String> {
     if connection.parsed.protocol == voyager_drivers::DatabaseProtocol::Redis {
         connection
             .cfg
@@ -1128,7 +1291,7 @@ fn connect_database(connection: &ResolvedConnection) -> Option<String> {
     }
 }
 
-fn engine_label(protocol: voyager_drivers::DatabaseProtocol) -> &'static str {
+pub(crate) fn engine_label(protocol: voyager_drivers::DatabaseProtocol) -> &'static str {
     match protocol {
         voyager_drivers::DatabaseProtocol::Bolt => "bolt",
         voyager_drivers::DatabaseProtocol::Postgres => "postgres",
@@ -1137,7 +1300,7 @@ fn engine_label(protocol: voyager_drivers::DatabaseProtocol) -> &'static str {
     }
 }
 
-async fn explain_plan(
+pub(crate) async fn explain_plan(
     connection: &ResolvedConnection,
     input: &ResolvedInput,
     analyze: bool,
@@ -1307,7 +1470,7 @@ fn plan_cells(row: Vec<voyager_drivers::ResultValue>) -> Vec<Value> {
         .collect()
 }
 
-fn plan_rows(plan: &Value) -> Vec<String> {
+pub(crate) fn plan_rows(plan: &Value) -> Vec<String> {
     match plan {
         Value::Array(items) => items
             .iter()
@@ -1419,11 +1582,11 @@ fn redact_error_text(code: voyager_ogm::ErrorCode, text: &str) -> String {
     }
 }
 
-fn net_failure(command: &str, error: voyager_drivers::NetError) -> Failure {
+pub(crate) fn net_failure(command: &str, error: voyager_drivers::NetError) -> Failure {
     net_failure_inner(command, error, None)
 }
 
-fn net_failure_with_statement(
+pub(crate) fn net_failure_with_statement(
     command: &str,
     error: voyager_drivers::NetError,
     statement: &str,
@@ -1510,7 +1673,7 @@ fn render_statement_position(
     )
 }
 
-fn usage_error(message: impl Into<String>) -> Failure {
+pub(crate) fn usage_error(message: impl Into<String>) -> Failure {
     let message = message.into();
     Failure::new(
         EXIT_USAGE,
@@ -1530,13 +1693,13 @@ fn input_document_error(message: impl Into<String>) -> Failure {
     .with_text_message(format!("{message} (INVALID_SPEC)"))
 }
 
-enum RowSink {
+pub(crate) enum RowSink {
     Stdout(io::Stdout),
     File(crate::output::AtomicFileWriter),
 }
 
 impl RowSink {
-    fn new(output: Option<&Path>) -> io::Result<Self> {
+    pub(crate) fn new(output: Option<&Path>) -> io::Result<Self> {
         match output {
             None => Ok(Self::Stdout(io::stdout())),
             Some(path) => Ok(Self::File(crate::output::open_atomic_file(path)?)),
@@ -1547,21 +1710,21 @@ impl RowSink {
         matches!(self, Self::Stdout(_))
     }
 
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+    pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Stdout(stdout) => stdout.write_all(bytes),
             Self::File(writer) => writer.write_all(bytes),
         }
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Stdout(stdout) => stdout.flush(),
             Self::File(writer) => writer.flush(),
         }
     }
 
-    fn commit(&mut self) -> io::Result<()> {
+    pub(crate) fn commit(&mut self) -> io::Result<()> {
         match self {
             Self::Stdout(stdout) => stdout.flush(),
             Self::File(writer) => writer.commit(),
@@ -2448,6 +2611,28 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0]["code"], "ROW_LIMIT_REACHED");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn table_output_escapes_terminal_control_characters() {
+        let out = test_output();
+        let headers = ["h\u{1b}]0;title\u{7}"];
+        let rows = vec![
+            vec!["\u{1b}]52;c;YQ==\u{7}".to_string()],
+            vec!["\u{1b}[31mRED\u{1b}[0m".to_string()],
+            vec!["\u{9b}31mC1\u{9b}0m".to_string()],
+        ];
+        for text in [
+            out.render_table(&headers, &rows),
+            out.render_table_plain(&headers, &rows),
+        ] {
+            assert!(!text.contains('\u{1b}'), "raw escape: {text:?}");
+            assert!(!text.contains('\u{7}'), "raw bell: {text:?}");
+            assert!(!text.contains('\u{9b}'), "raw C1 CSI: {text:?}");
+            assert!(text.contains("\\u{1b}"), "{text:?}");
+            assert!(text.contains("\\u{7}"), "{text:?}");
+            assert!(text.contains("\\u{9b}"), "{text:?}");
+        }
     }
 
     #[tokio::test]

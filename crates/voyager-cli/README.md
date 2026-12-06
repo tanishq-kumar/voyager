@@ -14,6 +14,7 @@ The command-line interface for Voyager OGM. It is a single binary, `voyager`
 - `compile` compiles a Query Spec v1 JSON document to one or more dialects (`--dialect cypher,sql_pgq`).
 - `exec` runs a raw query, a Query Spec document, or `compile -f json` output against a profile and streams rows as a table, JSON, JSONL, or CSV.
 - `explain` prints an engine query plan (`EXPLAIN`, `PROFILE`, or `EXPLAIN ANALYZE`).
+- `shell` starts an interactive multi-engine REPL with multiline editing, history, highlighting and schema autocomplete.
 - `validate` checks a Query Spec v1 document without emitting a statement.
 - `fmt` canonically formats a Query Spec v1 JSON document (or checks formatting with `--check`).
 - `errors` looks up registered diagnostic codes offline (or lists all registered codes).
@@ -216,7 +217,7 @@ unsupported and refused client-side on every connection with `UNSUPPORTED_FEATUR
 (use `SELECT` to query rows); read-only connections also route queries through the
 extended protocol (`Parse`/`Bind`/`Execute`) and refuse `COPY ... FROM`,
 `COPY ... TO PROGRAM`, file-target `COPY`, and `DO` blocks because `DO` bodies can
-call functions with side effects. A `protected` profile lexes raw statements using the target engine's syntax rules (PostgreSQL / Apache AGE SQL rules vs Cypher rules), refuses destructive clauses (including `DELETE`, `DETACH DELETE`, `REMOVE`, `DROP`, `TRUNCATE`, property erasure `SET x.p = null`, and replace-all `SET n = ...`, while keeping `SET n += ...` and non-null property assignments allowed) and unknown statement kinds, allows non-destructive `CALL { ... }` subqueries, `CYPHER <version>` prefixes, `PROFILE`, `LET`, `FILTER`, and `FOR`, requires every procedure `CALL` anywhere to name a known read-only procedure (including full-text and vector search procedures), inspects the body of an AGE `cypher()` call, and blocks destructive or metadata-less compiled input and destructive raw `explain --analyze`; pass `--allow-destructive` to lift that block for one invocation.
+call functions with side effects. A `protected` profile lexes raw `exec` and `shell` statements using the target engine's syntax rules (PostgreSQL / Apache AGE SQL rules vs Cypher rules), refuses destructive clauses (including `DELETE`, `DETACH DELETE`, `REMOVE`, `DROP`, `TRUNCATE`, property erasure `SET x.p = null`, and replace-all `SET n = ...`, while keeping `SET n += ...` and non-null property assignments allowed) and unknown statement kinds, allows non-destructive `CALL { ... }` subqueries, `CYPHER <version>` prefixes, `PROFILE`, `LET`, `FILTER`, and `FOR`, requires every procedure `CALL` anywhere to name a known read-only procedure (including full-text and vector search procedures), inspects the body of an AGE `cypher()` call, and blocks destructive or metadata-less compiled input and destructive raw `explain --analyze`; pass `--allow-destructive` to lift that block for one invocation.
 Protected is a guardrail, not a sandbox: other function calls inside a read (for
 example an AGE `drop_graph` call) are not inspected.
 
@@ -280,6 +281,77 @@ every engine.
 Text output prints the plan; `--format json` returns it under `plan` (structured
 where the engine provides structure) with `engine`, `mode`, `statement`, and the
 shared `warnings` array.
+
+## `voyager shell`
+
+`shell` is an interactive REPL over the same connection flags, profiles,
+read-only guardrail and credential rules as `exec`:
+
+```bash
+voyager shell -p local
+voyager shell --uri bolt://neo4j@example:7687 --password-env NEO4J_PASSWORD
+```
+
+Statements are submitted when a line ends with `;` outside strings and comments;
+otherwise the shell keeps reading lines for multiline editing. Submit one
+top-level statement at a time: a buffer containing several statements is
+rejected with `EXECUTION_ERROR` instead of being split or merged. Raw statements
+run the same protected and read-only governance as `exec` before execution,
+including inside transactions, and `:explain --analyze` keeps the fail-closed
+check described for `voyager explain`. Tab opens the completion menu; for example
+`:he<Tab>` completes to `:help`. Ctrl-C cancels a running query and returns to the
+prompt, Ctrl-C at the prompt clears the current input, and Ctrl-D exits. `shell`
+requires an interactive stdin and stdout: when either is piped it fails
+immediately with a usage error (exit `2`) that points at `voyager exec` for
+scripted work. Database text is escaped before table and plain-text output, so
+control characters in a value, column name or server error cannot drive the
+terminal.
+
+| Meta-command | Purpose |
+| :--- | :--- |
+| `:schema` | print the cached live schema |
+| `:labels` | list node labels |
+| `:rels` | list relationship types |
+| `:indexes` | list catalog indexes |
+| `:profile` | show the active profile, URI (credentials redacted), dialect and settings |
+| `:format [table\|json\|jsonl\|csv]` | show or set the result format |
+| `:params [<json>\|clear]` | show, set or clear query parameters |
+| `:begin` | open an explicit transaction (coded error where the engine cannot) |
+| `:commit` | commit the open transaction |
+| `:rollback` | roll back the open transaction |
+| `:compile <file\|json>` | compile a Query Spec document to the current dialect |
+| `:explain [--analyze] [query]` | explain a query or the last statement, with the same fail-closed `--analyze` governance as `explain` |
+| `:timing [on\|off]` | show or toggle per-query timing |
+| `:limit [<n>\|0]` | show or set the row cap (`0` disables it) |
+| `:export <file>` | write the last result (subject to `:limit`) to a file atomically |
+| `:refresh` | refresh schema autocomplete |
+| `:help` | list the commands in the shell |
+| `:quit` | leave the shell (an open transaction is rolled back after a warning) |
+
+`:limit` and `:format` share the row-cap and encoding rules of `exec`, including
+the `ROW_LIMIT_REACHED` warning when a result is truncated; buffered results are
+capped to the same limit, so `:limit 0` is the explicit way to keep every row.
+Quitting with an open transaction warns first and then rolls it back. If a
+commit fails, the shell attempts a rollback and says whether the transaction was
+discarded, so a later `:rollback` does not silently target a transaction that is
+already gone. Meta-commands that take no argument reject trailing text with a
+usage error, and `:explain` only treats a whole `--analyze` token as the flag.
+Warnings are scoped to the result that produced them. Schema autocomplete reads
+labels, relationship types and property keys with catalog introspection at
+`sample_size = 0`, on connect and on `:refresh`, so it never scans graph data.
+Cypher and SQL keywords are highlighted according to the profile dialect; no ANSI
+escapes are emitted when color is disabled (`NO_COLOR`, `CI` or `--color never`).
+
+History is stored per profile and project root under the platform data directory
+(`$XDG_DATA_HOME/voyager` or `~/.local/share/voyager` on Linux and macOS,
+`%APPDATA%\voyager` on Windows), never inside the project. The history file is
+created with mode `0600`. Lines that look like they contain credentials are not
+recorded: a URI with userinfo, an assignment to a credential-looking key, or a
+`:params` document whose keys look secret. `:quit` and `:exit` are not recorded.
+
+The REPL is built with the default-on `shell` Cargo feature (reedline). Build
+with `--no-default-features` for a minimal binary; the `shell` subcommand stays
+present but exits with a coded error saying shell support was not compiled in.
 
 ## Project configuration and `voyager trust`
 

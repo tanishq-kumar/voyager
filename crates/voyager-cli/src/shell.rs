@@ -1,0 +1,1756 @@
+//! Interactive multi-engine REPL (`voyager shell`).
+//!
+//! The statement/command processor ([`ShellSession`]) is independent of the
+//! terminal front end, so tests drive it with plain lines and inspect the
+//! returned text. [`run_shell`] adds the reedline editor, history, completion
+//! and syntax highlighting on top of that processor.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::{self, IsTerminal as _};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use clap::ValueEnum as _;
+use nu_ansi_term::{Color, Style};
+use reedline::{
+    ColumnarMenu, Completer, DefaultHinter, Emacs, FileBackedHistory, Highlighter, History,
+    HistoryItem, HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, MenuBuilder, Prompt,
+    PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent, ReedlineMenu, SearchQuery,
+    Signal, Span, StyledText, Suggestion, default_emacs_keybindings,
+};
+use serde_json::{Map, Value};
+use voyager_drivers::introspect::{GraphSchema, IntrospectOptions};
+use voyager_drivers::{
+    CancelHandle, ConnectOptions, ExecuteOptions, NativeClient, NativeTransaction, ParamValue,
+    ParsedUri,
+};
+use voyager_ogm::spec::SpecCompileOptions;
+
+use crate::Failure;
+use crate::exec_cmd::{
+    ActiveCancelGuard, QueryFormat, ResolvedConnection, ResolvedInput, RowSink, ShellArgs,
+    cell_text, connect_database, connection_uses_age, enforce_analyze_governance,
+    enforce_raw_governance, engine_label, explain_plan, io_failure, net_failure,
+    net_failure_with_statement, parse_duration, plan_rows, render_buffered_rows,
+    resolve_connection, usage_error, write_sink,
+};
+use crate::output::OutputWriter;
+
+const META_COMMANDS: [&str; 18] = [
+    ":schema",
+    ":labels",
+    ":rels",
+    ":indexes",
+    ":profile",
+    ":format",
+    ":params",
+    ":begin",
+    ":commit",
+    ":rollback",
+    ":compile",
+    ":explain",
+    ":timing",
+    ":limit",
+    ":export",
+    ":refresh",
+    ":help",
+    ":quit",
+];
+
+const HELP_TEXT: &str = "\
+Meta-commands:
+  :schema                 print the cached live schema
+  :labels                 list node labels
+  :rels                   list relationship types
+  :indexes                list catalog indexes
+  :profile                show the active connection and settings
+  :format [table|json|jsonl|csv]
+                          show or set the result format
+  :params [<json>|clear]  show, set or clear query parameters
+  :begin                  open an explicit transaction
+  :commit                 commit the open transaction
+  :rollback               roll back the open transaction
+  :compile <file|json>    compile a Query Spec document to the current dialect
+  :explain [--analyze] [query]
+                          explain the query (the last statement by default)
+  :timing [on|off]        show or toggle per-query timing
+  :limit [<n>|0]          show or set the row cap (0 disables it)
+  :export <file>          write the last result atomically to a file
+  :refresh                refresh schema autocomplete without scanning data
+  :help                   show this help
+  :quit                   leave the shell (rolls back an open transaction)
+
+A statement is submitted when a line ends with `;` outside strings and comments;
+otherwise lines accumulate. Ctrl-C cancels a running query or clears the current
+line, and Ctrl-D exits.";
+
+#[cfg(test)]
+#[path = "shell_tests.rs"]
+mod tests;
+
+/// Runs the interactive shell command.
+pub(crate) async fn run_shell(
+    args: ShellArgs,
+    env_file: Option<PathBuf>,
+    out: &OutputWriter,
+) -> Result<(), Failure> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(usage_error(
+            "shell: requires an interactive terminal (stdin and stdout must be a TTY); use `voyager exec` for piped or scripted queries",
+        ));
+    }
+    let resolved = resolve_connection("shell", &args.connection, env_file, out)?;
+    let mut session = ShellSession::connect(resolved, &args, out).await?;
+    crate::exec_cmd::set_shell_active(true);
+    let result = session.run_repl().await;
+    session.shutdown().await;
+    crate::exec_cmd::set_shell_active(false);
+    result
+}
+
+/// What a submitted line produced.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ShellReply {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) quit: bool,
+}
+
+impl ShellReply {
+    fn stdout(mut self, text: impl Into<String>) -> Self {
+        self.stdout.push_str(&text.into());
+        self
+    }
+
+    fn stderr(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        if !text.is_empty() {
+            if !self.stderr.is_empty() && !self.stderr.ends_with('\n') {
+                self.stderr.push('\n');
+            }
+            self.stderr.push_str(&text);
+        }
+        self
+    }
+
+    fn error(error: &Failure) -> Self {
+        Self::default().stderr(error.text())
+    }
+}
+
+struct LastResult {
+    columns: Vec<String>,
+    rows: Vec<Vec<voyager_drivers::ResultValue>>,
+    statement: String,
+}
+
+/// Pure multiline statement buffer with Cypher/SQL terminator scanning.
+pub(crate) struct StatementBuffer {
+    lines: Vec<String>,
+}
+
+impl StatementBuffer {
+    fn new() -> Self {
+        Self { lines: Vec::new() }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.lines.clear();
+    }
+
+    /// Appends one line and returns the complete statement when the line
+    /// terminates it. `None` means the statement continues on the next line.
+    pub(crate) fn push(&mut self, line: &str) -> Option<String> {
+        if self.lines.is_empty() && line.trim().is_empty() {
+            return None;
+        }
+        self.lines.push(line.to_string());
+        let joined = self.lines.join("\n");
+        if !statement_terminated(&joined) {
+            return None;
+        }
+        let scan = scan_statements(&joined);
+        self.lines.clear();
+        if scan.statements == 0 {
+            return None;
+        }
+        let statement = strip_terminator(&joined);
+        let statement = statement.trim().to_string();
+        if statement.is_empty() {
+            None
+        } else {
+            Some(statement)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScanState {
+    Normal,
+    SingleQuote,
+    DoubleQuote,
+    Backtick,
+    LineComment,
+    BlockComment(usize),
+    DollarQuote(String),
+}
+
+#[derive(Debug, Default)]
+struct StatementScan {
+    last_code: Option<char>,
+    last_semicolon: Option<usize>,
+    statements: usize,
+}
+
+/// Returns whether the last significant token outside strings/comments is `;`.
+pub(crate) fn statement_terminated(text: &str) -> bool {
+    scan_statements(text).last_code == Some(';')
+}
+
+/// Removes the terminator semicolon from a complete statement, keeping any
+/// trailing comment or whitespace.
+pub(crate) fn strip_terminator(text: &str) -> String {
+    let scan = scan_statements(text);
+    if scan.last_code != Some(';') {
+        return text.to_string();
+    }
+    let Some(offset) = scan.last_semicolon else {
+        return text.to_string();
+    };
+    let mut result = String::with_capacity(text.len().saturating_sub(1));
+    result.push_str(&text[..offset]);
+    result.push_str(&text[offset + 1..]);
+    result
+}
+
+fn scan_statements(text: &str) -> StatementScan {
+    let mut state = ScanState::Normal;
+    let mut escaped = false;
+    let mut scan = StatementScan::default();
+    let mut has_code = false;
+    let chars = text.char_indices().collect::<Vec<_>>();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let (offset, ch) = chars[index];
+        let next = chars.get(index + 1).map(|(_, ch)| *ch);
+        match &mut state {
+            ScanState::Normal => {
+                if (ch == '/' && next == Some('/')) || (ch == '-' && next == Some('-')) {
+                    state = ScanState::LineComment;
+                    index += 1;
+                } else if ch == '/' && next == Some('*') {
+                    state = ScanState::BlockComment(1);
+                    index += 1;
+                } else if ch == '\'' || ch == '"' || ch == '`' {
+                    state = match ch {
+                        '\'' => ScanState::SingleQuote,
+                        '"' => ScanState::DoubleQuote,
+                        _ => ScanState::Backtick,
+                    };
+                    escaped = false;
+                    has_code = true;
+                    scan.last_code = Some(ch);
+                } else if ch == '$'
+                    && !is_identifier_char(
+                        index
+                            .checked_sub(1)
+                            .and_then(|previous| chars.get(previous))
+                            .map(|(_, ch)| *ch),
+                    )
+                    && let Some((tag, open_len)) = dollar_quote_tag(&text[offset..])
+                {
+                    state = ScanState::DollarQuote(format!("${tag}$"));
+                    index += open_len.saturating_sub(1);
+                    has_code = true;
+                    scan.last_code = Some('$');
+                } else if ch == ';' {
+                    if has_code {
+                        scan.statements += 1;
+                        has_code = false;
+                    }
+                    scan.last_semicolon = Some(offset);
+                    scan.last_code = Some(';');
+                } else if !ch.is_whitespace() {
+                    has_code = true;
+                    scan.last_code = Some(ch);
+                }
+            }
+            ScanState::SingleQuote | ScanState::DoubleQuote | ScanState::Backtick => {
+                let close = match &state {
+                    ScanState::SingleQuote => '\'',
+                    ScanState::DoubleQuote => '"',
+                    _ => '`',
+                };
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == close {
+                    state = ScanState::Normal;
+                    scan.last_code = Some(close);
+                }
+            }
+            ScanState::LineComment => {
+                if ch == '\n' {
+                    state = ScanState::Normal;
+                }
+            }
+            ScanState::BlockComment(depth) => {
+                if ch == '/' && next == Some('*') {
+                    *depth += 1;
+                    index += 1;
+                } else if ch == '*' && next == Some('/') {
+                    index += 1;
+                    if *depth == 1 {
+                        state = ScanState::Normal;
+                    } else {
+                        *depth -= 1;
+                    }
+                }
+            }
+            ScanState::DollarQuote(close) => {
+                if ch == '$' && text[offset..].starts_with(close.as_str()) {
+                    index += close.chars().count().saturating_sub(1);
+                    state = ScanState::Normal;
+                    scan.last_code = Some('$');
+                }
+            }
+        }
+        index += 1;
+    }
+    if has_code {
+        scan.statements += 1;
+    }
+    scan
+}
+
+/// Counts statements separated by top-level semicolons outside strings/comments.
+fn statement_count(text: &str) -> usize {
+    scan_statements(text).statements
+}
+
+fn multiple_statement_error(statement: &str, count: usize) -> Failure {
+    Failure::new(
+        crate::EXIT_CHECK,
+        voyager_ogm::ErrorCode::ExecutionError,
+        format!(
+            "shell: multiple statements in one submission are not supported ({count} top-level statements); submit one statement at a time"
+        ),
+    )
+    .with_text_message(format!(
+        "shell: multiple statements in one submission are not supported ({count} top-level statements); submit one statement at a time (EXECUTION_ERROR)"
+    ))
+    .with_statement(statement.to_string())
+}
+
+fn is_identifier_char(ch: Option<char>) -> bool {
+    ch.is_some_and(|ch| ch == '_' || ch == '$' || ch.is_alphanumeric())
+}
+
+fn dollar_quote_tag(text: &str) -> Option<(&str, usize)> {
+    let rest = text.strip_prefix('$')?;
+    let end = rest.find('$')?;
+    let tag = &rest[..end];
+    if !tag.is_empty()
+        && !(tag
+            .chars()
+            .next()
+            .is_some_and(|ch| ch == '_' || ch.is_alphabetic())
+            && tag.chars().all(|ch| ch == '_' || ch.is_alphanumeric()))
+    {
+        return None;
+    }
+    Some((tag, end + 2))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellCommand {
+    Schema,
+    Labels,
+    Rels,
+    Indexes,
+    Profile,
+    Format(Option<String>),
+    Params(Option<String>),
+    Begin,
+    Commit,
+    Rollback,
+    Compile(String),
+    Explain { analyze: bool, query: String },
+    Timing(Option<String>),
+    Limit(Option<String>),
+    Export(String),
+    Refresh,
+    Help,
+    Quit,
+    Usage(String),
+    Unknown(String),
+}
+
+fn no_argument(name: &str, rest: &str, command: ShellCommand) -> ShellCommand {
+    if rest.is_empty() {
+        command
+    } else {
+        ShellCommand::Usage(format!("{name} does not take arguments; got `{rest}`"))
+    }
+}
+
+/// Parses one meta-command line without touching a database.
+fn parse_command(line: &str) -> Option<ShellCommand> {
+    let line = line.trim();
+    if !line.starts_with(':') {
+        return None;
+    }
+    let (name, rest) = match line.split_once(char::is_whitespace) {
+        Some((name, rest)) => (name, rest.trim()),
+        None => (line, ""),
+    };
+    let command = match name {
+        ":schema" => no_argument(name, rest, ShellCommand::Schema),
+        ":labels" => no_argument(name, rest, ShellCommand::Labels),
+        ":rels" => no_argument(name, rest, ShellCommand::Rels),
+        ":indexes" => no_argument(name, rest, ShellCommand::Indexes),
+        ":profile" => no_argument(name, rest, ShellCommand::Profile),
+        ":format" => ShellCommand::Format(nonempty(rest)),
+        ":params" => ShellCommand::Params(nonempty(rest)),
+        ":begin" => no_argument(name, rest, ShellCommand::Begin),
+        ":commit" => no_argument(name, rest, ShellCommand::Commit),
+        ":rollback" => no_argument(name, rest, ShellCommand::Rollback),
+        ":compile" => ShellCommand::Compile(rest.to_string()),
+        ":explain" => {
+            let (first, remaining) = match rest.split_once(char::is_whitespace) {
+                Some((first, remaining)) => (first, remaining.trim()),
+                None => (rest, ""),
+            };
+            if first == "--analyze" {
+                ShellCommand::Explain {
+                    analyze: true,
+                    query: remaining.to_string(),
+                }
+            } else {
+                ShellCommand::Explain {
+                    analyze: false,
+                    query: rest.to_string(),
+                }
+            }
+        }
+        ":timing" => ShellCommand::Timing(nonempty(rest)),
+        ":limit" => ShellCommand::Limit(nonempty(rest)),
+        ":export" => ShellCommand::Export(rest.to_string()),
+        ":refresh" => no_argument(name, rest, ShellCommand::Refresh),
+        ":help" => no_argument(name, rest, ShellCommand::Help),
+        ":quit" | ":q" => no_argument(name, rest, ShellCommand::Quit),
+        _ => ShellCommand::Unknown(name.to_string()),
+    };
+    Some(command)
+}
+
+fn nonempty(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// Completion candidates derived from catalog introspection (no data scan).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CompletionData {
+    pub(crate) labels: Vec<String>,
+    pub(crate) relationship_types: Vec<String>,
+    pub(crate) properties: Vec<String>,
+    pub(crate) meta_commands: Vec<String>,
+}
+
+impl CompletionData {
+    fn from_schema(schema: &GraphSchema) -> Self {
+        let mut labels = BTreeSet::new();
+        let mut relationships = BTreeSet::new();
+        let mut properties = BTreeSet::new();
+        for node in &schema.nodes {
+            labels.extend(node.labels.iter().cloned());
+            labels.insert(node.name.clone());
+            properties.extend(node.properties.keys().cloned());
+        }
+        for relationship in &schema.relationships {
+            relationships.insert(relationship.type_name.clone());
+            relationships.insert(relationship.name.clone());
+            properties.extend(relationship.properties.keys().cloned());
+        }
+        for constraint in &schema.constraints {
+            properties.extend(constraint.properties.iter().cloned());
+        }
+        for index in &schema.indexes {
+            properties.extend(index.properties.iter().cloned());
+        }
+        Self {
+            labels: labels.into_iter().collect(),
+            relationship_types: relationships.into_iter().collect(),
+            properties: properties.into_iter().collect(),
+            meta_commands: META_COMMANDS
+                .iter()
+                .map(|command| (*command).to_string())
+                .collect(),
+        }
+    }
+
+    pub(crate) fn candidates(&self, line: &str, pos: usize) -> Vec<String> {
+        let pos = pos.min(line.len());
+        let before = &line[..pos];
+        let trimmed = before.trim_start();
+        if trimmed.starts_with(':') && !trimmed.contains(char::is_whitespace) {
+            let prefix = trimmed.to_ascii_lowercase();
+            return self
+                .meta_commands
+                .iter()
+                .filter(|candidate| candidate.to_ascii_lowercase().starts_with(&prefix))
+                .cloned()
+                .collect();
+        }
+        let mut start = pos;
+        for (index, ch) in before.char_indices().rev() {
+            if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
+                start = index;
+            } else {
+                break;
+            }
+        }
+        let prefix = line[start..pos].to_ascii_lowercase();
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        for candidate in self
+            .labels
+            .iter()
+            .chain(self.relationship_types.iter())
+            .chain(self.properties.iter())
+        {
+            if candidate.to_ascii_lowercase().starts_with(&prefix) {
+                seen.insert(candidate.clone());
+            }
+        }
+        seen.into_iter().collect()
+    }
+}
+
+struct ShellCompleter {
+    data: Arc<RwLock<CompletionData>>,
+}
+
+impl ShellCompleter {
+    fn new(data: Arc<RwLock<CompletionData>>) -> Self {
+        Self { data }
+    }
+}
+
+impl Completer for ShellCompleter {
+    fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
+        let pos = pos.min(line.len());
+        let data = self
+            .data
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let candidates = data.candidates(line, pos);
+        let before = &line[..pos];
+        let trimmed = before.trim_start();
+        let meta = trimmed.starts_with(':') && !trimmed.contains(char::is_whitespace);
+        let start = if meta {
+            before.len().saturating_sub(trimmed.len())
+        } else {
+            let mut start = pos;
+            for (index, ch) in before.char_indices().rev() {
+                if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
+                    start = index;
+                } else {
+                    break;
+                }
+            }
+            start
+        };
+        candidates
+            .into_iter()
+            .map(|candidate| Suggestion {
+                value: candidate,
+                span: Span::new(start, pos),
+                append_whitespace: meta,
+                ..Suggestion::default()
+            })
+            .collect()
+    }
+}
+
+/// Cypher and SQL keywords highlighted by the interactive editor.
+pub(crate) fn keywords_for(
+    dialect: &str,
+    protocol: voyager_drivers::DatabaseProtocol,
+) -> Vec<String> {
+    let mut words = [
+        "MATCH", "OPTIONAL", "WHERE", "RETURN", "WITH", "UNWIND", "CREATE", "MERGE", "DELETE",
+        "DETACH", "SET", "REMOVE", "ORDER", "BY", "SKIP", "LIMIT", "UNION", "ALL", "DISTINCT",
+        "AS", "AND", "OR", "NOT", "IN", "IS", "NULL", "TRUE", "FALSE", "CALL", "YIELD", "EXISTS",
+        "CASE", "WHEN", "THEN", "ELSE", "END", "FOREACH", "SHORTEST", "PROFILE", "EXPLAIN",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+    let sql = matches!(protocol, voyager_drivers::DatabaseProtocol::Postgres)
+        || matches!(
+            dialect.to_ascii_lowercase().as_str(),
+            "age" | "sql_pgq" | "duck_pgq"
+        );
+    if sql {
+        for word in [
+            "SELECT",
+            "FROM",
+            "JOIN",
+            "LEFT",
+            "RIGHT",
+            "FULL",
+            "OUTER",
+            "INNER",
+            "ON",
+            "GROUP",
+            "HAVING",
+            "INSERT",
+            "INTO",
+            "VALUES",
+            "UPDATE",
+            "DROP",
+            "TABLE",
+            "PROPERTY",
+            "GRAPH",
+            "VERTEX",
+            "EDGE",
+            "COLUMNS",
+            "GRAPH_TABLE",
+            "EXPLAIN",
+            "ANALYZE",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "PRIMARY",
+            "KEY",
+            "INDEX",
+            "CREATE",
+        ] {
+            words.push(word.to_string());
+        }
+    }
+    words
+}
+
+struct KeywordHighlighter {
+    keywords: BTreeSet<String>,
+}
+
+impl KeywordHighlighter {
+    fn new(keywords: Vec<String>) -> Self {
+        Self {
+            keywords: keywords
+                .into_iter()
+                .map(|word| word.to_ascii_uppercase())
+                .collect(),
+        }
+    }
+}
+
+impl Highlighter for KeywordHighlighter {
+    fn highlight(&self, line: &str, _cursor: usize) -> StyledText {
+        let keyword = Style::new().bold().fg(Color::Cyan);
+        let string = Style::new().fg(Color::Green);
+        let comment = Style::new().fg(Color::DarkGray);
+        let plain = Style::new();
+        let mut styled = StyledText::new();
+        let chars = line.char_indices().collect::<Vec<_>>();
+        let mut index = 0usize;
+        let mut plain_start = 0usize;
+        while index < chars.len() {
+            let (offset, ch) = chars[index];
+            let next = chars.get(index + 1).map(|(_, ch)| *ch);
+            if ch == '\'' || ch == '"' || ch == '`' {
+                if plain_start < offset {
+                    styled.push((plain, line[plain_start..offset].to_string()));
+                }
+                let close = ch;
+                let mut end = line.len();
+                let mut escaped = false;
+                let mut scan = index + 1;
+                while scan < chars.len() {
+                    let (inner_offset, inner) = chars[scan];
+                    if escaped {
+                        escaped = false;
+                    } else if inner == '\\' {
+                        escaped = true;
+                    } else if inner == close {
+                        end = inner_offset + inner.len_utf8();
+                        index = scan;
+                        break;
+                    }
+                    scan += 1;
+                }
+                styled.push((string, line[offset..end].to_string()));
+                plain_start = end;
+                index += 1;
+                continue;
+            }
+            if (ch == '/' && next == Some('/')) || (ch == '-' && next == Some('-')) {
+                if plain_start < offset {
+                    styled.push((plain, line[plain_start..offset].to_string()));
+                }
+                styled.push((comment, line[offset..].to_string()));
+                return styled;
+            }
+            if ch == '/' && next == Some('*') {
+                if plain_start < offset {
+                    styled.push((plain, line[plain_start..offset].to_string()));
+                }
+                let end = line[offset..]
+                    .find("*/")
+                    .map(|relative| offset + relative + 2)
+                    .unwrap_or(line.len());
+                styled.push((comment, line[offset..end].to_string()));
+                plain_start = end;
+                index = chars
+                    .iter()
+                    .position(|(inner, _)| *inner >= end)
+                    .unwrap_or(chars.len());
+                continue;
+            }
+            if ch.is_alphanumeric() || ch == '_' {
+                let mut scan = index + 1;
+                while scan < chars.len()
+                    && (chars[scan].1.is_alphanumeric() || chars[scan].1 == '_')
+                {
+                    scan += 1;
+                }
+                let end = chars
+                    .get(scan)
+                    .map(|(inner, _)| *inner)
+                    .unwrap_or(line.len());
+                if plain_start < offset {
+                    styled.push((plain, line[plain_start..offset].to_string()));
+                }
+                let word = &line[offset..end];
+                if self.keywords.contains(&word.to_ascii_uppercase()) {
+                    styled.push((keyword, word.to_string()));
+                } else {
+                    styled.push((plain, word.to_string()));
+                }
+                plain_start = end;
+                index = scan;
+                continue;
+            }
+            index += 1;
+        }
+        if plain_start < line.len() {
+            styled.push((plain, line[plain_start..].to_string()));
+        }
+        styled
+    }
+}
+
+struct ShellPrompt {
+    label: String,
+}
+
+impl Prompt for ShellPrompt {
+    fn render_prompt_left(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(&self.label)
+    }
+
+    fn render_prompt_right(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed("")
+    }
+
+    fn render_prompt_indicator(&self, _prompt_mode: PromptEditMode) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed("> ")
+    }
+
+    fn render_prompt_multiline_indicator(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed("... ")
+    }
+
+    fn render_prompt_history_search_indicator(
+        &self,
+        history_search: PromptHistorySearch,
+    ) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Owned(format!("(history: {}) ", history_search.term))
+    }
+}
+
+const CREDENTIAL_KEYS: [&str; 18] = [
+    "password",
+    "password_env",
+    "passwd",
+    "passwd_env",
+    "pwd",
+    "pwd_env",
+    "secret",
+    "secret_env",
+    "credential",
+    "credentials",
+    "api_key",
+    "api_key_env",
+    "apikey",
+    "apikey_env",
+    "access_token",
+    "auth_token",
+    "private_key",
+    "token",
+];
+
+fn has_credential_assignment(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    for marker in CREDENTIAL_KEYS {
+        let mut start = 0usize;
+        while let Some(relative) = lower[start..].find(marker) {
+            let index = start + relative;
+            let before = lower[..index].chars().next_back();
+            let boundary = before.is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'));
+            let after = &lower[index + marker.len()..];
+            let standalone = after
+                .chars()
+                .next()
+                .is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'));
+            if boundary && standalone {
+                let rest = after
+                    .strip_prefix('"')
+                    .or_else(|| after.strip_prefix('\''))
+                    .unwrap_or(after)
+                    .trim_start();
+                if rest.starts_with(':') || rest.starts_with('=') {
+                    return true;
+                }
+            }
+            start = index + marker.len();
+        }
+    }
+    false
+}
+
+/// Whether a line may be written to the history file.
+///
+/// URIs with userinfo, credential-key assignments and secret-looking `:params`
+/// keys are deliberately never recorded. The heuristic looks for a key followed
+/// by `:` or `=`, so ordinary queries that merely contain a word such as
+/// "password" are still kept.
+pub(crate) fn should_record_history(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() {
+        return false;
+    }
+    if matches!(
+        line.split_whitespace().next().unwrap_or(""),
+        ":quit" | ":q" | ":exit"
+    ) {
+        return false;
+    }
+    if let Some(scheme) = line.find("://") {
+        let authority = line[scheme + 3..]
+            .split(['/', '?', '#', ' ', '\n'])
+            .next()
+            .unwrap_or("");
+        if authority.contains('@') {
+            return false;
+        }
+    }
+    if line.starts_with(":params") {
+        let lower = line.to_ascii_lowercase();
+        for marker in [
+            "token",
+            "secret",
+            "key",
+            "auth",
+            "pass",
+            "pwd",
+            "credential",
+            "private",
+        ] {
+            if lower.contains(marker) {
+                return false;
+            }
+        }
+    }
+    !has_credential_assignment(line)
+}
+
+/// Wraps a file-backed history and rejects credential-looking entries.
+struct FilteredHistory {
+    inner: FileBackedHistory,
+}
+
+impl History for FilteredHistory {
+    fn save(&mut self, h: HistoryItem) -> reedline::Result<HistoryItem> {
+        if !should_record_history(&h.command_line) {
+            return Ok(h);
+        }
+        self.inner.save(h)
+    }
+
+    fn load(&self, id: HistoryItemId) -> reedline::Result<HistoryItem> {
+        self.inner.load(id)
+    }
+
+    fn count(&self, query: SearchQuery) -> reedline::Result<i64> {
+        self.inner.count(query)
+    }
+
+    fn search(&self, query: SearchQuery) -> reedline::Result<Vec<HistoryItem>> {
+        self.inner.search(query)
+    }
+
+    fn update(
+        &mut self,
+        id: HistoryItemId,
+        updater: &dyn Fn(HistoryItem) -> HistoryItem,
+    ) -> reedline::Result<()> {
+        self.inner.update(id, updater)
+    }
+
+    fn clear(&mut self) -> reedline::Result<()> {
+        self.inner.clear()
+    }
+
+    fn delete(&mut self, h: HistoryItemId) -> reedline::Result<()> {
+        self.inner.delete(h)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn session(&self) -> Option<HistorySessionId> {
+        self.inner.session()
+    }
+}
+
+fn shell_data_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        let text = xdg.to_string_lossy();
+        if !text.trim().is_empty() {
+            return Some(PathBuf::from(text.trim()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let text = appdata.to_string_lossy();
+            if !text.trim().is_empty() {
+                return Some(PathBuf::from(text.trim()));
+            }
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.to_string_lossy().trim().is_empty())
+        .map(|home| PathBuf::from(home).join(".local").join("share"))
+}
+
+fn history_key(profile: Option<&str>, parsed: &ParsedUri, project_root: Option<&Path>) -> String {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match project_root {
+        Some(root) => {
+            let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            root.to_string_lossy().hash(&mut hasher);
+        }
+        None => {
+            voyager_drivers::redact::redact_uri_credentials(&parsed.raw).hash(&mut hasher);
+        }
+    }
+    let root_hash = hasher.finish();
+    let profile = profile
+        .map(|profile| {
+            profile
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                        ch
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>()
+        })
+        .filter(|profile| !profile.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    format!("{profile}-{root_hash:016x}")
+}
+
+fn history_path(base: &Path, key: &str) -> PathBuf {
+    base.join("voyager").join(format!("history-{key}.txt"))
+}
+
+fn create_history(path: &Path) -> io::Result<FileBackedHistory> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let history = FileBackedHistory::with_file(1000, path.to_path_buf())
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(history)
+}
+
+/// Interactive shell state and the testable command/statement processor.
+pub(crate) struct ShellSession {
+    resolved: ResolvedConnection,
+    client: NativeClient,
+    tx: Option<NativeTransaction<Box<dyn voyager_drivers::AsyncConnection>>>,
+    format: QueryFormat,
+    limit: Option<u64>,
+    timeout: Option<Duration>,
+    timing: bool,
+    params: HashMap<String, ParamValue>,
+    schema: Option<GraphSchema>,
+    completion: Arc<RwLock<CompletionData>>,
+    last_result: Option<LastResult>,
+    buffer: StatementBuffer,
+    startup_warnings: Vec<String>,
+    out: OutputWriter,
+}
+
+impl ShellSession {
+    async fn connect(
+        resolved: ResolvedConnection,
+        args: &ShellArgs,
+        out: &OutputWriter,
+    ) -> Result<Self, Failure> {
+        let client = NativeClient::new_with_options(
+            &resolved.parsed.raw,
+            None,
+            ConnectOptions {
+                age: connection_uses_age(&resolved),
+                database: connect_database(&resolved),
+                read_only: resolved.read_only,
+                ..ConnectOptions::default()
+            },
+        )
+        .map_err(|error| net_failure("shell", error))?;
+        client
+            .ping()
+            .await
+            .map_err(|error| net_failure("shell", error))?;
+        let timeout = args.timeout.as_deref().map(parse_duration).transpose()?;
+        let limit = match args.limit {
+            Some(0) => None,
+            Some(limit) => Some(limit),
+            None => Some(resolved.cfg.effective.limit),
+        };
+        let mut session = Self {
+            resolved,
+            client,
+            tx: None,
+            format: args.initial_format(),
+            limit,
+            timeout,
+            timing: false,
+            params: HashMap::new(),
+            schema: None,
+            completion: Arc::new(RwLock::new(CompletionData::default())),
+            last_result: None,
+            buffer: StatementBuffer::new(),
+            startup_warnings: Vec::new(),
+            out: out.clone(),
+        };
+        if let Err(error) = session.refresh_schema().await {
+            session.startup_warnings.push(error.text().to_string());
+        }
+        Ok(session)
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(mut tx) = self.tx.take() {
+            let _ = tx.rollback().await;
+        }
+        self.client.close().await;
+    }
+
+    fn prompt_label(&self) -> String {
+        let profile = self
+            .resolved
+            .cfg
+            .effective
+            .profile
+            .as_deref()
+            .unwrap_or("default");
+        format!(
+            "voyager[{}:{}]",
+            profile,
+            engine_label(self.resolved.parsed.protocol)
+        )
+    }
+
+    async fn run_repl(&mut self) -> Result<(), Failure> {
+        let mut keybindings = default_emacs_keybindings();
+        keybindings.add_binding(
+            KeyModifiers::NONE,
+            KeyCode::Tab,
+            ReedlineEvent::UntilFound(vec![
+                ReedlineEvent::Menu("completion_menu".to_string()),
+                ReedlineEvent::MenuNext,
+            ]),
+        );
+        let completion_menu = Box::new(ColumnarMenu::default().with_name("completion_menu"));
+        let mut editor = Reedline::create()
+            .with_completer(Box::new(ShellCompleter::new(self.completion.clone())))
+            .with_menu(ReedlineMenu::EngineCompleter(completion_menu))
+            .with_edit_mode(Box::new(Emacs::new(keybindings)))
+            .with_quick_completions(true)
+            .with_highlighter(Box::new(KeywordHighlighter::new(keywords_for(
+                &self.resolved.cfg.effective.dialect,
+                self.resolved.parsed.protocol,
+            ))))
+            .with_hinter(Box::new(DefaultHinter::default().with_min_chars(2)))
+            .with_ansi_colors(ansi_enabled(&self.out));
+        let history_path = shell_data_dir().map(|base| {
+            history_path(
+                &base,
+                &history_key(
+                    self.resolved.cfg.effective.profile.as_deref(),
+                    &self.resolved.parsed,
+                    self.resolved.cfg.project_root.as_deref(),
+                ),
+            )
+        });
+        if let Some(path) = &history_path {
+            match create_history(path) {
+                Ok(history) => {
+                    editor = editor.with_history(Box::new(FilteredHistory { inner: history }));
+                }
+                Err(error) => {
+                    self.startup_warnings.push(format!(
+                        "warning: cannot open shell history {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        let prompt = ShellPrompt {
+            label: self.prompt_label(),
+        };
+        let startup_warnings = std::mem::take(&mut self.startup_warnings);
+        for warning in startup_warnings {
+            self.emit(&ShellReply::default().stderr(warning));
+        }
+        loop {
+            match editor.read_line(&prompt) {
+                Ok(Signal::Success(line)) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let reply = self.submit_line(&line).await;
+                    let quit = reply.quit;
+                    self.emit(&reply);
+                    if quit {
+                        break;
+                    }
+                }
+                Ok(Signal::CtrlC) => {
+                    self.buffer.clear();
+                    self.emit(&ShellReply::default().stderr("input cleared"));
+                }
+                Ok(Signal::CtrlD) => {
+                    let reply = self.quit_reply();
+                    self.emit(&reply);
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Err(Failure::io(
+                        voyager_ogm::ErrorCode::IoError,
+                        format!("shell: cannot read terminal input: {error}"),
+                    )
+                    .with_text_message(format!("error: cannot read terminal input: {error}")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit(&self, reply: &ShellReply) {
+        if !reply.stdout.is_empty() {
+            self.out.stdout_str(&reply.stdout);
+        }
+        for line in reply.stderr.lines() {
+            self.out.err_line(line);
+        }
+    }
+
+    /// Drives one input line through the processor (used by the REPL and tests).
+    pub(crate) async fn submit_line(&mut self, line: &str) -> ShellReply {
+        let trimmed = line.trim();
+        if self.buffer.is_empty() {
+            if let Some(command) = parse_command(line) {
+                return self.run_command(command).await;
+            }
+            if trimmed.starts_with(':') {
+                return ShellReply::default().stderr(format!(
+                    "unknown meta-command `{trimmed}`; type :help for the list"
+                ));
+            }
+        }
+        match self.buffer.push(line) {
+            Some(statement) => self.execute_and_render(&statement).await,
+            None => ShellReply::default(),
+        }
+    }
+
+    async fn run_command(&mut self, command: ShellCommand) -> ShellReply {
+        match command {
+            ShellCommand::Schema => match self.ensure_schema().await {
+                Ok(schema) => ShellReply::default().stdout(crate::render_schema_text(schema)),
+                Err(error) => ShellReply::error(&error),
+            },
+            ShellCommand::Labels => match self.ensure_schema().await {
+                Ok(schema) => {
+                    ShellReply::default().stdout(list_lines(schema.nodes.iter().flat_map(|node| {
+                        let mut labels = node.labels.clone();
+                        if !labels.contains(&node.name) {
+                            labels.push(node.name.clone());
+                        }
+                        labels
+                    })))
+                }
+                Err(error) => ShellReply::error(&error),
+            },
+            ShellCommand::Rels => match self.ensure_schema().await {
+                Ok(schema) => ShellReply::default().stdout(list_lines(
+                    schema
+                        .relationships
+                        .iter()
+                        .map(|relationship| relationship.type_name.clone()),
+                )),
+                Err(error) => ShellReply::error(&error),
+            },
+            ShellCommand::Indexes => match self.ensure_schema().await {
+                Ok(schema) => {
+                    let lines = schema
+                        .indexes
+                        .iter()
+                        .map(|index| {
+                            format!(
+                                "{:?} {} ({}) {}",
+                                index.entity,
+                                index.labels_or_types.join(", "),
+                                index.properties.join(", "),
+                                index.index_type
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    ShellReply::default().stdout(list_lines(lines))
+                }
+                Err(error) => ShellReply::error(&error),
+            },
+            ShellCommand::Profile => ShellReply::default().stdout(self.profile_text()),
+            ShellCommand::Format(format) => match format {
+                None => {
+                    ShellReply::default().stdout(format!("format: {}\n", format_name(self.format)))
+                }
+                Some(format) => match format_from_name(&format) {
+                    Some(format) => {
+                        self.format = format;
+                        ShellReply::default()
+                            .stdout(format!("format: {}\n", format_name(self.format)))
+                    }
+                    None => ShellReply::default()
+                        .stderr("format must be table, json, jsonl or csv (INVALID_INPUT)"),
+                },
+            },
+            ShellCommand::Params(text) => self.params_command(text),
+            ShellCommand::Begin => self.begin_transaction().await,
+            ShellCommand::Commit => self.commit_transaction().await,
+            ShellCommand::Rollback => self.rollback_transaction().await,
+            ShellCommand::Compile(input) => self.compile_command(&input),
+            ShellCommand::Explain { analyze, query } => self.explain_command(analyze, &query).await,
+            ShellCommand::Timing(value) => {
+                match value.as_deref() {
+                    None => {}
+                    Some("on") | Some("true") | Some("1") => self.timing = true,
+                    Some("off") | Some("false") | Some("0") => self.timing = false,
+                    Some(other) => {
+                        return ShellReply::default()
+                            .stderr(format!("timing expects on or off, not `{other}`"));
+                    }
+                }
+                ShellReply::default().stdout(format!(
+                    "timing: {}\n",
+                    if self.timing { "on" } else { "off" }
+                ))
+            }
+            ShellCommand::Limit(value) => match value {
+                None => ShellReply::default().stdout(format!(
+                    "limit: {}\n",
+                    self.limit
+                        .map(|limit| limit.to_string())
+                        .unwrap_or_else(|| "unlimited".to_string())
+                )),
+                Some(value) => match value.parse::<u64>() {
+                    Ok(0) => {
+                        self.limit = None;
+                        ShellReply::default().stdout("limit: unlimited\n")
+                    }
+                    Ok(limit) => {
+                        self.limit = Some(limit);
+                        ShellReply::default().stdout(format!("limit: {limit}\n"))
+                    }
+                    Err(_) => ShellReply::default().stderr(format!(
+                        "limit expects a non-negative integer, not `{value}`"
+                    )),
+                },
+            },
+            ShellCommand::Export(path) => self.export_result(&path),
+            ShellCommand::Refresh => match self.refresh_schema().await {
+                Ok(()) => {
+                    let data = self
+                        .completion
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    ShellReply::default().stdout(format!(
+                        "schema: {} labels, {} relationship types, {} property keys\n",
+                        data.labels.len(),
+                        data.relationship_types.len(),
+                        data.properties.len()
+                    ))
+                }
+                Err(error) => ShellReply::error(&error),
+            },
+            ShellCommand::Help => ShellReply::default().stdout(format!("{HELP_TEXT}\n")),
+            ShellCommand::Quit => self.quit_reply(),
+            ShellCommand::Usage(message) => ShellReply::error(&usage_error(message)),
+            ShellCommand::Unknown(name) => ShellReply::default().stderr(format!(
+                "unknown meta-command `{name}`; type :help for the list"
+            )),
+        }
+    }
+
+    fn quit_reply(&mut self) -> ShellReply {
+        let mut reply = ShellReply {
+            quit: true,
+            ..ShellReply::default()
+        };
+        if self.tx.is_some() {
+            reply.stderr = "warning: rolling back the open transaction\n".to_string();
+        }
+        reply
+    }
+
+    fn profile_text(&self) -> String {
+        let cfg = &self.resolved.cfg;
+        let uri = cfg
+            .effective
+            .uri
+            .as_deref()
+            .map(voyager_drivers::redact::redact_uri_credentials)
+            .unwrap_or_else(|| "<none>".to_string());
+        let mut text = String::new();
+        text.push_str(&format!(
+            "profile: {}\n",
+            cfg.effective.profile.as_deref().unwrap_or("default")
+        ));
+        text.push_str(&format!(
+            "engine: {} ({} dialect)\n",
+            engine_label(self.resolved.parsed.protocol),
+            cfg.effective.dialect
+        ));
+        text.push_str(&format!("uri: {uri}\n"));
+        if let Some(database) = &cfg.effective.database {
+            text.push_str(&format!("database: {database}\n"));
+        }
+        if let Some(graph) = &cfg.effective.graph_name {
+            text.push_str(&format!("graph: {graph}\n"));
+        }
+        text.push_str(&format!("read_only: {}\n", self.resolved.read_only));
+        text.push_str(&format!("protected: {}\n", cfg.effective.protected));
+        text.push_str(&format!("format: {}\n", format_name(self.format)));
+        text.push_str(&format!(
+            "limit: {}\n",
+            self.limit
+                .map(|limit| limit.to_string())
+                .unwrap_or_else(|| "unlimited".to_string())
+        ));
+        text.push_str(&format!(
+            "timeout: {}\n",
+            self.timeout
+                .map(|timeout| format!("{}ms", timeout.as_millis()))
+                .unwrap_or_else(|| "none".to_string())
+        ));
+        text.push_str(&format!(
+            "transaction: {}\n",
+            if self.tx.is_some() { "open" } else { "none" }
+        ));
+        text
+    }
+
+    fn params_command(&mut self, text: Option<String>) -> ShellReply {
+        let Some(text) = text else {
+            let mut map = Map::new();
+            for (key, value) in &self.params {
+                map.insert(key.clone(), value.to_json_value());
+            }
+            let rendered = serde_json::to_string_pretty(&Value::Object(map))
+                .unwrap_or_else(|_| "{}".to_string());
+            return ShellReply::default().stdout(format!("params: {rendered}\n"));
+        };
+        if text.eq_ignore_ascii_case("clear") || text == "{}" {
+            self.params.clear();
+            return ShellReply::default().stdout("params: cleared\n");
+        }
+        let value: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                return ShellReply::default()
+                    .stderr(format!("params expects a JSON object: {error}"));
+            }
+        };
+        let Value::Object(map) = value else {
+            return ShellReply::default().stderr("params expects a JSON object");
+        };
+        self.params = map
+            .into_iter()
+            .map(|(name, value)| (name, ParamValue::Json(value)))
+            .collect();
+        ShellReply::default().stdout(format!("params: {} key(s)\n", self.params.len()))
+    }
+
+    async fn begin_transaction(&mut self) -> ShellReply {
+        if self.tx.is_some() {
+            return ShellReply::default().stderr("a transaction is already open");
+        }
+        let cancel = CancelHandle::new();
+        let _active = ActiveCancelGuard::install(cancel.clone());
+        let mut options = ExecuteOptions::default().with_cancel(cancel);
+        if let Some(timeout) = self.timeout {
+            options = options.with_timeout(timeout);
+        }
+        if self.resolved.read_only {
+            options = options.with_read_only(true);
+        }
+        match self.client.begin_transaction_with_options(&options).await {
+            Ok(tx) => {
+                self.tx = Some(tx);
+                ShellReply::default().stdout("transaction: open\n")
+            }
+            Err(error) => ShellReply::error(&net_failure("shell", error)),
+        }
+    }
+
+    async fn commit_transaction(&mut self) -> ShellReply {
+        let Some(tx) = self.tx.as_mut() else {
+            return ShellReply::default().stderr("no open transaction");
+        };
+        match tx.commit().await {
+            Ok(summary) => {
+                self.tx = None;
+                ShellReply::default().stdout(format!(
+                    "transaction: committed ({} nodes created, {} relationships created)\n",
+                    summary.nodes_created, summary.relationships_created
+                ))
+            }
+            Err(error) => {
+                let failure = net_failure("shell", error);
+                let rolled_back = tx.rollback().await.is_ok();
+                self.tx = None;
+                ShellReply::error(&failure).stderr(if rolled_back {
+                    "transaction: discarded and rolled back after the failed commit"
+                } else {
+                    "transaction: discarded after the failed commit; rollback was not confirmed"
+                })
+            }
+        }
+    }
+
+    async fn rollback_transaction(&mut self) -> ShellReply {
+        let Some(mut tx) = self.tx.take() else {
+            return ShellReply::default().stderr("no open transaction");
+        };
+        match tx.rollback().await {
+            Ok(()) => ShellReply::default().stdout("transaction: rolled back\n"),
+            Err(error) => ShellReply::error(&net_failure("shell", error)),
+        }
+    }
+
+    fn compile_command(&self, input: &str) -> ShellReply {
+        let input = input.trim();
+        if input.is_empty() {
+            return ShellReply::default()
+                .stderr("compile expects a Query Spec file path or inline JSON");
+        }
+        let text = if Path::new(input).is_file() {
+            match fs::read_to_string(input) {
+                Ok(text) => text,
+                Err(error) => {
+                    return ShellReply::default()
+                        .stderr(format!("cannot read Query Spec {input}: {error}"));
+                }
+            }
+        } else {
+            input.to_string()
+        };
+        let parsed = match crate::parse_spec_input(&text) {
+            Ok(parsed) => parsed,
+            Err(error) => return ShellReply::error(&error),
+        };
+        let options = SpecCompileOptions {
+            graph_name: self.resolved.cfg.effective.graph_name.clone(),
+            optimize: self.resolved.cfg.effective.optimize,
+            optimization_level: self.resolved.cfg.effective.optimization_level.clone(),
+            use_cache: false,
+        };
+        match voyager_ogm::spec::compile(
+            &parsed.spec,
+            &self.resolved.cfg.effective.dialect,
+            &options,
+        ) {
+            Ok(result) => {
+                let mut reply =
+                    ShellReply::default().stdout(format!("{}\n", result.compiled.statement));
+                for warning in result.warnings {
+                    reply = reply.stderr(format!("warning: {warning}"));
+                }
+                reply
+            }
+            Err(error) => ShellReply::error(&Failure::invalid_with_hint(
+                &error,
+                parsed.missing_version_and_envelope,
+            )),
+        }
+    }
+
+    async fn explain_command(&mut self, analyze: bool, query: &str) -> ShellReply {
+        let statement = if query.trim().is_empty() {
+            match &self.last_result {
+                Some(result) => result.statement.clone(),
+                None => {
+                    return ShellReply::default()
+                        .stderr("explain expects a query or a previous statement");
+                }
+            }
+        } else {
+            query.trim().to_string()
+        };
+        let input = ResolvedInput {
+            statement,
+            params: self.params.clone(),
+            compiled: None,
+        };
+        if let Err(error) = enforce_analyze_governance(&self.resolved, &input, analyze) {
+            return ShellReply::error(&error);
+        }
+        let cancel = CancelHandle::new();
+        let _active = ActiveCancelGuard::install(cancel.clone());
+        let mut options = ExecuteOptions::default().with_cancel(cancel);
+        if let Some(timeout) = self.timeout {
+            options = options.with_timeout(timeout);
+        }
+        if self.resolved.read_only {
+            options = options.with_read_only(true);
+        }
+        match explain_plan(&self.resolved, &input, analyze, &options).await {
+            Ok(plan) => {
+                let lines = plan_rows(&plan);
+                ShellReply::default().stdout(list_lines(lines))
+            }
+            Err(error) => ShellReply::error(&error),
+        }
+    }
+
+    async fn execute_and_render(&mut self, statement: &str) -> ShellReply {
+        let count = statement_count(statement);
+        if count > 1 {
+            return ShellReply::error(&multiple_statement_error(statement, count));
+        }
+        if let Err(error) = enforce_raw_governance(&self.resolved, "shell", statement) {
+            return ShellReply::error(&error);
+        }
+        let started = Instant::now();
+        let params = self.params.clone();
+        let cancel = CancelHandle::new();
+        let _active = ActiveCancelGuard::install(cancel.clone());
+        let mut options = ExecuteOptions::default().with_cancel(cancel);
+        if let Some(timeout) = self.timeout {
+            options = options.with_timeout(timeout);
+        }
+        if self.resolved.read_only {
+            options = options.with_read_only(true);
+        }
+        let result = if let Some(tx) = self.tx.as_mut() {
+            tx.execute_rows_with_options(statement, &params, &options)
+                .await
+        } else {
+            self.client
+                .execute_rows_with_options(statement, &params, &options)
+                .await
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                return ShellReply::error(&net_failure_with_statement("shell", error, statement));
+            }
+        };
+        let columns = result.columns.clone();
+        let rows = result
+            .result_rows
+            .map(|rows| std::sync::Arc::try_unwrap(rows).unwrap_or_else(|rows| (*rows).clone()))
+            .unwrap_or_default();
+        self.out.clear_warnings();
+        let rendered = render_buffered_rows(&columns, &rows, self.format, self.limit, self.out());
+        let mut reply = ShellReply::default().stdout(rendered.text);
+        if self.timing {
+            reply = reply.stderr(format!(
+                "time: {:.3} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+        let mut stored_rows = rows;
+        if let Some(max_rows) = self.limit.and_then(|limit| usize::try_from(limit).ok()) {
+            stored_rows.truncate(max_rows);
+        }
+        self.last_result = Some(LastResult {
+            columns,
+            rows: stored_rows,
+            statement: statement.to_string(),
+        });
+        reply
+    }
+
+    fn out(&self) -> &OutputWriter {
+        &self.out
+    }
+
+    async fn ensure_schema(&mut self) -> Result<&GraphSchema, Failure> {
+        if self.schema.is_none() {
+            self.refresh_schema().await?;
+        }
+        self.schema
+            .as_ref()
+            .ok_or_else(|| usage_error("shell: schema is unavailable"))
+    }
+
+    async fn refresh_schema(&mut self) -> Result<(), Failure> {
+        let schema = voyager_drivers::introspect::introspect(
+            &self.resolved.parsed,
+            &IntrospectOptions { sample_size: 0 },
+        )
+        .await
+        .map_err(|error| {
+            Failure::new(
+                crate::EXIT_CHECK,
+                error.code(),
+                format!(
+                    "shell: cannot introspect schema: {}",
+                    voyager_drivers::introspect::describe_error(&error)
+                ),
+            )
+            .with_text_message(format!(
+                "shell: cannot introspect schema: {} ({})",
+                voyager_drivers::introspect::describe_error(&error),
+                error.code()
+            ))
+        })?;
+        let data = CompletionData::from_schema(&schema);
+        *self
+            .completion
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = data;
+        self.schema = Some(schema);
+        Ok(())
+    }
+
+    fn export_result(&self, path: &str) -> ShellReply {
+        let path = path.trim();
+        if path.is_empty() {
+            return ShellReply::default().stderr("export expects a file path");
+        }
+        let Some(result) = &self.last_result else {
+            return ShellReply::default().stderr("no previous result to export");
+        };
+        self.out.clear_warnings();
+        let text = if self.format == QueryFormat::Table {
+            let headers = result
+                .columns
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let rows = result
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|value| cell_text(value, "NULL"))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            self.out().render_table_plain(&headers, &rows)
+        } else {
+            render_buffered_rows(&result.columns, &result.rows, self.format, None, self.out()).text
+        };
+        let mut sink = match RowSink::new(Some(Path::new(path))) {
+            Ok(sink) => sink,
+            Err(error) => return ShellReply::error(&io_failure(error)),
+        };
+        if let Err(error) = write_sink(&mut sink, &text) {
+            return ShellReply::error(&error);
+        }
+        if let Err(error) = sink.commit() {
+            return ShellReply::error(&io_failure(error));
+        }
+        ShellReply::default().stdout(format!("exported {} row(s) to {path}\n", result.rows.len()))
+    }
+}
+
+fn ansi_enabled(out: &OutputWriter) -> bool {
+    out.settings().stdout_color
+}
+
+fn list_lines<I>(items: I) -> String
+where
+    I: IntoIterator,
+    I::Item: Into<String>,
+{
+    let mut lines = items.into_iter().map(Into::into).collect::<Vec<_>>();
+    lines.sort();
+    lines.dedup();
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+fn format_name(format: QueryFormat) -> &'static str {
+    match format {
+        QueryFormat::Table => "table",
+        QueryFormat::Json => "json",
+        QueryFormat::Jsonl => "jsonl",
+        QueryFormat::Csv => "csv",
+    }
+}
+
+fn format_from_name(name: &str) -> Option<QueryFormat> {
+    QueryFormat::from_str(name.trim(), true)
+        .ok()
+        .or_else(|| match name.trim() {
+            "table" => Some(QueryFormat::Table),
+            "json" => Some(QueryFormat::Json),
+            "jsonl" => Some(QueryFormat::Jsonl),
+            "csv" => Some(QueryFormat::Csv),
+            _ => None,
+        })
+}
