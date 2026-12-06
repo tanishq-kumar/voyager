@@ -210,9 +210,9 @@ Connection resolution matches `introspect`: an explicit `--profile` / `-p`, then
 `[project] default_profile` work without `--profile` or `--uri`. A profile with
 `read_only = true` opens a wire-level read-only connection on Neo4j, Memgraph,
 PostgreSQL, Apache AGE and FalkorDB, so writes are rejected by the server. Pass
-`--read-only` to tighten a writable profile; it never loosens one. A `protected`
-profile blocks destructive statements from compiled input and raw `explain
---analyze`; pass `--allow-destructive` to lift that block for one invocation.
+`--read-only` to tighten a writable profile; it never loosens one. A `protected` profile lexes raw statements using the target engine's syntax rules (PostgreSQL / Apache AGE SQL rules vs Cypher rules), refuses destructive clauses (including `DELETE`, `DETACH DELETE`, `REMOVE`, `DROP`, `TRUNCATE`, property erasure `SET x.p = null`, and replace-all `SET n = ...`, while keeping `SET n += ...` and non-null property assignments allowed) and unknown statement kinds, allows non-destructive `CALL { ... }` subqueries, `CYPHER <version>` prefixes, `PROFILE`, `LET`, `FILTER`, and `FOR`, requires every procedure `CALL` anywhere to name a known read-only procedure (including full-text and vector search procedures), inspects the body of an AGE `cypher()` call, and blocks destructive or metadata-less compiled input; pass `--allow-destructive` to lift that block for one invocation.
+Protected is a guardrail, not a sandbox: other function calls inside a read (for
+example an AGE `drop_graph` call) are not inspected.
 
 Output formats:
 

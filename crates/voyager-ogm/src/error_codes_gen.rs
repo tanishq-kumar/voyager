@@ -267,4 +267,5 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("BRIDGE_CANCEL_UNSUPPORTED", "engine"),
     ("POSTGRES_PGQ_UNSUPPORTED", "engine"),
     ("ROW_LIMIT_REACHED", "user"),
+    ("PROFILE_GUARDRAIL_OVERRIDDEN", "user"),
 ];
