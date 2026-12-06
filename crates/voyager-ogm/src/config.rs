@@ -4822,11 +4822,11 @@ allow_destructive = true
 
         for section in [
             format!(
-                "[migrations]\nsum_file = \"{}/victim.txt\"\n",
+                "[migrations]\nsum_file = '{}/victim.txt'\n",
                 outside.path().display()
             ),
             format!(
-                "[migrations]\ndirectory = \"{}/migrations\"\n",
+                "[migrations]\ndirectory = '{}/migrations'\n",
                 outside.path().display()
             ),
         ] {
@@ -5006,7 +5006,7 @@ allow_destructive = true
         fs::write(
             nogit.join(VOYAGER_LOCAL_TOML_FILENAME),
             format!(
-                "[migrations]\nsum_file = \"{}/victim.txt\"\n",
+                "[migrations]\nsum_file = '{}/victim.txt'\n",
                 outside.path().display()
             ),
         )
@@ -5068,7 +5068,7 @@ allow_destructive = true
         fs::write(
             repo.join(VOYAGER_LOCAL_TOML_FILENAME),
             format!(
-                "[migrations]\nsum_file = \"{}/victim2.txt\"\n",
+                "[migrations]\nsum_file = '{}/victim2.txt'\n",
                 outside.path().display()
             ),
         )
@@ -5158,7 +5158,7 @@ allow_destructive = true
         fs::write(
             project.join(VOYAGER_TOML_FILENAME),
             format!(
-                "[migrations]\ndirectory = \"{}/shared_migrations\"\n",
+                "[migrations]\ndirectory = '{}/shared_migrations'\n",
                 outside.path().display()
             ),
         )

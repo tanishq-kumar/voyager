@@ -591,7 +591,7 @@ fn outside_committed_migrations_dir_is_rescued_by_dir_and_visible_in_config_show
     fs::write(
         repo.join("voyager.toml"),
         format!(
-            "[project]\nschema_command = \"echo '{{}}'\"\n\n[migrations]\ndirectory = \"{}\"\n",
+            "[project]\nschema_command = \"echo '{{}}'\"\n\n[migrations]\ndirectory = '{}'\n",
             outside.join("shared").display()
         ),
     )
