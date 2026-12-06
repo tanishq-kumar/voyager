@@ -378,6 +378,9 @@ pub struct EffectiveSettings {
     pub profile: Option<String>,
     /// Effective connection URI (`CLI --uri > explicit profile > VOYAGER_URI > active profile.uri`).
     pub uri: Option<String>,
+    /// Whether [`Self::uri`] came from the active profile rather than `--uri` or `VOYAGER_URI`.
+    #[serde(skip)]
+    pub uri_from_profile: bool,
     /// Effective username.
     pub username: Option<String>,
     /// Effective password environment variable name.
@@ -782,7 +785,8 @@ pub fn uri_userinfo_password_span(raw: &str) -> Option<(usize, usize)> {
     let authority_start = prefix_len + scheme_end + 3;
     let after_scheme = &raw[authority_start..];
 
-    if let Ok(parsed) = url::Url::parse(rest_with_scheme)
+    if !uri_userinfo_looks_malformed(after_scheme)
+        && let Ok(parsed) = url::Url::parse(rest_with_scheme)
         && !parsed.cannot_be_a_base()
     {
         parsed.password()?;
@@ -800,6 +804,32 @@ pub fn uri_userinfo_password_span(raw: &str) -> Option<(usize, usize)> {
     let userinfo = &after_scheme[..at];
     let colon = userinfo.find(':')?;
     Some((authority_start + colon + 1, authority_start + at))
+}
+
+/// Detects userinfo that `url::Url` may accept but that was almost certainly meant as a
+/// password containing an unencoded space, `#`, `/`, or `?`. Parsing such a URI can move
+/// part of the password into the host or fragment, so redaction must mask up to the last
+/// `@` instead of trusting the parsed authority.
+fn uri_userinfo_looks_malformed(after_scheme: &str) -> bool {
+    let Some(first_at) = after_scheme.find('@') else {
+        return false;
+    };
+    let prefix = &after_scheme[..first_at];
+    if prefix.chars().any(char::is_whitespace) {
+        return true;
+    }
+    let Some(first_delimiter) = after_scheme.find(['/', '?', '#']) else {
+        return false;
+    };
+    if first_delimiter >= first_at {
+        return false;
+    }
+    let before_delimiter = &after_scheme[..first_delimiter];
+    let Some(colon) = before_delimiter.find(':') else {
+        return false;
+    };
+    let after_colon = &before_delimiter[colon + 1..];
+    !after_colon.is_empty() && !after_colon.chars().all(|c| c.is_ascii_digit())
 }
 
 fn uri_has_embedded_credential(uri: &str) -> bool {
@@ -2057,12 +2087,24 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
         effective_optimize = false;
     }
 
+    let uri_from_profile = options.uri.is_none()
+        && prof.uri.is_some()
+        && effective_uri.as_deref() == prof.uri.as_deref()
+        && (explicit_profile_request.is_some() || env_uri.is_none());
+    // Profile credentials belong to the profile's own URI. When `--uri` or
+    // `VOYAGER_URI` selects the target, its userinfo is the credential source and
+    // profile credentials must never be sent to that other host.
+    let profile_username = uri_from_profile.then_some(prof.username).flatten();
+    let profile_password_env = uri_from_profile.then_some(prof.password_env).flatten();
+    let profile_password = uri_from_profile.then_some(prof.password).flatten();
+
     let effective = EffectiveSettings {
         profile: active_profile_name.clone(),
         uri: effective_uri,
-        username: options.username.clone().or(prof.username),
-        password_env: options.password_env.clone().or(prof.password_env),
-        password: prof.password,
+        uri_from_profile,
+        username: options.username.clone().or(profile_username),
+        password_env: options.password_env.clone().or(profile_password_env),
+        password: profile_password,
         dialect: effective_dialect,
         graph_name: options.graph_name.clone().or(prof.graph_name),
         database: options.database.clone().or(prof.database),
@@ -5434,5 +5476,80 @@ allow_destructive = true
         })
         .expect("symlinked user config remains supported");
         assert_eq!(cfg.defaults.limit, 7);
+    }
+
+    #[test]
+    fn profile_credentials_apply_only_to_the_profile_uri() {
+        let tmp = tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join("voyager.toml"),
+            "[project]\ndefault_profile = \"neo\"\n\
+             [profiles.neo]\nuri = \"bolt://127.0.0.1:7691\"\n\
+             username = \"neo4j\"\npassword_env = \"VOYAGER_NEO_PASSWORD\"\n",
+        )
+        .expect("write voyager.toml");
+        let expected_uri = "bolt://wrong:wrongpw@127.0.0.1:7687";
+        let mut env_overrides = BTreeMap::new();
+        env_overrides.insert("VOYAGER_URI".to_string(), expected_uri.to_string());
+
+        let from_env = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(tmp.path().to_path_buf()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            env_overrides: env_overrides.clone(),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect("load config with VOYAGER_URI");
+        assert_eq!(from_env.effective.uri.as_deref(), Some(expected_uri));
+        assert_eq!(from_env.active_profile.as_deref(), Some("neo"));
+        assert!(!from_env.effective.uri_from_profile);
+        assert_eq!(from_env.effective.username, None);
+        assert_eq!(from_env.effective.password_env, None);
+
+        let from_cli = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(tmp.path().to_path_buf()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            uri: Some(expected_uri.to_string()),
+            env_overrides: env_overrides.clone(),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect("load config with --uri");
+        assert!(!from_cli.effective.uri_from_profile);
+        assert_eq!(from_cli.effective.username, None);
+        assert_eq!(from_cli.effective.password_env, None);
+
+        let from_profile = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(tmp.path().to_path_buf()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect("load default profile");
+        assert!(from_profile.effective.uri_from_profile);
+        assert_eq!(from_profile.effective.username.as_deref(), Some("neo4j"));
+        assert_eq!(
+            from_profile.effective.password_env.as_deref(),
+            Some("VOYAGER_NEO_PASSWORD")
+        );
+
+        let explicit_profile_with_env = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(tmp.path().to_path_buf()),
+            user_config_path: Some(tmp.path().join("missing.toml")),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            profile: Some("neo".to_string()),
+            env_overrides,
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect("explicit profile wins over VOYAGER_URI");
+        assert!(explicit_profile_with_env.effective.uri_from_profile);
+        assert_eq!(
+            explicit_profile_with_env.effective.username.as_deref(),
+            Some("neo4j")
+        );
     }
 }

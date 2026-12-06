@@ -25,7 +25,7 @@ use voyager_ogm::schema_ir::SchemaDocument;
 
 use crate::output::OutputWriter;
 use crate::{
-    EXIT_CHECK, EXIT_INVALID_SPEC, EXIT_IO, EXIT_UNSUPPORTED, Failure, OutputFormat,
+    EXIT_CHECK, EXIT_INVALID_SPEC, EXIT_IO, EXIT_UNSUPPORTED, EXIT_USAGE, Failure, OutputFormat,
     connection_uri_with_config, read_input,
 };
 
@@ -683,6 +683,58 @@ fn emit_step_warnings_stderr(res: &MigrationApplyResult, out: &OutputWriter) {
     }
 }
 
+/// Confirms an explicit `--no-read-only` / `--no-protected` override when the active
+/// profile set that guardrail. Returns `Ok(())` without prompting when nothing is loosened.
+fn confirm_guardrail_loosening(
+    command: &str,
+    cfg: &ResolvedVoyagerConfig,
+    no_read_only: bool,
+    no_protected: bool,
+    out: &OutputWriter,
+) -> Result<(), Failure> {
+    let Some(profile_name) = cfg.active_profile.as_deref() else {
+        return Ok(());
+    };
+    let Some(profile) = cfg.profiles.get(profile_name) else {
+        return Ok(());
+    };
+    for (flag, guardrail, enabled) in [
+        (
+            "--no-read-only",
+            "read_only",
+            no_read_only && profile.read_only,
+        ),
+        (
+            "--no-protected",
+            "protected",
+            no_protected && profile.protected,
+        ),
+    ] {
+        if !enabled {
+            continue;
+        }
+        let message = format!(
+            "migrate {command}: {flag} loosens profile '{profile_name}' guardrail {guardrail} = true"
+        );
+        out.warn_coded("PROFILE_GUARDRAIL_OVERRIDDEN", &message);
+        if out.confirm(&format!(
+            "Loosen the {guardrail} guardrail from profile '{profile_name}'?"
+        ))? {
+            continue;
+        }
+        let declined = format!(
+            "migrate {command}: {guardrail} guardrail from profile '{profile_name}' was kept"
+        );
+        return Err(Failure::new(
+            EXIT_USAGE,
+            voyager_ogm::ErrorCode::InvalidInput,
+            declined.clone(),
+        )
+        .with_text_message(format!("{declined} (INVALID_INPUT)")));
+    }
+    Ok(())
+}
+
 fn emit_guardrail_override_warnings(cfg: &ResolvedVoyagerConfig, out: &OutputWriter) {
     if cfg.effective.allow_destructive {
         out.warn("allow_destructive=true is active; destructive migration steps will execute");
@@ -869,6 +921,7 @@ pub(crate) async fn run_migrate(
                 },
                 out,
             )?;
+            confirm_guardrail_loosening("plan", &cfg, false, no_protected, out)?;
             let migrations_dir = dir.unwrap_or_else(|| cfg.migrations.directory.clone());
             let effective_to = if dir_kind == MigrationDirection::Upgrade {
                 normalize_upgrade_target(to.or_else(|| cfg.migrations.default_target.clone()))
@@ -1012,6 +1065,7 @@ pub(crate) async fn run_migrate(
                 },
                 out,
             )?;
+            confirm_guardrail_loosening("apply", &cfg, no_read_only, no_protected, out)?;
             let parsed = resolve_cfg_uri("apply", &cfg)?;
             emit_guardrail_override_warnings(&cfg, out);
             let opts = MigrationRunOptions {
@@ -1086,6 +1140,7 @@ pub(crate) async fn run_migrate(
                 },
                 out,
             )?;
+            confirm_guardrail_loosening("downgrade", &cfg, no_read_only, no_protected, out)?;
             let parsed = resolve_cfg_uri("downgrade", &cfg)?;
             emit_guardrail_override_warnings(&cfg, out);
             let opts = MigrationRunOptions {
@@ -1381,6 +1436,7 @@ pub(crate) async fn run_migrate(
                 },
                 out,
             )?;
+            confirm_guardrail_loosening("unlock", &cfg, no_read_only, false, out)?;
             if cfg.effective.read_only {
                 return Err(map_core_err(
                     "unlock",
@@ -1450,6 +1506,7 @@ pub(crate) async fn run_migrate(
                 },
                 out,
             )?;
+            confirm_guardrail_loosening("progress clear", &cfg, no_read_only, false, out)?;
             if cfg.effective.read_only {
                 return Err(map_core_err(
                     "progress clear",

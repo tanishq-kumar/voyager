@@ -171,6 +171,8 @@ impl ParsedUri {
             });
         }
 
+        reject_unencoded_password(trimmed)?;
+
         let parsed = Url::parse(trimmed).map_err(|e| {
             NetError::InvalidUri(format!(
                 "Malformed URI '{}': {}",
@@ -356,14 +358,42 @@ impl fmt::Display for ParsedUri {
     }
 }
 
+fn unencoded_password_error(character: char) -> NetError {
+    let encoded = match character {
+        '#' => "%23",
+        '/' => "%2F",
+        '?' => "%3F",
+        '@' => "%40",
+        _ => "percent-encoding",
+    };
+    NetError::InvalidUri(format!(
+        "Malformed URI: the password contains an unencoded '{character}'; percent-encode special characters in the password (use {encoded} for '{character}')"
+    ))
+}
+
+/// Rejects an unencoded `@`, `#`, `/`, or `?` in a URI userinfo password across all schemes.
+///
+/// Those characters split the URI authority into a fake host, path, query, or fragment, so a
+/// password containing one is rejected before URL parsing. The error message never includes
+/// the URI, the password, or any fragment of either.
+fn reject_unencoded_password(raw: &str) -> Result<()> {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return Ok(());
+    };
+    if let Some((_, offending)) = crate::redact::find_malformed_userinfo(rest) {
+        return Err(unencoded_password_error(offending));
+    }
+    Ok(())
+}
+
 /// Redacts a URI that failed to parse. `redact_uri` masks only the password and keeps the
-/// user name, but it finds the user information by the first `/`, `?` or `#`; when a password
-/// contains one of those it masks nothing, so the whole user information is hidden instead.
+/// user name, but when a password contains unencoded delimiters that split the authority,
+/// the whole userinfo is masked instead.
 fn redact_malformed_uri(uri: &str) -> String {
     let userinfo_redacted = redact_userinfo(uri);
-    let has_split_at_before_query = uri
-        .find("://")
-        .map(|pos| &uri[pos + 3..])
+    let after_scheme = uri.find("://").map(|pos| &uri[pos + 3..]);
+    let has_split_at_before_query = after_scheme
+        .filter(|rest| !rest.starts_with('['))
         .map(|rest| {
             let before_query = rest.split(['?', '#']).next().unwrap_or(rest);
             let auth_end = before_query.find('/').unwrap_or(before_query.len());
@@ -371,7 +401,9 @@ fn redact_malformed_uri(uri: &str) -> String {
         })
         .unwrap_or(false);
 
-    if userinfo_redacted == uri || has_split_at_before_query {
+    if (userinfo_redacted == uri && !after_scheme.is_some_and(|rest| rest.starts_with('[')))
+        || has_split_at_before_query
+    {
         redact_uri(&redact_credentials(uri))
     } else {
         redact_uri(&userinfo_redacted)
@@ -520,10 +552,21 @@ mod tests {
         let slash_err = ParsedUri::parse(&format!(
             "bolt://neo4j:pa/ss{SECRET}@db:not-a-port?token=tok{SECRET}"
         ))
-        .expect_err("port is not a number");
+        .expect_err("an unencoded slash in the password is refused before parsing");
         let slash_rendered = slash_err.to_string();
         assert!(!slash_rendered.contains(SECRET), "{slash_rendered}");
-        assert!(slash_rendered.contains("token=***"), "{slash_rendered}");
+        assert!(
+            slash_rendered.contains("percent-encode"),
+            "{slash_rendered}"
+        );
+
+        let token_err = ParsedUri::parse(&format!(
+            "bolt://neo4j:{SECRET}@db:not-a-port?token=tok{SECRET}"
+        ))
+        .expect_err("port is not a number");
+        let token_rendered = token_err.to_string();
+        assert!(!token_rendered.contains(SECRET), "{token_rendered}");
+        assert!(token_rendered.contains("token=***"), "{token_rendered}");
     }
 
     #[test]
@@ -538,6 +581,44 @@ mod tests {
         );
         assert_eq!(redact_credentials("bolt://h:7687"), "bolt://h:7687");
         assert_eq!(redact_credentials("bolt:user:pw@h"), "***@h");
+    }
+
+    #[cfg(feature = "bolt")]
+    #[test]
+    fn bolt_uris_reject_unencoded_password_delimiters_without_echoing_them() {
+        for raw in [
+            "bolt://neo4j:S3cr3t pa@ss#w0rd@127.0.0.1:7687",
+            "bolt://neo4j:Hunter2 x@yz#Q@127.0.0.1:7687",
+            "bolt://neo4j:pa/ss@127.0.0.1:7687",
+            "bolt://neo4j:pa?ss@127.0.0.1:7687",
+        ] {
+            let error = ParsedUri::parse(raw).expect_err("unencoded delimiters must be rejected");
+            let message = error.to_string();
+            assert!(message.contains("percent-encode"), "{message}");
+            for leaked in [
+                "S3cr3t", "pa@ss", "ss#w0rd", "Hunter2", "pa/ss", "pa?ss", "yz",
+            ] {
+                assert!(!message.contains(leaked), "{raw} leaked in {message}");
+            }
+        }
+
+        // Percent-encoded delimiters and `@` in paths or queries stay valid.
+        let encoded = ParsedUri::parse("bolt://neo4j:p%40ss%2Fw%3Frd%23x@127.0.0.1:7687")
+            .expect("percent-encoded password");
+        let Auth::Basic {
+            username, password, ..
+        } = &encoded.auth
+        else {
+            panic!("expected basic auth, got {:?}", encoded.auth);
+        };
+        assert_eq!(username, "neo4j");
+        assert_eq!(password, "p%40ss%2Fw%3Frd%23x");
+        for raw in [
+            "bolt://localhost:7687/db?contact=ops@example.com",
+            "bolt://localhost:7687/db/team@prod",
+        ] {
+            ParsedUri::parse(raw).expect("an @ in a path or query is not a password");
+        }
     }
 
     #[test]
@@ -612,5 +693,81 @@ mod tests {
         .expect_err("malformed URI must fail");
         let msg = malformed_err.to_string();
         assert!(!msg.contains("SUPER_SECRET_19"), "leaked secret: {msg}");
+    }
+
+    #[test]
+    fn all_schemes_reject_unencoded_password_delimiters_without_echoing_fragments() {
+        let schemes = [
+            "bolt",
+            "bolt+s",
+            "bolt+ssc",
+            "neo4j",
+            "neo4j+s",
+            "neo4j+ssc",
+            "memgraph",
+            "memgraph+s",
+            "memgraph+ssc",
+            "falkordb",
+            "falkordbs",
+            "redis",
+            "rediss",
+            "postgresql",
+            "postgresql+s",
+            "postgresql+ssc",
+            "postgres",
+            "postgres+s",
+            "postgres+ssc",
+            "age",
+            "age+s",
+            "age+ssc",
+            "pg19",
+        ];
+        let bad_passwords = [
+            ("123#abc", "%23"),
+            ("123/abc", "%2F"),
+            ("123?abc", "%3F"),
+            ("pa/ss", "%2F"),
+            ("pa?ss", "%3F"),
+            ("pa#ss", "%23"),
+            ("p@ss/word", "%40"),
+            ("p@ss?word", "%40"),
+            ("p@ss#word", "%40"),
+            ("p@ss@word", "%40"),
+        ];
+        for scheme in schemes {
+            for (password, expected_hint) in bad_passwords {
+                let raw = format!("{scheme}://user:{password}@127.0.0.1:7687/voyager_graph");
+                let err = ParsedUri::parse(&raw)
+                    .expect_err("unencoded password delimiter must be rejected");
+                assert_eq!(
+                    err.code(),
+                    voyager_ogm::ErrorCode::InvalidUri,
+                    "{raw}: {err}"
+                );
+                let message = err.to_string();
+                assert!(
+                    message.contains("percent-encode") && message.contains(expected_hint),
+                    "expected percent-encoding hint ({expected_hint}) for {raw}: {message}"
+                );
+                for fragment in [
+                    "123", "abc", "p@ss", "/word", "?word", "#word", "@word", password,
+                ] {
+                    assert!(
+                        !message.contains(fragment),
+                        "leaked {fragment} in error for {raw}: {message}"
+                    );
+                }
+            }
+        }
+
+        // Valid IPv6 URI with `@` in path or query is not rejected.
+        for valid in [
+            "bolt://[::1]:7687/db/team@prod",
+            "bolt://[::1]:7687/db?contact=ops@example.com",
+        ] {
+            if DatabaseProtocol::Bolt.is_enabled() {
+                ParsedUri::parse(valid).expect("IPv6 URI with @ in path/query must stay valid");
+            }
+        }
     }
 }

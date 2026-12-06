@@ -2220,6 +2220,7 @@ async fn live_pg19_and_neo4j_protected_stale_progress_read_only_and_clear_count(
             "ro",
             "--no-read-only",
             "--force",
+            "--yes",
             "--format",
             "json",
         ]);
@@ -2234,6 +2235,7 @@ async fn live_pg19_and_neo4j_protected_stale_progress_read_only_and_clear_count(
             "--profile",
             "ro",
             "--no-read-only",
+            "--yes",
             "--format",
             "json",
         ]);

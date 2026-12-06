@@ -19,7 +19,10 @@ use voyager_drivers::{
     ExecuteOptions, NativeClient, ParamValue, ParsedUri, ResultMode, ResultStream, StreamOptions,
 };
 use voyager_ogm::CompiledQuery;
-use voyager_ogm::ast::{ExecutionMode, LiteralValue, classify_statement_mutations};
+use voyager_ogm::ast::{
+    ExecutionMode, GovernanceSyntax, LiteralValue, classify_statement_governance_for_syntax,
+    classify_statement_mutations,
+};
 use voyager_ogm::spec::SpecCompileOptions;
 
 use crate::output::OutputWriter;
@@ -236,7 +239,7 @@ pub(crate) async fn run_exec(
         });
     let resolved = resolve_connection("exec", &args.connection, env_file, out)?;
     let input = resolve_input("exec", &args.input, &resolved.cfg, out)?;
-    enforce_compiled_governance(&resolved, input.compiled.as_ref())?;
+    enforce_exec_governance(&resolved, &input)?;
 
     let timeout = args
         .output
@@ -615,6 +618,46 @@ fn json_to_literal(value: &Value) -> LiteralValue {
     }
 }
 
+fn enforce_exec_governance(
+    connection: &ResolvedConnection,
+    input: &ResolvedInput,
+) -> Result<(), Failure> {
+    if let Some(compiled) = input.compiled.as_ref() {
+        return enforce_compiled_governance(connection, Some(compiled));
+    }
+    enforce_raw_governance(connection, &input.statement)
+}
+
+fn governance_syntax(connection: &ResolvedConnection) -> GovernanceSyntax {
+    match connection.parsed.protocol {
+        DatabaseProtocol::Postgres | DatabaseProtocol::DuckDb => GovernanceSyntax::Sql,
+        DatabaseProtocol::Bolt | DatabaseProtocol::Redis => GovernanceSyntax::Cypher,
+    }
+}
+
+fn enforce_raw_governance(connection: &ResolvedConnection, statement: &str) -> Result<(), Failure> {
+    if !connection.cfg.effective.protected || connection.cfg.effective.allow_destructive {
+        return Ok(());
+    }
+    let classification =
+        classify_statement_governance_for_syntax(statement, governance_syntax(connection));
+    if !classification.contains_destructive_mutation && classification.recognized {
+        return Ok(());
+    }
+    let clause = classification
+        .destructive_clause
+        .or(classification.mutation_clause)
+        .unwrap_or("raw statement");
+    let message = format!("exec: destructive clause ({clause}) is blocked on a protected profile");
+    Err(Failure::new(
+        EXIT_CHECK,
+        voyager_ogm::ErrorCode::DestructiveOperationBlocked,
+        message.clone(),
+    )
+    .with_text_message(format!("{message} (DESTRUCTIVE_OPERATION_BLOCKED)"))
+    .with_context("clause", Value::String(clause.to_string())))
+}
+
 fn enforce_compiled_governance(
     connection: &ResolvedConnection,
     compiled: Option<&CompiledQuery>,
@@ -636,7 +679,7 @@ fn enforce_compiled_governance(
     }
     if connection.cfg.effective.protected
         && !connection.cfg.effective.allow_destructive
-        && compiled.contains_destructive_mutation == Some(true)
+        && compiled.contains_destructive_mutation.unwrap_or(true)
     {
         let clause = compiled
             .destructive_clause
@@ -1710,9 +1753,11 @@ mod tests {
             .expect("load config");
         let _ = fs::remove_dir_all(&dir);
         let read_only = cfg.effective.read_only;
+        let uri = cfg.effective.uri.as_deref().unwrap_or("bolt://localhost");
+        let parsed = ParsedUri::parse(uri).expect("URI");
         ResolvedConnection {
             cfg,
-            parsed: ParsedUri::parse("bolt://localhost").expect("URI"),
+            parsed,
             read_only,
         }
     }
@@ -1727,6 +1772,226 @@ mod tests {
             error.error_code,
             voyager_ogm::ErrorCode::DestructiveOperationBlocked
         );
+    }
+
+    #[test]
+    fn protected_profile_refuses_raw_destructive_and_unclassifiable_statements() {
+        let connection =
+            connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nprotected = true\n");
+        for statement in [
+            "MATCH (n:ZzFix540) DETACH DELETE n",
+            "MATCH (n:ZzFix540) /* /* */ DETACH DELETE n",
+            "MATCH (n:ZzFix540) /* unterminated",
+        ] {
+            let error = enforce_exec_governance(&connection, &raw_input(statement))
+                .expect_err("raw destructive or unclassifiable input must be blocked");
+            assert_eq!(
+                error.error_code,
+                voyager_ogm::ErrorCode::DestructiveOperationBlocked,
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_profile_refuses_unknown_statement_kinds_with_a_dollar_quoted_body() {
+        let connection =
+            connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nprotected = true\n");
+        for statement in [
+            "DO $$ BEGIN EXECUTE 'DROP TABLE zz_fix540_guard'; END $$",
+            "DO $tag$ BEGIN EXECUTE 'DROP TABLE zz_fix540_guard'; END $tag$",
+            "EXECUTE 'DROP TABLE zz_fix540_guard'",
+            "COPY (SELECT 1) TO STDOUT",
+            "PREPARE p AS SELECT 1",
+            "SELECT 1; DO $$ BEGIN EXECUTE 'DROP TABLE zz_fix540_guard'; END $$",
+        ] {
+            let error = enforce_exec_governance(&connection, &raw_input(statement))
+                .expect_err("an unclassifiable statement must be blocked");
+            assert_eq!(
+                error.error_code,
+                voyager_ogm::ErrorCode::DestructiveOperationBlocked,
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_profile_allows_read_leading_statements() {
+        let bolt_conn =
+            connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nprotected = true\n");
+        for statement in [
+            "MATCH (n) RETURN n",
+            "MATCH (a)--(b) RETURN count(a)",
+            "SHOW TRANSACTIONS",
+            "USE neo4j MATCH (n) RETURN n",
+            "CALL db.labels()",
+            "CALL db.labels() YIELD label RETURN label UNION CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType",
+            "CALL { MATCH (n) RETURN n } RETURN n",
+            "CYPHER 25 MATCH (n) RETURN n",
+            "LET x = 1 RETURN x",
+            "FILTER true RETURN 1",
+            "FOR x IN [1, 2] RETURN x",
+            "PROFILE RETURN 1",
+            "CALL db.index.fulltext.queryNodes('idx', 'q') YIELD node RETURN node",
+            "CALL vector_search.search('idx', 1, [1.0]) YIELD node RETURN node",
+            "CALL db.idx.fulltext.queryNodes('idx', 'q') YIELD node RETURN node",
+        ] {
+            enforce_exec_governance(&bolt_conn, &raw_input(statement))
+                .unwrap_or_else(|error| panic!("{statement} must stay allowed: {error:?}"));
+        }
+
+        let age_conn = connection_from_config(
+            "[profiles.p]\nuri = \"age://postgres@localhost/voyager_graph\"\nprotected = true\n",
+        );
+        for statement in [
+            "SELECT 1",
+            "SELECT 'a\\' AS s",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SELECT * FROM cypher('g', $$MATCH (n) RETURN n$$) AS (a agtype)",
+        ] {
+            enforce_exec_governance(&age_conn, &raw_input(statement))
+                .unwrap_or_else(|error| panic!("{statement} must stay allowed: {error:?}"));
+        }
+    }
+
+    #[test]
+    fn protected_profile_refuses_age_cypher_and_late_procedure_bypasses() {
+        let age_conn = connection_from_config(
+            "[profiles.p]\nuri = \"age://postgres@localhost/voyager_graph\"\nprotected = true\n",
+        );
+        for statement in [
+            "SELECT * FROM cypher('g', $$MATCH (n) DETACH DELETE n$$) AS (a agtype)",
+            "SELECT * FROM ag_catalog.cypher('g', $$MATCH (n) DETACH DELETE n$$) AS (a agtype)",
+            "SELECT * FROM ag_catalog.cypher('g', $tag$MATCH (n) DETACH DELETE n$tag$) AS (a agtype)",
+            "SELECT * FROM cypher('g', $$CREATE (n)$$) AS (a agtype)",
+            "SELECT $$DROP TABLE zz_fix540_dollar$$",
+            "WITH d AS (SELECT 'a\\' AS s) DELETE FROM zz_fix540_t",
+            "WITH d AS (SELECT 1 AS \"a\\\") DELETE FROM zz_fix540_dq --\"",
+            "WITH x$$ AS (DELETE FROM zz_fix540_cte RETURNING *) SELECT 1",
+        ] {
+            let error = enforce_exec_governance(&age_conn, &raw_input(statement))
+                .expect_err("a proven SQL/AGE bypass must be blocked");
+            assert_eq!(
+                error.error_code,
+                voyager_ogm::ErrorCode::DestructiveOperationBlocked,
+                "{statement}"
+            );
+        }
+
+        let bolt_conn =
+            connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nprotected = true\n");
+        for statement in [
+            "CALL dbms.killTransaction(\"x\")",
+            "CALL dbms.killQuery(\"x\")",
+            "RETURN 1 UNION CALL apoc.schema.assert({},{}) YIELD label RETURN label",
+            "MATCH (n) CALL apoc.schema.assert({},{})",
+            "MATCH (n) CALL dbms.killTransaction('x')",
+            "MATCH (a)--(b) DETACH DELETE a",
+            "MATCH (n) SET n.p = null",
+            "MATCH (n) SET n = {}",
+            "CALL { WITH n SET n = {} } IN TRANSACTIONS",
+        ] {
+            let error = enforce_exec_governance(&bolt_conn, &raw_input(statement))
+                .expect_err("a proven Cypher bypass must be blocked");
+            assert_eq!(
+                error.error_code,
+                voyager_ogm::ErrorCode::DestructiveOperationBlocked,
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn protected_profile_allows_raw_reads_and_allow_destructive() {
+        let mut connection =
+            connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nprotected = true\n");
+        enforce_exec_governance(&connection, &raw_input("MATCH (n:ZzFix540) RETURN n"))
+            .expect("a raw read stays allowed on a protected profile");
+        let destructive = raw_input("MATCH (n:ZzFix540) DETACH DELETE n");
+        let error = enforce_exec_governance(&connection, &destructive)
+            .expect_err("destructive raw input must be blocked");
+        assert_eq!(
+            error.error_code,
+            voyager_ogm::ErrorCode::DestructiveOperationBlocked
+        );
+        connection.cfg.effective.allow_destructive = true;
+        enforce_exec_governance(&connection, &destructive)
+            .expect("--allow-destructive lifts the protected block");
+    }
+
+    #[test]
+    fn protected_profile_treats_missing_compiled_destructive_metadata_as_destructive() {
+        let connection =
+            connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nprotected = true\n");
+        let unknown = CompiledQuery::new(
+            "MATCH (n:ZzFix540) DETACH DELETE n".to_string(),
+            HashMap::new(),
+        );
+        let error = enforce_exec_governance(&connection, &compiled_input(unknown))
+            .expect_err("missing destructive metadata must fail closed");
+        assert_eq!(
+            error.error_code,
+            voyager_ogm::ErrorCode::DestructiveOperationBlocked
+        );
+    }
+
+    #[test]
+    fn output_target_must_be_a_regular_file_with_an_existing_parent() {
+        let dir = test_temp_dir();
+        let directory = dir.join("existing-dir");
+        fs::create_dir(&directory).expect("create output directory");
+        let error = match RowSink::new(Some(&directory)) {
+            Ok(_) => panic!("a directory cannot be an output file"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+
+        let missing_parent = dir.join("missing").join("out.json");
+        let error = match RowSink::new(Some(&missing_parent)) {
+            Ok(_) => panic!("a missing parent directory must fail before connecting"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert!(
+            error.to_string().contains("not a usable output directory"),
+            "{error}"
+        );
+
+        // If the target path is swapped to a directory after open, commit must fail cleanly.
+        let swapped = dir.join("race.json");
+        let mut writer = crate::output::open_atomic_file(&swapped).expect("open atomic writer");
+        writer.write_all(b"{}\n").expect("write staged output");
+        fs::create_dir(&swapped).expect("swap target to directory");
+        let commit_err = writer
+            .commit()
+            .expect_err("commit must refuse a target swapped to a directory");
+        assert_eq!(
+            commit_err.kind(),
+            io::ErrorKind::InvalidInput,
+            "{commit_err}"
+        );
+        assert!(
+            commit_err.to_string().contains("not a regular file"),
+            "{commit_err}"
+        );
+        drop(writer);
+        assert!(swapped.is_dir(), "existing directory must remain untouched");
+
+        #[cfg(unix)]
+        {
+            let dangling = dir.join("dangling.json");
+            std::os::unix::fs::symlink(dir.join("missing-target.json"), &dangling)
+                .expect("create dangling symlink");
+            let error = match RowSink::new(Some(&dangling)) {
+                Ok(_) => panic!("a dangling symlink must fail before connecting"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert!(error.to_string().contains("dangling symlink"), "{error}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

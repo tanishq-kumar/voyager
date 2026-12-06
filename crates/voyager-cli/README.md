@@ -216,8 +216,9 @@ unsupported and refused client-side on every connection with `UNSUPPORTED_FEATUR
 (use `SELECT` to query rows); read-only connections also route queries through the
 extended protocol (`Parse`/`Bind`/`Execute`) and refuse `COPY ... FROM`,
 `COPY ... TO PROGRAM`, file-target `COPY`, and `DO` blocks because `DO` bodies can
-call functions with side effects. A `protected` profile blocks destructive statements from compiled input and raw `explain
---analyze`; pass `--allow-destructive` to lift that block for one invocation.
+call functions with side effects. A `protected` profile lexes raw statements using the target engine's syntax rules (PostgreSQL / Apache AGE SQL rules vs Cypher rules), refuses destructive clauses (including `DELETE`, `DETACH DELETE`, `REMOVE`, `DROP`, `TRUNCATE`, property erasure `SET x.p = null`, and replace-all `SET n = ...`, while keeping `SET n += ...` and non-null property assignments allowed) and unknown statement kinds, allows non-destructive `CALL { ... }` subqueries, `CYPHER <version>` prefixes, `PROFILE`, `LET`, `FILTER`, and `FOR`, requires every procedure `CALL` anywhere to name a known read-only procedure (including full-text and vector search procedures), inspects the body of an AGE `cypher()` call, and blocks destructive or metadata-less compiled input and destructive raw `explain --analyze`; pass `--allow-destructive` to lift that block for one invocation.
+Protected is a guardrail, not a sandbox: other function calls inside a read (for
+example an AGE `drop_graph` call) are not inspected.
 
 Output formats:
 

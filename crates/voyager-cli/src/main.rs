@@ -222,8 +222,15 @@ enum Commands {
                       A profile's read_only guardrail uses wire-level read-only access mode on \
                       Neo4j, Memgraph, PostgreSQL, Apache AGE and FalkorDB; --read-only can only \
                       tighten it. read_only is a guardrail, not a sandbox: use a least-privilege \
-                      database role for isolation. protected profiles block destructive compiled \
-                      statements.\n\n\
+                      database role for isolation. protected profiles lex raw statements by the target engine's \
+                      rules (SQL vs Cypher), refuse destructive clauses (including DELETE, DETACH \
+                      DELETE, REMOVE, DROP, TRUNCATE, property erasure SET x.p = null, and \
+                      replace-all SET n = ...) and unknown statement kinds, allow CALL { ... } \
+                      subqueries, CYPHER <version> prefixes, PROFILE, LET, FILTER, and FOR when \
+                      non-destructive, require every procedure CALL to name a known read-only \
+                      procedure, inspect the body of an AGE cypher() call, and block destructive \
+                      or metadata-less compiled statements; other function calls inside a read are \
+                      not inspected, so protected is a guardrail, not a sandbox.\n\n\
                       --timeout bounds the query, and Ctrl-C cancels it and exits 130.",
         after_help = EXIT_HELP
     )]
