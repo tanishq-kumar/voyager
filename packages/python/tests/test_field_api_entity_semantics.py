@@ -87,11 +87,11 @@ def test_set_entity_writes_only_explicitly_set_fields() -> None:
     a = Doc.alias("a")
     compiled = Query.match(a).where(a.title == "x").set(Doc(title="q")).compile("cypher")
     assert "a.views" not in compiled.statement
-    assert "a.title = $p1" in compiled.statement
+    assert "a.title = $__v1" in compiled.statement
 
     # An explicitly assigned default is written.
     compiled2 = Query.match(a).set(Doc(title="q", views=3)).compile("cypher")
-    assert "a.views = $p1" in compiled2.statement
+    assert "a.views = $__v1" in compiled2.statement
 
 
 def test_class_level_resolution_error_points_at_alias_entry_point() -> None:
@@ -104,7 +104,7 @@ def test_legacy_none_positional_alias_still_auto_aliases() -> None:
         person = Person(None)
     assert person.alias.startswith("_person_")
     statement = Query.match(person).where(person.name == "a").compile("cypher").statement
-    assert statement == f"MATCH ({person.alias}:Person {{name: $p0}})"
+    assert statement == f"MATCH ({person.alias}:Person {{name: $__v0}})"
 
 
 def test_inherited_class_fields_bind_to_the_accessed_owner() -> None:
@@ -114,20 +114,20 @@ def test_inherited_class_fields_bind_to_the_accessed_owner() -> None:
 
     dog = Dog.alias("d")
     statement = Query.match(dog).where(Dog.name == "rex").return_(dog).compile("cypher").statement
-    assert statement == "MATCH (d:Dog {name: $p0}) RETURN d"
+    assert statement == "MATCH (d:Dog {name: $__v0}) RETURN d"
 
     animal = Animal.alias("a")
     statement2 = (
         Query.match(animal).where(Animal.name == "x").return_(animal).compile("cypher").statement
     )
-    assert statement2 == "MATCH (a:Animal {name: $p0}) RETURN a"
+    assert statement2 == "MATCH (a:Animal {name: $__v0}) RETURN a"
 
 
 def test_alias_proxy_uses_database_property_name_for_renamed_fields() -> None:
     movie = Movie.alias("m")
     assert movie.year.field_name == "release_year"
     statement = Query.match(movie).where(movie.year > 1990).compile("cypher").statement
-    assert statement == "MATCH (m:Movie) WHERE m.release_year > $p0"
+    assert statement == "MATCH (m:Movie) WHERE m.release_year > $__v0"
     assert movie[Movie.year].field_name == "release_year"
 
 

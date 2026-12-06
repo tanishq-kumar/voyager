@@ -301,12 +301,12 @@ def test_explicit_literal_and_expression_lists_compile() -> None:
         "cypher",
     )
 
-    assert numeric["statement"] == "MATCH (p:Person) RETURN $p0 AS xs"
-    assert numeric["parameters"] == {"p0": [1, 2, 3]}
-    assert strings["statement"] == "MATCH (p:Person) RETURN $p0 AS xs"
-    assert strings["parameters"] == {"p0": ["red", "green"]}
-    assert expressions["statement"] == "MATCH (p:Person) RETURN [$p0, $p1, $p2] AS xs"
-    assert expressions["parameters"] == {"p0": 1, "p1": 2, "p2": 3}
+    assert numeric["statement"] == "MATCH (p:Person) RETURN $__v0 AS xs"
+    assert numeric["parameters"] == {"__v0": [1, 2, 3]}
+    assert strings["statement"] == "MATCH (p:Person) RETURN $__v0 AS xs"
+    assert strings["parameters"] == {"__v0": ["red", "green"]}
+    assert expressions["statement"] == "MATCH (p:Person) RETURN [$__v0, $__v1, $__v2] AS xs"
+    assert expressions["parameters"] == {"__v0": 1, "__v1": 2, "__v2": 3}
 
 
 # --- `where`: one expression or a list of expressions (issue #187 follow-up) ---
@@ -411,9 +411,9 @@ def test_where_list_of_two_predicates_json_array() -> None:
         """
     )
     assert compiled["statement"] == (
-        "MATCH (p:Person) WHERE (p.age > $p0) AND (p.age < $p1) RETURN p.name"
+        "MATCH (p:Person) WHERE (p.age > $__v0) AND (p.age < $__v1) RETURN p.name"
     )
-    assert compiled["parameters"] == {"p0": 21, "p1": 65}
+    assert compiled["parameters"] == {"__v0": 21, "__v1": 65}
 
 
 def test_empty_where_array_is_an_empty_predicate_list() -> None:
@@ -449,7 +449,7 @@ RAW_VALUE_POSITIONS: dict[str, tuple[str, str, str]] = {
         '"matches": [{"paths": [[["node", "p", ["Person"]]]]}], '
         '"projections": [["field", "p", "name", null]]}',
         "cypher",
-        "LOAD CSV WITH HEADERS FROM $p0 AS row",
+        "LOAD CSV WITH HEADERS FROM $__v0 AS row",
     ),
     "unwinds[param,alias]": (
         '{"spec_version": 1, "unwinds": [["$batch", "row"]], '
@@ -513,14 +513,14 @@ RAW_VALUE_POSITIONS: dict[str, tuple[str, str, str]] = {
         '{"spec_version": 1, "mutations": [["merge", [["node", "c", ["Company"]]], '
         '[["c", "name", ["lit", "Acme"]]], [["c", "name", ["lit", "AcmeCorp"]]]]]}',
         "cypher",
-        "ON CREATE SET c.name = $p0 ON MATCH SET c.name = $p1",
+        "ON CREATE SET c.name = $__v0 ON MATCH SET c.name = $__v1",
     ),
     "mutation.set[variable,property]": (
         '{"spec_version": 1, "matches": [{"paths": [[["node", "p", ["Person"]]]]}], '
         '"mutations": [["set", "p", "age", ["lit", 30]]], '
         '"projections": [["field", "p", "name", null]]}',
         "cypher",
-        "SET p.age = $p0",
+        "SET p.age = $__v0",
     ),
     "mutation.delete[detach,targets]": (
         '{"spec_version": 1, "matches": [{"paths": [[["node", "p", ["Person"]]]]}], '
@@ -586,14 +586,14 @@ RAW_VALUE_POSITIONS: dict[str, tuple[str, str, str]] = {
         '"projections": [["expr", ["lit", {"name": "Alice", "age": 30, '
         '"tags": ["a", "b"], "ok": true, "none": null}], "m"]]}',
         "cypher",
-        "RETURN $p0 AS m",
+        "RETURN $__v0 AS m",
     ),
     "expression.case[operand,branches,else]": (
         '{"spec_version": 1, "matches": [{"paths": [[["node", "p", ["Person"]]]]}], '
         '"projections": [["expr", ["case", null, '
         '[[["lit", true], ["lit", "yes"]]], null], "c"]]}',
         "cypher",
-        "CASE WHEN $p0 THEN $p1 END",
+        "CASE WHEN $__v0 THEN $__v1 END",
     ),
     "expression.list_comp[where_filter,map_expr]": (
         '{"spec_version": 1, "matches": [{"paths": [[["node", "p", ["Person"]]]]}], '
@@ -604,10 +604,11 @@ RAW_VALUE_POSITIONS: dict[str, tuple[str, str, str]] = {
     ),
     "expression.pattern_comp[path_spec,where_filter]": (
         '{"spec_version": 1, "matches": [{"paths": [[["node", "p", ["Person"]]]]}], '
-        '"projections": [["expr", ["pattern_comp", [["node", "f", ["Person"]]], null, '
+        '"projections": [["expr", ["pattern_comp", [["node", "p", []], '
+        '["edge", "outgoing", ["KNOWS"], null], ["node", "f", ["Person"]]], null, '
         '["prop", "f", "name"]], "x"]]}',
         "cypher",
-        "[(f:Person) | f.name]",
+        "[(p)-[:KNOWS]->(f:Person) | f.name]",
     ),
     "expression.exists[subquery_spec]": (
         '{"spec_version": 1, "matches": [{"paths": [[["node", "p", ["Person"]]]]}], '
@@ -627,7 +628,7 @@ RAW_VALUE_POSITIONS: dict[str, tuple[str, str, str]] = {
         '{"spec_version": 1, "matches": [{"paths": [[["node", "p", ["Person"]]]]}], '
         '"projections": [["expr", {"spec_version": 1, "expr": ["lit", 7]}, null]]}',
         "cypher",
-        "RETURN $p0",
+        "RETURN $__v0",
     ),
     "linear_clauses[variable,expression]": (
         '{"spec_version": 1, "linear_clauses": ['
@@ -636,7 +637,7 @@ RAW_VALUE_POSITIONS: dict[str, tuple[str, str, str]] = {
         '"matches": [{"paths": [[["node", "p", ["Person"]]]]}], '
         '"projections": [["field", "p", "name", null]]}',
         "cypher",
-        "$p0 AS threshold",
+        "$__v0 AS threshold",
     ),
 }
 
@@ -650,7 +651,9 @@ def test_raw_value_positions_accept_schema_values(
     spec_json: str, dialect: str, fragment: str
 ) -> None:
     """A raw JSON value position accepts exactly the schema value it documents."""
-    compiled = compile_json(spec_json, dialect, optimize=(fragment != "CASE WHEN $p0 THEN $p1 END"))
+    compiled = compile_json(
+        spec_json, dialect, optimize=(fragment != "CASE WHEN $__v0 THEN $__v1 END")
+    )
     assert fragment in compiled["statement"]
 
 
@@ -662,7 +665,7 @@ def test_literal_payload_keeps_nested_raw_json_values() -> None:
         '"projections": [["expr", ["lit", {"name": "Alice", "age": 30, '
         '"tags": ["a", "b"], "ok": true, "none": null}], "m"]]}'
     )
-    assert compiled["parameters"] == {"p0": payload}
+    assert compiled["parameters"] == {"__v0": payload}
 
 
 # --- Error messages: JSON type names and explicit-form hints ------------------

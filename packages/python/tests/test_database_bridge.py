@@ -56,8 +56,8 @@ def test_mock_bridge_query_recording():
     assert res == []
     assert len(bridge.executed_queries) == 1
     stmt, params = bridge.executed_queries[0]
-    assert stmt == "MATCH (_person_0:Person) WHERE _person_0.age > $p0"
-    assert params == {"p0": 21}
+    assert stmt == "MATCH (_person_0:Person) WHERE _person_0.age > $__v0"
+    assert params == {"__v0": 21}
 
 
 def test_mock_bridge_canned_results_and_polars():
@@ -326,22 +326,22 @@ def test_postgres_sync_bridge_simulation():
     bridge = PostgresBridge(mock_conn)
     session = Session(bridge=bridge, dialect="sql_pgq")
 
-    # 1. Test GRAPH_TABLE query with parameters ($p0 -> %s binding, Issue #226)
+    # 1. Test GRAPH_TABLE query with parameters ($__v0 -> %s binding, Issue #226)
     pgq_stmt = (
-        'SELECT * FROM GRAPH_TABLE (g MATCH (p IS "Person") WHERE p.city = $p0 COLUMNS (p.name))'
+        'SELECT * FROM GRAPH_TABLE (g MATCH (p IS "Person") WHERE p.city = $__v0 COLUMNS (p.name))'
     )
-    records = session.execute(pgq_stmt, {"p0": "London"})
+    records = session.execute(pgq_stmt, {"__v0": "London"})
     assert len(records) == 2
     assert records[0]["name"] == "Alice"
     assert len(mock_conn.cursor_inst.executed) == 1
     executed_stmt, executed_params = mock_conn.cursor_inst.executed[0]
-    assert "$p0" not in executed_stmt
+    assert "$__v0" not in executed_stmt
     assert "%s" in executed_stmt
     assert executed_params == ["London"]
 
-    # 2. Test standard SQL query with parameters ($p0 -> %s translation)
-    sql_stmt = "SELECT * FROM person WHERE city = $p0 AND age >= $p1"
-    df = session.execute_to_polars(sql_stmt, {"p0": "London", "p1": 25})
+    # 2. Test standard SQL query with parameters ($__v0 -> %s translation)
+    sql_stmt = "SELECT * FROM person WHERE city = $__v0 AND age >= $__v1"
+    df = session.execute_to_polars(sql_stmt, {"__v0": "London", "__v1": 25})
     assert isinstance(df, pl.DataFrame)
     assert len(df) == 2
     executed_stmt2, executed_params2 = mock_conn.cursor_inst.executed[1]
@@ -474,15 +474,17 @@ def test_postgres_bridge_execute_bulk_with_bulk_ingestion_plan():
 
 
 def test_bridge_parameter_formatting_prefix_collision_safety():
-    """Test parameter prefix collision safety ($p vs $p0) in DuckDbBridge and PostgresBridge (Issue #73)."""
+    """Test parameter prefix collision safety ($p vs $__v0) in DuckDbBridge and PostgresBridge (Issue #73)."""
     from unittest.mock import MagicMock
 
     mock_conn = MagicMock()
     duck_bridge = DuckDbBridge(mock_conn)
     pg_bridge = PostgresBridge(mock_conn)
 
-    stmt = "SELECT * FROM GRAPH_TABLE(g MATCH (p) WHERE p.name = $p AND p.age > $p0 COLUMNS (p.id))"
-    params = {"p": "Alice", "p0": 30}
+    stmt = (
+        "SELECT * FROM GRAPH_TABLE(g MATCH (p) WHERE p.name = $p AND p.age > $__v0 COLUMNS (p.id))"
+    )
+    params = {"p": "Alice", "__v0": 30}
 
     formatted_duck, _ = duck_bridge._format_pgq_statement(stmt, params)
     assert "p.name = 'Alice'" in formatted_duck
@@ -503,8 +505,8 @@ def test_postgres_bridge_multiple_occurrences_parameter_count():
     mock_conn = MagicMock()
     pg_bridge = PostgresBridge(mock_conn)
 
-    stmt = "SELECT * FROM users WHERE age >= $p0 AND max_age <= $p0"
-    params = {"p0": 25}
+    stmt = "SELECT * FROM users WHERE age >= $__v0 AND max_age <= $__v0"
+    params = {"__v0": 25}
 
     formatted_stmt, ordered_params = pg_bridge._format_pgq_statement(stmt, params)
     assert formatted_stmt == "SELECT * FROM users WHERE age >= %s AND max_age <= %s"
@@ -537,21 +539,21 @@ def test_session_runtime_parameters_merging():
     # 1. session.execute(query, parameters={...})
     session.execute(q, parameters={"runtime_limit": 10})
     stmt, params = bridge.executed_queries[-1]
-    assert stmt == "MATCH (_person_0:Person) WHERE _person_0.age > $p0"
-    assert params["p0"] == 21
+    assert stmt == "MATCH (_person_0:Person) WHERE _person_0.age > $__v0"
+    assert params["__v0"] == 21
     assert params["runtime_limit"] == 10
 
     # 2. query.execute(session, parameters={...})
     q.execute(session, parameters={"page_size": 50})
     stmt, params = bridge.executed_queries[-1]
-    assert params["p0"] == 21
+    assert params["__v0"] == 21
     assert params["page_size"] == 50
 
     # 3. session.execute(compiled_query, parameters={...})
     compiled = q.compile(dialect="cypher")
     session.execute(compiled, parameters={"offset": 100})
     stmt, params = bridge.executed_queries[-1]
-    assert params["p0"] == 21
+    assert params["__v0"] == 21
     assert params["offset"] == 100
 
 
@@ -566,14 +568,14 @@ async def test_async_session_runtime_parameters_merging():
 
     await session.execute(q, parameters={"runtime_limit": 5})
     stmt, params = bridge.executed_queries[-1]
-    assert stmt == "MATCH (_person_0:Person) WHERE _person_0.age > $p0"
-    assert params["p0"] == 25
+    assert stmt == "MATCH (_person_0:Person) WHERE _person_0.age > $__v0"
+    assert params["__v0"] == 25
     assert params["runtime_limit"] == 5
 
     compiled = q.compile(dialect="cypher")
     await session.execute(compiled, parameters={"offset": 20})
     stmt, params = bridge.executed_queries[-1]
-    assert params["p0"] == 25
+    assert params["__v0"] == 25
     assert params["offset"] == 20
 
 
@@ -652,13 +654,13 @@ def test_session_parameter_collision_warning():
 
     q = Query.match(Node.alias("Person")).where(Node.alias("Person").age > 25)
     compiled = q.compile(dialect="cypher")
-    assert "p0" in compiled.parameters
+    assert "__v0" in compiled.parameters
 
-    with pytest.warns(UserWarning, match=r"Runtime parameter key collision detected: \['p0'\]"):
-        session.execute(compiled, parameters={"p0": 999})
+    with pytest.warns(UserWarning, match=r"Runtime parameter key collision detected: \['__v0'\]"):
+        session.execute(compiled, parameters={"__v0": 999})
 
     _, params = bridge.executed_queries[-1]
-    assert params["p0"] == 999
+    assert params["__v0"] == 999
 
 
 @pytest.mark.asyncio
@@ -669,13 +671,13 @@ async def test_async_session_parameter_collision_warning():
 
     q = Query.match(Node.alias("Person")).where(Node.alias("Person").age > 30)
     compiled = q.compile(dialect="cypher")
-    assert "p0" in compiled.parameters
+    assert "__v0" in compiled.parameters
 
-    with pytest.warns(UserWarning, match=r"Runtime parameter key collision detected: \['p0'\]"):
-        await session.execute(compiled, parameters={"p0": 42})
+    with pytest.warns(UserWarning, match=r"Runtime parameter key collision detected: \['__v0'\]"):
+        await session.execute(compiled, parameters={"__v0": 42})
 
     _, params = bridge.executed_queries[-1]
-    assert params["p0"] == 42
+    assert params["__v0"] == 42
 
 
 def test_session_ping_bridge_exception_contract():

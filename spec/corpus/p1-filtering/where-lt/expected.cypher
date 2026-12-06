@@ -1,1 +1,1 @@
-MATCH (n:Person) WHERE n.age < $p0 RETURN n.name
+MATCH (n:Person) WHERE n.age < $__v0 RETURN n.name

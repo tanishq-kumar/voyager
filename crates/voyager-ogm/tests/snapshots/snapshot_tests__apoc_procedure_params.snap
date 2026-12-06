@@ -2,7 +2,7 @@
 source: crates/voyager-ogm/tests/snapshot_tests.rs
 expression: compiled.sorted_parameters()
 ---
-p0:
+__v0:
   String: Person
-p1:
+__v1:
   Int64: 3

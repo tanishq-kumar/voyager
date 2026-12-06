@@ -85,9 +85,9 @@ def test_age_modulo_percent_escaped_preserving_placeholder() -> None:
     bridge = PostgresBridge(conn)
     stmt, params = bridge._format_pgq_statement(compiled.statement, compiled.parameters)
 
-    assert "p.age %% $p0" in stmt
+    assert "p.age %% $__v0" in stmt
     assert stmt.endswith('$$, %s) AS ("m" agtype)')
-    assert params == ('{"p0": 10}',)
+    assert params == ('{"__v0": 10}',)
 
 
 def test_age_string_literal_percent_and_percent_s_escaped() -> None:
@@ -96,15 +96,15 @@ def test_age_string_literal_percent_and_percent_s_escaped() -> None:
     bridge = PostgresBridge(conn)
     raw = (
         "SELECT * FROM cypher('g', "
-        "$$ MATCH (p:_Person) WHERE p.fmt = '%s %d 100%' AND p.id = $p0 "
+        "$$ MATCH (p:_Person) WHERE p.fmt = '%s %d 100%' AND p.id = $__v0 "
         'RETURN p.age % 3 $$, %s) AS ("v" agtype)'
     )
-    stmt, params = bridge._format_pgq_statement(raw, {"p0": 42})
+    stmt, params = bridge._format_pgq_statement(raw, {"__v0": 42})
 
     assert "'%%s %%d 100%%'" in stmt
     assert "p.age %% 3" in stmt
     assert stmt.endswith('$$, %s) AS ("v" agtype)')
-    assert params == ('{"p0": 42}',)
+    assert params == ('{"__v0": 42}',)
 
 
 def test_async_postgres_bridge_uses_same_age_percent_escaping() -> None:
@@ -117,18 +117,18 @@ def test_async_postgres_bridge_uses_same_age_percent_escaping() -> None:
     stmt, params = async_bridge.sync_bridge._format_pgq_statement(
         compiled.statement, compiled.parameters
     )
-    assert "p.age %% $p0" in stmt
+    assert "p.age %% $__v0" in stmt
     assert stmt.endswith('$$, %s) AS ("m" agtype)')
-    assert params == ('{"p0": 7}',)
+    assert params == ('{"__v0": 7}',)
 
 
 def test_plain_sql_percent_escaping_still_works() -> None:
-    """Non-AGE PostgreSQL queries still escape % and rewrite $p0 -> %s."""
+    """Non-AGE PostgreSQL queries still escape % and rewrite $__v0 -> %s."""
     conn = _MockPgConnection(fetchone_return=None)
     bridge = PostgresBridge(conn)
     stmt, params = bridge._format_pgq_statement(
-        "SELECT id FROM t WHERE (age % 2) = $p0",
-        {"p0": 1},
+        "SELECT id FROM t WHERE (age % 2) = $__v0",
+        {"__v0": 1},
     )
     assert stmt == "SELECT id FROM t WHERE (age %% 2) = %s"
     assert params == [1]

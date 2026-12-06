@@ -309,9 +309,9 @@ def test_cloning_and_copy_isolation():
     # Verify original was NOT mutated
     orig_compiled = original.compile("cypher")
     clone_compiled = clone1.compile("cypher")
-    assert orig_compiled.parameters == {"p0": 21}
+    assert orig_compiled.parameters == {"__v0": 21}
     assert "LIMIT" not in orig_compiled.statement
-    assert clone_compiled.parameters == {"p0": "Berlin", "p1": 21}
+    assert clone_compiled.parameters == {"__v0": "Berlin", "__v1": 21}
     assert "LIMIT 5" in clone_compiled.statement
 
     # 2. copy.copy()

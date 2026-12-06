@@ -26,7 +26,7 @@ fn power_emits_infix_exponentiation_for_cypher() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person) RETURN (p.age ^ $p0) AS v"
+        "MATCH (p:Person) RETURN (p.age ^ $__v0) AS v"
     );
 }
 
@@ -35,7 +35,7 @@ fn power_emits_infix_exponentiation_for_age() {
     let (arena, root) = power_builder();
     let mut emitter = AgeEmitter::new("age_graph");
     let compiled = emitter.visit_query(&arena, root).unwrap();
-    assert!(compiled.statement.contains("(p.age ^ $p0) AS v"));
+    assert!(compiled.statement.contains("(p.age ^ $__v0) AS v"));
     assert!(!compiled.statement.contains("power("));
 }
 
@@ -48,7 +48,7 @@ fn power_stays_a_function_call_for_iso_gql() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person) RETURN power(p.age, $p0) AS v"
+        "MATCH (p:Person) RETURN power(p.age, $__v0) AS v"
     );
 }
 
@@ -69,7 +69,7 @@ fn iso_gql_merge_emits_each_set_assignment_once() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "UPSERT (p:Person) SET p.name = $p0, p.age = $p1"
+        "UPSERT (p:Person) SET p.name = $__v0, p.age = $__v1"
     );
     assert_eq!(compiled.parameters.len(), 2);
 }

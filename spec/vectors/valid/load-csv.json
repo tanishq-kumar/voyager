@@ -33,15 +33,15 @@
   },
   "expected": {
     "cypher": {
-      "statement": "LOAD CSV WITH HEADERS FROM $p0 AS row MATCH (row:Person) RETURN row.name",
+      "statement": "LOAD CSV WITH HEADERS FROM $__v0 AS row MATCH (row:Person) RETURN row.name",
       "parameters": {
-        "p0": "https://example.com/nodes.csv"
+        "__v0": "https://example.com/nodes.csv"
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ LOAD CSV WITH HEADERS FROM $p0 AS row MATCH (row:Person) RETURN row.name $$, %s) AS (\"name\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ LOAD CSV WITH HEADERS FROM $__v0 AS row MATCH (row:Person) RETURN row.name $$, %s) AS (\"name\" agtype)",
       "parameters": {
-        "p0": "https://example.com/nodes.csv"
+        "__v0": "https://example.com/nodes.csv"
       }
     },
     "iso_gql": {

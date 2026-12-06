@@ -86,7 +86,7 @@ class CompiledQuery:
 
     Attributes:
         statement: The parameterized query string formatted for the target dialect.
-        parameters: Deterministic dictionary mapping parameter names (e.g. 'p0') to values.
+        parameters: Deterministic dictionary mapping parameter names (e.g. '__v0') to values.
         execution_mode: Query execution mode ('normal', 'explain', 'profile', 'explain_and_profile').
         columns: List of projected column metadata items.
         contains_mutation: Whether the compiled AST has a mutating clause, or ``None``
@@ -773,7 +773,7 @@ class Query:
             ...     .create_relationship(a, Knows(since=2024), b)
             ... )
             >>> query.compile("cypher").statement
-            'MATCH (a:Person) WHERE a.id = $p0 MATCH (b:Person) WHERE b.id = $p1 CREATE (a)-[:KNOWS {since: $p2}]->(b)'
+            'MATCH (a:Person) WHERE a.id = $__v0 MATCH (b:Person) WHERE b.id = $__v1 CREATE (a)-[:KNOWS {since: $__v2}]->(b)'
         """
         if isinstance(self, type):
             q = self()
@@ -2075,7 +2075,7 @@ class Query:
         """Enables rule-based AST query optimization.
 
         Hoists single-node equality filters into inline pattern property maps
-        (`(p:Person {city: $p0})`), simplifies boolean expressions, and prunes
+        (`(p:Person {city: $__v0})`), simplifies boolean expressions, and prunes
         unreferenced intermediate variables.
 
         Args:

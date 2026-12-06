@@ -893,7 +893,7 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         why: "Both the compiled query and the `parameters={...}` argument to `execute()` defined the same parameter key.",
         fix: "Use distinct parameter names for runtime parameters so they do not shadow compiler-generated parameter bindings.",
         engines: &["all"],
-        example: "# Avoid reusing compiled parameter keys such as `p0` in runtime `parameters`.\nsession.execute(query, parameters={\"user_name\": \"Ada\"})\n",
+        example: "# Avoid reusing compiled parameter keys such as `__v0` in runtime `parameters` (names starting with `__v` are reserved for compiled literals).\nsession.execute(query, parameters={\"user_name\": \"Ada\"})\n",
         rust: true,
     },
     DiagnosticEntry {

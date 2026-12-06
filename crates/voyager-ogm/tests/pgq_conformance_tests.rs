@@ -31,13 +31,13 @@ fn test_pgq_single_node_and_where_conformance() {
         res.statement
             .contains("SELECT * FROM GRAPH_TABLE (social_graph MATCH (p IS \"Person\")")
     );
-    assert!(res.statement.contains("WHERE p.age > $p0"));
+    assert!(res.statement.contains("WHERE p.age > $__v0"));
     assert!(
         res.statement
             .contains("COLUMNS (p.name AS \"name\", p.age AS \"age\")")
     );
     assert!(res.statement.contains("ORDER BY \"age\" ASC NULLS LAST"));
-    assert_eq!(res.parameters.get("p0"), Some(&LiteralValue::Int64(30)));
+    assert_eq!(res.parameters.get("__v0"), Some(&LiteralValue::Int64(30)));
 }
 
 #[test]
@@ -64,15 +64,15 @@ fn test_pgq_named_parameter_in_node_property_predicate() {
 #[test]
 fn test_pgq_all_operator_translations() {
     let ops = [
-        (BinaryOp::Eq, "p.age = $p0", LiteralValue::Int64(30)),
-        (BinaryOp::Neq, "p.age <> $p0", LiteralValue::Int64(30)),
-        (BinaryOp::Gt, "p.age > $p0", LiteralValue::Int64(21)),
-        (BinaryOp::Gte, "p.age >= $p0", LiteralValue::Int64(21)),
-        (BinaryOp::Lt, "p.age < $p0", LiteralValue::Int64(65)),
-        (BinaryOp::Lte, "p.age <= $p0", LiteralValue::Int64(65)),
+        (BinaryOp::Eq, "p.age = $__v0", LiteralValue::Int64(30)),
+        (BinaryOp::Neq, "p.age <> $__v0", LiteralValue::Int64(30)),
+        (BinaryOp::Gt, "p.age > $__v0", LiteralValue::Int64(21)),
+        (BinaryOp::Gte, "p.age >= $__v0", LiteralValue::Int64(21)),
+        (BinaryOp::Lt, "p.age < $__v0", LiteralValue::Int64(65)),
+        (BinaryOp::Lte, "p.age <= $__v0", LiteralValue::Int64(65)),
         (
             BinaryOp::In,
-            "p.age = ANY($p0)",
+            "p.age = ANY($__v0)",
             LiteralValue::List(vec![
                 LiteralValue::String("London".into()),
                 LiteralValue::String("Paris".into()),
@@ -80,7 +80,7 @@ fn test_pgq_all_operator_translations() {
         ),
         (
             BinaryOp::NotIn,
-            "p.age <> ALL($p0)",
+            "p.age <> ALL($__v0)",
             LiteralValue::List(vec![LiteralValue::String("Rome".into())]),
         ),
     ];
@@ -101,7 +101,7 @@ fn test_pgq_all_operator_translations() {
             "Failed for op {op:?}: {}",
             res.statement
         );
-        assert_eq!(res.parameters.get("p0"), Some(&lit));
+        assert_eq!(res.parameters.get("__v0"), Some(&lit));
     }
 }
 
@@ -115,7 +115,7 @@ fn test_pgq_string_like_translations() {
     let (a1, r1) = b1.build();
     let mut pgq = SqlPgqEmitter::new("g");
     let res1 = pgq.visit_query(&a1, r1).unwrap();
-    assert!(res1.statement.contains("strpos(p.city, $p0) > 0"));
+    assert!(res1.statement.contains("strpos(p.city, $__v0) > 0"));
 
     // STARTS WITH
     let mut b2 = QueryBuilder::new();
@@ -124,7 +124,7 @@ fn test_pgq_string_like_translations() {
         .field("p", "name", None::<String>);
     let (a2, r2) = b2.build();
     let res2 = pgq.visit_query(&a2, r2).unwrap();
-    assert!(res2.statement.contains("starts_with(p.name, $p0)"));
+    assert!(res2.statement.contains("starts_with(p.name, $__v0)"));
 
     // ENDS WITH
     let mut b3 = QueryBuilder::new();
@@ -133,7 +133,10 @@ fn test_pgq_string_like_translations() {
         .field("p", "name", None::<String>);
     let (a3, r3) = b3.build();
     let res3 = pgq.visit_query(&a3, r3).unwrap();
-    assert!(res3.statement.contains("right(p.name, length($p0)) = $p0"));
+    assert!(
+        res3.statement
+            .contains("right(p.name, length($__v0)) = $__v0")
+    );
 }
 
 #[test]
@@ -258,7 +261,10 @@ fn test_pgq_all_aggregations_and_pagination() {
         res.statement
             .contains("SELECT \"city\", COUNT(\"name\") AS \"total_count\"")
     );
-    assert!(res.statement.contains("AVG(\"age\") AS \"avg_age\""));
+    assert!(
+        res.statement
+            .contains("CAST(AVG(\"age\") AS DOUBLE PRECISION) AS \"avg_age\"")
+    );
     assert!(
         res.statement
             .contains("COALESCE(SUM(\"age\"), 0) AS \"total_age\"")
@@ -543,6 +549,6 @@ fn test_duckpgq_flavor_empty_input_aggregates() {
 
     assert_eq!(
         res.statement,
-        "SELECT COALESCE(SUM(\"age\"), 0) AS \"total_age\", COALESCE(ARRAY_AGG(\"city\") FILTER (WHERE \"city\" IS NOT NULL), []) AS \"cities\" FROM GRAPH_TABLE (social_graph MATCH (p IS \"Person\") WHERE $p0 COLUMNS (p.age AS \"age\", p.city AS \"city\"))"
+        "SELECT COALESCE(SUM(\"age\"), 0) AS \"total_age\", COALESCE(ARRAY_AGG(\"city\") FILTER (WHERE \"city\" IS NOT NULL), []) AS \"cities\" FROM GRAPH_TABLE (social_graph MATCH (p IS \"Person\") WHERE $__v0 COLUMNS (p.age AS \"age\", p.city AS \"city\"))"
     );
 }

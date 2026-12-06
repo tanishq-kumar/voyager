@@ -29,17 +29,17 @@ fn test_optimizer_multi_hop_pushdown() {
     let res = cypher.visit_query(&arena, root).unwrap();
 
     assert!(
-        res.statement.contains("(p:Person {name: $p0})"),
+        res.statement.contains("(p:Person {name: $__v0})"),
         "Expected inlined person name, got: {}",
         res.statement
     );
     assert!(
-        res.statement.contains("(m:Movie {title: $p1})"),
+        res.statement.contains("(m:Movie {title: $__v1})"),
         "Expected inlined movie title, got: {}",
         res.statement
     );
     assert!(
-        res.statement.contains("WHERE m.released > $p2"),
+        res.statement.contains("WHERE m.released > $__v2"),
         "Expected remaining inequality in WHERE clause, got: {}",
         res.statement
     );
@@ -48,12 +48,12 @@ fn test_optimizer_multi_hop_pushdown() {
     let mut gql = IsoGqlEmitter::new();
     let res_gql = gql.visit_query(&arena, root).unwrap();
     assert!(
-        res_gql.statement.contains("(p:Person {name: $p0})"),
+        res_gql.statement.contains("(p:Person {name: $__v0})"),
         "Expected ISO GQL inlined person name, got: {}",
         res_gql.statement
     );
     assert!(
-        res_gql.statement.contains("(m:Movie {title: $p1})"),
+        res_gql.statement.contains("(m:Movie {title: $__v1})"),
         "Expected ISO GQL inlined movie title, got: {}",
         res_gql.statement
     );
@@ -181,7 +181,7 @@ fn test_optimizer_rich_expressions_and_functions_safety() {
 
     // 1. Company name should be hoisted into pattern property map
     assert!(
-        res.statement.contains("(c:Company {name: $p0})"),
+        res.statement.contains("(c:Company {name: $__v0})"),
         "Expected c.name hoisted, got: {}",
         res.statement
     );
@@ -193,15 +193,15 @@ fn test_optimizer_rich_expressions_and_functions_safety() {
         res.statement
     );
     assert!(
-        res.statement.contains("toUpper(p.name) = $p1"),
+        res.statement.contains("toUpper(p.name) = $__v1"),
         "Expected function predicate in WHERE clause, got: {}",
         res.statement
     );
 
     // 3. Arithmetic condition MUST NOT be hoisted into property map
     assert!(
-        res.statement.contains("(p.age + $p2) >= $p3")
-            || res.statement.contains("p.age + $p2 >= $p3"),
+        res.statement.contains("(p.age + $__v2) >= $__v3")
+            || res.statement.contains("p.age + $__v2 >= $__v3"),
         "Expected arithmetic predicate in WHERE clause, got: {}",
         res.statement
     );
@@ -235,7 +235,7 @@ fn test_optimizer_anti_optimizations_and_edge_cases() {
 
     // p1.country is a constant and should be hoisted
     assert!(
-        res.statement.contains("(p1:Person {country: $p0})"),
+        res.statement.contains("(p1:Person {country: $__v0})"),
         "Expected p1.country hoisted, got: {}",
         res.statement
     );
@@ -279,7 +279,7 @@ fn test_optimizer_functions_over_parameters_hoisting() {
     // The function over a literal/parameter is hoisted into the pattern property map!
     assert!(
         res.statement
-            .contains("(p:User {upper_name: toUpper($p0)})"),
+            .contains("(p:User {upper_name: toUpper($__v0)})"),
         "Expected function over parameter hoisted into pattern map, got: {}",
         res.statement
     );
@@ -313,14 +313,14 @@ fn test_optimizer_constant_folding_integer_arithmetic() {
     let mut cypher = CypherEmitter::new();
     let res = cypher.visit_query(&arena, root).unwrap();
 
-    // Constant folding evaluates 10 + 20 -> 30, allowing predicate pushdown to hoist {age: $p0} where $p0 = 30!
+    // Constant folding evaluates 10 + 20 -> 30, allowing predicate pushdown to hoist {age: $__v0} where $__v0 = 30!
     assert!(
-        res.statement.contains("(p:Person {age: $p0})"),
-        "Expected hoisted {{age: $p0}}, got: {}",
+        res.statement.contains("(p:Person {age: $__v0})"),
+        "Expected hoisted {{age: $__v0}}, got: {}",
         res.statement
     );
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&LiteralValue::Int64(30)),
         "Expected folded parameter 30"
     );
@@ -396,12 +396,12 @@ fn test_optimizer_constant_folding_floats_and_type_promotion() {
     let res = cypher.visit_query(&arena, root).unwrap();
 
     assert!(
-        res.statement.contains("(p:Person {rate: $p0})"),
-        "Expected hoisted {{rate: $p0}}, got: {}",
+        res.statement.contains("(p:Person {rate: $__v0})"),
+        "Expected hoisted {{rate: $__v0}}, got: {}",
         res.statement
     );
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&LiteralValue::Float64(12.5)),
         "Expected promoted float parameter 12.5"
     );
@@ -436,8 +436,8 @@ fn test_optimizer_constant_folding_relational_and_boolean_laws() {
 
     // Constant 10 > 5 folded to true, then (expr AND true) simplified to expr
     assert!(
-        res.statement.contains("WHERE p.age > $p0"),
-        "Expected simplified WHERE p.age > $p0, got: {}",
+        res.statement.contains("WHERE p.age > $__v0"),
+        "Expected simplified WHERE p.age > $__v0, got: {}",
         res.statement
     );
     assert!(
@@ -470,12 +470,12 @@ fn test_optimizer_constant_folding_unary_and_double_negation() {
     let res = cypher.visit_query(&arena, root).unwrap();
 
     assert!(
-        res.statement.contains("(p:Person {balance: $p0})"),
+        res.statement.contains("(p:Person {balance: $__v0})"),
         "Expected hoisted balance, got: {}",
         res.statement
     );
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&LiteralValue::Int64(50)),
         "Expected folded unary negation to produce 50"
     );
@@ -509,12 +509,12 @@ fn test_optimizer_constant_folding_partial_reassociation() {
 
     // Partial reassociation evaluates 10 + 20 -> 30, resulting in (p.age + 30) > 50
     assert!(
-        res.statement.contains("(p.age + $p0) > $p1"),
-        "Expected reassociated expression (p.age + $p0) > $p1, got: {}",
+        res.statement.contains("(p.age + $__v0) > $__v1"),
+        "Expected reassociated expression (p.age + $__v0) > $__v1, got: {}",
         res.statement
     );
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&voyager_ogm::ast::LiteralValue::Int64(30)),
         "Expected folded reassociated constant 30"
     );
@@ -545,22 +545,28 @@ fn test_optimizer_constant_folding_multi_dialect_parity() {
     let mut cypher = CypherEmitter::new();
     let res_cypher = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
-        res_cypher.parameters.get("p0"),
+        res_cypher.parameters.get("__v0"),
         Some(&LiteralValue::Int64(21))
     );
-    assert!(res_cypher.statement.contains("WHERE p.age > $p0"));
+    assert!(res_cypher.statement.contains("WHERE p.age > $__v0"));
 
     // 2. ISO GQL
     let mut gql = IsoGqlEmitter::new();
     let res_gql = gql.visit_query(&arena, root).unwrap();
-    assert_eq!(res_gql.parameters.get("p0"), Some(&LiteralValue::Int64(21)));
-    assert!(res_gql.statement.contains("WHERE p.age > $p0"));
+    assert_eq!(
+        res_gql.parameters.get("__v0"),
+        Some(&LiteralValue::Int64(21))
+    );
+    assert!(res_gql.statement.contains("WHERE p.age > $__v0"));
 
     // 3. SQL:2023 PGQ
     let mut pgq = SqlPgqEmitter::new("social_network");
     let res_pgq = pgq.visit_query(&arena, root).unwrap();
-    assert_eq!(res_pgq.parameters.get("p0"), Some(&LiteralValue::Int64(21)));
-    assert!(res_pgq.statement.contains("WHERE p.age > $p0"));
+    assert_eq!(
+        res_pgq.parameters.get("__v0"),
+        Some(&LiteralValue::Int64(21))
+    );
+    assert!(res_pgq.statement.contains("WHERE p.age > $__v0"));
 }
 
 #[test]
@@ -594,7 +600,7 @@ fn test_optimizer_constant_folding_null_safety_multiplication_by_zero() {
         res.statement
     );
     assert!(
-        res.statement.contains("p.val * $p0") || res.statement.contains("(p.val * $p0)"),
+        res.statement.contains("p.val * $__v0") || res.statement.contains("(p.val * $__v0)"),
         "Multiplication by zero with dynamic operand must remain intact: {}",
         res.statement
     );
@@ -621,13 +627,13 @@ fn test_optimizer_sql_pgq_hoisted_predicate_preserved() {
     let mut pgq = SqlPgqEmitter::new("social_network");
     let res_pgq = pgq.visit_query(&arena, root).unwrap();
     assert_eq!(
-        res_pgq.parameters.get("p0"),
+        res_pgq.parameters.get("__v0"),
         Some(&LiteralValue::String("Alice".to_string()))
     );
     assert!(
         res_pgq
             .statement
-            .contains("(p IS \"Person\" WHERE p.name = $p0)"),
+            .contains("(p IS \"Person\" WHERE p.name = $__v0)"),
         "Hoisted predicate must be preserved in SqlPgqEmitter: {}",
         res_pgq.statement
     );
@@ -665,13 +671,13 @@ fn test_optimizer_linear_clauses_constant_folding_and_variable_tracking() {
     let mut gql = IsoGqlEmitter::new();
     let res = gql.visit_query(&arena, root).unwrap();
 
-    // Constant folding verified: $p0 is 30, $p1 is 20
+    // Constant folding verified: $__v0 is 30, $__v1 is 20
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&voyager_ogm::ast::LiteralValue::Int64(30))
     );
     assert_eq!(
-        res.parameters.get("p1"),
+        res.parameters.get("__v1"),
         Some(&voyager_ogm::ast::LiteralValue::Int64(20))
     );
 
@@ -682,12 +688,12 @@ fn test_optimizer_linear_clauses_constant_folding_and_variable_tracking() {
         res.statement
     );
     assert!(
-        res.statement.contains("LET total = $p0"),
+        res.statement.contains("LET total = $__v0"),
         "Expected folded LET expression, got: {}",
         res.statement
     );
     assert!(
-        res.statement.contains("FILTER _n0.age > $p1"),
+        res.statement.contains("FILTER _n0.age > $__v1"),
         "Expected folded FILTER predicate, got: {}",
         res.statement
     );

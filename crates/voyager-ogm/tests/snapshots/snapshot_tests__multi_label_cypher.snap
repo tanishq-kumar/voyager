@@ -2,4 +2,4 @@
 source: crates/voyager-ogm/tests/snapshot_tests.rs
 expression: cypher_res.statement
 ---
-MATCH (p:Person:Developer)-[r:PRODUCED]->(s:Software:OpenSource) WHERE s.license = $p0 RETURN p.name AS author, s.name AS project
+MATCH (p:Person:Developer)-[r:PRODUCED]->(s:Software:OpenSource) WHERE s.license = $__v0 RETURN p.name AS author, s.name AS project

@@ -564,7 +564,7 @@ def test_tuple_spelling_behaviour_preserved() -> None:
         },
         "cypher",
     )
-    assert "WHERE p.age > $p0" in bare["statement"]
+    assert "WHERE p.age > $__v0" in bare["statement"]
 
 
 def test_bare_expression_arrays_are_rejected_and_explicit_lists_work() -> None:
@@ -619,12 +619,12 @@ def test_bare_expression_arrays_are_rejected_and_explicit_lists_work() -> None:
         },
         "cypher",
     )
-    assert numeric["statement"] == "MATCH (p:Person) WHERE p.age > $p0 RETURN $p1 AS xs"
-    assert numeric["parameters"] == {"p0": 21, "p1": [1, 2, 3]}
-    assert strings["statement"] == "MATCH (p:Person) WHERE p.age > $p0 RETURN $p1 AS xs"
-    assert strings["parameters"] == {"p0": 21, "p1": ["red", "green"]}
+    assert numeric["statement"] == "MATCH (p:Person) WHERE p.age > $__v0 RETURN $__v1 AS xs"
+    assert numeric["parameters"] == {"__v0": 21, "__v1": [1, 2, 3]}
+    assert strings["statement"] == "MATCH (p:Person) WHERE p.age > $__v0 RETURN $__v1 AS xs"
+    assert strings["parameters"] == {"__v0": 21, "__v1": ["red", "green"]}
     assert (
         expressions["statement"]
-        == "MATCH (p:Person) WHERE p.age > $p0 RETURN [$p1, $p2, $p3] AS xs"
+        == "MATCH (p:Person) WHERE p.age > $__v0 RETURN [$__v1, $__v2, $__v3] AS xs"
     )
-    assert expressions["parameters"] == {"p0": 21, "p1": 1, "p2": 2, "p3": 3}
+    assert expressions["parameters"] == {"__v0": 21, "__v1": 1, "__v2": 2, "__v3": 3}

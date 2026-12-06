@@ -256,3 +256,125 @@ fn accepts_unicode_and_internal_style_identifiers() {
         .visit_query(&arena, root)
         .expect("unicode identifiers should remain valid");
 }
+
+fn reject_parameter_named(name: &str) {
+    let mut builder = QueryBuilder::new();
+    builder.r#match().node(Some("p"), vec!["Person"]);
+    let parameter = builder.param(name);
+    builder.where_expr(parameter);
+    assert_all_dialects_reject(builder, "parameter name");
+}
+
+#[test]
+fn rejects_parameter_names_in_the_generated_namespace() {
+    for name in ["__v0", "__V0", "__v", "__v_x", "__vLimit"] {
+        reject_parameter_named(name);
+    }
+}
+
+#[test]
+fn rejects_non_ascii_parameter_names() {
+    for name in ["h\u{e9}", "\u{65e5}\u{672c}", "1abc"] {
+        reject_parameter_named(name);
+    }
+}
+
+#[test]
+fn accepts_parameter_names_next_to_the_generated_namespace() {
+    for name in ["_v0", "v0", "__w0", "p0", "_", "a_1"] {
+        let mut builder = QueryBuilder::new();
+        builder.r#match().node(Some("p"), vec!["Person"]);
+        let parameter = builder.param(name);
+        builder.where_expr(parameter);
+        builder.r#return().field("p", "name", None::<&str>);
+        let (arena, root) = builder.build();
+        CypherEmitter::new()
+            .visit_query(&arena, root)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+}
+
+#[test]
+fn rejects_reserved_parameter_names_in_return_pagination() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .r#match()
+        .node(Some("p"), vec!["Person"])
+        .r#return()
+        .field("p", "name", None::<&str>)
+        .limit_param("__v0");
+    assert_all_dialects_reject(builder, "parameter name");
+
+    let mut builder = QueryBuilder::new();
+    builder
+        .r#match()
+        .node(Some("p"), vec!["Person"])
+        .r#return()
+        .field("p", "name", None::<&str>)
+        .skip_param("h\u{e9}");
+    assert_all_dialects_reject(builder, "parameter name");
+}
+
+#[test]
+fn rejects_reserved_parameter_names_in_with_pagination() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .r#match()
+        .node(Some("p"), vec!["Person"])
+        .r#with()
+        .field("p", "name", Some("n"))
+        .skip_param("__V1")
+        .r#return()
+        .field("n", "", None::<&str>);
+    let (arena, root) = builder
+        .try_build()
+        .expect("builder should build before emission");
+    // SQL/PGQ rejects WITH clauses outright, so only the Cypher-family emitters
+    // reach the WITH pagination check.
+    assert_invalid(
+        "cypher",
+        "parameter name",
+        CypherEmitter::new().visit_query(&arena, root),
+    );
+    assert_invalid(
+        "iso_gql",
+        "parameter name",
+        IsoGqlEmitter::new().visit_query(&arena, root),
+    );
+    assert_invalid(
+        "age",
+        "parameter name",
+        AgeEmitter::new("graph_name").visit_query(&arena, root),
+    );
+}
+
+#[test]
+fn user_parameter_p0_and_literals_never_share_a_name() {
+    let mut builder = QueryBuilder::new();
+    builder.r#match().node(Some("p"), vec!["Person"]);
+    let name = builder.prop("p", "name");
+    let user = builder.param("p0");
+    let left = builder.binary_expr(name, voyager_ogm::ast::BinaryOp::Eq, user);
+    let age = builder.prop("p", "age");
+    let literal = builder.literal(30i64);
+    let right = builder.binary_expr(age, voyager_ogm::ast::BinaryOp::Gt, literal);
+    let predicate = builder.binary_expr(left, voyager_ogm::ast::BinaryOp::And, right);
+    builder.where_expr(predicate);
+    builder.r#return().field("p", "name", None::<&str>);
+    let (arena, root) = builder.build();
+
+    let cypher = CypherEmitter::new().visit_query(&arena, root).unwrap();
+    assert_eq!(
+        cypher.statement,
+        "MATCH (p:Person) WHERE (p.name = $p0) AND (p.age > $__v0) RETURN p.name"
+    );
+    assert_eq!(cypher.parameters.len(), 1);
+    assert!(cypher.parameters.contains_key("__v0"));
+    assert!(!cypher.parameters.contains_key("p0"));
+
+    let pgq = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
+    assert!(pgq.statement.contains("$p0"), "{}", pgq.statement);
+    assert!(pgq.statement.contains("$__v0"), "{}", pgq.statement);
+    assert_eq!(pgq.parameters.len(), 1);
+    assert!(pgq.parameters.contains_key("__v0"));
+}

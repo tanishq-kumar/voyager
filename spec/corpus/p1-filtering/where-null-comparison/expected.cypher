@@ -1,1 +1,1 @@
-MATCH (n:Person {nickname: $p0}) RETURN n.name
+MATCH (n:Person {nickname: $__v0}) RETURN n.name

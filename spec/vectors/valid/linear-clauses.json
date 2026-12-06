@@ -53,24 +53,24 @@
   },
   "expected": {
     "cypher": {
-      "statement": "MATCH (p:Person) WITH *, $p0 AS threshold WHERE threshold > $p1 RETURN p.name",
+      "statement": "MATCH (p:Person) WITH *, $__v0 AS threshold WHERE threshold > $__v1 RETURN p.name",
       "parameters": {
-        "p1": 0,
-        "p0": 30
+        "__v1": 0,
+        "__v0": 30
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WITH *, $p0 AS threshold WHERE threshold > $p1 RETURN p.name $$, %s) AS (\"name\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WITH *, $__v0 AS threshold WHERE threshold > $__v1 RETURN p.name $$, %s) AS (\"name\" agtype)",
       "parameters": {
-        "p1": 0,
-        "p0": 30
+        "__v1": 0,
+        "__v0": 30
       }
     },
     "iso_gql": {
-      "statement": "MATCH (p:Person) LET threshold = $p0 FILTER threshold > $p1 RETURN p.name",
+      "statement": "MATCH (p:Person) LET threshold = $__v0 FILTER threshold > $__v1 RETURN p.name",
       "parameters": {
-        "p0": 30,
-        "p1": 0
+        "__v0": 30,
+        "__v1": 0
       }
     },
     "sql_pgq": {

@@ -73,25 +73,25 @@ def _reset():
 @pytest.mark.parametrize(
     ("expr_builder", "expected_fragment", "expected_params"),
     [
-        (lambda p: p.age == 30, "p.age = $p0", {"p0": 30}),
-        (lambda p: p.age != 30, "p.age <> $p0", {"p0": 30}),
-        (lambda p: p.age > 21, "p.age > $p0", {"p0": 21}),
-        (lambda p: p.age >= 21, "p.age >= $p0", {"p0": 21}),
-        (lambda p: p.age < 65, "p.age < $p0", {"p0": 65}),
-        (lambda p: p.age <= 65, "p.age <= $p0", {"p0": 65}),
+        (lambda p: p.age == 30, "p.age = $__v0", {"__v0": 30}),
+        (lambda p: p.age != 30, "p.age <> $__v0", {"__v0": 30}),
+        (lambda p: p.age > 21, "p.age > $__v0", {"__v0": 21}),
+        (lambda p: p.age >= 21, "p.age >= $__v0", {"__v0": 21}),
+        (lambda p: p.age < 65, "p.age < $__v0", {"__v0": 65}),
+        (lambda p: p.age <= 65, "p.age <= $__v0", {"__v0": 65}),
         (
             lambda p: p.city.in_(["London", "Paris"]),
-            "p.city = ANY($p0)",
-            {"p0": ["London", "Paris"]},
+            "p.city = ANY($__v0)",
+            {"__v0": ["London", "Paris"]},
         ),
         (
             lambda p: p.city.not_in(["Rome", "Tokyo"]),
-            "p.city <> ALL($p0)",
-            {"p0": ["Rome", "Tokyo"]},
+            "p.city <> ALL($__v0)",
+            {"__v0": ["Rome", "Tokyo"]},
         ),
-        (lambda p: p.city.contains("don"), "strpos(p.city, $p0) > 0", {"p0": "don"}),
-        (lambda p: p.name.startswith("Al"), "starts_with(p.name, $p0)", {"p0": "Al"}),
-        (lambda p: p.name.endswith("ce"), "right(p.name, length($p0)) = $p0", {"p0": "ce"}),
+        (lambda p: p.city.contains("don"), "strpos(p.city, $__v0) > 0", {"__v0": "don"}),
+        (lambda p: p.name.startswith("Al"), "starts_with(p.name, $__v0)", {"__v0": "Al"}),
+        (lambda p: p.name.endswith("ce"), "right(p.name, length($__v0)) = $__v0", {"__v0": "ce"}),
     ],
     ids=[
         "pgq_eq",
@@ -142,7 +142,7 @@ def test_pgq_multi_hop_chain_traversal():
 
     assert "SELECT * FROM GRAPH_TABLE (corp_graph MATCH" in compiled.statement
     assert (
-        '(a IS "Person" WHERE a.name = $p0) -[r1 IS "KNOWS"]-> (b IS "Person") -[r2 IS "WORKS_AT"]-> (c IS "Company")'
+        '(a IS "Person" WHERE a.name = $__v0) -[r1 IS "KNOWS"]-> (b IS "Person") -[r2 IS "WORKS_AT"]-> (c IS "Company")'
         in compiled.statement
     )
     assert (
@@ -180,10 +180,10 @@ def test_pgq_scalar_function_mappings():
     compiled = q.compile("sql_pgq", graph_name="g")
     assert 'LOWER(p.name) AS "lower_name"' in compiled.statement
     assert 'UPPER(p.city) AS "upper_city"' in compiled.statement
-    assert 'STRING_TO_ARRAY(p.city, $p0) AS "split_city"' in compiled.statement
+    assert 'STRING_TO_ARRAY(p.city, $__v0) AS "split_city"' in compiled.statement
 
     compiled_duck = q.compile("duckpgq", graph_name="g")
-    assert 'STRING_SPLIT(p.city, $p0) AS "split_city"' in compiled_duck.statement
+    assert 'STRING_SPLIT(p.city, $__v0) AS "split_city"' in compiled_duck.statement
 
 
 def test_pgq_undirected_and_incoming_traversal():
@@ -226,7 +226,7 @@ def test_pgq_aggregations_and_projections():
     compiled = q.compile("sql_pgq", graph_name="g")
 
     assert 'SELECT "city", COUNT("name") AS "total_count"' in compiled.statement
-    assert 'AVG("age") AS "avg_age"' in compiled.statement
+    assert 'CAST(AVG("age") AS DOUBLE PRECISION) AS "avg_age"' in compiled.statement
     assert 'COALESCE(SUM("age"), 0) AS "total_age"' in compiled.statement
     assert 'MIN("age") AS "min_age"' in compiled.statement
     assert 'MAX("age") AS "max_age"' in compiled.statement

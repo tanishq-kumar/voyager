@@ -1,1 +1,1 @@
-MATCH (n:Person) WHERE NOT (n.city = $p0) RETURN n.name
+MATCH (n:Person) WHERE NOT (n.city = $__v0) RETURN n.name
