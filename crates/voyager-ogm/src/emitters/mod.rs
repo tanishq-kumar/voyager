@@ -56,9 +56,123 @@ pub fn unsupported_query_dialect_message(dialect: &str) -> String {
     )
 }
 
-use crate::ast::{AstNode, LabelExpression, NodeHandle, QueryAstArena};
+use crate::ast::{AstNode, LabelExpression, NodeHandle, PaginationValue, QueryAstArena};
 use crate::error::{Error, Result};
 use std::collections::HashSet;
+
+/// Prefix of the parameter names the compiler generates for inline literals.
+///
+/// Every emitter binds literal values as `$__v0`, `$__v1`, ... in emission order.
+/// User parameter names whose ASCII-lowercased form starts with this prefix are
+/// rejected at compile time, so a caller-supplied parameter can never collide
+/// with (or overwrite) a compiler-generated one.
+pub const GENERATED_PARAM_PREFIX: &str = "__v";
+
+/// Returns the generated parameter name for the literal at position `index`.
+///
+/// ```
+/// assert_eq!(voyager_ogm::emitters::generated_param_name(0), "__v0");
+/// assert_eq!(voyager_ogm::emitters::generated_param_name(12), "__v12");
+/// ```
+pub fn generated_param_name(index: usize) -> String {
+    format!("{GENERATED_PARAM_PREFIX}{index}")
+}
+
+/// Returns `true` when `name` falls in the reserved generated-parameter namespace.
+///
+/// The check is ASCII case-insensitive, so `__v0`, `__V0`, and `__v_x` are all reserved.
+pub fn is_reserved_param_name(name: &str) -> bool {
+    let prefix = GENERATED_PARAM_PREFIX.as_bytes();
+    name.len() >= prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Returns `true` when `name` is a portable parameter identifier: `[A-Za-z_][A-Za-z0-9_]*`.
+///
+/// Parameter names are stricter than labels and properties because several
+/// placeholder scanners (PostgreSQL, Apache AGE, DuckDB, FalkorDB) only accept ASCII.
+fn is_ascii_param_identifier(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    match bytes.next() {
+        Some(b) if b == b'_' || b.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+/// Validates a user-supplied parameter name (without the leading `$`).
+///
+/// The name must be an ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`) and must not
+/// start with the reserved [`GENERATED_PARAM_PREFIX`] (ASCII case-insensitive).
+pub fn validate_parameter_name(name: &str) -> Result<()> {
+    if !is_ascii_param_identifier(name) {
+        return Err(Error::InvalidClause(format!(
+            "Invalid parameter name {name:?}: parameter names must start with an ASCII letter or '_' and contain only ASCII letters, digits, and '_'"
+        )));
+    }
+    if is_reserved_param_name(name) {
+        return Err(Error::InvalidClause(format!(
+            "Invalid parameter name {name:?}: names starting with '{GENERATED_PARAM_PREFIX}' (any case) are reserved for compiler-generated literal parameters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_pagination_parameter(value: Option<&PaginationValue>) -> Result<()> {
+    if let Some(PaginationValue::Parameter(name)) = value {
+        validate_parameter_name(name)?;
+    }
+    Ok(())
+}
+
+/// Rejects a pattern comprehension whose path has no relationship step.
+///
+/// openCypher only allows a relationship pattern inside `[(...) | ...]`; a lone
+/// node pattern such as `[(f:Person) | f.name]` is a syntax error on every engine
+/// (Neo4j, Memgraph, FalkorDB, Apache AGE), so it is refused before emission.
+pub(crate) fn validate_pattern_comprehension_path(
+    arena: &QueryAstArena,
+    path: NodeHandle,
+) -> Result<()> {
+    if pattern_paths_all_have_edges(arena, path)? {
+        Ok(())
+    } else {
+        Err(Error::InvalidClause(
+            "Pattern comprehension requires a relationship pattern with at least one edge; a single-node pattern such as [(n:Label) | n.name] is not valid Cypher"
+                .to_string(),
+        ))
+    }
+}
+
+fn pattern_paths_all_have_edges(arena: &QueryAstArena, handle: NodeHandle) -> Result<bool> {
+    match arena.get(handle)? {
+        AstNode::NodePattern { .. } => Ok(false),
+        AstNode::PathChain { edges, .. } => Ok(!edges.is_empty()),
+        AstNode::MatchClause { paths, .. } => {
+            if paths.is_empty() {
+                return Ok(false);
+            }
+            for &path in paths {
+                if !pattern_paths_all_have_edges(arena, path)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        AstNode::QueryStatement { matches, .. } => {
+            if matches.is_empty() {
+                return Ok(false);
+            }
+            for &clause in matches {
+                if !pattern_paths_all_have_edges(arena, clause)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        // Any other shape is rejected by the emitters as an AST invariant violation.
+        _ => Ok(true),
+    }
+}
 
 /// Returns `true` when `value` is a plain identifier.
 ///
@@ -266,6 +380,7 @@ fn validate_node_identifiers(
             where_filter,
             projection,
         } => {
+            validate_pattern_comprehension_path(arena, *path)?;
             validate_node_identifiers(arena, *path, visited)?;
             validate_optional_handle(arena, *where_filter, visited)?;
             validate_node_identifiers(arena, *projection, visited)?;
@@ -297,7 +412,7 @@ fn validate_node_identifiers(
         // `col("n.uuid")` from the fluent API is emitted verbatim as a variable/property path,
         // so identifier expressions accept dotted names while still rejecting injection syntax.
         AstNode::Identifier(identifier) => validate_dotted_identifier("identifier", identifier)?,
-        AstNode::Parameter(parameter) => validate_identifier("parameter name", parameter)?,
+        AstNode::Parameter(parameter) => validate_parameter_name(parameter)?,
         AstNode::UnwindClause { expression, alias } => {
             validate_node_identifiers(arena, *expression, visited)?;
             validate_identifier("unwind alias", alias)?;
@@ -316,8 +431,12 @@ fn validate_node_identifiers(
         AstNode::ReturnClause {
             projections,
             order_by,
+            skip,
+            limit,
             ..
         } => {
+            validate_pagination_parameter(skip.as_ref())?;
+            validate_pagination_parameter(limit.as_ref())?;
             for projection in projections {
                 validate_projection_identifiers(arena, projection, visited)?;
             }
@@ -380,8 +499,12 @@ fn validate_node_identifiers(
             projections,
             order_by,
             where_clause,
+            skip,
+            limit,
             ..
         } => {
+            validate_pagination_parameter(skip.as_ref())?;
+            validate_pagination_parameter(limit.as_ref())?;
             for projection in projections {
                 validate_projection_identifiers(arena, projection, visited)?;
             }

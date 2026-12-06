@@ -8,9 +8,9 @@ fn test_mock_database_bridge_execution_recording() {
 
     let query1 = CompiledQuery::new("MATCH (p:Person) RETURN p.name".to_string(), HashMap::new());
 
-    let query2 = CompiledQuery::new("CREATE (p:Person {name: $p0})".to_string(), {
+    let query2 = CompiledQuery::new("CREATE (p:Person {name: $__v0})".to_string(), {
         let mut map = HashMap::new();
-        map.insert("p0".to_string(), "Alice".into());
+        map.insert("__v0".to_string(), "Alice".into());
         map
     });
 
@@ -23,7 +23,7 @@ fn test_mock_database_bridge_execution_recording() {
     let history = bridge.get_executed_queries();
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].statement, "MATCH (p:Person) RETURN p.name");
-    assert_eq!(history[1].statement, "CREATE (p:Person {name: $p0})");
+    assert_eq!(history[1].statement, "CREATE (p:Person {name: $__v0})");
 }
 
 #[test]

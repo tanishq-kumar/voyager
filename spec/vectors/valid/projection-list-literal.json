@@ -39,38 +39,38 @@
   },
   "expected": {
     "cypher": {
-      "statement": "MATCH (p:Person) RETURN [$p0, $p1] AS xs",
+      "statement": "MATCH (p:Person) RETURN [$__v0, $__v1] AS xs",
       "parameters": {
-        "p0": 1,
-        "p1": 2
+        "__v0": 1,
+        "__v1": 2
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN [$p0, $p1] AS xs $$, %s) AS (\"xs\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN [$__v0, $__v1] AS xs $$, %s) AS (\"xs\" agtype)",
       "parameters": {
-        "p0": 1,
-        "p1": 2
+        "__v0": 1,
+        "__v1": 2
       }
     },
     "iso_gql": {
-      "statement": "MATCH (p:Person) RETURN [$p0, $p1] AS xs",
+      "statement": "MATCH (p:Person) RETURN [$__v0, $__v1] AS xs",
       "parameters": {
-        "p0": 1,
-        "p1": 2
+        "__v0": 1,
+        "__v1": 2
       }
     },
     "sql_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS ([$p0, $p1] AS \"xs\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS (ARRAY[CAST($__v0 AS BIGINT), CAST($__v1 AS BIGINT)] AS \"xs\"))",
       "parameters": {
-        "p1": 2,
-        "p0": 1
+        "__v1": 2,
+        "__v0": 1
       }
     },
     "duck_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS ([$p0, $p1] AS \"xs\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS (ARRAY[CAST($__v0 AS BIGINT), CAST($__v1 AS BIGINT)] AS \"xs\"))",
       "parameters": {
-        "p0": 1,
-        "p1": 2
+        "__v0": 1,
+        "__v1": 2
       }
     }
   }

@@ -371,7 +371,7 @@ pub(crate) fn compile_with_warnings(
 /// let compiled = compile(&builder, Dialect::Cypher, &CompileOptions::default()).unwrap();
 /// assert_eq!(
 ///     compiled.statement,
-///     "MATCH (p:Person {name: $p0}) RETURN p.age"
+///     "MATCH (p:Person {name: $__v0}) RETURN p.age"
 /// );
 /// ```
 pub fn compile(

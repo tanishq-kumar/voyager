@@ -102,6 +102,12 @@ test: test-rust test-doc test-python test-ts
 test-rust:
     uv run cargo nextest run --workspace --all-targets
 
+# Verify every CLI subcommand starts with a Windows-sized 1 MiB main-thread stack
+[unix]
+cli-stack-check:
+    cargo build -p voyager-cli
+    bash scripts/check-cli-stack.sh
+
 # Run Rust doctests, including the crate README examples
 test-doc:
     uv run cargo test --doc --workspace

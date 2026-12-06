@@ -62,7 +62,7 @@ def test_session_level_optimizer_standard():
 
     # Execute through session — should automatically pushdown predicate into pattern
     res = session.execute(query)
-    assert res.statement == "MATCH (u:User {city: $p0}) RETURN u.name"
+    assert res.statement == "MATCH (u:User {city: $__v0}) RETURN u.name"
     assert res.dialect == "cypher"
 
 
@@ -77,7 +77,7 @@ def test_session_level_optimizer_boolean_flag():
     u = User.alias("u")
     query = Query.match(u).where(u.city == "Tokyo").return_(u.name)
     res = session.execute(query)
-    assert res.statement == "MATCH (u:User {city: $p0}) RETURN u.name"
+    assert res.statement == "MATCH (u:User {city: $__v0}) RETURN u.name"
 
 
 def test_session_level_optimizer_disabled():
@@ -90,12 +90,12 @@ def test_session_level_optimizer_disabled():
     query = Query.match(u).where(u.city == "Berlin").return_(u.name)
 
     res = session_off.execute(query)
-    assert res.statement == "MATCH (u:User) WHERE u.city = $p0 RETURN u.name"
+    assert res.statement == "MATCH (u:User) WHERE u.city = $__v0 RETURN u.name"
 
     session_none = Session(bridge=mock, dialect="cypher", optimize="none")
     assert session_none.optimize_enabled is False
     res2 = session_none.execute(query)
-    assert res2.statement == "MATCH (u:User) WHERE u.city = $p0 RETURN u.name"
+    assert res2.statement == "MATCH (u:User) WHERE u.city = $__v0 RETURN u.name"
 
 
 def test_session_execute_to_polars_with_optimizer():
@@ -110,7 +110,7 @@ def test_session_execute_to_polars_with_optimizer():
 
     assert len(df) == 1
     # Check that the recorded executed query in mock bridge was optimized
-    assert mock.executed_queries[-1][0] == "MATCH (u:User {city: $p0}) RETURN u.name"
+    assert mock.executed_queries[-1][0] == "MATCH (u:User {city: $__v0}) RETURN u.name"
 
 
 def test_query_override_precedence_over_session():
@@ -124,12 +124,12 @@ def test_query_override_precedence_over_session():
     query1 = Query.match(u).where(u.city == "Berlin").return_(u.name)
     compiled_unopt = query1.compile(optimize=False)
     res1 = session.execute(compiled_unopt)
-    assert res1.statement == "MATCH (u:User) WHERE u.city = $p0 RETURN u.name"
+    assert res1.statement == "MATCH (u:User) WHERE u.city = $__v0 RETURN u.name"
 
     # 2. Query explicitly marked with .optimize(level="aggressive")
     query2 = Query.match(u).where(u.city == "Berlin").return_(u.name).optimize(level="aggressive")
     res2 = session.execute(query2)
-    assert res2.statement == "MATCH (u:User {city: $p0}) RETURN u.name"
+    assert res2.statement == "MATCH (u:User {city: $__v0}) RETURN u.name"
 
 
 def test_global_application_configure():
@@ -151,7 +151,7 @@ def test_global_application_configure():
     u = User.alias("u")
     query = Query.match(u).where(u.city == "London").return_(u.name)
     res = session.execute(query)
-    assert res.statement == "MATCH (u:User {city: $p0}) RETURN u.name"
+    assert res.statement == "MATCH (u:User {city: $__v0}) RETURN u.name"
     assert res.dialect == "iso_gql"
 
 
@@ -172,11 +172,11 @@ async def test_async_session_level_optimizer():
     query = Query.match(u).where(u.city == "Paris").return_(u.name)
 
     res = await session.execute(query)
-    assert res.statement == "MATCH (u:User {city: $p0}) RETURN u.name"
+    assert res.statement == "MATCH (u:User {city: $__v0}) RETURN u.name"
 
     df = await session.execute_to_polars(query)
     assert len(df) == 1
-    assert async_mock.executed_queries[-1][0] == "MATCH (u:User {city: $p0}) RETURN u.name"
+    assert async_mock.executed_queries[-1][0] == "MATCH (u:User {city: $__v0}) RETURN u.name"
 
 
 def test_environment_variable_configuration(monkeypatch):

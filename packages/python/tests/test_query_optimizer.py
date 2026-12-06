@@ -28,9 +28,9 @@ def test_optimizer_predicate_pushdown_single_node():
     query = Query.match(p).where(p.city == "New York").return_(p.name).optimize()
 
     compiled = query.compile("cypher")
-    assert "(p:Person {city: $p0})" in compiled.statement
+    assert "(p:Person {city: $__v0})" in compiled.statement
     assert "WHERE" not in compiled.statement
-    assert compiled.parameters == {"p0": "New York"}
+    assert compiled.parameters == {"__v0": "New York"}
 
 
 def test_optimizer_compile_flag_pushdown():
@@ -45,9 +45,9 @@ def test_optimizer_compile_flag_pushdown():
 
     # Default compile() and optimize=True both produce inlined property map
     default_opt = query.compile("cypher")
-    assert "(p:Person {city: $p0})" in default_opt.statement
+    assert "(p:Person {city: $__v0})" in default_opt.statement
     assert "WHERE" not in default_opt.statement
-    assert default_opt.parameters == {"p0": "Berlin"}
+    assert default_opt.parameters == {"__v0": "Berlin"}
 
     opt = query.compile("cypher", optimize=True)
     assert opt.statement == default_opt.statement
@@ -70,10 +70,10 @@ def test_optimizer_multi_hop_pushdown():
     )
 
     compiled = query.compile("cypher")
-    assert "(p:Person {city: $p0})" in compiled.statement
-    assert "(c:Company {name: $p1})" in compiled.statement
-    assert "WHERE p.age >= $p2" in compiled.statement
-    assert compiled.parameters == {"p0": "Tokyo", "p1": "Acme Corp", "p2": 21}
+    assert "(p:Person {city: $__v0})" in compiled.statement
+    assert "(c:Company {name: $__v1})" in compiled.statement
+    assert "WHERE p.age >= $__v2" in compiled.statement
+    assert compiled.parameters == {"__v0": "Tokyo", "__v1": "Acme Corp", "__v2": 21}
 
 
 def test_optimizer_iso_gql_pushdown():
@@ -82,7 +82,7 @@ def test_optimizer_iso_gql_pushdown():
     query = Query.match(p).where(p.city == "Paris").return_(p.name).optimize()
 
     compiled = query.compile("iso_gql")
-    assert "(p:Person {city: $p0})" in compiled.statement
+    assert "(p:Person {city: $__v0})" in compiled.statement
     assert "WHERE" not in compiled.statement
 
 
@@ -97,7 +97,7 @@ def test_optimizer_optimization_levels():
 
     # Standard: hoisted
     res_std = query.compile("cypher", optimize=True, optimization_level="standard")
-    assert "{city: $p0}" in res_std.statement
+    assert "{city: $__v0}" in res_std.statement
 
 
 def test_sql_pgq_rejects_mutations():
@@ -156,7 +156,7 @@ def test_optimizer_with_functions_and_rich_expressions():
         .to(w)
         .node(c)
         .where(
-            c.name == "Acme Corp",  # Pushdown eligible -> hoisted to {name: $p0}
+            c.name == "Acme Corp",  # Pushdown eligible -> hoisted to {name: $__v0}
             fn.to_upper(p.name) == "ALICE",  # Function call -> MUST stay in WHERE
             (p.age + 5) >= 30,  # Arithmetic expr -> MUST stay in WHERE
         )
@@ -170,12 +170,13 @@ def test_optimizer_with_functions_and_rich_expressions():
 
     compiled = query.compile("cypher")
     # 1. Company name is hoisted into inline pattern map
-    assert "(c:Company {name: $p0})" in compiled.statement
+    assert "(c:Company {name: $__v0})" in compiled.statement
     # 2. Function condition is preserved in WHERE
-    assert "toUpper(p.name) = $p1" in compiled.statement
+    assert "toUpper(p.name) = $__v1" in compiled.statement
     # 3. Arithmetic condition is preserved in WHERE
     assert (
-        "(p.age + $p2) >= $p3" in compiled.statement or "p.age + $p2 >= $p3" in compiled.statement
+        "(p.age + $__v2) >= $__v3" in compiled.statement
+        or "p.age + $__v2 >= $__v3" in compiled.statement
     )
     # 4. Inlined pattern MUST NOT contain invalid syntax like {name: toUpper(...)}
     assert "{name: toUpper" not in compiled.statement
@@ -195,7 +196,7 @@ def test_optimizer_anti_optimizations_and_safety_guards():
         .optimize()
     )
     compiled1 = q1.compile("cypher")
-    assert "(p1:Person {name: $p0})" in compiled1.statement
+    assert "(p1:Person {name: $__v0})" in compiled1.statement
     assert "WHERE p1.city = p2.city" in compiled1.statement
     assert "{city: p2.city}" not in compiled1.statement
 
@@ -209,7 +210,7 @@ def test_optimizer_anti_optimizations_and_safety_guards():
         .optimize()
     )
     compiled2 = q2.compile("cypher")
-    assert "WHERE p1.city = $p0" in compiled2.statement
+    assert "WHERE p1.city = $__v0" in compiled2.statement
     assert "(p1:Person {city:" not in compiled2.statement
 
 
@@ -218,13 +219,13 @@ def test_optimizer_rhs_functions_over_parameters_hoisting():
     from voyager_ogm import fn
 
     p = Person.alias("p")
-    # p.city == fn.to_upper("london") -> (p:Person {city: toUpper($p0)})
+    # p.city == fn.to_upper("london") -> (p:Person {city: toUpper($__v0)})
     q = Query.match(p).where(p.city == fn.to_upper("london")).return_(p.name).optimize()
 
     compiled = q.compile("cypher")
-    assert "(p:Person {city: toUpper($p0)})" in compiled.statement
+    assert "(p:Person {city: toUpper($__v0)})" in compiled.statement
     assert "WHERE" not in compiled.statement
-    assert compiled.parameters == {"p0": "london"}
+    assert compiled.parameters == {"__v0": "london"}
 
 
 def test_optimizer_constant_folding_in_python_queries():
@@ -235,16 +236,16 @@ def test_optimizer_constant_folding_in_python_queries():
     # p.age == (lit(10) + lit(20)) -> 30
     q = Query.match(p).where(p.age == (lit(10) + lit(20))).return_(p.name).optimize()
     compiled = q.compile("cypher")
-    assert "(p:Person {age: $p0})" in compiled.statement
-    assert compiled.parameters == {"p0": 30}
+    assert "(p:Person {age: $__v0})" in compiled.statement
+    assert compiled.parameters == {"__v0": 30}
     assert "WHERE" not in compiled.statement
 
     # Partial reassociation: (p.age + 10) + 20 > 50 -> (p.age + 30) > 50
     q2 = Query.match(p).where(((p.age + 10) + 20) > 50).return_(p.name).optimize()
     compiled2 = q2.compile("cypher")
-    assert "(p.age + $p0) > $p1" in compiled2.statement
-    assert compiled2.parameters["p0"] == 30
-    assert compiled2.parameters["p1"] == 50
+    assert "(p.age + $__v0) > $__v1" in compiled2.statement
+    assert compiled2.parameters["__v0"] == 30
+    assert compiled2.parameters["__v1"] == 50
 
 
 def test_optimizer_linear_clauses_and_mutation_tracking():
@@ -261,11 +262,11 @@ def test_optimizer_linear_clauses_and_mutation_tracking():
         .optimize(level="aggressive")
     )
     c_gql = q.compile("iso_gql")
-    assert c_gql.parameters["p0"] == 30
-    assert c_gql.parameters["p1"] == 20
+    assert c_gql.parameters["__v0"] == 30
+    assert c_gql.parameters["__v1"] == 20
     assert "MATCH (_n0:Node)" in c_gql.statement  # _n0 tracked in filter_, NOT pruned
-    assert "LET total = $p0" in c_gql.statement
-    assert "FILTER _n0.age > $p1" in c_gql.statement
+    assert "LET total = $__v0" in c_gql.statement
+    assert "FILTER _n0.age > $__v1" in c_gql.statement
 
     # 2. Variable tracking in CREATE mutation
     n_mut = Node.alias("_n0")
@@ -322,11 +323,11 @@ def test_compile_defaults_standard_and_spec_opt_out():
     )
 
     compiled_default = compile_query_from_spec(spec, "cypher")
-    assert "(p:Person {city: $p0})" in compiled_default["statement"]
+    assert "(p:Person {city: $__v0})" in compiled_default["statement"]
     assert "WHERE" not in compiled_default["statement"]
 
     compiled_opt_out = compile_query_from_spec(spec, "cypher", optimize=False)
-    assert "WHERE p.city = $p0" in compiled_opt_out["statement"]
+    assert "WHERE p.city = $__v0" in compiled_opt_out["statement"]
     assert "{city:" not in compiled_opt_out["statement"]
 
 

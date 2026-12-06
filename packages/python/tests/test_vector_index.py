@@ -247,12 +247,12 @@ class TestVectorModelReflectionAndDDL:
         # Query.vector_search resolves MyDoc model to index_mydoc_embedding
         q = Query.vector_search(MyDoc, [0.1, 0.2], k=5)
         compiled = q.compile()
-        assert compiled.parameters["p0"] == "index_mydoc_embedding"
+        assert compiled.parameters["__v0"] == "index_mydoc_embedding"
 
         # SchemaRegistry lookup by model name string resolves to canonical name
         q_str = Query.vector_search("MyDoc", [0.1, 0.2], k=5)
         compiled_str = q_str.compile()
-        assert compiled_str.parameters["p0"] == "index_mydoc_embedding"
+        assert compiled_str.parameters["__v0"] == "index_mydoc_embedding"
 
     def test_pyo3_dimensions_validation(self) -> None:
         # SchemaManager passing raw spec dict with invalid dimensions raises ValueError loudly
@@ -283,9 +283,10 @@ class TestVectorSearchQuery:
         q = Query.vector_search(ArticleModel, [0.1, 0.2, 0.3], k=5)
         compiled = q.compile()
         assert (
-            compiled.statement == "CALL db.index.vector.queryNodes($p0, $p1, $p2) YIELD node, score"
+            compiled.statement
+            == "CALL db.index.vector.queryNodes($__v0, $__v1, $__v2) YIELD node, score"
         )
-        assert compiled.parameters == {"p0": "art_vec_idx", "p1": 5, "p2": [0.1, 0.2, 0.3]}
+        assert compiled.parameters == {"__v0": "art_vec_idx", "__v1": 5, "__v2": [0.1, 0.2, 0.3]}
 
     def test_memgraph_vector_search_query(self) -> None:
         class MgItem(Node):
@@ -295,9 +296,9 @@ class TestVectorSearchQuery:
         compiled = q.compile()
         assert (
             compiled.statement
-            == "CALL vector_search.search($p0, $p1, $p2) YIELD node, similarity AS score"
+            == "CALL vector_search.search($__v0, $__v1, $__v2) YIELD node, similarity AS score"
         )
-        assert compiled.parameters == {"p0": "mg_item_idx", "p1": 5, "p2": [0.1, 0.2]}
+        assert compiled.parameters == {"__v0": "mg_item_idx", "__v1": 5, "__v2": [0.1, 0.2]}
 
         # With custom yields
         q_custom = Query.vector_search(
@@ -311,7 +312,7 @@ class TestVectorSearchQuery:
         compiled_custom = q_custom.compile()
         assert (
             compiled_custom.statement
-            == "CALL vector_search.search($p0, $p1, $p2) YIELD node AS matched, similarity AS sim"
+            == "CALL vector_search.search($__v0, $__v1, $__v2) YIELD node AS matched, similarity AS sim"
         )
 
     def test_vector_search_with_index_name(self) -> None:
@@ -325,9 +326,13 @@ class TestVectorSearchQuery:
         compiled = q.compile()
         assert (
             compiled.statement
-            == "CALL db.index.vector.queryNodes($p0, $p1, $p2) YIELD node AS matched_doc, score AS similarity_score"
+            == "CALL db.index.vector.queryNodes($__v0, $__v1, $__v2) YIELD node AS matched_doc, score AS similarity_score"
         )
-        assert compiled.parameters == {"p0": "custom_vector_index", "p1": 20, "p2": [0.5, 0.6]}
+        assert compiled.parameters == {
+            "__v0": "custom_vector_index",
+            "__v1": 20,
+            "__v2": [0.5, 0.6],
+        }
 
 
 class TestSessionSchemaLifecycle:

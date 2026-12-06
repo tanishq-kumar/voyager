@@ -7,7 +7,7 @@ Systematically verifies 50+ granular ISO GQL scenario variations:
 4. Projections, Distinct, and OFFSET ... LIMIT Pagination
 5. Intermediate WITH Pipelines and Aggregations (COUNT, AVG, SUM, MIN, MAX, COLLECT)
 6. Graph DML Mutations (INSERT, UPSERT, SET, REMOVE, DELETE)
-7. Parameter Map Isolation ($p0, $p1) & Multi-Dialect Transpilation
+7. Parameter Map Isolation ($__v0, $__v1) & Multi-Dialect Transpilation
 """
 
 from __future__ import annotations
@@ -83,18 +83,18 @@ def _reset():
 @pytest.mark.parametrize(
     ("pred_builder", "expected_gql_fragment", "expected_params"),
     [
-        (lambda p: (p.age == 38,), "(p:Person {age: $p0})", {"p0": 38}),
-        (lambda p: (p.age > 40,), "p.age > $p0", {"p0": 40}),
-        (lambda p: (p.age >= 44,), "p.age >= $p0", {"p0": 44}),
-        (lambda p: (p.age < 30,), "p.age < $p0", {"p0": 30}),
-        (lambda p: (p.age <= 38,), "p.age <= $p0", {"p0": 38}),
-        (lambda p: (p.city == "London",), "(p:Person {city: $p0})", {"p0": "London"}),
+        (lambda p: (p.age == 38,), "(p:Person {age: $__v0})", {"__v0": 38}),
+        (lambda p: (p.age > 40,), "p.age > $__v0", {"__v0": 40}),
+        (lambda p: (p.age >= 44,), "p.age >= $__v0", {"__v0": 44}),
+        (lambda p: (p.age < 30,), "p.age < $__v0", {"__v0": 30}),
+        (lambda p: (p.age <= 38,), "p.age <= $__v0", {"__v0": 38}),
+        (lambda p: (p.city == "London",), "(p:Person {city: $__v0})", {"__v0": "London"}),
         (
             lambda p: (p.city == "London", p.age > 30),
-            "(p:Person {city: $p0}) WHERE p.age > $p1",
-            {"p0": "London", "p1": 30},
+            "(p:Person {city: $__v0}) WHERE p.age > $__v1",
+            {"__v0": "London", "__v1": 30},
         ),
-        (lambda p: (p.city.contains("York"),), "p.city CONTAINS $p0", {"p0": "York"}),
+        (lambda p: (p.city.contains("York"),), "p.city CONTAINS $__v0", {"__v0": "York"}),
     ],
     ids=[
         "gql_eq_numeric",
@@ -290,8 +290,8 @@ def test_gql_aggregations_and_grouping():
                 .where(Person.alias("p").name == "Dan")
                 .set(Person.alias("p").age == 45, Person.alias("p").city == "Oxford")
             ),
-            "MATCH (p:Person {name: $p0}) SET p.age = $p1, p.city = $p2",
-            {"p0": "Dan", "p1": 45, "p2": "Oxford"},
+            "MATCH (p:Person {name: $__v0}) SET p.age = $__v1, p.city = $__v2",
+            {"__v0": "Dan", "__v1": 45, "__v2": "Oxford"},
         ),
         (
             lambda: (
@@ -299,8 +299,8 @@ def test_gql_aggregations_and_grouping():
                 .where(Person.alias("p").name == "Dan")
                 .remove(Person.alias("p").city)
             ),
-            "MATCH (p:Person {name: $p0}) REMOVE p.city",
-            {"p0": "Dan"},
+            "MATCH (p:Person {name: $__v0}) REMOVE p.city",
+            {"__v0": "Dan"},
         ),
         (
             lambda: (
@@ -308,8 +308,8 @@ def test_gql_aggregations_and_grouping():
                 .where(Person.alias("p").age < 18)
                 .delete(Person.alias("p"))
             ),
-            "MATCH (p:Person) WHERE p.age < $p0 DELETE p",
-            {"p0": 18},
+            "MATCH (p:Person) WHERE p.age < $__v0 DELETE p",
+            {"__v0": 18},
         ),
     ],
     ids=[
@@ -340,8 +340,8 @@ def test_gql_accepts_identical_merge_sets():
         .on_match_set(Person.alias("p").name == "Ada")
     )
     compiled = q.compile(dialect="iso_gql")
-    assert compiled.statement == "UPSERT (p:Person) SET p.name = $p0"
-    assert compiled.parameters == {"p0": "Ada"}
+    assert compiled.statement == "UPSERT (p:Person) SET p.name = $__v0"
+    assert compiled.parameters == {"__v0": "Ada"}
 
 
 def test_gql_rejects_distinct_merge_sets():
@@ -432,7 +432,7 @@ def test_gql_standard_functions_and_concatenation():
     assert "upper(p.name) AS upper_name" in compiled.statement
     assert "char_length(p.city) AS city_len" in compiled.statement
     assert "cardinality(p.skills) AS skill_count" in compiled.statement
-    assert "p.name || $p0 AS full_greeting" in compiled.statement
+    assert "p.name || $__v0 AS full_greeting" in compiled.statement
 
 
 # ---------------------------------------------------------------------------
@@ -625,21 +625,21 @@ def test_gql_linear_statements_and_pagination():
     comp_gql = q.compile(dialect="iso_gql")
     assert (
         comp_gql.statement
-        == "MATCH (p:Person) LET fullName = p.name || $p0 FILTER p.age >= $p1 RETURN fullName OFFSET 15 LIMIT 10"
+        == "MATCH (p:Person) LET fullName = p.name || $__v0 FILTER p.age >= $__v1 RETURN fullName OFFSET 15 LIMIT 10"
     )
-    assert comp_gql.parameters == {"p0": " Senior", "p1": 60}
+    assert comp_gql.parameters == {"__v0": " Senior", "__v1": 60}
 
     comp_cypher = q.compile(dialect="cypher")
     assert (
         comp_cypher.statement
-        == "MATCH (p:Person) WITH *, p.name + $p0 AS fullName WHERE p.age >= $p1 RETURN fullName SKIP 15 LIMIT 10"
+        == "MATCH (p:Person) WITH *, p.name + $__v0 AS fullName WHERE p.age >= $__v1 RETURN fullName SKIP 15 LIMIT 10"
     )
-    assert comp_cypher.parameters == {"p0": " Senior", "p1": 60}
+    assert comp_cypher.parameters == {"__v0": " Senior", "__v1": 60}
 
     # filter_ alias works identically
     q_alias = Query.match(p).filter_(p.age >= 60).return_("p.name")
-    assert "FILTER p.age >= $p0" in q_alias.compile(dialect="iso_gql").statement
-    assert "WHERE p.age >= $p0" in q_alias.compile(dialect="cypher").statement
+    assert "FILTER p.age >= $__v0" in q_alias.compile(dialect="iso_gql").statement
+    assert "WHERE p.age >= $__v0" in q_alias.compile(dialect="cypher").statement
 
     # Positional let_ and dict let_
     q_pos = Query.match(p).let_("n", p.name).return_("n")
@@ -676,7 +676,7 @@ def test_gql_linear_statements_and_pagination():
     nb.linear_filter((p.age >= 60).to_spec())
     nb.return_()
     nb.field("p", "name", None)
-    assert "FILTER p.age >= $p0" in nb.compile("iso_gql")["statement"]
+    assert "FILTER p.age >= $__v0" in nb.compile("iso_gql")["statement"]
 
 
 # ---------------------------------------------------------------------------
@@ -695,9 +695,9 @@ def test_gql_string_concatenation_and_helpers():
         info=p.name + " lives in " + p.city,
     )
     comp_gql = q_str.compile(dialect="iso_gql")
-    assert comp_gql.statement == "MATCH (p:Person) RETURN (p.name || $p0) || p.city AS info"
+    assert comp_gql.statement == "MATCH (p:Person) RETURN (p.name || $__v0) || p.city AS info"
     comp_cypher = q_str.compile(dialect="cypher")
-    assert comp_cypher.statement == "MATCH (p:Person) RETURN (p.name + $p0) + p.city AS info"
+    assert comp_cypher.statement == "MATCH (p:Person) RETURN (p.name + $__v0) + p.city AS info"
 
     # Expression methods: .char_length(), .upper(), .lower()
     q_helpers = Query.match(p).return_(
@@ -766,22 +766,22 @@ def test_gql_18_canonical_matrix_topology_invariants():
     from test_data.tck.opencypher_adapter import validate_topology_invariants
 
     canonical_gql_queries = [
-        "MATCH (p:Person) WHERE (p.city = $p0) AND (p.age > $p1) RETURN p.name, p.age ORDER BY p.age ASC",
-        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since >= $p0 RETURN a.name AS source, b.name AS target, r.since AS year ORDER BY r.since ASC",
-        "UPSERT (p:Person) SET p.name = $p0, p.age = $p1 RETURN p.name, p.age",
+        "MATCH (p:Person) WHERE (p.city = $__v0) AND (p.age > $__v1) RETURN p.name, p.age ORDER BY p.age ASC",
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE r.since >= $__v0 RETURN a.name AS source, b.name AS target, r.since AS year ORDER BY r.since ASC",
+        "UPSERT (p:Person) SET p.name = $__v0, p.age = $__v1 RETURN p.name, p.age",
         "UNWIND $batch AS row INSERT (p:Person)",
         "INSERT (a:Person)-[f:KNOWS]->(b:Person)",
         "DELETE (p:Person)",
         "REMOVE (p:Person.city)",
         "MATCH (a:Person) OPTIONAL MATCH (a)-[r:WORKS_AT]->(c:Company) RETURN a.name AS person, c.name AS company ORDER BY a.name",
         "MATCH (c:Company)<-[r:WORKS_AT]-(a:Person) RETURN a.name, c.name",
-        "MATCH (a:Person)-[r:KNOWS]-(b:Person) WHERE a.name = $p0 RETURN b.name ORDER BY b.name",
-        "MATCH (a:Person)-[:KNOWS]{1,2}->(b:Person) WHERE a.name = $p0 RETURN b.name ORDER BY b.name",
-        "MATCH (p:Person) WHERE p.city CONTAINS $p0 RETURN p.name ORDER BY p.name",
+        "MATCH (a:Person)-[r:KNOWS]-(b:Person) WHERE a.name = $__v0 RETURN b.name ORDER BY b.name",
+        "MATCH (a:Person)-[:KNOWS]{1,2}->(b:Person) WHERE a.name = $__v0 RETURN b.name ORDER BY b.name",
+        "MATCH (p:Person) WHERE p.city CONTAINS $__v0 RETURN p.name ORDER BY p.name",
         "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.city ASC",
         "MATCH (p:Person) RETURN p.name ORDER BY p.age ASC OFFSET 1 LIMIT 2",
         "MATCH (p:Person) RETURN p.city AS city, count(p) AS count ORDER BY city ASC",
-        "MATCH (p:Person) WHERE p.name = $p0 SET p.age = $p1, p.city = $p2 RETURN p.name, p.age, p.city",
+        "MATCH (p:Person) WHERE p.name = $__v0 SET p.age = $__v1, p.city = $__v2 RETURN p.name, p.age, p.city",
         "CALL dbms.components() YIELD name, versions",
     ]
 
@@ -791,7 +791,7 @@ def test_gql_18_canonical_matrix_topology_invariants():
         assert not violations, f"Invariant violations for query '{q}': {violations}"
 
     # Specifically verify quantified path bounds on query 10
-    quant_q = "MATCH (a:Person)-[:KNOWS]{1,2}->(b:Person) WHERE a.name = $p0 RETURN b.name"
+    quant_q = "MATCH (a:Person)-[:KNOWS]{1,2}->(b:Person) WHERE a.name = $__v0 RETURN b.name"
     quant_topo = extract_topology_from_query(quant_q)
     assert len(quant_topo["edges"]) == 1
     edge = quant_topo["edges"][0]

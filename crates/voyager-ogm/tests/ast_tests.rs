@@ -1076,3 +1076,369 @@ fn test_classify_plain_block_comment_before_read_is_recognized() {
     assert_eq!(info.mutation_clause, None);
     assert_eq!(info.destructive_clause, None);
 }
+
+#[test]
+fn test_governance_blocks_destructive_age_cypher_bodies() {
+    for statement in [
+        "SELECT * FROM cypher('g', $$MATCH (n) DETACH DELETE n$$) AS (a agtype)",
+        "SELECT * FROM ag_catalog.cypher('g', $$MATCH (n) DETACH DELETE n$$) AS (a agtype)",
+        "SELECT * FROM ag_catalog.cypher('g', $tag$MATCH (n) DETACH DELETE n$tag$) AS (a agtype)",
+        "SELECT * FROM cypher('g', $$MATCH (n) DELETE n$$) AS (a agtype)",
+    ] {
+        let info = classify_statement_governance(statement);
+        assert!(
+            info.contains_destructive_mutation,
+            "{statement} must be destructive"
+        );
+    }
+}
+
+#[test]
+fn test_governance_blocks_unrecognized_age_cypher_bodies() {
+    for statement in [
+        "SELECT * FROM cypher('g', $$CREATE (n)$$) AS (a agtype)",
+        "SELECT * FROM ag_catalog.cypher('g', $$DO what$$) AS (a agtype)",
+        "SELECT * FROM cypher('g', $$MATCH (n) $$ || $$CREATE (m)$$) AS (a agtype)",
+        "SELECT * FROM cypher('g', $$MATCH (n) RETURN n UNION CALL apoc.schema.assert({},{})$$) AS (a agtype)",
+    ] {
+        let info = classify_statement_governance(statement);
+        assert!(
+            !info.recognized,
+            "{statement} must not be recognized as a read"
+        );
+    }
+}
+
+#[test]
+fn test_governance_allows_read_age_cypher_body() {
+    for statement in [
+        "SELECT * FROM cypher('g', $$MATCH (n) RETURN n$$) AS (a agtype)",
+        "SELECT * FROM ag_catalog.cypher('g', $tag$MATCH (n) RETURN n$tag$) AS (a agtype)",
+        "SELECT * FROM cypher('g', $$MATCH (n) RETURN n$$) AS (a agtype), cypher('g', $$MATCH (m) RETURN m$$) AS (b agtype)",
+    ] {
+        let info = classify_statement_governance(statement);
+        assert!(info.recognized, "{statement} must stay recognized");
+        assert!(
+            !info.contains_destructive_mutation,
+            "{statement} must not be destructive"
+        );
+    }
+}
+
+#[test]
+fn test_governance_blocks_a_destructive_generic_dollar_body() {
+    for statement in [
+        "SELECT $$DROP TABLE zz_fix540_dollar$$",
+        "SELECT $tag$MATCH (n) DETACH DELETE n$tag$",
+        "SELECT $$DELETE FROM zz_fix540_dollar$$",
+        "SELECT $$TRUNCATE zz_fix540_dollar$$",
+        "SELECT $$MATCH (n) REMOVE n.x$$",
+    ] {
+        let info = classify_statement_governance(statement);
+        assert!(
+            info.contains_destructive_mutation,
+            "{statement} must be destructive"
+        );
+    }
+}
+
+#[test]
+fn test_governance_blocks_wide_dbms_calls() {
+    for statement in [
+        "CALL dbms.killTransaction(\"x\")",
+        "CALL dbms.killQuery(\"x\")",
+        "CALL db.createLabel('ZzFix540')",
+        "CALL db.index.fulltext.createNodeIndex('i', ['L'], ['p'])",
+    ] {
+        let info = classify_statement_governance(statement);
+        assert!(!info.recognized, "{statement} must not be recognized");
+    }
+}
+
+#[test]
+fn test_governance_checks_every_call_not_only_the_leading_one() {
+    for statement in [
+        "RETURN 1 UNION CALL apoc.schema.assert({},{}) YIELD label RETURN label",
+        "RETURN 1 UNION CALL apoc.schema.assert YIELD label RETURN label",
+        "MATCH (n) CALL apoc.schema.assert({},{})",
+        "MATCH (n) CALL dbms.killTransaction('x')",
+        "WITH 1 AS x CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'DELETE n', {})",
+        "RETURN 1 UNION CALL db.index.fulltext.createNodeIndex('i', ['L'], ['p'])",
+        "MATCH (n) RETURN n UNION CALL apoc.index.search('i', 'x')",
+    ] {
+        let info = classify_statement_governance(statement);
+        assert!(!info.recognized, "{statement} must not be recognized");
+    }
+}
+
+#[test]
+fn test_governance_allows_listed_read_procedures() {
+    for statement in [
+        "CALL db.labels()",
+        "CALL db.labels() YIELD label RETURN label UNION CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType",
+        "CALL db.relationshipTypes()",
+        "CALL db.propertyKeys()",
+        "CALL db.indexes()",
+        "CALL db.indexDetails('i')",
+        "CALL db.constraints()",
+        "CALL db.info()",
+        "CALL db.ping()",
+        "CALL db.awaitIndex('i')",
+        "CALL db.awaitIndexes()",
+        "CALL db.stats.retrieve('GRAPH COUNTS')",
+        "CALL db.schema.visualization()",
+        "CALL db.schema.nodeTypeProperties()",
+        "CALL db.schema.relTypeProperties()",
+        "CALL dbms.components()",
+        "CALL dbms.procedures()",
+        "CALL dbms.functions()",
+        "CALL dbms.listConfig()",
+        "CALL dbms.showCurrentUser()",
+        "CALL dbms.listQueries()",
+        "CALL dbms.listTransactions()",
+        "CALL dbms.listConnections()",
+        "CALL dbms.cluster.overview()",
+        "CALL dbms.routing.getRoutingTable({}, 'neo4j')",
+        "CALL mg.procedures()",
+        "CALL mg.functions()",
+        "CALL schema.node_type_properties()",
+        "CALL schema.rel_type_properties()",
+        "CALL apoc.meta.graph()",
+        "CALL apoc.help('match')",
+        "CALL apoc.version()",
+        "CALL apoc.coll.flatten([[1], [2]])",
+        "CALL apoc.text.capitalize('hello')",
+        "CALL apoc.convert.toJson({a: 1})",
+        "CALL apoc.date.format(0)",
+        "CALL apoc.map.fromPairs([['a', 1]])",
+        "CALL apoc.number.format(1)",
+        "CALL apoc.path.expand(n, 'KNOWS>', '', 1, 2)",
+        "CALL apoc.algo.dijkstra(n, m, 'KNOWS', 'w')",
+    ] {
+        let info = classify_statement_governance(statement);
+        assert!(info.recognized, "{statement} must be recognized as a read");
+        assert!(
+            !info.contains_destructive_mutation,
+            "{statement} must not be destructive"
+        );
+    }
+}
+
+#[test]
+fn test_governance_does_not_confuse_identifiers_named_call() {
+    let info = classify_statement_governance("MATCH (n) RETURN n.call AS call");
+    assert!(info.recognized);
+    assert!(!info.contains_destructive_mutation);
+}
+
+#[test]
+fn test_governance_sql_backslash_and_dollar_quote_rules() {
+    use voyager_ogm::ast::{GovernanceSyntax, classify_statement_governance_for_syntax};
+
+    // SQL standard_conforming_strings: backslash is literal in '...' and "...", escapes only in E'...'.
+    for destructive in [
+        "WITH d AS (SELECT 'a\\' AS s) DELETE FROM zz_fix540_t",
+        "WITH d AS (SELECT 1 AS \"a\\\") DELETE FROM zz_fix540_dq --\"",
+        "WITH d AS (SELECT U&'a\\' AS s) DELETE FROM zz_fix540_u",
+        "WITH d AS (SELECT 1 AS U&\"a\\\") DELETE FROM zz_fix540_udq --\"",
+        "WITH x$$ AS (DELETE FROM zz_fix540_cte RETURNING *) SELECT 1",
+        "SELECT x$$ ; DELETE FROM zz_fix540_t",
+        "SELECT $$hello $tag$ world$$; DELETE FROM zz_fix540_t",
+        "SELECT /* outer /* inner */ still comment */ 1; DELETE FROM zz_fix540_t",
+        "SELECT 1 -- comment\rDELETE FROM zz_fix540_t",
+        "SELECT E'a\\\\' AS s; DELETE FROM zz_fix540_t",
+    ] {
+        let sql_info = classify_statement_governance_for_syntax(destructive, GovernanceSyntax::Sql);
+        assert!(
+            sql_info.contains_destructive_mutation,
+            "SQL rules must catch {destructive}: {sql_info:?}"
+        );
+        let unknown_info = classify_statement_governance(destructive);
+        assert!(
+            unknown_info.contains_destructive_mutation || !unknown_info.recognized,
+            "Unknown rules must block {destructive}: {unknown_info:?}"
+        );
+    }
+
+    // Unterminated E'...', nested /* /* */, or trailing unclosed $$ must fail closed under SQL rules.
+    for unclassifiable in [
+        "WITH d AS (SELECT E'a\\' AS s) DELETE FROM zz_fix540_t",
+        "SELECT /* outer /* inner */ 1",
+        "SELECT $$unterminated",
+        "SELECT x$$ ; DELETE FROM zz_fix540_t $$",
+    ] {
+        let sql_info =
+            classify_statement_governance_for_syntax(unclassifiable, GovernanceSyntax::Sql);
+        assert!(
+            !sql_info.recognized,
+            "unterminated SQL construct must not be recognized: {unclassifiable}"
+        );
+    }
+
+    // Valid SQL reads with trailing backslash in '...' / "..." stay allowed under SQL rules.
+    for valid_sql in [
+        "SELECT 'a\\' AS s",
+        "SELECT 1 AS \"a\\\"",
+        "SELECT /* outer /* inner */ */ 1",
+    ] {
+        let sql_info = classify_statement_governance_for_syntax(valid_sql, GovernanceSyntax::Sql);
+        assert!(sql_info.recognized, "valid SQL read blocked: {valid_sql}");
+        assert!(
+            !sql_info.contains_destructive_mutation,
+            "valid SQL read marked destructive: {valid_sql}"
+        );
+    }
+}
+
+#[test]
+fn test_governance_cypher_undirected_pattern_and_quotes() {
+    use voyager_ogm::ast::{GovernanceSyntax, classify_statement_governance_for_syntax};
+
+    // `--` is an undirected relationship in Cypher, not a line comment.
+    let del = classify_statement_governance_for_syntax(
+        "MATCH (a)--(b) DETACH DELETE a",
+        GovernanceSyntax::Cypher,
+    );
+    assert!(del.contains_destructive_mutation);
+    assert!(
+        classify_statement_governance("MATCH (a)--(b) DETACH DELETE a")
+            .contains_destructive_mutation
+    );
+
+    let read = classify_statement_governance_for_syntax(
+        "MATCH (a)--(b) RETURN count(a)",
+        GovernanceSyntax::Cypher,
+    );
+    assert!(read.recognized);
+    assert!(!read.contains_destructive_mutation);
+
+    // Escaped backslash before closing quote exposes DETACH DELETE; lone \' is unterminated.
+    let escaped = classify_statement_governance_for_syntax(
+        "MATCH (n) WHERE n.s = 'a\\\\' DETACH DELETE n",
+        GovernanceSyntax::Cypher,
+    );
+    assert!(escaped.contains_destructive_mutation);
+
+    let unterminated = classify_statement_governance_for_syntax(
+        "MATCH (n) WHERE n.s = 'a\\' RETURN n",
+        GovernanceSyntax::Cypher,
+    );
+    assert!(!unterminated.recognized);
+}
+
+#[test]
+fn test_governance_set_property_erasure_and_replace_all() {
+    use voyager_ogm::ast::{
+        GovernanceSyntax, LiteralValue, classify_statement_governance_for_syntax,
+    };
+    use voyager_ogm::{CompileOptions, Dialect, QueryBuilder, compile};
+
+    for destructive in [
+        "MATCH (n) SET n.p = null",
+        "MATCH (n) SET n.p = NULL RETURN n",
+        "MATCH (n) SET n['p'] = null",
+        "MATCH (n) SET n.a = 1, n.p = null",
+        "MATCH (n) SET n = {}",
+        "MATCH (n) SET n = {a: 1}",
+        "MATCH (n) SET n = $map",
+        "MATCH (n) SET n = m",
+        "CALL { WITH n SET n = {} } IN TRANSACTIONS",
+        "CALL (n) { SET n.p = null }",
+    ] {
+        let info = classify_statement_governance_for_syntax(destructive, GovernanceSyntax::Cypher);
+        assert!(
+            info.contains_destructive_mutation,
+            "{destructive} must be destructive: {info:?}"
+        );
+        assert_eq!(info.destructive_clause, Some("SET"), "{destructive}");
+    }
+
+    for allowed in [
+        "MATCH (n) SET n += {a: 1} RETURN n",
+        "MATCH (n) SET n += $map RETURN n",
+        "MATCH (n) SET n.p = 42 RETURN n",
+        "MATCH (n) SET n.p = 'null' RETURN n",
+        "MATCH (n) SET n.p = $val RETURN n",
+        "MATCH (n) SET n:Active RETURN n",
+    ] {
+        let info = classify_statement_governance_for_syntax(allowed, GovernanceSyntax::Cypher);
+        assert!(info.recognized, "{allowed} must be recognized");
+        assert!(
+            !info.contains_destructive_mutation,
+            "{allowed} must not be destructive: {info:?}"
+        );
+    }
+
+    let mut null_prop_builder = QueryBuilder::new();
+    null_prop_builder
+        .match_node(Some("n"), vec!["Person"])
+        .set_property("n", "p", LiteralValue::Null);
+    assert!(null_prop_builder.has_destructive_mutations());
+    let compiled = compile(
+        &null_prop_builder,
+        Dialect::Cypher,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(compiled.contains_destructive_mutation, Some(true));
+    assert_eq!(compiled.destructive_clause.as_deref(), Some("SET"));
+}
+
+#[test]
+fn test_governance_allows_new_read_forms_and_blocks_destructive_inside_each() {
+    for allowed in [
+        "CALL { MATCH (n) RETURN n } RETURN n",
+        "CALL (n) { MATCH (n) RETURN n } RETURN n",
+        "CYPHER 5 MATCH (n) RETURN n",
+        "CYPHER 25 MATCH (n) RETURN n",
+        "LET x = 1 RETURN x AS x",
+        "FILTER true RETURN 1 AS x",
+        "FOR x IN [1, 2, 3] RETURN x",
+        "PROFILE RETURN 1 AS x",
+        "PROFILE MATCH (n) RETURN n",
+        "CYPHER 25 PROFILE MATCH (n) RETURN n",
+        "CALL db.index.fulltext.queryNodes('idx', 'q') YIELD node RETURN node",
+        "CALL db.index.fulltext.queryRelationships('idx', 'q') YIELD relationship RETURN relationship",
+        "CALL db.index.vector.queryNodes('idx', 5, [0.1]) YIELD node RETURN node",
+        "CALL db.index.vector.queryRelationships('idx', 5, [0.1]) YIELD relationship RETURN relationship",
+        "CALL vector_search.search('idx', 1, [1.0]) YIELD node RETURN node",
+        "CALL text_search.search('idx', 'q') YIELD node RETURN node",
+        "CALL text_search.search_all('idx', 'q') YIELD node RETURN node",
+        "CALL db.idx.fulltext.queryNodes('idx', 'q') YIELD node RETURN node",
+        "CALL db.idx.vector.queryNodes('idx', 5, [0.1]) YIELD node RETURN node",
+    ] {
+        let info = classify_statement_governance(allowed);
+        assert!(info.recognized, "{allowed} must be recognized: {info:?}");
+        assert!(
+            !info.contains_destructive_mutation,
+            "{allowed} must not be destructive: {info:?}"
+        );
+    }
+
+    for blocked in [
+        "CALL { MATCH (n) DETACH DELETE n } RETURN 1",
+        "CALL (n) { MATCH (n) SET n = {} } RETURN 1",
+        "CALL { DO $$ BEGIN END $$ }",
+        "CYPHER 5 MATCH (n) DETACH DELETE n",
+        "CYPHER 25 MATCH (n) SET n.p = null",
+        "CYPHER 25",
+        "LET x = 1 MATCH (n) DETACH DELETE n",
+        "FILTER true MATCH (n) DELETE n",
+        "FOR x IN [1] MATCH (n) REMOVE n.p",
+        "PROFILE MATCH (n) DETACH DELETE n",
+        "PROFILE DO $$ BEGIN END $$",
+        "PROFILE",
+        "CALL db.index.fulltext.queryNodes('idx', 'q') YIELD node DETACH DELETE node",
+        "CALL db.index.vector.queryNodes('idx', 5, [0.1]) YIELD node SET node = {}",
+        "CALL vector_search.search('idx', 1, [1.0]) YIELD node DELETE node",
+        "CALL text_search.search_all('idx', 'q') YIELD node SET node.p = null",
+        "CALL db.idx.fulltext.queryNodes('idx', 'q') YIELD node DETACH DELETE node",
+        "CALL db.idx.vector.queryNodes('idx', 5, [0.1]) YIELD node DELETE node",
+    ] {
+        let info = classify_statement_governance(blocked);
+        assert!(
+            info.contains_destructive_mutation || !info.recognized,
+            "{blocked} must be blocked: {info:?}"
+        );
+    }
+}

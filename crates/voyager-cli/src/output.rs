@@ -594,10 +594,42 @@ pub(crate) struct AtomicFileWriter {
 pub(crate) fn open_atomic_file(path: &Path) -> io::Result<AtomicFileWriter> {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-    // Write through symlinks so the link itself survives and the target is updated.
+    let raw_str = path.to_string_lossy();
+    if path.as_os_str().is_empty() || raw_str.ends_with(['/', '\\']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+
+    let symlink_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(meta) = &symlink_meta
+        && meta.file_type().is_symlink()
+        && let Err(error) = fs::metadata(path)
+    {
+        if error.kind() == io::ErrorKind::NotFound {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is a dangling symlink", path.display()),
+            ));
+        }
+        return Err(error);
+    }
+
+    // Write through existing symlinks so the link itself survives and the target is updated.
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let permissions = match fs::metadata(&target) {
         Ok(metadata) => {
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a regular file", target.display()),
+                ));
+            }
             if metadata.permissions().readonly() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -613,6 +645,21 @@ pub(crate) fn open_atomic_file(path: &Path) -> io::Result<AtomicFileWriter> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let parent_metadata = fs::metadata(parent).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "{} is not a usable output directory: {error}",
+                parent.display()
+            ),
+        )
+    })?;
+    if !parent_metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a directory", parent.display()),
+        ));
+    }
     let name = target
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -655,6 +702,24 @@ impl AtomicFileWriter {
         self.writer.get_ref().sync_all()?;
         if let Some(permissions) = self.permissions.clone() {
             fs::set_permissions(&self.temp, permissions)?;
+        }
+        match fs::symlink_metadata(&self.target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} is a symlink", self.target.display()),
+                    ));
+                }
+                if !meta.file_type().is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} is not a regular file", self.target.display()),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         fs::rename(&self.temp, &self.target)?;
         self.committed = true;

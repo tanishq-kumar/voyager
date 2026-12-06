@@ -1,1 +1,1 @@
-MATCH p = (a:Person {name: $p0}) RETURN a.name AS a_name, path_length(p) AS len
+MATCH p = (a:Person {name: $__v0}) RETURN a.name AS a_name, path_length(p) AS len

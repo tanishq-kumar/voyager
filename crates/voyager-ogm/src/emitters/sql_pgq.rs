@@ -135,6 +135,34 @@ pub enum SqlPgqFlavor {
     DuckPgq,
 }
 
+/// Static type family of a list literal element, used to refuse PostgreSQL
+/// arrays whose literal elements cannot share one element type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListElementFamily {
+    Bool,
+    Numeric,
+    Text,
+    Json,
+    List,
+}
+
+/// Returns the static type family of a list element, or `None` when it is not
+/// statically known (`NULL`, parameters, properties, function calls, ...).
+fn list_element_family(node: &AstNode) -> Option<ListElementFamily> {
+    match node {
+        AstNode::Literal(LiteralValue::Bool(_)) => Some(ListElementFamily::Bool),
+        AstNode::Literal(LiteralValue::Int64(_) | LiteralValue::Float64(_)) => {
+            Some(ListElementFamily::Numeric)
+        }
+        AstNode::Literal(LiteralValue::String(_)) => Some(ListElementFamily::Text),
+        AstNode::Literal(LiteralValue::Map(_)) => Some(ListElementFamily::Json),
+        AstNode::Literal(LiteralValue::List(_)) | AstNode::ListLiteral(_) => {
+            Some(ListElementFamily::List)
+        }
+        _ => None,
+    }
+}
+
 /// Emits standardized ISO/IEC 9075-16:2023 SQL:PGQ `GRAPH_TABLE` queries.
 ///
 /// Labels in `IS` patterns are double-quoted (for example `IS "User"`), so
@@ -407,7 +435,7 @@ impl SqlPgqEmitter {
                     .to_string(),
             }),
             AstNode::Literal(lit) => {
-                let param_name = format!("p{}", self.param_counter);
+                let param_name = crate::emitters::generated_param_name(self.param_counter);
                 self.param_counter += 1;
                 self.buffer.push('$');
                 self.buffer.push_str(&param_name);
@@ -628,22 +656,76 @@ impl SqlPgqEmitter {
                 feature: "Pattern comprehension expressions (pattern_comp) - SQL:2023 PGQ GRAPH_TABLE does not support Cypher pattern comprehensions"
                     .to_string(),
             }),
-            AstNode::ListLiteral(items) => {
-                self.buffer.push('[');
-                for (i, &item) in items.iter().enumerate() {
-                    if i > 0 {
-                        self.buffer.push_str(", ");
-                    }
-                    self.emit_expression(arena, item, false)?;
-                }
-                self.buffer.push(']');
-                Ok(())
-            }
+            AstNode::ListLiteral(items) => self.emit_list_literal(arena, items),
             other => Err(Error::AstInvariantViolation(format!(
                 "Unsupported expression node kind: {}",
                 ast_node_kind(other)
             ))),
         }
+    }
+
+    /// Lowers a list literal to a standard SQL `ARRAY[...]` constructor.
+    ///
+    /// PostgreSQL rejects the bracket form `[a, b]` and cannot infer the type of
+    /// an untyped `$n` placeholder inside `ARRAY[...]`, so scalar literal
+    /// elements are wrapped in `CAST($__vN AS <type>)`. An empty list needs an
+    /// explicit element type on PostgreSQL (`ARRAY[]::TEXT[]`); DuckPGQ accepts
+    /// `[]`. PostgreSQL arrays are homogeneous, so a list whose literal elements
+    /// mix type families (for example an integer and a string) is refused there.
+    fn emit_list_literal(&mut self, arena: &QueryAstArena, items: &[NodeHandle]) -> Result<()> {
+        if items.is_empty() {
+            self.buffer.push_str(match self.flavor {
+                SqlPgqFlavor::Postgres => "ARRAY[]::TEXT[]",
+                SqlPgqFlavor::DuckPgq => "[]",
+            });
+            return Ok(());
+        }
+        if self.flavor == SqlPgqFlavor::Postgres {
+            let mut family: Option<ListElementFamily> = None;
+            for &item in items {
+                let Some(item_family) = list_element_family(arena.get(item)?) else {
+                    continue;
+                };
+                match family {
+                    None => family = Some(item_family),
+                    Some(existing) if existing != item_family => {
+                        return Err(Error::UnsupportedFeature {
+                            dialect: self.dialect_name.clone(),
+                            feature: "Heterogeneous list literal - PostgreSQL ARRAY[...] requires elements of a single compatible type".to_string(),
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        self.buffer.push_str("ARRAY[");
+        for (i, &item) in items.iter().enumerate() {
+            if i > 0 {
+                self.buffer.push_str(", ");
+            }
+            let cast = match arena.get(item)? {
+                AstNode::Literal(LiteralValue::Int64(_)) => Some("BIGINT"),
+                AstNode::Literal(LiteralValue::Float64(_)) => Some("DOUBLE PRECISION"),
+                AstNode::Literal(LiteralValue::Bool(_)) => Some("BOOLEAN"),
+                AstNode::Literal(LiteralValue::String(_)) => Some("TEXT"),
+                AstNode::Literal(LiteralValue::Map(_)) => Some(match self.flavor {
+                    SqlPgqFlavor::Postgres => "JSONB",
+                    SqlPgqFlavor::DuckPgq => "JSON",
+                }),
+                _ => None,
+            };
+            if let Some(sql_type) = cast {
+                self.buffer.push_str("CAST(");
+                self.emit_expression(arena, item, false)?;
+                self.buffer.push_str(" AS ");
+                self.buffer.push_str(sql_type);
+                self.buffer.push(')');
+            } else {
+                self.emit_expression(arena, item, false)?;
+            }
+        }
+        self.buffer.push(']');
+        Ok(())
     }
 
     fn emit_substring(&mut self, arena: &QueryAstArena, arguments: &[NodeHandle]) -> Result<()> {
@@ -1008,10 +1090,13 @@ impl SqlPgqEmitter {
         arena: &QueryAstArena,
         matches: &[NodeHandle],
     ) -> Result<()> {
-        for (m_idx, &match_handle) in matches.iter().enumerate() {
-            if m_idx > 0 {
-                self.buffer.push_str(", ");
-            }
+        // All path patterns come first, then a single WHERE: SQL/PGQ allows only
+        // one graph pattern WHERE clause after the comma-separated path list, so
+        // `MATCH (a) WHERE x, (b) WHERE y` is a syntax error. The predicates of
+        // every MATCH clause are combined as `(x) AND (y)`.
+        let mut where_clauses: Vec<NodeHandle> = Vec::new();
+        let mut first_path = true;
+        for &match_handle in matches {
             let match_node = arena.get(match_handle)?;
             if let AstNode::MatchClause {
                 optional,
@@ -1026,15 +1111,36 @@ impl SqlPgqEmitter {
                             .to_string(),
                     });
                 }
-                for (p_idx, &path_handle) in paths.iter().enumerate() {
-                    if p_idx > 0 {
+                for &path_handle in paths {
+                    if !first_path {
                         self.buffer.push_str(", ");
                     }
+                    first_path = false;
                     self.emit_path(arena, path_handle)?;
                 }
-
                 if let Some(wh) = where_clause {
-                    self.emit_where(arena, *wh)?;
+                    where_clauses.push(*wh);
+                }
+            }
+        }
+        match where_clauses.as_slice() {
+            [] => {}
+            [single] => self.emit_where(arena, *single)?,
+            many => {
+                self.buffer.push_str(" WHERE ");
+                for (i, &wh) in many.iter().enumerate() {
+                    if i > 0 {
+                        self.buffer.push_str(" AND ");
+                    }
+                    let AstNode::WhereClause { root_predicate } = arena.get(wh)? else {
+                        return Err(Error::AstInvariantViolation(format!(
+                            "Expected WhereClause, got {}",
+                            ast_node_kind(arena.get(wh)?)
+                        )));
+                    };
+                    self.buffer.push('(');
+                    self.emit_expression(arena, *root_predicate, false)?;
+                    self.buffer.push(')');
                 }
             }
         }
@@ -1172,7 +1278,45 @@ impl SqlPgqEmitter {
                 }
             }
         }
+        if self.flavor == SqlPgqFlavor::Postgres {
+            let mut total_paths = 0usize;
+            for &match_handle in matches {
+                if let AstNode::MatchClause { paths, .. } = arena.get(match_handle)? {
+                    total_paths += paths.len();
+                }
+            }
+            if total_paths > 1 {
+                return Err(Error::UnsupportedFeature {
+                    dialect: self.dialect_name.clone(),
+                    feature: "Multiple path patterns in one MATCH / GRAPH_TABLE clause - PostgreSQL 19 SQL/PGQ only supports a single path pattern per GRAPH_TABLE".to_string(),
+                });
+            }
+        }
         Ok(())
+    }
+
+    /// Opens the row source of an outer `SELECT`: `GRAPH_TABLE (g MATCH ... COLUMNS (`
+    /// for a graph pattern, or a derived table `(SELECT ` for a projection-only query.
+    fn open_row_source(&mut self, arena: &QueryAstArena, matches: &[NodeHandle]) -> Result<()> {
+        if matches.is_empty() {
+            self.buffer.push_str(" FROM (SELECT ");
+            return Ok(());
+        }
+        self.buffer.push_str(" FROM GRAPH_TABLE (");
+        self.buffer.push_str(&self.graph_name);
+        self.buffer.push_str(" MATCH ");
+        self.emit_matches_and_where(arena, matches)?;
+        self.buffer.push_str(" COLUMNS (");
+        Ok(())
+    }
+
+    /// Closes the row source opened by [`Self::open_row_source`].
+    fn close_row_source(&mut self, matches: &[NodeHandle]) {
+        if matches.is_empty() {
+            self.buffer.push_str(") AS \"_q\"");
+        } else {
+            self.buffer.push_str("))");
+        }
     }
 
     fn emit_columns(
@@ -1204,9 +1348,9 @@ impl SqlPgqEmitter {
                         self.buffer.push_str("), 0)");
                     }
                     AggregationFunc::Avg => {
-                        self.buffer.push_str("AVG(");
+                        self.buffer.push_str("CAST(AVG(");
                         self.emit_expression(arena, proj.expression, false)?;
-                        self.buffer.push(')');
+                        self.buffer.push_str(") AS DOUBLE PRECISION)");
                     }
                     AggregationFunc::Min => {
                         self.buffer.push_str("MIN(");
@@ -1498,7 +1642,11 @@ impl AstVisitor for SqlPgqEmitter {
                                 format!("COUNT(DISTINCT {quoted_inner})")
                             }
                             AggregationFunc::Sum => format!("COALESCE(SUM({quoted_inner}), 0)"),
-                            AggregationFunc::Avg => format!("AVG({quoted_inner})"),
+                            // PostgreSQL returns NUMERIC for AVG over integers;
+                            // casting keeps the result a float on every engine.
+                            AggregationFunc::Avg => {
+                                format!("CAST(AVG({quoted_inner}) AS DOUBLE PRECISION)")
+                            }
                             AggregationFunc::Min => format!("MIN({quoted_inner})"),
                             AggregationFunc::Max => format!("MAX({quoted_inner})"),
                             AggregationFunc::Collect => {
@@ -1571,13 +1719,7 @@ impl AstVisitor for SqlPgqEmitter {
                     }
                     self.buffer.push_str(item);
                 }
-                self.buffer.push_str(" FROM GRAPH_TABLE (");
-                self.buffer.push_str(&self.graph_name);
-                self.buffer.push_str(" MATCH ");
-
-                self.emit_matches_and_where(arena, matches)?;
-
-                self.buffer.push_str(" COLUMNS (");
+                self.open_row_source(arena, matches)?;
                 for (i, (expr_sql, alias)) in inner_columns.iter().enumerate() {
                     if i > 0 {
                         self.buffer.push_str(", ");
@@ -1586,7 +1728,7 @@ impl AstVisitor for SqlPgqEmitter {
                     self.buffer.push_str(" AS ");
                     self.buffer.push_str(&quote_sql_ident(alias));
                 }
-                self.buffer.push_str("))");
+                self.close_row_source(matches);
 
                 if !group_by_keys.is_empty() {
                     self.buffer.push_str(" GROUP BY ");
@@ -1606,19 +1748,20 @@ impl AstVisitor for SqlPgqEmitter {
                     }
                     self.buffer.push_str(&quote_sql_ident(&d.name));
                 }
-                self.buffer.push_str(" FROM GRAPH_TABLE (");
-                self.buffer.push_str(&self.graph_name);
-                self.buffer.push_str(" MATCH ");
-
-                self.emit_matches_and_where(arena, matches)?;
-
-                self.buffer.push_str(" COLUMNS (");
+                self.open_row_source(arena, matches)?;
                 for (i, proj) in projections_list.iter().enumerate() {
                     if i > 0 {
                         self.buffer.push_str(", ");
                     }
                     self.emit_expression(arena, proj.expression, false)?;
-                    if let Some(alias) = &disambiguated[i].emitted_alias {
+                    // A derived table has no GRAPH_TABLE property-name defaulting,
+                    // so every column is named explicitly there.
+                    let alias = if matches.is_empty() {
+                        Some(&disambiguated[i].name)
+                    } else {
+                        disambiguated[i].emitted_alias.as_ref()
+                    };
+                    if let Some(alias) = alias {
                         self.buffer.push_str(" AS ");
                         self.buffer.push_str(&quote_sql_ident(alias));
                     }
@@ -1629,7 +1772,25 @@ impl AstVisitor for SqlPgqEmitter {
                     self.buffer.push_str(" AS ");
                     self.buffer.push_str(&quote_sql_ident(alias));
                 }
-                self.buffer.push_str("))");
+                self.close_row_source(matches);
+            } else if matches.is_empty() {
+                // Projection-only query (`RETURN 1 AS x`): there is no graph pattern,
+                // and GRAPH_TABLE requires one, so emit a plain SELECT.
+                self.buffer.push_str(prefix);
+                self.buffer.push_str(if distinct {
+                    "SELECT DISTINCT "
+                } else {
+                    "SELECT "
+                });
+                for (i, proj) in projections_list.iter().enumerate() {
+                    if i > 0 {
+                        self.buffer.push_str(", ");
+                    }
+                    self.emit_expression(arena, proj.expression, false)?;
+                    self.buffer.push_str(" AS ");
+                    self.buffer
+                        .push_str(&quote_sql_ident(&disambiguated[i].name));
+                }
             } else {
                 self.buffer.push_str(prefix);
                 self.buffer.push_str(if distinct {
@@ -1700,16 +1861,16 @@ mod tests {
         let (arena, root) = builder.build();
         let mut emitter = SqlPgqEmitter::new("g");
         let compiled = emitter.visit_query(&arena, root).unwrap();
-        let p0 = compiled.parameters.get("p0").cloned().unwrap();
+        let p0 = compiled.parameters.get("__v0").cloned().unwrap();
         (compiled.statement, format!("{p0:?}"))
     }
 
     #[test]
     fn sql_pgq_string_predicates_avoid_like_wildcards() {
         let cases = [
-            (BinaryOp::StartsWith, "starts_with(p.name, $p0)"),
-            (BinaryOp::Contains, "strpos(p.name, $p0) > 0"),
-            (BinaryOp::EndsWith, "right(p.name, length($p0)) = $p0"),
+            (BinaryOp::StartsWith, "starts_with(p.name, $__v0)"),
+            (BinaryOp::Contains, "strpos(p.name, $__v0) > 0"),
+            (BinaryOp::EndsWith, "right(p.name, length($__v0)) = $__v0"),
         ];
         for (op, expected) in cases {
             let (statement, param) = string_predicate_statement(op, "10%_\\x");
@@ -1983,14 +2144,14 @@ mod tests {
 
         assert_eq!(
             compiled.statement,
-            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE p.name IN ($p0, $p1) COLUMNS (p.name))"
+            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE p.name IN ($__v0, $__v1) COLUMNS (p.name))"
         );
         assert_eq!(
-            compiled.parameters.get("p0"),
+            compiled.parameters.get("__v0"),
             Some(&LiteralValue::String("Alice".into()))
         );
         assert_eq!(
-            compiled.parameters.get("p1"),
+            compiled.parameters.get("__v1"),
             Some(&LiteralValue::String("Bob".into()))
         );
     }
@@ -2005,7 +2166,7 @@ mod tests {
         assert!(
             compiled
                 .statement
-                .contains("WHERE p.name NOT IN ($p0) COLUMNS"),
+                .contains("WHERE p.name NOT IN ($__v0) COLUMNS"),
             "statement was {}",
             compiled.statement
         );
@@ -2070,7 +2231,7 @@ mod tests {
         assert!(
             compiled
                 .statement
-                .contains("WHERE NOT (p.name IN ($p0)) COLUMNS"),
+                .contains("WHERE NOT (p.name IN ($__v0)) COLUMNS"),
             "statement was {}",
             compiled.statement
         );
@@ -2095,7 +2256,7 @@ mod tests {
 
         assert!(
             compiled.statement.contains(
-                "WHERE ((p.age > $min_age) OR (p.city = $p0)) AND NOT ((p.age > $min_age) AND (p.city = $p0))"
+                "WHERE ((p.age > $min_age) OR (p.city = $__v0)) AND NOT ((p.age > $min_age) AND (p.city = $__v0))"
             ),
             "statement was {}",
             compiled.statement
@@ -2103,7 +2264,7 @@ mod tests {
         assert!(!compiled.statement.contains(" XOR "));
         assert_eq!(compiled.parameters.len(), 1);
         assert_eq!(
-            compiled.parameters.get("p0"),
+            compiled.parameters.get("__v0"),
             Some(&LiteralValue::String("Paris".into()))
         );
     }
@@ -2154,9 +2315,12 @@ mod tests {
 
         assert_eq!(
             compiled.statement,
-            "SELECT \"name\", \"age\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.name, p.age, p.age + $p0 AS \"_ord_0\")) ORDER BY \"_ord_0\" ASC NULLS LAST"
+            "SELECT \"name\", \"age\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.name, p.age, p.age + $__v0 AS \"_ord_0\")) ORDER BY \"_ord_0\" ASC NULLS LAST"
         );
-        assert_eq!(compiled.parameters.get("p0"), Some(&LiteralValue::Int64(1)));
+        assert_eq!(
+            compiled.parameters.get("__v0"),
+            Some(&LiteralValue::Int64(1))
+        );
     }
 
     #[test]
@@ -2215,9 +2379,12 @@ mod tests {
 
         assert_eq!(
             compiled.statement,
-            "SELECT \"name\", \"city\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.name, p.city, p.age AS \"_ord_0\", p.age + $p0 AS \"_ord_1\")) ORDER BY \"_ord_0\" ASC NULLS LAST, \"city\" DESC NULLS FIRST, \"_ord_1\" ASC NULLS LAST"
+            "SELECT \"name\", \"city\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.name, p.city, p.age AS \"_ord_0\", p.age + $__v0 AS \"_ord_1\")) ORDER BY \"_ord_0\" ASC NULLS LAST, \"city\" DESC NULLS FIRST, \"_ord_1\" ASC NULLS LAST"
         );
-        assert_eq!(compiled.parameters.get("p0"), Some(&LiteralValue::Int64(1)));
+        assert_eq!(
+            compiled.parameters.get("__v0"),
+            Some(&LiteralValue::Int64(1))
+        );
     }
 
     #[test]
@@ -2400,7 +2567,7 @@ mod tests {
 
         assert_eq!(
             compiled.statement,
-            "SELECT COALESCE(SUM(\"age\"), 0) AS \"total_age\", COALESCE(ARRAY_AGG(\"age\") FILTER (WHERE \"age\" IS NOT NULL), '{}') AS \"ages\" FROM GRAPH_TABLE (g MATCH (n IS \"Person\") WHERE $p0 COLUMNS (n.age AS \"age\"))"
+            "SELECT COALESCE(SUM(\"age\"), 0) AS \"total_age\", COALESCE(ARRAY_AGG(\"age\") FILTER (WHERE \"age\" IS NOT NULL), '{}') AS \"ages\" FROM GRAPH_TABLE (g MATCH (n IS \"Person\") WHERE $__v0 COLUMNS (n.age AS \"age\"))"
         );
     }
 
@@ -2501,7 +2668,7 @@ mod tests {
 
         assert_eq!(
             compiled.statement,
-            "SELECT COALESCE(SUM(\"age\"), 0) AS \"total_age\", COALESCE(ARRAY_AGG(\"age\") FILTER (WHERE \"age\" IS NOT NULL), []) AS \"ages\" FROM GRAPH_TABLE (g MATCH (n IS \"Person\") WHERE $p0 COLUMNS (n.age AS \"age\"))"
+            "SELECT COALESCE(SUM(\"age\"), 0) AS \"total_age\", COALESCE(ARRAY_AGG(\"age\") FILTER (WHERE \"age\" IS NOT NULL), []) AS \"ages\" FROM GRAPH_TABLE (g MATCH (n IS \"Person\") WHERE $__v0 COLUMNS (n.age AS \"age\"))"
         );
     }
 
@@ -2542,7 +2709,11 @@ mod tests {
     fn sql_pgq_function_form_aggregates_use_the_outer_select() {
         let cases = [
             ("count", "cnt", "COUNT(\"amount\")"),
-            ("avg", "avg_amount", "AVG(\"amount\")"),
+            (
+                "avg",
+                "avg_amount",
+                "CAST(AVG(\"amount\") AS DOUBLE PRECISION)",
+            ),
             ("min", "min_amount", "MIN(\"amount\")"),
             ("max", "max_amount", "MAX(\"amount\")"),
         ];
@@ -2938,7 +3109,7 @@ mod tests {
             let compiled = em.visit_query(&arena, root).unwrap();
             assert_eq!(
                 compiled.statement,
-                "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (SUBSTRING(p.name, CAST(($p0) + 1 AS INTEGER), CAST($p1 AS INTEGER)) AS \"s3\", SUBSTRING(p.name, CAST(($p2) + 1 AS INTEGER)) AS \"s2\", SUBSTRING(p.name, CAST(($start) + 1 AS INTEGER), CAST($len AS INTEGER)) AS \"sp\", SUBSTRING(p.name, CAST((p.age - $p3) + 1 AS INTEGER), CAST($p4 AS INTEGER)) AS \"se\"))"
+                "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (SUBSTRING(p.name, CAST(($__v0) + 1 AS INTEGER), CAST($__v1 AS INTEGER)) AS \"s3\", SUBSTRING(p.name, CAST(($__v2) + 1 AS INTEGER)) AS \"s2\", SUBSTRING(p.name, CAST(($start) + 1 AS INTEGER), CAST($len AS INTEGER)) AS \"sp\", SUBSTRING(p.name, CAST((p.age - $__v3) + 1 AS INTEGER), CAST($__v4 AS INTEGER)) AS \"se\"))"
             );
         }
     }
@@ -2957,7 +3128,7 @@ mod tests {
         let pg = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
         assert_eq!(
             pg.statement,
-            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (STRING_TO_ARRAY(p.name, $p0) AS \"parts\"))"
+            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (STRING_TO_ARRAY(p.name, $__v0) AS \"parts\"))"
         );
 
         let duck = SqlPgqEmitter::new("g")
@@ -2966,7 +3137,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             duck.statement,
-            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (STRING_SPLIT(p.name, $p0) AS \"parts\"))"
+            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (STRING_SPLIT(p.name, $__v0) AS \"parts\"))"
         );
     }
 
@@ -2996,7 +3167,7 @@ mod tests {
             let compiled = emitter.visit_query(&arena, root).unwrap();
             assert_eq!(
                 compiled.statement,
-                "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (CAST(p.age AS TEXT) AS \"s\", CAST(p.age_str AS BIGINT) AS \"i\", CAST(p.age AS DOUBLE PRECISION) AS \"f\", CAST($p0 AS BOOLEAN) AS \"b\"))"
+                "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (CAST(p.age AS TEXT) AS \"s\", CAST(p.age_str AS BIGINT) AS \"i\", CAST(p.age AS DOUBLE PRECISION) AS \"f\", CAST($__v0 AS BOOLEAN) AS \"b\"))"
             );
         }
     }
@@ -3060,7 +3231,7 @@ mod tests {
         let pg = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
         assert_eq!(
             pg.statement,
-            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (ROUND(CAST(p.score AS NUMERIC), CAST($p0 AS INTEGER)) AS \"r2\", ROUND(p.score) AS \"r1\"))"
+            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (ROUND(CAST(p.score AS NUMERIC), CAST($__v0 AS INTEGER)) AS \"r2\", ROUND(p.score) AS \"r1\"))"
         );
 
         let duck = SqlPgqEmitter::new("g")
@@ -3069,7 +3240,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             duck.statement,
-            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (ROUND(p.score, $p0) AS \"r2\", ROUND(p.score) AS \"r1\"))"
+            "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (ROUND(p.score, $__v0) AS \"r2\", ROUND(p.score) AS \"r1\"))"
         );
     }
 

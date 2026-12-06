@@ -238,12 +238,12 @@ def test_query_expressions_with_expanded_types():
         .return_("n")
     )
     compiled = q.compile("cypher")
-    assert "$p0" in compiled.statement
-    assert "$p1" in compiled.statement
-    assert "$p2" in compiled.statement
-    assert compiled.parameters["p0"] == str(u)
-    assert compiled.parameters["p1"] == "2026-01-01"
-    assert abs(compiled.parameters["p2"] - 99.95) < 1e-6
+    assert "$__v0" in compiled.statement
+    assert "$__v1" in compiled.statement
+    assert "$__v2" in compiled.statement
+    assert compiled.parameters["__v0"] == str(u)
+    assert compiled.parameters["__v1"] == "2026-01-01"
+    assert abs(compiled.parameters["__v2"] - 99.95) < 1e-6
 
 
 # ---------------------------------------------------------------------------

@@ -62,7 +62,7 @@ def test_issue_271_correct_form_puts_the_filter_in_the_with_clause() -> None:
         "projections": [["expr", ["ident", "n"], None]],
     }
     compiled = compile_cypher(spec)
-    assert compiled["statement"] == ("MATCH (p:Person) WITH p.name AS n WHERE n > $p0 RETURN n")
+    assert compiled["statement"] == ("MATCH (p:Person) WITH p.name AS n WHERE n > $__v0 RETURN n")
 
 
 def test_mutation_after_with_rejects_a_dropped_match_variable() -> None:
@@ -90,7 +90,7 @@ def test_mutation_after_with_accepts_a_projected_name() -> None:
         "projections": [["field", "p", "name", None]],
     }
     compiled = compile_cypher(spec)
-    assert compiled["statement"] == ("MATCH (p:Person) WITH p AS p SET p.age = $p0 RETURN p.name")
+    assert compiled["statement"] == ("MATCH (p:Person) WITH p AS p SET p.age = $__v0 RETURN p.name")
 
 
 def test_with_replaces_scope_with_the_names_it_projects() -> None:
@@ -240,7 +240,7 @@ def test_with_where_can_read_a_projected_alias_but_not_an_unknown_name() -> None
         "projections": [["expr", ["ident", "n"], None]],
     }
     assert compile_cypher(valid)["statement"].startswith(
-        "MATCH (p:Person) WITH p.name AS n WHERE n = $p0"
+        "MATCH (p:Person) WITH p.name AS n WHERE n = $__v0"
     )
 
     invalid = {
@@ -270,7 +270,7 @@ def test_linear_let_binds_from_its_own_entry_onward() -> None:
         "projections": [["field", "p", "name", None]],
     }
     assert compile_cypher(valid)["statement"].startswith(
-        "MATCH (p:Person) WITH *, $p0 AS limit WHERE limit > $p1"
+        "MATCH (p:Person) WITH *, $__v0 AS limit WHERE limit > $__v1"
     )
 
     invalid = {
@@ -316,13 +316,22 @@ def test_pattern_comprehension_variables_are_local() -> None:
         "projections": [
             [
                 "expr",
-                ["pattern_comp", [["node", "friend", ["Person"]]], None, ["ident", "friend"]],
+                [
+                    "pattern_comp",
+                    [
+                        ["node", "p", []],
+                        ["edge", "outgoing", ["KNOWS"], None],
+                        ["node", "friend", ["Person"]],
+                    ],
+                    None,
+                    ["ident", "friend"],
+                ],
                 "friends",
             ]
         ],
     }
     assert compile_cypher(valid)["statement"] == (
-        "MATCH (p:Person) RETURN [(friend:Person) | friend] AS friends"
+        "MATCH (p:Person) RETURN [(p)-[:KNOWS]->(friend:Person) | friend] AS friends"
     )
 
     invalid = {
@@ -331,7 +340,16 @@ def test_pattern_comprehension_variables_are_local() -> None:
         "projections": [
             [
                 "expr",
-                ["pattern_comp", [["node", "friend", ["Person"]]], None, ["ident", "friend"]],
+                [
+                    "pattern_comp",
+                    [
+                        ["node", "p", []],
+                        ["edge", "outgoing", ["KNOWS"], None],
+                        ["node", "friend", ["Person"]],
+                    ],
+                    None,
+                    ["ident", "friend"],
+                ],
                 "friends",
             ]
         ],
@@ -505,7 +523,7 @@ def test_with_where_may_read_the_scope_before_the_with() -> None:
         "projections": [["expr", ["ident", "name"], None]],
     }
     assert compile_cypher(spec)["statement"] == (
-        "MATCH (p:Person) WITH p.name AS name WHERE p.age > $p0 RETURN name"
+        "MATCH (p:Person) WITH p.name AS name WHERE p.age > $__v0 RETURN name"
     )
 
 
@@ -693,8 +711,8 @@ DISTINCT_ORDER_BY_CASES: list[tuple[str, dict[str, Any], tuple[Any, ...]]] = [
         },
         (
             "accept",
-            "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.city + $p0 ASC",
-            {"p0": 1},
+            "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.city + $__v0 ASC",
+            {"__v0": 1},
         ),
     ),
     (

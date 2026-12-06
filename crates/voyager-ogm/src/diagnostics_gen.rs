@@ -893,7 +893,7 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         why: "Both the compiled query and the `parameters={...}` argument to `execute()` defined the same parameter key.",
         fix: "Use distinct parameter names for runtime parameters so they do not shadow compiler-generated parameter bindings.",
         engines: &["all"],
-        example: "# Avoid reusing compiled parameter keys such as `p0` in runtime `parameters`.\nsession.execute(query, parameters={\"user_name\": \"Ada\"})\n",
+        example: "# Avoid reusing compiled parameter keys such as `__v0` in runtime `parameters` (names starting with `__v` are reserved for compiled literals).\nsession.execute(query, parameters={\"user_name\": \"Ada\"})\n",
         rust: true,
     },
     DiagnosticEntry {
@@ -960,5 +960,18 @@ pub const DIAGNOSTICS: &[DiagnosticEntry] = &[
         engines: &["all"],
         example: "# Raise the CLI row cap so no rows are dropped:\n# voyager exec -p local --all 'MATCH (n) RETURN n'\n",
         rust: true,
+    },
+    DiagnosticEntry {
+        code: "PROFILE_GUARDRAIL_OVERRIDDEN",
+        severity: "warning",
+        area: "cli",
+        cause_kind: "user",
+        raised_as: "warning",
+        summary: "A migration CLI flag loosened a guardrail that the active profile set.",
+        why: "`voyager migrate` merged the profile's `read_only` or `protected` guardrail, then `--no-read-only` or `--no-protected` asked to turn it off. The CLI warns and asks for confirmation before connecting.",
+        fix: "Answer the confirmation prompt, pass `--yes` in scripts, or drop the `--no-*` flag to keep the profile guardrail.",
+        engines: &["all"],
+        example: "# Confirmation is required before a profile guardrail is loosened:\n# voyager migrate apply --profile ro --no-read-only\n",
+        rust: false,
     },
 ];

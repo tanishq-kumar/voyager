@@ -232,10 +232,10 @@ def test_compile_graph_table_matching_query1():
 
     assert "FROM GRAPH_TABLE (university_pg MATCH" in stmt
     assert '(s IS "Student") -[e IS "enrolled_in"]-> (sch IS "School")' in stmt
-    assert "WHERE s.age >= $p0" in stmt
+    assert "WHERE s.age >= $__v0" in stmt
     assert 'COLUMNS (s.name AS "s_name", sch.name AS "sch_name", e.year AS "enroll_year")' in stmt
     assert 'ORDER BY "s_name" ASC NULLS LAST' in stmt
-    assert compiled.parameters == {"p0": 20}
+    assert compiled.parameters == {"__v0": 20}
 
 
 def test_compile_graph_table_matching_query2():
@@ -273,10 +273,10 @@ def test_compile_variable_length_paths_query():
     stmt = compiled.statement
 
     assert "FROM GRAPH_TABLE (social_net_pg MATCH" in stmt
-    assert '(p1 IS "Person" WHERE p1.name = $p0) -[k IS "knows"]->{1,3} (p2 IS "Person")' in stmt
+    assert '(p1 IS "Person" WHERE p1.name = $__v0) -[k IS "knows"]->{1,3} (p2 IS "Person")' in stmt
     assert 'COLUMNS (p1.name AS "start_person", p2.name AS "reachable_person")' in stmt
     assert 'ORDER BY "reachable_person" ASC NULLS LAST' in stmt
-    assert compiled.parameters == {"p0": "Alice"}
+    assert compiled.parameters == {"__v0": "Alice"}
 
 
 def test_compile_aggregations_grouping_query():
@@ -291,7 +291,7 @@ def test_compile_aggregations_grouping_query():
     stmt = compiled.statement
 
     assert (
-        'SELECT "dept", COUNT("id") AS "emp_count", AVG("salary") AS "avg_salary" FROM GRAPH_TABLE ('
+        'SELECT "dept", COUNT("id") AS "emp_count", CAST(AVG("salary") AS DOUBLE PRECISION) AS "avg_salary" FROM GRAPH_TABLE ('
         in stmt
     )
     assert 'FROM GRAPH_TABLE (corp_pg MATCH (e IS "Employee")' in stmt

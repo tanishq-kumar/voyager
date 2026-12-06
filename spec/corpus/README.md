@@ -278,7 +278,7 @@ object in `scenario.json`:
 
 ```json
 "reference_cypher": {
-  "statement": "MATCH (n:Person) WHERE n.age <> $p0 RETURN n.name",
+  "statement": "MATCH (n:Person) WHERE n.age <> $__v0 RETURN n.name",
   "reason": "Current Cypher emitter writes != instead of <> (#...)",
   "params": {}
 }

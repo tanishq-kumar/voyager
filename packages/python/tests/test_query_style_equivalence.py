@@ -7,7 +7,7 @@ Verifies that all ergonomic query authoring approaches supported by Voyager OGM:
 4. Step-by-Step Memgraph / GQLAlchemy Chaining (Query.match().node(...).to(...).node(...))
 5. Single-Call Helper Chaining (Query.match_node("p", "Person"))
 
-produce 100% equivalent ASTs, identical parameter extraction ($p0, $p1),
+produce 100% equivalent ASTs, identical parameter extraction ($__v0, $__v1),
 and identical compiled outputs across openCypher and ISO GQL.
 """
 
@@ -101,8 +101,8 @@ def test_single_node_query_styles_equivalence():
     c3 = q3.compile("cypher")
     c4 = q4.compile("cypher")
 
-    expected_statement = "MATCH (p:Person) WHERE p.age > $p0 RETURN p.name ORDER BY p.age ASC"
-    expected_params = {"p0": 30}
+    expected_statement = "MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name ORDER BY p.age ASC"
+    expected_params = {"__v0": 30}
 
     assert c1.statement == expected_statement
     assert c2.statement == expected_statement
@@ -154,8 +154,8 @@ def test_multi_hop_traversal_styles_equivalence():
     c3 = q3.compile("cypher")
     c4 = q4.compile("cypher")
 
-    expected_statement = "MATCH (a:Person {name: $p0})-[r:KNOWS]->(b:Person) RETURN b.name"
-    expected_params = {"p0": "Alice"}
+    expected_statement = "MATCH (a:Person {name: $__v0})-[r:KNOWS]->(b:Person) RETURN b.name"
+    expected_params = {"__v0": "Alice"}
 
     assert c1.statement == expected_statement
     assert c2.statement == expected_statement

@@ -72,7 +72,7 @@ fn test_merge_upsert_with_on_create_and_on_match_set() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MERGE (p:User) ON CREATE SET p.created_at = $p0, p.status = $p1 ON MATCH SET p.updated_at = $p2"
+        "MERGE (p:User) ON CREATE SET p.created_at = $__v0, p.status = $__v1 ON MATCH SET p.updated_at = $__v2"
     );
     assert_eq!(res.parameters.len(), 3);
 
@@ -104,14 +104,14 @@ fn test_match_then_set_property_mutation() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (p:Person) WHERE p.id = $p0 SET p.status = $p1, p.verified_year = $p2 RETURN p.name"
+        "MATCH (p:Person) WHERE p.id = $__v0 SET p.status = $__v1, p.verified_year = $__v2 RETURN p.name"
     );
     assert_eq!(
-        res.parameters.get("p0").unwrap(),
+        res.parameters.get("__v0").unwrap(),
         &voyager_ogm::ast::LiteralValue::Int64(101)
     );
     assert_eq!(
-        res.parameters.get("p1").unwrap(),
+        res.parameters.get("__v1").unwrap(),
         &voyager_ogm::ast::LiteralValue::String("VERIFIED".into())
     );
 }
@@ -131,7 +131,7 @@ fn test_detach_delete_entity_mutation() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (p:Person) WHERE p.banned = $p0 DETACH DELETE p"
+        "MATCH (p:Person) WHERE p.banned = $__v0 DETACH DELETE p"
     );
 }
 
@@ -150,7 +150,7 @@ fn test_remove_property_mutation() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (p:User) WHERE p.id = $p0 REMOVE p.temporary_token"
+        "MATCH (p:User) WHERE p.id = $__v0 REMOVE p.temporary_token"
     );
 }
 
@@ -170,11 +170,14 @@ fn test_create_node_with_props() {
 
     let mut cypher = CypherEmitter::new();
     let res = cypher.visit_query(&arena, root).unwrap();
-    assert_eq!(res.statement, "CREATE (p:Person {id: $p0, name: $p1})");
+    assert_eq!(res.statement, "CREATE (p:Person {id: $__v0, name: $__v1})");
 
     let mut gql = IsoGqlEmitter::new();
     let res_gql = gql.visit_query(&arena, root).unwrap();
-    assert_eq!(res_gql.statement, "INSERT (p:Person {id: $p0, name: $p1})");
+    assert_eq!(
+        res_gql.statement,
+        "INSERT (p:Person {id: $__v0, name: $__v1})"
+    );
 }
 
 #[test]
@@ -204,7 +207,7 @@ fn test_create_path_with_props() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "CREATE (a:Person {name: $p0})-[t:TX {amount: $p1}]->(b:Person {name: $p2})"
+        "CREATE (a:Person {name: $__v0})-[t:TX {amount: $__v1}]->(b:Person {name: $__v2})"
     );
 }
 
@@ -225,10 +228,10 @@ fn test_create_path_with_prop_exprs_uses_parameters_and_literals() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "CREATE (a:Person {email: $email, name: $p0})"
+        "CREATE (a:Person {email: $email, name: $__v0})"
     );
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&LiteralValue::String("Alice".into()))
     );
     assert_eq!(res.parameters.len(), 1);
@@ -250,7 +253,7 @@ fn test_match_edge_with_prop_exprs_keeps_hops() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (a:Person)-[r:KNOWS*1..3 {since: $p0}]->(b:Person) RETURN b.name AS n"
+        "MATCH (a:Person)-[r:KNOWS*1..3 {since: $__v0}]->(b:Person) RETURN b.name AS n"
     );
 }
 
@@ -267,7 +270,7 @@ fn test_incoming_and_undirected_prop_expr_edges() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (b:Person)<-[r:KNOWS {since: $p0}]-(a:Person)"
+        "MATCH (b:Person)<-[r:KNOWS {since: $__v0}]-(a:Person)"
     );
 
     let mut undirected = QueryBuilder::new();
@@ -281,7 +284,7 @@ fn test_incoming_and_undirected_prop_expr_edges() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (a:Person)-[r:KNOWS {since: $p0}]-(b:Person)"
+        "MATCH (a:Person)-[r:KNOWS {since: $__v0}]-(b:Person)"
     );
 }
 
@@ -342,7 +345,7 @@ fn test_merge_with_on_create_and_match_set_dedup() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MERGE (p:Person {id: $p0}) ON CREATE SET p.name = $p1, p.age = $p2 ON MATCH SET p.name = $p1, p.age = $p2"
+        "MERGE (p:Person {id: $__v0}) ON CREATE SET p.name = $__v1, p.age = $__v2 ON MATCH SET p.name = $__v1, p.age = $__v2"
     );
     assert_eq!(res.parameters.len(), 3);
 }
@@ -359,7 +362,7 @@ fn test_merge_fold_eq() {
 
     let mut cypher = CypherEmitter::new();
     let res = cypher.visit_query(&arena, root).unwrap();
-    assert_eq!(res.statement, "MERGE (p:Person {name: $p0})");
+    assert_eq!(res.statement, "MERGE (p:Person {name: $__v0})");
 }
 
 #[test]
@@ -395,20 +398,20 @@ fn test_create_relationship_between_matched_nodes_all_dialects() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (a:Person) WHERE a.id = $p0 MATCH (b:Person) WHERE b.id = $p1 CREATE (a)-[:KNOWS {since: $p2}]->(b)"
+        "MATCH (a:Person) WHERE a.id = $__v0 MATCH (b:Person) WHERE b.id = $__v1 CREATE (a)-[:KNOWS {since: $__v2}]->(b)"
     );
-    assert_eq!(res.parameters.get("p0"), Some(&LiteralValue::Int64(1)));
-    assert_eq!(res.parameters.get("p1"), Some(&LiteralValue::Int64(2)));
-    assert_eq!(res.parameters.get("p2"), Some(&LiteralValue::Int64(2024)));
+    assert_eq!(res.parameters.get("__v0"), Some(&LiteralValue::Int64(1)));
+    assert_eq!(res.parameters.get("__v1"), Some(&LiteralValue::Int64(2)));
+    assert_eq!(res.parameters.get("__v2"), Some(&LiteralValue::Int64(2024)));
 
     let mut gql = IsoGqlEmitter::new();
     let res_gql = gql.visit_query(&arena, root).unwrap();
     assert_eq!(
         res_gql.statement,
-        "MATCH (a:Person) WHERE a.id = $p0 MATCH (b:Person) WHERE b.id = $p1 INSERT (a)-[:KNOWS {since: $p2}]->(b)"
+        "MATCH (a:Person) WHERE a.id = $__v0 MATCH (b:Person) WHERE b.id = $__v1 INSERT (a)-[:KNOWS {since: $__v2}]->(b)"
     );
     assert_eq!(
-        res_gql.parameters.get("p2"),
+        res_gql.parameters.get("__v2"),
         Some(&LiteralValue::Int64(2024))
     );
 
@@ -416,10 +419,10 @@ fn test_create_relationship_between_matched_nodes_all_dialects() {
     let res_age = age.visit_query(&arena, root).unwrap();
     assert_eq!(
         res_age.statement,
-        "SELECT * FROM cypher('test_graph', $$ MATCH (a:Person) WHERE a.id = $p0 MATCH (b:Person) WHERE b.id = $p1 CREATE (a)-[:KNOWS {since: $p2}]->(b) $$, %s) AS (\"result\" agtype)"
+        "SELECT * FROM cypher('test_graph', $$ MATCH (a:Person) WHERE a.id = $__v0 MATCH (b:Person) WHERE b.id = $__v1 CREATE (a)-[:KNOWS {since: $__v2}]->(b) $$, %s) AS (\"result\" agtype)"
     );
     assert_eq!(
-        res_age.parameters.get("p2"),
+        res_age.parameters.get("__v2"),
         Some(&LiteralValue::Int64(2024))
     );
 }
@@ -447,9 +450,9 @@ fn test_create_relationship_direction_and_variable_alias() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (a:Person) MATCH (b:Person) CREATE (a)<-[r:KNOWS {since: $p0}]-(b)"
+        "MATCH (a:Person) MATCH (b:Person) CREATE (a)<-[r:KNOWS {since: $__v0}]-(b)"
     );
-    assert_eq!(res.parameters.get("p0"), Some(&LiteralValue::Int64(2024)));
+    assert_eq!(res.parameters.get("__v0"), Some(&LiteralValue::Int64(2024)));
 }
 
 #[test]
@@ -548,17 +551,17 @@ fn test_merge_relationship_with_key_and_set_properties() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (a:Person) MATCH (b:Person) MERGE (a)-[r:RATED {key: $p0}]->(b) ON CREATE SET r.note = $p1, r.score = $p2 ON MATCH SET r.note = $p1"
+        "MATCH (a:Person) MATCH (b:Person) MERGE (a)-[r:RATED {key: $__v0}]->(b) ON CREATE SET r.note = $__v1, r.score = $__v2 ON MATCH SET r.note = $__v1"
     );
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&LiteralValue::String("k1".into()))
     );
     assert_eq!(
-        res.parameters.get("p1"),
+        res.parameters.get("__v1"),
         Some(&LiteralValue::String("n".into()))
     );
-    assert_eq!(res.parameters.get("p2"), Some(&LiteralValue::Int64(5)));
+    assert_eq!(res.parameters.get("__v2"), Some(&LiteralValue::Int64(5)));
 
     let mut gql = IsoGqlEmitter::new();
     match gql.visit_query(&arena, root).unwrap_err() {

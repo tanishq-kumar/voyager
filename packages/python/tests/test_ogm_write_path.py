@@ -61,25 +61,25 @@ def test_create_instance_cypher():
     p = Person(id=1, name="Ada", age=36)
     q = Query.create(p)
     compiled = q.compile("cypher")
-    assert compiled.statement == "CREATE (_person_0:Person {id: $p0, name: $p1, age: $p2})"
-    assert compiled.parameters == {"p0": 1, "p1": "Ada", "p2": 36}
+    assert compiled.statement == "CREATE (_person_0:Person {id: $__v0, name: $__v1, age: $__v2})"
+    assert compiled.parameters == {"__v0": 1, "__v1": "Ada", "__v2": 36}
 
 
 def test_create_instance_iso_gql():
     p = Person(id=1, name="Ada", age=36)
     q = Query.create(p)
     compiled = q.compile("iso_gql")
-    assert compiled.statement == "INSERT (_person_0:Person {id: $p0, name: $p1, age: $p2})"
-    assert compiled.parameters == {"p0": 1, "p1": "Ada", "p2": 36}
+    assert compiled.statement == "INSERT (_person_0:Person {id: $__v0, name: $__v1, age: $__v2})"
+    assert compiled.parameters == {"__v0": 1, "__v1": "Ada", "__v2": 36}
 
 
 def test_create_instance_age():
     p = Person(id=1, name="Ada", age=36)
     q = Query.create(p)
     compiled = q.compile("age")
-    assert "CREATE (_person_0:Person {id: $p0, name: $p1, age: $p2})" in compiled.statement
+    assert "CREATE (_person_0:Person {id: $__v0, name: $__v1, age: $__v2})" in compiled.statement
     assert "cypher('age_graph'" in compiled.statement
-    assert compiled.parameters == {"p0": 1, "p1": "Ada", "p2": 36}
+    assert compiled.parameters == {"__v0": 1, "__v1": "Ada", "__v2": 36}
 
 
 def test_create_path_with_relationship_instance():
@@ -89,18 +89,18 @@ def test_create_path_with_relationship_instance():
     q = Query.create(src).to(tx).node(dst)
     compiled = q.compile("cypher")
     assert compiled.statement == (
-        "CREATE (_person_0:Person {id: $p0, name: $p1, age: $p2})"
-        "-[_tx_0:TX {amount: $p3}]->"
-        "(_person_1:Person {id: $p4, name: $p5, age: $p6})"
+        "CREATE (_person_0:Person {id: $__v0, name: $__v1, age: $__v2})"
+        "-[_tx_0:TX {amount: $__v3}]->"
+        "(_person_1:Person {id: $__v4, name: $__v5, age: $__v6})"
     )
     assert compiled.parameters == {
-        "p0": 1,
-        "p1": "Ada",
-        "p2": 36,
-        "p3": 750.0,
-        "p4": 2,
-        "p5": "Bob",
-        "p6": 25,
+        "__v0": 1,
+        "__v1": "Ada",
+        "__v2": 36,
+        "__v3": 750.0,
+        "__v4": 2,
+        "__v5": "Bob",
+        "__v6": 25,
     }
 
 
@@ -109,11 +109,11 @@ def test_merge_instance_pk_cypher():
     q = Query.merge(p)
     compiled = q.compile("cypher")
     assert compiled.statement == (
-        "MERGE (_person_0:Person {id: $p0}) "
-        "ON CREATE SET _person_0.name = $p1, _person_0.age = $p2 "
-        "ON MATCH SET _person_0.name = $p1, _person_0.age = $p2"
+        "MERGE (_person_0:Person {id: $__v0}) "
+        "ON CREATE SET _person_0.name = $__v1, _person_0.age = $__v2 "
+        "ON MATCH SET _person_0.name = $__v1, _person_0.age = $__v2"
     )
-    assert compiled.parameters == {"p0": 1, "p1": "Ada", "p2": 36}
+    assert compiled.parameters == {"__v0": 1, "__v1": "Ada", "__v2": 36}
 
 
 def test_merge_instance_unique_cypher():
@@ -121,19 +121,22 @@ def test_merge_instance_unique_cypher():
     q = Query.merge(c)
     compiled = q.compile("cypher")
     assert compiled.statement == (
-        "MERGE (_company_0:Company {name: $p0}) "
-        "ON CREATE SET _company_0.founded = $p1 "
-        "ON MATCH SET _company_0.founded = $p1"
+        "MERGE (_company_0:Company {name: $__v0}) "
+        "ON CREATE SET _company_0.founded = $__v1 "
+        "ON MATCH SET _company_0.founded = $__v1"
     )
-    assert compiled.parameters == {"p0": "Acme", "p1": 1980}
+    assert compiled.parameters == {"__v0": "Acme", "__v1": 1980}
 
 
 def test_create_workaround_set_still_works():
     p = Person(id=1, name="Ada", age=36)
     q = Query.create(p).set(p)
     compiled = q.compile("cypher")
-    assert "CREATE (_person_0:Person {id: $p0, name: $p1, age: $p2})" in compiled.statement
-    assert "SET _person_0.id = $p3, _person_0.name = $p4, _person_0.age = $p5" in compiled.statement
+    assert "CREATE (_person_0:Person {id: $__v0, name: $__v1, age: $__v2})" in compiled.statement
+    assert (
+        "SET _person_0.id = $__v3, _person_0.name = $__v4, _person_0.age = $__v5"
+        in compiled.statement
+    )
 
 
 def test_match_instance_does_not_inline_properties():
@@ -152,15 +155,15 @@ def test_match_instance_does_not_inline_properties():
 def test_merge_where_eq_folds_into_pattern():
     q = Query.merge(Person).where(Person.name == "Ada")
     compiled = q.compile("cypher")
-    assert compiled.statement == "MERGE (_person_0:Person {name: $p0})"
-    assert compiled.parameters == {"p0": "Ada"}
+    assert compiled.statement == "MERGE (_person_0:Person {name: $__v0})"
+    assert compiled.parameters == {"__v0": "Ada"}
 
 
 def test_merge_where_multiple_eq_folds():
     q = Query.merge(Person).where(Person.name == "Ada", Person.age == 36)
     compiled = q.compile("cypher")
-    assert compiled.statement == "MERGE (_person_0:Person {name: $p0, age: $p1})"
-    assert compiled.parameters == {"p0": "Ada", "p1": 36}
+    assert compiled.statement == "MERGE (_person_0:Person {name: $__v0, age: $__v1})"
+    assert compiled.parameters == {"__v0": "Ada", "__v1": 36}
 
 
 def test_merge_where_non_equality_raises_value_error():
@@ -187,8 +190,8 @@ def test_match_return_class_field():
 def test_match_where_class_field():
     q = Query.match(Person).where(Person.name == "x").return_(Person.name)
     compiled = q.compile("cypher")
-    assert compiled.statement == "MATCH (_person_0:Person {name: $p0}) RETURN _person_0.name"
-    assert compiled.parameters == {"p0": "x"}
+    assert compiled.statement == "MATCH (_person_0:Person {name: $__v0}) RETURN _person_0.name"
+    assert compiled.parameters == {"__v0": "x"}
 
 
 def test_match_order_by_class_field():

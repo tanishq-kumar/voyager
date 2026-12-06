@@ -1,5 +1,5 @@
 {
-  "description": "Pattern comprehension over a path with a null where filter.",
+  "description": "Pattern comprehension over a relationship path with a null where filter.",
   "spec": {
     "spec_version": 1,
     "matches": [
@@ -25,6 +25,19 @@
           [
             [
               "node",
+              "p",
+              []
+            ],
+            [
+              "edge",
+              "outgoing",
+              [
+                "KNOWS"
+              ],
+              null
+            ],
+            [
+              "node",
               "f",
               [
                 "Person"
@@ -44,15 +57,14 @@
   },
   "expected": {
     "cypher": {
-      "statement": "MATCH (p:Person) RETURN [(f:Person) | f.name] AS names",
+      "statement": "MATCH (p:Person) RETURN [(p)-[:KNOWS]->(f:Person) | f.name] AS names",
       "parameters": {}
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN [(f:Person) | f.name] AS names $$) AS (\"names\" agtype)",
-      "parameters": {}
+      "error": "UNSUPPORTED_FEATURE"
     },
     "iso_gql": {
-      "statement": "MATCH (p:Person) RETURN [(f:Person) | f.name] AS names",
+      "statement": "MATCH (p:Person) RETURN [(p)-[:KNOWS]->(f:Person) | f.name] AS names",
       "parameters": {}
     },
     "sql_pgq": {

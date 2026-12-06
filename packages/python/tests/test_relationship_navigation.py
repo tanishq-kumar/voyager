@@ -273,7 +273,7 @@ def test_filter_by_expression_and_keyword() -> None:
     assert [p.get("id") for p in adults] == ["bob"]
     assert [p.get("id") for p in named] == ["bob"]
     assert "WHERE" in bridge.executed_queries[-2][0]
-    assert "name: $p1" in bridge.executed_queries[-1][0]
+    assert "name: $__v1" in bridge.executed_queries[-1][0]
 
 
 def test_incoming_direction_navigates_from_the_declared_side() -> None:
@@ -312,7 +312,7 @@ def test_connect_and_disconnect_are_staged_and_written_on_flush() -> None:
     statement, params = bridge.executed_queries[-1]
     assert "CREATE" in statement
     assert "FEAT121_KNOWS" in statement
-    assert params["p2"] == 2026
+    assert params["__v2"] == 2026
     assert session._pending_relationships == []
 
     alice.friends.disconnect(bob)

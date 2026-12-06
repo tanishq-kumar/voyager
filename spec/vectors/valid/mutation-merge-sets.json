@@ -39,17 +39,17 @@
   },
   "expected": {
     "cypher": {
-      "statement": "MERGE (c:Company) ON CREATE SET c.name = $p0 ON MATCH SET c.name = $p1",
+      "statement": "MERGE (c:Company) ON CREATE SET c.name = $__v0 ON MATCH SET c.name = $__v1",
       "parameters": {
-        "p0": "Acme",
-        "p1": "AcmeCorp"
+        "__v0": "Acme",
+        "__v1": "AcmeCorp"
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ MERGE (c:Company) ON CREATE SET c.name = $p0 ON MATCH SET c.name = $p1 $$, %s) AS (\"result\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ MERGE (c:Company) ON CREATE SET c.name = $__v0 ON MATCH SET c.name = $__v1 $$, %s) AS (\"result\" agtype)",
       "parameters": {
-        "p0": "Acme",
-        "p1": "AcmeCorp"
+        "__v0": "Acme",
+        "__v1": "AcmeCorp"
       }
     },
     "iso_gql": {

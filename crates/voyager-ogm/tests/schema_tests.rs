@@ -1216,14 +1216,14 @@ fn test_query_builder_fulltext_search_ast_and_emission() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "CALL db.index.fulltext.queryNodes($p0, $p1) YIELD node AS n, score"
+        "CALL db.index.fulltext.queryNodes($__v0, $__v1) YIELD node AS n, score"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::String("article_fulltext_idx".into()))
     );
     assert_eq!(
-        compiled.parameters.get("p1"),
+        compiled.parameters.get("__v1"),
         Some(&LiteralValue::String("rust graph".into()))
     );
 
@@ -1244,14 +1244,14 @@ fn test_query_builder_fulltext_search_ast_and_emission() {
     let mg_compiled = mg_emitter.visit_query(&mg_arena, mg_root).unwrap();
     assert_eq!(
         mg_compiled.statement,
-        "CALL text_search.search($p0, $p1) YIELD node, score AS rank"
+        "CALL text_search.search($__v0, $__v1) YIELD node, score AS rank"
     );
     assert_eq!(
-        mg_compiled.parameters.get("p0"),
+        mg_compiled.parameters.get("__v0"),
         Some(&LiteralValue::String("article_fulltext_idx".into()))
     );
     assert_eq!(
-        mg_compiled.parameters.get("p1"),
+        mg_compiled.parameters.get("__v1"),
         Some(&LiteralValue::String("data.title:rust".into()))
     );
 }

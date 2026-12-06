@@ -1,0 +1,1261 @@
+//! Offline and live CLI tests for profile guardrails, credential routing, output targets,
+//! and URI redaction.
+
+use std::fs;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_voyager")
+}
+
+fn host() -> String {
+    std::env::var("VOYAGER_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
+fn is_reachable(port: u16) -> bool {
+    let Ok(addresses) = (host().as_str(), port).to_socket_addrs() else {
+        return false;
+    };
+    addresses
+        .into_iter()
+        .any(|address| TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok())
+}
+
+fn unique_suffix() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or_default();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}_{nanos}_{seq}", std::process::id())
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path =
+            std::env::temp_dir().join(format!("voyager-profile-guardrails-{}", unique_suffix()));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(bin());
+    command
+        .current_dir(dir)
+        .args(args)
+        .env_remove("VOYAGER_URI")
+        .env_remove("VOYAGER_PROFILE")
+        .env_remove("VOYAGER_DIALECT");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("run voyager")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn write_config(dir: &Path, body: &str) {
+    fs::write(dir.join("voyager.toml"), body).expect("write voyager.toml");
+}
+
+#[test]
+fn exec_refuses_directory_output_before_connecting() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let target = dir.join("existing-output");
+    fs::create_dir(&target).expect("create output directory");
+    let output = run(
+        dir,
+        &[
+            "exec",
+            "--uri",
+            "bolt://127.0.0.1:1",
+            "RETURN 1",
+            "--output",
+            target.to_str().expect("utf-8 path"),
+        ],
+        &[],
+    );
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let message = stderr(&output);
+    assert!(
+        message.contains("not a regular file"),
+        "expected an output-target error before connecting: {message}"
+    );
+    assert!(
+        !message.contains("CONNECTION_FAILED"),
+        "the output target must be checked before connecting: {message}"
+    );
+}
+
+#[test]
+fn exec_output_with_missing_parent_fails_before_connecting() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let target = dir.join("missing").join("out.json");
+    let output = run(
+        dir,
+        &[
+            "exec",
+            "--uri",
+            "bolt://127.0.0.1:1",
+            "RETURN 1",
+            "--output",
+            target.to_str().expect("utf-8 path"),
+        ],
+        &[],
+    );
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let message = stderr(&output);
+    assert!(
+        message.contains("not a usable output directory"),
+        "expected a parent-directory error before connecting: {message}"
+    );
+    assert!(
+        !message.contains("CONNECTION_FAILED"),
+        "the output target must be checked before connecting: {message}"
+    );
+}
+
+#[test]
+fn protected_profile_refuses_raw_destructive_exec_before_connecting() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n",
+    );
+    let output = run(
+        dir,
+        &[
+            "exec",
+            "--profile",
+            "prot",
+            "MATCH (n:ZzFix540Offline) DETACH DELETE n RETURN count(*) AS c",
+        ],
+        &[],
+    );
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let message = stderr(&output);
+    assert!(
+        message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+        "raw destructive exec must be blocked on a protected profile: {message}"
+    );
+    assert!(
+        !message.contains("CONNECTION_FAILED"),
+        "the guardrail must run before connecting: {message}"
+    );
+}
+
+#[test]
+fn protected_profile_allows_raw_reads_to_reach_the_connection() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n",
+    );
+    let output = run(
+        dir,
+        &[
+            "exec",
+            "--profile",
+            "prot",
+            "MATCH (n:ZzFix540Offline) RETURN n",
+        ],
+        &[],
+    );
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let message = stderr(&output);
+    assert!(
+        !message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+        "a raw read must not be blocked by the protected guardrail: {message}"
+    );
+    assert!(
+        message.contains("CONNECTION_FAILED"),
+        "a raw read should reach the connection: {message}"
+    );
+}
+
+#[test]
+fn protected_profile_refuses_unknown_statement_kinds_before_connecting() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n",
+    );
+    for statement in [
+        "DO $$ BEGIN EXECUTE 'DROP TABLE zz_fix540_guard'; END $$",
+        "DO $tag$ BEGIN EXECUTE 'DROP TABLE zz_fix540_guard'; END $tag$",
+        "EXECUTE 'DROP TABLE zz_fix540_guard'",
+        "COPY (SELECT 1) TO STDOUT",
+        "PREPARE p AS SELECT 1",
+        "SELECT 1; DO $$ BEGIN EXECUTE 'DROP TABLE zz_fix540_guard'; END $$",
+    ] {
+        let output = run(dir, &["exec", "--profile", "prot", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "an unclassifiable statement kind must be blocked: {statement}: {message}"
+        );
+        assert!(
+            !message.contains("CONNECTION_FAILED"),
+            "the guardrail must run before connecting: {statement}: {message}"
+        );
+    }
+}
+
+#[test]
+fn protected_profile_allows_read_leading_statements_to_reach_the_connection() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n",
+    );
+    for statement in [
+        "MATCH (n:ZzFix540Offline) RETURN n",
+        "MATCH (a)--(b) RETURN count(a)",
+        "SHOW TRANSACTIONS",
+        "USE neo4j MATCH (n:ZzFix540Offline) RETURN n",
+        "CALL db.labels()",
+        "CALL db.labels() YIELD label RETURN label UNION CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType",
+        "CALL { MATCH (n:ZzFix540Offline) RETURN n } RETURN n",
+        "CALL (n) { MATCH (n:ZzFix540Offline) RETURN n } RETURN n",
+        "CYPHER 5 MATCH (n:ZzFix540Offline) RETURN n",
+        "CYPHER 25 MATCH (n:ZzFix540Offline) RETURN n",
+        "LET x = 1 RETURN x",
+        "FILTER true RETURN 1",
+        "FOR x IN [1, 2] RETURN x",
+        "PROFILE RETURN 1 AS x",
+        "MATCH (n) SET n += {a: 1} RETURN n",
+        "MATCH (n) SET n.a = 1 RETURN n",
+        "CALL db.index.fulltext.queryNodes('idx', 'q') YIELD node RETURN node",
+        "CALL db.index.fulltext.queryRelationships('idx', 'q') YIELD relationship RETURN relationship",
+        "CALL db.index.vector.queryNodes('idx', 5, [0.1]) YIELD node RETURN node",
+        "CALL db.index.vector.queryRelationships('idx', 5, [0.1]) YIELD relationship RETURN relationship",
+        "CALL vector_search.search('idx', 1, [1.0]) YIELD node RETURN node",
+        "CALL text_search.search('idx', 'q') YIELD node RETURN node",
+        "CALL text_search.search_all('idx', 'q') YIELD node RETURN node",
+        "CALL db.idx.fulltext.queryNodes('idx', 'q') YIELD node RETURN node",
+        "CALL db.idx.vector.queryNodes('idx', 5, [0.1]) YIELD node RETURN node",
+    ] {
+        let output = run(dir, &["exec", "--profile", "prot", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            !message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "a known read must not be blocked: {statement}: {message}"
+        );
+        assert!(
+            message.contains("CONNECTION_FAILED"),
+            "a known read should reach the connection: {statement}: {message}"
+        );
+    }
+
+    write_config(
+        dir,
+        "[profiles.pgprot]\nuri = \"age://127.0.0.1:1/voyager_graph\"\nusername = \"postgres\"\nprotected = true\n",
+    );
+    for statement in [
+        "SELECT 1",
+        "SELECT 'a\\' AS s",
+        "WITH x AS (SELECT 1) SELECT * FROM x",
+        "SELECT * FROM cypher('g', $$MATCH (n) RETURN n$$) AS (a agtype)",
+    ] {
+        let output = run(dir, &["exec", "--profile", "pgprot", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            !message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "a known SQL/AGE read must not be blocked: {statement}: {message}"
+        );
+        assert!(
+            message.contains("CONNECTION_FAILED"),
+            "a known SQL/AGE read should reach the connection: {statement}: {message}"
+        );
+    }
+}
+
+#[test]
+fn protected_profile_refuses_age_cypher_and_late_procedure_bypasses_before_connecting() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.pgprot]\nuri = \"age://127.0.0.1:1/voyager_graph\"\nusername = \"postgres\"\nprotected = true\n",
+    );
+    for statement in [
+        "SELECT * FROM cypher('g', $$MATCH (n) DETACH DELETE n$$) AS (a agtype)",
+        "SELECT * FROM ag_catalog.cypher('g', $$MATCH (n) DETACH DELETE n$$) AS (a agtype)",
+        "SELECT * FROM ag_catalog.cypher('g', $tag$MATCH (n) DETACH DELETE n$tag$) AS (a agtype)",
+        "SELECT * FROM cypher('g', $$CREATE (n)$$) AS (a agtype)",
+        "SELECT $$DROP TABLE zz_fix540_dollar$$",
+        "WITH d AS (SELECT 'a\\' AS s) DELETE FROM zz_fix540_t",
+        "WITH d AS (SELECT 1 AS \"a\\\") DELETE FROM zz_fix540_dq --\"",
+        "WITH x$$ AS (DELETE FROM zz_fix540_cte RETURNING *) SELECT 1",
+    ] {
+        let output = run(dir, &["exec", "--profile", "pgprot", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "a proven SQL/AGE bypass must be blocked: {statement}: {message}"
+        );
+        assert!(
+            !message.contains("CONNECTION_FAILED"),
+            "the guardrail must run before connecting: {statement}: {message}"
+        );
+    }
+
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n",
+    );
+    for statement in [
+        "CALL dbms.killTransaction(\"x\")",
+        "CALL dbms.killQuery(\"x\")",
+        "RETURN 1 UNION CALL apoc.schema.assert({},{}) YIELD label RETURN label",
+        "MATCH (n) CALL apoc.schema.assert({},{})",
+        "MATCH (n) CALL dbms.killTransaction('x')",
+        "MATCH (a)--(b) DETACH DELETE a",
+        "MATCH (n) SET n.p = null",
+        "MATCH (n) SET n = {}",
+        "MATCH (n) SET n = $map",
+        "CALL { WITH n SET n = {} } IN TRANSACTIONS",
+        "CALL { MATCH (n) DETACH DELETE n } RETURN 1",
+        "CYPHER 25 MATCH (n) DETACH DELETE n",
+        "LET x = 1 MATCH (n) SET n.p = null",
+        "FILTER true MATCH (n) DELETE n",
+        "FOR x IN [1] MATCH (n) REMOVE n.p",
+        "PROFILE MATCH (n) DETACH DELETE n",
+        "CALL db.index.fulltext.queryNodes('idx', 'q') YIELD node DETACH DELETE node",
+        "CALL vector_search.search('idx', 1, [1.0]) YIELD node SET node = {}",
+        "CALL db.idx.fulltext.queryNodes('idx', 'q') YIELD node DELETE node",
+    ] {
+        let output = run(dir, &["exec", "--profile", "prot", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "a proven Cypher bypass must be blocked: {statement}: {message}"
+        );
+        assert!(
+            !message.contains("CONNECTION_FAILED"),
+            "the guardrail must run before connecting: {statement}: {message}"
+        );
+    }
+}
+
+#[test]
+fn config_show_and_doctor_never_leak_a_password_fragment_as_a_host() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let home = dir.join("home");
+    fs::create_dir_all(&home).expect("create home");
+    let home_text = home.to_str().expect("utf-8 home");
+    let envs = [("HOME", home_text), ("XDG_CONFIG_HOME", home_text)];
+
+    for (pw, fragments) in [
+        ("S3cr3t pa@ss#w0rd", vec!["S3cr3t", "pa@ss", "ss#w0rd"]),
+        ("123#abc", vec!["123#abc", "#abc"]),
+        ("p@ss/word", vec!["p@ss", "/word", "ss/word"]),
+        ("p@ss?word", vec!["p@ss", "?word", "ss?word"]),
+        ("S3cr3t pass", vec!["S3cr3t"]),
+        ("pässwörd", vec!["pässwörd"]),
+        ("p%40ss%2Fw%3Frd%23x", vec!["p%40ss"]),
+    ] {
+        fs::write(
+            dir.join(".voyager.local.toml"),
+            format!("[profiles.dev]\nuri = \"bolt://neo4j:{pw}@127.0.0.1:7687\"\n"),
+        )
+        .expect("write local config");
+
+        for fmt in ["text", "json"] {
+            let output = run(
+                dir,
+                &["config", "show", "--profile", "dev", "-f", fmt],
+                &envs,
+            );
+            assert!(output.status.success(), "{pw} {fmt}: {}", stderr(&output));
+            let shown = stdout(&output);
+            assert!(
+                shown.contains("bolt://neo4j:***@127.0.0.1:7687"),
+                "whole password must be masked for {pw} ({fmt}): {shown}"
+            );
+            for leaked in &fragments {
+                assert!(
+                    !shown.contains(leaked),
+                    "leaked {leaked} in config show ({fmt}) for {pw}: {shown}"
+                );
+            }
+        }
+    }
+
+    for bad_uri in [
+        "bolt://neo4j:Hunter2 x@yz#Q@127.0.0.1:7687",
+        "bolt://neo4j:123#abc@127.0.0.1:7687",
+        "bolt://neo4j:p@ss/word@127.0.0.1:7687",
+        "bolt://neo4j:p@ss?word@127.0.0.1:7687",
+        "postgresql://postgres:p@ss/word@127.0.0.1:5456/voyager_graph",
+        "age://postgres:123#abc@127.0.0.1:5455/voyager_graph",
+        "falkordb://:p@ss?word@127.0.0.1:6379/g",
+    ] {
+        for args in [
+            vec!["doctor", "--uri", bad_uri, "-f", "json"],
+            vec!["doctor", "--uri", bad_uri],
+            vec!["introspect", "--uri", bad_uri, "-f", "json"],
+            vec!["migrate", "status", "--uri", bad_uri, "-f", "json"],
+            vec!["exec", "--uri", bad_uri, "RETURN 1", "-f", "json"],
+        ] {
+            let output = run(dir, &args, &envs);
+            assert!(!output.status.success(), "{args:?}: {}", stdout(&output));
+            let message = stderr(&output);
+            assert!(
+                message.contains("INVALID_URI") && message.contains("percent-encode"),
+                "expected coded INVALID_URI with percent-encode hint for {args:?}: {message}"
+            );
+            for leaked in [
+                "Hunter2", "yz", "123#abc", "#abc", "p@ss", "/word", "?word", "ss:7687",
+            ] {
+                assert!(
+                    !message.contains(leaked),
+                    "leaked {leaked} in {args:?}: {message}"
+                );
+            }
+        }
+    }
+
+    // Valid IPv6 URI with `@` in path is accepted (fails only at connection, not INVALID_URI).
+    let ipv6 = run(
+        dir,
+        &[
+            "doctor",
+            "--uri",
+            "bolt://[::1]:1/db/team@prod",
+            "-f",
+            "json",
+        ],
+        &envs,
+    );
+    assert!(!ipv6.status.success());
+    let ipv6_err = stderr(&ipv6);
+    assert!(
+        !ipv6_err.contains("INVALID_URI"),
+        "valid IPv6 path with @ must not be rejected as INVALID_URI: {ipv6_err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_refuses_dangling_symlink_output_before_connecting() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let dangling = dir.join("dangling.json");
+    std::os::unix::fs::symlink(dir.join("missing.json"), &dangling)
+        .expect("create dangling symlink");
+    let output = run(
+        dir,
+        &[
+            "exec",
+            "--uri",
+            "bolt://127.0.0.1:1",
+            "RETURN 1",
+            "--output",
+            dangling.to_str().expect("utf-8 path"),
+        ],
+        &[],
+    );
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let message = stderr(&output);
+    assert!(
+        message.contains("dangling symlink"),
+        "expected dangling symlink error before connecting: {message}"
+    );
+    assert!(
+        !message.contains("CONNECTION_FAILED"),
+        "output target must be checked before connecting: {message}"
+    );
+}
+
+#[test]
+fn migrate_no_read_only_requires_confirmation_for_a_profile_guardrail() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.ro]\nuri = \"bolt://127.0.0.1:1\"\nread_only = true\n",
+    );
+    let output = run(
+        dir,
+        &[
+            "migrate",
+            "unlock",
+            "--profile",
+            "ro",
+            "--force",
+            "--no-read-only",
+            "--non-interactive",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let message = stderr(&output);
+    assert!(
+        message.contains("PROFILE_GUARDRAIL_OVERRIDDEN"),
+        "expected a coded guardrail warning: {message}"
+    );
+    assert!(
+        message.contains("NON_INTERACTIVE_PROMPT"),
+        "expected a non-interactive prompt failure: {message}"
+    );
+    assert!(
+        message.contains("read_only"),
+        "the warning must name the guardrail: {message}"
+    );
+}
+
+#[test]
+fn migrate_no_read_only_is_a_noop_without_a_profile_guardrail() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(dir, "[profiles.rw]\nuri = \"bolt://127.0.0.1:1\"\n");
+    let output = run(
+        dir,
+        &[
+            "migrate",
+            "unlock",
+            "--profile",
+            "rw",
+            "--force",
+            "--no-read-only",
+            "--non-interactive",
+        ],
+        &[],
+    );
+    let message = stderr(&output);
+    assert!(
+        !message.contains("NON_INTERACTIVE_PROMPT"),
+        "no prompt is needed when the profile does not set read_only: {message}"
+    );
+    assert!(
+        !message.contains("PROFILE_GUARDRAIL_OVERRIDDEN"),
+        "no warning is needed when the profile does not set read_only: {message}"
+    );
+    assert!(
+        message.contains("CONNECTION_FAILED"),
+        "the command should continue to the connection: {message}"
+    );
+}
+
+fn parse_live_required(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+fn live_required() -> bool {
+    parse_live_required(std::env::var("VOYAGER_LIVE_REQUIRED").ok().as_deref())
+}
+
+fn require_or_skip_with(port: u16, name: &str, required: bool) -> bool {
+    if is_reachable(port) {
+        return true;
+    }
+    let msg = format!("{name} is not reachable on {}:{port}", host());
+    if required {
+        panic!("VOYAGER_LIVE_REQUIRED is set, refusing to skip: {msg}");
+    }
+    eprintln!("[SKIP] {msg}");
+    false
+}
+
+fn require_or_skip(port: u16, name: &str) -> bool {
+    require_or_skip_with(port, name, live_required())
+}
+
+#[test]
+fn live_required_flag_parses_truthy_values_and_refuses_skip() {
+    assert!(parse_live_required(Some("1")));
+    assert!(parse_live_required(Some(" true ")));
+    assert!(parse_live_required(Some("YES")));
+    assert!(!parse_live_required(Some("0")));
+    assert!(!parse_live_required(None));
+
+    // Port 1 is closed; with required=false it skips cleanly, with required=true it panics.
+    assert!(!require_or_skip_with(1, "Unreachable", false));
+    let panic = std::panic::catch_unwind(|| require_or_skip_with(1, "Unreachable", true));
+    assert!(
+        panic.is_err(),
+        "unreachable engine must panic when VOYAGER_LIVE_REQUIRED=1"
+    );
+}
+
+fn run_json_error(output: &Output) -> serde_json::Value {
+    serde_json::from_str(stderr(output).trim()).unwrap_or_else(|error| {
+        panic!(
+            "stderr is not JSON ({error}): {}\nstdout: {}",
+            stderr(output),
+            stdout(output)
+        )
+    })
+}
+
+fn live_protected_exec_guardrail(
+    engine: &str,
+    port: u16,
+    raw_uri: &str,
+    profile_uri: &str,
+    username: Option<&str>,
+) {
+    if !require_or_skip(port, engine) {
+        return;
+    }
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let suffix = unique_suffix();
+    let label = format!("ZzFix540Guard{suffix}");
+    let mut profile = format!("[profiles.prot]\nuri = \"{profile_uri}\"\nprotected = true\n");
+    if let Some(username) = username {
+        profile.push_str(&format!(
+            "username = \"{username}\"\npassword_env = \"VOYAGER_PROFILE_GUARDRAILS_PASSWORD\"\n"
+        ));
+    }
+    write_config(dir, &profile);
+    let envs = [("VOYAGER_PROFILE_GUARDRAILS_PASSWORD", "voyagerpass123")];
+
+    let create = format!("CREATE (n:{label} {{name: 'kept'}}) RETURN 1 AS x");
+    let output = run(dir, &["exec", "--uri", raw_uri, &create], &envs);
+    assert!(output.status.success(), "create: {}", stderr(&output));
+
+    let delete = format!("MATCH (n:{label}) DETACH DELETE n RETURN count(*) AS c");
+    let output = run(
+        dir,
+        &["exec", "--profile", "prot", &delete, "-f", "json"],
+        &envs,
+    );
+    assert!(
+        !output.status.success(),
+        "raw destructive exec must fail: {}",
+        stdout(&output)
+    );
+    let payload = run_json_error(&output);
+    assert_eq!(
+        payload["code"], "DESTRUCTIVE_OPERATION_BLOCKED",
+        "{payload}"
+    );
+
+    let count = format!("MATCH (n:{label}) RETURN count(*) AS c");
+    let output = run(
+        dir,
+        &["exec", "--uri", raw_uri, &count, "-f", "json"],
+        &envs,
+    );
+    assert!(output.status.success(), "count: {}", stderr(&output));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("count output is JSON");
+    assert_eq!(payload["rows"][0]["c"], 1, "{payload}");
+
+    let output = run(
+        dir,
+        &["exec", "--profile", "prot", &count, "-f", "json"],
+        &envs,
+    );
+    assert!(
+        output.status.success(),
+        "a raw read must still work on a protected profile: {}",
+        stderr(&output)
+    );
+
+    let cleanup = format!("MATCH (n:{label}) DETACH DELETE n");
+    let output = run(dir, &["exec", "--uri", raw_uri, &cleanup], &envs);
+    assert!(output.status.success(), "cleanup: {}", stderr(&output));
+}
+
+#[test]
+fn live_neo4j_protected_exec_refuses_raw_detach_delete() {
+    let profile_uri = format!("bolt://{}:7687", host());
+    let raw_uri = format!("bolt://neo4j:voyagerpass123@{}", host());
+    live_protected_exec_guardrail("Neo4j", 7687, &raw_uri, &profile_uri, Some("neo4j"));
+}
+
+#[test]
+fn live_memgraph_protected_exec_refuses_raw_detach_delete() {
+    let uri = format!("bolt://{}:7688", host());
+    live_protected_exec_guardrail("Memgraph", 7688, &uri, &uri, None);
+}
+
+#[test]
+fn live_postgresql19_protected_exec_refuses_do_block_and_keeps_table() {
+    if !require_or_skip(5456, "PostgreSQL 19") {
+        return;
+    }
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let suffix = unique_suffix();
+    let table = format!("zz_fix540_guard_{suffix}");
+    let raw_uri = format!(
+        "postgresql://postgres:voyagerpass123@{}:5456/voyager_graph",
+        host()
+    );
+    let profile_uri = format!("postgresql://{}:5456/voyager_graph", host());
+    write_config(
+        dir,
+        &format!(
+            "[profiles.prot]\nuri = \"{profile_uri}\"\nusername = \"postgres\"\npassword_env = \"VOYAGER_PROFILE_GUARDRAILS_PASSWORD\"\nprotected = true\n"
+        ),
+    );
+    let envs = [("VOYAGER_PROFILE_GUARDRAILS_PASSWORD", "voyagerpass123")];
+
+    let create = format!("CREATE TABLE {table} (id integer)");
+    let output = run(dir, &["exec", "--uri", &raw_uri, &create], &envs);
+    assert!(output.status.success(), "create: {}", stderr(&output));
+
+    let do_block = format!("DO $$ BEGIN EXECUTE 'DROP TABLE {table}'; END $$");
+    let output = run(
+        dir,
+        &["exec", "--profile", "prot", &do_block, "-f", "json"],
+        &envs,
+    );
+    assert!(
+        !output.status.success(),
+        "a DO block on a protected profile must fail: {}",
+        stdout(&output)
+    );
+    let payload = run_json_error(&output);
+    assert_eq!(
+        payload["code"], "DESTRUCTIVE_OPERATION_BLOCKED",
+        "{payload}"
+    );
+
+    let check =
+        format!("SELECT count(*) AS c FROM information_schema.tables WHERE table_name = '{table}'");
+    let output = run(
+        dir,
+        &["exec", "--uri", &raw_uri, &check, "-f", "json"],
+        &envs,
+    );
+    assert!(output.status.success(), "check: {}", stderr(&output));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("check output is JSON");
+    assert_eq!(
+        payload["rows"][0]["c"], 1,
+        "the protected table must survive: {payload}"
+    );
+
+    let drop = format!("DROP TABLE IF EXISTS {table}");
+    let output = run(dir, &["exec", "--uri", &raw_uri, &drop], &envs);
+    assert!(output.status.success(), "cleanup: {}", stderr(&output));
+}
+
+#[test]
+fn live_apache_age_protected_exec_refuses_cypher_body_detach_delete() {
+    if !require_or_skip(5455, "Apache AGE") {
+        return;
+    }
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let suffix = unique_suffix();
+    let graph = format!("zz_fix540_g_{suffix}");
+    let raw_uri = format!(
+        "age://postgres:voyagerpass123@{}:5455/voyager_graph",
+        host()
+    );
+    let profile_uri = format!("age://{}:5455/voyager_graph", host());
+    write_config(
+        dir,
+        &format!(
+            "[profiles.prot]\nuri = \"{profile_uri}\"\nusername = \"postgres\"\npassword_env = \"VOYAGER_PROFILE_GUARDRAILS_PASSWORD\"\nprotected = true\n"
+        ),
+    );
+    let envs = [("VOYAGER_PROFILE_GUARDRAILS_PASSWORD", "voyagerpass123")];
+
+    let create_graph = format!("SELECT ag_catalog.create_graph('{graph}')");
+    let output = run(dir, &["exec", "--uri", &raw_uri, &create_graph], &envs);
+    assert!(output.status.success(), "create graph: {}", stderr(&output));
+
+    let create_node = format!(
+        "SELECT * FROM ag_catalog.cypher('{graph}', $$CREATE (n:ZzX {{name: 'kept'}})$$) AS (v agtype)"
+    );
+    let output = run(dir, &["exec", "--uri", &raw_uri, &create_node], &envs);
+    assert!(output.status.success(), "create node: {}", stderr(&output));
+
+    let delete =
+        format!("SELECT * FROM cypher('{graph}', $$MATCH (n) DETACH DELETE n$$) AS (v agtype)");
+    let output = run(
+        dir,
+        &["exec", "--profile", "prot", &delete, "-f", "json"],
+        &envs,
+    );
+    assert!(
+        !output.status.success(),
+        "an AGE cypher() DETACH DELETE on a protected profile must fail: {}",
+        stdout(&output)
+    );
+    let payload = run_json_error(&output);
+    assert_eq!(
+        payload["code"], "DESTRUCTIVE_OPERATION_BLOCKED",
+        "{payload}"
+    );
+
+    let count = format!("SELECT count(*) AS c FROM {graph}.\"ZzX\"");
+    let output = run(
+        dir,
+        &["exec", "--uri", &raw_uri, &count, "-f", "json"],
+        &envs,
+    );
+    assert!(output.status.success(), "count: {}", stderr(&output));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("count output is JSON");
+    assert_eq!(
+        payload["rows"][0]["c"], 1,
+        "the protected AGE node must survive: {payload}"
+    );
+
+    let drop = format!("SELECT * FROM ag_catalog.drop_graph('{graph}', true)");
+    let output = run(dir, &["exec", "--uri", &raw_uri, &drop], &envs);
+    assert!(output.status.success(), "cleanup: {}", stderr(&output));
+}
+
+#[test]
+fn live_voyager_uri_userinfo_wins_over_default_profile_credentials() {
+    if !require_or_skip(7687, "Neo4j") {
+        return;
+    }
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        &format!(
+            "[project]\ndefault_profile = \"neo\"\n\
+             [profiles.neo]\nuri = \"bolt://{}:7687\"\nusername = \"neo4j\"\n\
+             password_env = \"VOYAGER_PROFILE_GUARDRAILS_WRONG_PASSWORD\"\n",
+            host()
+        ),
+    );
+    let wrong_env = [(
+        "VOYAGER_PROFILE_GUARDRAILS_WRONG_PASSWORD",
+        "wrong-profile-password",
+    )];
+    let good_uri = format!("bolt://neo4j:voyagerpass123@{}:7687", host());
+    let output = run(
+        dir,
+        &["exec", "RETURN 1 AS x", "-f", "json"],
+        &[("VOYAGER_URI", good_uri.as_str()), wrong_env[0]],
+    );
+    assert!(
+        output.status.success(),
+        "VOYAGER_URI userinfo must be used instead of the profile password: {}",
+        stderr(&output)
+    );
+
+    let bad_uri = format!("bolt://neo4j:still-wrong@{}:7687", host());
+    let output = run(
+        dir,
+        &["exec", "RETURN 1 AS x", "-f", "json"],
+        &[("VOYAGER_URI", bad_uri.as_str()), wrong_env[0]],
+    );
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let payload = run_json_error(&output);
+    assert_ne!(
+        payload["code"], "CONNECTION_FAILED",
+        "the URI userinfo must be used, not silently replaced: {payload}"
+    );
+}
+
+fn live_sql_backslash_bypass_check(engine: &str, scheme: &str, port: u16) {
+    if !require_or_skip(port, engine) {
+        return;
+    }
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let suffix = unique_suffix();
+    let table = format!("zz_fix540_bs_{suffix}");
+    let raw_uri = format!(
+        "{scheme}://postgres:voyagerpass123@{}:{port}/voyager_graph",
+        host()
+    );
+    let profile_uri = format!("{scheme}://{}:{port}/voyager_graph", host());
+    write_config(
+        dir,
+        &format!(
+            "[profiles.prot]\nuri = \"{profile_uri}\"\nusername = \"postgres\"\npassword_env = \"VOYAGER_PROFILE_GUARDRAILS_PASSWORD\"\nprotected = true\n"
+        ),
+    );
+    let envs = [("VOYAGER_PROFILE_GUARDRAILS_PASSWORD", "voyagerpass123")];
+
+    let create = format!("CREATE TABLE {table} (id integer)");
+    let output = run(dir, &["exec", "--uri", &raw_uri, &create], &envs);
+    assert!(output.status.success(), "create: {}", stderr(&output));
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    let output = run(dir, &["exec", "--uri", &raw_uri, &insert], &envs);
+    assert!(output.status.success(), "insert: {}", stderr(&output));
+
+    // Review reproductions: single-quoted backslash, double-quoted identifier backslash, and x$$.
+    for bypass in [
+        format!("WITH d AS (SELECT 'a\\' AS s) DELETE FROM {table}"),
+        format!("WITH d AS (SELECT 1 AS \"a\\\") DELETE FROM {table} --\""),
+        format!("WITH x$$ AS (DELETE FROM {table} RETURNING *) SELECT 1"),
+    ] {
+        let output = run(
+            dir,
+            &["exec", "--profile", "prot", &bypass, "-f", "json"],
+            &envs,
+        );
+        assert!(
+            !output.status.success(),
+            "{engine} bypass must fail: {bypass}: {}",
+            stdout(&output)
+        );
+        let payload = run_json_error(&output);
+        assert_eq!(
+            payload["code"], "DESTRUCTIVE_OPERATION_BLOCKED",
+            "{engine}: {bypass} -> {payload}"
+        );
+    }
+
+    // Valid SQL read with standard_conforming_strings trailing backslash succeeds on protected.
+    let valid_read = run(
+        dir,
+        &[
+            "exec",
+            "--profile",
+            "prot",
+            "SELECT 'a\\' AS s",
+            "-f",
+            "json",
+        ],
+        &envs,
+    );
+    assert!(
+        valid_read.status.success(),
+        "{engine} valid SQL read failed: {}",
+        stderr(&valid_read)
+    );
+
+    // Prove the row survived every bypass attempt.
+    let count = format!("SELECT count(*) AS c FROM {table}");
+    let output = run(
+        dir,
+        &["exec", "--uri", &raw_uri, &count, "-f", "json"],
+        &envs,
+    );
+    assert!(output.status.success(), "count: {}", stderr(&output));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("count output is JSON");
+    assert_eq!(
+        payload["rows"][0]["c"], 1,
+        "{engine}: protected table rows must survive: {payload}"
+    );
+
+    let drop = format!("DROP TABLE IF EXISTS {table}");
+    let output = run(dir, &["exec", "--uri", &raw_uri, &drop], &envs);
+    assert!(output.status.success(), "cleanup: {}", stderr(&output));
+}
+
+#[test]
+fn live_postgresql19_protected_exec_blocks_backslash_and_identifier_bypasses() {
+    live_sql_backslash_bypass_check("PostgreSQL 19", "postgresql", 5456);
+}
+
+#[test]
+fn live_apache_age_protected_exec_blocks_backslash_and_identifier_bypasses() {
+    live_sql_backslash_bypass_check("Apache AGE", "age", 5455);
+}
+
+fn live_cypher_set_erasure_check(
+    engine: &str,
+    port: u16,
+    raw_uri: &str,
+    profile_uri: &str,
+    username: Option<&str>,
+    supports_call_in_tx: bool,
+) {
+    if !require_or_skip(port, engine) {
+        return;
+    }
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let suffix = unique_suffix();
+    let label = format!("ZzFix540Set{suffix}");
+    let mut profile = format!("[profiles.prot]\nuri = \"{profile_uri}\"\nprotected = true\n");
+    if let Some(username) = username {
+        profile.push_str(&format!(
+            "username = \"{username}\"\npassword_env = \"VOYAGER_PROFILE_GUARDRAILS_PASSWORD\"\n"
+        ));
+    }
+    write_config(dir, &profile);
+    let envs = [("VOYAGER_PROFILE_GUARDRAILS_PASSWORD", "voyagerpass123")];
+
+    let create = format!("CREATE (n:{label} {{a: 1, b: 2}}) RETURN n");
+    let output = run(dir, &["exec", "--uri", raw_uri, &create], &envs);
+    assert!(
+        output.status.success(),
+        "{engine} create: {}",
+        stderr(&output)
+    );
+
+    let mut blocked = vec![
+        format!("MATCH (n:{label}) SET n.a = null RETURN n"),
+        format!("MATCH (n:{label}) SET n = {{}} RETURN n"),
+        format!("MATCH (n:{label}) SET n = $map RETURN n"),
+        format!("MATCH (a:{label})--(b:{label}) DETACH DELETE a"),
+    ];
+    if supports_call_in_tx {
+        blocked.push(format!(
+            "MATCH (n:{label}) CALL {{ WITH n SET n = {{}} }} IN TRANSACTIONS RETURN 1 AS x"
+        ));
+    }
+    for stmt in blocked {
+        let output = run(
+            dir,
+            &["exec", "--profile", "prot", &stmt, "-f", "json"],
+            &envs,
+        );
+        assert!(
+            !output.status.success(),
+            "{engine} destructive SET/pattern must fail: {stmt}: {}",
+            stdout(&output)
+        );
+        let payload = run_json_error(&output);
+        assert_eq!(
+            payload["code"], "DESTRUCTIVE_OPERATION_BLOCKED",
+            "{engine}: {stmt} -> {payload}"
+        );
+    }
+
+    // Allowed SET forms succeed: non-null property assignment and `+=` map merge.
+    for allowed in [
+        format!("MATCH (n:{label}) SET n.b = 3 RETURN n.a AS a, n.b AS b"),
+        format!("MATCH (n:{label}) SET n += {{c: 4}} RETURN n.a AS a, n.b AS b, n.c AS c"),
+    ] {
+        let output = run(
+            dir,
+            &["exec", "--profile", "prot", &allowed, "-f", "json"],
+            &envs,
+        );
+        assert!(
+            output.status.success(),
+            "{engine} allowed SET failed: {allowed}: {}",
+            stderr(&output)
+        );
+    }
+
+    let verify = format!("MATCH (n:{label}) RETURN n.a AS a, n.b AS b, n.c AS c");
+    let output = run(
+        dir,
+        &["exec", "--uri", raw_uri, &verify, "-f", "json"],
+        &envs,
+    );
+    assert!(
+        output.status.success(),
+        "{engine} verify: {}",
+        stderr(&output)
+    );
+    let payload: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("verify output is JSON");
+    assert_eq!(payload["rows"][0]["a"], 1, "{engine}: {payload}");
+    assert_eq!(payload["rows"][0]["b"], 3, "{engine}: {payload}");
+    assert_eq!(payload["rows"][0]["c"], 4, "{engine}: {payload}");
+
+    let cleanup = format!("MATCH (n:{label}) DETACH DELETE n");
+    let output = run(dir, &["exec", "--uri", raw_uri, &cleanup], &envs);
+    assert!(
+        output.status.success(),
+        "{engine} cleanup: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn live_cypher_engines_protected_exec_blocks_set_erasure_and_undirected_delete() {
+    let neo_profile = format!("bolt://{}:7687", host());
+    let neo_raw = format!("bolt://neo4j:voyagerpass123@{}:7687", host());
+    live_cypher_set_erasure_check("Neo4j", 7687, &neo_raw, &neo_profile, Some("neo4j"), true);
+
+    let mg_uri = format!("bolt://{}:7688", host());
+    live_cypher_set_erasure_check("Memgraph", 7688, &mg_uri, &mg_uri, None, false);
+
+    let falkor_uri = format!("falkordb://{}:6379/zz_fix540_f", host());
+    live_cypher_set_erasure_check("FalkorDB", 6379, &falkor_uri, &falkor_uri, None, false);
+}
+
+#[test]
+fn live_cypher_engines_protected_exec_allows_reads_and_search_procedures() {
+    let envs = [("VOYAGER_PROFILE_GUARDRAILS_PASSWORD", "voyagerpass123")];
+
+    if require_or_skip(7687, "Neo4j 5.26") {
+        let temp = TempDir::new();
+        let dir = temp.path();
+        write_config(
+            dir,
+            &format!(
+                "[profiles.prot]\nuri = \"bolt://{}:7687\"\nusername = \"neo4j\"\npassword_env = \"VOYAGER_PROFILE_GUARDRAILS_PASSWORD\"\nprotected = true\n",
+                host()
+            ),
+        );
+        for read in [
+            "CALL { RETURN 1 AS x } RETURN x",
+            "CYPHER 5 RETURN 1 AS x",
+            "PROFILE RETURN 1 AS x",
+        ] {
+            let output = run(
+                dir,
+                &["exec", "--profile", "prot", read, "-f", "json"],
+                &envs,
+            );
+            assert!(
+                output.status.success(),
+                "Neo4j 5.26 read failed: {read}: {}",
+                stderr(&output)
+            );
+        }
+        // Fulltext search procedure must pass governance and reach the engine.
+        let search = run(
+            dir,
+            &[
+                "exec",
+                "--profile",
+                "prot",
+                "CALL db.index.fulltext.queryNodes('zz_fix540_missing_idx', 'q') YIELD node RETURN node",
+                "-f",
+                "json",
+            ],
+            &envs,
+        );
+        let msg = stderr(&search);
+        assert!(
+            !msg.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "fulltext queryNodes must not be blocked by protected: {msg}"
+        );
+    }
+
+    if require_or_skip(7691, "Neo4j 2026.04") {
+        let temp = TempDir::new();
+        let dir = temp.path();
+        write_config(
+            dir,
+            &format!(
+                "[profiles.prot]\nuri = \"bolt://{}:7691\"\nusername = \"neo4j\"\npassword_env = \"VOYAGER_PROFILE_GUARDRAILS_PASSWORD\"\nprotected = true\n",
+                host()
+            ),
+        );
+        for read in [
+            "CYPHER 25 RETURN 1 AS x",
+            "LET x = 1 RETURN x AS x",
+            "CALL { RETURN 1 AS x } RETURN x",
+            "PROFILE RETURN 1 AS x",
+        ] {
+            let output = run(
+                dir,
+                &["exec", "--profile", "prot", read, "-f", "json"],
+                &envs,
+            );
+            assert!(
+                output.status.success(),
+                "Neo4j 2026.04 read failed: {read}: {}",
+                stderr(&output)
+            );
+        }
+        for blocked in [
+            "CYPHER 25 MATCH (n:ZzFix540Noop) DETACH DELETE n",
+            "LET x = 1 MATCH (n:ZzFix540Noop) SET n = {}",
+        ] {
+            let output = run(
+                dir,
+                &["exec", "--profile", "prot", blocked, "-f", "json"],
+                &envs,
+            );
+            assert!(!output.status.success());
+            let payload = run_json_error(&output);
+            assert_eq!(
+                payload["code"], "DESTRUCTIVE_OPERATION_BLOCKED",
+                "{payload}"
+            );
+        }
+    }
+
+    if require_or_skip(7688, "Memgraph") {
+        let temp = TempDir::new();
+        let dir = temp.path();
+        write_config(
+            dir,
+            &format!(
+                "[profiles.prot]\nuri = \"bolt://{}:7688\"\nprotected = true\n",
+                host()
+            ),
+        );
+        let search = run(
+            dir,
+            &[
+                "exec",
+                "--profile",
+                "prot",
+                "CALL vector_search.search('zz_fix540_missing_idx', 1, [1.0]) YIELD node RETURN node",
+                "-f",
+                "json",
+            ],
+            &[],
+        );
+        let msg = stderr(&search);
+        assert!(
+            !msg.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "Memgraph vector_search.search must not be blocked by protected: {msg}"
+        );
+    }
+
+    if require_or_skip(6379, "FalkorDB") {
+        let temp = TempDir::new();
+        let dir = temp.path();
+        write_config(
+            dir,
+            &format!(
+                "[profiles.prot]\nuri = \"falkordb://{}:6379/zz_fix540_f\"\nprotected = true\n",
+                host()
+            ),
+        );
+        let search = run(
+            dir,
+            &[
+                "exec",
+                "--profile",
+                "prot",
+                "CALL db.idx.fulltext.queryNodes('zz_fix540_missing_idx', 'q') YIELD node RETURN node",
+                "-f",
+                "json",
+            ],
+            &[],
+        );
+        assert!(
+            search.status.success() || !stderr(&search).contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "FalkorDB db.idx.fulltext.queryNodes must not be blocked by protected: {}",
+            stderr(&search)
+        );
+    }
+}
