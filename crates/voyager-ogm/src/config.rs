@@ -2481,7 +2481,19 @@ fn read_trusted_file_bytes(
 ) -> Result<Option<(String, Vec<u8>)>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // An argument that cannot name an existing file (missing, a path through a
+        // regular file, or a name the platform rejects, such as `{"a":1}` on
+        // Windows) is not a trusted input file.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::InvalidFilename
+            ) =>
+        {
+            return Ok(None);
+        }
         Err(err) => {
             return Err(Error::ConfigError(format!(
                 "Cannot inspect {role} '{}': {err}",
