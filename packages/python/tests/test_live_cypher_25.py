@@ -316,10 +316,20 @@ def test_live_neo4j_cypher_25_accepted_function_aliases(session: object) -> None
     assert "lower(p.name)" in compiled["statement"], compiled["statement"]
     assert sorted(row["value"] for row in rows) == ["alice", "bob"]
 
+    compiled, rows = _execute(session, _projection_spec(["fn", "upper", [["prop", "p", "name"]]]))
+    assert "upper(p.name)" in compiled["statement"], compiled["statement"]
+    assert sorted(row["value"] for row in rows) == ["ALICE", "BOB"]
+
     compiled, rows = _execute(
         session, _projection_spec(["fn", "char_length", [["prop", "p", "name"]]])
     )
     assert "char_length(p.name)" in compiled["statement"], compiled["statement"]
+    assert sorted(row["value"] for row in rows) == [3, 5]
+
+    compiled, rows = _execute(
+        session, _projection_spec(["fn", "character_length", [["prop", "p", "name"]]])
+    )
+    assert "character_length(p.name)" in compiled["statement"], compiled["statement"]
     assert sorted(row["value"] for row in rows) == [3, 5]
 
     compiled, rows = _execute(
@@ -350,29 +360,44 @@ def test_live_neo4j_cypher_25_accepted_function_aliases(session: object) -> None
 
 
 @pytest.mark.parametrize(
-    ("source", "emitted", "literal", "prefix"),
+    ("source", "literal", "prefix"),
     [
-        ("local_datetime", "localdatetime", "2020-01-01T00:00:00", "2020-01-01T00:00:00"),
-        ("local_time", "localtime", "12:00:00", "12:00:00"),
-        (
-            "zoned_datetime",
-            "datetime",
-            "2020-01-01T00:00:00Z",
-            "2020-01-01T00:00:00",
-        ),
-        ("zoned_time", "time", "12:00:00", "12:00:00"),
+        ("local_datetime", "2020-01-01T00:00:00", "2020-01-01T00:00:00"),
+        ("local_time", "12:00:00", "12:00:00"),
+        ("zoned_datetime", "2020-01-01T00:00:00Z", "2020-01-01T00:00:00"),
+        ("zoned_time", "12:00:00", "12:00:00"),
     ],
 )
-def test_live_neo4j_cypher_25_temporal_rewrites(
-    session: object, source: str, emitted: str, literal: str, prefix: str
+def test_live_neo4j_cypher_25_temporal_with_args_preserved(
+    session: object, source: str, literal: str, prefix: str
 ) -> None:
     compiled, rows = _execute(
         session,
         _projection_spec(["fn", source, [["lit", literal]]], where=ALICE_WHERE),
     )
-    assert f"{emitted}(" in compiled["statement"], compiled["statement"]
-    assert f"{source}(" not in compiled["statement"], compiled["statement"]
+    assert f"{source}(" in compiled["statement"], compiled["statement"]
     assert str(rows[0]["value"]).startswith(prefix), rows[0]["value"]
+
+
+@pytest.mark.parametrize(
+    ("source", "emitted"),
+    [
+        ("local_datetime", "localdatetime"),
+        ("local_time", "localtime"),
+        ("zoned_datetime", "datetime"),
+        ("zoned_time", "time"),
+    ],
+)
+def test_live_neo4j_cypher_25_temporal_zero_arg_rewrites(
+    session: object, source: str, emitted: str
+) -> None:
+    compiled, rows = _execute(
+        session,
+        _projection_spec(["fn", source, []], where=ALICE_WHERE),
+    )
+    assert f"{emitted}()" in compiled["statement"], compiled["statement"]
+    assert f"{source}(" not in compiled["statement"], compiled["statement"]
+    assert rows[0]["value"] is not None
 
 
 def test_live_neo4j_cypher_25_cardinality_rewrite(session: object) -> None:
@@ -382,3 +407,108 @@ def test_live_neo4j_cypher_25_cardinality_rewrite(session: object) -> None:
     assert "size(p.tags)" in compiled["statement"], compiled["statement"]
     assert "cardinality(" not in compiled["statement"], compiled["statement"]
     assert sorted(row["value"] for row in rows) == [1, 2]
+
+
+def test_live_neo4j_cypher_25_let_and_filter(session: object) -> None:
+    spec: dict[str, Any] = {
+        "spec_version": 1,
+        "matches": [
+            {
+                "paths": [[["node", "p", [LABEL]]]],
+                "where": ["bin", "gte", ["prop", "p", "score"], ["lit", 1.0]],
+            }
+        ],
+        "linear_clauses": [
+            ["filter", ["bin", "lt", ["prop", "p", "score"], ["lit", 3.0]]],
+            ["let", "scaled", ["bin", "mul", ["prop", "p", "score"], ["lit", 10.0]]],
+            ["filter", ["bin", "gt", ["ident", "scaled"], ["lit", 15.0]]],
+        ],
+        "projections": [
+            ["field", "p", "name", "name"],
+            ["expr", ["ident", "scaled"], "scaled"],
+        ],
+    }
+    compiled, rows = _execute(session, spec)
+    assert " LET scaled = " in compiled["statement"], compiled["statement"]
+    assert " FILTER " in compiled["statement"], compiled["statement"]
+    assert rows == [{"name": "Bob", "scaled": 20.0}]
+
+
+def test_live_neo4j_cypher_25_path_modes(session: object) -> None:
+    import warnings
+
+    cycle_label = "ZzC25501CycleNode"
+    cycle_rel = "ZzC25501CYCLE_KNOWS"
+    session.run(f"MATCH (n:{cycle_label}) DETACH DELETE n").consume()
+    session.run(
+        f"CREATE (a:{cycle_label} {{name: 'A'}})-[:{cycle_rel}]->"
+        f"(b:{cycle_label} {{name: 'B'}})-[:{cycle_rel}]->(a)"
+    ).consume()
+    try:
+
+        def run_mode(
+            mode: str, max_hops: int | str | None
+        ) -> tuple[str, list[str], list[dict[str, Any]]]:
+            spec: dict[str, Any] = {
+                "spec_version": 1,
+                "matches": [
+                    {
+                        "path_mode": mode,
+                        "path_variable": "p",
+                        "paths": [
+                            [
+                                ["node", "a", [cycle_label]],
+                                ["edge", "outgoing", [cycle_rel], "r", 1, max_hops, None],
+                                ["node", "b", [cycle_label]],
+                            ]
+                        ],
+                        "where": ["bin", "eq", ["prop", "a", "name"], ["lit", "A"]],
+                    }
+                ],
+                "projections": [
+                    ["expr", ["fn", "path_length", [["ident", "p"]]], "hops"],
+                    ["field", "b", "name", "target"],
+                ],
+                "order_by": [[["fn", "path_length", [["ident", "p"]]], "ASC"]],
+            }
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                compiled = compile_query_from_spec(spec, "cypher_25")
+            rows = [
+                dict(record)
+                for record in session.run(
+                    f"CYPHER 25 {compiled['statement']}", **compiled["parameters"]
+                )
+            ]
+            return compiled["statement"], [str(w.message) for w in caught], rows
+
+        stmt, warns, rows = run_mode("acyclic", 3)
+        assert "ACYCLIC" in stmt and "->{1,3}" in stmt, stmt
+        assert warns == []
+        assert rows == [{"hops": 1, "target": "B"}]
+
+        stmt, warns, rows = run_mode("trail", 3)
+        assert "DIFFERENT RELATIONSHIPS" in stmt, stmt
+        assert warns == []
+        assert rows == [{"hops": 1, "target": "B"}, {"hops": 2, "target": "A"}]
+
+        stmt, warns, rows = run_mode("walk", 3)
+        assert "REPEATABLE ELEMENTS" in stmt, stmt
+        assert warns == []
+        assert rows == [
+            {"hops": 1, "target": "B"},
+            {"hops": 2, "target": "A"},
+            {"hops": 3, "target": "B"},
+        ]
+
+        stmt, warns, rows = run_mode("walk", "unbounded")
+        assert "REPEATABLE ELEMENTS" not in stmt, stmt
+        assert len(warns) == 1
+        assert rows == [{"hops": 1, "target": "B"}, {"hops": 2, "target": "A"}]
+
+        stmt, warns, rows = run_mode("simple", 3)
+        assert "SIMPLE" not in stmt, stmt
+        assert len(warns) == 1
+        assert rows == [{"hops": 1, "target": "B"}, {"hops": 2, "target": "A"}]
+    finally:
+        session.run(f"MATCH (n:{cycle_label}) DETACH DELETE n").consume()

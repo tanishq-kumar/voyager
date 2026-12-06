@@ -1836,7 +1836,7 @@ class Query:
         return self
 
     def let_(self, *args: Any, **kwargs: Any) -> Query:
-        """Adds a linear `LET var = expr` statement (ISO GQL standard; emitted as `WITH *, expr AS var` in Cypher).
+        """Adds a linear `LET var = expr` statement (native `LET` on `cypher_25` / `iso_gql`; `WITH *, expr AS var` on openCypher).
 
         Args:
             *args: Either `(var_name, expr)` or a dict mapping variable names to expressions.
@@ -1888,7 +1888,7 @@ class Query:
         return self
 
     def linear_filter(self, *predicates: Any) -> Query:
-        """Adds a linear `FILTER predicate` statement (ISO GQL standard; emitted as `WHERE predicate` in Cypher).
+        """Adds a linear `FILTER predicate` statement (native `FILTER` on `cypher_25` / `iso_gql`; `WHERE` or `WITH * WHERE` on openCypher).
 
         Note:
             To attach WHERE filter predicates to a preceding MATCH pattern, use `where()`.

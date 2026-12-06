@@ -2,37 +2,191 @@
 
 use crate::ast::{
     AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LiteralValue, NodeHandle,
-    PaginationValue, ProjectionItem, QueryAstArena, UnaryOp,
+    PaginationValue, PathMode, ProjectionItem, QueryAstArena, UnaryOp,
 };
 use crate::error::{Error, Result};
 use crate::visitor::{AstVisitor, ColumnMeta, CompiledQuery};
 use std::collections::HashMap;
 
-/// Returns `true` when `name` is a GQL function alias that only Cypher 25 defines
-/// and that the `cypher` emitter cannot lower to an openCypher equivalent.
-///
-/// `lower`, `char_length`, `character_length` and `upper` are not listed: they keep
-/// their openCypher rewrites on `cypher`, and the first two keep their GQL spelling
-/// on `cypher_25` because Neo4j 2026.04 accepts them. The listed aliases are rejected
-/// on `cypher` with [`Error::UnsupportedFeature`]; on `cypher_25` the four temporal
-/// spellings are rewritten to the openCypher names and the rest are emitted as
-/// written.
-fn is_cypher_25_only_function_alias(name: &str) -> bool {
-    matches!(
-        name,
-        "ceiling"
-            | "ln"
-            | "local_time"
-            | "local_datetime"
-            | "zoned_time"
-            | "zoned_datetime"
-            | "duration_between"
-            | "collect_list"
-            | "percentile_cont"
-            | "percentile_disc"
-            | "stdev_samp"
-            | "stdev_pop"
-    )
+#[derive(Clone, Copy)]
+enum CypherAliasRule {
+    /// GQL alias supported only in Cypher 25; rejected on `cypher` with `UnsupportedFeature`.
+    Cypher25Only,
+    /// GQL temporal alias supported only in Cypher 25; rejected on `cypher`, kept on `cypher_25`
+    /// when called with arguments, and lowered to `zero_arg` when called with 0 arguments.
+    Cypher25Temporal { zero_arg: &'static str },
+    /// GQL alias lowered to `opencypher` on `cypher` and kept as written on `cypher_25`.
+    OpenCypherRewrite { opencypher: &'static str },
+    /// Alias normalized to `target` on both `cypher` and `cypher_25`.
+    AlwaysRewrite { target: &'static str },
+}
+
+struct FunctionAliasEntry {
+    name: &'static str,
+    rule: CypherAliasRule,
+}
+
+/// Symmetric, table-driven GQL/Cypher function alias rules for the openCypher and Cypher 25 emitters.
+const FUNCTION_ALIASES: &[FunctionAliasEntry] = &[
+    FunctionAliasEntry {
+        name: "ceiling",
+        rule: CypherAliasRule::Cypher25Only,
+    },
+    FunctionAliasEntry {
+        name: "ln",
+        rule: CypherAliasRule::Cypher25Only,
+    },
+    FunctionAliasEntry {
+        name: "duration_between",
+        rule: CypherAliasRule::Cypher25Only,
+    },
+    FunctionAliasEntry {
+        name: "collect_list",
+        rule: CypherAliasRule::Cypher25Only,
+    },
+    FunctionAliasEntry {
+        name: "percentile_cont",
+        rule: CypherAliasRule::Cypher25Only,
+    },
+    FunctionAliasEntry {
+        name: "percentile_disc",
+        rule: CypherAliasRule::Cypher25Only,
+    },
+    FunctionAliasEntry {
+        name: "stdev_samp",
+        rule: CypherAliasRule::Cypher25Only,
+    },
+    FunctionAliasEntry {
+        name: "stdev_pop",
+        rule: CypherAliasRule::Cypher25Only,
+    },
+    // Neo4j 2026.04 defines 1- and 2-argument overloads for these four GQL temporal aliases
+    // while 0-argument calls fail with Insufficient parameters.
+    FunctionAliasEntry {
+        name: "local_datetime",
+        rule: CypherAliasRule::Cypher25Temporal {
+            zero_arg: "localdatetime",
+        },
+    },
+    FunctionAliasEntry {
+        name: "local_time",
+        rule: CypherAliasRule::Cypher25Temporal {
+            zero_arg: "localtime",
+        },
+    },
+    FunctionAliasEntry {
+        name: "zoned_datetime",
+        rule: CypherAliasRule::Cypher25Temporal {
+            zero_arg: "datetime",
+        },
+    },
+    FunctionAliasEntry {
+        name: "zoned_time",
+        rule: CypherAliasRule::Cypher25Temporal { zero_arg: "time" },
+    },
+    FunctionAliasEntry {
+        name: "char_length",
+        rule: CypherAliasRule::OpenCypherRewrite { opencypher: "size" },
+    },
+    FunctionAliasEntry {
+        name: "character_length",
+        rule: CypherAliasRule::OpenCypherRewrite { opencypher: "size" },
+    },
+    FunctionAliasEntry {
+        name: "lower",
+        rule: CypherAliasRule::OpenCypherRewrite {
+            opencypher: "toLower",
+        },
+    },
+    FunctionAliasEntry {
+        name: "upper",
+        rule: CypherAliasRule::OpenCypherRewrite {
+            opencypher: "toUpper",
+        },
+    },
+    FunctionAliasEntry {
+        name: "path_length",
+        rule: CypherAliasRule::OpenCypherRewrite {
+            opencypher: "length",
+        },
+    },
+    // `cardinality` was added in Neo4j 2026.07; Neo4j 2026.04 rejects it, so both dialects lower to `size`.
+    FunctionAliasEntry {
+        name: "cardinality",
+        rule: CypherAliasRule::AlwaysRewrite { target: "size" },
+    },
+    FunctionAliasEntry {
+        name: "distance",
+        rule: CypherAliasRule::AlwaysRewrite {
+            target: "point.distance",
+        },
+    },
+    FunctionAliasEntry {
+        name: "point.distance",
+        rule: CypherAliasRule::AlwaysRewrite {
+            target: "point.distance",
+        },
+    },
+    FunctionAliasEntry {
+        name: "point_distance",
+        rule: CypherAliasRule::AlwaysRewrite {
+            target: "point.distance",
+        },
+    },
+];
+
+fn resolve_cypher_function_name<'a>(
+    name: &'a str,
+    arg_count: usize,
+    cypher_25: bool,
+    dialect_name: &str,
+) -> Result<&'a str> {
+    let lower_name = name.to_ascii_lowercase();
+    let Some(entry) = FUNCTION_ALIASES
+        .iter()
+        .find(|entry| entry.name == lower_name)
+    else {
+        return Ok(name);
+    };
+
+    match entry.rule {
+        CypherAliasRule::Cypher25Only => {
+            if !cypher_25 {
+                return Err(Error::UnsupportedFeature {
+                    dialect: dialect_name.to_string(),
+                    feature: format!(
+                        "the GQL function alias '{name}(...)' is Cypher 25 syntax; \
+                         compile with dialect 'cypher_25'"
+                    ),
+                });
+            }
+            Ok(name)
+        }
+        CypherAliasRule::Cypher25Temporal { zero_arg } => {
+            if !cypher_25 {
+                return Err(Error::UnsupportedFeature {
+                    dialect: dialect_name.to_string(),
+                    feature: format!(
+                        "the GQL function alias '{name}(...)' is Cypher 25 syntax; \
+                         compile with dialect 'cypher_25'"
+                    ),
+                });
+            }
+            if arg_count == 0 {
+                Ok(zero_arg)
+            } else {
+                Ok(name)
+            }
+        }
+        CypherAliasRule::OpenCypherRewrite { opencypher } => {
+            if cypher_25 {
+                Ok(name)
+            } else {
+                Ok(opencypher)
+            }
+        }
+        CypherAliasRule::AlwaysRewrite { target } => Ok(target),
+    }
 }
 
 /// Emits standardized, parameterized openCypher 9 and Cypher 25 query strings.
@@ -71,15 +225,21 @@ impl CypherEmitter {
 
     /// Emits the Cypher 25 forms of constructs that have a dedicated Cypher 25 spelling.
     ///
-    /// Label predicates become `IS LABELED`, and the GQL function aliases Neo4j
-    /// 2026.04 accepts (`path_length`, `collect_list`, `duration_between`, `ceiling`,
-    /// `ln`, `percentile_cont`, `percentile_disc`, `stdev_samp`, `stdev_pop`, `lower`
-    /// and `char_length`) keep their GQL spelling. The temporal aliases Neo4j 2026.04
-    /// rejects (`local_datetime`, `local_time`, `zoned_datetime`, `zoned_time`) are
-    /// rewritten to `localdatetime`, `localtime`, `datetime` and `time`, and
-    /// `cardinality` becomes `size`; `character_length` and `upper` keep their
-    /// `size`/`toUpper` rewrites. The output therefore needs Neo4j 2026.04 or later.
-    /// Every other construct keeps the openCypher output.
+    /// Label predicates become `IS LABELED`, linear `LET` and `FILTER` clauses emit
+    /// native `LET var = expr` and `FILTER pred`, path modes emit `ACYCLIC`,
+    /// `DIFFERENT RELATIONSHIPS` (`trail`), and bounded `REPEATABLE ELEMENTS` (`walk`),
+    /// and the GQL function aliases Neo4j 2026.04 accepts (`path_length`, `collect_list`,
+    /// `duration_between`, `ceiling`, `ln`, `percentile_cont`, `percentile_disc`,
+    /// `stdev_samp`, `stdev_pop`, `lower`, `upper`, `char_length`, `character_length`,
+    /// and 1+-argument `local_datetime`/`local_time`/`zoned_datetime`/`zoned_time`)
+    /// keep their GQL spelling. Zero-argument temporal calls are rewritten to
+    /// `localdatetime()`/`localtime()`/`datetime()`/`time()` because Neo4j 2026.04
+    /// defines only 1- and 2-argument overloads for the GQL names, and `cardinality`
+    /// becomes `size` (added in Neo4j 2026.07).
+    ///
+    /// Emitted `cypher_25` statements assume a Cypher-25-default database (Neo4j
+    /// 2026.02+ new databases) and need Neo4j 2026.04 or later (`IS LABELED`);
+    /// callers targeting Cypher-5-default databases must prepend `CYPHER 25 `.
     pub fn for_cypher_25(mut self) -> Self {
         self.cypher_25 = true;
         self.dialect_name = "cypher_25";
@@ -214,7 +374,12 @@ impl CypherEmitter {
         }
     }
 
-    fn emit_edge_pattern(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+    fn emit_edge_pattern(
+        &mut self,
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+        quantified_rel: bool,
+    ) -> Result<()> {
         let node = arena.get(handle)?;
         if let AstNode::EdgePattern {
             variable,
@@ -237,7 +402,8 @@ impl CypherEmitter {
 
             crate::emitters::emit_cypher_edge_labels(&mut self.buffer, label_expression.as_ref());
 
-            if min_hops.is_some() || max_hops.is_some() {
+            let has_quantifier = min_hops.is_some() || max_hops.is_some();
+            if has_quantifier && !quantified_rel {
                 self.buffer.push('*');
                 if let Some(min) = min_hops {
                     self.buffer.push_str(&min.to_string());
@@ -266,6 +432,17 @@ impl CypherEmitter {
                 Direction::Incoming | Direction::Undirected => self.buffer.push_str("]-"),
             }
 
+            if has_quantifier && quantified_rel {
+                let min = min_hops.unwrap_or(1);
+                self.buffer.push('{');
+                self.buffer.push_str(&min.to_string());
+                self.buffer.push(',');
+                if let Some(max) = max_hops {
+                    self.buffer.push_str(&max.to_string());
+                }
+                self.buffer.push('}');
+            }
+
             self.emit_node_pattern(arena, *target_node)?;
             Ok(())
         } else {
@@ -275,7 +452,69 @@ impl CypherEmitter {
         }
     }
 
+    fn path_has_unbounded_quantifier(arena: &QueryAstArena, handle: NodeHandle) -> Result<bool> {
+        match arena.get(handle)? {
+            AstNode::PathChain { edges, .. } => {
+                for &edge_handle in edges {
+                    if let AstNode::EdgePattern {
+                        min_hops, max_hops, ..
+                    } = arena.get(edge_handle)?
+                        && min_hops.is_some()
+                        && max_hops.is_none()
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn match_mode_prefix_cypher_25(
+        &self,
+        arena: &QueryAstArena,
+        paths: &[NodeHandle],
+    ) -> Result<Option<&'static str>> {
+        if !self.cypher_25 {
+            return Ok(None);
+        }
+        let mut saw_trail = false;
+        let mut saw_walk = false;
+        let mut has_unbounded = false;
+        for &path_handle in paths {
+            if let AstNode::PathChain { path_mode, .. } = arena.get(path_handle)? {
+                match path_mode {
+                    PathMode::Trail => saw_trail = true,
+                    PathMode::Walk => {
+                        saw_walk = true;
+                        if Self::path_has_unbounded_quantifier(arena, path_handle)? {
+                            has_unbounded = true;
+                        }
+                    }
+                    PathMode::None | PathMode::Simple | PathMode::Acyclic => {}
+                }
+            }
+        }
+        if saw_walk && !has_unbounded {
+            Ok(Some("REPEATABLE ELEMENTS "))
+        } else if saw_trail {
+            Ok(Some("DIFFERENT RELATIONSHIPS "))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn emit_path(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+        self.emit_path_inner(arena, handle, true)
+    }
+
+    fn emit_path_inner(
+        &mut self,
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+        allow_path_mode: bool,
+    ) -> Result<()> {
         let node = arena.get(handle)?;
         match node {
             AstNode::NodePattern { .. } => self.emit_node_pattern(arena, handle),
@@ -285,7 +524,14 @@ impl CypherEmitter {
                 start_node,
                 edges,
             } => {
-                if *path_mode != crate::ast::PathMode::None {
+                let emit_acyclic =
+                    allow_path_mode && self.cypher_25 && *path_mode == PathMode::Acyclic;
+                let emits_match_mode = allow_path_mode
+                    && self.cypher_25
+                    && (*path_mode == PathMode::Trail
+                        || (*path_mode == PathMode::Walk
+                            && !Self::path_has_unbounded_quantifier(arena, handle)?));
+                if *path_mode != PathMode::None && !emit_acyclic && !emits_match_mode {
                     tracing::warn!(
                         mode = path_mode.as_str(),
                         "Cypher does not support explicit path search modes ({}); omitting mode keyword to maintain syntax compatibility",
@@ -296,9 +542,12 @@ impl CypherEmitter {
                     self.buffer.push_str(var);
                     self.buffer.push_str(" = ");
                 }
+                if emit_acyclic {
+                    self.buffer.push_str("ACYCLIC ");
+                }
                 self.emit_node_pattern(arena, *start_node)?;
                 for &edge_handle in edges {
-                    self.emit_edge_pattern(arena, edge_handle)?;
+                    self.emit_edge_pattern(arena, edge_handle, emit_acyclic)?;
                 }
                 Ok(())
             }
@@ -307,7 +556,7 @@ impl CypherEmitter {
                     if p_idx > 0 {
                         self.buffer.push_str(", ");
                     }
-                    self.emit_path(arena, p)?;
+                    self.emit_path_inner(arena, p, allow_path_mode)?;
                 }
                 Ok(())
             }
@@ -316,7 +565,7 @@ impl CypherEmitter {
                     if m_idx > 0 {
                         self.buffer.push_str(", ");
                     }
-                    self.emit_path(arena, m)?;
+                    self.emit_path_inner(arena, m, allow_path_mode)?;
                 }
                 Ok(())
             }
@@ -485,30 +734,12 @@ impl CypherEmitter {
                     self.buffer.push(')');
                     return Ok(());
                 }
-                let lower_name = name.to_ascii_lowercase();
-                if !self.cypher_25 && is_cypher_25_only_function_alias(&lower_name) {
-                    return Err(Error::UnsupportedFeature {
-                        dialect: self.dialect_name.to_string(),
-                        feature: format!(
-                            "the GQL function alias '{name}(...)' is Cypher 25 syntax; \
-                             compile with dialect 'cypher_25'"
-                        ),
-                    });
-                }
-                let cypher_func = match lower_name.as_str() {
-                    "cardinality" => "size",
-                    "char_length" if !self.cypher_25 => "size",
-                    "character_length" => "size",
-                    "lower" if !self.cypher_25 => "toLower",
-                    "upper" => "toUpper",
-                    "path_length" if !self.cypher_25 => "length",
-                    "local_datetime" if self.cypher_25 => "localdatetime",
-                    "local_time" if self.cypher_25 => "localtime",
-                    "zoned_datetime" if self.cypher_25 => "datetime",
-                    "zoned_time" if self.cypher_25 => "time",
-                    "distance" | "point.distance" | "point_distance" => "point.distance",
-                    _ => name.as_str(),
-                };
+                let cypher_func = resolve_cypher_function_name(
+                    name,
+                    arguments.len(),
+                    self.cypher_25,
+                    self.dialect_name,
+                )?;
                 self.buffer.push_str(cypher_func);
                 self.buffer.push('(');
                 for (i, &arg) in arguments.iter().enumerate() {
@@ -570,7 +801,7 @@ impl CypherEmitter {
                 projection,
             } => {
                 self.buffer.push('[');
-                self.emit_path(arena, *path)?;
+                self.emit_path_inner(arena, *path, false)?;
                 if let Some(wh) = where_filter {
                     self.buffer.push_str(" WHERE ");
                     self.emit_expression(arena, *wh, false)?;
@@ -621,8 +852,15 @@ impl CypherEmitter {
     fn emit_subquery_body(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
         let node = arena.get(handle)?;
         match node {
-            AstNode::NodePattern { .. } | AstNode::PathChain { .. } => {
+            AstNode::NodePattern { .. } => {
                 self.buffer.push_str("MATCH ");
+                self.emit_path(arena, handle)?;
+            }
+            AstNode::PathChain { .. } => {
+                self.buffer.push_str("MATCH ");
+                if let Some(prefix) = self.match_mode_prefix_cypher_25(arena, &[handle])? {
+                    self.buffer.push_str(prefix);
+                }
                 self.emit_path(arena, handle)?;
             }
             AstNode::MatchClause {
@@ -719,11 +957,15 @@ impl CypherEmitter {
         optional: bool,
         paths: &[NodeHandle],
         where_clause: Option<NodeHandle>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if optional {
             self.buffer.push_str("OPTIONAL MATCH ");
         } else {
             self.buffer.push_str("MATCH ");
+        }
+
+        if let Some(prefix) = self.match_mode_prefix_cypher_25(arena, paths)? {
+            self.buffer.push_str(prefix);
         }
 
         let mut pushed_preds = Vec::new();
@@ -749,8 +991,9 @@ impl CypherEmitter {
         if pushed_preds.is_empty() {
             if let Some(wh) = where_clause {
                 self.emit_where(arena, wh)?;
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
 
         let mut conjuncts =
@@ -778,7 +1021,7 @@ impl CypherEmitter {
                 self.emit_expression(arena, item, true)?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn emit_projection_item(&mut self, arena: &QueryAstArena, proj: &ProjectionItem) -> Result<()> {
@@ -1130,10 +1373,12 @@ impl AstVisitor for CypherEmitter {
                 }
 
                 let mut has_emitted = false;
+                let mut can_attach_where = false;
 
                 if let Some(load_csv_handle) = load_csv {
                     self.emit_load_csv(arena, *load_csv_handle)?;
                     has_emitted = true;
+                    can_attach_where = false;
                 }
 
                 for &unwind_handle in unwinds {
@@ -1141,6 +1386,7 @@ impl AstVisitor for CypherEmitter {
                         self.buffer.push(' ');
                     }
                     has_emitted = true;
+                    can_attach_where = false;
                     self.emit_unwind(arena, unwind_handle)?;
                 }
 
@@ -1157,7 +1403,9 @@ impl AstVisitor for CypherEmitter {
                         where_clause,
                     } = match_node
                     {
-                        self.emit_match_clause(arena, *optional, paths, *where_clause)?;
+                        let emitted_where =
+                            self.emit_match_clause(arena, *optional, paths, *where_clause)?;
+                        can_attach_where = !emitted_where;
                     }
                 }
 
@@ -1172,14 +1420,32 @@ impl AstVisitor for CypherEmitter {
                             variable,
                             expression,
                         } => {
-                            self.buffer.push_str("WITH *, ");
-                            self.emit_expression(arena, *expression, false)?;
-                            self.buffer.push_str(" AS ");
-                            self.buffer.push_str(variable);
+                            if self.cypher_25 {
+                                self.buffer.push_str("LET ");
+                                self.buffer.push_str(variable);
+                                self.buffer.push_str(" = ");
+                                self.emit_expression(arena, *expression, false)?;
+                            } else {
+                                self.buffer.push_str("WITH *, ");
+                                self.emit_expression(arena, *expression, false)?;
+                                self.buffer.push_str(" AS ");
+                                self.buffer.push_str(variable);
+                                can_attach_where = true;
+                            }
                         }
                         AstNode::FilterClause { predicate } => {
-                            self.buffer.push_str("WHERE ");
-                            self.emit_expression(arena, *predicate, false)?;
+                            if self.cypher_25 {
+                                self.buffer.push_str("FILTER ");
+                                self.emit_expression(arena, *predicate, false)?;
+                            } else {
+                                if can_attach_where {
+                                    self.buffer.push_str("WHERE ");
+                                    can_attach_where = false;
+                                } else {
+                                    self.buffer.push_str("WITH * WHERE ");
+                                }
+                                self.emit_expression(arena, *predicate, false)?;
+                            }
                         }
                         _ => {}
                     }

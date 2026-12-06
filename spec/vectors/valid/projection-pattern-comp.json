@@ -25,6 +25,22 @@
           [
             [
               "node",
+              "p",
+              []
+            ],
+            [
+              "edge",
+              "outgoing",
+              [
+                "KNOWS"
+              ],
+              null,
+              null,
+              null,
+              null
+            ],
+            [
+              "node",
               "f",
               [
                 "Person"
@@ -44,15 +60,15 @@
   },
   "expected": {
     "cypher": {
-      "statement": "MATCH (p:Person) RETURN [(f:Person) | f.name] AS names",
+      "statement": "MATCH (p:Person) RETURN [(p)-[:KNOWS]->(f:Person) | f.name] AS names",
       "parameters": {}
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN [(f:Person) | f.name] AS names $$) AS (\"names\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN [(p)-[:KNOWS]->(f:Person) | f.name] AS names $$) AS (\"names\" agtype)",
       "parameters": {}
     },
     "iso_gql": {
-      "statement": "MATCH (p:Person) RETURN [(f:Person) | f.name] AS names",
+      "statement": "MATCH (p:Person) RETURN [(p)-[:KNOWS]->(f:Person) | f.name] AS names",
       "parameters": {}
     },
     "sql_pgq": {

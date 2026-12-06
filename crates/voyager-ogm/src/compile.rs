@@ -27,8 +27,10 @@ pub enum Dialect {
     /// Standard openCypher (Neo4j, Memgraph).
     #[default]
     Cypher,
-    /// Neo4j Cypher 25. Emitted `cypher_25` output needs Neo4j 2026.04 or later,
-    /// the only version floor (`IS LABELED`).
+    /// Neo4j Cypher 25. Emitted `cypher_25` statements assume a Cypher-25-default
+    /// database (Neo4j 2026.02+ new databases) and require Neo4j 2026.04 or later
+    /// (`IS LABELED`). Callers targeting Cypher-5-default databases must prepend
+    /// `CYPHER 25 `.
     Cypher25,
     /// FalkorDB openCypher subset (rejects `EXISTS { MATCH ... }` subqueries).
     FalkorDb,
@@ -78,15 +80,32 @@ impl Dialect {
     /// warnings across Rust, Query Spec, Python, and CLI entry points.
     pub fn warnings_for_path_mode(&self, path_mode: Option<&str>) -> Vec<String> {
         let mut warnings = Vec::new();
-        if self.is_cypher_family()
-            && let Some(mode) = path_mode
-            && !mode.is_empty()
-            && !mode.eq_ignore_ascii_case("none")
-        {
-            warnings.push(format!(
-                "Dialect '{}' does not support explicit path search modes ('{mode}'). Cypher default traversal semantics (trail) will be used and the search mode keyword was omitted.",
-                self.canonical_name()
-            ));
+        let Some(mode) = path_mode.filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("none"))
+        else {
+            return warnings;
+        };
+        match self {
+            Self::Cypher | Self::FalkorDb => {
+                warnings.push(format!(
+                    "Dialect '{}' does not support explicit path search modes ('{mode}'). Cypher default traversal semantics (trail) will be used and the search mode keyword was omitted.",
+                    self.canonical_name()
+                ));
+            }
+            Self::Cypher25 => {
+                // Cypher 25 supports `acyclic`, `trail`, and bounded `walk`; only
+                // `simple` (and unknown modes) lack a Cypher 25 keyword. Unbounded
+                // `walk` is checked against the AST in `warnings_for_query_path_modes`.
+                if !mode.eq_ignore_ascii_case("acyclic")
+                    && !mode.eq_ignore_ascii_case("trail")
+                    && !mode.eq_ignore_ascii_case("walk")
+                {
+                    warnings.push(format!(
+                        "Dialect '{}' does not support explicit path search modes ('{mode}'). Cypher default traversal semantics (trail) will be used and the search mode keyword was omitted.",
+                        self.canonical_name()
+                    ));
+                }
+            }
+            _ => {}
         }
         warnings
     }
@@ -257,6 +276,60 @@ fn extract_path_mode(arena: &QueryAstArena, root: NodeHandle) -> Option<String> 
     None
 }
 
+fn paths_have_unbounded_quantifier(arena: &QueryAstArena, paths: &[NodeHandle]) -> bool {
+    for &path_h in paths {
+        if let Ok(AstNode::PathChain { edges, .. }) = arena.get(path_h) {
+            for &edge_h in edges {
+                if let Ok(AstNode::EdgePattern {
+                    min_hops, max_hops, ..
+                }) = arena.get(edge_h)
+                    && min_hops.is_some()
+                    && max_hops.is_none()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn warnings_for_query_path_modes(
+    dialect: &Dialect,
+    arena: &QueryAstArena,
+    root: NodeHandle,
+) -> Vec<String> {
+    if !matches!(dialect, Dialect::Cypher25) {
+        return dialect.warnings_for_path_mode(extract_path_mode(arena, root).as_deref());
+    }
+
+    let Ok(AstNode::QueryStatement { matches, .. }) = arena.get(root) else {
+        return Vec::new();
+    };
+    for &match_h in matches {
+        if let Ok(AstNode::MatchClause { paths, .. }) = arena.get(match_h) {
+            let has_unbounded = paths_have_unbounded_quantifier(arena, paths);
+            for &path_h in paths {
+                if let Ok(AstNode::PathChain { path_mode, .. }) = arena.get(path_h) {
+                    match path_mode {
+                        PathMode::Simple => {
+                            return dialect.warnings_for_path_mode(Some(path_mode.as_str()));
+                        }
+                        PathMode::Walk if has_unbounded => {
+                            return vec![
+                                "Dialect 'cypher_25' does not support explicit path search modes ('WALK') on paths with unbounded variable-length quantifiers. Cypher default traversal semantics (trail) will be used and the search mode keyword was omitted."
+                                    .to_string(),
+                            ];
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Compilation failure preserving any dialect warnings collected before the error.
 #[derive(Debug)]
 pub(crate) struct CompileFailure {
@@ -284,10 +357,12 @@ pub(crate) fn compile_with_warnings_and_report(
     dialect: &Dialect,
     options: &CompileOptions,
 ) -> std::result::Result<(CompiledQuery, OptimizationReport), CompileFailure> {
-    let warnings = dialect.warnings_for_path_mode(query.peek_path_mode().as_deref());
-    let (mut arena, root) = query
-        .into_arena()
-        .map_err(|error| CompileFailure::new(error, &warnings))?;
+    let peeked_path_mode = query.peek_path_mode();
+    let (mut arena, root) = query.into_arena().map_err(|error| {
+        let pre_warnings = dialect.warnings_for_path_mode(peeked_path_mode.as_deref());
+        CompileFailure::new(error, &pre_warnings)
+    })?;
+    let warnings = warnings_for_query_path_modes(dialect, &arena, root);
 
     let report = if options.optimization_level != OptimizationLevel::None {
         let optimizer = if options.collect_optimization_report {
