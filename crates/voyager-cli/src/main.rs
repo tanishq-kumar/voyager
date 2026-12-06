@@ -673,8 +673,27 @@ fn raw_args_color_choice() -> ColorChoice {
     ColorChoice::Auto
 }
 
+/// Stack for the thread that runs the CLI.
+///
+/// Windows gives the process main thread 1 MiB, which is too small for clap's
+/// command tree and the command futures in a debug build. Run everything on a
+/// thread with the same stack size Linux and macOS give their main thread.
+const CLI_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+fn main() -> ExitCode {
+    let handle = std::thread::Builder::new()
+        .name("voyager".into())
+        .stack_size(CLI_THREAD_STACK_SIZE)
+        .spawn(run_main)
+        .expect("failed to spawn the CLI thread");
+    match handle.join() {
+        Ok(code) => code,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
 #[tokio::main]
-pub(crate) async fn main() -> ExitCode {
+async fn run_main() -> ExitCode {
     output::install_panic_hook();
     tokio::spawn(async move {
         loop {
@@ -736,7 +755,7 @@ pub(crate) async fn main() -> ExitCode {
         output_format == OutputFormat::Json,
     );
 
-    match run(cli, &out).await {
+    match Box::pin(run(cli, &out)).await {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
         Err(failure) => {
             out.emit_failure(&failure);
@@ -755,7 +774,7 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
             profile,
             format,
         } => {
-            run_doctor(
+            Box::pin(run_doctor(
                 uri,
                 username,
                 password_env,
@@ -763,7 +782,7 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
                 env_file,
                 format.unwrap_or(out.settings().format),
                 out,
-            )
+            ))
             .await
         }
         Commands::Introspect {
@@ -774,7 +793,7 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
             password_env,
             sample_size,
         } => {
-            run_introspect(
+            Box::pin(run_introspect(
                 IntrospectRequest {
                     uri,
                     profile,
@@ -785,11 +804,11 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
                     env_file,
                 },
                 out,
-            )
+            ))
             .await
         }
-        Commands::Exec(args) => exec_cmd::run_exec(args, env_file, out).await,
-        Commands::Explain(args) => exec_cmd::run_explain(args, env_file, out).await,
+        Commands::Exec(args) => Box::pin(exec_cmd::run_exec(args, env_file, out)).await,
+        Commands::Explain(args) => Box::pin(exec_cmd::run_explain(args, env_file, out)).await,
         Commands::Compile {
             input,
             dialect,
@@ -844,7 +863,7 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
         ),
         Commands::Completions { shell } => run_completions(shell),
         Commands::Errors(args) => errors_cmd::run_errors(args, out),
-        Commands::Migrate(args) => migrate::run_migrate(args, env_file, out).await,
+        Commands::Migrate(args) => Box::pin(migrate::run_migrate(args, env_file, out)).await,
         Commands::Init(args) => config_cmd::run_init(args, out),
         Commands::Config(args) => config_cmd::run_config(args, env_file, out),
         Commands::Trust(args) => config_cmd::run_trust(args, env_file, out),
