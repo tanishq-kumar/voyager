@@ -1268,7 +1268,7 @@ fn run_validate(
 }
 
 /// Orders top-level Query Spec keys canonically while keeping inner property maps in their
-/// exact insertion order (`$p0`, `$p1`, ... parameter order depends on map key order).
+/// exact insertion order (`$__v0`, `$__v1`, ... parameter order depends on map key order).
 fn canonical_spec_object(obj: &Map<String, Value>) -> Value {
     const KEY_ORDER: [&str; 11] = [
         "spec_version",

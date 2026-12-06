@@ -3,7 +3,7 @@
 //! Teaches:
 //! - Compile-time arithmetic reduction: `(7 * 24 * 60 * 60) -> 604800`
 //! - Associative arithmetic reassociation
-//! - Index seek predicate pushdown hoisting into `{age: $p0}`
+//! - Index seek predicate pushdown hoisting into `{age: $__v0}`
 //! - Multi-dialect optimization across openCypher, SQL:2023 PGQ, and ISO GQL
 //!
 //! Prerequisites:
@@ -49,7 +49,7 @@ fn main() {
     let duration = builder.prop("e", "duration_sec");
     let pred_duration = builder.binary_expr(duration, BinaryOp::Gte, quota_with_retention);
 
-    // u.age == (10 + 15) -> will fold to 25 and hoist into (u:User {age: $p0})
+    // u.age == (10 + 15) -> will fold to 25 and hoist into (u:User {age: $__v0})
     let age_prop = builder.prop("u", "age");
     let c10 = builder.literal(10i64);
     let c15 = builder.literal(15i64);
@@ -83,7 +83,7 @@ fn main() {
     println!("  Statement  : {}", opt.statement);
     println!("  Parameters : {:?}", opt.parameters);
     println!("  -> Notice: (7 * 24 * 60 * 60) was folded to 604800 at compile time.");
-    println!("  -> Notice: (10 + 15) was folded to 25 and hoisted into {{age: $p0}} pattern!\n");
+    println!("  -> Notice: (10 + 15) was folded to 25 and hoisted into {{age: $__v0}} pattern!\n");
 
     // --- 3. Multi-Dialect Optimized Emission ---
     let mut pgq_emitter = SqlPgqEmitter::new("events_graph");

@@ -1,1 +1,1 @@
-MATCH (n:Person) WHERE $p0 RETURN COLLECT(n.age) AS ages
+MATCH (n:Person) WHERE $__v0 RETURN COLLECT(n.age) AS ages

@@ -33,33 +33,33 @@
   },
   "expected": {
     "cypher": {
-      "statement": "MATCH (p:Person) RETURN $p0 AS seven",
+      "statement": "MATCH (p:Person) RETURN $__v0 AS seven",
       "parameters": {
-        "p0": 7
+        "__v0": 7
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN $p0 AS seven $$, %s) AS (\"seven\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN $__v0 AS seven $$, %s) AS (\"seven\" agtype)",
       "parameters": {
-        "p0": 7
+        "__v0": 7
       }
     },
     "iso_gql": {
-      "statement": "MATCH (p:Person) RETURN $p0 AS seven",
+      "statement": "MATCH (p:Person) RETURN $__v0 AS seven",
       "parameters": {
-        "p0": 7
+        "__v0": 7
       }
     },
     "sql_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS ($p0 AS \"seven\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS ($__v0 AS \"seven\"))",
       "parameters": {
-        "p0": 7
+        "__v0": 7
       }
     },
     "duck_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS ($p0 AS \"seven\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS ($__v0 AS \"seven\"))",
       "parameters": {
-        "p0": 7
+        "__v0": 7
       }
     }
   }

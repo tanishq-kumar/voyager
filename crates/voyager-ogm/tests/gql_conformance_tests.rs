@@ -97,7 +97,7 @@ fn test_gql_where_predicates_table_driven() {
             case.op
         );
         assert_eq!(
-            res.parameters.get("p0"),
+            res.parameters.get("__v0"),
             Some(&case.val),
             "Failed param extraction for {:?}",
             case.op
@@ -405,7 +405,7 @@ fn test_gql_mutations_table_driven() {
     let res3 = g3.visit_query(&a3, r3).unwrap();
     assert_eq!(
         res3.statement,
-        "MATCH (p:Person) WHERE p.name = $p0 SET p.age = $p1, p.city = $p2 RETURN p.name"
+        "MATCH (p:Person) WHERE p.name = $__v0 SET p.age = $__v1, p.city = $__v2 RETURN p.name"
     );
     assert_eq!(res3.parameters.len(), 3);
 
@@ -419,7 +419,7 @@ fn test_gql_mutations_table_driven() {
     let res4 = g4.visit_query(&a4, r4).unwrap();
     assert_eq!(
         res4.statement,
-        "MATCH (p:Person) WHERE p.age < $p0 DELETE p"
+        "MATCH (p:Person) WHERE p.age < $__v0 DELETE p"
     );
 
     // 5.5 REMOVE Property
@@ -432,7 +432,7 @@ fn test_gql_mutations_table_driven() {
     let res5 = g5.visit_query(&a5, r5).unwrap();
     assert_eq!(
         res5.statement,
-        "MATCH (p:Person) WHERE p.name = $p0 REMOVE p.city"
+        "MATCH (p:Person) WHERE p.name = $__v0 REMOVE p.city"
     );
 }
 
@@ -522,7 +522,7 @@ fn test_gql_standard_functions_and_concatenation_conformance() {
 
     assert_eq!(
         res.statement,
-        "MATCH (p:Person) RETURN lower(p.name) AS lower_name, upper(p.name) AS upper_name, char_length(p.city) AS city_len, cardinality(p.skills) AS skill_count, $p0 || p.name AS greeting"
+        "MATCH (p:Person) RETURN lower(p.name) AS lower_name, upper(p.name) AS upper_name, char_length(p.city) AS city_len, cardinality(p.skills) AS skill_count, $__v0 || p.name AS greeting"
     );
 }
 
@@ -564,10 +564,10 @@ fn test_gql_edge_pattern_predicates_conformance() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "MATCH (u:User)-[r:KNOWS {since: $p0}]->(f:Person) RETURN f"
+        "MATCH (u:User)-[r:KNOWS {since: $__v0}]->(f:Person) RETURN f"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::Int64(2020))
     );
 }
@@ -707,14 +707,14 @@ fn test_gql_linear_clauses_let_filter() {
     let res_gql = gql.visit_query(&arena, root).unwrap();
     assert_eq!(
         res_gql.statement,
-        "MATCH (p:Person) LET fullName = (p.firstName || $p0) || p.lastName FILTER p.age >= $p1 RETURN fullName OFFSET 15 LIMIT 10"
+        "MATCH (p:Person) LET fullName = (p.firstName || $__v0) || p.lastName FILTER p.age >= $__v1 RETURN fullName OFFSET 15 LIMIT 10"
     );
 
     let mut cypher = CypherEmitter::new();
     let res_cypher = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res_cypher.statement,
-        "MATCH (p:Person) WITH *, (p.firstName + $p0) + p.lastName AS fullName WHERE p.age >= $p1 RETURN fullName SKIP 15 LIMIT 10"
+        "MATCH (p:Person) WITH *, (p.firstName + $__v0) + p.lastName AS fullName WHERE p.age >= $__v1 RETURN fullName SKIP 15 LIMIT 10"
     );
 
     // SQL:PGQ rejects linear statements (LET, FILTER)
@@ -840,9 +840,9 @@ fn test_gql_accepts_identical_merge_sets() {
 
     let mut gql = IsoGqlEmitter::new();
     let res = gql.visit_query(&arena, root).unwrap();
-    assert_eq!(res.statement, "UPSERT (p:Person) SET p.name = $p0");
+    assert_eq!(res.statement, "UPSERT (p:Person) SET p.name = $__v0");
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&LiteralValue::String("Ada".into()))
     );
 }
@@ -973,9 +973,9 @@ fn test_gql_quantified_edge_with_properties() {
     let res = gql.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (a:Person)-[r:KNOWS {since: $p0}]->{1,3}(b:Person) RETURN b.name"
+        "MATCH (a:Person)-[r:KNOWS {since: $__v0}]->{1,3}(b:Person) RETURN b.name"
     );
-    assert_eq!(res.parameters.get("p0"), Some(&LiteralValue::Int64(2024)));
+    assert_eq!(res.parameters.get("__v0"), Some(&LiteralValue::Int64(2024)));
 }
 
 #[test]

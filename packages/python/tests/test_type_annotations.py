@@ -94,11 +94,11 @@ def test_query_with_pure_type_annotated_models():
     compiled = query.compile("cypher")
     expected = (
         "MATCH (_developer_0:Developer)-[_contributedto_0:CONTRIBUTEDTO]->(_software_0:Software) "
-        "WHERE (_developer_0.age >= $p0) AND (_software_0.stars > $p1) "
+        "WHERE (_developer_0.age >= $__v0) AND (_software_0.stars > $__v1) "
         "RETURN _developer_0.name, _software_0.title, _contributedto_0.commits AS commits"
     )
     assert compiled.statement == expected
-    assert compiled.parameters == {"p0": 21, "p1": 100}
+    assert compiled.parameters == {"__v0": 21, "__v1": 100}
 
 
 def test_pep_561_py_typed_marker():

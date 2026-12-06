@@ -1,6 +1,6 @@
 """Regression tests for SQL/PGQ ``IN`` lists (#303) and ``XOR`` (#304).
 
-SQL:2023 PGQ emitted `x IN [$p0, $p1]` for a literal list, `x IN $p0` for a
+SQL:2023 PGQ emitted `x IN [$__v0, $__v1]` for a literal list, `x IN $__v0` for a
 list parameter and `a XOR b` for XOR. PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) rejects all three. These
 tests cover the emitted SQL on SQL/PGQ and DuckPGQ, DuckPGQ execution, and live
 PostgreSQL 19 Beta 3 execution for the literal, parameter, negated, empty and NULL
@@ -223,33 +223,33 @@ def _names(rows: list[dict[str, Any]]) -> list[str | None]:
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_in_literal_list_compiles_to_parenthesised_values(dialect: str) -> None:
     statement, parameters = _in_literal(dialect, "g")
-    assert "p.name IN ($p0, $p1)" in statement
-    assert parameters == {"p0": "Alice", "p1": "Bob"}
+    assert "p.name IN ($__v0, $__v1)" in statement
+    assert parameters == {"__v0": "Alice", "__v1": "Bob"}
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_in_list_parameter_compiles_to_any(dialect: str) -> None:
     statement, parameters = _in_parameter(dialect, "g")
-    assert "p.name = ANY($p0)" in statement
-    assert parameters == {"p0": ["Alice", "Bob"]}
+    assert "p.name = ANY($__v0)" in statement
+    assert parameters == {"__v0": ["Alice", "Bob"]}
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_not_in_compiles_to_all_or_a_parenthesised_list(dialect: str) -> None:
     literal_statement, literal_parameters = _not_in_literal(dialect, "g")
-    assert "p.name NOT IN ($p0, $p1)" in literal_statement
-    assert literal_parameters == {"p0": "Alice", "p1": "Bob"}
+    assert "p.name NOT IN ($__v0, $__v1)" in literal_statement
+    assert literal_parameters == {"__v0": "Alice", "__v1": "Bob"}
 
     parameter_statement, parameter_parameters = _not_in_parameter(dialect, "g")
-    assert "p.name <> ALL($p0)" in parameter_statement
-    assert parameter_parameters == {"p0": ["Alice", "Bob"]}
+    assert "p.name <> ALL($__v0)" in parameter_statement
+    assert parameter_parameters == {"__v0": ["Alice", "Bob"]}
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_not_over_in_stays_a_negated_membership(dialect: str) -> None:
     statement, parameters = _not_over_in(dialect, "g")
-    assert "NOT (p.name = ANY($p0))" in statement
-    assert parameters == {"p0": ["Alice", "Bob"]}
+    assert "NOT (p.name = ANY($__v0))" in statement
+    assert parameters == {"__v0": ["Alice", "Bob"]}
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
@@ -267,10 +267,11 @@ def test_empty_literal_list_compiles_to_constants(dialect: str) -> None:
 def test_xor_lowers_to_or_and_not_and_reuses_parameters(dialect: str) -> None:
     statement, parameters = _xor(dialect, "g")
     assert (
-        "((p.age > $p0) OR (p.city = $p1)) AND NOT ((p.age > $p0) AND (p.city = $p1))" in statement
+        "((p.age > $__v0) OR (p.city = $__v1)) AND NOT ((p.age > $__v0) AND (p.city = $__v1))"
+        in statement
     )
     assert " XOR " not in statement
-    assert parameters == {"p0": 30, "p1": "Paris"}
+    assert parameters == {"__v0": 30, "__v1": "Paris"}
 
 
 # ---------------------------------------------------------------------------

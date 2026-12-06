@@ -40,25 +40,25 @@
   },
   "expected": {
     "cypher": {
-      "statement": "MATCH (p:Person) SET p += $p0 RETURN p.name",
+      "statement": "MATCH (p:Person) SET p += $__v0 RETURN p.name",
       "parameters": {
-        "p0": {
+        "__v0": {
           "age": 30
         }
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) SET p += $p0 RETURN p.name $$, %s) AS (\"name\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) SET p += $__v0 RETURN p.name $$, %s) AS (\"name\" agtype)",
       "parameters": {
-        "p0": {
+        "__v0": {
           "age": 30
         }
       }
     },
     "iso_gql": {
-      "statement": "MATCH (p:Person) SET p += $p0 RETURN p.name",
+      "statement": "MATCH (p:Person) SET p += $__v0 RETURN p.name",
       "parameters": {
-        "p0": {
+        "__v0": {
           "age": 30
         }
       }

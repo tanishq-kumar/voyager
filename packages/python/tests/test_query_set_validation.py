@@ -132,20 +132,20 @@ def test_supported_set_predicate_expression() -> None:
     p = Person.alias("p")
     q = Query.match(p).set(p.city == "Berlin").return_(p.name)
     compiled_cypher = q.compile("cypher")
-    assert compiled_cypher.statement == "MATCH (p:Person) SET p.city = $p0 RETURN p.name"
-    assert compiled_cypher.parameters == {"p0": "Berlin"}
+    assert compiled_cypher.statement == "MATCH (p:Person) SET p.city = $__v0 RETURN p.name"
+    assert compiled_cypher.parameters == {"__v0": "Berlin"}
 
     compiled_gql = q.compile("iso_gql")
-    assert compiled_gql.statement == "MATCH (p:Person) SET p.city = $p0 RETURN p.name"
-    assert compiled_gql.parameters == {"p0": "Berlin"}
+    assert compiled_gql.statement == "MATCH (p:Person) SET p.city = $__v0 RETURN p.name"
+    assert compiled_gql.parameters == {"__v0": "Berlin"}
 
 
 def test_supported_set_multiple_predicate_expressions() -> None:
     p = Person.alias("p")
     q = Query.match(p).set(p.name == "Alice", p.city == "Berlin").return_(p.name)
     compiled = q.compile("cypher")
-    assert compiled.statement == "MATCH (p:Person) SET p.name = $p0, p.city = $p1 RETURN p.name"
-    assert compiled.parameters == {"p0": "Alice", "p1": "Berlin"}
+    assert compiled.statement == "MATCH (p:Person) SET p.name = $__v0, p.city = $__v1 RETURN p.name"
+    assert compiled.parameters == {"__v0": "Alice", "__v1": "Berlin"}
 
 
 def test_supported_set_node_with_dirty_fields() -> None:
@@ -154,8 +154,8 @@ def test_supported_set_node_with_dirty_fields() -> None:
     assert p.dirty_fields == {"city": "Berlin"}
     q = Query.match(p_q).set(p).return_(p_q.name)
     compiled = q.compile("cypher")
-    assert compiled.statement == "MATCH (p:Person) SET p.city = $p0 RETURN p.name"
-    assert compiled.parameters == {"p0": "Berlin"}
+    assert compiled.statement == "MATCH (p:Person) SET p.city = $__v0 RETURN p.name"
+    assert compiled.parameters == {"__v0": "Berlin"}
 
 
 def test_supported_set_node_with_multiple_dirty_fields() -> None:
@@ -164,31 +164,31 @@ def test_supported_set_node_with_multiple_dirty_fields() -> None:
     assert p.dirty_fields == {"name": "Alice", "city": "Berlin"}
     q = Query.match(p_q).set(p).return_(p_q.name)
     compiled = q.compile("cypher")
-    assert compiled.statement == "MATCH (p:Person) SET p.name = $p0, p.city = $p1 RETURN p.name"
-    assert compiled.parameters == {"p0": "Alice", "p1": "Berlin"}
+    assert compiled.statement == "MATCH (p:Person) SET p.name = $__v0, p.city = $__v1 RETURN p.name"
+    assert compiled.parameters == {"__v0": "Alice", "__v1": "Berlin"}
 
 
 def test_supported_set_dotted_kwargs() -> None:
     p = Person.alias("p")
     q = Query.match(p).set(**{"p.city": "Berlin"}).return_(p.name)
     compiled = q.compile("cypher")
-    assert compiled.statement == "MATCH (p:Person) SET p.city = $p0 RETURN p.name"
-    assert compiled.parameters == {"p0": "Berlin"}
+    assert compiled.statement == "MATCH (p:Person) SET p.city = $__v0 RETURN p.name"
+    assert compiled.parameters == {"__v0": "Berlin"}
 
 
 def test_supported_set_mixed_forms() -> None:
     p = Person.alias("p")
     q = Query.match(p).set(p.name == "Alice", **{"p.city": "Berlin"}).return_(p.name)
     compiled = q.compile("cypher")
-    assert compiled.statement == "MATCH (p:Person) SET p.name = $p0, p.city = $p1 RETURN p.name"
-    assert compiled.parameters == {"p0": "Alice", "p1": "Berlin"}
+    assert compiled.statement == "MATCH (p:Person) SET p.name = $__v0, p.city = $__v1 RETURN p.name"
+    assert compiled.parameters == {"__v0": "Alice", "__v1": "Berlin"}
 
 
 def test_supported_set_class_level_resolution() -> None:
     q = Query.match(Person).set(Person.city == "Berlin")
     compiled = q.compile("cypher")
-    assert compiled.statement == "MATCH (_person_0:Person) SET _person_0.city = $p0"
-    assert compiled.parameters == {"p0": "Berlin"}
+    assert compiled.statement == "MATCH (_person_0:Person) SET _person_0.city = $__v0"
+    assert compiled.parameters == {"__v0": "Berlin"}
 
 
 def test_supported_on_create_and_on_match_set_forms() -> None:
@@ -197,9 +197,9 @@ def test_supported_on_create_and_on_match_set_forms() -> None:
     compiled = q.compile("cypher")
     assert (
         compiled.statement
-        == "MERGE (p:Person) ON CREATE SET p.city = $p0 ON MATCH SET p.name = $p1"
+        == "MERGE (p:Person) ON CREATE SET p.city = $__v0 ON MATCH SET p.name = $__v1"
     )
-    assert compiled.parameters == {"p0": "Berlin", "p1": "Alice"}
+    assert compiled.parameters == {"__v0": "Berlin", "__v1": "Alice"}
 
 
 def test_supported_merge_set_dirty_node_and_dotted_kwargs() -> None:
@@ -209,9 +209,9 @@ def test_supported_merge_set_dirty_node_and_dotted_kwargs() -> None:
     compiled = q.compile("cypher")
     assert (
         compiled.statement
-        == "MERGE (p:Person) ON CREATE SET p.city = $p0 ON MATCH SET p.name = $p1"
+        == "MERGE (p:Person) ON CREATE SET p.city = $__v0 ON MATCH SET p.name = $__v1"
     )
-    assert compiled.parameters == {"p0": "Berlin", "p1": "Alice"}
+    assert compiled.parameters == {"__v0": "Berlin", "__v1": "Alice"}
 
 
 @pytest.mark.parametrize("method_name", ["set", "on_create_set", "on_match_set"])

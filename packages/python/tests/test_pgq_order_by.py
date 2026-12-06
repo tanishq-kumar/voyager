@@ -100,10 +100,10 @@ def test_order_by_expression_compiles_inside_columns(dialect: str) -> None:
     )
     expected = (
         f'SELECT "name", "age" FROM GRAPH_TABLE ({GRAPH} MATCH (p IS "{LABEL}") '
-        'COLUMNS (p.name, p.age, p.age + $p0 AS "_ord_0")) ORDER BY "_ord_0" ASC NULLS LAST'
+        'COLUMNS (p.name, p.age, p.age + $__v0 AS "_ord_0")) ORDER BY "_ord_0" ASC NULLS LAST'
     )
     assert compiled.statement == expected
-    assert compiled.parameters == {"p0": 1}
+    assert compiled.parameters == {"__v0": 1}
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
@@ -145,11 +145,11 @@ def test_order_by_multiple_mixed_keys_compiles(dialect: str) -> None:
     )
     expected = (
         f'SELECT "name", "city" FROM GRAPH_TABLE ({GRAPH} MATCH (p IS "{LABEL}") '
-        'COLUMNS (p.name, p.city, p.age AS "_ord_0", p.age + $p0 AS "_ord_1")) '
+        'COLUMNS (p.name, p.city, p.age AS "_ord_0", p.age + $__v0 AS "_ord_1")) '
         'ORDER BY "_ord_0" ASC NULLS LAST, "city" DESC NULLS FIRST, "_ord_1" ASC NULLS LAST'
     )
     assert compiled.statement == expected
-    assert compiled.parameters == {"p0": 1}
+    assert compiled.parameters == {"__v0": 1}
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])

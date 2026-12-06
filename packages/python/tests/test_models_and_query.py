@@ -108,13 +108,13 @@ def test_fluent_query_cypher_compilation():
 
     compiled = query.compile("cypher")
     expected = (
-        "MATCH (_person_0:Person)-[_actedin_0:ACTEDIN*1..2]->(_film_0:Film {released: $p0}) "
-        "WHERE _person_0.age > $p1 "
+        "MATCH (_person_0:Person)-[_actedin_0:ACTEDIN*1..2]->(_film_0:Film {released: $__v0}) "
+        "WHERE _person_0.age > $__v1 "
         "RETURN _person_0.name, _film_0.title, _person_0.name AS actor_name "
         "ORDER BY _person_0.name ASC LIMIT 10"
     )
     assert compiled.statement == expected
-    assert compiled.parameters == {"p0": 1999, "p1": 21}
+    assert compiled.parameters == {"__v0": 1999, "__v1": 21}
 
 
 def test_fluent_query_sql_pgq_compilation():
@@ -134,12 +134,12 @@ def test_fluent_query_sql_pgq_compilation():
     expected = (
         'SELECT * FROM GRAPH_TABLE (cinema_graph MATCH (p IS "Person") '
         '-[r IS "ACTEDIN"]-> (m IS "Film") '
-        "WHERE p.age > $p0 "
+        "WHERE p.age > $__v0 "
         "COLUMNS (p.name, m.title)) "
         "LIMIT 20"
     )
     assert compiled.statement == expected
-    assert compiled.parameters == {"p0": 25}
+    assert compiled.parameters == {"__v0": 25}
 
 
 def test_fluent_query_iso_gql_compilation():
@@ -157,9 +157,9 @@ def test_fluent_query_iso_gql_compilation():
     compiled = query.compile("iso_gql")
     assert (
         compiled.statement
-        == "MATCH (p:Person)-[r:ACTEDIN]->(m:Film {title: $p0}) RETURN p.name, m.title"
+        == "MATCH (p:Person)-[r:ACTEDIN]->(m:Film {title: $__v0}) RETURN p.name, m.title"
     )
-    assert compiled.parameters == {"p0": "The Matrix"}
+    assert compiled.parameters == {"__v0": "The Matrix"}
 
 
 def test_string_contains_predicate():
@@ -168,13 +168,13 @@ def test_string_contains_predicate():
     query = Query.match(p).where(p.name.contains("Keanu")).return_(p.name)
 
     compiled_cypher = query.compile("cypher")
-    assert compiled_cypher.statement == "MATCH (p:Person) WHERE p.name CONTAINS $p0 RETURN p.name"
-    assert compiled_cypher.parameters == {"p0": "Keanu"}
+    assert compiled_cypher.statement == "MATCH (p:Person) WHERE p.name CONTAINS $__v0 RETURN p.name"
+    assert compiled_cypher.parameters == {"__v0": "Keanu"}
 
     compiled_pgq = query.compile("sql_pgq", graph_name="social")
     expected_pgq = (
         'SELECT * FROM GRAPH_TABLE (social MATCH (p IS "Person") '
-        "WHERE strpos(p.name, $p0) > 0 "
+        "WHERE strpos(p.name, $__v0) > 0 "
         "COLUMNS (p.name))"
     )
     assert compiled_pgq.statement == expected_pgq

@@ -98,7 +98,7 @@ fn test_tck_where_predicates_table_driven() {
             case.op
         );
         assert_eq!(
-            res.parameters.get("p0"),
+            res.parameters.get("__v0"),
             Some(&case.val),
             "Failed param extraction for {:?}",
             case.op
@@ -418,7 +418,7 @@ fn test_tck_mutations_and_upserts_table_driven() {
     let res3 = c3.visit_query(&a3, r3).unwrap();
     assert_eq!(
         res3.statement,
-        "MATCH (p:Person) WHERE p.name = $p0 SET p.age = $p1, p.city = $p2 RETURN p.name"
+        "MATCH (p:Person) WHERE p.name = $__v0 SET p.age = $__v1, p.city = $__v2 RETURN p.name"
     );
     assert_eq!(res3.parameters.len(), 3);
 
@@ -432,7 +432,7 @@ fn test_tck_mutations_and_upserts_table_driven() {
     let res4 = c4.visit_query(&a4, r4).unwrap();
     assert_eq!(
         res4.statement,
-        "MATCH (p:Person) WHERE p.age < $p0 DETACH DELETE p"
+        "MATCH (p:Person) WHERE p.age < $__v0 DETACH DELETE p"
     );
 
     // 5.5 Remove Property
@@ -445,7 +445,7 @@ fn test_tck_mutations_and_upserts_table_driven() {
     let res5 = c5.visit_query(&a5, r5).unwrap();
     assert_eq!(
         res5.statement,
-        "MATCH (p:Person) WHERE p.name = $p0 REMOVE p.city"
+        "MATCH (p:Person) WHERE p.name = $__v0 REMOVE p.city"
     );
 }
 
@@ -477,10 +477,10 @@ fn test_tck_bulk_and_procedures_table_driven() {
     let res2 = c2.visit_query(&a2, r2).unwrap();
     assert_eq!(
         res2.statement,
-        "LOAD CSV WITH HEADERS FROM $p0 AS row CREATE (p:Person)"
+        "LOAD CSV WITH HEADERS FROM $__v0 AS row CREATE (p:Person)"
     );
     assert_eq!(
-        res2.parameters.get("p0"),
+        res2.parameters.get("__v0"),
         Some(&LiteralValue::String("file:///persons.csv".to_string()))
     );
 
@@ -494,7 +494,7 @@ fn test_tck_bulk_and_procedures_table_driven() {
     let res3 = c3.visit_query(&a3, r3).unwrap();
     assert_eq!(
         res3.statement,
-        "LOAD CSV FROM $p0 AS line CREATE (p:Person)"
+        "LOAD CSV FROM $__v0 AS line CREATE (p:Person)"
     );
 
     // 6.4 Procedure Call with Yield

@@ -22,10 +22,10 @@ fn test_cypher_emitter_simple_query() {
 
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person) WHERE p.age > $p0 RETURN p.name AS actor LIMIT 10"
+        "MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name AS actor LIMIT 10"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::Int64(21))
     );
 }
@@ -57,10 +57,10 @@ fn test_cypher_emitter_multi_hop_traversal() {
 
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person)-[r:ACTED_IN*1..2]->(m:Movie)<-[d_rel:DIRECTED]-(d:Director) WHERE p.name CONTAINS $p0 RETURN p.name AS actor, m.title AS movie, d.name AS director ORDER BY p.name ASC LIMIT 5"
+        "MATCH (p:Person)-[r:ACTED_IN*1..2]->(m:Movie)<-[d_rel:DIRECTED]-(d:Director) WHERE p.name CONTAINS $__v0 RETURN p.name AS actor, m.title AS movie, d.name AS director ORDER BY p.name ASC LIMIT 5"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::String("Keanu".into()))
     );
 }
@@ -88,10 +88,10 @@ fn test_sql_pgq_emitter_graph_table() {
 
     assert_eq!(
         compiled.statement,
-        "SELECT * FROM GRAPH_TABLE (movies_graph MATCH (p IS \"Person\") -[r IS \"ACTED_IN\"]-> (m IS \"Movie\") WHERE p.age > $p0 COLUMNS (p.name AS \"actor\", m.title AS \"movie\")) ORDER BY \"actor\" ASC NULLS LAST LIMIT 10"
+        "SELECT * FROM GRAPH_TABLE (movies_graph MATCH (p IS \"Person\") -[r IS \"ACTED_IN\"]-> (m IS \"Movie\") WHERE p.age > $__v0 COLUMNS (p.name AS \"actor\", m.title AS \"movie\")) ORDER BY \"actor\" ASC NULLS LAST LIMIT 10"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::Int64(25))
     );
 }
@@ -114,10 +114,10 @@ fn test_sql_pgq_emitter_like_translation() {
 
     assert_eq!(
         compiled.statement,
-        "SELECT * FROM GRAPH_TABLE (social_network MATCH (p IS \"Person\") WHERE strpos(p.name, $p0) > 0 COLUMNS (p.name AS \"name\"))"
+        "SELECT * FROM GRAPH_TABLE (social_network MATCH (p IS \"Person\") WHERE strpos(p.name, $__v0) > 0 COLUMNS (p.name AS \"name\"))"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::String("Matrix".into()))
     );
 }
@@ -145,10 +145,10 @@ fn test_iso_gql_emitter_standard() {
 
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person&Actor)-[r:ACTED_IN]->(m:Movie) WHERE m.released = $p0 RETURN p.name AS actor, m.title AS movie ORDER BY m.released DESC LIMIT 15"
+        "MATCH (p:Person&Actor)-[r:ACTED_IN]->(m:Movie) WHERE m.released = $__v0 RETURN p.name AS actor, m.title AS movie ORDER BY m.released DESC LIMIT 15"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::Int64(1999))
     );
 }
@@ -173,10 +173,10 @@ fn test_cypher_emitter_procedure_call() {
 
     assert_eq!(
         compiled.statement,
-        "CALL apoc.path.subgraphNodes($p0) YIELD node"
+        "CALL apoc.path.subgraphNodes($__v0) YIELD node"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::String("Person".into()))
     );
 }
@@ -209,14 +209,14 @@ fn test_cypher_emitter_with_clause() {
 
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person) WHERE p.age > $p0 WITH p.name AS actor, p.age AS age WHERE age < $p1 RETURN actor LIMIT 10"
+        "MATCH (p:Person) WHERE p.age > $__v0 WITH p.name AS actor, p.age AS age WHERE age < $__v1 RETURN actor LIMIT 10"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::Int64(21))
     );
     assert_eq!(
-        compiled.parameters.get("p1"),
+        compiled.parameters.get("__v1"),
         Some(&LiteralValue::Int64(50))
     );
 }
@@ -385,7 +385,7 @@ fn test_cypher_emitter_with_where_order_by_skip_limit() {
 
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person) WITH p.name AS name, p.age AS age WHERE age > $p0 ORDER BY age ASC SKIP 2 LIMIT 10 RETURN name"
+        "MATCH (p:Person) WITH p.name AS name, p.age AS age WHERE age > $__v0 ORDER BY age ASC SKIP 2 LIMIT 10 RETURN name"
     );
 }
 
@@ -417,7 +417,7 @@ fn test_iso_gql_emitter_with_where_order_by_offset_limit() {
 
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person) WITH p.name AS name, p.age AS age WHERE age > $p0 ORDER BY age ASC OFFSET 5 LIMIT 10 RETURN name"
+        "MATCH (p:Person) WITH p.name AS name, p.age AS age WHERE age > $__v0 ORDER BY age ASC OFFSET 5 LIMIT 10 RETURN name"
     );
 }
 
@@ -698,7 +698,7 @@ fn test_valid_with_and_mutation_after_with_still_build() {
     let compiled = CypherEmitter::new().visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person) WITH p SET p.age = $p0 RETURN p.name"
+        "MATCH (p:Person) WITH p SET p.age = $__v0 RETURN p.name"
     );
 
     // Chained WITH clauses remain valid.

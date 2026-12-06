@@ -1,1 +1,1 @@
-MATCH (p:Person {name: $p0}) RETURN p
+MATCH (p:Person {name: $__v0}) RETURN p

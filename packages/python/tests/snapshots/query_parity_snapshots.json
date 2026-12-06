@@ -15,7 +15,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT \"company\", COUNT(*) AS \"total\", AVG(\"age\") AS \"avg_age\", MIN(\"age\") AS \"min_age\", MAX(\"age\") AS \"max_age\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") -[w IS \"WORKS_AT\"]-> (c IS \"Company\") COLUMNS (c.name AS \"company\", p.age AS \"age\")) GROUP BY \"company\"",
+      "statement": "SELECT \"company\", COUNT(*) AS \"total\", CAST(AVG(\"age\") AS DOUBLE PRECISION) AS \"avg_age\", MIN(\"age\") AS \"min_age\", MAX(\"age\") AS \"max_age\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") -[w IS \"WORKS_AT\"]-> (c IS \"Company\") COLUMNS (c.name AS \"company\", p.age AS \"age\")) GROUP BY \"company\"",
       "status": "ok"
     }
   },
@@ -43,28 +43,28 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 18,
-        "p1": 65
+        "__v0": 18,
+        "__v1": 65
       },
-      "statement": "MATCH (p:Person) WHERE (p.age > $p0) AND (p.age < $p1) RETURN p.name",
+      "statement": "MATCH (p:Person) WHERE (p.age > $__v0) AND (p.age < $__v1) RETURN p.name",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 18,
-        "p1": 65
+        "__v0": 18,
+        "__v1": 65
       },
-      "statement": "MATCH (p:Person) WHERE (p.age > $p0) AND (p.age < $p1) RETURN p.name",
+      "statement": "MATCH (p:Person) WHERE (p.age > $__v0) AND (p.age < $__v1) RETURN p.name",
       "status": "ok"
     },
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 18,
-        "p1": 65
+        "__v0": 18,
+        "__v1": 65
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE (p.age > $p0) AND (p.age < $p1) COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE (p.age > $__v0) AND (p.age < $__v1) COLUMNS (p.name))",
       "status": "ok"
     }
   },
@@ -132,28 +132,28 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "London",
-        "p1": "Bob"
+        "__v0": "London",
+        "__v1": "Bob"
       },
-      "statement": "MATCH (p:Person {city: $p0}) WHERE p.name <> $p1 RETURN p.name",
+      "statement": "MATCH (p:Person {city: $__v0}) WHERE p.name <> $__v1 RETURN p.name",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "London",
-        "p1": "Bob"
+        "__v0": "London",
+        "__v1": "Bob"
       },
-      "statement": "MATCH (p:Person {city: $p0}) WHERE p.name <> $p1 RETURN p.name",
+      "statement": "MATCH (p:Person {city: $__v0}) WHERE p.name <> $__v1 RETURN p.name",
       "status": "ok"
     },
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "London",
-        "p1": "Bob"
+        "__v0": "London",
+        "__v1": "Bob"
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\" WHERE p.city = $p0) WHERE p.name <> $p1 COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\" WHERE p.city = $__v0) WHERE p.name <> $__v1 COLUMNS (p.name))",
       "status": "ok"
     }
   },
@@ -221,46 +221,46 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": [
+        "__v0": [
           "London",
           "Paris",
           "Berlin"
         ],
-        "p1": [
+        "__v1": [
           "Mallory"
         ]
       },
-      "statement": "MATCH (p:Person) WHERE (p.city IN $p0) AND (NOT (p.name IN $p1)) RETURN p.name",
+      "statement": "MATCH (p:Person) WHERE (p.city IN $__v0) AND (NOT (p.name IN $__v1)) RETURN p.name",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": [
+        "__v0": [
           "London",
           "Paris",
           "Berlin"
         ],
-        "p1": [
+        "__v1": [
           "Mallory"
         ]
       },
-      "statement": "MATCH (p:Person) WHERE (p.city IN $p0) AND (NOT (p.name IN $p1)) RETURN p.name",
+      "statement": "MATCH (p:Person) WHERE (p.city IN $__v0) AND (NOT (p.name IN $__v1)) RETURN p.name",
       "status": "ok"
     },
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": [
+        "__v0": [
           "London",
           "Paris",
           "Berlin"
         ],
-        "p1": [
+        "__v1": [
           "Mallory"
         ]
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE (p.city = ANY($p0)) AND (p.name <> ALL($p1)) COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE (p.city = ANY($__v0)) AND (p.name <> ALL($__v1)) COLUMNS (p.name))",
       "status": "ok"
     }
   },
@@ -326,19 +326,19 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": " Senior",
-        "p1": 60
+        "__v0": " Senior",
+        "__v1": 60
       },
-      "statement": "MATCH (p:Person) WITH *, p.name + $p0 AS full_name WHERE p.age >= $p1 RETURN full_name",
+      "statement": "MATCH (p:Person) WITH *, p.name + $__v0 AS full_name WHERE p.age >= $__v1 RETURN full_name",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": " Senior",
-        "p1": 60
+        "__v0": " Senior",
+        "__v1": 60
       },
-      "statement": "MATCH (p:Person) LET full_name = p.name || $p0 FILTER p.age >= $p1 RETURN full_name",
+      "statement": "MATCH (p:Person) LET full_name = p.name || $__v0 FILTER p.age >= $__v1 RETURN full_name",
       "status": "ok"
     },
     "sql_pgq": {
@@ -351,9 +351,9 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "file:///data.csv"
+        "__v0": "file:///data.csv"
       },
-      "statement": "LOAD CSV WITH HEADERS FROM $p0 AS row MATCH (p:Person) RETURN p.name",
+      "statement": "LOAD CSV WITH HEADERS FROM $__v0 AS row MATCH (p:Person) RETURN p.name",
       "status": "ok"
     },
     "iso_gql": {
@@ -371,31 +371,31 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 2,
-        "p1": 10,
-        "p2": 5
+        "__v0": 2,
+        "__v1": 10,
+        "__v2": 5
       },
-      "statement": "MATCH (p:Person) RETURN p.age * $p0 AS doubled, p.age + $p1 AS offset, p.age / $p2 AS ratio",
+      "statement": "MATCH (p:Person) RETURN p.age * $__v0 AS doubled, p.age + $__v1 AS offset, p.age / $__v2 AS ratio",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 2,
-        "p1": 10,
-        "p2": 5
+        "__v0": 2,
+        "__v1": 10,
+        "__v2": 5
       },
-      "statement": "MATCH (p:Person) RETURN p.age * $p0 AS doubled, p.age + $p1 AS offset, p.age / $p2 AS ratio",
+      "statement": "MATCH (p:Person) RETURN p.age * $__v0 AS doubled, p.age + $__v1 AS offset, p.age / $__v2 AS ratio",
       "status": "ok"
     },
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 2,
-        "p1": 10,
-        "p2": 5
+        "__v0": 2,
+        "__v1": 10,
+        "__v2": 5
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.age * $p0 AS \"doubled\", p.age + $p1 AS \"offset\", p.age / $p2 AS \"ratio\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.age * $__v0 AS \"doubled\", p.age + $__v1 AS \"offset\", p.age / $__v2 AS \"ratio\"))",
       "status": "ok"
     }
   },
@@ -413,10 +413,9 @@
       "status": "ok"
     },
     "sql_pgq": {
-      "execution_mode": "normal",
-      "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (a IS \"Person\") -[r1 IS \"KNOWS\"]-> (b IS \"Person\"), (b IS \"Person\") -[r2 IS \"WORKS_AT\"]-> (c IS \"Company\") COLUMNS (a.name, b.name AS \"name_1\", c.name AS \"name_2\"))",
-      "status": "ok"
+      "error_message": "Dialect 'sql_pgq' does not support feature: Multiple path patterns in one MATCH / GRAPH_TABLE clause - PostgreSQL 19 SQL/PGQ only supports a single path pattern per GRAPH_TABLE",
+      "error_type": "VoyagerError",
+      "status": "unsupported"
     }
   },
   "mutation_create": {
@@ -442,17 +441,17 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 18
+        "__v0": 18
       },
-      "statement": "MATCH (p:Person) WHERE p.age < $p0 DELETE p",
+      "statement": "MATCH (p:Person) WHERE p.age < $__v0 DELETE p",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 18
+        "__v0": 18
       },
-      "statement": "MATCH (p:Person) WHERE p.age < $p0 DELETE p",
+      "statement": "MATCH (p:Person) WHERE p.age < $__v0 DELETE p",
       "status": "ok"
     },
     "sql_pgq": {
@@ -465,9 +464,9 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 18
+        "__v0": 18
       },
-      "statement": "MATCH (p:Person) WHERE p.age < $p0 DETACH DELETE p",
+      "statement": "MATCH (p:Person) WHERE p.age < $__v0 DETACH DELETE p",
       "status": "ok"
     },
     "iso_gql": {
@@ -485,10 +484,10 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "Alice",
-        "p1": "Paris"
+        "__v0": "Alice",
+        "__v1": "Paris"
       },
-      "statement": "MERGE (p:Person) ON CREATE SET p.name = $p0 ON MATCH SET p.city = $p1 RETURN p.name",
+      "statement": "MERGE (p:Person) ON CREATE SET p.name = $__v0 ON MATCH SET p.city = $__v1 RETURN p.name",
       "status": "ok"
     },
     "iso_gql": {
@@ -506,19 +505,19 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "Alice",
-        "p1": 30
+        "__v0": "Alice",
+        "__v1": 30
       },
-      "statement": "MATCH (p:Person {name: $p0}) SET p.age = $p1 REMOVE p.city RETURN p.name",
+      "statement": "MATCH (p:Person {name: $__v0}) SET p.age = $__v1 REMOVE p.city RETURN p.name",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "Alice",
-        "p1": 30
+        "__v0": "Alice",
+        "__v1": 30
       },
-      "statement": "MATCH (p:Person {name: $p0}) SET p.age = $p1 REMOVE p.city RETURN p.name",
+      "statement": "MATCH (p:Person {name: $__v0}) SET p.age = $__v1 REMOVE p.city RETURN p.name",
       "status": "ok"
     },
     "sql_pgq": {
@@ -551,25 +550,25 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "London"
+        "__v0": "London"
       },
-      "statement": "MATCH (p:Person {city: $p0}) RETURN p.name",
+      "statement": "MATCH (p:Person {city: $__v0}) RETURN p.name",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "London"
+        "__v0": "London"
       },
-      "statement": "MATCH (p:Person {city: $p0}) RETURN p.name",
+      "statement": "MATCH (p:Person {city: $__v0}) RETURN p.name",
       "status": "ok"
     },
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "London"
+        "__v0": "London"
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\" WHERE p.city = $p0) COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\" WHERE p.city = $__v0) COLUMNS (p.name))",
       "status": "ok"
     }
   },
@@ -732,28 +731,28 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 21,
-        "p1": 65
+        "__v0": 21,
+        "__v1": 65
       },
-      "statement": "MATCH (p:Person) WHERE (p.age > $p0) AND (p.age <= $p1) RETURN p.name, p.age",
+      "statement": "MATCH (p:Person) WHERE (p.age > $__v0) AND (p.age <= $__v1) RETURN p.name, p.age",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 21,
-        "p1": 65
+        "__v0": 21,
+        "__v1": 65
       },
-      "statement": "MATCH (p:Person) WHERE (p.age > $p0) AND (p.age <= $p1) RETURN p.name, p.age",
+      "statement": "MATCH (p:Person) WHERE (p.age > $__v0) AND (p.age <= $__v1) RETURN p.name, p.age",
       "status": "ok"
     },
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 21,
-        "p1": 65
+        "__v0": 21,
+        "__v1": 65
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE (p.age > $p0) AND (p.age <= $p1) COLUMNS (p.name, p.age))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE (p.age > $__v0) AND (p.age <= $__v1) COLUMNS (p.name, p.age))",
       "status": "ok"
     }
   },
@@ -800,25 +799,25 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": " lives in "
+        "__v0": " lives in "
       },
-      "statement": "MATCH (p:Person) RETURN (p.name + $p0) + p.city AS greeting, toUpper(p.name) AS upper_name, toLower(p.city) AS lower_city",
+      "statement": "MATCH (p:Person) RETURN (p.name + $__v0) + p.city AS greeting, toUpper(p.name) AS upper_name, toLower(p.city) AS lower_city",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": " lives in "
+        "__v0": " lives in "
       },
-      "statement": "MATCH (p:Person) RETURN (p.name || $p0) || p.city AS greeting, upper(p.name) AS upper_name, lower(p.city) AS lower_city",
+      "statement": "MATCH (p:Person) RETURN (p.name || $__v0) || p.city AS greeting, upper(p.name) AS upper_name, lower(p.city) AS lower_city",
       "status": "ok"
     },
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": " lives in "
+        "__v0": " lives in "
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS ((p.name + $p0) + p.city AS \"greeting\", UPPER(p.name) AS \"upper_name\", LOWER(p.city) AS \"lower_city\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS ((p.name + $__v0) + p.city AS \"greeting\", UPPER(p.name) AS \"upper_name\", LOWER(p.city) AS \"lower_city\"))",
       "status": "ok"
     }
   },
@@ -826,31 +825,31 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "Al",
-        "p1": "York",
-        "p2": "ce"
+        "__v0": "Al",
+        "__v1": "York",
+        "__v2": "ce"
       },
-      "statement": "MATCH (p:Person) WHERE ((p.name STARTS WITH $p0) AND (p.city CONTAINS $p1)) AND (p.name ENDS WITH $p2) RETURN p.name",
+      "statement": "MATCH (p:Person) WHERE ((p.name STARTS WITH $__v0) AND (p.city CONTAINS $__v1)) AND (p.name ENDS WITH $__v2) RETURN p.name",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "Al",
-        "p1": "York",
-        "p2": "ce"
+        "__v0": "Al",
+        "__v1": "York",
+        "__v2": "ce"
       },
-      "statement": "MATCH (p:Person) WHERE ((p.name STARTS WITH $p0) AND (p.city CONTAINS $p1)) AND (p.name ENDS WITH $p2) RETURN p.name",
+      "statement": "MATCH (p:Person) WHERE ((p.name STARTS WITH $__v0) AND (p.city CONTAINS $__v1)) AND (p.name ENDS WITH $__v2) RETURN p.name",
       "status": "ok"
     },
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": "Al",
-        "p1": "York",
-        "p2": "ce"
+        "__v0": "Al",
+        "__v1": "York",
+        "__v2": "ce"
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE ((starts_with(p.name, $p0)) AND (strpos(p.city, $p1) > 0)) AND (right(p.name, length($p2)) = $p2) COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE ((starts_with(p.name, $__v0)) AND (strpos(p.city, $__v1) > 0)) AND (right(p.name, length($__v2)) = $__v2) COLUMNS (p.name))",
       "status": "ok"
     }
   },
@@ -897,25 +896,25 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 18
+        "__v0": 18
       },
-      "statement": "MATCH (p:Person) WHERE NOT (p.age < $p0) RETURN p.name",
+      "statement": "MATCH (p:Person) WHERE NOT (p.age < $__v0) RETURN p.name",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 18
+        "__v0": 18
       },
-      "statement": "MATCH (p:Person) WHERE NOT (p.age < $p0) RETURN p.name",
+      "statement": "MATCH (p:Person) WHERE NOT (p.age < $__v0) RETURN p.name",
       "status": "ok"
     },
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 18
+        "__v0": 18
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE NOT (p.age < $p0) COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE NOT (p.age < $__v0) COLUMNS (p.name))",
       "status": "ok"
     }
   },
@@ -942,19 +941,19 @@
     "cypher": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 21,
-        "p1": 50
+        "__v0": 21,
+        "__v1": 50
       },
-      "statement": "MATCH (p:Person) WHERE p.age > $p0 WITH p.name AS name, p.age AS age WHERE age < $p1 RETURN name LIMIT 10",
+      "statement": "MATCH (p:Person) WHERE p.age > $__v0 WITH p.name AS name, p.age AS age WHERE age < $__v1 RETURN name LIMIT 10",
       "status": "ok"
     },
     "iso_gql": {
       "execution_mode": "normal",
       "parameters": {
-        "p0": 21,
-        "p1": 50
+        "__v0": 21,
+        "__v1": 50
       },
-      "statement": "MATCH (p:Person) WHERE p.age > $p0 WITH p.name AS name, p.age AS age WHERE age < $p1 RETURN name LIMIT 10",
+      "statement": "MATCH (p:Person) WHERE p.age > $__v0 WITH p.name AS name, p.age AS age WHERE age < $__v1 RETURN name LIMIT 10",
       "status": "ok"
     },
     "sql_pgq": {

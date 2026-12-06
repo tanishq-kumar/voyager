@@ -27,8 +27,8 @@ def test_python_create_single_node():
     query = Query.create(p)
     compiled = query.compile("cypher")
 
-    assert compiled.statement == "CREATE (_person_0:Person {status: $p0})"
-    assert compiled.parameters == {"p0": "PENDING"}
+    assert compiled.statement == "CREATE (_person_0:Person {status: $__v0})"
+    assert compiled.parameters == {"__v0": "PENDING"}
 
 
 def test_python_create_relationship_path():
@@ -41,8 +41,8 @@ def test_python_create_relationship_path():
 
     assert (
         compiled.statement
-        == "CREATE (_person_0:Person {status: $p0})-[_follows_0:FOLLOWS {since: $p1}]->"
-        "(_person_1:Person {status: $p2})"
+        == "CREATE (_person_0:Person {status: $__v0})-[_follows_0:FOLLOWS {since: $__v1}]->"
+        "(_person_1:Person {status: $__v2})"
     )
 
 
@@ -58,14 +58,14 @@ def test_python_merge_with_on_create_and_on_match():
 
     expected_stmt = (
         "MERGE (_person_0:Person) "
-        "ON CREATE SET _person_0.status = $p0, _person_0.name = $p1, _person_0.age = $p2 "
-        "ON MATCH SET _person_0.status = $p3"
+        "ON CREATE SET _person_0.status = $__v0, _person_0.name = $__v1, _person_0.age = $__v2 "
+        "ON MATCH SET _person_0.status = $__v3"
     )
     assert compiled.statement == expected_stmt
-    assert compiled.parameters["p0"] == "PENDING"
-    assert compiled.parameters["p1"] == "Alice"
-    assert compiled.parameters["p2"] == 30
-    assert compiled.parameters["p3"] == "ACTIVE"
+    assert compiled.parameters["__v0"] == "PENDING"
+    assert compiled.parameters["__v1"] == "Alice"
+    assert compiled.parameters["__v2"] == 30
+    assert compiled.parameters["__v3"] == "ACTIVE"
 
 
 def test_python_match_then_set_properties():
@@ -77,14 +77,14 @@ def test_python_match_then_set_properties():
 
     expected_stmt = (
         "MATCH (_person_0:Person) "
-        "WHERE _person_0.age > $p0 "
-        "SET _person_0.status = $p1, _person_0.age = $p2 "
+        "WHERE _person_0.age > $__v0 "
+        "SET _person_0.status = $__v1, _person_0.age = $__v2 "
         "RETURN _person_0.name"
     )
     assert compiled.statement == expected_stmt
-    assert compiled.parameters["p0"] == 18
-    assert compiled.parameters["p1"] == "VERIFIED"
-    assert compiled.parameters["p2"] == 21
+    assert compiled.parameters["__v0"] == 18
+    assert compiled.parameters["__v1"] == "VERIFIED"
+    assert compiled.parameters["__v2"] == 21
 
 
 def test_python_detach_delete():
@@ -92,8 +92,8 @@ def test_python_detach_delete():
     query = Query.match(p).where(p.status == "BANNED").detach_delete(p)
     compiled = query.compile("cypher")
 
-    assert compiled.statement == "MATCH (_person_0:Person {status: $p0}) DETACH DELETE _person_0"
-    assert compiled.parameters["p0"] == "BANNED"
+    assert compiled.statement == "MATCH (_person_0:Person {status: $__v0}) DETACH DELETE _person_0"
+    assert compiled.parameters["__v0"] == "BANNED"
 
 
 def test_python_remove_property():
@@ -101,7 +101,7 @@ def test_python_remove_property():
     query = Query.match(p).where(p.name == "TempUser").remove(p.status)
     compiled = query.compile("cypher")
 
-    assert compiled.statement == "MATCH (_person_0:Person {name: $p0}) REMOVE _person_0.status"
+    assert compiled.statement == "MATCH (_person_0:Person {name: $__v0}) REMOVE _person_0.status"
 
 
 def test_python_model_dirty_tracking():
@@ -120,9 +120,9 @@ def test_python_model_dirty_tracking():
     compiled = query.compile("cypher")
 
     # Standard boolean simplification eliminates the constant True WHERE predicate
-    assert "SET _person_0.age = $p0, _person_0.status = $p1" in compiled.statement
-    assert compiled.parameters["p0"] == 26
-    assert compiled.parameters["p1"] == "VERIFIED"
+    assert "SET _person_0.age = $__v0, _person_0.status = $__v1" in compiled.statement
+    assert compiled.parameters["__v0"] == 26
+    assert compiled.parameters["__v1"] == "VERIFIED"
 
 
 def test_set_kwargs_bare_map_is_rejected_not_merged():
@@ -135,15 +135,15 @@ def test_set_kwargs_bare_map_is_rejected_not_merged():
     # Key with dot assigns property
     q_dot = Query.match(p).set(**{"_person_0.city": "Berlin"}).return_(p)
     compiled_dot = q_dot.compile("cypher")
-    assert "SET _person_0.city = $p0" in compiled_dot.statement
+    assert "SET _person_0.city = $__v0" in compiled_dot.statement
 
 
 def test_set_merge_explicit_method():
     p = Person.alias()
     query = Query.match(p).set_merge(p, {"city": "Berlin"}).return_(p)
     compiled = query.compile("cypher")
-    assert "SET _person_0 += $p0" in compiled.statement
-    assert compiled.parameters["p0"] == {"city": "Berlin"}
+    assert "SET _person_0 += $__v0" in compiled.statement
+    assert compiled.parameters["__v0"] == {"city": "Berlin"}
 
 
 def test_open_hops_fluent_compilation():

@@ -28,10 +28,10 @@ fn test_string_and_scalar_functions() {
     let compiled = cypher_emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person) RETURN toLower(p.name) AS lower_name, coalesce(p.email, $p0) AS clean_email, trim(p.name) AS trimmed"
+        "MATCH (p:Person) RETURN toLower(p.name) AS lower_name, coalesce(p.email, $__v0) AS clean_email, trim(p.name) AS trimmed"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::String("unknown".into()))
     );
 
@@ -39,7 +39,7 @@ fn test_string_and_scalar_functions() {
     let compiled_gql = gql_emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled_gql.statement,
-        "MATCH (p:Person) RETURN lower(p.name) AS lower_name, coalesce(p.email, $p0) AS clean_email, trim(p.name) AS trimmed"
+        "MATCH (p:Person) RETURN lower(p.name) AS lower_name, coalesce(p.email, $__v0) AS clean_email, trim(p.name) AS trimmed"
     );
 }
 
@@ -64,10 +64,10 @@ fn test_temporal_and_date_functions() {
     let compiled = cypher_emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "MATCH (tx:Transaction) RETURN datetime() AS current_time, date.truncate($p0, tx.timestamp) AS tx_day"
+        "MATCH (tx:Transaction) RETURN datetime() AS current_time, date.truncate($__v0, tx.timestamp) AS tx_day"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::String("day".into()))
     );
 }
@@ -97,7 +97,7 @@ fn test_arithmetic_math_binary_expressions() {
     let compiled = cypher_emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "MATCH (item:Product) RETURN (item.price + (item.price * $p0)) - $p1 AS final_price"
+        "MATCH (item:Product) RETURN (item.price + (item.price * $__v0)) - $__v1 AS final_price"
     );
 }
 
@@ -164,7 +164,7 @@ fn test_case_when_conditional_expressions() {
     let compiled = cypher_emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person) RETURN CASE WHEN p.age >= $p0 THEN $p1 WHEN p.age >= $p2 THEN $p3 ELSE $p4 END AS age_category"
+        "MATCH (p:Person) RETURN CASE WHEN p.age >= $__v0 THEN $__v1 WHEN p.age >= $__v2 THEN $__v3 ELSE $__v4 END AS age_category"
     );
 }
 
@@ -208,7 +208,7 @@ fn test_list_and_pattern_comprehensions() {
     assert!(
         compiled
             .statement
-            .contains("[x IN u.tags WHERE x STARTS WITH $p0 | toLower(x)] AS filtered_tags")
+            .contains("[x IN u.tags WHERE x STARTS WITH $__v0 | toLower(x)] AS filtered_tags")
     );
 }
 
@@ -271,16 +271,16 @@ fn test_branching_graph_topologies_multi_pattern() {
     let compiled = cypher_emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "MATCH (u:User)-[:WORKS_AT]->(c:Company), (u)-[:LIVES_IN]->(city:City) WHERE c.name = $p0 RETURN u.name AS user_name, city.name AS city_name"
+        "MATCH (u:User)-[:WORKS_AT]->(c:Company), (u)-[:LIVES_IN]->(city:City) WHERE c.name = $__v0 RETURN u.name AS user_name, city.name AS city_name"
     );
     assert_eq!(
-        compiled.parameters.get("p0"),
+        compiled.parameters.get("__v0"),
         Some(&LiteralValue::String("Google".into()))
     );
 
     let mut age_emitter = AgeEmitter::new("my_graph");
     let compiled_age = age_emitter.visit_query(&arena, root).unwrap();
-    assert!(compiled_age.statement.contains("SELECT * FROM cypher('my_graph', $$ MATCH (u:User)-[:WORKS_AT]->(c:Company), (u)-[:LIVES_IN]->(city:City) WHERE c.name = $p0 RETURN u.name AS user_name, city.name AS city_name $$, %s) AS (\"user_name\" agtype, \"city_name\" agtype)"));
+    assert!(compiled_age.statement.contains("SELECT * FROM cypher('my_graph', $$ MATCH (u:User)-[:WORKS_AT]->(c:Company), (u)-[:LIVES_IN]->(city:City) WHERE c.name = $__v0 RETURN u.name AS user_name, city.name AS city_name $$, %s) AS (\"user_name\" agtype, \"city_name\" agtype)"));
 }
 
 #[test]

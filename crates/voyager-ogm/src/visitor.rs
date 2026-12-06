@@ -94,7 +94,7 @@ fn resolve_expression_name(arena: &QueryAstArena, handle: NodeHandle) -> Option<
 pub struct CompiledQuery {
     /// The formatted, dialect-specific query string.
     pub statement: String,
-    /// Parameter key-value map extracted during emission (e.g. `{"p0": Int64(21)}`).
+    /// Parameter key-value map extracted during emission (e.g. `{"__v0": Int64(21)}`).
     pub parameters: HashMap<String, LiteralValue>,
     /// Execution mode of the query (Normal, Explain, Profile, ExplainAndProfile).
     pub execution_mode: ExecutionMode,

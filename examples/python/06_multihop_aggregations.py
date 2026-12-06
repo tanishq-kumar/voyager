@@ -9,7 +9,7 @@ Teaches:
 
 Expected Output:
     MATCH (u_start:User)-[rel:FOLLOWS*1..3]->(u_influencer:User)
-    WHERE ((u_start.username = $p0) AND (u_influencer.reputation >= $p1)) AND (u_influencer.country CONTAINS $p2)
+    WHERE ((u_start.username = $__v0) AND (u_influencer.reputation >= $__v1)) AND (u_influencer.country CONTAINS $__v2)
     RETURN DISTINCT u_influencer.username, u_influencer.reputation, u_influencer.country
     ORDER BY u_influencer.reputation DESC SKIP 10 LIMIT 20
 

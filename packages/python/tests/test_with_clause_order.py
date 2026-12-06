@@ -64,7 +64,7 @@ def test_bh09_match_after_with_raises_immediately_on_builder_call() -> None:
 
     # Original builder remains valid and compilable when the error is caught.
     compiled = q.return_(a=p1.name).compile("cypher")
-    assert compiled.statement == "MATCH (p1:Person {name: $p0}) WITH p1 RETURN p1.name AS a"
+    assert compiled.statement == "MATCH (p1:Person {name: $__v0}) WITH p1 RETURN p1.name AS a"
 
 
 def test_clauses_before_with_cannot_be_added_after_with() -> None:
@@ -132,11 +132,12 @@ def test_valid_with_pipelines_and_spec_roundtrip_unchanged() -> None:
 
     q_set = Query.match(p).with_(p).set(p.age == 30).return_(p.name)
     assert (
-        q_set.compile("cypher").statement == "MATCH (p:Person) WITH p SET p.age = $p0 RETURN p.name"
+        q_set.compile("cypher").statement
+        == "MATCH (p:Person) WITH p SET p.age = $__v0 RETURN p.name"
     )
     spec = q_set.to_spec_dict()
     assert compile_query_from_spec(spec, "cypher")["statement"] == (
-        "MATCH (p:Person) WITH p SET p.age = $p0 RETURN p.name"
+        "MATCH (p:Person) WITH p SET p.age = $__v0 RETURN p.name"
     )
 
     q_chain = Query.match(p).with_(n=p.name).with_("n").return_("n")

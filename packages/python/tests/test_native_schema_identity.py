@@ -128,13 +128,13 @@ def test_query_merge_uses_each_models_native_key(
 
     reset_alias_counters()
     email_compiled = Query.merge(email_user(email="ada@example.com", name="Ada")).compile("cypher")
-    assert "MERGE (_user_0:User {email: $p0})" in email_compiled.statement
-    assert "_user_0.name = $p1" in email_compiled.statement
+    assert "MERGE (_user_0:User {email: $__v0})" in email_compiled.statement
+    assert "_user_0.name = $__v1" in email_compiled.statement
 
     reset_alias_counters()
     login_compiled = Query.merge(login_user(username="ada", name="Ada")).compile("cypher")
-    assert "MERGE (_user_0:User {username: $p0})" in login_compiled.statement
-    assert "_user_0.name = $p1" in login_compiled.statement
+    assert "MERGE (_user_0:User {username: $__v0})" in login_compiled.statement
+    assert "_user_0.name = $__v1" in login_compiled.statement
 
 
 def test_identity_map_and_flush_use_each_models_native_key(
@@ -220,7 +220,7 @@ def test_python_delegates_key_policy_to_native(
     )
 
     assert (
-        "MERGE (_modelwithnativekey_0:ModelWithNativeKey {native_key: $p0})" in compiled.statement
+        "MERGE (_modelwithnativekey_0:ModelWithNativeKey {native_key: $__v0})" in compiled.statement
     )
     assert "other" in compiled.statement
     assert (

@@ -22,13 +22,13 @@ fn cypher_and_age_use_angle_bracket_inequality() {
             .visit_query(&arena, root)
             .unwrap()
             .statement,
-        "MATCH (p:Person) WHERE p.age <> $p0 RETURN p.name"
+        "MATCH (p:Person) WHERE p.age <> $__v0 RETURN p.name"
     );
 
     let mut age = AgeEmitter::new("age_graph");
     assert_eq!(
         age.visit_query(&arena, root).unwrap().statement,
-        "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WHERE p.age <> $p0 RETURN p.name $$, %s) AS (\"name\" agtype)"
+        "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WHERE p.age <> $__v0 RETURN p.name $$, %s) AS (\"name\" agtype)"
     );
 }
 
@@ -38,7 +38,7 @@ fn iso_gql_uses_angle_bracket_inequality() {
     let mut gql = IsoGqlEmitter::new();
     assert_eq!(
         gql.visit_query(&arena, root).unwrap().statement,
-        "MATCH (p:Person) WHERE p.age <> $p0 RETURN p.name"
+        "MATCH (p:Person) WHERE p.age <> $__v0 RETURN p.name"
     );
 }
 
@@ -48,7 +48,7 @@ fn sql_pgq_uses_angle_bracket_inequality() {
     let mut pgq = SqlPgqEmitter::new("g");
     assert_eq!(
         pgq.visit_query(&arena, root).unwrap().statement,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE p.age <> $p0 COLUMNS (p.name))"
+        "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE p.age <> $__v0 COLUMNS (p.name))"
     );
 }
 
@@ -77,13 +77,13 @@ fn cypher_and_age_lower_not_in_to_a_negated_in() {
             .visit_query(&arena, root)
             .unwrap()
             .statement,
-        "MATCH (p:Person) WHERE NOT (p.name IN $p0) RETURN p.name"
+        "MATCH (p:Person) WHERE NOT (p.name IN $__v0) RETURN p.name"
     );
 
     let mut age = AgeEmitter::new("age_graph");
     assert_eq!(
         age.visit_query(&arena, root).unwrap().statement,
-        "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WHERE NOT (p.name IN $p0) RETURN p.name $$, %s) AS (\"name\" agtype)"
+        "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WHERE NOT (p.name IN $__v0) RETURN p.name $$, %s) AS (\"name\" agtype)"
     );
 }
 
@@ -93,7 +93,7 @@ fn iso_gql_lowers_not_in_to_a_negated_in() {
     let mut gql = IsoGqlEmitter::new();
     assert_eq!(
         gql.visit_query(&arena, root).unwrap().statement,
-        "MATCH (p:Person) WHERE NOT (p.name IN $p0) RETURN p.name"
+        "MATCH (p:Person) WHERE NOT (p.name IN $__v0) RETURN p.name"
     );
 }
 
@@ -103,6 +103,6 @@ fn sql_pgq_lowers_not_in_to_not_all() {
     let mut pgq = SqlPgqEmitter::new("g");
     assert_eq!(
         pgq.visit_query(&arena, root).unwrap().statement,
-        "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE p.name <> ALL($p0) COLUMNS (p.name))"
+        "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE p.name <> ALL($__v0) COLUMNS (p.name))"
     );
 }

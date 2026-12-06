@@ -215,7 +215,7 @@ pub enum LiteralValue {
     Float64(f64),
     /// String literal
     String(String),
-    /// Parameter placeholder (e.g. `$p0` or `:p0`)
+    /// Parameter placeholder (e.g. `$limit` or `:limit`)
     ParameterRef(String),
     /// Array/List of literal values
     List(Vec<LiteralValue>),
@@ -988,7 +988,7 @@ pub enum AstNode {
         /// Patterns to create (NodePattern or PathChain handles)
         paths: Vec<NodeHandle>,
     },
-    /// MERGE idempotent upsert clause: `MERGE (p:Person {id: $p0}) ON CREATE SET ... ON MATCH SET ...`.
+    /// MERGE idempotent upsert clause: `MERGE (p:Person {id: $__v0}) ON CREATE SET ... ON MATCH SET ...`.
     MergeClause {
         /// Target pattern to match or create (NodePattern or PathChain handle)
         path: NodeHandle,
@@ -997,7 +997,7 @@ pub enum AstNode {
         /// Optional ON MATCH SET mutation handles
         on_match_set: Vec<NodeHandle>,
     },
-    /// SET property mutation clause: `SET p.age = $p0, p += $props`.
+    /// SET property mutation clause: `SET p.age = $__v0, p += $props`.
     SetClause {
         /// Mutation assignment expression handles (SetItem handles)
         items: Vec<NodeHandle>,

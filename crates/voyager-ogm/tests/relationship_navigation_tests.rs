@@ -43,7 +43,7 @@ fn navigation_matches_source_by_key_and_traverses_outgoing() {
     let (statement, params) = compile(&mut builder);
     assert_eq!(
         statement,
-        "MATCH (src:Person {id: $p0})-[:KNOWS]->(dst:Person) RETURN dst"
+        "MATCH (src:Person {id: $__v0})-[:KNOWS]->(dst:Person) RETURN dst"
     );
     assert_eq!(params, 1);
 }
@@ -66,7 +66,7 @@ fn navigation_traverses_incoming_and_applies_a_filter() {
     let (statement, params) = compile(&mut builder);
     assert_eq!(
         statement,
-        "MATCH (src:Person {id: $p0})<-[rel:FOLLOWS]-(dst:Person) WHERE dst.age >= $p1 RETURN dst"
+        "MATCH (src:Person {id: $__v0})<-[rel:FOLLOWS]-(dst:Person) WHERE dst.age >= $__v1 RETURN dst"
     );
     assert_eq!(params, 2);
 }
@@ -86,7 +86,7 @@ fn complete_navigation_query_applies_optional_filters_and_returns_target() {
     let (statement, _) = compile(&mut unfiltered);
     assert_eq!(
         statement,
-        "MATCH (src:Person {id: $p0})-[:KNOWS]->(dst:Person) RETURN dst"
+        "MATCH (src:Person {id: $__v0})-[:KNOWS]->(dst:Person) RETURN dst"
     );
 
     let mut filtered = QueryBuilder::new();
@@ -97,7 +97,7 @@ fn complete_navigation_query_applies_optional_filters_and_returns_target() {
     let (statement, params) = compile(&mut filtered);
     assert_eq!(
         statement,
-        "MATCH (src:Person {id: $p0})-[:KNOWS]->(dst:Person) WHERE dst.age >= $p1 RETURN dst"
+        "MATCH (src:Person {id: $__v0})-[:KNOWS]->(dst:Person) WHERE dst.age >= $__v1 RETURN dst"
     );
     assert_eq!(params, 2);
 }
@@ -118,7 +118,7 @@ fn connect_matches_both_nodes_and_creates_the_edge_with_properties() {
     let (statement, params) = compile(&mut builder);
     assert_eq!(
         statement,
-        "MATCH (src:Person {id: $p0}) MATCH (dst:Person {id: $p1}) CREATE (src)-[:KNOWS {since: $p2}]->(dst)"
+        "MATCH (src:Person {id: $__v0}) MATCH (dst:Person {id: $__v1}) CREATE (src)-[:KNOWS {since: $__v2}]->(dst)"
     );
     assert_eq!(params, 3);
 }
@@ -139,7 +139,7 @@ fn connect_incoming_creates_the_edge_from_target_to_source() {
     let (statement, _) = compile(&mut builder);
     assert_eq!(
         statement,
-        "MATCH (src:Person {id: $p0}) MATCH (dst:Person {id: $p1}) CREATE (src)<-[:FOLLOWS]-(dst)"
+        "MATCH (src:Person {id: $__v0}) MATCH (dst:Person {id: $__v1}) CREATE (src)<-[:FOLLOWS]-(dst)"
     );
 }
 
@@ -159,7 +159,7 @@ fn disconnect_deletes_the_matched_edge() {
     let (statement, params) = compile(&mut builder);
     assert_eq!(
         statement,
-        "MATCH (src:Person {id: $p0})-[rel:KNOWS]->(dst:Person {id: $p1}) DELETE rel"
+        "MATCH (src:Person {id: $__v0})-[rel:KNOWS]->(dst:Person {id: $__v1}) DELETE rel"
     );
     assert_eq!(params, 2);
 }
@@ -182,7 +182,7 @@ fn batched_connect_and_disconnect_unwind_target_keys() {
     let (statement, _) = compile(&mut connect);
     assert_eq!(
         statement,
-        "UNWIND $targets AS target_key MATCH (src:Person {id: $p0}) MATCH (dst:Person {id: target_key}) CREATE (src)-[:KNOWS {since: $p1}]->(dst)"
+        "UNWIND $targets AS target_key MATCH (src:Person {id: $__v0}) MATCH (dst:Person {id: target_key}) CREATE (src)-[:KNOWS {since: $__v1}]->(dst)"
     );
 
     let mut disconnect = QueryBuilder::new();
@@ -201,7 +201,7 @@ fn batched_connect_and_disconnect_unwind_target_keys() {
     let (statement, _) = compile(&mut disconnect);
     assert_eq!(
         statement,
-        "UNWIND $targets AS target_key MATCH (src:Person {id: $p0})<-[rel:FOLLOWS]-(dst:Person {id: target_key}) DELETE rel"
+        "UNWIND $targets AS target_key MATCH (src:Person {id: $__v0})<-[rel:FOLLOWS]-(dst:Person {id: target_key}) DELETE rel"
     );
 }
 

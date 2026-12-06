@@ -2,7 +2,7 @@
 //!
 //! Provides multi-level rule-based optimizations over [`QueryAstArena`]:
 //! - **Constant Folding**: Pre-evaluates arithmetic expressions (`10 + 20` -> `30`), float operations, relational comparisons (`10 > 5` -> `true`), boolean identities, and nested partial reassociation (`(x + 10) + 20` -> `x + 30`) at compile time.
-//! - **Predicate Pushdown**: Hoists single-node equality filters from `WHERE` clauses into inline node property patterns (`(p:Person {city: $p0})`) to enable database index seeks before path traversal.
+//! - **Predicate Pushdown**: Hoists single-node equality filters from `WHERE` clauses into inline node property patterns (`(p:Person {city: $__v0})`) to enable database index seeks before path traversal.
 //! - **Boolean Simplification**: Flattens conjunction chains (`AND`) and strips redundant boolean constants.
 //! - **Dead Variable Pruning**: In aggressive mode, eliminates unreferenced intermediate internal aliases.
 
@@ -1448,7 +1448,7 @@ impl AstOptimizer {
                         .as_deref()
                         == Some(prop_name.as_str())
                     {
-                        // Avoid emitting duplicate map keys `{prop: $p0, prop: $p1}` in Cypher/ISO GQL.
+                        // Avoid emitting duplicate map keys `{prop: $__v0, prop: $__v1}` in Cypher/ISO GQL.
                         return Ok(false);
                     }
                 }
@@ -1976,9 +1976,9 @@ mod tests {
         let mut cypher = CypherEmitter::new();
         let res = cypher.visit_query(&arena, root).unwrap();
 
-        // The where clause was hoisted into (p:Person {city: $p0}) and WHERE was removed!
+        // The where clause was hoisted into (p:Person {city: $__v0}) and WHERE was removed!
         assert!(
-            res.statement.contains("(p:Person {city: $p0})"),
+            res.statement.contains("(p:Person {city: $__v0})"),
             "Expected inlined property map, got: {}",
             res.statement
         );
@@ -2008,13 +2008,13 @@ mod tests {
 
         // Equality is pushed down, inequality remains in WHERE clause
         assert!(
-            res.statement.contains("(p:Person {city: $p0})"),
+            res.statement.contains("(p:Person {city: $__v0})"),
             "Expected inlined city, got: {}",
             res.statement
         );
         assert!(
-            res.statement.contains("WHERE p.age > $p1"),
-            "Expected WHERE p.age > $p1, got: {}",
+            res.statement.contains("WHERE p.age > $__v1"),
+            "Expected WHERE p.age > $__v1, got: {}",
             res.statement
         );
     }
@@ -2035,9 +2035,9 @@ mod tests {
         let mut cypher = CypherEmitter::new();
         let res = cypher.visit_query(&arena, root).unwrap();
 
-        // No optimization applied: WHERE p.city = $p0 is preserved
+        // No optimization applied: WHERE p.city = $__v0 is preserved
         assert!(
-            res.statement.contains("WHERE p.city = $p0"),
+            res.statement.contains("WHERE p.city = $__v0"),
             "Expected unoptimized WHERE, got: {}",
             res.statement
         );
@@ -2061,13 +2061,17 @@ mod tests {
         let res = cypher.visit_query(&arena, root).unwrap();
 
         assert!(
-            res.statement.contains("(p:Person {city: $p0})"),
+            res.statement.contains("(p:Person {city: $__v0})"),
             "{}",
             res.statement
         );
-        assert!(res.statement.contains("p.city = $p1"), "{}", res.statement);
         assert!(
-            res.statement.contains("p.nickname = $p2"),
+            res.statement.contains("p.city = $__v1"),
+            "{}",
+            res.statement
+        );
+        assert!(
+            res.statement.contains("p.nickname = $__v2"),
             "{}",
             res.statement
         );

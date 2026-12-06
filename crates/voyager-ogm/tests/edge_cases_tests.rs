@@ -53,9 +53,9 @@ fn test_cyclic_graph_path_traversal() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (a:User)-[r1:KNOWS]->(b:User)-[r2:KNOWS]->(c:User)-[r3:KNOWS]->(a:User) WHERE a.id = $p0 RETURN a.name, b.name, c.name"
+        "MATCH (a:User)-[r1:KNOWS]->(b:User)-[r2:KNOWS]->(c:User)-[r3:KNOWS]->(a:User) WHERE a.id = $__v0 RETURN a.name, b.name, c.name"
     );
-    assert_eq!(res.parameters.get("p0"), Some(&LiteralValue::Int64(42)));
+    assert_eq!(res.parameters.get("__v0"), Some(&LiteralValue::Int64(42)));
 }
 
 #[test]
@@ -136,9 +136,9 @@ fn test_multi_clause_match_and_optional_match_cartesian() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (u:User) OPTIONAL MATCH (u:User)-[hp:HAS_PROFILE]->(prof:Profile) WHERE u.active = $p0 RETURN u.name, prof.bio"
+        "MATCH (u:User) OPTIONAL MATCH (u:User)-[hp:HAS_PROFILE]->(prof:Profile) WHERE u.active = $__v0 RETURN u.name, prof.bio"
     );
-    assert_eq!(res.parameters.get("p0"), Some(&LiteralValue::Bool(true)));
+    assert_eq!(res.parameters.get("__v0"), Some(&LiteralValue::Bool(true)));
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn test_complex_nested_boolean_and_or_precedence() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (p:Person) WHERE (((p.age > $p0) AND (p.age < $p1)) OR (p.is_vip = $p2)) AND (p.status = $p3) RETURN p.name"
+        "MATCH (p:Person) WHERE (((p.age > $__v0) AND (p.age < $__v1)) OR (p.is_vip = $__v2)) AND (p.status = $__v3) RETURN p.name"
     );
     assert_eq!(res.parameters.len(), 4);
 }
@@ -200,10 +200,10 @@ fn test_escaping_quotes_and_special_characters_in_literals() {
     // Query is strictly parameterized, preventing any SQL/Cypher injection
     assert_eq!(
         res.statement,
-        "MATCH (p:Person) WHERE p.name = $p0 RETURN p.id"
+        "MATCH (p:Person) WHERE p.name = $__v0 RETURN p.id"
     );
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&LiteralValue::String(complex_str.into()))
     );
 }
@@ -227,19 +227,19 @@ fn test_numeric_boundary_extremes() {
     let res = cypher.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "MATCH (n:Metric) WHERE (((n.min_val >= $p0) AND (n.max_val <= $p1)) AND (n.zero_val = $p2)) AND (n.float_val > $p3) RETURN n.id"
+        "MATCH (n:Metric) WHERE (((n.min_val >= $__v0) AND (n.max_val <= $__v1)) AND (n.zero_val = $__v2)) AND (n.float_val > $__v3) RETURN n.id"
     );
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&LiteralValue::Int64(i64::MIN))
     );
     assert_eq!(
-        res.parameters.get("p1"),
+        res.parameters.get("__v1"),
         Some(&LiteralValue::Int64(i64::MAX))
     );
-    assert_eq!(res.parameters.get("p2"), Some(&LiteralValue::Int64(0)));
+    assert_eq!(res.parameters.get("__v2"), Some(&LiteralValue::Int64(0)));
     assert_eq!(
-        res.parameters.get("p3"),
+        res.parameters.get("__v3"),
         Some(&LiteralValue::Float64(-999.999))
     );
 }
@@ -319,10 +319,10 @@ fn test_sql_pgq_like_and_case_insensitive_translation() {
     let res = pgq.visit_query(&arena, root).unwrap();
     assert_eq!(
         res.statement,
-        "SELECT * FROM GRAPH_TABLE (crm_graph MATCH (c IS \"Customer\") WHERE strpos(c.email, $p0) > 0 COLUMNS (c.email)) LIMIT 50"
+        "SELECT * FROM GRAPH_TABLE (crm_graph MATCH (c IS \"Customer\") WHERE strpos(c.email, $__v0) > 0 COLUMNS (c.email)) LIMIT 50"
     );
     assert_eq!(
-        res.parameters.get("p0"),
+        res.parameters.get("__v0"),
         Some(&LiteralValue::String("@acme.corp".into()))
     );
 }
