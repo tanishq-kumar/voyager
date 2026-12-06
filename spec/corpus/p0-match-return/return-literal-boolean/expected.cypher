@@ -1,1 +1,1 @@
-MATCH (n) RETURN $p0 AS flag
+MATCH (n) RETURN $__v0 AS flag

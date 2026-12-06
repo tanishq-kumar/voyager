@@ -73,8 +73,8 @@ def test_issue_repro_exposes_default_through_get_and_create() -> None:
     assert account.get("status") == "PENDING"
 
     compiled = Query.create(account).compile("cypher")
-    assert compiled.statement == "CREATE (_account_0:Account {acc_no: $p0, status: $p1})"
-    assert compiled.parameters == {"p0": "A1", "p1": "PENDING"}
+    assert compiled.statement == "CREATE (_account_0:Account {acc_no: $__v0, status: $__v1})"
+    assert compiled.parameters == {"__v0": "A1", "__v1": "PENDING"}
 
 
 def test_instance_attribute_is_still_bound_field_in_query_dsl() -> None:
@@ -84,8 +84,8 @@ def test_instance_attribute_is_still_bound_field_in_query_dsl() -> None:
 
     compiled = Query.match(account).where(account.status == "ACTIVE").return_(account.name)
     compiled_query = compiled.compile("cypher")
-    assert compiled_query.statement == "MATCH (a:Account {status: $p0}) RETURN a.name"
-    assert compiled_query.parameters == {"p0": "ACTIVE"}
+    assert compiled_query.statement == "MATCH (a:Account {status: $__v0}) RETURN a.name"
+    assert compiled_query.parameters == {"__v0": "ACTIVE"}
 
 
 def test_merge_with_primary_key_puts_default_only_on_create() -> None:
@@ -93,18 +93,20 @@ def test_merge_with_primary_key_puts_default_only_on_create() -> None:
     account = Account(acc_no="A1")
 
     compiled = Query.merge(account).compile("cypher")
-    assert "MERGE (_account_0:Account {acc_no: $p0})" in compiled.statement
-    assert "ON CREATE SET _account_0.status = $p1" in compiled.statement
+    assert "MERGE (_account_0:Account {acc_no: $__v0})" in compiled.statement
+    assert "ON CREATE SET _account_0.status = $__v1" in compiled.statement
     assert "ON MATCH SET" not in compiled.statement
-    assert compiled.parameters["p1"] == "PENDING"
+    assert compiled.parameters["__v1"] == "PENDING"
 
 
 def test_merge_without_primary_key_does_not_key_on_default() -> None:
     """The no-key fallback ignores default-filled values."""
     compiled = Query.merge(Setting()).compile("cypher")
 
-    assert compiled.statement == "MERGE (_setting_0:Setting) ON CREATE SET _setting_0.status = $p0"
-    assert compiled.parameters == {"p0": "PENDING"}
+    assert (
+        compiled.statement == "MERGE (_setting_0:Setting) ON CREATE SET _setting_0.status = $__v0"
+    )
+    assert compiled.parameters == {"__v0": "PENDING"}
 
 
 def test_explicitly_set_defaultable_value_is_written_on_match() -> None:
@@ -112,9 +114,9 @@ def test_explicitly_set_defaultable_value_is_written_on_match() -> None:
     account = Account(acc_no="A1", status="ACTIVE")
 
     compiled = Query.merge(account).compile("cypher")
-    assert "ON CREATE SET _account_0.status = $p1" in compiled.statement
-    assert "ON MATCH SET _account_0.status = $p1" in compiled.statement
-    assert compiled.parameters["p1"] == "ACTIVE"
+    assert "ON CREATE SET _account_0.status = $__v1" in compiled.statement
+    assert "ON MATCH SET _account_0.status = $__v1" in compiled.statement
+    assert compiled.parameters["__v1"] == "ACTIVE"
 
 
 def test_setting_a_defaulted_field_later_makes_it_a_normal_value() -> None:
@@ -126,7 +128,7 @@ def test_setting_a_defaulted_field_later_makes_it_a_normal_value() -> None:
     assert account.get("status") == "ACTIVE"
 
     compiled = Query.merge(account).compile("cypher")
-    assert "ON MATCH SET _account_0.status = $p1" in compiled.statement
+    assert "ON MATCH SET _account_0.status = $__v1" in compiled.statement
 
 
 def test_default_factory_is_called_per_instance() -> None:
@@ -174,7 +176,7 @@ def test_explicit_value_overrides_default() -> None:
     assert account.get("status") == "ACTIVE"
 
     compiled = Query.create(account).compile("cypher")
-    assert compiled.parameters["p1"] == "ACTIVE"
+    assert compiled.parameters["__v1"] == "ACTIVE"
 
 
 def test_explicit_none_overrides_default() -> None:

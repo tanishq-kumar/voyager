@@ -225,13 +225,13 @@ def test_cypher_25_let_filter_and_double_where_fix() -> None:
     }
     c25 = compile_query_from_spec(spec, "cypher_25")
     assert c25["statement"] == (
-        "MATCH (p:Person) WHERE p.age > $p0 FILTER p.score > $p1 "
-        "LET doubled = p.score * $p2 FILTER doubled > $p3 RETURN p.name"
+        "MATCH (p:Person) WHERE p.age > $__v0 FILTER p.score > $__v1 "
+        "LET doubled = p.score * $__v2 FILTER doubled > $__v3 RETURN p.name"
     )
     c5 = compile_query_from_spec(spec, "cypher")
     assert c5["statement"] == (
-        "MATCH (p:Person) WHERE p.age > $p0 WITH * WHERE p.score > $p1 "
-        "WITH *, p.score * $p2 AS doubled WHERE doubled > $p3 RETURN p.name"
+        "MATCH (p:Person) WHERE p.age > $__v0 WITH * WHERE p.score > $__v1 "
+        "WITH *, p.score * $__v2 AS doubled WHERE doubled > $__v3 RETURN p.name"
     )
 
 

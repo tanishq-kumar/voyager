@@ -474,7 +474,7 @@ fn cypher_25_emits_native_let_and_filter_and_cypher_avoids_double_where() {
     let cypher_25 = compile(&builder, Dialect::Cypher25, &options()).unwrap();
     assert_eq!(
         cypher_25.statement,
-        "MATCH (p:Person {active: $p0}) LET next_age = p.age + $p1 FILTER next_age > $p2 RETURN p.name"
+        "MATCH (p:Person {active: $__v0}) LET next_age = p.age + $__v1 FILTER next_age > $__v2 RETURN p.name"
     );
 
     // MATCH ... WHERE ... + FilterClause without intervening LET must never emit double WHERE.
@@ -499,23 +499,23 @@ fn cypher_25_emits_native_let_and_filter_and_cypher_avoids_double_where() {
     let c25_multi = compile(&filter_after_where, Dialect::Cypher25, &options()).unwrap();
     assert_eq!(
         c25_multi.statement,
-        "MATCH (p:Person) WHERE p.age > $p0 FILTER p.score > $p1 FILTER p.rank < $p2 RETURN p.name"
+        "MATCH (p:Person) WHERE p.age > $__v0 FILTER p.score > $__v1 FILTER p.rank < $__v2 RETURN p.name"
     );
 
     for dialect in [Dialect::Cypher, Dialect::FalkorDb] {
         let compiled = compile(&filter_after_where, dialect.clone(), &options()).unwrap();
         assert_eq!(
             compiled.statement,
-            "MATCH (p:Person) WHERE p.age > $p0 WITH * WHERE p.score > $p1 WITH * WHERE p.rank < $p2 RETURN p.name",
+            "MATCH (p:Person) WHERE p.age > $__v0 WITH * WHERE p.score > $__v1 WITH * WHERE p.rank < $__v2 RETURN p.name",
             "{dialect}"
         );
     }
 
     let age_compiled = compile(&filter_after_where, Dialect::age("age_graph"), &options()).unwrap();
     assert!(
-        age_compiled
-            .statement
-            .contains("WHERE p.age > $p0 WITH * WHERE p.score > $p1 WITH * WHERE p.rank < $p2"),
+        age_compiled.statement.contains(
+            "WHERE p.age > $__v0 WITH * WHERE p.score > $__v1 WITH * WHERE p.rank < $__v2"
+        ),
         "{}",
         age_compiled.statement
     );
@@ -538,12 +538,12 @@ fn cypher_25_emits_native_let_and_filter_and_cypher_avoids_double_where() {
     let c25_unwind = compile(&unwind_filter, Dialect::Cypher25, &options()).unwrap();
     assert_eq!(
         c25_unwind.statement,
-        "UNWIND $p0 AS x FILTER x > $p1 RETURN x"
+        "UNWIND $__v0 AS x FILTER x > $__v1 RETURN x"
     );
     let c5_unwind = compile(&unwind_filter, Dialect::Cypher, &options()).unwrap();
     assert_eq!(
         c5_unwind.statement,
-        "UNWIND $p0 AS x WITH * WHERE x > $p1 RETURN x"
+        "UNWIND $__v0 AS x WITH * WHERE x > $__v1 RETURN x"
     );
 }
 

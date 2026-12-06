@@ -1,1 +1,1 @@
-MATCH p = (a:Person {name: $p0}) RETURN nodes(p) AS ns
+MATCH p = (a:Person {name: $__v0}) RETURN nodes(p) AS ns

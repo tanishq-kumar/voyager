@@ -19,7 +19,7 @@ fn test_cypher_explain_and_profile() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "MATCH (p:Person) WHERE p.age > $p0 RETURN p.name"
+        "MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name"
     );
     assert_eq!(compiled.execution_mode, ExecutionMode::Normal);
 
@@ -31,7 +31,7 @@ fn test_cypher_explain_and_profile() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "EXPLAIN MATCH (p:Person) WHERE p.age > $p0 RETURN p.name"
+        "EXPLAIN MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name"
     );
     assert_eq!(compiled.execution_mode, ExecutionMode::Explain);
 
@@ -43,7 +43,7 @@ fn test_cypher_explain_and_profile() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "PROFILE MATCH (p:Person) WHERE p.age > $p0 RETURN p.name"
+        "PROFILE MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name"
     );
     assert_eq!(compiled.execution_mode, ExecutionMode::Profile);
 
@@ -58,7 +58,7 @@ fn test_cypher_explain_and_profile() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "PROFILE MATCH (p:Person) WHERE p.age > $p0 RETURN p.name"
+        "PROFILE MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name"
     );
     assert_eq!(compiled.execution_mode, ExecutionMode::ExplainAndProfile);
 
@@ -73,7 +73,7 @@ fn test_cypher_explain_and_profile() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "PROFILE MATCH (p:Person) WHERE p.age > $p0 RETURN p.name"
+        "PROFILE MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name"
     );
     assert_eq!(compiled.execution_mode, ExecutionMode::ExplainAndProfile);
 }
@@ -97,7 +97,7 @@ fn test_iso_gql_explain_and_profile() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "EXPLAIN MATCH (p:Person) WHERE p.age > $p0 RETURN p.name"
+        "EXPLAIN MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name"
     );
     assert_eq!(compiled.execution_mode, ExecutionMode::Explain);
 
@@ -108,7 +108,7 @@ fn test_iso_gql_explain_and_profile() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "PROFILE MATCH (p:Person) WHERE p.age > $p0 RETURN p.name"
+        "PROFILE MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name"
     );
     assert_eq!(compiled.execution_mode, ExecutionMode::Profile);
 
@@ -119,7 +119,7 @@ fn test_iso_gql_explain_and_profile() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "PROFILE MATCH (p:Person) WHERE p.age > $p0 RETURN p.name"
+        "PROFILE MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name"
     );
     assert_eq!(compiled.execution_mode, ExecutionMode::ExplainAndProfile);
 }
@@ -242,7 +242,7 @@ fn test_procedure_call_explain_and_profile() {
     let compiled = emitter.visit_query(&arena, root).unwrap();
     assert_eq!(
         compiled.statement,
-        "EXPLAIN CALL apoc.path.subgraphNodes($p0) YIELD node"
+        "EXPLAIN CALL apoc.path.subgraphNodes($__v0) YIELD node"
     );
     assert_eq!(compiled.execution_mode, ExecutionMode::Explain);
 }

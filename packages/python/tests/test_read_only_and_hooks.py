@@ -215,8 +215,8 @@ class TestDryRun:
             session.close()
         assert result.dry_run is True
         assert result == []
-        assert "SET p.age = $p0" in result.statement
-        assert result.parameters == {"p0": 2, "extra": "value"}
+        assert "SET p.age = $__v0" in result.statement
+        assert result.parameters == {"__v0": 2, "extra": "value"}
 
     def test_dry_run_validates_parameters(self) -> None:
         session = Session(MockBridge())

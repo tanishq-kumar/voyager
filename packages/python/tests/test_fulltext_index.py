@@ -318,10 +318,13 @@ class TestFullTextSearchQuery:
 
         q = Query.fulltext_search(DocModel, "machine learning")
         compiled = q.compile()
-        assert compiled.statement == "CALL db.index.fulltext.queryNodes($p0, $p1) YIELD node, score"
+        assert (
+            compiled.statement
+            == "CALL db.index.fulltext.queryNodes($__v0, $__v1) YIELD node, score"
+        )
         assert compiled.parameters == {
-            "p0": "index_docmodel_title_body",
-            "p1": "machine learning",
+            "__v0": "index_docmodel_title_body",
+            "__v1": "machine learning",
         }
 
     def test_fulltext_search_relationship_cypher(self) -> None:
@@ -333,11 +336,11 @@ class TestFullTextSearchQuery:
         compiled = q.compile()
         assert (
             compiled.statement
-            == "CALL db.index.fulltext.queryRelationships($p0, $p1) YIELD relationship AS rel, score AS rank"
+            == "CALL db.index.fulltext.queryRelationships($__v0, $__v1) YIELD relationship AS rel, score AS rank"
         )
         assert compiled.parameters == {
-            "p0": "index_authoredrel_notes",
-            "p1": "peer review",
+            "__v0": "index_authoredrel_notes",
+            "__v1": "peer review",
         }
 
     def test_fulltext_search_node_memgraph(self) -> None:
@@ -347,10 +350,10 @@ class TestFullTextSearchQuery:
 
         q = Query.fulltext_search(MgArticle, "graph algorithms", dialect="memgraph")
         compiled = q.compile()
-        assert compiled.statement == "CALL text_search.search_all($p0, $p1) YIELD node, score"
+        assert compiled.statement == "CALL text_search.search_all($__v0, $__v1) YIELD node, score"
         assert compiled.parameters == {
-            "p0": "mg_content_idx",
-            "p1": "graph algorithms",
+            "__v0": "mg_content_idx",
+            "__v1": "graph algorithms",
         }
 
     def test_fulltext_search_relationship_memgraph(self) -> None:
@@ -362,11 +365,11 @@ class TestFullTextSearchQuery:
         compiled = q.compile()
         assert (
             compiled.statement
-            == "CALL text_search.search_all_edges($p0, $p1) YIELD edge AS e, score"
+            == "CALL text_search.search_all_edges($__v0, $__v1) YIELD edge AS e, score"
         )
         assert compiled.parameters == {
-            "p0": "mg_edge_idx",
-            "p1": "transaction",
+            "__v0": "mg_edge_idx",
+            "__v1": "transaction",
         }
 
     def test_fulltext_search_node_falkordb(self) -> None:
@@ -378,10 +381,12 @@ class TestFullTextSearchQuery:
         q = Query.fulltext_search(FalkorItem, "database engine", dialect="falkordb")
         compiled = q.compile()
         # FalkorDB targets the node label as first argument
-        assert compiled.statement == "CALL db.idx.fulltext.queryNodes($p0, $p1) YIELD node, score"
+        assert (
+            compiled.statement == "CALL db.idx.fulltext.queryNodes($__v0, $__v1) YIELD node, score"
+        )
         assert compiled.parameters == {
-            "p0": "FalkorItem",
-            "p1": "database engine",
+            "__v0": "FalkorItem",
+            "__v1": "database engine",
         }
 
     def test_fulltext_search_relationship_falkordb(self) -> None:
@@ -393,11 +398,11 @@ class TestFullTextSearchQuery:
         compiled = q.compile()
         assert (
             compiled.statement
-            == "CALL db.idx.fulltext.queryRelationships($p0, $p1) YIELD relationship AS node, score"
+            == "CALL db.idx.fulltext.queryRelationships($__v0, $__v1) YIELD relationship AS node, score"
         )
         assert compiled.parameters == {
-            "p0": "CONNECTED_TO",
-            "p1": "high-speed",
+            "__v0": "CONNECTED_TO",
+            "__v1": "high-speed",
         }
 
     def test_fulltext_search_by_index_name_string(self) -> None:
@@ -405,11 +410,11 @@ class TestFullTextSearchQuery:
         compiled = q.compile()
         assert (
             compiled.statement
-            == "CALL db.index.fulltext.queryNodes($p0, $p1) YIELD node AS item, score AS s"
+            == "CALL db.index.fulltext.queryNodes($__v0, $__v1) YIELD node AS item, score AS s"
         )
         assert compiled.parameters == {
-            "p0": "custom_idx",
-            "p1": "term",
+            "__v0": "custom_idx",
+            "__v1": "term",
         }
 
     def test_memgraph_colon_query_field_adaptation(self) -> None:
@@ -425,21 +430,22 @@ class TestFullTextSearchQuery:
         # Node colon query -> text_search.search with data. namespace adaptation
         q_node = Query.fulltext_search(MgArticle, "title:algorithms", dialect="memgraph")
         c_node = q_node.compile()
-        assert c_node.statement == "CALL text_search.search($p0, $p1) YIELD node, score"
+        assert c_node.statement == "CALL text_search.search($__v0, $__v1) YIELD node, score"
         assert c_node.parameters == {
-            "p0": "mg_content_idx",
-            "p1": "data.title:algorithms",
+            "__v0": "mg_content_idx",
+            "__v1": "data.title:algorithms",
         }
 
         # Edge colon query -> text_search.search_edges with data. namespace adaptation
         q_edge = Query.fulltext_search(MgEdge, "summary:transaction", dialect="memgraph")
         c_edge = q_edge.compile()
         assert (
-            c_edge.statement == "CALL text_search.search_edges($p0, $p1) YIELD edge AS node, score"
+            c_edge.statement
+            == "CALL text_search.search_edges($__v0, $__v1) YIELD edge AS node, score"
         )
         assert c_edge.parameters == {
-            "p0": "mg_edge_idx",
-            "p1": "data.summary:transaction",
+            "__v0": "mg_edge_idx",
+            "__v1": "data.summary:transaction",
         }
 
         # Property with regex metacharacters properly escaped via re.escape
@@ -451,20 +457,20 @@ class TestFullTextSearchQuery:
 
         q_special = Query.fulltext_search(SpecialFieldDoc, "meta.title:test", dialect="memgraph")
         c_special = q_special.compile()
-        assert c_special.statement == "CALL text_search.search($p0, $p1) YIELD node, score"
+        assert c_special.statement == "CALL text_search.search($__v0, $__v1) YIELD node, score"
         assert c_special.parameters == {
-            "p0": "special_idx",
-            "p1": "data.meta.title:test",
+            "__v0": "special_idx",
+            "__v1": "data.meta.title:test",
         }
 
     def test_fulltext_search_custom_index_no_lossy_split(self) -> None:
         # A custom index name starting with 'index_' like 'index_search' must not be split into 'search'
         q = Query.fulltext_search("index_search", "query", dialect="falkordb")
         c = q.compile()
-        assert c.statement == "CALL db.idx.fulltext.queryNodes($p0, $p1) YIELD node, score"
+        assert c.statement == "CALL db.idx.fulltext.queryNodes($__v0, $__v1) YIELD node, score"
         assert c.parameters == {
-            "p0": "index_search",
-            "p1": "query",
+            "__v0": "index_search",
+            "__v1": "query",
         }
 
 

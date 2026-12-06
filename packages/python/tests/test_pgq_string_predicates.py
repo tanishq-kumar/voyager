@@ -78,16 +78,16 @@ def _names(rows: list[dict[str, Any]]) -> list[str]:
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_string_predicates_compile_without_like(dialect: str) -> None:
     statement, parameters = _compile(dialect, "startswith", "10%")
-    assert "starts_with(p.name, $p0)" in statement
-    assert parameters == {"p0": "10%"}
+    assert "starts_with(p.name, $__v0)" in statement
+    assert parameters == {"__v0": "10%"}
 
     statement, parameters = _compile(dialect, "contains", "a_b")
-    assert "strpos(p.name, $p0) > 0" in statement
-    assert parameters == {"p0": "a_b"}
+    assert "strpos(p.name, $__v0) > 0" in statement
+    assert parameters == {"__v0": "a_b"}
 
     statement, parameters = _compile(dialect, "endswith", "\\")
-    assert "right(p.name, length($p0)) = $p0" in statement
-    assert parameters == {"p0": "\\"}
+    assert "right(p.name, length($__v0)) = $__v0" in statement
+    assert parameters == {"__v0": "\\"}
 
     for method in METHODS:
         assert "LIKE" not in _compile(dialect, method, "x")[0]
@@ -133,7 +133,7 @@ def test_duckpgq_matches_search_value_literally(duckpgq_bridge, method: str, val
 @pytest.mark.parametrize("method", METHODS)
 def test_duckpgq_null_search_value_excludes_every_row(duckpgq_bridge, method: str) -> None:
     statement, parameters = _compile("duckpgq", method, "x")
-    rows = duckpgq_bridge.execute(statement, {"p0": None})
+    rows = duckpgq_bridge.execute(statement, {"__v0": None})
     assert rows == [], statement
 
 
@@ -183,4 +183,4 @@ class TestPostgres19StringPredicates:
     def test_null_search_value_excludes_every_row(self, pg19, method: str) -> None:
         bridge = PostgresBridge(pg19)
         statement, _ = _compile("sql_pgq", method, "x")
-        assert bridge.execute(statement, {"p0": None}) == [], statement
+        assert bridge.execute(statement, {"__v0": None}) == [], statement

@@ -1,1 +1,1 @@
-MATCH (n) RETURN $p0 AS greeting
+MATCH (n) RETURN $__v0 AS greeting

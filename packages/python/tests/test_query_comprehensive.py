@@ -57,7 +57,7 @@ def test_query_incoming_edge_traversal():
 
     compiled = query.compile("cypher")
     assert "MATCH (p:Person)<-[w:WORKS_AT]-(c:Company)" in compiled.statement
-    assert compiled.parameters == {"p0": 65, "p1": 100.0}
+    assert compiled.parameters == {"__v0": 65, "__v1": 100.0}
 
 
 def test_query_optional_match_and_distinct():
@@ -119,9 +119,9 @@ def test_query_with_clause_and_intermediate_pipeline():
     compiled = query.compile("cypher")
     assert (
         compiled.statement
-        == "MATCH (p:Person) WHERE p.age > $p0 WITH p.name AS name, p.age AS age WHERE age < $p1 RETURN name LIMIT 10"
+        == "MATCH (p:Person) WHERE p.age > $__v0 WITH p.name AS name, p.age AS age WHERE age < $__v1 RETURN name LIMIT 10"
     )
-    assert compiled.parameters == {"p0": 21, "p1": 50}
+    assert compiled.parameters == {"__v0": 21, "__v1": 50}
 
     # Distinct WITH with aliased projection
     q2 = Query.match(p).with_(name=p.name, distinct=True, user_age=p.age).return_("user_age")
@@ -160,8 +160,8 @@ def test_query_hybrid_method_chaining():
     # LOAD CSV then CREATE
     q5 = Query.load_csv("file:///data.csv", alias="row").create(p)
     c5 = q5.compile("cypher")
-    assert "LOAD CSV WITH HEADERS FROM $p0 AS row" in c5.statement
-    assert c5.parameters["p0"] == "file:///data.csv"
+    assert "LOAD CSV WITH HEADERS FROM $__v0 AS row" in c5.statement
+    assert c5.parameters["__v0"] == "file:///data.csv"
     assert "CREATE (p:Person)" in c5.statement
 
 
@@ -229,7 +229,7 @@ def test_query_match_patterns_and_path():
     query = Query.match_patterns(p1, p2).where(c.name == "Acme").return_(p.name)
     compiled = query.compile("cypher")
     assert (
-        "MATCH (p:Person)-[:WORKS_AT]->(c:Company {name: $p0}), (p)-[:MANAGES]->(c)"
+        "MATCH (p:Person)-[:WORKS_AT]->(c:Company {name: $__v0}), (p)-[:MANAGES]->(c)"
         in compiled.statement
     )
     assert "RETURN p.name" in compiled.statement
@@ -248,7 +248,7 @@ def test_query_subquery_with_and_projections_roundtrip():
         .limit(1)
     )
     compiled_sub = sub.compile("cypher")
-    assert "WITH c.name AS company_name WHERE company_name = $p0" in compiled_sub.statement
+    assert "WITH c.name AS company_name WHERE company_name = $__v0" in compiled_sub.statement
     assert "RETURN company_name" in compiled_sub.statement
     assert "LIMIT 1" in compiled_sub.statement
 
@@ -256,7 +256,7 @@ def test_query_subquery_with_and_projections_roundtrip():
     compiled = query.compile("cypher")
     assert "EXISTS {" in compiled.statement
     assert "WITH c.name" in compiled.statement
-    assert "WHERE company_name = $p0" in compiled.statement
+    assert "WHERE company_name = $__v0" in compiled.statement
     assert "RETURN company_name" in compiled.statement
     assert "LIMIT 1" in compiled.statement
 
@@ -313,7 +313,7 @@ def test_query_with_where_before_order_by():
     )
     compiled = query.compile("cypher")
     assert (
-        "WITH p.name AS name, p.age AS age WHERE age > $p0 ORDER BY age ASC LIMIT 5 RETURN name"
+        "WITH p.name AS name, p.age AS age WHERE age > $__v0 ORDER BY age ASC LIMIT 5 RETURN name"
         in compiled.statement
     )
 
@@ -330,8 +330,8 @@ def test_query_multi_clause_match_optional_match_to_spec():
     compiled_q = q.compile("cypher")
     assert "MATCH (p:Person)" in compiled_q.statement
     assert "OPTIONAL MATCH (p:Person)" not in compiled_q.statement
-    assert "OPTIONAL MATCH (c:Company {name: $p1})" in compiled_q.statement
-    assert "WHERE p.age > $p0" in compiled_q.statement
+    assert "OPTIONAL MATCH (c:Company {name: $__v1})" in compiled_q.statement
+    assert "WHERE p.age > $__v0" in compiled_q.statement
 
     # Explicit spec passed to compile_query_from_spec verifying clause isolation
     spec = {
@@ -353,8 +353,8 @@ def test_query_multi_clause_match_optional_match_to_spec():
     statement = compiled_spec["statement"]
     assert "MATCH (p:Person)" in statement
     assert "OPTIONAL MATCH (p:Person)" not in statement
-    assert "OPTIONAL MATCH (c:Company {name: $p1})" in statement
-    assert "WHERE p.age > $p0" in statement
+    assert "OPTIONAL MATCH (c:Company {name: $__v1})" in statement
+    assert "WHERE p.age > $__v0" in statement
 
     # Verify existential subquery with MATCH then OPTIONAL MATCH does not bleed OPTIONAL
     sub = Query.match(p).optional_match(c)
@@ -397,8 +397,8 @@ def test_query_to_spec_mutations_roundtrip():
     )
     res_merge_builder = q_merge.compile("cypher")
     assert "MATCH (p:Person) MERGE (c:Company)" in res_merge_builder.statement
-    assert "ON CREATE SET c.name = $p0" in res_merge_builder.statement
-    assert "ON MATCH SET c.name = $p1" in res_merge_builder.statement
+    assert "ON CREATE SET c.name = $__v0" in res_merge_builder.statement
+    assert "ON MATCH SET c.name = $__v1" in res_merge_builder.statement
 
     spec_merge = {
         "spec_version": 1,
@@ -414,12 +414,12 @@ def test_query_to_spec_mutations_roundtrip():
     }
     res_merge = compile_query_from_spec(spec_merge, "cypher")
     assert "MATCH (p:Person) MERGE (c:Company)" in res_merge["statement"]
-    assert "ON CREATE SET c.name = $p0" in res_merge["statement"]
-    assert "ON MATCH SET c.name = $p1" in res_merge["statement"]
+    assert "ON CREATE SET c.name = $__v0" in res_merge["statement"]
+    assert "ON MATCH SET c.name = $__v1" in res_merge["statement"]
 
     # SET and DELETE
     q_set_del = Query.match(p).set(p.score == 99).delete(p)
-    assert q_set_del.compile("cypher").statement == "MATCH (p:Person) SET p.score = $p0 DELETE p"
+    assert q_set_del.compile("cypher").statement == "MATCH (p:Person) SET p.score = $__v0 DELETE p"
 
     spec_set_del = {
         "spec_version": 1,
@@ -427,7 +427,7 @@ def test_query_to_spec_mutations_roundtrip():
         "mutations": [("set", "p", "score", ("lit", 99)), ("delete", False, ["p"])],
     }
     res_set_del = compile_query_from_spec(spec_set_del, "cypher")
-    assert res_set_del["statement"] == "MATCH (p:Person) SET p.score = $p0 DELETE p"
+    assert res_set_del["statement"] == "MATCH (p:Person) SET p.score = $__v0 DELETE p"
 
     # DETACH DELETE
     q_detach = Query.match(p).detach_delete(p)
@@ -648,7 +648,7 @@ def test_query_match_patterns_native_composition():
     compiled = query.compile("cypher")
     assert (
         compiled.statement
-        == "MATCH (p:Person)-[:WORKS_AT]->(c:Company {name: $p0}), (p)-[:MANAGES]->(c) RETURN p.name"
+        == "MATCH (p:Person)-[:WORKS_AT]->(c:Company {name: $__v0}), (p)-[:MANAGES]->(c) RETURN p.name"
     )
 
     # Reject mutating queries in match_patterns
@@ -730,16 +730,16 @@ def test_native_ast_expr_direct_allocation_and_operators():
     b.return_()
     b.select_expr(add_e, "future_age")
     res = b.compile("cypher")
-    assert "status: $p0" in res["statement"]
-    assert "p.age > $p1" in res["statement"]
-    assert "p.name CONTAINS $p2" in res["statement"]
-    assert "p.age IN $p3" in res["statement"]
-    assert "p.age + $p4 AS future_age" in res["statement"]
-    assert res["parameters"]["p0"] == "ACTIVE"
-    assert res["parameters"]["p1"] == 18
-    assert res["parameters"]["p2"] == "bob"
-    assert res["parameters"]["p3"] == [18, 21, 25]
-    assert res["parameters"]["p4"] == 5
+    assert "status: $__v0" in res["statement"]
+    assert "p.age > $__v1" in res["statement"]
+    assert "p.name CONTAINS $__v2" in res["statement"]
+    assert "p.age IN $__v3" in res["statement"]
+    assert "p.age + $__v4 AS future_age" in res["statement"]
+    assert res["parameters"]["__v0"] == "ACTIVE"
+    assert res["parameters"]["__v1"] == 18
+    assert res["parameters"]["__v2"] == "bob"
+    assert res["parameters"]["__v3"] == [18, 21, 25]
+    assert res["parameters"]["__v4"] == 5
 
 
 def test_query_where_property_fast_path():
@@ -747,14 +747,16 @@ def test_query_where_property_fast_path():
     # Simple predicate uses where_property directly
     q = Query.match(p).where(p.age > 21).return_(p.name)
     compiled = q.compile("cypher")
-    assert compiled.statement == "MATCH (p:Person) WHERE p.age > $p0 RETURN p.name"
-    assert compiled.parameters == {"p0": 21}
+    assert compiled.statement == "MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name"
+    assert compiled.parameters == {"__v0": 21}
 
     # Compound predicate uses native AST expression
     q2 = Query.match(p).where((p.age >= 18) & (p.name == "Alice")).return_(p.name)
     compiled2 = q2.compile("cypher")
-    assert compiled2.statement == "MATCH (p:Person {name: $p0}) WHERE p.age >= $p1 RETURN p.name"
-    assert compiled2.parameters == {"p0": "Alice", "p1": 18}
+    assert (
+        compiled2.statement == "MATCH (p:Person {name: $__v0}) WHERE p.age >= $__v1 RETURN p.name"
+    )
+    assert compiled2.parameters == {"__v0": "Alice", "__v1": 18}
 
 
 def test_ast_expr_boolean_rejection():

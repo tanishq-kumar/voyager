@@ -734,7 +734,7 @@ impl QueryBuilder {
         self
     }
 
-    /// Starts a new `MERGE` idempotent upsert block: `MERGE (p:Person {id: $p0})`.
+    /// Starts a new `MERGE` idempotent upsert block: `MERGE (p:Person {id: $__v0})`.
     pub fn merge(&mut self) -> &mut Self {
         self.flush_current_path();
         self.clause_mode = Some(ClauseMode::Merge);

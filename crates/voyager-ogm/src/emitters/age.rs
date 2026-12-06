@@ -248,16 +248,12 @@ fn validate_age_node(
                 validate_age_node(arena, *map, visited)?;
             }
         }
-        AstNode::PatternComprehension {
-            path,
-            where_filter,
-            projection,
-        } => {
-            validate_age_node(arena, *path, visited)?;
-            if let Some(wh) = where_filter {
-                validate_age_node(arena, *wh, visited)?;
-            }
-            validate_age_node(arena, *projection, visited)?;
+        AstNode::PatternComprehension { .. } => {
+            return Err(Error::UnsupportedFeature {
+                dialect: "age".to_string(),
+                feature: "Pattern comprehension expressions (pattern_comp) - Apache AGE does not support Cypher pattern comprehensions such as [(a)-[:R]->(b) | b.name]"
+                    .to_string(),
+            });
         }
         AstNode::ExistsSubquery { subquery } | AstNode::CountSubquery { subquery } => {
             validate_age_node(arena, *subquery, visited)?;
@@ -473,12 +469,14 @@ mod tests {
 
     #[test]
     fn ignores_parameter_like_text_in_literals_and_comments() {
-        assert!(!contains_cypher_parameter_reference("RETURN '$p0'"));
-        assert!(!contains_cypher_parameter_reference(r#"RETURN "$p0""#));
-        assert!(!contains_cypher_parameter_reference("RETURN `$p0`"));
-        assert!(!contains_cypher_parameter_reference("RETURN 1 // $p0"));
-        assert!(!contains_cypher_parameter_reference("RETURN 1 /* $p0 */"));
-        assert!(!contains_cypher_parameter_reference("RETURN 'it\\'s $p0'"));
+        assert!(!contains_cypher_parameter_reference("RETURN '$__v0'"));
+        assert!(!contains_cypher_parameter_reference(r#"RETURN "$__v0""#));
+        assert!(!contains_cypher_parameter_reference("RETURN `$__v0`"));
+        assert!(!contains_cypher_parameter_reference("RETURN 1 // $__v0"));
+        assert!(!contains_cypher_parameter_reference("RETURN 1 /* $__v0 */"));
+        assert!(!contains_cypher_parameter_reference(
+            "RETURN 'it\\'s $__v0'"
+        ));
     }
 
     #[test]
@@ -665,7 +663,7 @@ mod tests {
 
         assert_eq!(
             compiled.statement,
-            "SELECT * FROM cypher('age_graph', $$ MATCH (n:Person) WHERE $p0 RETURN coalesce(sum(n.age), 0) AS total_age $$, %s) AS (\"total_age\" agtype)"
+            "SELECT * FROM cypher('age_graph', $$ MATCH (n:Person) WHERE $__v0 RETURN coalesce(sum(n.age), 0) AS total_age $$, %s) AS (\"total_age\" agtype)"
         );
     }
 
@@ -783,7 +781,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             compiled.statement,
-            "SELECT * FROM cypher('age_graph', $$ MATCH (p:Item) WHERE (p.count > $p0) AND (p.tags = $p1) RETURN p.name $$, %s) AS (\"name\" agtype)"
+            "SELECT * FROM cypher('age_graph', $$ MATCH (p:Item) WHERE (p.count > $__v0) AND (p.tags = $__v1) RETURN p.name $$, %s) AS (\"name\" agtype)"
         );
 
         // 2. OPTIONAL MATCH keeps pushed predicates inside OPTIONAL MATCH ... WHERE.
@@ -809,7 +807,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             opt_compiled.statement,
-            "SELECT * FROM cypher('age_graph', $$ MATCH (a:Person) OPTIONAL MATCH (b:Item) WHERE b.tags = $p0 RETURN a.name, b.name AS item_name $$, %s) AS (\"name\" agtype, \"item_name\" agtype)"
+            "SELECT * FROM cypher('age_graph', $$ MATCH (a:Person) OPTIONAL MATCH (b:Item) WHERE b.tags = $__v0 RETURN a.name, b.name AS item_name $$, %s) AS (\"name\" agtype, \"item_name\" agtype)"
         );
 
         // 3. User-written inline property maps keep inline {prop: ...} syntax while pushed WHERE stays in WHERE.
@@ -833,7 +831,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             inline_compiled.statement,
-            "SELECT * FROM cypher('age_graph', $$ MATCH (p:Item {kind: $p0}) WHERE p.tags = $p1 RETURN p.name $$, %s) AS (\"name\" agtype)"
+            "SELECT * FROM cypher('age_graph', $$ MATCH (p:Item {kind: $__v0}) WHERE p.tags = $__v1 RETURN p.name $$, %s) AS (\"name\" agtype)"
         );
     }
 }

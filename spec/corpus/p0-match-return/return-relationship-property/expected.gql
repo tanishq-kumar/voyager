@@ -1,1 +1,1 @@
-MATCH (a)-[r:REL {name: $p0}]-(b) RETURN r.name
+MATCH (a)-[r:REL {name: $__v0}]-(b) RETURN r.name

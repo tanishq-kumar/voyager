@@ -296,7 +296,7 @@ query = (
 cypher = query.compile("cypher")
 print(cypher.statement)
 # MATCH (p:Person)-[w:WORKS_AT]->(c:Company)
-# WHERE (p.age >= $p0) AND (c.name = $p1)
+# WHERE (p.age >= $__v0) AND (c.name = $__v1)
 # RETURN p.name, p.age, c.name AS company_name
 # ORDER BY p.name ASC LIMIT 10
 
@@ -365,7 +365,7 @@ query = (
 )
 
 # Optimized query emitted to the database:
-# MATCH (_user_0:Person {city: $p0})-[_action_0:PERFORMED]->(_event_0:Event)
+# MATCH (_user_0:Person {city: $__v0})-[_action_0:PERFORMED]->(_event_0:Event)
 # WHERE (_event_0.duration_sec >= _user_0.base_quota + 604800)  <-- Folded at compile time
 # RETURN _user_0.name, _event_0.type
 ```

@@ -52,14 +52,14 @@ fn test_rust_single_node_authoring_styles_equivalence() {
     let res2 = cypher.visit_query(&a2, r2).unwrap();
     let res3 = cypher.visit_query(&a3, r3).unwrap();
 
-    let expected = "MATCH (p:Person) WHERE p.age > $p0 RETURN p.name ORDER BY p.age ASC";
+    let expected = "MATCH (p:Person) WHERE p.age > $__v0 RETURN p.name ORDER BY p.age ASC";
     assert_eq!(res1.statement, expected);
     assert_eq!(res2.statement, expected);
     assert_eq!(res3.statement, expected);
 
-    assert_eq!(res1.parameters.get("p0"), Some(&LiteralValue::Int64(30)));
-    assert_eq!(res2.parameters.get("p0"), Some(&LiteralValue::Int64(30)));
-    assert_eq!(res3.parameters.get("p0"), Some(&LiteralValue::Int64(30)));
+    assert_eq!(res1.parameters.get("__v0"), Some(&LiteralValue::Int64(30)));
+    assert_eq!(res2.parameters.get("__v0"), Some(&LiteralValue::Int64(30)));
+    assert_eq!(res3.parameters.get("__v0"), Some(&LiteralValue::Int64(30)));
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn test_rust_multi_hop_traversal_styles_equivalence() {
     let res1 = cypher.visit_query(&a1, r1).unwrap();
     let res2 = cypher.visit_query(&a2, r2).unwrap();
 
-    let expected = "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.name = $p0 RETURN b.name";
+    let expected = "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.name = $__v0 RETURN b.name";
     assert_eq!(res1.statement, expected);
     assert_eq!(res2.statement, expected);
 

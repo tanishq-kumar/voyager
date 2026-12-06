@@ -2,4 +2,4 @@
 source: crates/voyager-ogm/tests/snapshot_tests.rs
 expression: compiled.statement
 ---
-CALL apoc.path.subgraphNodes($p0, $p1) YIELD node
+CALL apoc.path.subgraphNodes($__v0, $__v1) YIELD node

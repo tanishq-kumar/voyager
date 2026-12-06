@@ -1,0 +1,50 @@
+{
+  "description": "A pattern comprehension needs at least one relationship step; a single-node pattern is not valid Cypher.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "expr",
+        [
+          "pattern_comp",
+          [
+            [
+              "node",
+              "f",
+              [
+                "Person"
+              ]
+            ]
+          ],
+          null,
+          [
+            "prop",
+            "f",
+            "name"
+          ]
+        ],
+        "names"
+      ]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1"
+  }
+}

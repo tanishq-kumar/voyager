@@ -141,28 +141,33 @@ def _reset():
 @pytest.mark.parametrize(
     ("pred_builder", "expected_cypher_fragment", "expected_params", "expected_names"),
     [
-        (lambda p: (p.age == 38,), "(p:Person {age: $p0})", {"p0": 38}, ["Alice"]),
-        (lambda p: (p.age > 40,), "p.age > $p0", {"p0": 40}, ["Charlie", "Dan"]),
-        (lambda p: (p.age >= 44,), "p.age >= $p0", {"p0": 44}, ["Charlie", "Dan"]),
-        (lambda p: (p.age < 30,), "p.age < $p0", {"p0": 30}, ["Bob"]),
-        (lambda p: (p.age <= 38,), "p.age <= $p0", {"p0": 38}, ["Alice", "Bob"]),
+        (lambda p: (p.age == 38,), "(p:Person {age: $__v0})", {"__v0": 38}, ["Alice"]),
+        (lambda p: (p.age > 40,), "p.age > $__v0", {"__v0": 40}, ["Charlie", "Dan"]),
+        (lambda p: (p.age >= 44,), "p.age >= $__v0", {"__v0": 44}, ["Charlie", "Dan"]),
+        (lambda p: (p.age < 30,), "p.age < $__v0", {"__v0": 30}, ["Bob"]),
+        (lambda p: (p.age <= 38,), "p.age <= $__v0", {"__v0": 38}, ["Alice", "Bob"]),
         (
             lambda p: (p.city == "London",),
-            "(p:Person {city: $p0})",
-            {"p0": "London"},
+            "(p:Person {city: $__v0})",
+            {"__v0": "London"},
             ["Alice", "Bob", "Dan"],
         ),
         (
             lambda p: (p.city == "London", p.age > 30),
-            "(p:Person {city: $p0}) WHERE p.age > $p1",
-            {"p0": "London", "p1": 30},
+            "(p:Person {city: $__v0}) WHERE p.age > $__v1",
+            {"__v0": "London", "__v1": 30},
             ["Alice", "Dan"],
         ),
-        (lambda p: (p.city.contains("York"),), "p.city CONTAINS $p0", {"p0": "York"}, ["Charlie"]),
+        (
+            lambda p: (p.city.contains("York"),),
+            "p.city CONTAINS $__v0",
+            {"__v0": "York"},
+            ["Charlie"],
+        ),
         (
             lambda p: (p.city.contains("don"), p.age < 40),
-            "(p.city CONTAINS $p0) AND (p.age < $p1)",
-            {"p0": "don", "p1": 40},
+            "(p.city CONTAINS $__v0) AND (p.age < $__v1)",
+            {"__v0": "don", "__v1": 40},
             ["Alice", "Bob"],
         ),
     ],
@@ -221,8 +226,8 @@ def test_tck_match_and_where_permutations(
             1,
             1,
             "Alice",
-            "MATCH (a:Person {name: $p0})-[r:KNOWS]->(b:Person)",
-            "MATCH (a:Person {name: $p0})-[r:KNOWS]->(b:Person)",
+            "MATCH (a:Person {name: $__v0})-[r:KNOWS]->(b:Person)",
+            "MATCH (a:Person {name: $__v0})-[r:KNOWS]->(b:Person)",
             ["Bob", "Charlie"],
         ),
         (
@@ -230,8 +235,8 @@ def test_tck_match_and_where_permutations(
             1,
             1,
             "Charlie",
-            "MATCH (a:Person {name: $p0})<-[r:KNOWS]-(b:Person)",
-            "MATCH (a:Person {name: $p0})<-[r:KNOWS]-(b:Person)",
+            "MATCH (a:Person {name: $__v0})<-[r:KNOWS]-(b:Person)",
+            "MATCH (a:Person {name: $__v0})<-[r:KNOWS]-(b:Person)",
             ["Alice", "Bob"],
         ),
         (
@@ -239,8 +244,8 @@ def test_tck_match_and_where_permutations(
             1,
             1,
             "Bob",
-            "MATCH (a:Person {name: $p0})-[r:KNOWS]-(b:Person)",
-            "MATCH (a:Person {name: $p0})-[r:KNOWS]-(b:Person)",
+            "MATCH (a:Person {name: $__v0})-[r:KNOWS]-(b:Person)",
+            "MATCH (a:Person {name: $__v0})-[r:KNOWS]-(b:Person)",
             ["Alice", "Charlie"],
         ),
         (
@@ -301,7 +306,7 @@ def test_tck_traversal_direction_and_hops_permutations(
 
     cypher = q.compile(dialect="cypher")
     assert expected_cypher_fragment in cypher.statement
-    assert cypher.parameters == {"p0": source_name}
+    assert cypher.parameters == {"__v0": source_name}
 
     gql = q.compile(dialect="iso_gql")
     assert expected_gql_fragment in gql.statement
@@ -439,8 +444,8 @@ def test_tck_aggregations_and_grouping_permutations(
                 .on_create_set(Person.alias("p").name == "Eva")
                 .on_match_set(Person.alias("p").age == 30)
             ),
-            "MERGE (p:Person) ON CREATE SET p.name = $p0 ON MATCH SET p.age = $p1",
-            {"p0": "Eva", "p1": 30},
+            "MERGE (p:Person) ON CREATE SET p.name = $__v0 ON MATCH SET p.age = $__v1",
+            {"__v0": "Eva", "__v1": 30},
         ),
         (
             "set_multi_props",
@@ -449,8 +454,8 @@ def test_tck_aggregations_and_grouping_permutations(
                 .where(Person.alias("p").name == "Dan")
                 .set(Person.alias("p").age == 45, Person.alias("p").city == "Oxford")
             ),
-            "MATCH (p:Person {name: $p0}) SET p.age = $p1, p.city = $p2",
-            {"p0": "Dan", "p1": 45, "p2": "Oxford"},
+            "MATCH (p:Person {name: $__v0}) SET p.age = $__v1, p.city = $__v2",
+            {"__v0": "Dan", "__v1": 45, "__v2": "Oxford"},
         ),
         (
             "remove_property",
@@ -459,8 +464,8 @@ def test_tck_aggregations_and_grouping_permutations(
                 .where(Person.alias("p").name == "Dan")
                 .remove(Person.alias("p").city)
             ),
-            "MATCH (p:Person {name: $p0}) REMOVE p.city",
-            {"p0": "Dan"},
+            "MATCH (p:Person {name: $__v0}) REMOVE p.city",
+            {"__v0": "Dan"},
         ),
         (
             "detach_delete",
@@ -469,8 +474,8 @@ def test_tck_aggregations_and_grouping_permutations(
                 .where(Person.alias("p").age < 18)
                 .detach_delete(Person.alias("p"))
             ),
-            "MATCH (p:Person) WHERE p.age < $p0 DETACH DELETE p",
-            {"p0": 18},
+            "MATCH (p:Person) WHERE p.age < $__v0 DETACH DELETE p",
+            {"__v0": 18},
         ),
     ],
     ids=[
@@ -517,15 +522,15 @@ def test_tck_mutation_and_dml_permutations(
             lambda: Query.load_csv("file:///data.csv", with_headers=True, alias="row").create(
                 Person.alias("p")
             ),
-            "LOAD CSV WITH HEADERS FROM $p0 AS row CREATE (p:Person)",
-            {"p0": "file:///data.csv"},
+            "LOAD CSV WITH HEADERS FROM $__v0 AS row CREATE (p:Person)",
+            {"__v0": "file:///data.csv"},
         ),
         (
             lambda: Query.load_csv("file:///raw.csv", with_headers=False, alias="line").create(
                 Person.alias("p")
             ),
-            "LOAD CSV FROM $p0 AS line CREATE (p:Person)",
-            {"p0": "file:///raw.csv"},
+            "LOAD CSV FROM $__v0 AS line CREATE (p:Person)",
+            {"__v0": "file:///raw.csv"},
         ),
         (
             lambda: Query.call("dbms.components").yield_("name", "versions"),

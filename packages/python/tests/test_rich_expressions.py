@@ -87,9 +87,9 @@ def test_arithmetic_operator_expressions() -> None:
     q = Query.match(p).return_(p.name, (p.salary * 1.15 + 500).as_("adjusted_salary"))
     compiled = q.compile("cypher")
     assert "MATCH (p:Person)" in compiled.statement
-    assert "RETURN p.name, (p.salary * $p0) + $p1 AS adjusted_salary" in compiled.statement
-    assert compiled.parameters["p0"] == 1.15
-    assert compiled.parameters["p1"] == 500
+    assert "RETURN p.name, (p.salary * $__v0) + $__v1 AS adjusted_salary" in compiled.statement
+    assert compiled.parameters["__v0"] == 1.15
+    assert compiled.parameters["__v1"] == 500
 
 
 def test_boolean_and_bitwise_operators() -> None:
@@ -110,9 +110,9 @@ def test_boolean_and_bitwise_operators() -> None:
 
     q = Query.match(p).where(cond_and).return_(p.name)
     compiled = q.compile("cypher")
-    assert "MATCH (p:Person {city: $p0}) WHERE p.age >= $p1" in compiled.statement
-    assert compiled.parameters["p0"] == "London"
-    assert compiled.parameters["p1"] == 18
+    assert "MATCH (p:Person {city: $__v0}) WHERE p.age >= $__v1" in compiled.statement
+    assert compiled.parameters["__v0"] == "London"
+    assert compiled.parameters["__v1"] == 18
 
 
 def test_null_checks_and_unary_expressions() -> None:
@@ -143,13 +143,13 @@ def test_string_and_scalar_functions() -> None:
         )
     )
     compiled = q.compile("cypher")
-    assert "WHERE toLower(p.name) = $p0" in compiled.statement
+    assert "WHERE toLower(p.name) = $__v0" in compiled.statement
     assert "toUpper(p.name) AS upper_name" in compiled.statement
     assert "trim(p.city) AS trimmed_city" in compiled.statement
     assert "size(p.skills) AS skills_count" in compiled.statement
-    assert "coalesce(p.city, $p1) AS safe_city" in compiled.statement
-    assert compiled.parameters["p0"] == "alice"
-    assert compiled.parameters["p1"] == "Unknown"
+    assert "coalesce(p.city, $__v1) AS safe_city" in compiled.statement
+    assert compiled.parameters["__v0"] == "alice"
+    assert compiled.parameters["__v1"] == "Unknown"
 
 
 def test_temporal_functions() -> None:
@@ -161,10 +161,10 @@ def test_temporal_functions() -> None:
     )
     compiled = q.compile("cypher")
     assert "datetime() AS now" in compiled.statement
-    assert "date.truncate($p0, p.created_at) AS trunc_created" in compiled.statement
-    assert "duration($p1) AS window" in compiled.statement
-    assert compiled.parameters["p0"] == "day"
-    assert compiled.parameters["p1"] == "P14D"
+    assert "date.truncate($__v0, p.created_at) AS trunc_created" in compiled.statement
+    assert "duration($__v1) AS window" in compiled.statement
+    assert compiled.parameters["__v0"] == "day"
+    assert compiled.parameters["__v1"] == "P14D"
 
 
 def test_case_when_conditional_expression() -> None:
@@ -175,14 +175,14 @@ def test_case_when_conditional_expression() -> None:
     q = Query.match(p).return_(p.name, tier_expr.as_("age_tier"))
     compiled = q.compile("cypher")
     assert (
-        "CASE WHEN p.age < $p0 THEN $p1 WHEN p.age < $p2 THEN $p3 ELSE $p4 END AS age_tier"
+        "CASE WHEN p.age < $__v0 THEN $__v1 WHEN p.age < $__v2 THEN $__v3 ELSE $__v4 END AS age_tier"
         in compiled.statement
     )
-    assert compiled.parameters["p0"] == 18
-    assert compiled.parameters["p1"] == "Youth"
-    assert compiled.parameters["p2"] == 65
-    assert compiled.parameters["p3"] == "Adult"
-    assert compiled.parameters["p4"] == "Senior"
+    assert compiled.parameters["__v0"] == 18
+    assert compiled.parameters["__v1"] == "Youth"
+    assert compiled.parameters["__v2"] == 65
+    assert compiled.parameters["__v3"] == "Adult"
+    assert compiled.parameters["__v4"] == "Senior"
 
 
 def test_list_comprehension() -> None:
@@ -198,8 +198,8 @@ def test_list_comprehension() -> None:
 
     q = Query.match(p).return_(p.name, comp.as_("clean_skills"))
     compiled = q.compile("cypher")
-    assert "[x IN p.skills WHERE x <> $p0 | toUpper(x)] AS clean_skills" in compiled.statement
-    assert compiled.parameters["p0"] == "Legacy"
+    assert "[x IN p.skills WHERE x <> $__v0 | toUpper(x)] AS clean_skills" in compiled.statement
+    assert compiled.parameters["__v0"] == "Legacy"
 
 
 def test_pattern_comprehension() -> None:
@@ -214,8 +214,8 @@ def test_pattern_comprehension() -> None:
 
     q = Query.match(p).return_(p.name, comp.as_("recent_movies"))
     compiled = q.compile("cypher")
-    assert "WHERE m.released >= $p0 | m.title] AS recent_movies" in compiled.statement
-    assert compiled.parameters["p0"] == 2010
+    assert "WHERE m.released >= $__v0 | m.title] AS recent_movies" in compiled.statement
+    assert compiled.parameters["__v0"] == 2010
 
 
 def test_existential_and_count_subqueries() -> None:
@@ -231,15 +231,15 @@ def test_existential_and_count_subqueries() -> None:
     compiled_exists = q_exists.compile("cypher")
     assert "MATCH (p:Person)" in compiled_exists.statement
     assert "WHERE EXISTS { MATCH (p:Person)" in compiled_exists.statement
-    assert "WHERE m.rating >= $p0 }" in compiled_exists.statement
-    assert compiled_exists.parameters["p0"] == 8.5
+    assert "WHERE m.rating >= $__v0 }" in compiled_exists.statement
+    assert compiled_exists.parameters["__v0"] == 8.5
 
     # Scalar count subquery
     q_count = Query.match(p).where(fn.count(Query.match(p).to(ActedIn).node(m)) > 5).return_(p.name)
     compiled_count = q_count.compile("cypher")
     assert "COUNT { MATCH (p:Person)" in compiled_count.statement
-    assert "> $p0" in compiled_count.statement
-    assert compiled_count.parameters["p0"] == 5
+    assert "> $__v0" in compiled_count.statement
+    assert compiled_count.parameters["__v0"] == 5
 
 
 def test_branching_graph_topologies_multi_pattern() -> None:
@@ -278,18 +278,18 @@ def test_multi_dialect_rich_expressions() -> None:
     # Cypher
     cypher_res = q.compile("cypher")
     assert "MATCH (p:Person)" in cypher_res.statement
-    assert "RETURN p.name, p.salary / $p2 AS monthly_salary" in cypher_res.statement
-    assert cypher_res.parameters["p2"] == 12
+    assert "RETURN p.name, p.salary / $__v2 AS monthly_salary" in cypher_res.statement
+    assert cypher_res.parameters["__v2"] == 12
 
     # ISO GQL
     gql_res = q.compile("iso_gql")
     assert "MATCH (p:Person)" in gql_res.statement
-    assert "RETURN p.name, p.salary / $p2 AS monthly_salary" in gql_res.statement
+    assert "RETURN p.name, p.salary / $__v2 AS monthly_salary" in gql_res.statement
 
     # SQL:2023 PGQ
     pgq_res = q.compile("sql_pgq", graph_name="corp_graph")
     assert "GRAPH_TABLE (corp_graph" in pgq_res.statement
-    assert 'COLUMNS (p.name, p.salary / $p2 AS "monthly_salary")' in pgq_res.statement
+    assert 'COLUMNS (p.name, p.salary / $__v2 AS "monthly_salary")' in pgq_res.statement
 
 
 def test_scalar_mathematical_functions() -> None:
@@ -317,10 +317,10 @@ def test_scalar_mathematical_functions() -> None:
     assert "abs(p.salary) AS abs_val" in compiled.statement
     assert "ceil(p.salary) AS ceil_val" in compiled.statement
     assert "floor(p.salary) AS floor_val" in compiled.statement
-    assert "round(p.salary, $p0) AS round_val" in compiled.statement
+    assert "round(p.salary, $__v0) AS round_val" in compiled.statement
     assert "sign(p.salary) AS sign_val" in compiled.statement
     assert "sqrt(p.age) AS sqrt_val" in compiled.statement
-    assert "(p.age ^ $p1) AS power_val" in compiled.statement
+    assert "(p.age ^ $__v1) AS power_val" in compiled.statement
     assert "pi() AS pi_val" in compiled.statement
     assert "rand() AS rand_val" in compiled.statement
 
@@ -338,12 +338,12 @@ def test_extended_string_functions() -> None:
         fn.length(p.name).as_("len_name"),
     )
     compiled = q.compile("cypher")
-    assert "substring(p.name, $p0, $p1) AS sub_name" in compiled.statement
-    assert "left(p.name, $p2) AS left_name" in compiled.statement
-    assert "right(p.name, $p3) AS right_name" in compiled.statement
+    assert "substring(p.name, $__v0, $__v1) AS sub_name" in compiled.statement
+    assert "left(p.name, $__v2) AS left_name" in compiled.statement
+    assert "right(p.name, $__v3) AS right_name" in compiled.statement
     assert "ltrim(p.city) AS ltrimmed" in compiled.statement
     assert "rtrim(p.city) AS rtrimmed" in compiled.statement
-    assert "replace(p.name, $p4, $p5) AS replaced" in compiled.statement
+    assert "replace(p.name, $__v4, $__v5) AS replaced" in compiled.statement
     assert "reverse(p.name) AS reversed" in compiled.statement
     assert "length(p.name) AS len_name" in compiled.statement
 
@@ -364,7 +364,7 @@ def test_list_and_reflection_functions() -> None:
     )
     compiled = q.compile("cypher")
     assert "last(p.skills) AS last_skill" in compiled.statement
-    assert "range($p0, $p1, $p2) AS num_range" in compiled.statement
+    assert "range($__v0, $__v1, $__v2) AS num_range" in compiled.statement
     assert "keys(p) AS node_keys" in compiled.statement
     assert "properties(p) AS node_props" in compiled.statement
     assert "toInteger(p.age) AS int_age" in compiled.statement
@@ -414,8 +414,8 @@ def test_dynamic_custom_function_dispatch() -> None:
     )
     compiled1 = q1.compile("cypher")
     assert "apoc.text.clean(p.name) AS clean_name" in compiled1.statement
-    assert "vector.similarity.cosine(p.name, $p0) AS score" in compiled1.statement
-    assert compiled1.parameters["p0"] == "target_vec"
+    assert "vector.similarity.cosine(p.name, $__v0) AS score" in compiled1.statement
+    assert compiled1.parameters["__v0"] == "target_vec"
 
     # 2. Dynamic attribute access fn.any_custom_function(*args) (SQLAlchemy func.* model)
     q2 = Query.match(p).return_(
@@ -423,5 +423,5 @@ def test_dynamic_custom_function_dispatch() -> None:
         fn.custom_levenshtein(p.name, "Alice").as_("similarity"),
     )
     compiled2 = q2.compile("cypher")
-    assert "my_custom_geo_distance(p.city, $p0) AS dist" in compiled2.statement
-    assert "custom_levenshtein(p.name, $p1) AS similarity" in compiled2.statement
+    assert "my_custom_geo_distance(p.city, $__v0) AS dist" in compiled2.statement
+    assert "custom_levenshtein(p.name, $__v1) AS similarity" in compiled2.statement

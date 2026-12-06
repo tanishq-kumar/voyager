@@ -170,7 +170,7 @@ fn compile_show_params_writes_parameters_to_stderr() {
     assert_eq!(stdout(&output), format!("{statement}\n"));
     let errors = stderr(&output);
     assert!(errors.contains("Parameters:"), "{errors}");
-    assert!(errors.contains("\"p0\""), "{errors}");
+    assert!(errors.contains("\"__v0\""), "{errors}");
     assert!(errors.contains("\"Alice\""), "{errors}");
 }
 
@@ -1437,7 +1437,7 @@ fn fmt_roundtrip_check_idempotence_and_preserves_property_order() {
     let once = std::fs::read_to_string(&spec_path).unwrap();
     assert!(once.ends_with('\n'));
     assert!(once.contains("  \"spec_version\": 1"));
-    // Property map key order ("z" before "a") MUST be preserved for $p0/$p1 parameter numbering.
+    // Property map key order ("z" before "a") MUST be preserved for $__v0/$__v1 parameter numbering.
     let z_pos = once.find("\"z\"").unwrap();
     let a_pos = once.find("\"a\"").unwrap();
     assert!(z_pos < a_pos, "property map order mutated:\n{once}");

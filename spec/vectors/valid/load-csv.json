@@ -47,15 +47,15 @@
   },
   "expected": {
     "cypher": {
-      "statement": "LOAD CSV WITH HEADERS FROM $p0 AS row MATCH (p:Person) WHERE p.name = row.name RETURN p.name",
+      "statement": "LOAD CSV WITH HEADERS FROM $__v0 AS row MATCH (p:Person) WHERE p.name = row.name RETURN p.name",
       "parameters": {
-        "p0": "https://example.com/nodes.csv"
+        "__v0": "https://example.com/nodes.csv"
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ LOAD CSV WITH HEADERS FROM $p0 AS row MATCH (p:Person) WHERE p.name = row.name RETURN p.name $$, %s) AS (\"name\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ LOAD CSV WITH HEADERS FROM $__v0 AS row MATCH (p:Person) WHERE p.name = row.name RETURN p.name $$, %s) AS (\"name\" agtype)",
       "parameters": {
-        "p0": "https://example.com/nodes.csv"
+        "__v0": "https://example.com/nodes.csv"
       }
     },
     "iso_gql": {

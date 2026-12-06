@@ -59,22 +59,22 @@ def test_create_node_properties_literal() -> None:
         "]]]]}"
     )
     compiled = _cypher(spec)
-    assert compiled["statement"] == "CREATE (a:Person {name: $p0})"
-    assert compiled["parameters"] == {"p0": "Alice"}
+    assert compiled["statement"] == "CREATE (a:Person {name: $__v0})"
+    assert compiled["parameters"] == {"__v0": "Alice"}
 
 
 def test_match_node_properties() -> None:
     spec = _match_spec('[["node", "b", ["Person"], {"name": ["lit", "Alice"]}]]')
     compiled = _cypher(spec)
-    assert compiled["statement"] == ("MATCH (b:Person {name: $p0}) RETURN b.name AS n")
-    assert compiled["parameters"] == {"p0": "Alice"}
+    assert compiled["statement"] == ("MATCH (b:Person {name: $__v0}) RETURN b.name AS n")
+    assert compiled["parameters"] == {"__v0": "Alice"}
 
 
 def test_optional_match_node_properties() -> None:
     spec = _match_spec('[["node", "b", ["Person"], {"city": ["lit", "Berlin"]}]]', optional=True)
     compiled = _cypher(spec)
-    assert compiled["statement"] == ("OPTIONAL MATCH (b:Person {city: $p0}) RETURN b.name AS n")
-    assert compiled["parameters"] == {"p0": "Berlin"}
+    assert compiled["statement"] == ("OPTIONAL MATCH (b:Person {city: $__v0}) RETURN b.name AS n")
+    assert compiled["parameters"] == {"__v0": "Berlin"}
 
 
 def test_merge_key_properties() -> None:
@@ -86,8 +86,8 @@ def test_merge_key_properties() -> None:
         "], [], []]]}"
     )
     compiled = _cypher(spec)
-    assert compiled["statement"] == "MERGE (p:Person {email: $email, name: $p0})"
-    assert compiled["parameters"] == {"p0": "Alice"}
+    assert compiled["statement"] == "MERGE (p:Person {email: $email, name: $__v0})"
+    assert compiled["parameters"] == {"__v0": "Alice"}
 
 
 # --- Edges and hops ---------------------------------------------------------
@@ -96,9 +96,9 @@ def test_merge_key_properties() -> None:
 def test_match_node_and_edge_properties() -> None:
     compiled = _cypher(_match_spec(PERSON_AND_KNOWS_PATH))
     assert compiled["statement"] == (
-        "MATCH (a:Person {name: $p0})-[r:KNOWS {since: $p1}]->(b:Person) RETURN b.name AS n"
+        "MATCH (a:Person {name: $__v0})-[r:KNOWS {since: $__v1}]->(b:Person) RETURN b.name AS n"
     )
-    assert compiled["parameters"] == {"p0": "Alice", "p1": 2020}
+    assert compiled["parameters"] == {"__v0": "Alice", "__v1": 2020}
 
 
 @pytest.mark.parametrize(
@@ -106,15 +106,15 @@ def test_match_node_and_edge_properties() -> None:
     [
         (
             '["edge", "outgoing", ["KNOWS"], "r", null, null, {"since": ["lit", 2020]}]',
-            "MATCH (a:Person)-[r:KNOWS {since: $p0}]->(b:Person) RETURN b.name AS n",
+            "MATCH (a:Person)-[r:KNOWS {since: $__v0}]->(b:Person) RETURN b.name AS n",
         ),
         (
             '["edge", "incoming", ["KNOWS"], "r", null, null, {"since": ["lit", 2020]}]',
-            "MATCH (a:Person)<-[r:KNOWS {since: $p0}]-(b:Person) RETURN b.name AS n",
+            "MATCH (a:Person)<-[r:KNOWS {since: $__v0}]-(b:Person) RETURN b.name AS n",
         ),
         (
             '["edge", "undirected", ["KNOWS"], "r", null, null, {"since": ["lit", 2020]}]',
-            "MATCH (a:Person)-[r:KNOWS {since: $p0}]-(b:Person) RETURN b.name AS n",
+            "MATCH (a:Person)-[r:KNOWS {since: $__v0}]-(b:Person) RETURN b.name AS n",
         ),
     ],
 )
@@ -122,7 +122,7 @@ def test_edge_properties_without_hops(edge_json: str, expected: str) -> None:
     spec = _match_spec('[["node", "a", ["Person"]], ' + edge_json + ', ["node", "b", ["Person"]]]')
     compiled = _cypher(spec)
     assert compiled["statement"] == expected
-    assert compiled["parameters"] == {"p0": 2020}
+    assert compiled["parameters"] == {"__v0": 2020}
 
 
 def test_edge_properties_combine_with_hops() -> None:
@@ -133,9 +133,9 @@ def test_edge_properties_combine_with_hops() -> None:
     )
     compiled = _cypher(spec)
     assert compiled["statement"] == (
-        "MATCH (a:Person)-[r:KNOWS*1..3 {since: $p0}]->(b:Person) RETURN b.name AS n"
+        "MATCH (a:Person)-[r:KNOWS*1..3 {since: $__v0}]->(b:Person) RETURN b.name AS n"
     )
-    assert compiled["parameters"] == {"p0": 2020}
+    assert compiled["parameters"] == {"__v0": 2020}
 
 
 # --- Values and optionality -------------------------------------------------
@@ -150,10 +150,10 @@ def test_literal_and_parameter_property_values() -> None:
     )
     compiled = _cypher(spec)
     assert compiled["statement"] == (
-        "MATCH (p:Person {city: $p0, email: $email}) RETURN p.name AS n"
+        "MATCH (p:Person {city: $__v0, email: $email}) RETURN p.name AS n"
     )
     # A parameter reference is supplied by the caller, not compiled to a literal.
-    assert compiled["parameters"] == {"p0": "Berlin"}
+    assert compiled["parameters"] == {"__v0": "Berlin"}
 
 
 def test_omitted_null_and_empty_properties_are_identical() -> None:
@@ -234,19 +234,19 @@ EDGE_PROPS_HOPS_SPEC = _match_spec(
         (
             MATCH_NODE_PROPS_SPEC,
             "age",
-            "SELECT * FROM cypher('age_graph', $$ MATCH (b:Person {name: $p0}) "
+            "SELECT * FROM cypher('age_graph', $$ MATCH (b:Person {name: $__v0}) "
             'RETURN b.name AS n $$, %s) AS ("n" agtype)',
         ),
         (
             MATCH_NODE_PROPS_SPEC,
             "iso_gql",
-            "MATCH (b:Person {name: $p0}) RETURN b.name AS n",
+            "MATCH (b:Person {name: $__v0}) RETURN b.name AS n",
         ),
         (
             MATCH_NODE_PROPS_SPEC,
             "sql_pgq",
             "SELECT * FROM GRAPH_TABLE (graph_table MATCH "
-            '(b IS "Person" WHERE b.name = $p0) COLUMNS (b.name AS "n"))',
+            '(b IS "Person" WHERE b.name = $__v0) COLUMNS (b.name AS "n"))',
         ),
         (
             MATCH_PARAM_PROP_SPEC,
@@ -258,20 +258,20 @@ EDGE_PROPS_HOPS_SPEC = _match_spec(
             MATCH_NODE_EDGE_PROPS_SPEC,
             "sql_pgq",
             "SELECT * FROM GRAPH_TABLE (graph_table MATCH "
-            '(a IS "Person" WHERE a.name = $p0) '
-            '-[r IS "KNOWS" WHERE r.since = $p1]-> '
+            '(a IS "Person" WHERE a.name = $__v0) '
+            '-[r IS "KNOWS" WHERE r.since = $__v1]-> '
             '(b IS "Person") COLUMNS (b.name AS "n"))',
         ),
         (
             EDGE_PROPS_HOPS_SPEC,
             "iso_gql",
-            "MATCH (a:Person)-[r:KNOWS {since: $p0}]->{1,3}(b:Person) RETURN b.name AS n",
+            "MATCH (a:Person)-[r:KNOWS {since: $__v0}]->{1,3}(b:Person) RETURN b.name AS n",
         ),
         (
             EDGE_PROPS_HOPS_SPEC,
             "sql_pgq",
             'SELECT * FROM GRAPH_TABLE (graph_table MATCH (a IS "Person") '
-            '-[r IS "KNOWS" WHERE r.since = $p0]->{1,3} (b IS "Person") '
+            '-[r IS "KNOWS" WHERE r.since = $__v0]->{1,3} (b IS "Person") '
             'COLUMNS (b.name AS "n"))',
         ),
         (
@@ -281,7 +281,7 @@ EDGE_PROPS_HOPS_SPEC = _match_spec(
                 "]]]]}"
             ),
             "age",
-            "SELECT * FROM cypher('age_graph', $$ CREATE (a:Person {name: $p0}) $$, "
+            "SELECT * FROM cypher('age_graph', $$ CREATE (a:Person {name: $__v0}) $$, "
             '%s) AS ("result" agtype)',
         ),
         (
@@ -291,7 +291,7 @@ EDGE_PROPS_HOPS_SPEC = _match_spec(
                 "]]]]}"
             ),
             "iso_gql",
-            "INSERT (a:Person {name: $p0})",
+            "INSERT (a:Person {name: $__v0})",
         ),
         (
             json.loads(
@@ -374,13 +374,13 @@ def _filtered_subquery() -> dict[str, Any]:
     [
         (
             ["exists", _filtered_subquery()],
-            "MATCH (p:Person) RETURN EXISTS { MATCH (p:Person)-[:KNOWS {since: $p0}]"
-            "->(f:Person {city: $p1}) } AS n",
+            "MATCH (p:Person) RETURN EXISTS { MATCH (p:Person)-[:KNOWS {since: $__v0}]"
+            "->(f:Person {city: $__v1}) } AS n",
         ),
         (
             ["count", _filtered_subquery()],
-            "MATCH (p:Person) RETURN COUNT { MATCH (p:Person)-[:KNOWS {since: $p0}]"
-            "->(f:Person {city: $p1}) } AS n",
+            "MATCH (p:Person) RETURN COUNT { MATCH (p:Person)-[:KNOWS {since: $__v0}]"
+            "->(f:Person {city: $__v1}) } AS n",
         ),
     ],
 )
@@ -393,7 +393,7 @@ def test_subqueries_carry_path_properties(expression: list[Any], expected: str) 
     spec["projections"][0][1] = expression
     compiled = _cypher(spec)
     assert compiled["statement"] == expected
-    assert compiled["parameters"] == {"p0": 2020, "p1": "Berlin"}
+    assert compiled["parameters"] == {"__v0": 2020, "__v1": "Berlin"}
 
 
 def test_pattern_comprehension_carries_path_properties() -> None:
@@ -409,10 +409,10 @@ def test_pattern_comprehension_carries_path_properties() -> None:
     )
     compiled = _cypher(spec)
     assert compiled["statement"] == (
-        "MATCH (p:Person) RETURN [(p:Person {active: $p0})"
-        "-[r:KNOWS {since: $p1}]->(f:Person {city: $p2}) | f.name] AS friends"
+        "MATCH (p:Person) RETURN [(p:Person {active: $__v0})"
+        "-[r:KNOWS {since: $__v1}]->(f:Person {city: $__v2}) | f.name] AS friends"
     )
-    assert compiled["parameters"] == {"p0": True, "p1": 2020, "p2": "Berlin"}
+    assert compiled["parameters"] == {"__v0": True, "__v1": 2020, "__v2": "Berlin"}
 
 
 # --- Parity with the fluent API ---------------------------------------------

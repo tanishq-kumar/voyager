@@ -337,7 +337,7 @@ impl IsoGqlEmitter {
                     self.buffer.push_str(param_name);
                     return Ok(());
                 }
-                let param_name = format!("p{}", self.param_counter);
+                let param_name = crate::emitters::generated_param_name(self.param_counter);
                 self.param_counter += 1;
                 self.buffer.push('$');
                 self.buffer.push_str(&param_name);

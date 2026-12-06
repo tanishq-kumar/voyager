@@ -159,11 +159,11 @@ def test_create_skips_none_defaults_in_statement_and_parameters() -> None:
 def test_merge_key_and_match_never_include_a_none_default() -> None:
     compiled = Query.merge(Zz333NoneDefault(id="n1")).compile("cypher")
 
-    assert "MERGE (_zz333nonedefault_0:Zz333NoneDefault {id: $p0})" in compiled.statement
+    assert "MERGE (_zz333nonedefault_0:Zz333NoneDefault {id: $__v0})" in compiled.statement
     for name in NONE_FIELDS:
         assert name not in compiled.statement
         assert name not in compiled.parameters.values()
-    assert "_zz333nonedefault_0.kept = $p1" in compiled.statement
+    assert "_zz333nonedefault_0.kept = $__v1" in compiled.statement
     assert "ON MATCH SET" not in compiled.statement
 
 
@@ -177,9 +177,9 @@ def test_merge_without_a_key_does_not_key_on_a_none_default() -> None:
 def test_merge_writes_an_explicitly_supplied_value_on_create_and_match() -> None:
     compiled = Query.merge(Zz333NoneDefault(id="n1", bare_none="set")).compile("cypher")
 
-    assert "_zz333nonedefault_0.bare_none = $p1" in compiled.statement
-    assert compiled.statement.count("_zz333nonedefault_0.bare_none = $p1") == 2
-    assert compiled.parameters["p1"] == "set"
+    assert "_zz333nonedefault_0.bare_none = $__v1" in compiled.statement
+    assert compiled.statement.count("_zz333nonedefault_0.bare_none = $__v1") == 2
+    assert compiled.parameters["__v1"] == "set"
 
 
 def test_relationship_merge_skips_none_defaults() -> None:
@@ -195,7 +195,7 @@ def test_relationship_merge_skips_none_defaults() -> None:
     )
 
     assert "MERGE (a)-[r:ZZ333_NONE_DEFAULT_REL]->(b)" in compiled.statement
-    assert "ON CREATE SET r.label = $p0" in compiled.statement
+    assert "ON CREATE SET r.label = $__v0" in compiled.statement
     assert "score" not in compiled.statement
     assert "explicit_none" not in compiled.statement
     assert "ON MATCH SET" not in compiled.statement

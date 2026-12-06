@@ -94,7 +94,7 @@ fn resolve_expression_name(arena: &QueryAstArena, handle: NodeHandle) -> Option<
 pub struct CompiledQuery {
     /// The formatted, dialect-specific query string.
     pub statement: String,
-    /// Parameter key-value map extracted during emission (e.g. `{"p0": Int64(21)}`).
+    /// Parameter key-value map extracted during emission (e.g. `{"__v0": Int64(21)}`).
     pub parameters: HashMap<String, LiteralValue>,
     /// Execution mode of the query (Normal, Explain, Profile, ExplainAndProfile).
     pub execution_mode: ExecutionMode,
@@ -107,8 +107,9 @@ pub struct CompiledQuery {
     ///
     /// `None` means the metadata is unknown, for example for a hand-built value or a
     /// document whose field is absent (`serde(default)`). An explicit serialized
-    /// `false` is trusted as known. Protected and read-only sessions treat `None`
-    /// like a raw statement: only wire-level enforcement applies.
+    /// `false` is trusted as known. Read-only sessions treat `None` like a raw
+    /// statement (wire-level enforcement applies); protected `exec` and
+    /// `explain --analyze` fail closed and treat `None` as destructive/mutating.
     #[cfg_attr(feature = "serde", serde(default))]
     pub contains_mutation: Option<bool>,
     /// Whether the compiled AST contains any destructive clause (`DELETE`, `DETACH DELETE`, `REMOVE`).
