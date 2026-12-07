@@ -90,12 +90,12 @@ def to_networkx(
             n_data = dict(n.get("data", {}))
             entity_id = n.get("id")
             property_id = n_data.get(node_id_attr)
-            if entity_id is not None and (
-                property_id is None or str(property_id) != str(entity_id)
-            ):
-                n_id = entity_id
-            elif property_id is not None:
-                n_id = property_id
+            if property_id is not None:
+                # Two entities can share an ``id`` property; the element id keeps them apart.
+                if entity_id is not None and str(property_id) != str(entity_id):
+                    n_id = entity_id
+                else:
+                    n_id = property_id
             else:
                 raw_id = n.get("id")
                 matched_orig = None
