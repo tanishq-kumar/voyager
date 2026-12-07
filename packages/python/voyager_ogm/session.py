@@ -4715,7 +4715,7 @@ class Session(_SessionBase):
             List of executed index queries.
         """
         self._check_read_only_write("index creation DDL")
-        from voyager_ogm.schema import SchemaManager
+        from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
@@ -4725,7 +4725,12 @@ class Session(_SessionBase):
         )
         applied: list[str] = []
         for stmt in statements:
-            self.execute(stmt)
+            try:
+                self.execute(stmt)
+            except Exception as exc:
+                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=False):
+                    continue
+                raise
             applied.append(stmt)
         return applied
 
@@ -4807,7 +4812,7 @@ class Session(_SessionBase):
             List of executed drop index queries.
         """
         self._check_destructive_operation("DROP INDEX")
-        from voyager_ogm.schema import SchemaManager
+        from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
@@ -4817,7 +4822,12 @@ class Session(_SessionBase):
         )
         dropped: list[str] = []
         for stmt in statements:
-            self.execute(stmt)
+            try:
+                self.execute(stmt)
+            except Exception as exc:
+                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=True):
+                    continue
+                raise
             dropped.append(stmt)
         return dropped
 
@@ -6583,7 +6593,7 @@ class AsyncSession(_SessionBase):
             List of executed index queries.
         """
         self._check_read_only_write("index creation DDL")
-        from voyager_ogm.schema import SchemaManager
+        from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
@@ -6593,7 +6603,12 @@ class AsyncSession(_SessionBase):
         )
         applied: list[str] = []
         for stmt in statements:
-            await self.execute(stmt)
+            try:
+                await self.execute(stmt)
+            except Exception as exc:
+                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=False):
+                    continue
+                raise
             applied.append(stmt)
         return applied
 
@@ -6675,7 +6690,7 @@ class AsyncSession(_SessionBase):
             List of executed drop index queries.
         """
         self._check_destructive_operation("DROP INDEX")
-        from voyager_ogm.schema import SchemaManager
+        from voyager_ogm.schema import SchemaManager, _is_idempotent_ddl_error
 
         target_graph = graph_name if graph_name is not None else self._graph_name
         if target_graph is not None:
@@ -6685,7 +6700,12 @@ class AsyncSession(_SessionBase):
         )
         dropped: list[str] = []
         for stmt in statements:
-            await self.execute(stmt)
+            try:
+                await self.execute(stmt)
+            except Exception as exc:
+                if _is_idempotent_ddl_error(exc, dialect=self._dialect, is_drop=True):
+                    continue
+                raise
             dropped.append(stmt)
         return dropped
 

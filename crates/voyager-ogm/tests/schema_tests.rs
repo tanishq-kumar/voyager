@@ -652,32 +652,18 @@ fn test_vector_index_schema_and_ddl_emission() {
             .any(|s| s.contains("DROP VECTOR INDEX FOR (n:Article) ON (n.embedding)"))
     );
 
-    // 3. Apache AGE DDL
-    let age_create = emit_node_index_ddl(&schema, "age").unwrap();
+    // 3. Apache AGE stores properties in agtype, so a vector index is unsupported.
+    let age_create = emit_node_index_ddl(&schema, "age").unwrap_err();
     assert!(
-        age_create.iter().any(|s| s.contains("CREATE INDEX IF NOT EXISTS art_vec_idx ON \"age_graph\".\"Article\" USING hnsw (embedding vector_cosine_ops);"))
+        age_create
+            .to_string()
+            .contains("vector indexes on 'Article'"),
+        "{age_create}"
     );
-    let age_drop = emit_node_drop_index_ddl(&schema, "age").unwrap();
+    let age_drop = emit_node_drop_index_ddl(&schema, "age").unwrap_err();
     assert!(
-        age_drop
-            .iter()
-            .any(|s| s.contains("DROP INDEX IF EXISTS \"age_graph\".art_vec_idx;"))
-    );
-
-    // Apache AGE with custom graph
-    let age_custom =
-        voyager_ogm::emit_node_index_ddl_with_graph(&schema, "age", Some("production_graph"))
-            .unwrap();
-    assert!(
-        age_custom.iter().any(|s| s.contains("CREATE INDEX IF NOT EXISTS art_vec_idx ON \"production_graph\".\"Article\" USING hnsw (embedding vector_cosine_ops);"))
-    );
-    let age_custom_drop =
-        voyager_ogm::emit_node_drop_index_ddl_with_graph(&schema, "age", Some("production_graph"))
-            .unwrap();
-    assert!(
-        age_custom_drop
-            .iter()
-            .any(|s| s.contains("DROP INDEX IF EXISTS \"production_graph\".art_vec_idx;"))
+        age_drop.to_string().contains("vector indexes on 'Article'"),
+        "{age_drop}"
     );
 
     // Apache AGE invalid graph name rejected
@@ -920,7 +906,7 @@ fn test_fulltext_index_ddl_and_naming() {
     let duck_ddl = emit_node_index_ddl(&node_schema, "duckdb").unwrap();
     assert_eq!(
         duck_ddl,
-        vec!["PRAGMA create_fts_index('article', 'id', 'title', 'content');"]
+        vec!["PRAGMA create_fts_index('article', 'id', 'title', 'content', overwrite=1);"]
     );
 
     // SQL Node DDL
@@ -1021,7 +1007,7 @@ fn test_fulltext_index_ddl_and_naming() {
     // DuckDB Rel DDL
     assert_eq!(
         emit_rel_index_ddl(&rel_schema, "duckdb").unwrap(),
-        vec!["PRAGMA create_fts_index('reviewed', 'id', 'notes');"]
+        vec!["PRAGMA create_fts_index('reviewed', 'id', 'notes', overwrite=1);"]
     );
 
     // SQL Rel DDL

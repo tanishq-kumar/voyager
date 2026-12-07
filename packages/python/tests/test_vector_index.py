@@ -6,7 +6,15 @@ import os
 
 import pytest
 from conftest import get_test_host, is_port_open
-from voyager_ogm import Field, Mapped, Node, Query, SchemaManager, Session, VectorProperty
+from voyager_ogm import (
+    Field,
+    Mapped,
+    Node,
+    Query,
+    SchemaManager,
+    Session,
+    VectorProperty,
+)
 from voyager_ogm.schema import SchemaRegistry
 from voyager_ogm.session import AsyncSession
 
@@ -143,33 +151,13 @@ class TestVectorModelReflectionAndDDL:
                 dimensions=384, similarity="euclidean", index_name="item_feature_idx"
             )
 
-        # Apache AGE DDL
-        age_stmts = SchemaManager.generate_index_ddl(ItemAge, dialect="age")
-        assert any(
-            'CREATE INDEX IF NOT EXISTS item_feature_idx ON "age_graph"."ItemAge" USING hnsw (feature vector_l2_ops);'
-            in s
-            for s in age_stmts
-        )
-
-        age_drop = SchemaManager.generate_drop_index_ddl(ItemAge, dialect="age")
-        assert any('DROP INDEX IF EXISTS "age_graph".item_feature_idx;' in s for s in age_drop)
-
-        # Apache AGE DDL with custom graph
-        custom_age_stmts = SchemaManager.generate_index_ddl(
-            ItemAge, dialect="age", graph_name="production_graph"
-        )
-        assert any(
-            'CREATE INDEX IF NOT EXISTS item_feature_idx ON "production_graph"."ItemAge" USING hnsw (feature vector_l2_ops);'
-            in s
-            for s in custom_age_stmts
-        )
-        custom_age_drop = SchemaManager.generate_drop_index_ddl(
-            ItemAge, dialect="age", graph_name="production_graph"
-        )
-        assert any(
-            'DROP INDEX IF EXISTS "production_graph".item_feature_idx;' in s
-            for s in custom_age_drop
-        )
+        # Apache AGE stores properties in agtype, so vector indexes are rejected.
+        with pytest.raises(NotImplementedError, match="vector indexes"):
+            SchemaManager.generate_index_ddl(ItemAge, dialect="age")
+        with pytest.raises(NotImplementedError, match="vector indexes"):
+            SchemaManager.generate_drop_index_ddl(ItemAge, dialect="age")
+        with pytest.raises(NotImplementedError, match="vector indexes"):
+            SchemaManager.generate_index_ddl(ItemAge, dialect="age", graph_name="production_graph")
 
         # PostgreSQL DDL
         sql_stmts = SchemaManager.generate_index_ddl(ItemAge, dialect="postgres")

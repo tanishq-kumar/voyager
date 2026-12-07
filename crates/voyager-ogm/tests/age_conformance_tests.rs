@@ -311,14 +311,6 @@ fn test_age_ddl_graph_schema_targeting() {
     let doc_schema = NodeSchema::new("Doc", vec!["Doc".to_string()])
         .with_field(FieldDescriptor::new("id", FieldType::Int64).primary_key())
         .with_field(FieldDescriptor::new("title", FieldType::String))
-        .with_field(
-            FieldDescriptor::new("embedding", FieldType::List(Box::new(FieldType::Float64)))
-                .with_vector_index(
-                    128,
-                    VectorSimilarity::Cosine,
-                    Some("doc_vec_idx".to_string()),
-                ),
-        )
         .with_fulltext_index(FullTextIndexConfig {
             name: "doc_ft_idx".to_string(),
             properties: vec!["title".to_string()],
@@ -327,40 +319,42 @@ fn test_age_ddl_graph_schema_targeting() {
 
     // 1. Default graph -> "age_graph"."Doc"
     let default_ddl = emit_node_index_ddl(&doc_schema, "age").unwrap();
-    assert_eq!(default_ddl.len(), 2);
-    assert!(default_ddl[0].contains("CREATE INDEX IF NOT EXISTS doc_vec_idx ON \"age_graph\".\"Doc\" USING hnsw (embedding vector_cosine_ops);"));
-    assert!(default_ddl[1].contains("CREATE INDEX IF NOT EXISTS doc_ft_idx ON \"age_graph\".\"Doc\" USING gin (to_tsvector('english', (properties->>'title'::text)));"));
+    assert_eq!(default_ddl.len(), 1);
+    assert!(default_ddl[0].contains("CREATE INDEX IF NOT EXISTS doc_ft_idx ON \"age_graph\".\"Doc\" USING gin (to_tsvector('english', (properties->>'title'::text)));"));
 
     // 2. Custom graph -> "production_graph"."Doc"
     let custom_ddl =
         emit_node_index_ddl_with_graph(&doc_schema, "age", Some("production_graph")).unwrap();
-    assert_eq!(custom_ddl.len(), 2);
-    assert!(custom_ddl[0].contains("CREATE INDEX IF NOT EXISTS doc_vec_idx ON \"production_graph\".\"Doc\" USING hnsw (embedding vector_cosine_ops);"));
-    assert!(custom_ddl[1].contains("CREATE INDEX IF NOT EXISTS doc_ft_idx ON \"production_graph\".\"Doc\" USING gin (to_tsvector('english', (properties->>'title'::text)));"));
+    assert_eq!(custom_ddl.len(), 1);
+    assert!(custom_ddl[0].contains("CREATE INDEX IF NOT EXISTS doc_ft_idx ON \"production_graph\".\"Doc\" USING gin (to_tsvector('english', (properties->>'title'::text)));"));
 
     // 3. Drop index statements
     let default_drop = emit_node_drop_index_ddl_with_graph(&doc_schema, "age", None).unwrap();
-    assert_eq!(default_drop.len(), 2);
     assert_eq!(
-        default_drop[0],
-        "DROP INDEX IF EXISTS \"age_graph\".doc_vec_idx;"
-    );
-    assert_eq!(
-        default_drop[1],
-        "DROP INDEX IF EXISTS \"age_graph\".doc_ft_idx;"
+        default_drop,
+        vec!["DROP INDEX IF EXISTS \"age_graph\".doc_ft_idx;"]
     );
 
     let custom_drop =
         emit_node_drop_index_ddl_with_graph(&doc_schema, "age", Some("production_graph")).unwrap();
-    assert_eq!(custom_drop.len(), 2);
     assert_eq!(
-        custom_drop[0],
-        "DROP INDEX IF EXISTS \"production_graph\".doc_vec_idx;"
+        custom_drop,
+        vec!["DROP INDEX IF EXISTS \"production_graph\".doc_ft_idx;"]
     );
-    assert_eq!(
-        custom_drop[1],
-        "DROP INDEX IF EXISTS \"production_graph\".doc_ft_idx;"
-    );
+
+    // Apache AGE has no vector column; vector indexes are rejected.
+    let vector_schema = NodeSchema::new("Doc", vec!["Doc".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::Int64).primary_key())
+        .with_field(
+            FieldDescriptor::new("embedding", FieldType::List(Box::new(FieldType::Float64)))
+                .with_vector_index(
+                    128,
+                    VectorSimilarity::Cosine,
+                    Some("doc_vec_idx".to_string()),
+                ),
+        );
+    assert!(emit_node_index_ddl(&vector_schema, "age").is_err());
+    assert!(emit_node_drop_index_ddl_with_graph(&vector_schema, "age", None).is_err());
 
     // 4. Invalid graph name rejected
     assert!(emit_node_index_ddl_with_graph(&doc_schema, "age", Some("bad;drop")).is_err());

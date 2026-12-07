@@ -195,9 +195,11 @@ pub fn cypher_rel_index_name(rel_type: &str, prop: &str) -> String {
 pub fn emit_cypher_node_ddl(node: &NodeSchema, include_type_constraints: bool) -> Vec<String> {
     let mut statements = Vec::new();
     let primary_label = node.primary_label();
+    let label = escape_cypher_ident(primary_label);
 
     for field in node.fields.values() {
         let db_name = &field.name;
+        let prop = escape_cypher_ident(db_name);
 
         // Unique / Primary Key constraint. Emitted before the NOT NULL/existence
         // constraint so Neo4j Community still gets uniqueness when the
@@ -205,7 +207,8 @@ pub fn emit_cypher_node_ddl(node: &NodeSchema, include_type_constraints: bool) -
         if field.unique || field.primary_key {
             let c_name = cypher_constraint_name(primary_label, db_name, "unique");
             statements.push(format!(
-                "CREATE CONSTRAINT {c_name} IF NOT EXISTS FOR (n:{primary_label}) REQUIRE n.{db_name} IS UNIQUE"
+                "CREATE CONSTRAINT {} IF NOT EXISTS FOR (n:{label}) REQUIRE n.{prop} IS UNIQUE",
+                escape_cypher_ident(&c_name)
             ));
         }
 
@@ -215,7 +218,8 @@ pub fn emit_cypher_node_ddl(node: &NodeSchema, include_type_constraints: bool) -
         if field.emits_existence_constraint() {
             let c_name = cypher_constraint_name(primary_label, db_name, "not_null");
             statements.push(format!(
-                "CREATE CONSTRAINT {c_name} IF NOT EXISTS FOR (n:{primary_label}) REQUIRE n.{db_name} IS NOT NULL"
+                "CREATE CONSTRAINT {} IF NOT EXISTS FOR (n:{label}) REQUIRE n.{prop} IS NOT NULL",
+                escape_cypher_ident(&c_name)
             ));
         }
 
@@ -232,15 +236,16 @@ pub fn emit_cypher_node_ddl(node: &NodeSchema, include_type_constraints: bool) -
                         cypher_index_name(primary_label, db_name)
                     }
                 });
+            let index_name = escape_cypher_ident(&i_name);
             match field.index_type {
                 Some(IndexType::Text) => {
                     statements.push(format!(
-                        "CREATE TEXT INDEX {i_name} IF NOT EXISTS FOR (n:{primary_label}) ON (n.{db_name})"
+                        "CREATE TEXT INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON (n.{prop})"
                     ));
                 }
                 Some(IndexType::Point) => {
                     statements.push(format!(
-                        "CREATE POINT INDEX {i_name} IF NOT EXISTS FOR (n:{primary_label}) ON (n.{db_name})"
+                        "CREATE POINT INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON (n.{prop})"
                     ));
                 }
                 Some(IndexType::Vector) => {
@@ -253,12 +258,12 @@ pub fn emit_cypher_node_ddl(node: &NodeSchema, include_type_constraints: bool) -
                         )
                     };
                     statements.push(format!(
-                        "CREATE VECTOR INDEX {i_name} IF NOT EXISTS FOR (n:{primary_label}) ON (n.{db_name}) OPTIONS {{indexConfig: {{`vector.dimensions`: {dims}, `vector.similarity_function`: '{sim}'}}}}"
+                        "CREATE VECTOR INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON (n.{prop}) OPTIONS {{indexConfig: {{`vector.dimensions`: {dims}, `vector.similarity_function`: '{sim}'}}}}"
                     ));
                 }
                 _ => {
                     statements.push(format!(
-                        "CREATE INDEX {i_name} IF NOT EXISTS FOR (n:{primary_label}) ON (n.{db_name})"
+                        "CREATE INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON (n.{prop})"
                     ));
                 }
             }
@@ -269,7 +274,8 @@ pub fn emit_cypher_node_ddl(node: &NodeSchema, include_type_constraints: bool) -
             let neo4j_type = field_type_to_neo4j(&field.field_type);
             let t_name = cypher_constraint_name(primary_label, db_name, "type");
             statements.push(format!(
-                "CREATE CONSTRAINT {t_name} IF NOT EXISTS FOR (n:{primary_label}) REQUIRE n.{db_name} :: {neo4j_type}"
+                "CREATE CONSTRAINT {} IF NOT EXISTS FOR (n:{label}) REQUIRE n.{prop} :: {neo4j_type}",
+                escape_cypher_ident(&t_name)
             ));
         }
     }
@@ -283,16 +289,17 @@ pub fn emit_cypher_node_ddl(node: &NodeSchema, include_type_constraints: bool) -
         let props_str = ft
             .properties
             .iter()
-            .map(|p| format!("n.{p}"))
+            .map(|p| format!("n.{}", escape_cypher_ident(p)))
             .collect::<Vec<_>>()
             .join(", ");
+        let index_name = escape_cypher_ident(&i_name);
         if let Some(ref analyzer) = ft.analyzer {
             statements.push(format!(
-                "CREATE FULLTEXT INDEX {i_name} IF NOT EXISTS FOR (n:{primary_label}) ON EACH [{props_str}] OPTIONS {{indexConfig: {{`fulltext.analyzer`: '{analyzer}'}}}}"
+                "CREATE FULLTEXT INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON EACH [{props_str}] OPTIONS {{indexConfig: {{`fulltext.analyzer`: '{analyzer}'}}}}"
             ));
         } else {
             statements.push(format!(
-                "CREATE FULLTEXT INDEX {i_name} IF NOT EXISTS FOR (n:{primary_label}) ON EACH [{props_str}]"
+                "CREATE FULLTEXT INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON EACH [{props_str}]"
             ));
         }
     }
@@ -307,9 +314,11 @@ pub fn emit_cypher_rel_ddl(
 ) -> Vec<String> {
     let mut statements = Vec::new();
     let type_name = &rel.type_name;
+    let label = escape_cypher_ident(type_name);
 
     for field in rel.fields.values() {
         let db_name = &field.name;
+        let prop = escape_cypher_ident(db_name);
 
         // Unique / Primary Key constraint. Emitted before the NOT NULL/existence
         // constraint so Neo4j Community still gets uniqueness when the
@@ -317,7 +326,8 @@ pub fn emit_cypher_rel_ddl(
         if field.unique || field.primary_key {
             let c_name = cypher_rel_constraint_name(type_name, db_name, "unique");
             statements.push(format!(
-                "CREATE CONSTRAINT {c_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() REQUIRE r.{db_name} IS UNIQUE"
+                "CREATE CONSTRAINT {} IF NOT EXISTS FOR ()-[r:{label}]-() REQUIRE r.{prop} IS UNIQUE",
+                escape_cypher_ident(&c_name)
             ));
         }
 
@@ -327,23 +337,50 @@ pub fn emit_cypher_rel_ddl(
         if field.emits_existence_constraint() {
             let c_name = cypher_rel_constraint_name(type_name, db_name, "not_null");
             statements.push(format!(
-                "CREATE CONSTRAINT {c_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() REQUIRE r.{db_name} IS NOT NULL"
+                "CREATE CONSTRAINT {} IF NOT EXISTS FOR ()-[r:{label}]-() REQUIRE r.{prop} IS NOT NULL",
+                escape_cypher_ident(&c_name)
             ));
         }
 
         // Secondary index (only if not already protected by unique constraint)
         if field.indexed && !field.primary_key && !field.unique {
-            let i_name = cypher_rel_index_name(type_name, db_name);
-            statements.push(format!(
-                "CREATE INDEX {i_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() ON (r.{db_name})"
-            ));
+            let i_name = field
+                .vector_config
+                .as_ref()
+                .and_then(|vc| vc.index_name.clone())
+                .unwrap_or_else(|| {
+                    if field.index_type == Some(IndexType::Vector) {
+                        canonical_vector_index_name(type_name, db_name, DdlDialect::Cypher)
+                    } else {
+                        cypher_rel_index_name(type_name, db_name)
+                    }
+                });
+            let index_name = escape_cypher_ident(&i_name);
+            if field.index_type == Some(IndexType::Vector) {
+                let (dims, sim) = if let Some(ref vc) = field.vector_config {
+                    (vc.dimensions, vc.similarity.metric_for(DdlDialect::Cypher))
+                } else {
+                    (
+                        DEFAULT_VECTOR_DIMENSIONS,
+                        VectorSimilarity::Cosine.metric_for(DdlDialect::Cypher),
+                    )
+                };
+                statements.push(format!(
+                    "CREATE VECTOR INDEX {index_name} IF NOT EXISTS FOR ()-[r:{label}]-() ON (r.{prop}) OPTIONS {{indexConfig: {{`vector.dimensions`: {dims}, `vector.similarity_function`: '{sim}'}}}}"
+                ));
+            } else {
+                statements.push(format!(
+                    "CREATE INDEX {index_name} IF NOT EXISTS FOR ()-[r:{label}]-() ON (r.{prop})"
+                ));
+            }
         }
 
         if include_type_constraints {
             let neo4j_type = field_type_to_neo4j(&field.field_type);
             let t_name = cypher_rel_constraint_name(type_name, db_name, "type");
             statements.push(format!(
-                "CREATE CONSTRAINT {t_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() REQUIRE r.{db_name} :: {neo4j_type}"
+                "CREATE CONSTRAINT {} IF NOT EXISTS FOR ()-[r:{label}]-() REQUIRE r.{prop} :: {neo4j_type}",
+                escape_cypher_ident(&t_name)
             ));
         }
     }
@@ -357,16 +394,17 @@ pub fn emit_cypher_rel_ddl(
         let props_str = ft
             .properties
             .iter()
-            .map(|p| format!("r.{p}"))
+            .map(|p| format!("r.{}", escape_cypher_ident(p)))
             .collect::<Vec<_>>()
             .join(", ");
+        let index_name = escape_cypher_ident(&i_name);
         if let Some(ref analyzer) = ft.analyzer {
             statements.push(format!(
-                "CREATE FULLTEXT INDEX {i_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() ON EACH [{props_str}] OPTIONS {{indexConfig: {{`fulltext.analyzer`: '{analyzer}'}}}}"
+                "CREATE FULLTEXT INDEX {index_name} IF NOT EXISTS FOR ()-[r:{label}]-() ON EACH [{props_str}] OPTIONS {{indexConfig: {{`fulltext.analyzer`: '{analyzer}'}}}}"
             ));
         } else {
             statements.push(format!(
-                "CREATE FULLTEXT INDEX {i_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() ON EACH [{props_str}]"
+                "CREATE FULLTEXT INDEX {index_name} IF NOT EXISTS FOR ()-[r:{label}]-() ON EACH [{props_str}]"
             ));
         }
     }
@@ -385,11 +423,17 @@ pub fn emit_cypher_drop_node_ddl(node: &NodeSchema, include_type_constraints: bo
         // IF EXISTS, so dropping a constraint that was never created is safe.
         if field.unique || field.primary_key {
             let c_name = cypher_constraint_name(primary_label, db_name, "unique");
-            statements.push(format!("DROP CONSTRAINT {c_name} IF EXISTS"));
+            statements.push(format!(
+                "DROP CONSTRAINT {} IF EXISTS",
+                escape_cypher_ident(&c_name)
+            ));
         }
         if field.emits_existence_constraint() {
             let c_name = cypher_constraint_name(primary_label, db_name, "not_null");
-            statements.push(format!("DROP CONSTRAINT {c_name} IF EXISTS"));
+            statements.push(format!(
+                "DROP CONSTRAINT {} IF EXISTS",
+                escape_cypher_ident(&c_name)
+            ));
         }
         if field.indexed {
             let i_name = field
@@ -403,11 +447,17 @@ pub fn emit_cypher_drop_node_ddl(node: &NodeSchema, include_type_constraints: bo
                         cypher_index_name(primary_label, db_name)
                     }
                 });
-            statements.push(format!("DROP INDEX {i_name} IF EXISTS"));
+            statements.push(format!(
+                "DROP INDEX {} IF EXISTS",
+                escape_cypher_ident(&i_name)
+            ));
         }
         if include_type_constraints {
             let t_name = cypher_constraint_name(primary_label, db_name, "type");
-            statements.push(format!("DROP CONSTRAINT {t_name} IF EXISTS"));
+            statements.push(format!(
+                "DROP CONSTRAINT {} IF EXISTS",
+                escape_cypher_ident(&t_name)
+            ));
         }
     }
 
@@ -417,7 +467,10 @@ pub fn emit_cypher_drop_node_ddl(node: &NodeSchema, include_type_constraints: bo
         } else {
             ft.name.clone()
         };
-        statements.push(format!("DROP INDEX {i_name} IF EXISTS"));
+        statements.push(format!(
+            "DROP INDEX {} IF EXISTS",
+            escape_cypher_ident(&i_name)
+        ));
     }
 
     statements
@@ -437,19 +490,41 @@ pub fn emit_cypher_drop_rel_ddl(
         // IF EXISTS, so dropping a constraint that was never created is safe.
         if field.unique || field.primary_key {
             let c_name = cypher_rel_constraint_name(type_name, db_name, "unique");
-            statements.push(format!("DROP CONSTRAINT {c_name} IF EXISTS"));
+            statements.push(format!(
+                "DROP CONSTRAINT {} IF EXISTS",
+                escape_cypher_ident(&c_name)
+            ));
         }
         if field.emits_existence_constraint() {
             let c_name = cypher_rel_constraint_name(type_name, db_name, "not_null");
-            statements.push(format!("DROP CONSTRAINT {c_name} IF EXISTS"));
+            statements.push(format!(
+                "DROP CONSTRAINT {} IF EXISTS",
+                escape_cypher_ident(&c_name)
+            ));
         }
         if field.indexed && !field.primary_key && !field.unique {
-            let i_name = cypher_rel_index_name(type_name, db_name);
-            statements.push(format!("DROP INDEX {i_name} IF EXISTS"));
+            let i_name = field
+                .vector_config
+                .as_ref()
+                .and_then(|vc| vc.index_name.clone())
+                .unwrap_or_else(|| {
+                    if field.index_type == Some(IndexType::Vector) {
+                        canonical_vector_index_name(type_name, db_name, DdlDialect::Cypher)
+                    } else {
+                        cypher_rel_index_name(type_name, db_name)
+                    }
+                });
+            statements.push(format!(
+                "DROP INDEX {} IF EXISTS",
+                escape_cypher_ident(&i_name)
+            ));
         }
         if include_type_constraints {
             let t_name = cypher_rel_constraint_name(type_name, db_name, "type");
-            statements.push(format!("DROP CONSTRAINT {t_name} IF EXISTS"));
+            statements.push(format!(
+                "DROP CONSTRAINT {} IF EXISTS",
+                escape_cypher_ident(&t_name)
+            ));
         }
     }
 
@@ -459,7 +534,10 @@ pub fn emit_cypher_drop_rel_ddl(
         } else {
             ft.name.clone()
         };
-        statements.push(format!("DROP INDEX {i_name} IF EXISTS"));
+        statements.push(format!(
+            "DROP INDEX {} IF EXISTS",
+            escape_cypher_ident(&i_name)
+        ));
     }
 
     statements
@@ -753,6 +831,62 @@ pub(crate) fn escape_sql_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+fn escape_sql_string_literal(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+fn escape_sql_ident_if_needed(ident: &str) -> String {
+    let plain = !ident.is_empty()
+        && !ident.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        && ident
+            .chars()
+            .all(|ch| ch == '_' || ch.is_ascii_alphanumeric());
+    if plain {
+        ident.to_string()
+    } else {
+        escape_sql_ident(ident)
+    }
+}
+
+/// Quotes an openCypher identifier only when it is not a plain name.
+///
+/// Neo4j, Memgraph and FalkorDB accept backtick-quoted labels, property names and
+/// index/constraint names, so names with spaces or punctuation stay executable.
+pub(crate) fn escape_cypher_ident(ident: &str) -> String {
+    let plain = !ident.is_empty()
+        && !ident.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        && ident.chars().all(|ch| ch == '_' || ch.is_alphanumeric());
+    if plain {
+        ident.to_string()
+    } else {
+        format!("`{}`", ident.replace('`', "``"))
+    }
+}
+
+/// Emits a guarded PostgreSQL `ADD CONSTRAINT ... UNIQUE` statement.
+///
+/// PostgreSQL has no `ADD CONSTRAINT IF NOT EXISTS`, so a second schema
+/// application would otherwise fail before later indexes run. The `DO` block
+/// checks `pg_constraint` first and leaves an existing constraint untouched.
+pub(crate) fn pgq_add_unique_constraint_ddl(
+    table: &str,
+    constraint: &str,
+    columns: &[&str],
+) -> String {
+    let q_table = escape_sql_ident(table);
+    let q_constraint = escape_sql_ident_if_needed(constraint);
+    let cols = columns
+        .iter()
+        .map(|column| escape_sql_ident(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let table_literal = escape_sql_string_literal(&q_table);
+    let constraint_literal = escape_sql_string_literal(constraint);
+    format!(
+        "DO $voyager$\nBEGIN\n  IF NOT EXISTS (\n    SELECT 1 FROM pg_constraint\n    WHERE conname = '{constraint_literal}'\n      AND conrelid = '{table_literal}'::regclass\n  ) THEN\n    ALTER TABLE {q_table} ADD CONSTRAINT {q_constraint} UNIQUE ({cols});\n  END IF;\nEND\n$voyager$;"
+    )
+}
+
 /// Parses and validates a dialect string for SQL table DDL generation.
 ///
 /// Dialect aliases are shared with [`DdlDialect::parse_str`], so table DDL
@@ -914,6 +1048,40 @@ pub fn field_type_to_sql(ft: &FieldType, dialect: DdlDialect, field_name: &str) 
     }
 }
 
+/// Maps a descriptor to a SQL column type, including vector storage types.
+///
+/// DuckDB vss HNSW indexes require `FLOAT[N]`, and pgvector requires `vector(N)`.
+/// A vector property without a known dimension is rejected with a clear error
+/// instead of emitting a column that cannot back its index.
+pub fn field_type_to_sql_field(
+    field: &FieldDescriptor,
+    dialect: DdlDialect,
+    field_name: &str,
+) -> Result<String> {
+    let Some(config) = field.vector_config.as_ref() else {
+        return field_type_to_sql(&field.field_type, dialect, field_name);
+    };
+    if config.dimensions == 0 {
+        return Err(Error::UnsupportedFeature {
+            dialect: match dialect {
+                DdlDialect::DuckDb => "duckdb".to_string(),
+                _ => "postgres".to_string(),
+            },
+            feature: format!(
+                "vector column '{field_name}' without a known dimension; declare it with a positive number of dimensions"
+            ),
+        });
+    }
+    match dialect {
+        DdlDialect::DuckDb => Ok(format!("FLOAT[{}]", config.dimensions)),
+        DdlDialect::Sql => Ok(format!("vector({})", config.dimensions)),
+        _ => Err(Error::UnsupportedFeature {
+            dialect: format!("{dialect:?}"),
+            feature: format!("vector column '{field_name}' on a non-relational dialect"),
+        }),
+    }
+}
+
 /// Returns the SQL:2023 PGQ vertex table name for a node label.
 ///
 /// The table name is the primary label folded to ASCII lower case. That is the
@@ -993,9 +1161,10 @@ pub fn emit_node_table_ddl(node: &NodeSchema, dialect: &str) -> Result<String> {
     let q_table = escape_sql_ident(&table);
 
     let mut columns = Vec::new();
+
     for field in node.fields.values() {
         let q_col = escape_sql_ident(&field.name);
-        let sql_type = field_type_to_sql(&field.field_type, ddl_dialect, &field.name)?;
+        let sql_type = field_type_to_sql_field(field, ddl_dialect, &field.name)?;
         let nullability = if field.primary_key || !field.nullable {
             " NOT NULL"
         } else {
@@ -1023,6 +1192,16 @@ pub fn emit_rel_table_ddl(
     let ddl_dialect = parse_table_ddl_dialect(dialect)?;
     let table = pgq_edge_table_name(&rel.type_name);
     let q_table = escape_sql_ident(&table);
+
+    if rel.source_labels.len() > 1 || rel.target_labels.len() > 1 {
+        return Err(Error::UnsupportedFeature {
+            dialect: "SQL/PGQ".to_string(),
+            feature: format!(
+                "relationship '{}' with multiple source or target labels; SQL/PGQ edge tables need one explicit endpoint pair per edge table",
+                rel.name
+            ),
+        });
+    }
 
     let src_label = rel
         .source_labels
@@ -1121,7 +1300,7 @@ pub fn emit_rel_table_ddl(
 
     for field in rel.fields.values() {
         let q_col = escape_sql_ident(&field.name);
-        let sql_type = field_type_to_sql(&field.field_type, ddl_dialect, &field.name)?;
+        let sql_type = field_type_to_sql_field(field, ddl_dialect, &field.name)?;
         let nullability = if field.primary_key || !field.nullable {
             " NOT NULL"
         } else {
@@ -1220,6 +1399,15 @@ pub fn emit_pgq_property_graph_ddl_with_dialect(
     let ddl_dialect = parse_table_ddl_dialect(dialect)?;
     let is_duckdb = matches!(ddl_dialect, DdlDialect::DuckDb);
 
+    for node in nodes {
+        if node.primary_key.is_none() {
+            return Err(Error::SchemaError(format!(
+                "SQL/PGQ requires a primary key on node '{}'; declare a field with primary_key=True",
+                node.primary_label()
+            )));
+        }
+    }
+
     let v_clauses: Vec<String> = nodes
         .iter()
         .map(|node| pgq_vertex_table_clause(node, is_duckdb))
@@ -1258,11 +1446,22 @@ pub(crate) fn pgq_vertex_table_clause(node: &NodeSchema, is_duckdb: bool) -> Str
     let primary_label = node.primary_label();
     let table_name = pgq_vertex_table_name(primary_label);
     let q_table = escape_sql_ident(&table_name);
-    let q_label = escape_sql_ident(primary_label);
+    let labels_clause = {
+        let labels: Vec<&str> = if node.labels.is_empty() {
+            vec![primary_label]
+        } else {
+            node.labels.iter().map(String::as_str).collect()
+        };
+        labels
+            .iter()
+            .map(|label| format!("LABEL {}", escape_sql_ident(label)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
 
     if is_duckdb {
         // DuckPGQ automatically exposes all columns and rejects KEY and PROPERTIES clauses.
-        return format!("    {q_table} LABEL {q_label}");
+        return format!("    {q_table} {labels_clause}");
     }
 
     let props_clause = if node.fields.is_empty() {
@@ -1274,11 +1473,11 @@ pub(crate) fn pgq_vertex_table_clause(node: &NodeSchema, is_duckdb: bool) -> Str
 
     if let Some(ref pk) = node.primary_key {
         format!(
-            "    {q_table} KEY ({}) LABEL {q_label}{props_clause}",
+            "    {q_table} KEY ({}) {labels_clause}{props_clause}",
             escape_sql_ident(pk)
         )
     } else {
-        format!("    {q_table} LABEL {q_label}{props_clause}")
+        format!("    {q_table} {labels_clause}{props_clause}")
     }
 }
 
@@ -1290,6 +1489,16 @@ pub(crate) fn pgq_edge_table_clause(
     let table_name = pgq_edge_table_name(&rel.type_name);
     let q_table = escape_sql_ident(&table_name);
     let q_label = escape_sql_ident(&rel.type_name);
+
+    if rel.source_labels.len() > 1 || rel.target_labels.len() > 1 {
+        return Err(Error::UnsupportedFeature {
+            dialect: "SQL/PGQ".to_string(),
+            feature: format!(
+                "relationship '{}' with multiple source or target labels; SQL/PGQ edge tables need one explicit endpoint pair per edge table",
+                rel.name
+            ),
+        });
+    }
 
     let src_label = rel
         .source_labels
@@ -1736,7 +1945,7 @@ pub fn emit_node_index_ddl_with_graph(
                     .collect::<Vec<_>>()
                     .join(", ");
                 statements.push(format!(
-                    "PRAGMA create_fts_index('{table}', '{pk}', {props_str});"
+                    "PRAGMA create_fts_index('{table}', '{pk}', {props_str}, overwrite=1);"
                 ));
             }
         }
@@ -1788,29 +1997,28 @@ pub fn emit_node_index_ddl_with_graph(
                 .values()
                 .any(|f| f.index_type == Some(IndexType::Vector));
             let has_fulltext = !node.fulltext_indexes.is_empty();
-            if !has_vector && !has_fulltext {
-                return Err(Error::UnsupportedDialect {
+            let has_plain_index = node
+                .fields
+                .values()
+                .any(|f| is_pure_index_field(f) && f.index_type != Some(IndexType::Vector));
+            if has_vector {
+                return Err(Error::UnsupportedFeature {
                     dialect: "Apache AGE".to_string(),
                     feature: format!(
-                        "Cypher 'CREATE INDEX' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. CREATE INDEX ON \"{target_graph}\".\"{primary_label}\" USING gin (properties))."
+                        "vector indexes on '{primary_label}'. Apache AGE stores properties in agtype, so there is no vector column to index"
                     ),
                 });
             }
-            for field in node.fields.values() {
-                if is_pure_index_field(field) && field.index_type == Some(IndexType::Vector) {
-                    let (opclass, custom_name) = if let Some(ref vc) = field.vector_config {
-                        (vc.similarity.metric_for(ddl_dialect), vc.index_name.clone())
-                    } else {
-                        (VectorSimilarity::Cosine.metric_for(ddl_dialect), None)
-                    };
-                    let idx_name = custom_name.unwrap_or_else(|| {
-                        canonical_vector_index_name(primary_label, &field.name, ddl_dialect)
+            if !has_fulltext {
+                if has_plain_index {
+                    return Err(Error::UnsupportedDialect {
+                        dialect: "Apache AGE".to_string(),
+                        feature: format!(
+                            "Cypher 'CREATE INDEX' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. CREATE INDEX ON \"{target_graph}\".\"{primary_label}\" USING gin (properties))."
+                        ),
                     });
-                    statements.push(format!(
-                        "CREATE INDEX IF NOT EXISTS {idx_name} ON \"{target_graph}\".\"{primary_label}\" USING hnsw ({} {opclass});",
-                        field.name
-                    ));
                 }
+                return Ok(statements);
             }
             for ft in &node.fulltext_indexes {
                 let idx_name = if ft.name.is_empty() {
@@ -1894,17 +2102,18 @@ pub fn emit_node_index_ddl_with_graph(
                                 cypher_index_name(primary_label, &field.name)
                             }
                         });
+                    let index_name = escape_cypher_ident(&i_name);
+                    let label = escape_cypher_ident(primary_label);
+                    let prop = escape_cypher_ident(&field.name);
                     match field.index_type {
                         Some(IndexType::Text) => {
                             statements.push(format!(
-                                "CREATE TEXT INDEX {i_name} IF NOT EXISTS FOR (n:{primary_label}) ON (n.{})",
-                                field.name
+                                "CREATE TEXT INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON (n.{prop})"
                             ));
                         }
                         Some(IndexType::Point) => {
                             statements.push(format!(
-                                "CREATE POINT INDEX {i_name} IF NOT EXISTS FOR (n:{primary_label}) ON (n.{})",
-                                field.name
+                                "CREATE POINT INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON (n.{prop})"
                             ));
                         }
                         Some(IndexType::Vector) => {
@@ -1917,14 +2126,12 @@ pub fn emit_node_index_ddl_with_graph(
                                 )
                             };
                             statements.push(format!(
-                                "CREATE VECTOR INDEX {i_name} IF NOT EXISTS FOR (n:{primary_label}) ON (n.{}) OPTIONS {{indexConfig: {{`vector.dimensions`: {dims}, `vector.similarity_function`: '{sim}'}}}}",
-                                field.name
+                                "CREATE VECTOR INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON (n.{prop}) OPTIONS {{indexConfig: {{`vector.dimensions`: {dims}, `vector.similarity_function`: '{sim}'}}}}"
                             ));
                         }
                         _ => {
                             statements.push(format!(
-                                "CREATE INDEX {i_name} IF NOT EXISTS FOR (n:{primary_label}) ON (n.{})",
-                                field.name
+                                "CREATE INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON (n.{prop})"
                             ));
                         }
                     }
@@ -1939,16 +2146,18 @@ pub fn emit_node_index_ddl_with_graph(
                 let props_str = ft
                     .properties
                     .iter()
-                    .map(|p| format!("n.{p}"))
+                    .map(|p| format!("n.{}", escape_cypher_ident(p)))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let index_name = escape_cypher_ident(&idx_name);
+                let label = escape_cypher_ident(primary_label);
                 if let Some(ref analyzer) = ft.analyzer {
                     statements.push(format!(
-                        "CREATE FULLTEXT INDEX {idx_name} IF NOT EXISTS FOR (n:{primary_label}) ON EACH [{props_str}] OPTIONS {{indexConfig: {{`fulltext.analyzer`: '{analyzer}'}}}}"
+                        "CREATE FULLTEXT INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON EACH [{props_str}] OPTIONS {{indexConfig: {{`fulltext.analyzer`: '{analyzer}'}}}}"
                     ));
                 } else {
                     statements.push(format!(
-                        "CREATE FULLTEXT INDEX {idx_name} IF NOT EXISTS FOR (n:{primary_label}) ON EACH [{props_str}]"
+                        "CREATE FULLTEXT INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON EACH [{props_str}]"
                     ));
                 }
             }
@@ -1976,10 +2185,36 @@ pub fn emit_rel_index_ddl_with_graph(
         DdlDialect::Memgraph => {
             for field in rel.fields.values() {
                 if is_pure_index_field(field) {
-                    statements.push(format!(
-                        "CREATE EDGE INDEX ON :{type_name}({});",
-                        field.name
-                    ));
+                    if field.index_type == Some(IndexType::Vector) {
+                        let (dims, metric, custom_name) = if let Some(ref vc) = field.vector_config
+                        {
+                            (
+                                vc.dimensions,
+                                vc.similarity.metric_for(ddl_dialect),
+                                vc.index_name.clone(),
+                            )
+                        } else {
+                            (
+                                DEFAULT_VECTOR_DIMENSIONS,
+                                VectorSimilarity::Cosine.metric_for(ddl_dialect),
+                                None,
+                            )
+                        };
+                        let idx_name = custom_name.unwrap_or_else(|| {
+                            canonical_vector_index_name(type_name, &field.name, ddl_dialect)
+                        });
+                        statements.push(format!(
+                            "CREATE VECTOR EDGE INDEX {idx_name} ON :{}({}) WITH CONFIG {{\"dimension\": {dims}, \"capacity\": {DEFAULT_MEMGRAPH_VECTOR_CAPACITY}, \"metric\": \"{metric}\"}};",
+                            escape_cypher_ident(type_name),
+                            escape_cypher_ident(&field.name)
+                        ));
+                    } else {
+                        statements.push(format!(
+                            "CREATE EDGE INDEX ON :{}({});",
+                            escape_cypher_ident(type_name),
+                            escape_cypher_ident(&field.name)
+                        ));
+                    }
                 }
             }
             for ft in &rel.fulltext_indexes {
@@ -2000,13 +2235,32 @@ pub fn emit_rel_index_ddl_with_graph(
             for field in rel.fields.values() {
                 if is_pure_index_field(field) {
                     let q_col = escape_sql_ident(&field.name);
-                    statements.push(format!(
-                        "CREATE INDEX IF NOT EXISTS idx_{table}_{} ON {q_table} ({q_col});",
-                        field.name
-                    ));
+                    if field.index_type == Some(IndexType::Vector) {
+                        let (metric, custom_name) = if let Some(ref vc) = field.vector_config {
+                            (vc.similarity.metric_for(ddl_dialect), vc.index_name.clone())
+                        } else {
+                            (VectorSimilarity::Cosine.metric_for(ddl_dialect), None)
+                        };
+                        let idx_name = custom_name.unwrap_or_else(|| {
+                            canonical_vector_index_name(type_name, &field.name, ddl_dialect)
+                        });
+                        statements.push(format!(
+                            "CREATE INDEX IF NOT EXISTS {idx_name} ON {q_table} USING HNSW ({q_col}) WITH (metric = '{metric}');"
+                        ));
+                    } else {
+                        statements.push(format!(
+                            "CREATE INDEX IF NOT EXISTS idx_{table}_{} ON {q_table} ({q_col});",
+                            field.name
+                        ));
+                    }
                 }
             }
             for ft in &rel.fulltext_indexes {
+                let pk = rel.derived_primary_key()?.unwrap_or_else(|| {
+                    let src_key = pgq_edge_source_key("id");
+                    let dst_key = pgq_edge_destination_key("id");
+                    resolve_edge_surrogate_key_name(rel, &src_key, &dst_key)
+                });
                 let props_str = ft
                     .properties
                     .iter()
@@ -2014,17 +2268,34 @@ pub fn emit_rel_index_ddl_with_graph(
                     .collect::<Vec<_>>()
                     .join(", ");
                 statements.push(format!(
-                    "PRAGMA create_fts_index('{table}', 'id', {props_str});"
+                    "PRAGMA create_fts_index('{table}', '{pk}', {props_str}, overwrite=1);"
                 ));
             }
         }
         DdlDialect::FalkorDb => {
             for field in rel.fields.values() {
                 if is_pure_index_field(field) {
-                    statements.push(format!(
-                        "CREATE INDEX FOR ()-[r:{type_name}]-() ON (r.{})",
-                        field.name
-                    ));
+                    if field.index_type == Some(IndexType::Vector) {
+                        let (dims, sim) = if let Some(ref vc) = field.vector_config {
+                            (vc.dimensions, vc.similarity.metric_for(ddl_dialect))
+                        } else {
+                            (
+                                DEFAULT_VECTOR_DIMENSIONS,
+                                VectorSimilarity::Cosine.metric_for(ddl_dialect),
+                            )
+                        };
+                        statements.push(format!(
+                            "CREATE VECTOR INDEX FOR ()-[r:{}]-() ON (r.{}) OPTIONS {{dimension: {dims}, similarityFunction: '{sim}'}}",
+                            escape_cypher_ident(type_name),
+                            escape_cypher_ident(&field.name)
+                        ));
+                    } else {
+                        statements.push(format!(
+                            "CREATE INDEX FOR ()-[r:{}]-() ON (r.{})",
+                            escape_cypher_ident(type_name),
+                            escape_cypher_ident(&field.name)
+                        ));
+                    }
                 }
             }
             for ft in &rel.fulltext_indexes {
@@ -2059,10 +2330,24 @@ pub fn emit_rel_index_ddl_with_graph(
             for field in rel.fields.values() {
                 if is_pure_index_field(field) {
                     let q_col = escape_sql_ident(&field.name);
-                    statements.push(format!(
-                        "CREATE INDEX IF NOT EXISTS idx_{table}_{} ON {q_table} ({q_col});",
-                        field.name
-                    ));
+                    if field.index_type == Some(IndexType::Vector) {
+                        let (opclass, custom_name) = if let Some(ref vc) = field.vector_config {
+                            (vc.similarity.metric_for(ddl_dialect), vc.index_name.clone())
+                        } else {
+                            (VectorSimilarity::Cosine.metric_for(ddl_dialect), None)
+                        };
+                        let idx_name = custom_name.unwrap_or_else(|| {
+                            canonical_vector_index_name(type_name, &field.name, ddl_dialect)
+                        });
+                        statements.push(format!(
+                            "CREATE INDEX IF NOT EXISTS {idx_name} ON {q_table} USING hnsw ({q_col} {opclass});"
+                        ));
+                    } else {
+                        statements.push(format!(
+                            "CREATE INDEX IF NOT EXISTS idx_{table}_{} ON {q_table} ({q_col});",
+                            field.name
+                        ));
+                    }
                 }
             }
             for ft in &rel.fulltext_indexes {
@@ -2089,11 +2374,40 @@ pub fn emit_rel_index_ddl_with_graph(
         DdlDialect::Cypher => {
             for field in rel.fields.values() {
                 if is_pure_index_field(field) {
-                    let i_name = cypher_rel_index_name(type_name, &field.name);
-                    statements.push(format!(
-                        "CREATE INDEX {i_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() ON (r.{})",
-                        field.name
-                    ));
+                    let i_name = field
+                        .vector_config
+                        .as_ref()
+                        .and_then(|vc| vc.index_name.clone())
+                        .unwrap_or_else(|| {
+                            if field.index_type == Some(IndexType::Vector) {
+                                canonical_vector_index_name(type_name, &field.name, ddl_dialect)
+                            } else {
+                                cypher_rel_index_name(type_name, &field.name)
+                            }
+                        });
+                    if field.index_type == Some(IndexType::Vector) {
+                        let (dims, sim) = if let Some(ref vc) = field.vector_config {
+                            (vc.dimensions, vc.similarity.metric_for(ddl_dialect))
+                        } else {
+                            (
+                                DEFAULT_VECTOR_DIMENSIONS,
+                                VectorSimilarity::Cosine.metric_for(ddl_dialect),
+                            )
+                        };
+                        statements.push(format!(
+                            "CREATE VECTOR INDEX {} IF NOT EXISTS FOR ()-[r:{}]-() ON (r.{}) OPTIONS {{indexConfig: {{`vector.dimensions`: {dims}, `vector.similarity_function`: '{sim}'}}}}",
+                            escape_cypher_ident(&i_name),
+                            escape_cypher_ident(type_name),
+                            escape_cypher_ident(&field.name)
+                        ));
+                    } else {
+                        statements.push(format!(
+                            "CREATE INDEX {} IF NOT EXISTS FOR ()-[r:{}]-() ON (r.{})",
+                            escape_cypher_ident(&i_name),
+                            escape_cypher_ident(type_name),
+                            escape_cypher_ident(&field.name)
+                        ));
+                    }
                 }
             }
             for ft in &rel.fulltext_indexes {
@@ -2105,16 +2419,18 @@ pub fn emit_rel_index_ddl_with_graph(
                 let props_str = ft
                     .properties
                     .iter()
-                    .map(|p| format!("r.{p}"))
+                    .map(|p| format!("r.{}", escape_cypher_ident(p)))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let index_name = escape_cypher_ident(&idx_name);
+                let label = escape_cypher_ident(type_name);
                 if let Some(ref analyzer) = ft.analyzer {
                     statements.push(format!(
-                        "CREATE FULLTEXT INDEX {idx_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() ON EACH [{props_str}] OPTIONS {{indexConfig: {{`fulltext.analyzer`: '{analyzer}'}}}}"
+                        "CREATE FULLTEXT INDEX {index_name} IF NOT EXISTS FOR ()-[r:{label}]-() ON EACH [{props_str}] OPTIONS {{indexConfig: {{`fulltext.analyzer`: '{analyzer}'}}}}"
                     ));
                 } else {
                     statements.push(format!(
-                        "CREATE FULLTEXT INDEX {idx_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() ON EACH [{props_str}]"
+                        "CREATE FULLTEXT INDEX {index_name} IF NOT EXISTS FOR ()-[r:{label}]-() ON EACH [{props_str}]"
                     ));
                 }
             }
@@ -2139,6 +2455,17 @@ pub fn emit_node_constraint_ddl_with_graph(
     include_type_constraints: bool,
     graph_name: Option<&str>,
 ) -> Result<Vec<String>> {
+    if DdlDialect::parse_str(dialect) == Some(DdlDialect::Age)
+        && !node.fields.values().any(|field| {
+            field.unique
+                || field.primary_key
+                || field.emits_existence_constraint()
+                || include_type_constraints
+        })
+    {
+        // A plain label with no constraints is a no-op on Apache AGE.
+        return Ok(Vec::new());
+    }
     let ddl_dialect = ensure_ddl_supported(dialect, DdlOp::CreateConstraint)?;
     let mut statements = Vec::new();
     let primary_label = node.primary_label();
@@ -2185,13 +2512,13 @@ pub fn emit_node_constraint_ddl_with_graph(
         }
         DdlDialect::Sql => {
             let table = pgq_vertex_table_name(primary_label);
-            let q_table = escape_sql_ident(&table);
             for field in node.fields.values() {
                 if field.unique && !field.primary_key {
-                    let q_col = escape_sql_ident(&field.name);
-                    statements.push(format!(
-                        "ALTER TABLE {q_table} ADD CONSTRAINT uq_{table}_{} UNIQUE ({q_col});",
-                        field.name
+                    let constraint = format!("uq_{table}_{}", field.name);
+                    statements.push(pgq_add_unique_constraint_ddl(
+                        &table,
+                        &constraint,
+                        &[field.name.as_str()],
                     ));
                 }
             }
@@ -2214,23 +2541,28 @@ pub fn emit_node_constraint_ddl_with_graph(
                 let db_name = &field.name;
                 // Emit UNIQUE before NOT NULL so Community still gets uniqueness
                 // when the Enterprise-only existence constraint is rejected.
+                let label = escape_cypher_ident(primary_label);
+                let prop = escape_cypher_ident(db_name);
                 if field.unique || field.primary_key {
                     let c_name = cypher_constraint_name(primary_label, db_name, "unique");
                     statements.push(format!(
-                        "CREATE CONSTRAINT {c_name} IF NOT EXISTS FOR (n:{primary_label}) REQUIRE n.{db_name} IS UNIQUE"
+                        "CREATE CONSTRAINT {} IF NOT EXISTS FOR (n:{label}) REQUIRE n.{prop} IS UNIQUE",
+                        escape_cypher_ident(&c_name)
                     ));
                 }
                 if field.emits_existence_constraint() {
                     let c_name = cypher_constraint_name(primary_label, db_name, "not_null");
                     statements.push(format!(
-                        "CREATE CONSTRAINT {c_name} IF NOT EXISTS FOR (n:{primary_label}) REQUIRE n.{db_name} IS NOT NULL"
+                        "CREATE CONSTRAINT {} IF NOT EXISTS FOR (n:{label}) REQUIRE n.{prop} IS NOT NULL",
+                        escape_cypher_ident(&c_name)
                     ));
                 }
                 if include_type_constraints {
                     let neo4j_type = field_type_to_neo4j(&field.field_type);
                     let t_name = cypher_constraint_name(primary_label, db_name, "type");
                     statements.push(format!(
-                        "CREATE CONSTRAINT {t_name} IF NOT EXISTS FOR (n:{primary_label}) REQUIRE n.{db_name} :: {neo4j_type}"
+                        "CREATE CONSTRAINT {} IF NOT EXISTS FOR (n:{label}) REQUIRE n.{prop} :: {neo4j_type}",
+                        escape_cypher_ident(&t_name)
                     ));
                 }
             }
@@ -2255,6 +2587,17 @@ pub fn emit_rel_constraint_ddl_with_graph(
     include_type_constraints: bool,
     graph_name: Option<&str>,
 ) -> Result<Vec<String>> {
+    if DdlDialect::parse_str(dialect) == Some(DdlDialect::Age)
+        && !rel.fields.values().any(|field| {
+            field.unique
+                || field.primary_key
+                || field.emits_existence_constraint()
+                || include_type_constraints
+        })
+    {
+        // A relationship type with no constraints is a no-op on Apache AGE.
+        return Ok(Vec::new());
+    }
     let ddl_dialect = ensure_ddl_supported(dialect, DdlOp::CreateConstraint)?;
     let mut statements = Vec::new();
     let type_name = &rel.type_name;
@@ -2288,13 +2631,13 @@ pub fn emit_rel_constraint_ddl_with_graph(
         }
         DdlDialect::Sql => {
             let table = pgq_edge_table_name(type_name);
-            let q_table = escape_sql_ident(&table);
             for field in rel.fields.values() {
                 if field.unique && !field.primary_key {
-                    let q_col = escape_sql_ident(&field.name);
-                    statements.push(format!(
-                        "ALTER TABLE {q_table} ADD CONSTRAINT uq_{table}_{} UNIQUE ({q_col});",
-                        field.name
+                    let constraint = format!("uq_{table}_{}", field.name);
+                    statements.push(pgq_add_unique_constraint_ddl(
+                        &table,
+                        &constraint,
+                        &[field.name.as_str()],
                     ));
                 }
             }
@@ -2317,23 +2660,28 @@ pub fn emit_rel_constraint_ddl_with_graph(
                 let db_name = &field.name;
                 // Emit UNIQUE before NOT NULL so Community still gets uniqueness
                 // when the Enterprise-only existence constraint is rejected.
+                let label = escape_cypher_ident(type_name);
+                let prop = escape_cypher_ident(db_name);
                 if field.unique || field.primary_key {
                     let c_name = cypher_rel_constraint_name(type_name, db_name, "unique");
                     statements.push(format!(
-                        "CREATE CONSTRAINT {c_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() REQUIRE r.{db_name} IS UNIQUE"
+                        "CREATE CONSTRAINT {} IF NOT EXISTS FOR ()-[r:{label}]-() REQUIRE r.{prop} IS UNIQUE",
+                        escape_cypher_ident(&c_name)
                     ));
                 }
                 if field.emits_existence_constraint() {
                     let c_name = cypher_rel_constraint_name(type_name, db_name, "not_null");
                     statements.push(format!(
-                        "CREATE CONSTRAINT {c_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() REQUIRE r.{db_name} IS NOT NULL"
+                        "CREATE CONSTRAINT {} IF NOT EXISTS FOR ()-[r:{label}]-() REQUIRE r.{prop} IS NOT NULL",
+                        escape_cypher_ident(&c_name)
                     ));
                 }
                 if include_type_constraints {
                     let neo4j_type = field_type_to_neo4j(&field.field_type);
                     let t_name = cypher_rel_constraint_name(type_name, db_name, "type");
                     statements.push(format!(
-                        "CREATE CONSTRAINT {t_name} IF NOT EXISTS FOR ()-[r:{type_name}]-() REQUIRE r.{db_name} :: {neo4j_type}"
+                        "CREATE CONSTRAINT {} IF NOT EXISTS FOR ()-[r:{label}]-() REQUIRE r.{prop} :: {neo4j_type}",
+                        escape_cypher_ident(&t_name)
                     ));
                 }
             }
@@ -2446,27 +2794,16 @@ pub fn emit_node_drop_index_ddl_with_graph(
                 .values()
                 .any(|f| f.index_type == Some(IndexType::Vector));
             let has_fulltext = !node.fulltext_indexes.is_empty();
-            if !has_vector && !has_fulltext {
-                return Err(Error::UnsupportedDialect {
+            if has_vector {
+                return Err(Error::UnsupportedFeature {
                     dialect: "Apache AGE".to_string(),
                     feature: format!(
-                        "Cypher 'DROP INDEX' queries. Indexes and constraints in Apache AGE must be defined directly on the underlying PostgreSQL relational tables (e.g. DROP INDEX ON \"{target_graph}\".\"{primary_label}\" or DROP INDEX \"{target_graph}\".<index_name>)."
+                        "vector indexes on '{primary_label}'. Apache AGE stores properties in agtype, so there is no vector column to index"
                     ),
                 });
             }
-            for field in node.fields.values() {
-                if is_pure_index_field(field) && field.index_type == Some(IndexType::Vector) {
-                    let idx_name = field
-                        .vector_config
-                        .as_ref()
-                        .and_then(|vc| vc.index_name.clone())
-                        .unwrap_or_else(|| {
-                            canonical_vector_index_name(primary_label, &field.name, ddl_dialect)
-                        });
-                    statements.push(format!(
-                        "DROP INDEX IF EXISTS \"{target_graph}\".{idx_name};"
-                    ));
-                }
+            if !has_fulltext {
+                return Ok(statements);
             }
             for ft in &node.fulltext_indexes {
                 let idx_name = if ft.name.is_empty() {
@@ -2520,7 +2857,10 @@ pub fn emit_node_drop_index_ddl_with_graph(
                                 cypher_index_name(primary_label, &field.name)
                             }
                         });
-                    statements.push(format!("DROP INDEX {i_name} IF EXISTS"));
+                    statements.push(format!(
+                        "DROP INDEX {} IF EXISTS",
+                        escape_cypher_ident(&i_name)
+                    ));
                 }
             }
             for ft in &node.fulltext_indexes {
@@ -2529,7 +2869,10 @@ pub fn emit_node_drop_index_ddl_with_graph(
                 } else {
                     ft.name.clone()
                 };
-                statements.push(format!("DROP INDEX {idx_name} IF EXISTS"));
+                statements.push(format!(
+                    "DROP INDEX {} IF EXISTS",
+                    escape_cypher_ident(&idx_name)
+                ));
             }
         }
     }
@@ -2555,7 +2898,22 @@ pub fn emit_rel_drop_index_ddl_with_graph(
         DdlDialect::Memgraph => {
             for field in rel.fields.values() {
                 if is_pure_index_field(field) {
-                    statements.push(format!("DROP EDGE INDEX ON :{type_name}({});", field.name));
+                    if field.index_type == Some(IndexType::Vector) {
+                        let idx_name = field
+                            .vector_config
+                            .as_ref()
+                            .and_then(|vc| vc.index_name.clone())
+                            .unwrap_or_else(|| {
+                                canonical_vector_index_name(type_name, &field.name, ddl_dialect)
+                            });
+                        statements.push(format!("DROP VECTOR INDEX {idx_name};"));
+                    } else {
+                        statements.push(format!(
+                            "DROP EDGE INDEX ON :{}({});",
+                            escape_cypher_ident(type_name),
+                            escape_cypher_ident(&field.name)
+                        ));
+                    }
                 }
             }
             for ft in &rel.fulltext_indexes {
@@ -2571,7 +2929,18 @@ pub fn emit_rel_drop_index_ddl_with_graph(
             let table = pgq_edge_table_name(type_name);
             for field in rel.fields.values() {
                 if is_pure_index_field(field) {
-                    statements.push(format!("DROP INDEX IF EXISTS idx_{table}_{};", field.name));
+                    let idx_name = field
+                        .vector_config
+                        .as_ref()
+                        .and_then(|vc| vc.index_name.clone())
+                        .unwrap_or_else(|| {
+                            if field.index_type == Some(IndexType::Vector) {
+                                canonical_vector_index_name(type_name, &field.name, ddl_dialect)
+                            } else {
+                                format!("idx_{table}_{}", field.name)
+                            }
+                        });
+                    statements.push(format!("DROP INDEX IF EXISTS {idx_name};"));
                 }
             }
             for _ in &rel.fulltext_indexes {
@@ -2581,10 +2950,19 @@ pub fn emit_rel_drop_index_ddl_with_graph(
         DdlDialect::FalkorDb => {
             for field in rel.fields.values() {
                 if is_pure_index_field(field) {
-                    statements.push(format!(
-                        "DROP INDEX FOR ()-[r:{type_name}]-() ON (r.{})",
-                        field.name
-                    ));
+                    if field.index_type == Some(IndexType::Vector) {
+                        statements.push(format!(
+                            "DROP VECTOR INDEX FOR ()-[r:{}]-() ON (r.{})",
+                            escape_cypher_ident(type_name),
+                            escape_cypher_ident(&field.name)
+                        ));
+                    } else {
+                        statements.push(format!(
+                            "DROP INDEX FOR ()-[r:{}]-() ON (r.{})",
+                            escape_cypher_ident(type_name),
+                            escape_cypher_ident(&field.name)
+                        ));
+                    }
                 }
             }
             for ft in &rel.fulltext_indexes {
@@ -2617,7 +2995,18 @@ pub fn emit_rel_drop_index_ddl_with_graph(
             let table = pgq_edge_table_name(type_name);
             for field in rel.fields.values() {
                 if is_pure_index_field(field) {
-                    statements.push(format!("DROP INDEX IF EXISTS idx_{table}_{};", field.name));
+                    let idx_name = field
+                        .vector_config
+                        .as_ref()
+                        .and_then(|vc| vc.index_name.clone())
+                        .unwrap_or_else(|| {
+                            if field.index_type == Some(IndexType::Vector) {
+                                canonical_vector_index_name(type_name, &field.name, ddl_dialect)
+                            } else {
+                                format!("idx_{table}_{}", field.name)
+                            }
+                        });
+                    statements.push(format!("DROP INDEX IF EXISTS {idx_name};"));
                 }
             }
             for ft in &rel.fulltext_indexes {
@@ -2632,8 +3021,21 @@ pub fn emit_rel_drop_index_ddl_with_graph(
         DdlDialect::Cypher => {
             for field in rel.fields.values() {
                 if is_pure_index_field(field) {
-                    let i_name = cypher_rel_index_name(type_name, &field.name);
-                    statements.push(format!("DROP INDEX {i_name} IF EXISTS"));
+                    let i_name = field
+                        .vector_config
+                        .as_ref()
+                        .and_then(|vc| vc.index_name.clone())
+                        .unwrap_or_else(|| {
+                            if field.index_type == Some(IndexType::Vector) {
+                                canonical_vector_index_name(type_name, &field.name, ddl_dialect)
+                            } else {
+                                cypher_rel_index_name(type_name, &field.name)
+                            }
+                        });
+                    statements.push(format!(
+                        "DROP INDEX {} IF EXISTS",
+                        escape_cypher_ident(&i_name)
+                    ));
                 }
             }
             for ft in &rel.fulltext_indexes {
