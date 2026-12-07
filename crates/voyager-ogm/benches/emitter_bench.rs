@@ -36,8 +36,8 @@ fn benchmark_emitters(c: &mut Criterion) {
         });
     });
 
-    c.bench_function("emit_sql_pgq_traversal", |b| {
-        let mut emitter = SqlPgqEmitter::new("movies_graph");
+    c.bench_function("emit_duckpgq_traversal", |b| {
+        let mut emitter = SqlPgqEmitter::new("movies_graph").for_duckpgq();
         b.iter(|| {
             let res = emitter
                 .visit_query(black_box(&arena), black_box(root))
