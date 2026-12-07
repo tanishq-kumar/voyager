@@ -228,7 +228,8 @@ class TestFullTextModelReflectionAndDDL:
 
         create_stmts = SchemaManager.generate_index_ddl(Book, dialect="duckdb")
         assert any(
-            s == "PRAGMA create_fts_index('book', 'id', 'title', 'synopsis');" for s in create_stmts
+            s == "PRAGMA create_fts_index('book', 'id', 'title', 'synopsis', overwrite=1);"
+            for s in create_stmts
         )
         drop_stmts = SchemaManager.generate_drop_index_ddl(Book, dialect="duckdb")
         assert any(s == "PRAGMA drop_fts_index('book');" for s in drop_stmts)
