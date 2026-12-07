@@ -902,6 +902,26 @@ async fn test_live_postgres19_stream_lifecycle_early_close_tx_and_timeout_cancel
     );
     assert_eq!(fetch_pid(&client).await, initial_pid);
 
+    // 6b. execute() in Rows and Arrow modes rejects the same multi-statement SQL
+    for err in [
+        client
+            .execute_rows("SELECT 1 AS a; SELECT 2 AS b;", &HashMap::new())
+            .await
+            .expect_err("multi-statement rows must fail"),
+        client
+            .execute_arrow("SELECT 1 AS a; SELECT 2 AS b;", &HashMap::new())
+            .await
+            .expect_err("multi-statement arrow must fail"),
+    ] {
+        let message = err.to_string();
+        assert!(message.contains("42601"), "got: {message}");
+        assert!(
+            message.contains("execute() accepts a single SQL statement"),
+            "got: {message}"
+        );
+    }
+    assert_eq!(fetch_pid(&client).await, initial_pid);
+
     // 7. Unconstrained NUMERIC keeps identical Utf8 + voyager.type=decimal schema across scale-drifting chunks
     let mut num_stream = client
         .stream(

@@ -325,19 +325,9 @@ impl NetError {
             Self::InvalidUri(_) => voyager_ogm::ErrorCode::InvalidUri,
             Self::TransactionError(_) => voyager_ogm::ErrorCode::TransactionError,
             Self::SchemaError(_) => voyager_ogm::ErrorCode::SchemaError,
-            Self::ExecutionError(msg) => {
-                if let Some(code) = crate::circuit::find_semantic_code(msg) {
-                    code
-                } else {
-                    voyager_ogm::ErrorCode::ExecutionError
-                }
-            }
+            Self::ExecutionError(msg) => crate::circuit::classify_native_database_message(msg),
             Self::DatabaseError(details) => {
-                if let Some(code) = crate::circuit::find_semantic_code(&details.message) {
-                    code
-                } else {
-                    voyager_ogm::ErrorCode::ExecutionError
-                }
+                crate::circuit::classify_native_database_message(&details.message)
             }
             Self::IoError(_) => voyager_ogm::ErrorCode::IoError,
             Self::CoreError(e) => e.code(),
@@ -436,5 +426,33 @@ mod tests {
             "Neo.ClientError.Statement.SyntaxError: Invalid input 'R'",
         )));
         assert_eq!(neo4j.code(), voyager_ogm::ErrorCode::InvalidClause);
+    }
+
+    #[test]
+    fn database_error_code_matches_the_bridge_transient_sqlstates() {
+        let timeout = NetError::DatabaseError(Box::new(DatabaseErrorDetails::new(
+            "ERROR: canceling statement due to statement timeout (SQLSTATE 57014)",
+        )));
+        assert_eq!(timeout.code(), voyager_ogm::ErrorCode::Timeout);
+        assert_eq!(
+            crate::circuit::classify_net_error(&timeout),
+            crate::circuit::ErrorClassification::Transient
+        );
+
+        let connection = NetError::DatabaseError(Box::new(DatabaseErrorDetails::new(
+            "connection failure (SQLSTATE 08006)",
+        )));
+        assert_eq!(connection.code(), voyager_ogm::ErrorCode::ConnectionFailed);
+
+        let transaction = NetError::DatabaseError(Box::new(DatabaseErrorDetails::new(
+            "current transaction is aborted (SQLSTATE 25P02)",
+        )));
+        assert_eq!(transaction.code(), voyager_ogm::ErrorCode::TransactionError);
+
+        let falkor = NetError::DatabaseError(Box::new(DatabaseErrorDetails::new(
+            "Invalid input 'RETRUN': expected end of input, errCtx: RETRUN 1, pos 0",
+        )));
+        assert_eq!(falkor.code(), voyager_ogm::ErrorCode::InvalidClause);
+        assert!(falkor.code().is_semantic());
     }
 }
