@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **`serde_json` updated to 1.0.157**: picks up the upstream fixes for RUSTSEC-2026-0649 (`RawValue` deserialized from a map skipped JSON validation) and RUSTSEC-2026-0650 (deeply nested untrusted input could overflow the stack while parsing a `Value`).
+
+### Fixed
+- **Rolling back a real transaction restores pending OGM writes**: `session.transaction()` and its async counterpart now snapshot entity dirty state, flush registrations and staged relationship writes even when the identity map is disabled, and restore them on rollback. A retried `save()` or `flush()` writes again, while relationship writes staged inside the rolled-back transaction are discarded. Savepoint rollbacks restore the same in-memory state.
+- **Mutable literal `Field` defaults are copied per instance**: `Field(default=[])`, `Field(default={})` and `Field(default=set())` now receive a deep copy for every entity, record and bulk row, so mutating one entity's default no longer changes another's. `default_factory` keeps its existing per-instance behaviour.
+- **Writes without a usable key fail with a coded error**: `register()`/`flush()` and `save()` now raise `VoyagerError` with code `MISSING_FIELD` when a model declares neither a primary key nor an `id` field (and no explicit `key_field` was passed), instead of silently writing nothing or surfacing a raw engine error about a property the model never declared.
+- **`Query.merge(entity)` clears explicitly supplied `None` values**: an explicitly set `None` is written in `ON MATCH SET`/`ON CREATE SET` as `= null`, matching `save()` and `bulk_upsert`, while default-filled and unset fields stay untouched.
+- **`connect(..., properties=...)` applies relationship field renames**: property keys are resolved through the relationship model's `Field(name=...)` mapping, so `since` is stored as `since_year` consistently with `Query.create_relationship` and bulk relationship writes.
+- **Apache AGE compiled columns match the emitted SQL aliases**: `CompiledQuery.columns` now reports the aliases in the `cypher(...) AS (...)` column-definition list (for example `name` and `name_1`), so callers can predict the mapping keys PostgreSQL returns. The README documents that unaliased keys use those short SQL aliases on Apache AGE while the Cypher engines keep names such as `n.name`/`count(n)`.
+- **README unit-of-work example runs**: the documented example now fetches through a query and `from_graph_node`, registers the hydrated entity, and documents the FalkorDB integer `sum()` result type limitation, which the engine exposes no type metadata to normalise.
+- **PostgreSQL `execute()` rejects multi-statement SQL**: parameterless statements used the simple-query path, which ran every semicolon-separated command and merged the result sets. Native `execute()` in rows and Arrow modes now returns the same `42601` single-statement error as `stream()` before sending anything, while the lower-level simple-query path and migration raw-SQL execution keep working for scripts.
+- **Percent-encoded URI credentials and graph names are decoded once**: user names, passwords and path database/graph names are decoded from their URI encoding before use, so a password containing `@`, `/`, `?`, `#` or `%` authenticates and `/graph%20name` selects `graph name`. Invalid UTF-8 after decoding raises `INVALID_URI`, and credential redaction still masks both encoded and decoded password forms.
+- **Native SQLSTATE classification matches the bridge**: database errors now use the shared SQLSTATE-first classifier on the native path, so `57014` reports `TIMEOUT` and connection, transaction, authentication and deadlock SQLSTATEs map to the same codes as bridge errors instead of falling back to `EXECUTION_ERROR`.
+- **Duplicate result columns no longer silently drop values**: dictionary and Polars outputs raise `INVALID_INPUT` naming the repeated columns and suggesting SQL aliases on native and bridge backends, while `.columns`, tuple/list rows and Arrow keep every column.
+- **FalkorDB syntax errors report `INVALID_CLAUSE`**: FalkorDB parser errors with an `errCtx` position now map to the same syntax code as Neo4j, Memgraph and PostgreSQL instead of the Query Spec code `INVALID_SPEC`.
+
 ## [0.5.0] - 2026-12-03
 
 First stable release of the 0.5 line and its first release on PyPI. It contains no changes beyond `0.5.0-rc.1`; the sections of `0.5.0-alpha.1` to `0.5.0-rc.1` below list every change. The theme is a portable query interchange format and the same values everywhere.
