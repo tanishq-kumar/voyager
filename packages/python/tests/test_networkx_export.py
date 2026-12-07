@@ -255,6 +255,23 @@ def test_to_networkx_tabular_custom_columns():
     assert graph[100][200]["cost"] == 42
 
 
+def test_to_networkx_tabular_integer_endpoints_keep_their_type():
+    bridge = MockBridge()
+    bridge.queue_result(
+        [
+            {"source": 1, "target": 2, "weight": 1.0},
+            {"source": 2, "target": 3, "weight": 2.0},
+        ]
+    )
+    session = Session(bridge=bridge, dialect="cypher")
+    graph = session.execute("MATCH ...").to_networkx(directed=True)
+
+    assert sorted(graph.nodes) == [1, 2, 3]
+    assert graph[1][2]["weight"] == 1.0
+    assert graph[2][3]["weight"] == 2.0
+    assert nx.shortest_path(graph, 1, 3, weight="weight") == [1, 2, 3]
+
+
 def test_to_networkx_node_only_records():
     bridge = MockBridge()
     bridge.queue_result(
