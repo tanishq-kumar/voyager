@@ -400,19 +400,21 @@ except RuntimeError:
 
 # In-memory unit of work: tracks identity-mapped entities and batches writes.
 with session.unit_of_work():
-    # 1. Fetch a person from the database (or retrieve tracked instance via session.get / session.get_node)
-    alice = session.get(Person, id="alice_42")  # or session.get_node(Person, "alice_42")
+    # 1. Fetch a person through a query (session.get only reads the identity map).
+    person = Person.alias("person")
+    record = session.execute(
+        Query.match(person).where(person.id == "alice_42").return_(person=person)
+    ).first()
+    if record is None:
+        raise LookupError("Person alice_42 was not found")
+    alice = Person(**record["person"].properties)
+    session.register(alice)
 
     # 2. Modify properties directly (Active Record style)
     alice.city = "Cambridge"
     alice.role = "Lead Architect"
 
-    # 3. Another query in the same transaction traverses a team that includes Alice:
-    # Voyager reuses the existing in-memory object instead of re-fetching
-    lead = session.execute(Query.match(team).to(has_lead).node(person)).first()
-    print(lead.city)  # "Cambridge" (changes are immediately visible, zero stale reads)
-
-    # 4. Flush changes: Unit of Work automatically emits a single minimal UPDATE
+    # 3. Flush changes: the Unit of Work emits one minimal batched MERGE
     session.flush()
 ```
 
@@ -459,6 +461,10 @@ Voyager is verified against 6 database backends:
 | **PostgreSQL**       | Relational / Recursive SQL (14–19)<br>SQL:2023 PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) | PostgreSQL Wire Protocol |
 
 > **FalkorDB graph names:** one FalkorDB server holds several independent named graphs, and Voyager runs every query against one of them. Name it in the URI path (`redis://localhost:6379/social`), with `?graph=social`, or with `graph_name="social"`. Without a name, both the native client and the `falkordb` driver bridge use `voyager_graph`.
+
+> **Apache AGE result keys:** the SQL column-definition list in the `cypher(...) AS (...)` wrapper decides the mapping keys PostgreSQL returns, and `CompiledQuery.columns` reports those aliases. Unaliased projections therefore use the short SQL alias (for example `name`, or a disambiguated `name_1`, and a generated `col` fallback for some expressions) on Apache AGE, while the Cypher engines keep names such as `n.name` and `count(n)`. Add explicit aliases (for example `.return_(person_name=person.name, total=fn.count(person))`) when a query must use the same result keys on every engine.
+
+> **FalkorDB numeric aggregates:** FalkorDB returns `sum()` as a float even when every input is an integer, and its wire header carries no per-column result type (`[1, name]`), so Voyager cannot tell an integer sum from a float sum and returns `7.0` where Neo4j, Memgraph and Apache AGE return `7`. `avg()` is a float on every engine. Normalise the value in application code when an integer is required.
 
 > **Neo4j Community Edition:** uniqueness constraints are supported, but existence (`IS NOT NULL`) and key constraints require Neo4j Enterprise Edition. `create_constraints()` and `apply_schema()` apply every statement the server accepts, then raise one `VoyagerError` with code `SCHEMA_ERROR`; its `skipped` attribute lists the Enterprise-only constraint statements that were not applied. The accepted constraints (and any indexes applied by `apply_schema()`) stay in place.
 

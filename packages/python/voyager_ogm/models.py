@@ -852,11 +852,14 @@ class Mapped(Generic[_T]):
     def resolve_default(self) -> Any:
         """Returns a fresh default value for a new instance.
 
-        Plain defaults are returned as-is; a default factory is called for each
-        invocation so mutable values are never shared between instances.
+        Plain ``list``, ``dict`` and ``set`` defaults are deep-copied for every
+        invocation so mutable values are never shared between instances (nested
+        containers included). A default factory is called for each invocation.
         """
         if self.default_factory is not None:
             return self.default_factory()
+        if isinstance(self.default, (list, dict, set)):
+            return copy.deepcopy(self.default)
         return self.default
 
     def __set_name__(self, owner: type, name: str) -> None:
@@ -1788,6 +1791,38 @@ def get_primary_key_field(model: type[Any]) -> str | None:
     return value
 
 
+def _require_write_key_field(
+    model: type[Any], key_field: str | None, *, layer: str = "write"
+) -> str:
+    """Returns the property used to match a model write, or raises a coded error.
+
+    An explicit ``key_field`` is always trusted. Otherwise the declared primary
+    key wins, then an ``id`` field (whether declared as an attribute or a
+    database property name). A model with neither cannot be written with a
+    ``MERGE``: raising here avoids a raw engine error about a property that the
+    model never declared, and avoids a silent no-op in ``flush()``.
+    """
+    if key_field is not None:
+        return key_field
+    primary_key = get_primary_key_field(model)
+    resolved = primary_key or "id"
+    if primary_key is not None:
+        return resolved
+    schema = getattr(model, "_schema_fields", {})
+    if any(
+        attr == resolved or _db_property_name(field_desc, attr) == resolved
+        for attr, field_desc in schema.items()
+    ):
+        return resolved
+    raise VoyagerError(
+        f"Cannot write {model.__name__}: the model declares no primary key and has no "
+        f"'{resolved}' property. Declare one with Field(primary_key=True) or pass "
+        "key_field=... explicitly.",
+        code="MISSING_FIELD",
+        context={"model": model.__name__, "key_field": resolved, "layer": layer},
+    )
+
+
 def _native_merge_key_fields(
     model: type[Any],
     supplied: list[str],
@@ -2553,7 +2588,9 @@ class Node:
 
         resolved_key_field = key_field
         if resolved_key_field is None:
-            resolved_key_field = get_primary_key_field(self.__class__) or "id"
+            resolved_key_field = _require_write_key_field(
+                self.__class__, key_field, layer="Node.save"
+            )
 
         record = {k: serialize_param_value(v) for k, v in self._dirty_fields.items()}
         primary_val = self.get(resolved_key_field)
@@ -2571,6 +2608,9 @@ class Node:
             key_field=resolved_key_field,
             defaulted_fields=[{k for k in self._defaulted_fields if k in record}],
         )
+        track = getattr(active_session, "_track_transaction_entities", None)
+        if callable(track):
+            track(self)
         result = active_session.run_bulk(plan)
         self.clear_dirty()
         return result
@@ -2616,7 +2656,9 @@ class Node:
 
         resolved_key_field = key_field
         if resolved_key_field is None:
-            resolved_key_field = get_primary_key_field(self.__class__) or "id"
+            resolved_key_field = _require_write_key_field(
+                self.__class__, key_field, layer="Node.async_save"
+            )
 
         record = {k: serialize_param_value(v) for k, v in self._dirty_fields.items()}
         primary_val = self.get(resolved_key_field)
@@ -2634,6 +2676,9 @@ class Node:
             key_field=resolved_key_field,
             defaulted_fields=[{k for k in self._defaulted_fields if k in record}],
         )
+        track = getattr(active_session, "_track_transaction_entities", None)
+        if callable(track):
+            track(self)
         result = await active_session.run_bulk(plan)
         self.clear_dirty()
         return result

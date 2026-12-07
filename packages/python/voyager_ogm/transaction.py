@@ -132,9 +132,10 @@ class Transaction:
 
     ``session.transaction()`` begins a transaction immediately. The session routes
     ``execute``, ``execute_to_polars``, ``execute_to_arrow``, ``run_bulk`` and
-    ``flush`` through it until it commits or rolls back. When the identity map is
-    enabled, an in-memory :class:`UnitOfWork` is opened alongside it so a database
-    rollback also restores tracked entity values.
+    ``flush`` through it until it commits or rolls back. An in-memory
+    :class:`UnitOfWork` is opened alongside it so a database rollback also
+    restores dirty entity state, explicit flush registrations and staged
+    relationship writes.
 
     Attributes:
         state: Lifecycle state from the backend transaction ('ACTIVE',
@@ -206,8 +207,7 @@ class Transaction:
                     self._driver_tx = begin()
 
             self._route = route
-            if getattr(self._session, "identity_map_enabled", False):
-                self._unit_of_work = UnitOfWork(session=self._session)
+            self._unit_of_work = UnitOfWork(session=self._session)
             self._session._active_transaction = self
             self._begun = True
             self._released = False
@@ -693,8 +693,7 @@ class AsyncTransaction:
                 self._driver_tx = await begin()
 
             self._route = route
-            if getattr(self._session, "identity_map_enabled", False):
-                self._unit_of_work = UnitOfWork(session=self._session)
+            self._unit_of_work = UnitOfWork(session=self._session)
             self._session._active_transaction = self
             set_creator = getattr(self._session, "_set_creator_tx", None)
             if callable(set_creator):

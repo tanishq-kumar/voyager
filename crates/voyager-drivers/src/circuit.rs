@@ -233,6 +233,68 @@ pub fn find_semantic_pattern(error_msg: &str) -> Option<&'static SemanticPattern
         .find(|sp| lower.contains(sp.pattern))
 }
 
+/// Extracts the SQLSTATE from the parenthesized suffix that the PostgreSQL
+/// diagnostic formatter appends to a server error.
+///
+/// Only the last `(SQLSTATE XXXXX)` occurrence is used. Value text echoed in the
+/// primary message (for example an invalid integer literal that itself contains
+/// `SQLSTATE 23505`) therefore cannot override the code the server actually
+/// reported, while an appended connection detail after the suffix is tolerated.
+pub fn extract_sqlstate(message: &str) -> Option<&str> {
+    let (_, tail) = message.rsplit_once("(SQLSTATE ")?;
+    let end = tail.find(')')?;
+    let code = &tail[..end];
+    if code.len() == 5
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+fn sqlstate_error_code(sqlstate: &str) -> Option<ErrorCode> {
+    let code = sqlstate.trim().to_ascii_uppercase();
+    match code.as_str() {
+        "57014" => Some(ErrorCode::Timeout),
+        "40001" | "40P01" => Some(ErrorCode::ExecutionError),
+        _ if code.starts_with("28") => Some(ErrorCode::AuthenticationFailed),
+        _ if code.starts_with("25") => Some(ErrorCode::TransactionError),
+        _ if code.starts_with("08") => Some(ErrorCode::ConnectionFailed),
+        _ => None,
+    }
+}
+
+/// Whether a message is a FalkorDB parser failure, which carries an `errCtx`
+/// position suffix and must be classified like the other engines' syntax errors.
+pub fn is_falkor_syntax_error(error_msg: &str) -> bool {
+    let lower = error_msg.to_lowercase();
+    lower.contains("errctx")
+        && (lower.contains("invalid input")
+            || lower.contains("syntax error")
+            || lower.contains("unexpected token"))
+}
+
+/// Classifies a database error message reported by a native driver, using the
+/// same SQLSTATE-first rules as the bridge classifier.
+///
+/// This keeps transient SQLSTATEs such as `57014` (statement timeout) and
+/// `08xxx` (connection failures) aligned with the bridge classifier instead of
+/// falling back to `EXECUTION_ERROR`.
+pub fn classify_native_database_message(message: &str) -> ErrorCode {
+    if let Some(code) = extract_sqlstate(message).and_then(sqlstate_error_code) {
+        return code;
+    }
+    if is_falkor_syntax_error(message) {
+        return ErrorCode::InvalidClause;
+    }
+    find_semantic_pattern(message)
+        .map(|sp| sp.code)
+        .unwrap_or(ErrorCode::ExecutionError)
+}
+
 /// Checks if an error message represents a query syntax, semantic, or constraint error.
 ///
 /// In graph databases and web services, semantic query errors must never trip
@@ -692,6 +754,46 @@ mod tests {
         assert_eq!(router.state(), CircuitState::Closed);
         assert_eq!(router.route(), BackendRoute::Native);
         assert_eq!(router.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn native_database_message_matches_bridge_sqlstate_classification() {
+        assert_eq!(
+            classify_native_database_message(
+                "ERROR: canceling statement due to statement timeout (SQLSTATE 57014)"
+            ),
+            ErrorCode::Timeout
+        );
+        assert!(!is_semantic_error("timed out (SQLSTATE 57014)"));
+
+        for (message, expected) in [
+            (
+                "connection failure (SQLSTATE 08006)",
+                ErrorCode::ConnectionFailed,
+            ),
+            (
+                "current transaction is aborted (SQLSTATE 25P02)",
+                ErrorCode::TransactionError,
+            ),
+            (
+                "deadlock detected (SQLSTATE 40P01)",
+                ErrorCode::ExecutionError,
+            ),
+            (
+                "password authentication failed for user (SQLSTATE 28P01)",
+                ErrorCode::AuthenticationFailed,
+            ),
+            (
+                "Invalid input 'RETRUN': expected end of input, errCtx: RETRUN 1, pos 0",
+                ErrorCode::InvalidClause,
+            ),
+        ] {
+            assert_eq!(
+                classify_native_database_message(message),
+                expected,
+                "{message}"
+            );
+        }
     }
 
     #[test]
