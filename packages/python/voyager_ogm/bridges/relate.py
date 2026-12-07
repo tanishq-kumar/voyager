@@ -15,7 +15,7 @@ from voyager_ogm.bridges.base import (
     _infer_record_columns,
     validate_pagination_parameters,
 )
-from voyager_ogm.codecs import arrow_table_to_polars, records_to_arrow, records_to_polars
+from voyager_ogm.codecs import records_to_arrow, records_to_polars
 from voyager_ogm.entities import convert_driver_value
 from voyager_ogm.errors import _transaction_error
 from voyager_ogm.ingestion import BulkIngestionPlan
@@ -149,7 +149,11 @@ class RelateBridge:
     def execute_to_polars(
         self, statement: str, parameters: dict[str, Any] | None = None
     ) -> pl.DataFrame:
-        """Executes a Cypher statement and streams results directly into a Polars DataFrame via zero-copy Arrow IPC.
+        """Executes a Cypher statement and returns the canonical Polars DataFrame.
+
+        Uses the same record normalization and Arrow encoder as
+        :meth:`execute_to_arrow` so paths, points, durations, nodes and
+        relationships keep the values and shapes the other formats return.
 
         Args:
             statement: Cypher statement.
@@ -158,19 +162,7 @@ class RelateBridge:
         Returns:
             Polars DataFrame containing result records.
         """
-        params = _adapt_relate_parameters(parameters or {})
-        if hasattr(self.con, "execute"):
-            res = self.con.execute(statement, params)
-            if hasattr(res, "to_arrow"):
-                try:
-                    return arrow_table_to_polars(res.to_arrow())
-                except Exception:
-                    pass
-            cols = _relate_result_columns(res)
-            records = getattr(res, "fetchall", lambda: getattr(res, "data", []))()
-            normalized = [_normalize_relate_record(r) for r in records]
-            return records_to_polars(BridgeResult(normalized, columns=cols))
-        return pl.DataFrame()
+        return records_to_polars(self.execute(statement, parameters))
 
     def execute_bulk(
         self,

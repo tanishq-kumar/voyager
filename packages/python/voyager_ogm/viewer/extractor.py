@@ -140,8 +140,24 @@ def extract_graph_entities_from_records(
                     found = True
             return found
         if isinstance(val, dict):
-            if "labels" in val or "_labels" in val or "label" in val:
-                n_id = str(val.get("id", val.get("_id", fallback_key)))
+            kind = str(val.get("kind", "")).lower()
+            is_node = kind == "node" or (
+                ("labels" in val or "_labels" in val)
+                and any(key in val for key in ("properties", "id", "_id", "element_id"))
+            )
+            is_relationship = kind == "relationship" or (
+                ("type" in val or "_type" in val)
+                and any(key in val for key in ("start", "source", "start_node_id", "start_id"))
+                and any(key in val for key in ("end", "target", "end_node_id", "end_id"))
+            )
+            if is_node:
+                raw_id = val.get("id", val.get("_id"))
+                element_id = val.get("element_id", val.get("_element_id"))
+                n_id = str(
+                    element_id
+                    if element_id is not None
+                    else (raw_id if raw_id is not None else fallback_key)
+                )
                 lbls = val.get("labels", val.get("_labels", [val.get("label", "Node")]))
                 lbl = lbls[0] if isinstance(lbls, list) and lbls else str(lbls)
                 props = dict(
@@ -154,8 +170,8 @@ def extract_graph_entities_from_records(
                         },
                     )
                 )
-                if "id" not in props and val.get("id") is not None:
-                    props["id"] = val.get("id")
+                if "id" not in props and raw_id is not None:
+                    props["id"] = raw_id
                 nodes_dict[n_id] = {
                     "id": n_id,
                     "label": lbl,
@@ -164,7 +180,7 @@ def extract_graph_entities_from_records(
                     "data": props,
                 }
                 return True
-            if "type" in val or "_type" in val:
+            if is_relationship:
                 e_type = str(val.get("type", val.get("_type", "CONNECTED_TO")))
                 src = str(
                     val.get(

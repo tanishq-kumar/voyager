@@ -523,9 +523,8 @@ def test_schema_manager_generate_pgq_schema_ddl_run_order():
     assert len(ddl) == 6
     assert ddl[0].startswith('CREATE TABLE IF NOT EXISTS "t327ordernode"')
     assert ddl[1].startswith('CREATE TABLE IF NOT EXISTS "t327_order_edge"')
-    assert ddl[2].startswith(
-        'ALTER TABLE "t327ordernode" ADD CONSTRAINT uq_t327ordernode_code UNIQUE'
-    )
+    assert ddl[2].startswith("DO $voyager$")
+    assert 'ALTER TABLE "t327ordernode" ADD CONSTRAINT uq_t327ordernode_code UNIQUE' in ddl[2]
     assert ddl[3].startswith(
         'CREATE INDEX IF NOT EXISTS idx_t327ordernode_score ON "t327ordernode"'
     )
@@ -877,7 +876,9 @@ def test_pure_ddl_generators_multi_dialect():
     sql_constraints = SchemaManager.generate_constraint_ddl(
         User, FollowsIndexed, dialect="postgres"
     )
-    assert 'ALTER TABLE "user" ADD CONSTRAINT uq_user_email UNIQUE ("email");' in sql_constraints
+    user_unique = next(s for s in sql_constraints if "uq_user_email" in s)
+    assert user_unique.startswith("DO $voyager$")
+    assert 'ALTER TABLE "user" ADD CONSTRAINT uq_user_email UNIQUE ("email");' in user_unique
 
     sql_drop_indexes = SchemaManager.generate_drop_index_ddl(
         User, FollowsIndexed, dialect="postgres"

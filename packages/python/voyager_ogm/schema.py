@@ -125,6 +125,13 @@ def _is_idempotent_ddl_error(exc: BaseException, dialect: str, is_drop: bool = F
                 "there is an existing",
             )
         )
+    if dialect_norm in _PGQ_DIALECTS or dialect_norm in _DUCKDB_DIALECTS:
+        # PostgreSQL has no ADD CONSTRAINT IF NOT EXISTS and DuckDB FTS pragmas
+        # have no conditional form; absorb the documented duplicate/missing
+        # object errors so a second apply/drop is a no-op.
+        if is_drop:
+            return "does not exist" in msg or "not found" in msg
+        return "already exists" in msg or "already exists on table" in msg
     return False
 
 
@@ -969,7 +976,12 @@ class SchemaManager:
         )
         applied = cls.generate_index_ddl(*models, dialect=dialect, graph_name=target_graph)
         for stmt in applied:
-            session.execute(stmt)
+            try:
+                session.execute(stmt)
+            except Exception as exc:
+                if _is_idempotent_ddl_error(exc, dialect=dialect, is_drop=False):
+                    continue
+                raise
         return applied
 
     @classmethod
@@ -980,7 +992,11 @@ class SchemaManager:
         include_type_constraints: bool = False,
         graph_name: str | None = None,
     ) -> list[str]:
-        """Drops only CONSTRAINT statements from the database session.
+        """Drops only the generated CONSTRAINT statements from the database session.
+
+        Constraint names are the deterministic names Voyager generates for the
+        models; constraints created under other names are not listed from the
+        catalog and are left in place.
 
         Args:
             session: Active Voyager database session.
@@ -1247,7 +1263,12 @@ class SchemaManager:
         *models: type[Node] | type[Relationship],
         include_type_constraints: bool = False,
     ) -> list[str]:
-        """Drops all constraints and indexes for the specified models.
+        """Drops the generated constraints and indexes for the specified models.
+
+        The dropped names are the deterministic names produced by Voyager
+        (``constraint_<label>_<prop>_<kind>``, ``uq_<table>_<prop>`` and the
+        matching index names). Catalog objects created under other names are
+        intentionally left in place.
 
         Args:
             session: Active Voyager database session.

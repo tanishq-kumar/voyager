@@ -898,12 +898,13 @@ class Query:
 
         For openCypher / Neo4j 5+, emits:
             `CALL db.index.vector.queryNodes(index_name, k, query_vector) YIELD node, score`
+            and `db.index.vector.queryRelationships` when the target is a Relationship.
 
         For Memgraph (v3.2+), emits:
             `CALL vector_search.search(index_name, k, query_vector) YIELD node, similarity AS score`
 
         Args:
-            index_or_model: Target vector index name (str) or a Node model class declaring a VectorProperty.
+            index_or_model: Target vector index name (str) or a Node / Relationship model class declaring a VectorProperty.
             query_vector: Dense embedding vector to query with (list of floats).
             k: Top-k nearest neighbors to retrieve (default: 10).
             yield_node: Yielded variable alias for the matched entity node (default: 'node').
@@ -914,16 +915,28 @@ class Query:
             The Query instance chained with the vector search procedure call and YIELD clause.
         """
         index_name: str
+        is_relationship = False
         if isinstance(index_or_model, str):
             from voyager_ogm.schema import SchemaRegistry, canonical_vector_index_name
 
             reg = SchemaRegistry.global_registry()
-            node_schema = reg.get_node(index_or_model) if reg.has_node(index_or_model) else None
-            if node_schema is not None:
+            rel_schema = (
+                reg.get_relationship(index_or_model)
+                if reg.has_relationship(index_or_model)
+                else None
+            )
+            node_schema = (
+                None
+                if rel_schema is not None
+                else (reg.get_node(index_or_model) if reg.has_node(index_or_model) else None)
+            )
+            schema = rel_schema if rel_schema is not None else node_schema
+            if schema is not None:
+                is_relationship = rel_schema is not None
                 vec_field = next(
                     (
                         f
-                        for f in node_schema.get("fields", {}).values()
+                        for f in schema.get("fields", {}).values()
                         if f.get("index_type") == "VECTOR" or f.get("dimensions") is not None
                     ),
                     None,
@@ -931,17 +944,25 @@ class Query:
                 if vec_field and vec_field.get("index_name"):
                     index_name = vec_field["index_name"]
                 elif vec_field:
-                    primary_lbl = node_schema.get("labels", [index_or_model])[0]
+                    label = (
+                        schema.get("type_name", index_or_model)
+                        if is_relationship
+                        else schema.get("labels", [index_or_model])[0]
+                    )
                     index_name = canonical_vector_index_name(
-                        primary_lbl, vec_field["name"], dialect=dialect
+                        label, vec_field["name"], dialect=dialect
                     )
                 else:
                     index_name = index_or_model
             else:
                 index_name = index_or_model
         elif hasattr(index_or_model, "_schema_fields"):
-            from voyager_ogm.schema import canonical_vector_index_name
+            from voyager_ogm.schema import (
+                _is_relationship_model,
+                canonical_vector_index_name,
+            )
 
+            is_relationship = _is_relationship_model(index_or_model)
             fields = getattr(index_or_model, "_schema_fields", {})
             vec_prop = None
             for f in fields.values():
@@ -951,11 +972,22 @@ class Query:
             if vec_prop is not None and getattr(vec_prop, "index_name", None):
                 index_name = vec_prop.index_name
             else:
-                label = getattr(
-                    index_or_model,
-                    "_cached_label",
-                    getattr(index_or_model, "__name__", "Node"),
-                )
+                if is_relationship:
+                    label = getattr(
+                        index_or_model,
+                        "_cached_type",
+                        getattr(
+                            index_or_model,
+                            "__type__",
+                            getattr(index_or_model, "__name__", "REL").upper(),
+                        ),
+                    )
+                else:
+                    label = getattr(
+                        index_or_model,
+                        "_cached_label",
+                        getattr(index_or_model, "__name__", "Node"),
+                    )
                 prop_name = getattr(vec_prop, "name", "embedding") if vec_prop else "embedding"
                 index_name = canonical_vector_index_name(label, prop_name, dialect=dialect)
         else:
@@ -966,19 +998,22 @@ class Query:
         else:
             q = self
 
-        node_yield = f"node AS {yield_node}" if yield_node != "node" else "node"
+        yielded = "relationship" if is_relationship else "node"
+        node_yield = f"{yielded} AS {yield_node}" if yield_node != yielded else yielded
         if dialect.lower() == "memgraph":
             score_yield = (
                 f"similarity AS {yield_score}" if yield_score != "similarity" else "similarity"
             )
-            return q.call("vector_search.search", index_name, k, query_vector).yield_(
-                node_yield, score_yield
-            )
+            procedure = "vector_search.search_edges" if is_relationship else "vector_search.search"
+            return q.call(procedure, index_name, k, query_vector).yield_(node_yield, score_yield)
 
         score_yield = f"score AS {yield_score}" if yield_score != "score" else "score"
-        return q.call("db.index.vector.queryNodes", index_name, k, query_vector).yield_(
-            node_yield, score_yield
+        procedure = (
+            "db.index.vector.queryRelationships"
+            if is_relationship
+            else "db.index.vector.queryNodes"
         )
+        return q.call(procedure, index_name, k, query_vector).yield_(node_yield, score_yield)
 
     @hybridmethod
     def fulltext_search(

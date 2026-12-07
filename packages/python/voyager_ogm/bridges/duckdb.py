@@ -974,17 +974,18 @@ class DuckDbBridge:
                     self._fallback_bulk_ingest(statement, batch_data)
         else:
             statement = plan_or_statement.statement
+            column_types = getattr(plan_or_statement, "column_types", None)
             for batch_item in plan_or_statement:
                 total_batches += 1
                 batch_data = batch_item.parameters.get("batch", [])
                 total_records += len(batch_data)
                 if _CYPHER_BULK_STATEMENT_PATTERN.match(batch_item.statement):
-                    self._fallback_bulk_ingest(batch_item.statement, batch_data)
+                    self._fallback_bulk_ingest(batch_item.statement, batch_data, column_types)
                     continue
                 try:
                     self.con.execute(batch_item.statement, batch_item.parameters)
                 except Exception:
-                    self._fallback_bulk_ingest(batch_item.statement, batch_data)
+                    self._fallback_bulk_ingest(batch_item.statement, batch_data, column_types)
 
         return BulkExecutionResult(
             total_batches=total_batches,
@@ -993,7 +994,12 @@ class DuckDbBridge:
             statement=statement,
         )
 
-    def _fallback_bulk_ingest(self, statement: str, batch_data: list[dict[str, Any]]) -> None:
+    def _fallback_bulk_ingest(
+        self,
+        statement: str,
+        batch_data: list[dict[str, Any]],
+        column_types: dict[str, str] | None = None,
+    ) -> None:
         """Fallback for relational graph tables in DuckDB when raw Cypher UNWIND is executed."""
         if not batch_data:
             return
@@ -1011,13 +1017,16 @@ class DuckDbBridge:
         try:
             tables = [r[0] for r in self.con.execute("SHOW TABLES").fetchall()]
             if table_name not in tables:
-                cols = tbl.column_names
+                # Use the model's declared field types so integers, floats and
+                # booleans stay comparable in SQL; undeclared columns stay text.
+                declared = column_types or {}
                 col_defs = []
-                for col in cols:
+                for col in tbl.column_names:
+                    col_type = declared.get(col, "VARCHAR")
                     if col == "id":
-                        col_defs.append(f"{col} VARCHAR PRIMARY KEY")
+                        col_defs.append(f"{col} {col_type} PRIMARY KEY")
                     else:
-                        col_defs.append(f"{col} VARCHAR")
+                        col_defs.append(f"{col} {col_type}")
                 self.con.execute(f"CREATE TABLE IF NOT EXISTS {table_name} ({', '.join(col_defs)})")
 
             self.con.execute(

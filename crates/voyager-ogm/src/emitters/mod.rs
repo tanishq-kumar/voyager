@@ -21,8 +21,8 @@ pub use ddl::{
     emit_rel_constraint_ddl, emit_rel_constraint_ddl_with_graph, emit_rel_drop_constraint_ddl,
     emit_rel_drop_constraint_ddl_with_graph, emit_rel_drop_index_ddl,
     emit_rel_drop_index_ddl_with_graph, emit_rel_index_ddl, emit_rel_index_ddl_with_graph,
-    emit_rel_table_ddl, emit_table_ddl, field_type_to_sql, pgq_edge_sequence_name,
-    resolve_edge_surrogate_key_name,
+    emit_rel_table_ddl, emit_table_ddl, field_type_to_sql, field_type_to_sql_field,
+    pgq_edge_sequence_name, resolve_edge_surrogate_key_name,
 };
 pub use iso_gql::IsoGqlEmitter;
 pub use sql_pgq::{SqlPgqEmitter, SqlPgqFlavor};
