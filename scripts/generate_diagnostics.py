@@ -38,12 +38,15 @@ def load_registry_entries(registry_path: Path = DEFAULT_REGISTRY) -> list[dict[s
 
 def partition_entries(
     entries: list[dict[str, Any]],
-) -> tuple[list[tuple[str, str, str]], list[str], list[str], list[str], list[tuple[str, str]]]:
+) -> tuple[
+    list[tuple[str, str, str]], list[str], list[str], list[str], list[str], list[tuple[str, str]]
+]:
     """Partitions registry entries into Rust variants, Python sets, and all cause kinds."""
     rust_variants: list[tuple[str, str, str]] = []
     error_codes: list[str] = []
     warning_codes: list[str] = []
     conformance_codes: list[str] = []
+    migration_lint_codes: list[str] = []
     all_cause_kinds: list[tuple[str, str]] = []
 
     for entry in entries:
@@ -62,18 +65,28 @@ def partition_entries(
             rust_variants.append((code_to_rust_variant(code), code, cause_kind))
 
         if raised_as == "report":
-            conformance_codes.append(code)
+            if entry.get("report_source") == "migrations":
+                migration_lint_codes.append(code)
+            else:
+                conformance_codes.append(code)
         if severity == "error":
             error_codes.append(code)
         elif severity == "warning" and raised_as == "warning":
             warning_codes.append(code)
 
-    return rust_variants, error_codes, warning_codes, conformance_codes, all_cause_kinds
+    return (
+        rust_variants,
+        error_codes,
+        warning_codes,
+        conformance_codes,
+        migration_lint_codes,
+        all_cause_kinds,
+    )
 
 
 def render_rust_table(entries: list[dict[str, Any]]) -> str:
     """Renders `crates/voyager-ogm/src/error_codes_gen.rs` from registry entries."""
-    rust_variants, _, _, _, all_cause_kinds = partition_entries(entries)
+    rust_variants, _, _, _, _, all_cause_kinds = partition_entries(entries)
 
     all_lines = "\n".join(f"        Self::{variant}," for variant, _, _ in rust_variants)
     as_str_lines = "\n".join(
@@ -207,7 +220,9 @@ def _render_py_frozenset(name: str, doc: str, codes: list[str]) -> str:
 
 def render_python_table(entries: list[dict[str, Any]]) -> str:
     """Renders `packages/python/voyager_ogm/_diagnostics_gen.py` from registry entries."""
-    _, error_codes, warning_codes, conformance_codes, _ = partition_entries(entries)
+    _, error_codes, warning_codes, conformance_codes, migration_lint_codes, _ = partition_entries(
+        entries
+    )
 
     parts = [
         '"""Generated diagnostic code tables from `spec/diagnostics/registry.toml`.\n\n'
@@ -232,8 +247,16 @@ def render_python_table(entries: list[dict[str, Any]]) -> str:
             conformance_codes,
         ),
         "\n",
-        "#: Union of all registered error, warning, and conformance report codes.\n"
-        "DIAGNOSTIC_CODES: frozenset[str] = ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES\n",
+        _render_py_frozenset(
+            "MIGRATION_LINT_CODES",
+            'Report-only migration lint diagnostic codes (`raised_as = "report"`, `report_source = "migrations"` in `registry.toml`).',
+            migration_lint_codes,
+        ),
+        "\n",
+        "#: Union of all registered error, warning, conformance, and migration lint codes.\n"
+        "DIAGNOSTIC_CODES: frozenset[str] = (\n"
+        "    ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES | MIGRATION_LINT_CODES\n"
+        ")\n",
     ]
     return "".join(parts)
 

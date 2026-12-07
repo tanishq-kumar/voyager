@@ -10,6 +10,7 @@ from voyager_ogm import (
     CONFORMANCE_CODES,
     DIAGNOSTIC_CODES,
     ERROR_CODES,
+    MIGRATION_LINT_CODES,
     WARNING_CODES,
     VoyagerDriverWarning,
     VoyagerMigrationWarning,
@@ -39,12 +40,16 @@ class TestVoyagerWarningsAndSilencing:
         ):
             assert issubclass(cls, VoyagerWarning)
             assert issubclass(cls, UserWarning)
-        assert DIAGNOSTIC_CODES == ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES
+        assert DIAGNOSTIC_CODES == (
+            ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES | MIGRATION_LINT_CODES
+        )
         assert "DUCKDB_UNION_POLARS_FALLBACK" in WARNING_CODES
         assert "PROFILE_GUARDRAIL_NOT_ENFORCED" not in WARNING_CODES
         assert "MIGRATION_STEP_WARNING" in WARNING_CODES
         assert "UNDECLARED_PROPERTY" in CONFORMANCE_CODES
         assert "UNDIRECTED_TRAVERSAL" in CONFORMANCE_CODES
+        assert "MISSING_DOWNGRADE" in MIGRATION_LINT_CODES
+        assert "MISSING_DOWNGRADE" not in CONFORMANCE_CODES
         assert "UNDECLARED_PROPERTY" not in WARNING_CODES
         assert "UNDIRECTED_TRAVERSAL" not in WARNING_CODES
         assert "INVALID_SPEC" in ERROR_CODES
@@ -163,6 +168,11 @@ class TestVoyagerWarningsAndSilencing:
     def test_silence_warning_rejects_conformance_report_codes(self) -> None:
         for report_code in ("UNDECLARED_PROPERTY", "UNDIRECTED_TRAVERSAL"):
             with pytest.raises(ValueError, match="conformance report code"):
+                silence_warning(report_code)
+
+    def test_silence_warning_rejects_migration_lint_report_codes(self) -> None:
+        for report_code in ("MISSING_DOWNGRADE", "UNSUPPORTED_BY_ENGINE"):
+            with pytest.raises(ValueError, match="migration lint report code"):
                 silence_warning(report_code)
 
     def test_no_raw_user_warning_calls_in_package(self) -> None:

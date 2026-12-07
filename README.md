@@ -208,8 +208,8 @@ voyager validate query.spec.json
 ```
 
 Validation is silent on success. On failure it prints
-`<json-pointer>: <message> (<ERROR_CODE>)` to stderr and exits `1`, so it works
-as a CI gate.
+`error: validate: <json-pointer>: <message> (<ERROR_CODE>)` to stderr and exits
+`1`, so it works as a CI gate.
 
 `doctor` reports build facts, or checks a live connection:
 
@@ -234,12 +234,14 @@ of `export_schema`:
 voyager introspect --uri bolt://localhost:7688 --format json
 ```
 
-Exit codes are `0` for success, `1` for an invalid spec, a rejected
-compilation, a failed `fmt --check`, or an unknown diagnostic code, `2` for a
-usage error (including missing or empty input, unknown dialects, and
-`NON_INTERACTIVE_PROMPT`), `3` for a connection, check or catalog query failure,
-`4` for an input/output error, and `5` for an engine `introspect` does not
-support. Every subcommand lists them in `--help`.
+Exit codes are `0` for success, `1` for an invalid spec, schema, rejected
+compilation, failed `fmt`/migration check, or internal compiler error, `2` for a
+usage or configuration error (including missing or empty input, missing URIs,
+unknown dialects or profiles, missing credentials, an unknown diagnostic code,
+and `NON_INTERACTIVE_PROMPT`), `3` for a connection, authentication, timeout,
+execution, lock, or guardrail failure, `4` for an input/output or path error,
+`5` for an unsupported dialect, engine, or feature, and `130` for Ctrl-C. Every
+subcommand lists them in `--help`.
 
 For local development setup (building the Python extension from source, test databases, and contribution guidelines), see [**CONTRIBUTING.md**](https://github.com/tanishq-kumar/voyager/blob/main/CONTRIBUTING.md).
 

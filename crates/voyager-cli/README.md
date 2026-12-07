@@ -95,12 +95,12 @@ Every subcommand documents the same exit codes in `--help`:
 | Code | Meaning |
 | :--- | :--- |
 | `0` | Success |
-| `1` | Invalid Query Spec document, malformed JSON, a compilation the dialect rejects, a failed `fmt --check`, or an unknown `errors` code |
-| `2` | Usage error, including unknown flags, a missing input, empty piped stdin, an unknown or empty dialect list, and a non-interactive confirmation prompt (`NON_INTERACTIVE_PROMPT`) |
-| `3` | Connection, check, catalog query or execution failure in `doctor`, `introspect`, `exec` or `explain` (invalid URI, unsupported protocol, connect/auth/ping failure, missing property graph, rejected statement) |
-| `4` | Input/output error, such as an unreadable spec or query file |
-| `5` | `introspect` does not support the engine (Apache AGE, DuckDB, PostgreSQL without SQL/PGQ) |
-| `130` | `exec` or `explain` was cancelled by Ctrl-C |
+| `1` | Invalid Query Spec document, schema, or compilation rejection; a failed `fmt` or migration check; an internal compiler error |
+| `2` | Usage or configuration error, including unknown flags, a missing input or URI, empty piped stdin, an unknown or empty dialect list, an unknown `errors` code, a missing or unknown profile, malformed configuration, missing credentials, and a non-interactive confirmation prompt (`NON_INTERACTIVE_PROMPT`) |
+| `3` | Connection, authentication, TLS, timeout, catalog query, execution, lock, or guardrail failure (`read_only`, `protected`, `MIGRATION_GUARDRAIL_BLOCKED`) |
+| `4` | Input/output or path error, such as a missing `--env-file`, an unreadable spec or query file, or an unwritable output target |
+| `5` | Unsupported valid dialect, engine, or feature (for example `introspect` on Apache AGE, DuckDB, or PostgreSQL without SQL/PGQ, or a build without the requested driver) |
+| `130` | Cancelled by Ctrl-C |
 
 `--format` is a per-subcommand option (not a global flag), so place it after
 the subcommand: `voyager compile --format json`, not `voyager --format json
@@ -110,10 +110,11 @@ subcommand that supports JSON, including `doctor` and `validate`; pass
 
 `validate` succeeds silently and exits `0`, so it can run in CI pipelines
 without extra output. A validation failure prints one line to stderr in the
-form `<json-pointer>: <message> (<ERROR_CODE>)`, and exits `1`:
+form `error: <command>: <json-pointer>: <message> (<ERROR_CODE>)`, and exits
+`1`:
 
 ```text
-/bogus: Invalid query spec at '/bogus': Unknown root key 'bogus' in query spec dictionary (INVALID_SPEC)
+error: validate: /bogus: Unknown root key 'bogus' in query spec dictionary (INVALID_SPEC)
 ```
 
 A failure at the document root uses `<root>` in place of the JSON pointer.
@@ -457,8 +458,8 @@ sends a `ping` (a trivial round trip), and reports:
 Credentials are optional. A URI can carry them in its userinfo, `--username`
 overrides the URI username, and `--password-env VAR` reads the password from an
 environment variable. Passwords are never accepted on the command line and the
-CLI does not prompt for one; an unset environment variable is a check failure
-(exit `3`).
+CLI does not prompt for one; an unset environment variable is a usage error
+(exit `2`, `MISSING_CREDENTIALS`).
 
 With no username and no password, `doctor` connects without authentication.
 Each protocol does this differently:
@@ -561,7 +562,7 @@ voyager errors --format json      # every entry with code, severity, cause, fix,
 
 The registry is generated from `spec/diagnostics/registry.toml` into the
 published `voyager-ogm` crate, so `errors` works offline and from an installed
-binary. Unknown codes exit `1` with `INVALID_INPUT`.
+binary. Unknown codes exit `2` with `INVALID_INPUT`.
 
 ## `voyager completions`
 

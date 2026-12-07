@@ -268,4 +268,9 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("POSTGRES_PGQ_UNSUPPORTED", "engine"),
     ("ROW_LIMIT_REACHED", "user"),
     ("PROFILE_GUARDRAIL_OVERRIDDEN", "user"),
+    ("MISSING_CHECKSUM_MANIFEST", "user"),
+    ("EMPTY_REVISION", "user"),
+    ("MISSING_DOWNGRADE", "user"),
+    ("DESTRUCTIVE_UPGRADE_STEP", "user"),
+    ("UNSUPPORTED_BY_ENGINE", "engine"),
 ];

@@ -3,8 +3,9 @@
 use clap::Args;
 use serde_json::{Value, json};
 
+use crate::OutputFormat;
+use crate::error::Failure;
 use crate::output::OutputWriter;
-use crate::{EXIT_INVALID_SPEC, Failure, OutputFormat};
 use voyager_ogm::diagnostics::{DIAGNOSTICS, DiagnosticEntry, REGISTRY_RETIRED, REGISTRY_VERSION};
 
 #[derive(Args, Debug)]
@@ -75,13 +76,9 @@ pub(crate) fn run_errors(args: ErrorsArgs, out: &OutputWriter) -> Result<(), Fai
         let msg = format!(
             "unknown diagnostic code '{requested}'; run `voyager errors` to list registered codes"
         );
-        return Err(Failure::new(
-            EXIT_INVALID_SPEC,
-            voyager_ogm::ErrorCode::InvalidInput,
-            msg.clone(),
-        )
-        .with_text_message(format!("{msg} (INVALID_INPUT)"))
-        .with_context("code", Value::String(requested.to_string())));
+        return Err(Failure::new(voyager_ogm::ErrorCode::InvalidInput, msg)
+            .with_command("errors")
+            .with_context("code", Value::String(requested.to_string())));
     };
 
     match fmt {

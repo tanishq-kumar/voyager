@@ -12,8 +12,9 @@ use voyager_ogm::config::{
     schema_command_trust_mismatch, trust_project_with_bindings,
 };
 
+use crate::OutputFormat;
+use crate::error::Failure;
 use crate::output::OutputWriter;
-use crate::{EXIT_CHECK, EXIT_INVALID_SPEC, EXIT_IO, Failure, OutputFormat};
 
 #[derive(Args, Debug)]
 pub(crate) struct InitArgs {
@@ -72,6 +73,12 @@ pub(crate) enum ConfigCommands {
 }
 
 impl ConfigArgs {
+    pub(crate) fn label(&self) -> &'static str {
+        match &self.action {
+            ConfigCommands::Show { .. } => "config show",
+        }
+    }
+
     pub(crate) fn output_format(&self) -> Option<OutputFormat> {
         match &self.action {
             ConfigCommands::Show { format, .. } => *format,
@@ -99,19 +106,17 @@ pub(crate) struct TrustArgs {
 }
 
 pub(crate) fn map_config_err(command: &str, err: voyager_ogm::Error) -> Failure {
-    let code = err.code();
-    let exit_code = match code {
-        voyager_ogm::ErrorCode::IoError | voyager_ogm::ErrorCode::InvalidPath => EXIT_IO,
-        voyager_ogm::ErrorCode::MissingCredentials => EXIT_CHECK,
-        _ => EXIT_INVALID_SPEC,
-    };
-    let msg = format!("{command}: {err}");
-    Failure::new(exit_code, code, msg.clone())
-        .with_text_message(format!("{msg} ({code})"))
-        .with_context("command", Value::String(command.to_string()))
+    Failure::new(err.code(), err.to_string()).with_command(command)
 }
 
 pub(crate) fn run_init(args: InitArgs, out: &OutputWriter) -> Result<(), Failure> {
+    args.dialect
+        .parse::<voyager_ogm::Dialect>()
+        .map_err(|error| {
+            Failure::new(voyager_ogm::ErrorCode::InvalidInput, error.to_string())
+                .with_command("init")
+                .with_context("dialect", Value::String(args.dialect.clone()))
+        })?;
     let fmt = args.format.unwrap_or(out.settings().format);
     let mut force = args.force;
     if !force {
@@ -127,7 +132,9 @@ pub(crate) fn run_init(args: InitArgs, out: &OutputWriter) -> Result<(), Failure
             target.is_file()
         };
         if has_existing_config
-            && out.confirm(&format!("Overwrite existing {}?", target.display()))?
+            && out
+                .confirm(&format!("Overwrite existing {}?", target.display()))
+                .map_err(|failure| failure.with_default_command("init"))?
         {
             force = true;
         }

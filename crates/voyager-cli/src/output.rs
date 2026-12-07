@@ -14,7 +14,8 @@ use std::time::Duration;
 use clap::ValueEnum;
 use serde_json::{Value, json};
 
-use crate::{EXIT_USAGE, Failure, OutputFormat, render_json};
+use crate::error::{EXIT_CANCELLED, Failure};
+use crate::{OutputFormat, render_json};
 
 /// Serializes writes that may clear or redraw the active spinner line.
 static STDERR_GUARD: Mutex<()> = Mutex::new(());
@@ -193,7 +194,7 @@ pub(crate) fn clear_spinner_and_exit_130() -> ! {
     if let Ok(_guard) = STDERR_GUARD.try_lock() {
         clear_spinner_locked();
     }
-    std::process::exit(130);
+    std::process::exit(i32::from(EXIT_CANCELLED));
 }
 
 /// Installs a panic hook that clears the spinner line before reporting the panic.
@@ -309,6 +310,7 @@ impl OutputWriter {
         }
     }
 
+    #[cfg(feature = "shell")]
     pub(crate) fn err_line(&self, message: &str) {
         let message = sanitize_terminal_text(message, false);
         let styled = if let Some(rest) = message.strip_prefix("error:") {
@@ -322,7 +324,7 @@ impl OutputWriter {
     pub(crate) fn emit_failure(&self, failure: &Failure) {
         match self.settings.format {
             OutputFormat::Text => {
-                let text = sanitize_terminal_text(failure.text(), false);
+                let text = sanitize_terminal_text(&failure.format_text(), false);
                 let rendered = if self.settings.stderr_color {
                     if let Some((head, tail)) = text.split_once(':') {
                         format!("{}:{tail}", self.style_stderr(StyleRole::Error, head))
@@ -403,13 +405,10 @@ impl OutputWriter {
             let msg = format!(
                 "cannot prompt for confirmation ({prompt}) in non-interactive mode; pass --yes to confirm"
             );
-            return Err(Failure::new(
-                EXIT_USAGE,
-                voyager_ogm::ErrorCode::NonInteractivePrompt,
-                msg.clone(),
-            )
-            .with_text_message(format!("{msg} (NON_INTERACTIVE_PROMPT)"))
-            .with_context("prompt", json!(prompt)));
+            return Err(
+                Failure::new(voyager_ogm::ErrorCode::NonInteractivePrompt, msg)
+                    .with_context("prompt", json!(prompt)),
+            );
         }
 
         {
@@ -421,11 +420,10 @@ impl OutputWriter {
 
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line).map_err(|error| {
-            Failure::io(
+            Failure::new(
                 voyager_ogm::ErrorCode::IoError,
                 format!("failed reading confirmation input: {error}"),
             )
-            .with_text_message(format!("error: failed reading confirmation input: {error}"))
         })?;
         let trimmed = line.trim();
         Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))

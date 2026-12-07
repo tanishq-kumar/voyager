@@ -23,11 +23,9 @@ use voyager_ogm::migrations::{
 use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::schema_ir::SchemaDocument;
 
+use crate::error::Failure;
 use crate::output::OutputWriter;
-use crate::{
-    EXIT_CHECK, EXIT_INVALID_SPEC, EXIT_IO, EXIT_UNSUPPORTED, EXIT_USAGE, Failure, OutputFormat,
-    connection_uri_with_config, read_input,
-};
+use crate::{OutputFormat, connection_uri_with_config, read_input};
 
 #[derive(Args, Debug)]
 pub(crate) struct MigrateArgs {
@@ -553,6 +551,22 @@ pub(crate) enum ProgressCommands {
 }
 
 impl MigrateArgs {
+    pub(crate) fn label(&self) -> String {
+        match &self.action {
+            MigrateCommands::Status { .. } => "migrate status".to_string(),
+            MigrateCommands::Plan { .. } => "migrate plan".to_string(),
+            MigrateCommands::Apply { .. } => "migrate apply".to_string(),
+            MigrateCommands::Downgrade { .. } => "migrate downgrade".to_string(),
+            MigrateCommands::Lint { .. } => "migrate lint".to_string(),
+            MigrateCommands::Validate { .. } => "migrate validate".to_string(),
+            MigrateCommands::Drift { .. } => "migrate drift".to_string(),
+            MigrateCommands::Unlock { .. } => "migrate unlock".to_string(),
+            MigrateCommands::Progress {
+                action: ProgressCommands::Clear { .. },
+            } => "migrate progress clear".to_string(),
+        }
+    }
+
     pub(crate) fn output_format(&self) -> Option<OutputFormat> {
         match &self.action {
             MigrateCommands::Status { format, .. }
@@ -570,54 +584,43 @@ impl MigrateArgs {
     }
 }
 
-fn exit_code_for_error(code: voyager_ogm::ErrorCode) -> u8 {
-    use voyager_ogm::ErrorCode;
-    match code {
-        ErrorCode::UnsupportedFeature | ErrorCode::UnsupportedDialect => EXIT_UNSUPPORTED,
-        ErrorCode::IoError | ErrorCode::InvalidPath => EXIT_IO,
-        ErrorCode::InvalidSpec
-        | ErrorCode::InvalidSchema
-        | ErrorCode::MigrationError
-        | ErrorCode::MigrationChecksumMismatch
-        | ErrorCode::MigrationGuardrailBlocked
-        | ErrorCode::MigrationInProgress
-        | ErrorCode::MigrationCheckFailed
-        | ErrorCode::ConfigError
-        | ErrorCode::UntrustedSchemaCommand => EXIT_INVALID_SPEC,
-        _ => EXIT_CHECK,
-    }
-}
-
 fn map_core_err(command: &str, err: voyager_ogm::Error) -> Failure {
-    let code = err.code();
-    let msg = format!("migrate {command}: {err}");
-    Failure::new(exit_code_for_error(code), code, msg.clone())
-        .with_text_message(format!("{msg} ({code})"))
-        .with_context("command", Value::String(format!("migrate {command}")))
+    Failure::new(err.code(), err.to_string()).with_command(format!("migrate {command}"))
 }
 
 fn map_net_err(command: &str, err: NetError) -> Failure {
-    let code = err.code();
-    let msg = format!("migrate {command}: {}", describe_error(&err));
-    Failure::new(exit_code_for_error(code), code, msg.clone())
-        .with_text_message(format!("{msg} ({code})"))
-        .with_context("command", Value::String(format!("migrate {command}")))
+    Failure::new(err.code(), describe_error(&err)).with_command(format!("migrate {command}"))
 }
 
-fn parse_declared_schema(path: &str) -> Result<SchemaDocument, Failure> {
-    let text = read_input(path)?;
-    SchemaDocument::from_json_str(&text).map_err(|err| map_core_err("drift", err))
+fn invalid_input(command: &str, message: impl Into<String>) -> Failure {
+    Failure::new(voyager_ogm::ErrorCode::InvalidInput, message)
+        .with_command(format!("migrate {command}"))
+}
+
+fn parse_engine_target(command: &str, raw: &str) -> Result<EngineTarget, Failure> {
+    EngineTarget::parse(raw, None).map_err(|_| {
+        invalid_input(
+            command,
+            format!(
+                "unknown dialect '{raw}'; choose from: postgres19, duckpgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb"
+            ),
+        )
+    })
+}
+
+fn parse_declared_schema(command: &str, path: &str) -> Result<SchemaDocument, Failure> {
+    let text =
+        read_input(path).map_err(|f| f.with_default_command(format!("migrate {command}")))?;
+    SchemaDocument::from_json_str(&text).map_err(|err| map_core_err(command, err))
 }
 
 fn parse_direction(raw: &str) -> Result<MigrationDirection, Failure> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "upgrade" | "up" => Ok(MigrationDirection::Upgrade),
         "downgrade" | "down" => Ok(MigrationDirection::Downgrade),
-        _ => Err(map_core_err(
+        _ => Err(invalid_input(
             "plan",
-            voyager_ogm::Error::MigrationError(format!(
-                "Invalid direction '{raw}'; expected 'upgrade' or 'downgrade'"
-            )),
+            format!("Invalid direction '{raw}'; expected 'upgrade' or 'downgrade'"),
         )),
     }
 }
@@ -717,20 +720,19 @@ fn confirm_guardrail_loosening(
             "migrate {command}: {flag} loosens profile '{profile_name}' guardrail {guardrail} = true"
         );
         out.warn_coded("PROFILE_GUARDRAIL_OVERRIDDEN", &message);
-        if out.confirm(&format!(
-            "Loosen the {guardrail} guardrail from profile '{profile_name}'?"
-        ))? {
+        if out
+            .confirm(&format!(
+                "Loosen the {guardrail} guardrail from profile '{profile_name}'?"
+            ))
+            .map_err(|f| f.with_default_command(format!("migrate {command}")))?
+        {
             continue;
         }
-        let declined = format!(
-            "migrate {command}: {guardrail} guardrail from profile '{profile_name}' was kept"
-        );
         return Err(Failure::new(
-            EXIT_USAGE,
             voyager_ogm::ErrorCode::InvalidInput,
-            declined.clone(),
+            format!("{guardrail} guardrail from profile '{profile_name}' was kept"),
         )
-        .with_text_message(format!("{declined} (INVALID_INPUT)")));
+        .with_command(format!("migrate {command}")));
     }
     Ok(())
 }
@@ -764,7 +766,7 @@ fn resolve_schema_input(
     trust_schema_command: bool,
 ) -> Result<Option<SchemaDocument>, Failure> {
     if let Some(path) = schema_path {
-        return Ok(Some(parse_declared_schema(path)?));
+        return Ok(Some(parse_declared_schema(command, path)?));
     }
     let Some(cmd) = cfg.project.schema_command.as_deref() else {
         return Ok(None);
@@ -892,12 +894,9 @@ pub(crate) async fn run_migrate(
         } => {
             let fmt = format.unwrap_or(default_format);
             if uri.is_some() && dialect.is_some() {
-                return Err(map_core_err(
+                return Err(invalid_input(
                     "plan",
-                    voyager_ogm::Error::MigrationError(
-                        "Cannot pass both --uri and --dialect to `voyager migrate plan`"
-                            .to_string(),
-                    ),
+                    "Cannot pass both --uri and --dialect to `voyager migrate plan`",
                 ));
             }
             let dir_kind = parse_direction(&direction)?;
@@ -955,8 +954,7 @@ pub(crate) async fn run_migrate(
                 || cfg.lookup_env("VOYAGER_DIALECT").is_some()
             {
                 let dial = cli_dialect.unwrap_or_else(|| cfg.effective.dialect.clone());
-                let target =
-                    EngineTarget::parse(&dial, None).map_err(|e| map_core_err("plan", e))?;
+                let target = parse_engine_target("plan", &dial)?;
                 let chain =
                     load_migrations_dir(&migrations_dir).map_err(|e| map_core_err("plan", e))?;
                 let sum_path =
@@ -1009,12 +1007,9 @@ pub(crate) async fn run_migrate(
                 check_plan_guardrails(&compiled, &opts).map_err(|e| map_core_err("plan", e))?;
                 compiled
             } else {
-                return Err(map_core_err(
+                return Err(invalid_input(
                     "plan",
-                    voyager_ogm::Error::MigrationError(
-                        "Either --uri or --dialect must be provided to `voyager migrate plan`"
-                            .to_string(),
-                    ),
+                    "Either --uri or --dialect must be provided to `voyager migrate plan`",
                 ));
             };
             print_output(out, fmt, serde_json::to_value(&plan_result), || {
@@ -1201,7 +1196,7 @@ pub(crate) async fn run_migrate(
                 }
             });
             let target = match effective_dialect.as_deref() {
-                Some(d) => Some(EngineTarget::parse(d, None).map_err(|e| map_core_err("lint", e))?),
+                Some(d) => Some(parse_engine_target("lint", d)?),
                 None => None,
             };
             let report = lint_migrations_with_sum(
@@ -1317,9 +1312,6 @@ pub(crate) async fn run_migrate(
                             "absent"
                         }
                     ));
-                    for err in &errors {
-                        out.err_line(&format!("error: {err}"));
-                    }
                 }
             }
             if !valid {
@@ -1364,12 +1356,9 @@ pub(crate) async fn run_migrate(
             let declared =
                 resolve_schema_input("drift", schema.as_deref(), &cfg, trust_schema_command)?
                     .ok_or_else(|| {
-                        map_core_err(
+                        invalid_input(
                             "drift",
-                            voyager_ogm::Error::ConfigError(
-                                "Either --schema or [project] schema_command must be configured for `voyager migrate drift`"
-                                    .to_string(),
-                            ),
+                            "Either --schema or [project] schema_command must be configured for `voyager migrate drift`",
                         )
                     })?;
             let opts = DriftOptions {
@@ -1415,11 +1404,9 @@ pub(crate) async fn run_migrate(
         } => {
             let fmt = format.unwrap_or(default_format);
             if owner.is_none() && !force {
-                return Err(map_core_err(
+                return Err(invalid_input(
                     "unlock",
-                    voyager_ogm::Error::MigrationError(
-                        "Pass --owner <id> or --force to release a migration lock".to_string(),
-                    ),
+                    "Pass --owner <id> or --force to release a migration lock",
                 ));
             }
             let cfg = load_migrate_config(
