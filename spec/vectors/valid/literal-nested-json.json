@@ -84,7 +84,7 @@
       }
     },
     "sql_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS ($__v0 AS \"m\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS ($__v0 AS \"m\"))",
       "parameters": {
         "__v0": {
           "name": "Alice",
@@ -99,7 +99,7 @@
       }
     },
     "duck_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS ($__v0 AS \"m\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS ($__v0 AS \"m\"))",
       "parameters": {
         "__v0": {
           "name": "Alice",

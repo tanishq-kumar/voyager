@@ -35,8 +35,10 @@ fn snapshot_movie_graph_co_actors() {
     );
 
     let mut pgq = SqlPgqEmitter::new("movie_graph");
-    let pgq_res = pgq.visit_query(&arena, root).unwrap();
-    assert_snapshot!("movie_co_actors_sql_pgq", pgq_res.statement);
+    let pgq_err = pgq
+        .visit_query(&arena, root)
+        .expect_err("PostgreSQL 19 rejects bounded path quantifiers");
+    assert_snapshot!("movie_co_actors_sql_pgq", format!("{pgq_err}"));
 
     let mut gql = IsoGqlEmitter::new();
     let gql_res = gql.visit_query(&arena, root).unwrap();
@@ -66,8 +68,10 @@ fn snapshot_ldbc_social_variable_paths() {
     assert_snapshot!("ldbc_social_paths_cypher", cypher_res.statement);
 
     let mut pgq = SqlPgqEmitter::new("social_graph");
-    let pgq_res = pgq.visit_query(&arena, root).unwrap();
-    assert_snapshot!("ldbc_social_paths_sql_pgq", pgq_res.statement);
+    let pgq_err = pgq
+        .visit_query(&arena, root)
+        .expect_err("PostgreSQL 19 rejects bounded path quantifiers");
+    assert_snapshot!("ldbc_social_paths_sql_pgq", format!("{pgq_err}"));
 
     let mut gql = IsoGqlEmitter::new();
     let gql_res = gql.visit_query(&arena, root).unwrap();

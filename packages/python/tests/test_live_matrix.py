@@ -1308,6 +1308,7 @@ class TestDuckDbLiveMatrix:
         assert len(res4) == 6
 
         # Scenario 5: Variable-length quantifier repetition ->{1,2}
+        # DuckPGQ keeps the bounded quantifier; PostgreSQL 19 SQL/PGQ rejects it.
         q5 = (
             Query.match(p)
             .to(Knows, "r")
@@ -1316,7 +1317,7 @@ class TestDuckDbLiveMatrix:
             .return_(source=p.name, reachable=p2.name)
             .order_by(p.name)
         )
-        res5 = session.execute(q5.compile("sql_pgq", graph_name="all_scenarios_graph"))
+        res5 = session.execute(q5.compile("duckpgq", graph_name="all_scenarios_graph"))
         assert len(res5) > 0
 
         # Scenario 6: Grouped Aggregations (COUNT, AVG, MIN, MAX, SUM) + Pagination (LIMIT/OFFSET)
@@ -1563,7 +1564,7 @@ class TestPostgres19LiveMatrix:
             )
             compiled = q.compile("sql_pgq", graph_name="live_pgq_graph")
             assert (
-                'FROM GRAPH_TABLE (live_pgq_graph MATCH (a IS "MatrixUser") -[r IS "MATRIX_FOLLOWS"]-> (b IS "MatrixUser")'
+                'FROM GRAPH_TABLE (live_pgq_graph MATCH ("a" IS "MatrixUser") -["r" IS "MATRIX_FOLLOWS"]-> ("b" IS "MatrixUser")'
                 in compiled.statement
             )
 

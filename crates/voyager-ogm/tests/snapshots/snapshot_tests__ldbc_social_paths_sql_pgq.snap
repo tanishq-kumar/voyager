@@ -1,5 +1,5 @@
 ---
 source: crates/voyager-ogm/tests/snapshot_tests.rs
-expression: pgq_res.statement
+expression: "format!(\"{pgq_err}\")"
 ---
-SELECT * FROM GRAPH_TABLE (social_graph MATCH (a IS "Person") -[r IS "KNOWS"]->{1,3} (b IS "Person") WHERE a.name = $__v0 COLUMNS (a.name AS "start_person", b.name AS "reachable_person")) ORDER BY "reachable_person" ASC NULLS LAST LIMIT 50
+Dialect 'sql_pgq' does not support feature: Variable-length path quantifier ('{1,3}') - PostgreSQL 19 SQL/PGQ rejects element pattern quantifiers, including bounded paths such as hops(1, 2)

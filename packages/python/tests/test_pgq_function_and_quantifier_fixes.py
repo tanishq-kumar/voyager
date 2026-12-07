@@ -80,16 +80,16 @@ def test_bh01_substring_zero_based_across_forms(dialect: str) -> None:
     )
     compiled = query.compile(dialect, graph_name=GRAPH_NAME)
     assert (
-        "SUBSTRING(p.name, CAST(($__v0) + 1 AS INTEGER), CAST($__v1 AS INTEGER))"
+        'SUBSTRING("p"."name", CAST(($__v0) + 1 AS INTEGER), CAST($__v1 AS INTEGER))'
         in compiled.statement
     )
-    assert "SUBSTRING(p.name, CAST(($__v2) + 1 AS INTEGER))" in compiled.statement
+    assert 'SUBSTRING("p"."name", CAST(($__v2) + 1 AS INTEGER))' in compiled.statement
     assert (
-        "SUBSTRING(p.name, CAST(($start) + 1 AS INTEGER), CAST($len AS INTEGER))"
+        'SUBSTRING("p"."name", CAST(($start) + 1 AS INTEGER), CAST($len AS INTEGER))'
         in compiled.statement
     )
     assert (
-        "SUBSTRING(p.name, CAST((p.age - $__v3) + 1 AS INTEGER), CAST($__v4 AS INTEGER))"
+        'SUBSTRING("p"."name", CAST(("p"."age" - $__v3) + 1 AS INTEGER), CAST($__v4 AS INTEGER))'
         in compiled.statement
     )
     assert compiled.parameters == {"__v0": 0, "__v1": 3, "__v2": 1, "__v3": 24, "__v4": 2}
@@ -100,10 +100,10 @@ def test_bh03_split_postgres_vs_duckpgq() -> None:
     query = Query.match(p).return_(parts=fn.split(p.name, "i"))
 
     pg = query.compile("sql_pgq", graph_name=GRAPH_NAME)
-    assert 'STRING_TO_ARRAY(p.name, $__v0) AS "parts"' in pg.statement
+    assert 'STRING_TO_ARRAY("p"."name", $__v0) AS "parts"' in pg.statement
 
     duck = query.compile("duckpgq", graph_name=GRAPH_NAME)
-    assert 'STRING_SPLIT(p.name, $__v0) AS "parts"' in duck.statement
+    assert 'STRING_SPLIT("p"."name", $__v0) AS "parts"' in duck.statement
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
@@ -116,10 +116,16 @@ def test_bh04_type_casts_emit_valid_sql_casts(dialect: str) -> None:
         as_bool=fn.to_boolean(p.bool_str),
     )
     compiled = query.compile(dialect, graph_name=GRAPH_NAME)
-    assert 'CAST(p.age AS TEXT) AS "as_str"' in compiled.statement
-    assert 'CAST(p.age_str AS BIGINT) AS "as_int"' in compiled.statement
-    assert 'CAST(p.age AS DOUBLE PRECISION) AS "as_flt"' in compiled.statement
-    assert 'CAST(p.bool_str AS BOOLEAN) AS "as_bool"' in compiled.statement
+    assert 'CAST("p"."age" AS TEXT) AS "as_str"' in compiled.statement
+    if dialect == "sql_pgq":
+        assert "TRUNC" in compiled.statement
+        assert "CASE WHEN" in compiled.statement
+        assert 'ELSE NULL END AS "as_int"' in compiled.statement
+        assert 'ELSE NULL END AS "as_flt"' in compiled.statement
+    else:
+        assert 'CAST("p"."age_str" AS BIGINT) AS "as_int"' in compiled.statement
+        assert 'CAST("p"."age" AS DOUBLE PRECISION) AS "as_flt"' in compiled.statement
+    assert 'CAST("p"."bool_str" AS BOOLEAN) AS "as_bool"' in compiled.statement
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
@@ -175,12 +181,12 @@ def test_bh06_two_arg_round_postgres_vs_duckpgq() -> None:
     query = Query.match(p).return_(r2=fn.round_(p.score, 1), r1=fn.round_(p.score))
 
     pg = query.compile("sql_pgq", graph_name=GRAPH_NAME)
-    assert 'ROUND(CAST(p.score AS NUMERIC), CAST($__v0 AS INTEGER)) AS "r2"' in pg.statement
-    assert 'ROUND(p.score) AS "r1"' in pg.statement
+    assert 'ROUND(CAST("p"."score" AS NUMERIC), CAST($__v0 AS INTEGER)) AS "r2"' in pg.statement
+    assert 'CAST(ROUND(CAST("p"."score" AS NUMERIC)) AS DOUBLE PRECISION) AS "r1"' in pg.statement
 
     duck = query.compile("duckpgq", graph_name=GRAPH_NAME)
-    assert 'ROUND(p.score, $__v0) AS "r2"' in duck.statement
-    assert 'ROUND(p.score) AS "r1"' in duck.statement
+    assert 'ROUND("p"."score", $__v0) AS "r2"' in duck.statement
+    assert 'ROUND("p"."score") AS "r1"' in duck.statement
 
 
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
@@ -191,7 +197,7 @@ def test_bh08_unbounded_hops_rejected(dialect: str, min_hops: int) -> None:
     k = ZzBhB1Knows.alias("k")
     query = Query.match(p1).to(k).hops(min_hops, None).node(p2).return_(a=p1.name, b=p2.name)
 
-    with pytest.raises(ValueError, match="upper bound"):
+    with pytest.raises(ValueError, match="quantifier"):
         query.compile(dialect, graph_name=GRAPH_NAME)
 
 

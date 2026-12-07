@@ -226,7 +226,24 @@ fn rejects_injection_in_merge_set_key() {
 fn rejects_injection_in_load_csv_alias() {
     let mut builder = QueryBuilder::new();
     builder.load_csv("file:///data.csv", true, PROP_PAYLOAD);
-    assert_all_dialects_reject(builder, "load csv alias");
+    let (arena, root) = builder
+        .try_build()
+        .expect("builder should build before emission");
+    for (dialect, result) in [
+        ("cypher", CypherEmitter::new().visit_query(&arena, root)),
+        ("iso_gql", IsoGqlEmitter::new().visit_query(&arena, root)),
+        (
+            "sql_pgq",
+            SqlPgqEmitter::new("graph_name").visit_query(&arena, root),
+        ),
+    ] {
+        assert_invalid(dialect, "load csv alias", result);
+    }
+    // Apache AGE rejects LOAD CSV before the alias is emitted.
+    let age_error = AgeEmitter::new("graph_name")
+        .visit_query(&arena, root)
+        .expect_err("AGE cannot parse LOAD CSV");
+    assert_eq!(age_error.code(), ErrorCode::UnsupportedFeature);
 }
 
 #[test]

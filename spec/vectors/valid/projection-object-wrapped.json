@@ -51,13 +51,13 @@
       }
     },
     "sql_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS ($__v0 AS \"seven\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS ($__v0 AS \"seven\"))",
       "parameters": {
         "__v0": 7
       }
     },
     "duck_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS ($__v0 AS \"seven\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS ($__v0 AS \"seven\"))",
       "parameters": {
         "__v0": 7
       }

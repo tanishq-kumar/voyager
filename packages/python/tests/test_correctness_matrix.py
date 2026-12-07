@@ -154,12 +154,15 @@ def test_sql_pgq_multi_hop_compilation_accuracy():
         .limit(25)
     )
 
-    compiled = query.compile("sql_pgq", graph_name="hollywood")
+    with pytest.raises(ValueError, match="quantifier"):
+        query.compile("sql_pgq", graph_name="hollywood")
+
+    compiled = query.compile("duckpgq", graph_name="hollywood")
     expected = (
-        'SELECT * FROM GRAPH_TABLE (hollywood MATCH (p IS "Person") '
-        '-[r IS "PRODUCED"]->{1,4} (m IS "Movie") '
-        "WHERE (p.age > $__v0) AND (m.budget >= $__v1) "
-        'COLUMNS (p.name, m.title, m.budget AS "total_budget")) '
+        'SELECT * FROM GRAPH_TABLE (hollywood MATCH ("p" IS "Person") '
+        '-["r" IS "PRODUCED"]->{1,4} ("m" IS "Movie") '
+        'WHERE ("p"."age" > $__v0) AND ("m"."budget" >= $__v1) '
+        'COLUMNS ("p"."name", "m"."title", "m"."budget" AS "total_budget")) '
         'ORDER BY "name" ASC NULLS LAST LIMIT 25'
     )
     assert compiled.statement == expected

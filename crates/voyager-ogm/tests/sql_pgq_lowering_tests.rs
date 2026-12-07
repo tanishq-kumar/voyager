@@ -67,7 +67,7 @@ fn list_literals_lower_to_typed_array_constructors() {
         ),
         (
             json!(["list", [["prop", "p", "name"], ["lit", "x"]]]),
-            "ARRAY[p.name, CAST($__v0 AS TEXT)] AS \"xs\"",
+            "ARRAY[\"p\".\"name\", CAST($__v0 AS TEXT)] AS \"xs\"",
         ),
         (
             json!(["list", [["list", [["lit", 1]]], ["list", [["lit", 2]]]]]),
@@ -117,7 +117,10 @@ fn list_membership_still_uses_an_in_list() {
         "projections": [["field", "p", "name", null]]
     });
     let stmt = statement(&spec, "sql_pgq");
-    assert!(stmt.contains("WHERE p.name IN ($__v0, $__v1)"), "{stmt}");
+    assert!(
+        stmt.contains("WHERE \"p\".\"name\" IN ($__v0, $__v1)"),
+        "{stmt}"
+    );
 }
 
 #[test]
@@ -179,7 +182,7 @@ fn multi_path_match_is_rejected_on_postgres_and_combined_on_duckpgq() {
     assert_eq!(error_code(&spec, "sql_pgq"), "UNSUPPORTED_FEATURE");
     assert_eq!(
         statement(&spec, "duckpgq"),
-        "SELECT * FROM GRAPH_TABLE (g MATCH (a IS \"Person\"), (b IS \"Person\") WHERE (a.name = $__v0) AND (b.name = $__v1) COLUMNS (a.name AS \"a_name\", b.name AS \"b_name\"))"
+        "SELECT * FROM GRAPH_TABLE (g MATCH (\"a\" IS \"Person\"), (\"b\" IS \"Person\") WHERE (\"a\".\"name\" = $__v0) AND (\"b\".\"name\" = $__v1) COLUMNS (\"a\".\"name\" AS \"a_name\", \"b\".\"name\" AS \"b_name\"))"
     );
 
     let one_clause_two_paths = json!({
@@ -204,7 +207,7 @@ fn avg_is_cast_to_double_precision_on_both_flavours() {
     for dialect in ["sql_pgq", "duckpgq"] {
         assert_eq!(
             statement(&spec, dialect),
-            "SELECT CAST(AVG(\"age\") AS DOUBLE PRECISION) AS \"avg_age\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.age AS \"age\"))",
+            "SELECT CAST(AVG(\"age\") AS DOUBLE PRECISION) AS \"avg_age\" FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"age\" AS \"age\"))",
             "{dialect}"
         );
     }
@@ -270,6 +273,72 @@ fn fluent_single_node_pattern_comprehension_is_an_invalid_clause() {
     let (arena, root) = builder.build();
     let error = CypherEmitter::new().visit_query(&arena, root).unwrap_err();
     assert_eq!(error.code().as_str(), "INVALID_CLAUSE");
+}
+
+#[test]
+fn round_one_argument_uses_half_away_from_zero_on_postgres() {
+    let spec = person_projection(json!(["fn", "round", [["lit", 2.5]]]));
+    let stmt = statement(&spec, "sql_pgq");
+    assert!(
+        stmt.contains("CAST(ROUND(CAST($__v0 AS NUMERIC)) AS DOUBLE PRECISION)"),
+        "{stmt}"
+    );
+
+    // DuckPGQ keeps its native ROUND, which also rounds half away from zero.
+    let duck = statement(&spec, "duckpgq");
+    assert!(duck.contains("ROUND($__v0)"), "{duck}");
+}
+
+#[test]
+fn to_integer_and_to_float_match_cypher_conversions() {
+    for (func, expect) in [("toInteger", "TRUNC"), ("toFloat", "DOUBLE PRECISION")] {
+        let spec = person_projection(json!(["fn", func, [["prop", "p", "age"]]]));
+        let stmt = statement(&spec, "sql_pgq");
+        assert!(stmt.contains("CASE WHEN"), "{func}: {stmt}");
+        assert!(stmt.contains(" ~ '"), "{func}: {stmt}");
+        assert!(stmt.contains(expect), "{func}: {stmt}");
+    }
+    let invalid = person_projection(json!(["fn", "toInteger", [["lit", "abc"]]]));
+    let stmt = statement(&invalid, "sql_pgq");
+    assert!(stmt.contains("ELSE NULL END"), "{stmt}");
+}
+
+#[test]
+fn string_add_uses_concat_and_size_of_a_list_uses_cardinality() {
+    let concat = person_projection(json!(["bin", "add", ["prop", "p", "name"], ["lit", "!"]]));
+    let stmt = statement(&concat, "sql_pgq");
+    assert!(stmt.contains("\"p\".\"name\" || $__v0"), "{stmt}");
+
+    let list = person_projection(json!([
+        "fn",
+        "size",
+        [["list", [["lit", 1], ["lit", 2], ["lit", 3]]]]
+    ]));
+    let stmt = statement(&list, "sql_pgq");
+    assert!(stmt.contains("CARDINALITY(ARRAY["), "{stmt}");
+}
+
+#[test]
+fn unaliased_aggregates_are_aliased_and_quoted_properties_keep_case() {
+    let spec = json!({
+        "spec_version": 1,
+        "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+        "projections": [
+            ["agg", "p", "age", "count", null],
+            ["agg", "p", "city", "count", null]
+        ]
+    });
+    let stmt = statement(&spec, "sql_pgq");
+    assert!(stmt.contains("AS \"count(p.age)\""), "{stmt}");
+    assert!(stmt.contains("AS \"count(p.city)\""), "{stmt}");
+
+    let property = json!({
+        "spec_version": 1,
+        "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+        "projections": [["field", "p", "Prénom", null]]
+    });
+    let stmt = statement(&property, "sql_pgq");
+    assert!(stmt.contains("\"p\".\"Prénom\""), "{stmt}");
 }
 
 #[test]

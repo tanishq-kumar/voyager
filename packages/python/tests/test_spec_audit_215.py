@@ -617,9 +617,9 @@ def test_readme_example_compiles(spec: dict[str, Any], dialect: str) -> None:
     try:
         compiled = compile_query_from_spec(json.loads(json.dumps(spec)), dialect)
     except VoyagerError as error:
-        # ISO GQL and SQL:PGQ reject some constructs (for example LOAD CSV and
-        # WITH pipelines) instead of emitting a partial statement.
-        assert dialect in {"iso_gql", "sql_pgq"}
+        # ISO GQL, Apache AGE and SQL:PGQ reject some constructs (for example
+        # LOAD CSV and WITH pipelines) instead of emitting a partial statement.
+        assert dialect in {"iso_gql", "age", "sql_pgq"}
         assert error.code in {"UNSUPPORTED_FEATURE", "UNSUPPORTED_DIALECT"}
         return
     assert isinstance(compiled["statement"], str)

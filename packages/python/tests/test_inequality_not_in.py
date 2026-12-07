@@ -30,7 +30,8 @@ def _reset():
 def test_inequality_compiles_to_angle_brackets(dialect: str) -> None:
     p = Person.alias("p")
     compiled = Query.match(p).where(p.age != 30).return_(p.name).compile(dialect, graph_name="g")
-    assert "p.age <> $__v0" in compiled.statement
+    expected = '"p"."age" <> $__v0' if dialect in ("sql_pgq", "duckpgq") else "p.age <> $__v0"
+    assert expected in compiled.statement
     assert "!=" not in compiled.statement
     assert compiled.parameters == {"__v0": 30}
 
@@ -45,7 +46,7 @@ def test_not_in_compiles_to_negated_in(dialect: str) -> None:
         .compile(dialect, graph_name="g")
     )
     if dialect in ("sql_pgq", "duckpgq"):
-        expected = "p.name <> ALL($__v0)"
+        expected = '"p"."name" <> ALL($__v0)'
     else:
         expected = "NOT (p.name IN $__v0)"
     assert expected in compiled.statement
@@ -69,7 +70,8 @@ def _where_spec(operator: object) -> dict[str, object]:
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_spec_inequality_spellings_still_compile(dialect: str, spelling: str) -> None:
     compiled = compile_query_from_spec(_where_spec(spelling), dialect, graph_name="g")
-    assert "p.age <> $__v0" in compiled["statement"]
+    expected = '"p"."age" <> $__v0' if dialect in ("sql_pgq", "duckpgq") else "p.age <> $__v0"
+    assert expected in compiled["statement"]
     assert compiled["parameters"] == {"__v0": 30}
 
 
@@ -96,7 +98,7 @@ def _not_in_spec(operator: str) -> dict[str, object]:
 def test_spec_not_in_spellings_still_compile(dialect: str, spelling: str) -> None:
     compiled = compile_query_from_spec(_not_in_spec(spelling), dialect, graph_name="g")
     if dialect in ("sql_pgq", "duckpgq"):
-        expected = "p.name <> ALL($__v0)"
+        expected = '"p"."name" <> ALL($__v0)'
     else:
         expected = "NOT (p.name IN $__v0)"
     assert expected in compiled["statement"]

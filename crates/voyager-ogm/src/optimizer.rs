@@ -1010,16 +1010,27 @@ impl AstOptimizer {
             }
 
             // --- Mixed Integer & Float Promotion ---
-            (LiteralValue::Int64(a), op, LiteralValue::Float64(b)) => self.eval_binary_literals(
-                &LiteralValue::Float64(*a as f64),
-                op,
-                &LiteralValue::Float64(*b),
-            ),
-            (LiteralValue::Float64(a), op, LiteralValue::Int64(b)) => self.eval_binary_literals(
-                &LiteralValue::Float64(*a),
-                op,
-                &LiteralValue::Float64(*b as f64),
-            ),
+            // Only fold when the integer survives the f64 round-trip exactly;
+            // otherwise the engine sees the unrounded operands and can answer
+            // differently from the promoted comparison.
+            (LiteralValue::Int64(a), op, LiteralValue::Float64(b))
+                if a.unsigned_abs() <= 1u64 << 53 =>
+            {
+                self.eval_binary_literals(
+                    &LiteralValue::Float64(*a as f64),
+                    op,
+                    &LiteralValue::Float64(*b),
+                )
+            }
+            (LiteralValue::Float64(a), op, LiteralValue::Int64(b))
+                if b.unsigned_abs() <= 1u64 << 53 =>
+            {
+                self.eval_binary_literals(
+                    &LiteralValue::Float64(*a),
+                    op,
+                    &LiteralValue::Float64(*b as f64),
+                )
+            }
 
             // --- Boolean Operations ---
             (LiteralValue::Bool(a), BinaryOp::And, LiteralValue::Bool(b)) => {

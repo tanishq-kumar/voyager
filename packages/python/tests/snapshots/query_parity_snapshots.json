@@ -15,7 +15,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT \"company\", COUNT(*) AS \"total\", CAST(AVG(\"age\") AS DOUBLE PRECISION) AS \"avg_age\", MIN(\"age\") AS \"min_age\", MAX(\"age\") AS \"max_age\" FROM GRAPH_TABLE (g MATCH (p IS \"Person\") -[w IS \"WORKS_AT\"]-> (c IS \"Company\") COLUMNS (c.name AS \"company\", p.age AS \"age\")) GROUP BY \"company\"",
+      "statement": "SELECT \"company\", COUNT(*) AS \"total\", CAST(AVG(\"age\") AS DOUBLE PRECISION) AS \"avg_age\", MIN(\"age\") AS \"min_age\", MAX(\"age\") AS \"max_age\" FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") -[\"w\" IS \"WORKS_AT\"]-> (\"c\" IS \"Company\") COLUMNS (\"c\".\"name\" AS \"company\", \"p\".\"age\" AS \"age\")) GROUP BY \"company\"",
       "status": "ok"
     }
   },
@@ -35,7 +35,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (a IS \"Person\") -[]-> (b IS \"Person\") COLUMNS (a.name, b.name AS \"name_1\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"a\" IS \"Person\") -[]-> (\"b\" IS \"Person\") COLUMNS (\"a\".\"name\", \"b\".\"name\" AS \"name_1\"))",
       "status": "ok"
     }
   },
@@ -64,7 +64,7 @@
         "__v0": 18,
         "__v1": 65
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE (p.age > $__v0) AND (p.age < $__v1) COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") WHERE (\"p\".\"age\" > $__v0) AND (\"p\".\"age\" < $__v1) COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },
@@ -84,7 +84,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (a IS \"Person\") <-[w IS \"WORKS_AT\"]- (c IS \"Company\") COLUMNS (a.name, c.name AS \"name_1\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"a\" IS \"Person\") <-[\"w\" IS \"WORKS_AT\"]- (\"c\" IS \"Company\") COLUMNS (\"a\".\"name\", \"c\".\"name\" AS \"name_1\"))",
       "status": "ok"
     }
   },
@@ -104,7 +104,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (a IS \"Person\") -[r IS \"KNOWS\"]-> (b IS \"Person\") COLUMNS (a.name, b.name AS \"name_1\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"a\" IS \"Person\") -[\"r\" IS \"KNOWS\"]-> (\"b\" IS \"Person\") COLUMNS (\"a\".\"name\", \"b\".\"name\" AS \"name_1\"))",
       "status": "ok"
     }
   },
@@ -124,7 +124,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT DISTINCT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.city))",
+      "statement": "SELECT DISTINCT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"city\"))",
       "status": "ok"
     }
   },
@@ -153,7 +153,7 @@
         "__v0": "London",
         "__v1": "Bob"
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\" WHERE p.city = $__v0) WHERE p.name <> $__v1 COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\" WHERE \"p\".\"city\" = $__v0) WHERE \"p\".\"name\" <> $__v1 COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },
@@ -173,7 +173,7 @@
     "sql_pgq": {
       "execution_mode": "explain",
       "parameters": {},
-      "statement": "EXPLAIN SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.name))",
+      "statement": "EXPLAIN SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },
@@ -193,7 +193,7 @@
     "sql_pgq": {
       "execution_mode": "explain_and_profile",
       "parameters": {},
-      "statement": "EXPLAIN ANALYZE SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.name))",
+      "statement": "EXPLAIN ANALYZE SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },
@@ -213,7 +213,7 @@
     "sql_pgq": {
       "execution_mode": "profile",
       "parameters": {},
-      "statement": "EXPLAIN ANALYZE SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.name))",
+      "statement": "EXPLAIN ANALYZE SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },
@@ -260,7 +260,7 @@
           "Mallory"
         ]
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE (p.city = ANY($__v0)) AND (p.name <> ALL($__v1)) COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") WHERE (\"p\".\"city\" = ANY($__v0)) AND (\"p\".\"name\" <> ALL($__v1)) COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },
@@ -299,7 +299,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (n IS \"Person\" | \"Company\") COLUMNS (n.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"n\" IS \"Person\" | \"Company\") COLUMNS (\"n\".\"name\"))",
       "status": "ok"
     }
   },
@@ -395,7 +395,7 @@
         "__v1": 10,
         "__v2": 5
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.age * $__v0 AS \"doubled\", p.age + $__v1 AS \"offset\", p.age / $__v2 AS \"ratio\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"age\" * $__v0 AS \"doubled\", \"p\".\"age\" + $__v1 AS \"offset\", \"p\".\"age\" / $__v2 AS \"ratio\"))",
       "status": "ok"
     }
   },
@@ -542,7 +542,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE p.skills IS NULL AND p.city IS NOT NULL COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") WHERE \"p\".\"skills\" IS NULL AND \"p\".\"city\" IS NOT NULL COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },
@@ -568,7 +568,7 @@
       "parameters": {
         "__v0": "London"
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\" WHERE p.city = $__v0) COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\" WHERE \"p\".\"city\" = $__v0) COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },
@@ -588,7 +588,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.name, p.age)) ORDER BY \"age\" DESC NULLS FIRST, \"name\" ASC NULLS LAST LIMIT 25 OFFSET 10",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\", \"p\".\"age\")) ORDER BY \"age\" DESC NULLS FIRST, \"name\" ASC NULLS LAST LIMIT 25 OFFSET 10",
       "status": "ok"
     }
   },
@@ -701,10 +701,9 @@
       "status": "ok"
     },
     "sql_pgq": {
-      "execution_mode": "normal",
-      "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (a IS \"Person\") -[r IS \"KNOWS\"]->{2,2} (b IS \"Person\") COLUMNS (a.name, b.name AS \"name_1\"))",
-      "status": "ok"
+      "error_message": "Dialect 'sql_pgq' does not support feature: Variable-length path quantifier ('{2,2}') - PostgreSQL 19 SQL/PGQ rejects element pattern quantifiers, including bounded paths such as hops(1, 2)",
+      "error_type": "VoyagerError",
+      "status": "unsupported"
     }
   },
   "quantified_hops_range": {
@@ -721,10 +720,9 @@
       "status": "ok"
     },
     "sql_pgq": {
-      "execution_mode": "normal",
-      "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (a IS \"Person\") -[r IS \"KNOWS\"]->{1,3} (b IS \"Person\") COLUMNS (a.name, b.name AS \"name_1\"))",
-      "status": "ok"
+      "error_message": "Dialect 'sql_pgq' does not support feature: Variable-length path quantifier ('{1,3}') - PostgreSQL 19 SQL/PGQ rejects element pattern quantifiers, including bounded paths such as hops(1, 2)",
+      "error_type": "VoyagerError",
+      "status": "unsupported"
     }
   },
   "relational_predicates_chained": {
@@ -752,7 +750,7 @@
         "__v0": 21,
         "__v1": 65
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE (p.age > $__v0) AND (p.age <= $__v1) COLUMNS (p.name, p.age))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") WHERE (\"p\".\"age\" > $__v0) AND (\"p\".\"age\" <= $__v1) COLUMNS (\"p\".\"name\", \"p\".\"age\"))",
       "status": "ok"
     }
   },
@@ -772,7 +770,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },
@@ -817,7 +815,7 @@
       "parameters": {
         "__v0": " lives in "
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") COLUMNS ((p.name + $__v0) + p.city AS \"greeting\", UPPER(p.name) AS \"upper_name\", LOWER(p.city) AS \"lower_city\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") COLUMNS ((\"p\".\"name\" || $__v0) || \"p\".\"city\" AS \"greeting\", UPPER(\"p\".\"name\") AS \"upper_name\", LOWER(\"p\".\"city\") AS \"lower_city\"))",
       "status": "ok"
     }
   },
@@ -849,7 +847,7 @@
         "__v1": "York",
         "__v2": "ce"
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE ((starts_with(p.name, $__v0)) AND (strpos(p.city, $__v1) > 0)) AND (right(p.name, length($__v2)) = $__v2) COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") WHERE ((starts_with(\"p\".\"name\", $__v0)) AND (strpos(\"p\".\"city\", $__v1) > 0)) AND (right(\"p\".\"name\", length($__v2)) = $__v2) COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },
@@ -869,7 +867,7 @@
     "sql_pgq": {
       "execution_mode": "normal",
       "parameters": {},
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (a IS \"Person\") -[r IS \"KNOWS\"]- (b IS \"Person\") COLUMNS (a.name, b.name AS \"name_1\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"a\" IS \"Person\") -[\"r\" IS \"KNOWS\"]- (\"b\" IS \"Person\") COLUMNS (\"a\".\"name\", \"b\".\"name\" AS \"name_1\"))",
       "status": "ok"
     }
   },
@@ -914,7 +912,7 @@
       "parameters": {
         "__v0": 18
       },
-      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (p IS \"Person\") WHERE NOT (p.age < $__v0) COLUMNS (p.name))",
+      "statement": "SELECT * FROM GRAPH_TABLE (g MATCH (\"p\" IS \"Person\") WHERE NOT (\"p\".\"age\" < $__v0) COLUMNS (\"p\".\"name\"))",
       "status": "ok"
     }
   },

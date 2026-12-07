@@ -60,14 +60,14 @@
       }
     },
     "sql_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS (ARRAY[CAST($__v0 AS BIGINT), CAST($__v1 AS BIGINT)] AS \"xs\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (ARRAY[CAST($__v0 AS BIGINT), CAST($__v1 AS BIGINT)] AS \"xs\"))",
       "parameters": {
         "__v1": 2,
         "__v0": 1
       }
     },
     "duck_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS (ARRAY[CAST($__v0 AS BIGINT), CAST($__v1 AS BIGINT)] AS \"xs\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (ARRAY[CAST($__v0 AS BIGINT), CAST($__v1 AS BIGINT)] AS \"xs\"))",
       "parameters": {
         "__v0": 1,
         "__v1": 2

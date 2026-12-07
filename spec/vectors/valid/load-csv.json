@@ -1,5 +1,5 @@
 {
-  "description": "LOAD CSV renders in openCypher and Apache AGE only.",
+  "description": "LOAD CSV renders in openCypher only.",
   "spec": {
     "spec_version": 1,
     "load_csv": [
@@ -53,10 +53,7 @@
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ LOAD CSV WITH HEADERS FROM $__v0 AS row MATCH (p:Person) WHERE p.name = row.name RETURN p.name $$, %s) AS (\"name\" agtype)",
-      "parameters": {
-        "__v0": "https://example.com/nodes.csv"
-      }
+      "error": "UNSUPPORTED_FEATURE"
     },
     "iso_gql": {
       "error": "UNSUPPORTED_FEATURE"

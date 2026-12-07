@@ -263,6 +263,13 @@ fn validate_age_node(
                 validate_age_node(arena, item, visited)?;
             }
         }
+        AstNode::LoadCsvClause { .. } => {
+            return Err(Error::UnsupportedFeature {
+                dialect: "age".to_string(),
+                feature: "LOAD CSV clauses (load_csv) - Apache AGE cannot parse `LOAD CSV` inside cypher(); load the file with PostgreSQL and pass the rows as a parameter instead"
+                    .to_string(),
+            });
+        }
         AstNode::PropertyAccess { target, .. } => {
             validate_age_node(arena, *target, visited)?;
         }
@@ -340,6 +347,7 @@ fn validate_age_node(
             }
         }
         AstNode::QueryStatement {
+            load_csv,
             unwinds,
             matches,
             mutations,
@@ -347,6 +355,9 @@ fn validate_age_node(
             return_clause,
             ..
         } => {
+            if let Some(load) = load_csv {
+                validate_age_node(arena, *load, visited)?;
+            }
             for &u in unwinds {
                 validate_age_node(arena, u, visited)?;
             }
@@ -383,7 +394,8 @@ impl AstVisitor for AgeEmitter {
             .with_dialect_name("age")
             .with_age_label_predicates()
             .with_age_aggregates()
-            .with_age_where_pushed_predicates();
+            .with_age_where_pushed_predicates()
+            .with_age_identifier_quoting();
         let cypher_compiled = cypher_emitter.visit_query(arena, root)?;
 
         let root_node = arena.get(root)?;
@@ -716,7 +728,7 @@ mod tests {
 
         assert_eq!(
             compiled.statement,
-            "SELECT * FROM cypher('age_graph', $$ MATCH (n:Person) RETURN n.name AS select, n.age AS order $$) AS (\"select\" agtype, \"order\" agtype)"
+            "SELECT * FROM cypher('age_graph', $$ MATCH (n:Person) RETURN n.name AS `select`, n.age AS `order` $$) AS (\"select\" agtype, \"order\" agtype)"
         );
     }
 
@@ -853,7 +865,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             compiled.statement,
-            "SELECT * FROM cypher('age_graph', $$ MATCH (p:Item) WHERE (p.count > $__v0) AND (p.tags = $__v1) RETURN p.name $$, %s) AS (\"name\" agtype)"
+            "SELECT * FROM cypher('age_graph', $$ MATCH (p:Item) WHERE (p.`count` > $__v0) AND (p.tags = $__v1) RETURN p.name $$, %s) AS (\"name\" agtype)"
         );
 
         // 2. OPTIONAL MATCH keeps pushed predicates inside OPTIONAL MATCH ... WHERE.
@@ -905,5 +917,45 @@ mod tests {
             inline_compiled.statement,
             "SELECT * FROM cypher('age_graph', $$ MATCH (p:Item {kind: $__v0}) WHERE p.tags = $__v1 RETURN p.name $$, %s) AS (\"name\" agtype)"
         );
+    }
+
+    #[test]
+    fn age_emitter_backtick_quotes_reserved_variables_and_properties() {
+        use crate::{CompileOptions, Dialect, compile};
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("match"), vec!["Person"])
+            .where_eq("match", "order", "x")
+            .field("match", "order", None::<String>);
+
+        let compiled = compile(
+            &builder,
+            Dialect::age("age_graph"),
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.statement,
+            "SELECT * FROM cypher('age_graph', $$ MATCH (`match`:Person) WHERE `match`.`order` = $__v0 RETURN `match`.`order` $$, %s) AS (\"order\" agtype)"
+        );
+    }
+
+    #[test]
+    fn age_emitter_rejects_load_csv() {
+        use crate::{CompileOptions, Dialect, compile};
+        let mut builder = QueryBuilder::new();
+        builder
+            .load_csv("file:///tmp/rows.csv", true, "row")
+            .r#return()
+            .field("row", "name", None::<String>);
+
+        let error = compile(
+            &builder,
+            Dialect::age("age_graph"),
+            &CompileOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code().as_str(), "UNSUPPORTED_FEATURE");
+        assert!(error.to_string().contains("LOAD CSV"), "{error}");
     }
 }

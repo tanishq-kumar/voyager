@@ -246,33 +246,26 @@ EDGE_PROPS_HOPS_SPEC = _match_spec(
             MATCH_NODE_PROPS_SPEC,
             "sql_pgq",
             "SELECT * FROM GRAPH_TABLE (graph_table MATCH "
-            '(b IS "Person" WHERE b.name = $__v0) COLUMNS (b.name AS "n"))',
+            '("b" IS "Person" WHERE "b"."name" = $__v0) COLUMNS ("b"."name" AS "n"))',
         ),
         (
             MATCH_PARAM_PROP_SPEC,
             "sql_pgq",
             "SELECT * FROM GRAPH_TABLE (graph_table MATCH "
-            '(b IS "Person" WHERE b.email = $email) COLUMNS (b.name AS "n"))',
+            '("b" IS "Person" WHERE "b"."email" = $email) COLUMNS ("b"."name" AS "n"))',
         ),
         (
             MATCH_NODE_EDGE_PROPS_SPEC,
             "sql_pgq",
             "SELECT * FROM GRAPH_TABLE (graph_table MATCH "
-            '(a IS "Person" WHERE a.name = $__v0) '
-            '-[r IS "KNOWS" WHERE r.since = $__v1]-> '
-            '(b IS "Person") COLUMNS (b.name AS "n"))',
+            '("a" IS "Person" WHERE "a"."name" = $__v0) '
+            '-["r" IS "KNOWS" WHERE "r"."since" = $__v1]-> '
+            '("b" IS "Person") COLUMNS ("b"."name" AS "n"))',
         ),
         (
             EDGE_PROPS_HOPS_SPEC,
             "iso_gql",
             "MATCH (a:Person)-[r:KNOWS {since: $__v0}]->{1,3}(b:Person) RETURN b.name AS n",
-        ),
-        (
-            EDGE_PROPS_HOPS_SPEC,
-            "sql_pgq",
-            'SELECT * FROM GRAPH_TABLE (graph_table MATCH (a IS "Person") '
-            '-[r IS "KNOWS" WHERE r.since = $__v0]->{1,3} (b IS "Person") '
-            'COLUMNS (b.name AS "n"))',
         ),
         (
             json.loads(
@@ -316,6 +309,12 @@ EDGE_PROPS_HOPS_SPEC = _match_spec(
 )
 def test_properties_per_dialect(spec: dict[str, Any], dialect: str, expected: str) -> None:
     assert compile_query_from_spec(spec, dialect)["statement"] == expected
+
+
+def test_sql_pgq_rejects_bounded_path_properties() -> None:
+    with pytest.raises(VoyagerError) as error:
+        compile_query_from_spec(EDGE_PROPS_HOPS_SPEC, "sql_pgq")
+    assert error.value.code == "UNSUPPORTED_FEATURE"
 
 
 @pytest.mark.parametrize(

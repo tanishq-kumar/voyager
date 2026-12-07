@@ -521,6 +521,40 @@ fn test_optimizer_constant_folding_partial_reassociation() {
 }
 
 #[test]
+fn test_optimizer_does_not_fold_lossy_mixed_int_float_comparisons() {
+    use voyager_ogm::ast::{BinaryOp, LiteralValue};
+    use voyager_ogm::emitters::CypherEmitter;
+
+    let big = 9_007_199_254_740_993i64; // 2^53 + 1
+    for optimize in [true, false] {
+        let mut builder = QueryBuilder::new();
+        let int_lit = builder.literal(big);
+        let float_lit = builder.literal(9_007_199_254_740_992.0f64);
+        let eq = builder.binary_expr(int_lit, BinaryOp::Eq, float_lit);
+        builder.select_expr(eq, Some("eq"));
+        let (mut arena, root) = builder.build();
+        if optimize {
+            AstOptimizer::new(OptimizationLevel::Standard)
+                .optimize(&mut arena, root)
+                .unwrap();
+        }
+
+        let mut cypher = CypherEmitter::new();
+        let compiled = cypher.visit_query(&arena, root).unwrap();
+        assert!(
+            compiled.statement.contains("$__v0 = $__v1"),
+            "mixed comparison must stay for the engine when optimize={optimize}: {}",
+            compiled.statement
+        );
+        assert_eq!(
+            compiled.parameters.get("__v0"),
+            Some(&LiteralValue::Int64(big)),
+            "the integer must not be rounded through f64 (optimize={optimize})"
+        );
+    }
+}
+
+#[test]
 fn test_optimizer_constant_folding_multi_dialect_parity() {
     use voyager_ogm::ast::{BinaryOp, LiteralValue};
     use voyager_ogm::emitters::sql_pgq::SqlPgqEmitter;
@@ -566,7 +600,7 @@ fn test_optimizer_constant_folding_multi_dialect_parity() {
         res_pgq.parameters.get("__v0"),
         Some(&LiteralValue::Int64(21))
     );
-    assert!(res_pgq.statement.contains("WHERE p.age > $__v0"));
+    assert!(res_pgq.statement.contains("WHERE \"p\".\"age\" > $__v0"));
 }
 
 #[test]
@@ -633,7 +667,7 @@ fn test_optimizer_sql_pgq_hoisted_predicate_preserved() {
     assert!(
         res_pgq
             .statement
-            .contains("(p IS \"Person\" WHERE p.name = $__v0)"),
+            .contains("(\"p\" IS \"Person\" WHERE \"p\".\"name\" = $__v0)"),
         "Hoisted predicate must be preserved in SqlPgqEmitter: {}",
         res_pgq.statement
     );

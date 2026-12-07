@@ -3629,6 +3629,30 @@ fn py_spec_to_json_value(val: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> 
     py_spec_to_json_value_depth(val, 0)
 }
 
+/// Encodes a Python float for Query Spec JSON.
+///
+/// JSON has no non-finite numbers, so `inf`, `-inf` and `nan` travel as a
+/// one-key sentinel object that the Rust spec importer turns back into an
+/// `f64`. The engines then receive a real non-finite float instead of NULL.
+fn json_value_for_float(value: f64) -> serde_json::Value {
+    if let Some(number) = serde_json::Number::from_f64(value) {
+        return serde_json::Value::Number(number);
+    }
+    let token = if value.is_nan() {
+        "NaN"
+    } else if value.is_sign_negative() {
+        "-Infinity"
+    } else {
+        "Infinity"
+    };
+    let mut members = serde_json::Map::new();
+    members.insert(
+        "$voyager_float".to_string(),
+        serde_json::Value::String(token.to_string()),
+    );
+    serde_json::Value::Object(members)
+}
+
 fn py_spec_to_json_value_depth(
     val: &Bound<'_, PyAny>,
     depth: usize,
@@ -3646,14 +3670,21 @@ fn py_spec_to_json_value_depth(
     } else if let Ok(b) = val.cast::<PyBool>() {
         Ok(serde_json::Value::Bool(b.is_true()))
     } else if let Ok(i) = val.cast::<PyInt>() {
-        let val_i: i64 = i.extract()?;
+        let text = i
+            .str()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "<integer>".to_string());
+        let val_i: i64 = i.extract().map_err(|_| {
+            make_voyager_err(
+                voyager_ogm::ErrorCode::InvalidSpec,
+                format!(
+                    "Integer literal {text} is outside the signed 64-bit range accepted by Query Spec; use a float or a Decimal if the value does not fit"
+                ),
+            )
+        })?;
         Ok(serde_json::Value::Number(val_i.into()))
     } else if let Ok(f) = val.cast::<PyFloat>() {
-        if let Some(n) = serde_json::Number::from_f64(f.value()) {
-            Ok(serde_json::Value::Number(n))
-        } else {
-            Ok(serde_json::Value::Null)
-        }
+        Ok(json_value_for_float(f.value()))
     } else if let Ok(s) = val.cast::<PyString>() {
         Ok(serde_json::Value::String(s.to_string_lossy().into_owned()))
     } else if let Ok(list) = val.cast::<PyList>() {
@@ -3696,11 +3727,7 @@ fn py_spec_to_json_value_depth(
             .call_method0("__float__")
             .and_then(|v| v.extract::<f64>())
         {
-            if let Some(n) = serde_json::Number::from_f64(f) {
-                Ok(serde_json::Value::Number(n))
-            } else {
-                Ok(serde_json::Value::Null)
-            }
+            Ok(json_value_for_float(f))
         } else {
             let s: String = val.str()?.extract()?;
             Ok(serde_json::Value::String(s))

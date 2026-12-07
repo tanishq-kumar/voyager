@@ -26,14 +26,14 @@ SUPPORTED_DIALECTS: dict[str, tuple[str, ...]] = {
     "paths_where_projections": DIALECTS,
     "order_by": DIALECTS,
     "case_branches": DIALECTS,
-    "load_csv": ("cypher", "age"),
+    "load_csv": ("cypher",),
     "unwinds": ("cypher", "iso_gql", "age"),
     "merge_sets": ("cypher", "age"),
     "linear_clauses": ("cypher", "iso_gql", "age"),
     "with_clauses_order_by": ("cypher", "iso_gql", "age"),
 }
 SKIP_REASONS: dict[str, str] = {
-    "load_csv": "LOAD CSV is openCypher-only; the ISO GQL and SQL:PGQ emitters raise UnsupportedFeature",
+    "load_csv": "LOAD CSV is openCypher-only; the Apache AGE, ISO GQL and SQL:PGQ emitters raise UnsupportedFeature",
     "unwinds": "sql_pgq raises UnsupportedFeature for UNWIND (read-only GRAPH_TABLE operator)",
     "merge_sets": "iso_gql raises UnsupportedFeature for MERGE with distinct ON CREATE SET / ON MATCH SET assignments; sql_pgq raises UnsupportedFeature for DML mutations (read-only GRAPH_TABLE operator)",
     "linear_clauses": "sql_pgq raises UnsupportedFeature for LET/FILTER linear statements",
@@ -196,13 +196,13 @@ def test_issue_185_repro(dialect: str) -> None:
     )
 
 
-@pytest.mark.parametrize("dialect", ("cypher", "age"))
+@pytest.mark.parametrize("dialect", ("cypher",))
 def test_kitchen_sink_json_roundtrip(dialect: str) -> None:
     """A full document mixing every fixed construct round-trips identically.
 
-    Cypher and Apache AGE are the only dialects whose emitters render every
-    construct used here (LOAD CSV, UNWIND, WITH, MERGE ON CREATE/ON MATCH SET,
-    LET/FILTER and ORDER BY), so the kitchen sink runs on those two only.
+    Only openCypher renders every construct used here (LOAD CSV, UNWIND, WITH,
+    MERGE ON CREATE/ON MATCH SET, LET/FILTER and ORDER BY), so the kitchen sink
+    runs on that dialect only.
     """
     spec = {
         "spec_version": 1,
