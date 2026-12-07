@@ -164,7 +164,7 @@ def test_readme_unit_of_work_example_runs() -> None:
             Query.match(person).where(person.id == "alice_42").return_(person=person)
         ).first()
         assert record is not None
-        alice = ReadmePerson.from_graph_node(record["person"])
+        alice = ReadmePerson(**record["person"].properties)
         session.register(alice)
         alice.city = "Cambridge"
         alice.role = "Lead Architect"

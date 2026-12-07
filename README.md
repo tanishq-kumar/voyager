@@ -407,7 +407,7 @@ with session.unit_of_work():
     ).first()
     if record is None:
         raise LookupError("Person alice_42 was not found")
-    alice = Person.from_graph_node(record["person"])
+    alice = Person(**record["person"].properties)
     session.register(alice)
 
     # 2. Modify properties directly (Active Record style)
