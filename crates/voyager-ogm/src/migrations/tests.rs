@@ -1978,7 +1978,7 @@ fn pgq_graph_sync_never_changes_non_postgresql_plans() {
     let a = NodeStepSpec {
         name: "ZzInvEngine".to_string(),
         labels: vec!["ZzInvEngine".to_string()],
-        primary_key: None,
+        primary_key: Some("id".to_string()),
         properties: BTreeMap::from([(
             "id".to_string(),
             PropertyStepSpec {

@@ -917,6 +917,22 @@ fn diff_nodes(
             continue;
         };
 
+        let obs_labels: BTreeSet<&str> = obs_node.labels.iter().map(String::as_str).collect();
+        for declared_label in &decl_node.labels {
+            if !obs_labels.contains(declared_label.as_str()) {
+                changes.push(SchemaChange {
+                    severity: DiffSeverity::Additive,
+                    kind: DiffChangeKind::AddNode,
+                    entity: Some(EntityKind::Node),
+                    target: declared_label.clone(),
+                    message: format!(
+                        "Add node label '{declared_label}' to element mapped by '{label}'"
+                    ),
+                    details: None,
+                });
+            }
+        }
+
         diff_properties(
             EntityKind::Node,
             label,
@@ -983,6 +999,21 @@ fn diff_relationships(
                 target: (*rel_type).to_string(),
                 message: format!(
                     "Engine '{}' requires explicit source_labels and target_labels for relationship '{rel_type}'",
+                    caps.target
+                ),
+                details: None,
+            });
+        }
+        if caps.enforces_relationship_endpoints
+            && (decl_rel.source_labels.len() > 1 || decl_rel.target_labels.len() > 1)
+        {
+            changes.push(SchemaChange {
+                severity: DiffSeverity::UnsupportedByEngine,
+                kind: DiffChangeKind::UnsupportedConstruct,
+                entity: Some(EntityKind::Relationship),
+                target: (*rel_type).to_string(),
+                message: format!(
+                    "Engine '{}' cannot map relationship '{rel_type}' with multiple source or target labels to one edge table; split it into one relationship per endpoint pair",
                     caps.target
                 ),
                 details: None,

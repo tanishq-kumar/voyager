@@ -310,7 +310,11 @@ pub fn memgraph_indexes_with_types(
         .filter_map(|row| {
             let engine_type = string(row, "index type")?;
             let lower = engine_type.to_ascii_lowercase();
-            let label = string(row, "label");
+            // Memgraph 5.x echoes vector labels with a leading colon (`:Label`),
+            // while text/range rows omit it. Normalize before classifying and
+            // reporting the index so exports and diffs match the model label.
+            let label = string(row, "label")
+                .map(|label| label.strip_prefix(':').map(str::to_string).unwrap_or(label));
             let entity = if lower.contains("edge")
                 || label
                     .as_deref()
@@ -734,6 +738,20 @@ mod tests {
         assert_eq!(classified[2].properties, ["billing"]);
         assert_eq!(classified[3].entity, EntityKind::Node);
         assert_eq!(classified[3].labels_or_types, ["P"]);
+    }
+
+    #[test]
+    fn memgraph_vector_label_colon_is_stripped() {
+        let indexes = memgraph_indexes(&rows(json!([
+            {"index type": "label+property_vector", "label": ":ZzSchemaDdlVec",
+             "property": "emb", "count": 0},
+            {"index type": "label+property_vector", "label": "ZzSchemaDdlOther",
+             "property": "emb", "count": 0}
+        ])));
+        assert_eq!(indexes[0].labels_or_types, ["ZzSchemaDdlVec"]);
+        assert_eq!(indexes[0].properties, ["emb"]);
+        assert_eq!(indexes[0].index_type, "VECTOR");
+        assert_eq!(indexes[1].labels_or_types, ["ZzSchemaDdlOther"]);
     }
 
     #[test]

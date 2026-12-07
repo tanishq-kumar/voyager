@@ -72,8 +72,8 @@ pub use emitters::{
     emit_rel_constraint_ddl, emit_rel_constraint_ddl_with_graph, emit_rel_drop_constraint_ddl,
     emit_rel_drop_constraint_ddl_with_graph, emit_rel_drop_index_ddl,
     emit_rel_drop_index_ddl_with_graph, emit_rel_index_ddl, emit_rel_index_ddl_with_graph,
-    emit_rel_table_ddl, emit_table_ddl, field_type_to_sql, pgq_edge_sequence_name,
-    resolve_edge_surrogate_key_name, unsupported_query_dialect_message,
+    emit_rel_table_ddl, emit_table_ddl, field_type_to_sql, field_type_to_sql_field,
+    pgq_edge_sequence_name, resolve_edge_surrogate_key_name, unsupported_query_dialect_message,
 };
 pub use error::{Error, ErrorCode, Result};
 pub use optimizer::{AstOptimizer, OptimizationLevel, OptimizationReport};

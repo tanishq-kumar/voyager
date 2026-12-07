@@ -151,97 +151,19 @@ def test_live_age_custom_graph_fulltext_index_ddl() -> None:
 
 @pytest.mark.live
 def test_live_age_custom_graph_vector_index_ddl() -> None:
-    """Verifies that vector HNSW index targets "<graph>"."<Label>" if pgvector is installed."""
+    """Verifies that Apache AGE rejects vector index DDL instead of emitting broken SQL."""
     if not _is_age_reachable():
         pytest.skip("Apache AGE container not reachable on port 5455")
-
-    try:
-        import psycopg
-    except ImportError:
-        pytest.skip("psycopg is required for live Apache AGE tests")
 
     uri = f"postgresql://postgres:voyagerpass123@{HOST}:5455/voyager_graph"
     graph_name = "custom_vec_graph"
 
+    bridge = create_bridge(uri)
+    session = Session(bridge=bridge, dialect="age", graph_name=graph_name)
     try:
-        raw_conn = psycopg.connect(uri, autocommit=True, connect_timeout=2)
-    except Exception as exc:
-        pytest.skip(f"Failed to connect to Apache AGE: {exc}")
-
-    # Check if pgvector extension is available in container
-    try:
-        with raw_conn.cursor() as cur:
-            cur.execute("SELECT count(*) FROM pg_available_extensions WHERE name = 'vector';")
-            has_vector = cur.fetchone()[0] > 0
-    except Exception as exc:
-        raw_conn.close()
-        pytest.skip(f"Error querying available extensions: {exc}")
-
-    if not has_vector:
-        raw_conn.close()
-        pytest.skip("pgvector extension ('vector') is not available in the Apache AGE container")
-
-    created_graph = False
-    try:
-        with raw_conn.cursor() as cur:
-            cur.execute("LOAD 'age';")
-            cur.execute('SET search_path = ag_catalog, "$user", public;')
-            cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-
-            cur.execute(
-                "SELECT count(*) FROM ag_catalog.ag_graph WHERE name = %s;",
-                (graph_name,),
-            )
-            if cur.fetchone()[0] == 0:
-                cur.execute("SELECT ag_catalog.create_graph(%s);", (graph_name,))
-                created_graph = True
-
-        bridge = create_bridge(uri)
-        session = Session(bridge=bridge, dialect="age", graph_name=graph_name)
-        assert session.graph_name == graph_name
-
-        v = VectorArticle.alias("v")
-        q_create = Query.create(
-            VectorArticle(id=1, title="Embedding Doc", embedding=[0.1, 0.2, 0.3, 0.4]),
-            variable="v",
-        ).return_(v.id)
-        session.execute(q_create)
-
-        session.create_indexes(VectorArticle)
-
-        with raw_conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT schemaname, tablename, indexname, indexdef
-                FROM pg_indexes
-                WHERE schemaname = %s AND indexname = 'idx_vector_article_emb';
-                """,
-                (graph_name,),
-            )
-            rows = cur.fetchall()
-            assert len(rows) == 1
-            assert rows[0][0] == graph_name
-            assert rows[0][1] == "VectorArticle"
-            assert "USING hnsw" in rows[0][3]
-
-        session.drop_indexes(VectorArticle)
-        with raw_conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT indexname FROM pg_indexes
-                WHERE schemaname = %s AND indexname = 'idx_vector_article_emb';
-                """,
-                (graph_name,),
-            )
-            assert len(cur.fetchall()) == 0
-
-        session.close()
-
+        with pytest.raises(NotImplementedError, match="vector indexes"):
+            session.create_indexes(VectorArticle)
+        with pytest.raises(NotImplementedError, match="vector indexes"):
+            session.drop_indexes(VectorArticle)
     finally:
-        try:
-            if created_graph:
-                with raw_conn.cursor() as cur:
-                    cur.execute("SELECT ag_catalog.drop_graph(%s, true);", (graph_name,))
-            raw_conn.close()
-        except Exception:
-            pass
+        session.close()
