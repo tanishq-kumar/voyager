@@ -72,6 +72,10 @@ impl NetError {
             Self::ProtocolError(msg) => {
                 if msg.contains("exceeds available buffer") {
                     voyager_ogm::ErrorCode::ClaimedSizeExceedsBuffer
+                } else if crate::circuit::extract_sqlstate(msg).is_some()
+                    || crate::circuit::is_falkor_syntax_error(msg)
+                {
+                    crate::circuit::classify_native_database_message(msg)
                 } else if let Some(sp) = crate::circuit::find_semantic_pattern(msg) {
                     sp.code
                 } else {
@@ -82,16 +86,46 @@ impl NetError {
             Self::Closed(_) => voyager_ogm::ErrorCode::Closed,
             Self::InvalidUri(_) => voyager_ogm::ErrorCode::InvalidUri,
             Self::TransactionError(_) => voyager_ogm::ErrorCode::TransactionError,
-            Self::ExecutionError(msg) => {
-                if let Some(sp) = crate::circuit::find_semantic_pattern(msg) {
-                    sp.code
-                } else {
-                    voyager_ogm::ErrorCode::ExecutionError
-                }
-            }
+            Self::ExecutionError(msg) => crate::circuit::classify_native_database_message(msg),
             Self::IoError(_) => voyager_ogm::ErrorCode::IoError,
             Self::CoreError(e) => e.code(),
             Self::ArrowError(_) => voyager_ogm::ErrorCode::ArrowError,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_error_codes_match_the_bridge_transient_sqlstates() {
+        let timeout = NetError::ExecutionError(
+            "ERROR: canceling statement due to statement timeout (SQLSTATE 57014)".to_string(),
+        );
+        assert_eq!(timeout.code(), voyager_ogm::ErrorCode::Timeout);
+        assert_eq!(
+            crate::circuit::classify_net_error(&timeout),
+            crate::circuit::ErrorClassification::Transient
+        );
+
+        let connection = NetError::ProtocolError("connection failure (SQLSTATE 08006)".to_string());
+        assert_eq!(connection.code(), voyager_ogm::ErrorCode::ConnectionFailed);
+
+        let transaction =
+            NetError::ExecutionError("current transaction is aborted (SQLSTATE 25P02)".to_string());
+        assert_eq!(transaction.code(), voyager_ogm::ErrorCode::TransactionError);
+
+        let falkor = NetError::ExecutionError(
+            "Invalid input 'RETRUN': expected end of input, errCtx: RETRUN 1, pos 0".to_string(),
+        );
+        assert_eq!(falkor.code(), voyager_ogm::ErrorCode::InvalidClause);
+        assert!(falkor.code().is_semantic());
+    }
+
+    #[test]
+    fn protocol_errors_without_sqlstate_keep_the_protocol_code() {
+        let error = NetError::ProtocolError("Unexpected PostgreSQL message".to_string());
+        assert_eq!(error.code(), voyager_ogm::ErrorCode::ProtocolError);
     }
 }

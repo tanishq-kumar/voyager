@@ -197,6 +197,22 @@ pub(crate) fn make_voyager_err(code: voyager_ogm::ErrorCode, msg: impl Into<Stri
     make_voyager_err_with_context(code, msg, None, None)
 }
 
+/// Builds a coded `VoyagerError` for a Python-only diagnostic code that has no
+/// [`voyager_ogm::ErrorCode`] variant on this release line.
+pub(crate) fn make_voyager_err_str_code(code: &'static str, msg: impl Into<String>) -> PyErr {
+    let msg_str = msg.into();
+    Python::attach(|py| {
+        let py_err = VoyagerError::new_err(msg_str.clone());
+        let val = py_err.value(py);
+        let _ = val.setattr("code", code);
+        let _ = val.setattr("severity", "error");
+        let _ = val.setattr("context", PyDict::new(py));
+        let _ = val.setattr("docs_url", py.None());
+        let _ = val.setattr("skipped", PyList::empty(py));
+        py_err
+    })
+}
+
 fn make_native_transaction_err(msg: impl Into<String>) -> PyErr {
     make_voyager_err_with_context(
         voyager_ogm::ErrorCode::TransactionError,

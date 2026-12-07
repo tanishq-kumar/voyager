@@ -50,6 +50,34 @@ async fn get_pg19_connection_with_cache(size: usize) -> Option<PostgresConnectio
 }
 
 #[tokio::test]
+async fn test_live_postgres19_tricky_single_statements_still_execute() {
+    let mut conn = match get_pg19_connection().await {
+        Some(c) => c,
+        None => return,
+    };
+
+    for statement in [
+        "SELECT 'a;b' AS s",
+        "SELECT 'it''s; fine' AS s",
+        r"SELECT E'\';' AS s",
+        "SELECT 1 AS x$$",
+        "SELECT $tag$;$tag$ AS s",
+        "SELECT $é$;$é$ AS s",
+        "SELECT U&'d;' AS s",
+        "-- ;\rSELECT 1 AS n",
+        "SELECT 1 AS \"a;b\"",
+        "SELECT 1 /* ; /* ; */ ; */ AS n",
+        "SELECT 42;",
+    ] {
+        let result = conn
+            .execute(statement, &HashMap::new())
+            .await
+            .unwrap_or_else(|error| panic!("valid single statement failed: {statement}: {error}"));
+        assert!(!result.columns.is_empty(), "{statement}");
+    }
+}
+
+#[tokio::test]
 async fn test_live_postgres19_ping_and_version() {
     let mut conn = match get_pg19_connection().await {
         Some(c) => c,
@@ -891,6 +919,26 @@ async fn test_live_postgres19_stream_lifecycle_early_close_tx_and_timeout_cancel
         multi_msg.contains("single SQL statement"),
         "got: {multi_msg}"
     );
+    assert_eq!(fetch_pid(&client).await, initial_pid);
+
+    // 6b. execute() in Rows and Arrow modes rejects the same multi-statement SQL
+    for err in [
+        client
+            .execute_rows("SELECT 1 AS a; SELECT 2 AS b;", &HashMap::new())
+            .await
+            .expect_err("multi-statement rows must fail"),
+        client
+            .execute_arrow("SELECT 1 AS a; SELECT 2 AS b;", &HashMap::new())
+            .await
+            .expect_err("multi-statement arrow must fail"),
+    ] {
+        let message = err.to_string();
+        assert!(message.contains("42601"), "got: {message}");
+        assert!(
+            message.contains("execute() accepts a single SQL statement"),
+            "got: {message}"
+        );
+    }
     assert_eq!(fetch_pid(&client).await, initial_pid);
 
     // 7. Unconstrained NUMERIC keeps identical Utf8 + voyager.type=decimal schema across scale-drifting chunks

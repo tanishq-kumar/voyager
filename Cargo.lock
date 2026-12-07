@@ -2555,6 +2555,7 @@ dependencies = [
  "md-5",
  "neo4rs",
  "parking_lot 0.13.0",
+ "percent-encoding",
  "proptest",
  "rcgen",
  "rustls",

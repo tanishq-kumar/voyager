@@ -952,7 +952,40 @@ fn skip_double_quoted(bytes: &[u8], start: usize) -> usize {
 fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 2;
     while i < bytes.len() {
-        if bytes[i] == b'\n' {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn is_preceded_by_ident_cont(bytes: &[u8], pos: usize) -> bool {
+    pos > 0
+        && (bytes[pos - 1].is_ascii_alphanumeric()
+            || bytes[pos - 1] == b'_'
+            || bytes[pos - 1] == b'$'
+            || bytes[pos - 1] >= 0x80)
+}
+
+fn skip_escape_single_quoted(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 < bytes.len() {
+                i += 2;
+                while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                    i += 1;
+                }
+                continue;
+            }
+            return bytes.len();
+        }
+        if bytes[i] == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
             return i + 1;
         }
         i += 1;
@@ -980,10 +1013,26 @@ fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-/// Detects a PostgreSQL dollar-quote opener (`$$` or `$tag$`).
+/// Detects a PostgreSQL dollar-quote opener (`$$` or `$tag$`), rejecting `$` that continues an identifier.
 fn dollar_quote_opener(bytes: &[u8], start: usize) -> Option<(usize, String)> {
     if bytes.get(start) != Some(&b'$') {
         return None;
+    }
+    if start > 0 {
+        let mut back = start;
+        while back > 0
+            && (bytes[back - 1].is_ascii_alphanumeric()
+                || bytes[back - 1] == b'_'
+                || bytes[back - 1] == b'$'
+                || bytes[back - 1] >= 0x80)
+        {
+            back -= 1;
+        }
+        if back < start
+            && (bytes[back].is_ascii_alphabetic() || bytes[back] == b'_' || bytes[back] >= 0x80)
+        {
+            return None;
+        }
     }
     let mut i = start + 1;
     if bytes.get(i) == Some(&b'$') {
@@ -991,12 +1040,12 @@ fn dollar_quote_opener(bytes: &[u8], start: usize) -> Option<(usize, String)> {
     }
     if !bytes
         .get(i)
-        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b >= 0x80)
     {
         return None;
     }
     i += 1;
-    while i < bytes.len() && is_placeholder_name_byte(bytes[i]) {
+    while i < bytes.len() && (is_placeholder_name_byte(bytes[i]) || bytes[i] >= 0x80) {
         i += 1;
     }
     if bytes.get(i) == Some(&b'$') {
@@ -1014,10 +1063,107 @@ fn dollar_quote_end(query: &str, body_start: usize, delimiter: &str) -> usize {
     }
 }
 
+/// Whether a statement fragment contains anything other than whitespace and comments.
+fn postgres_fragment_has_content(fragment: &str) -> bool {
+    let bytes = fragment.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b if b.is_ascii_whitespace() => i += 1,
+            b'-' if bytes.get(i + 1) == Some(&b'-') => i = skip_line_comment(bytes, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = skip_block_comment(bytes, i),
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Splits a PostgreSQL script into its top-level statements.
+///
+/// Scanning skips string literals (`'...'`, `E'...'`, `U&'...'`), quoted
+/// identifiers, dollar-quoted bodies (including a non-ASCII tag), `$` inside an
+/// unquoted identifier (`x$$`), line comments terminated by `\r` or `\n`, and
+/// nested block comments.
+pub fn split_postgres_statements(query: &str) -> Vec<&str> {
+    let bytes = query.as_bytes();
+    let mut statements = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'E' | b'e'
+                if bytes.get(i + 1) == Some(&b'\'') && !is_preceded_by_ident_cont(bytes, i) =>
+            {
+                i = skip_escape_single_quoted(bytes, i + 2);
+            }
+            b'\'' => i = skip_single_quoted(bytes, i),
+            b'"' => i = skip_double_quoted(bytes, i),
+            b'-' if bytes.get(i + 1) == Some(&b'-') => i = skip_line_comment(bytes, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = skip_block_comment(bytes, i),
+            b'$' => {
+                if let Some((opener_len, delimiter)) = dollar_quote_opener(bytes, i) {
+                    i = dollar_quote_end(query, i + opener_len, &delimiter);
+                } else {
+                    i += 1;
+                }
+            }
+            b';' => {
+                let statement = query[start..i].trim();
+                if !statement.is_empty() && postgres_fragment_has_content(statement) {
+                    statements.push(statement);
+                }
+                i += 1;
+                start = i;
+            }
+            _ => i += char_len(query, i),
+        }
+    }
+
+    let tail = query[start..].trim();
+    if !tail.is_empty() && postgres_fragment_has_content(tail) {
+        statements.push(tail);
+    }
+    statements
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn split_postgres_statements_accepts_tricky_single_statements() {
+        for single in [
+            "SELECT 'a;b' AS s",
+            "SELECT 'it''s; fine' AS s",
+            r"SELECT E'\';' AS s",
+            "SELECT 1 AS x$$",
+            "SELECT $tag$;$tag$ AS s",
+            "SELECT $é$;$é$ AS s",
+            "SELECT U&'d;' AS s",
+            "-- ;\rSELECT 1 AS n",
+            "SELECT 1 AS \"a;b\"",
+            "SELECT 1 /* ; /* ; */ ; */ AS n",
+            "SELECT 42;",
+        ] {
+            let expected = single.strip_suffix(';').unwrap_or(single).trim();
+            assert_eq!(
+                split_postgres_statements(single),
+                vec![expected],
+                "{single}"
+            );
+        }
+
+        assert_eq!(
+            split_postgres_statements("SELECT 1; SELECT 2"),
+            vec!["SELECT 1", "SELECT 2"]
+        );
+        assert_eq!(
+            split_postgres_statements("SELECT $$a;b$$; SELECT 2"),
+            vec!["SELECT $$a;b$$", "SELECT 2"]
+        );
+    }
 
     fn params(entries: &[(&str, Value)]) -> HashMap<String, ParamValue> {
         entries

@@ -1,5 +1,6 @@
 //! Database connection URI parsing and protocol resolution for Voyager OGM.
 
+use percent_encoding::percent_decode_str;
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
@@ -207,13 +208,17 @@ impl ParsedUri {
         let host = parsed.host_str().unwrap_or("localhost").to_string();
         let port = parsed.port().or_else(|| protocol.default_port());
 
-        // Extract authentication from URI userInfo
-        let username = parsed.username();
-        let password = parsed.password();
+        // Extract authentication from URI userInfo. `url` keeps userinfo percent-encoded,
+        // so decode each component exactly once before it reaches the wire protocol.
+        let username = decode_uri_component(parsed.username(), "user name")?;
+        let password = parsed
+            .password()
+            .map(|password| decode_uri_component(password, "password"))
+            .transpose()?;
         let auth = if !username.is_empty() || password.is_some() {
             Auth::Basic {
-                username: username.to_string(),
-                password: password.unwrap_or_default().to_string(),
+                username,
+                password: password.unwrap_or_default(),
                 realm: None,
             }
         } else {
@@ -239,13 +244,14 @@ impl ParsedUri {
             }
         }
 
-        // Database catalog / graph extraction
-        let path = parsed.path().trim_start_matches('/');
-        let mut database = if !path.is_empty() {
-            Some(path.to_string())
-        } else {
-            None
-        };
+        // Database catalog / graph extraction. Decode the path once as UTF-8 so a
+        // percent-encoded graph name (for example `/graph%20name`) selects the
+        // decoded name rather than a literal percent-encoded key.
+        let path = decode_uri_component(
+            parsed.path().trim_start_matches('/'),
+            "database or graph name",
+        )?;
+        let mut database = if !path.is_empty() { Some(path) } else { None };
 
         // Override the target database if ?database= is present. For Redis/FalkorDB,
         // ?graph= selects the graph database and therefore also sets `database`.
@@ -324,6 +330,17 @@ impl FromStr for ParsedUri {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         Self::parse(s)
     }
+}
+
+fn decode_uri_component(value: &str, component: &str) -> Result<String> {
+    percent_decode_str(value)
+        .decode_utf8()
+        .map(|decoded| decoded.into_owned())
+        .map_err(|_| {
+            NetError::InvalidUri(format!(
+                "Malformed URI: the percent-encoded {component} is not valid UTF-8"
+            ))
+        })
 }
 
 impl fmt::Debug for ParsedUri {
@@ -477,6 +494,53 @@ mod tests {
         );
         assert_eq!(redact_credentials("bolt://h:7687"), "bolt://h:7687");
         assert_eq!(redact_credentials("bolt:user:pw@h"), "***@h");
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn decodes_percent_encoded_userinfo_and_path_exactly_once() {
+        let parsed =
+            ParsedUri::parse("postgresql://user%40name:p%40ss%2Fw%3Frd%23x%25@db:5432/my%20db")
+                .expect("percent-encoded userinfo and path");
+        let Auth::Basic {
+            username, password, ..
+        } = &parsed.auth
+        else {
+            panic!("expected basic auth, got {:?}", parsed.auth);
+        };
+        assert_eq!(username, "user@name");
+        assert_eq!(password, "p@ss/w?rd#x%");
+        assert_eq!(parsed.database.as_deref(), Some("my db"));
+
+        // Redaction still hides both the encoded and decoded password forms.
+        let debug = format!("{parsed:?}");
+        let display = format!("{parsed}");
+        for rendered in [&debug, &display] {
+            for secret in ["p%40ss%2Fw%3Frd%23x%25", "p@ss/w?rd#x%"] {
+                assert!(!rendered.contains(secret), "{rendered}");
+            }
+            assert!(rendered.contains("***"), "{rendered}");
+        }
+
+        // Query values are already decoded by the URL parser and must not be decoded twice.
+        let query = ParsedUri::parse("postgresql://db:5432/base?database=my%2520db")
+            .expect("percent-encoded query value");
+        assert_eq!(query.database.as_deref(), Some("my%20db"));
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn invalid_utf8_after_percent_decoding_is_an_invalid_uri() {
+        for raw in [
+            "postgresql://user%FF:pw@db:5432/base",
+            "postgresql://user:p%FF@db:5432/base",
+            "postgresql://user:pw@db:5432/%FF",
+        ] {
+            let error = ParsedUri::parse(raw).expect_err("invalid UTF-8 must be rejected");
+            assert_eq!(error.code(), voyager_ogm::ErrorCode::InvalidUri, "{raw}");
+            assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+            assert!(!error.to_string().contains('\u{FFFD}'), "{error}");
+        }
     }
 
     #[test]

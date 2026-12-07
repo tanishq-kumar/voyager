@@ -25,7 +25,9 @@ use crate::postgres::codec::{
 use crate::postgres::message::{
     AuthenticationRequest, BackendMessage, FrontendMessage, StartupMessage, TransactionStatus,
 };
-use crate::postgres::params::{PreparedPostgresStatement, prepare_postgres_statement};
+use crate::postgres::params::{
+    PreparedPostgresStatement, prepare_postgres_statement, split_postgres_statements,
+};
 use crate::stream::{ResultChunk, StreamCursor, StreamOptions};
 use crate::tls::{NetStream, SslMode, SslNegotiation, TlsOptions};
 use crate::uri::ParsedUri;
@@ -278,6 +280,22 @@ fn append_detail(error: NetError, detail: &str) -> NetError {
         )),
         other => other,
     }
+}
+
+/// Rejects semicolon-separated statements on the public `execute()` paths.
+///
+/// The extended query protocol already rejects multi-statement strings, but the
+/// simple-query path used for parameterless SQL does not. Checking the same
+/// PostgreSQL lexical rules before dispatch keeps both result modes consistent
+/// without trying to merge or return several result sets.
+fn reject_multiple_statements(query: &str, operation: &str) -> Result<()> {
+    if split_postgres_statements(query).len() <= 1 {
+        return Ok(());
+    }
+    let message = format!(
+        "ERROR: cannot insert multiple commands into a prepared statement (SQLSTATE 42601) ({operation} accepts a single SQL statement)"
+    );
+    Err(NetError::ExecutionError(message))
 }
 
 impl PostgresConnection {
@@ -1681,6 +1699,7 @@ impl AsyncConnection for PostgresConnection {
         params: &HashMap<String, ParamValue>,
     ) -> Result<QueryResult> {
         let prepared = prepare_postgres_statement(query, params)?;
+        reject_multiple_statements(&prepared.statement, "execute()")?;
         if !prepared.is_parameterized() {
             return self
                 .execute_simple_with_timeout(&prepared.statement, None)
@@ -1696,6 +1715,7 @@ impl AsyncConnection for PostgresConnection {
         mode: ResultMode,
     ) -> Result<QueryResult> {
         let prepared = prepare_postgres_statement(query, params)?;
+        reject_multiple_statements(&prepared.statement, "execute()")?;
         if !prepared.is_parameterized() {
             return self
                 .execute_simple_with_timeout(&prepared.statement, Some(mode))
@@ -2117,6 +2137,37 @@ mod tests {
         payload.push(0);
         payload.push(0);
         frame(b'E', &payload)
+    }
+
+    #[test]
+    fn multiple_statement_guard_uses_postgres_lexical_rules() {
+        for single in [
+            "SELECT 1",
+            "SELECT 1;",
+            "SELECT ';' AS semi; -- trailing comment",
+            "SELECT 1 /* ; nested /* ; */ still comment */;",
+        ] {
+            assert!(
+                reject_multiple_statements(single, "execute()").is_ok(),
+                "{single}"
+            );
+        }
+        for multi in [
+            "SELECT 1; SELECT 2",
+            "SELECT $$a;b$$; SELECT 2",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1;'; SELECT f()",
+        ] {
+            let error = reject_multiple_statements(multi, "execute()")
+                .expect_err("multi-statement SQL must be rejected");
+            assert_eq!(error.code(), voyager_ogm::ErrorCode::ExecutionError);
+            assert!(error.to_string().contains("42601"), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("execute() accepts a single SQL statement"),
+                "{error}"
+            );
+        }
     }
 
     fn ready_frame(status: u8) -> Vec<u8> {

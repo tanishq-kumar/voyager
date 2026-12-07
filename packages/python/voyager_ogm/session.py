@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, S
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVar, cast
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from voyager_ogm._arrow_builder import AgeColumnHint, records_to_arrow
 from voyager_ogm.bridge import (
@@ -37,7 +37,7 @@ from voyager_ogm.bridge import (
     validate_graph_name,
     validate_pagination_parameters,
 )
-from voyager_ogm.codecs import arrow_table_to_polars
+from voyager_ogm.codecs import arrow_table_to_polars, ensure_unique_columns
 from voyager_ogm.config import get_config
 from voyager_ogm.errors import (
     VoyagerError,
@@ -146,6 +146,10 @@ _FALKOR_URI_SCHEMES = frozenset(
     }
 )
 
+_NATIVE_KEY_VALUE_GRAPH_SCHEMES: frozenset[str] = frozenset(
+    {"falkordb", "falkordbs", "redis", "rediss", "valkey", "valkeys"}
+)
+
 
 def _graph_name_from_uri(uri: str) -> str | None:
     """Extracts the graph name from a connection URI (``?graph=``/``?graph_name=`` or FalkorDB path)."""
@@ -160,7 +164,7 @@ def _graph_name_from_uri(uri: str) -> str | None:
             return query_graph
     scheme = parsed.scheme.lower()
     if scheme in _FALKOR_URI_SCHEMES:
-        path_graph = parsed.path.lstrip("/")
+        path_graph = unquote(parsed.path.lstrip("/"))
         return path_graph or "voyager_graph"
     return None
 
@@ -194,6 +198,7 @@ def _stream_to_polars(stream: Any) -> pl.DataFrame:
     """Converts a native ArrowStream into a Polars DataFrame, handling empty schemas."""
     import polars as pl
 
+    ensure_unique_columns(getattr(stream, "columns", ()))
     if getattr(stream, "num_columns", None) == 0:
         return pl.DataFrame()
     return pl.DataFrame(stream)
@@ -362,6 +367,7 @@ class ExecutionResult(list[dict[str, Any]]):
 
     def _ensure_records(self) -> list[dict[str, Any]]:
         """Lazily materializes Python dictionaries from stream or cached DataFrame if not yet loaded."""
+        ensure_unique_columns(self._columns)
         if self._records is None:
             if self._cached_df is not None:
                 self._records = self._cached_df.to_dicts()
@@ -510,6 +516,7 @@ class ExecutionResult(list[dict[str, Any]]):
         When running on the native network backend, streams Arrow C data directly
         into Polars without intermediate Python dict allocation.
         """
+        ensure_unique_columns(self._columns)
         if self._cached_df is not None:
             return self._cached_df
 
@@ -552,7 +559,7 @@ class ExecutionResult(list[dict[str, Any]]):
             self._cached_table = tbl
             return tbl
 
-        records = self._ensure_records()
+        records = self._records if self._records is not None else self._ensure_records()
         tbl = records_to_arrow(
             records,
             columns=self._columns,
@@ -592,6 +599,8 @@ class ExecutionResult(list[dict[str, Any]]):
             Successive chunks of the result set.
         """
         chunk_size = max(1, batch_size)
+        if as_format == "dicts":
+            ensure_unique_columns(self._columns)
 
         # 1. Native Rust ArrowStream backend
         if (
@@ -1245,6 +1254,14 @@ class _SessionBase:
         if resolved_graph is None and self._dialect in ("age", "apache_age", "postgres_age"):
             resolved_graph = "age_graph"
 
+        # FalkorDB/Redis graph keys are sent as RESP arguments, not interpolated
+        # into SQL, so the native driver accepts names (such as percent-decoded
+        # paths with spaces) that the AGE/DuckPGQ identifier guard would reject.
+        skip_graph_identifier_check = (
+            self._requested_backend == "native"
+            and self._uri_scheme in _NATIVE_KEY_VALUE_GRAPH_SCHEMES
+        )
+
         if (self._dialect or "").lower() in ("duckpgq", "duck_pgq") and isinstance(
             self._bridge, (DuckDbBridge, AsyncDuckDbBridge)
         ):
@@ -1254,7 +1271,7 @@ class _SessionBase:
             if self._install_duckpgq:
                 self._bridge.set_install_duckpgq(True)
 
-        if resolved_graph is not None:
+        if resolved_graph is not None and not skip_graph_identifier_check:
             validate_graph_name(resolved_graph)
 
         self._graph_name = resolved_graph
