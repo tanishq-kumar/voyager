@@ -198,7 +198,7 @@ def _exercise_ingest(
         assert duckdb_con.execute(
             "SELECT id, movie_title, release_year FROM ZzFix515Movie "
             "WHERE id IN ('d', 'e') ORDER BY id"
-        ).fetchall() == [("d", "Resurrection", "1997"), ("e", "Romulus", "2024")]
+        ).fetchall() == [("d", "Resurrection", 1997), ("e", "Romulus", 2024)]
         return
 
     for key in ("d", "e"):
@@ -337,9 +337,9 @@ def test_live_duckdb_renamed_fields_across_bulk_paths(tmp_path) -> None:
         assert con.execute(
             "SELECT id, movie_title, release_year FROM ZzFix515Movie ORDER BY id"
         ).fetchall() == [
-            ("a", "Alien", "1979"),
-            ("b", "Aliens", "1986"),
-            ("c", "Prometheus", "2012"),
+            ("a", "Alien", 1979),
+            ("b", "Aliens", 1986),
+            ("c", "Prometheus", 2012),
         ]
         columns = [row[1] for row in con.execute("PRAGMA table_info('ZzFix515Movie')").fetchall()]
         assert "release_year" in columns

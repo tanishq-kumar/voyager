@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from conftest import get_test_host, is_port_open
-from voyager_ogm import Duration, Session
+from voyager_ogm import Duration, Point, Session
 from voyager_ogm.bridge import DuckDbBridge, FalkorDBBridge, Neo4jBoltBridge
 
 pytestmark = pytest.mark.live
@@ -171,3 +171,64 @@ def test_live_duckdb_bridge_polars_exports() -> None:
         assert int(huge_frame["v"].to_list()[0]) == huge
     finally:
         session.close()
+
+
+@pytest.mark.parametrize("backend", ["native", "bridge"])
+def test_live_falkordb_points_decode_canonically(backend: str) -> None:
+    """Cartesian and geographic points are Point values and tagged Arrow structs."""
+    falkordb = pytest.importorskip("falkordb")
+    pyarrow = pytest.importorskip("pyarrow")
+    polars = pytest.importorskip("polars")
+    if not is_port_open(HOST, 6379):
+        pytest.skip(f"falkordb is not reachable on {HOST}:6379")
+
+    client = falkordb.FalkorDB(host=HOST, port=6379)
+    graph_name = f"zz_brgfix_points_{uuid.uuid4().hex[:8]}"
+    graph = client.select_graph(graph_name)
+    session = Session(
+        f"redis://{HOST}:6379/{graph_name}",
+        dialect="falkordb",
+        backend=backend,
+        graph_name=graph_name,
+    )
+    expected_struct = pyarrow.struct(
+        [
+            pyarrow.field("srid", pyarrow.int64(), nullable=False),
+            pyarrow.field("x", pyarrow.float64(), nullable=False),
+            pyarrow.field("y", pyarrow.float64(), nullable=False),
+            pyarrow.field("z", pyarrow.float64()),
+        ]
+    )
+    try:
+        cases = [
+            ("RETURN {x: 1.5, y: 2.5} AS p", Point(x=1.5, y=2.5, srid=7203)),
+            (
+                "RETURN point({latitude: 2.5, longitude: 1.5}) AS p",
+                Point(latitude=2.5, longitude=1.5, srid=4326),
+            ),
+        ]
+        for statement, expected in cases:
+            row = session.execute(statement).first()
+            assert row is not None
+            assert isinstance(row["p"], Point)
+            assert row["p"] == expected
+
+            arrow = session.execute_to_arrow(statement)
+            assert arrow.schema.field("p").metadata[b"voyager.type"] == b"point"
+            assert arrow.schema.field("p").type == expected_struct
+
+            frame = session.execute_to_polars(statement)
+            assert frame.schema["p"] == polars.Struct(
+                {
+                    "srid": polars.Int64,
+                    "x": polars.Float64,
+                    "y": polars.Float64,
+                    "z": polars.Float64,
+                }
+            )
+    finally:
+        session.close()
+        try:
+            graph.delete()
+        except Exception:
+            pass

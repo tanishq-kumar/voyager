@@ -18,6 +18,7 @@ use crate::error::{NetError, Result};
 use crate::redis::resp::RespValue;
 use crate::value::DurationParts;
 use crate::value::Point2D;
+use crate::value::Point3D;
 use crate::value::arrow::values_to_record_batch;
 use crate::value::result::{ResultMap, ResultNode, ResultPath, ResultRelationship, ResultValue};
 
@@ -1163,6 +1164,76 @@ pub fn decode_compact_cell(cell: &RespValue, schema: &FalkorGraphSchema) -> Resu
     }
 }
 
+fn result_map_number(value: &ResultValue) -> Option<f64> {
+    match value {
+        ResultValue::Int(integer) => Some(*integer as f64),
+        ResultValue::Float(float) => Some(*float),
+        _ => None,
+    }
+}
+
+/// Recognizes a coordinate-only map as a spatial point.
+///
+/// FalkorDB returns cartesian results as a bare `{x, y}` map and geographic
+/// results as a `{latitude, longitude}` map, so both need the same spatial
+/// decoding as a typed point value.
+fn result_point_from_entries(entries: &[(Arc<str>, ResultValue)]) -> Option<ResultValue> {
+    if entries.is_empty()
+        || !entries.iter().all(|(key, _)| {
+            matches!(
+                key.as_ref(),
+                "srid" | "x" | "y" | "z" | "crs" | "latitude" | "longitude" | "height"
+            )
+        })
+    {
+        return None;
+    }
+    let value = |name: &str| {
+        entries
+            .iter()
+            .find(|(key, _)| key.as_ref() == name)
+            .map(|(_, value)| value)
+    };
+    let srid = match value("srid") {
+        Some(ResultValue::Int(srid)) => Some(*srid),
+        _ => None,
+    };
+    let latitude = value("latitude").and_then(result_map_number);
+    let longitude = value("longitude").and_then(result_map_number);
+    let x = value("x").and_then(result_map_number);
+    let y = value("y").and_then(result_map_number);
+    let z = value("z")
+        .or_else(|| value("height"))
+        .and_then(result_map_number);
+    let geographic = latitude.is_some() || longitude.is_some();
+    let (px, py) = if geographic {
+        (longitude.or(x)?, latitude.or(y)?)
+    } else {
+        (x?, y?)
+    };
+    let resolved_srid = srid.unwrap_or(if geographic {
+        if z.is_some() { 4979 } else { 4326 }
+    } else if z.is_some() {
+        9157
+    } else {
+        7203
+    });
+    if let Some(z) = z {
+        Some(ResultValue::Point3D(Box::new(Point3D {
+            srid: resolved_srid,
+            x: px,
+            y: py,
+            z,
+        })))
+    } else {
+        Some(ResultValue::Point2D(Box::new(Point2D {
+            srid: resolved_srid,
+            x: px,
+            y: py,
+        })))
+    }
+}
+
 fn resp_to_result_value(val: &RespValue) -> ResultValue {
     match val {
         RespValue::Null | RespValue::BulkString(None) | RespValue::Array(None) => ResultValue::Null,
@@ -1197,7 +1268,8 @@ fn resp_to_result_value(val: &RespValue) -> ResultValue {
                     entries.push((key, val));
                 }
             }
-            ResultValue::Map(ResultMap::from_entries(entries))
+            result_point_from_entries(&entries)
+                .unwrap_or_else(|| ResultValue::Map(ResultMap::from_entries(entries)))
         }
         other => ResultValue::Str(other.to_string_lossy().into_boxed_str()),
     }
@@ -1408,7 +1480,10 @@ fn decode_compact_typed_value_to_result(
                     i += 2;
                 }
             }
-            Ok(ResultValue::Map(ResultMap::from_entries(entries)))
+            result_point_from_entries(&entries).map_or_else(
+                || Ok(ResultValue::Map(ResultMap::from_entries(entries))),
+                Ok,
+            )
         }
         11 => {
             if let Some(coords) = val.as_array()
@@ -1501,4 +1576,76 @@ pub(crate) fn decode_compact_cell_to_result(
         return Ok(resp_to_result_value(cell));
     };
     decode_compact_typed_value_to_result(scalar_type, &pair[1], schema)
+}
+
+#[cfg(test)]
+mod point_map_tests {
+    use super::*;
+
+    fn entries(pairs: &[(&str, ResultValue)]) -> Vec<(Arc<str>, ResultValue)> {
+        pairs
+            .iter()
+            .map(|(key, value)| (Arc::from(*key), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn coordinate_only_maps_decode_to_points() {
+        let cartesian = result_point_from_entries(&entries(&[
+            ("x", ResultValue::Float(1.5)),
+            ("y", ResultValue::Float(2.5)),
+        ]))
+        .expect("cartesian map is a point");
+        assert_eq!(
+            cartesian,
+            ResultValue::Point2D(Box::new(Point2D {
+                srid: 7203,
+                x: 1.5,
+                y: 2.5,
+            }))
+        );
+
+        let geographic = result_point_from_entries(&entries(&[
+            ("latitude", ResultValue::Float(2.5)),
+            ("longitude", ResultValue::Float(1.5)),
+        ]))
+        .expect("geographic map is a point");
+        assert_eq!(
+            geographic,
+            ResultValue::Point2D(Box::new(Point2D {
+                srid: 4326,
+                x: 1.5,
+                y: 2.5,
+            }))
+        );
+
+        let cartesian_3d = result_point_from_entries(&entries(&[
+            ("x", ResultValue::Int(1)),
+            ("y", ResultValue::Int(2)),
+            ("z", ResultValue::Int(3)),
+        ]))
+        .expect("3D cartesian map is a point");
+        assert_eq!(
+            cartesian_3d,
+            ResultValue::Point3D(Box::new(Point3D {
+                srid: 9157,
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            }))
+        );
+    }
+
+    #[test]
+    fn maps_with_user_keys_stay_maps() {
+        assert!(
+            result_point_from_entries(&entries(&[
+                ("x", ResultValue::Float(1.5)),
+                ("y", ResultValue::Float(2.5)),
+                ("label", ResultValue::Str("place".into())),
+            ]))
+            .is_none()
+        );
+        assert!(result_point_from_entries(&entries(&[("x", ResultValue::Float(1.5))])).is_none());
+    }
 }

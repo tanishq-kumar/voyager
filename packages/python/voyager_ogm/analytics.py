@@ -88,8 +88,14 @@ def to_networkx(
         id_map: dict[Any, Any] = {}
         for n in nodes:
             n_data = dict(n.get("data", {}))
-            if node_id_attr in n_data:
-                n_id = n_data[node_id_attr]
+            entity_id = n.get("id")
+            property_id = n_data.get(node_id_attr)
+            if entity_id is not None and (
+                property_id is None or str(property_id) != str(entity_id)
+            ):
+                n_id = entity_id
+            elif property_id is not None:
+                n_id = property_id
             else:
                 raw_id = n.get("id")
                 matched_orig = None
@@ -99,8 +105,15 @@ def to_networkx(
                         break
                 n_id = matched_orig if matched_orig is not None else raw_id
 
-            if n.get("id") is not None:
-                id_map[str(n.get("id"))] = n_id
+            # Element ids identify graph entities. A list-valued ``id`` property
+            # is user data, so fall back to its text form rather than crashing.
+            if isinstance(n_id, (list, tuple, dict, set)):
+                n_id = str(n_id)
+
+            if entity_id is not None:
+                id_map.setdefault(str(entity_id), n_id)
+            if property_id is not None:
+                id_map.setdefault(str(property_id), n_id)
             if n_id is not None:
                 id_map[str(n_id)] = n_id
                 id_map[n_id] = n_id
