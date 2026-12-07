@@ -135,6 +135,76 @@ def test_to_networkx_graph_entities_extraction():
     assert graph[10][20]["type"] == "KNOWS"
 
 
+def test_to_networkx_map_with_label_key_is_not_an_entity():
+    """A returned map with a label key is user data, not a graph node."""
+    bridge = MockBridge()
+    bridge.queue_result([{"m": {"label": "foo", "x": 1}}])
+    session = Session(bridge=bridge, dialect="cypher")
+    res = session.execute("RETURN {label: 'foo', x: 1} AS m")
+
+    nodes, edges = res.to_graph()
+    assert nodes == []
+    assert edges == []
+    assert "m" not in res.to_networkx().nodes
+
+
+def test_to_networkx_list_valued_id_uses_element_id():
+    """A list-valued id property does not crash; the element id keys the node."""
+    bridge = MockBridge()
+    bridge.queue_result(
+        [
+            {
+                "n": {
+                    "labels": ["Person"],
+                    "id": [1, 2],
+                    "element_id": "e1",
+                    "properties": {"id": [1, 2], "name": "Alice"},
+                }
+            }
+        ]
+    )
+    session = Session(bridge=bridge, dialect="cypher")
+    res = session.execute("MATCH (n) RETURN n")
+
+    nodes, _ = res.to_graph()
+    assert [node["id"] for node in nodes] == ["e1"]
+    graph = res.to_networkx()
+    assert list(graph.nodes) == ["e1"]
+    assert graph.nodes["e1"]["id"] == [1, 2]
+
+
+def test_to_networkx_duplicate_id_properties_stay_distinct():
+    """Two entities with the same id property remain distinct by element id."""
+    bridge = MockBridge()
+    bridge.queue_result(
+        [
+            {
+                "a": {
+                    "labels": ["Person"],
+                    "id": 1,
+                    "element_id": "e1",
+                    "properties": {"id": 1, "name": "First"},
+                },
+                "b": {
+                    "labels": ["Person"],
+                    "id": 1,
+                    "element_id": "e2",
+                    "properties": {"id": 1, "name": "Second"},
+                },
+            }
+        ]
+    )
+    session = Session(bridge=bridge, dialect="cypher")
+    res = session.execute("MATCH (a), (b) RETURN a, b")
+
+    nodes, _ = res.to_graph()
+    assert {node["id"] for node in nodes} == {"e1", "e2"}
+    graph = res.to_networkx()
+    assert set(graph.nodes) == {"e1", "e2"}
+    assert graph.nodes["e1"]["name"] == "First"
+    assert graph.nodes["e2"]["name"] == "Second"
+
+
 def test_to_networkx_attribute_filtering():
     bridge = MockBridge()
     bridge.queue_result(
