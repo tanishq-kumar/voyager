@@ -456,7 +456,51 @@ def test_bridge_to_arrow_reader_typed_then_null_reconciles_and_rejects_bad_drift
     with Session(bridge=bridge_bad, dialect="cypher") as session:
         with session.stream("RETURN 1", fetch_size=1) as stream:
             reader = stream.to_arrow_reader()
-            with pytest.raises(ValueError, match="Stream schema drift"):
+            with pytest.raises(ValueError, match="SchemaDriftError"):
+                reader.read_all()
+        assert session.active_stream_count == 0
+
+
+def test_bridge_to_arrow_reader_rejects_value_changing_drift() -> None:
+    """Arrow drift never coerces numeric strings to ints or ints to bools."""
+    bridge = MockBridge()
+    bridge.queue_result([{"v": i} for i in range(1, 8)] + [{"v": "8"}, {"v": "9"}])
+    with Session(bridge=bridge, dialect="cypher") as session:
+        with session.stream("UNWIND range(1, 9) AS v RETURN v", fetch_size=7) as stream:
+            reader = stream.to_arrow_reader()
+            assert reader.schema == pa.schema([pa.field("v", pa.int64(), nullable=True)])
+            with pytest.raises(ValueError, match="SchemaDriftError on column 'v'"):
+                reader.read_all()
+        assert session.active_stream_count == 0
+
+    bool_bridge = MockBridge()
+    bool_bridge.queue_result([{"v": True}] * 7 + [{"v": 8}, {"v": 9}])
+    with Session(bridge=bool_bridge, dialect="cypher") as session:
+        with session.stream("UNWIND range(1, 9) AS v RETURN v", fetch_size=7) as stream:
+            reader = stream.to_arrow_reader()
+            assert reader.schema == pa.schema([pa.field("v", pa.bool_(), nullable=True)])
+            with pytest.raises(ValueError, match="SchemaDriftError on column 'v'"):
+                reader.read_all()
+        assert session.active_stream_count == 0
+
+
+def test_bridge_to_arrow_reader_matches_native_widening_policy() -> None:
+    """Only the native widenings are allowed: float64 lock accepts int64, not the reverse."""
+    bridge = MockBridge()
+    bridge.queue_result([{"v": 1.5}, {"v": 2.5}, {"v": 3}, {"v": 4}])
+    with Session(bridge=bridge, dialect="cypher") as session:
+        with session.stream("UNWIND range(1, 4) AS v RETURN v", fetch_size=2) as stream:
+            reader = stream.to_arrow_reader()
+            assert reader.schema == pa.schema([pa.field("v", pa.float64(), nullable=True)])
+            assert reader.read_all().to_pydict() == {"v": [1.5, 2.5, 3.0, 4.0]}
+
+    int_bridge = MockBridge()
+    int_bridge.queue_result([{"v": 1}, {"v": 2}, {"v": 3.5}, {"v": 4.5}])
+    with Session(bridge=int_bridge, dialect="cypher") as session:
+        with session.stream("UNWIND range(1, 4) AS v RETURN v", fetch_size=2) as stream:
+            reader = stream.to_arrow_reader()
+            assert reader.schema == pa.schema([pa.field("v", pa.int64(), nullable=True)])
+            with pytest.raises(ValueError, match="SchemaDriftError on column 'v'"):
                 reader.read_all()
         assert session.active_stream_count == 0
 

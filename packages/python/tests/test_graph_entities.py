@@ -481,11 +481,15 @@ def test_convert_driver_value_unifies_point_mappings() -> None:
     bolt_wire = convert_driver_value({"srid": 4326, "x": 13.405, "y": 52.52})
     falkor_map = convert_driver_value({"latitude": 52.52, "longitude": 13.405})
     cartesian = convert_driver_value({"srid": 7203, "x": 1.0, "y": 2.0})
+    falkor_cartesian = convert_driver_value({"x": 1.0, "y": 2.0})
+    falkor_cartesian_3d = convert_driver_value({"x": 1.0, "y": 2.0, "z": 3.0})
 
     assert bolt_wire == Point(latitude=52.52, longitude=13.405)
     assert falkor_map == Point(latitude=52.52, longitude=13.405)
     assert cartesian == Point(x=1.0, y=2.0, srid=7203)
-    assert convert_driver_value({"x": 1.0, "y": 2.0}) == {"x": 1.0, "y": 2.0}
+    assert falkor_cartesian == Point(x=1.0, y=2.0, srid=7203)
+    assert falkor_cartesian.crs == "cartesian"
+    assert falkor_cartesian_3d == Point(x=1.0, y=2.0, z=3.0, srid=9157)
     # A user map that also carries non-coordinate keys stays a map (no data loss).
     user_map = {"srid": 4326, "x": 1.0, "y": 2.0, "name": "a"}
     assert convert_driver_value(user_map) == user_map

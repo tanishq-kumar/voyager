@@ -6,8 +6,12 @@ DataFrame ingestion into graph nodes and relationships.
 
 from __future__ import annotations
 
+import datetime
+import types
+import typing
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -114,6 +118,133 @@ def _field_name_maps(fields: dict[str, Any]) -> tuple[dict[str, str], dict[str, 
         attr_to_db[attr_name] = db_name
         db_to_attr.setdefault(db_name, attr_name)
     return attr_to_db, db_to_attr
+
+
+def _annotation_type_name(annotation: Any) -> str:
+    """Maps a field annotation to the canonical type name the DDL emitter uses."""
+    if isinstance(annotation, str):
+        return {
+            "str": "STRING",
+            "int": "INT64",
+            "float": "FLOAT64",
+            "bool": "BOOLEAN",
+            "bytes": "BYTES",
+            "dict": "MAP",
+            "list": "LIST<ANY>",
+        }.get(annotation.strip().lower(), annotation.strip().upper())
+    if annotation is None or annotation is typing.Any or annotation is type(None):
+        return "ANY"
+
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+    if origin is typing.Union or origin is types.UnionType:
+        members = [item for item in args if item is not type(None)]
+        return _annotation_type_name(members[0]) if len(members) == 1 else "ANY"
+    if origin is typing.Annotated:
+        return _annotation_type_name(args[0]) if args else "ANY"
+    if origin in (list, set, frozenset):
+        inner = _annotation_type_name(args[0]) if len(args) == 1 else "ANY"
+        return f"LIST<{inner}>"
+    if origin is tuple:
+        if len(args) == 2 and args[1] is Ellipsis:
+            return f"LIST<{_annotation_type_name(args[0])}>"
+        return "LIST<ANY>"
+    if origin is dict:
+        return "MAP"
+
+    if annotation is str:
+        return "STRING"
+    if annotation is bool:
+        return "BOOLEAN"
+    if annotation is int:
+        return "INT64"
+    if annotation is float:
+        return "FLOAT64"
+    if annotation is datetime.datetime:
+        return "DATETIME"
+    if annotation is datetime.date:
+        return "DATE"
+    if annotation is datetime.time:
+        return "TIME"
+    if annotation is datetime.timedelta:
+        return "DURATION"
+    if annotation in (bytes, bytearray):
+        return "BYTES"
+
+    name = getattr(annotation, "__name__", None)
+    return name.strip().upper() if isinstance(name, str) else "ANY"
+
+
+def _duckdb_sql_type(type_name: str) -> str:
+    """Maps a canonical field type to the DuckDB column type the DDL emitter uses."""
+    upper = type_name.strip().upper()
+    if upper.startswith("LIST<") and upper.endswith(">"):
+        inner = upper[5:-1]
+        if inner == "MAP" or inner.startswith("LIST<") or inner == "ANY":
+            return "JSON" if inner != "ANY" else "VARCHAR[]"
+        return f"{_duckdb_sql_type(inner)}[]"
+
+    fixed = {
+        "STRING": "VARCHAR",
+        "ANY": "VARCHAR",
+        "INT64": "BIGINT",
+        "FLOAT64": "DOUBLE PRECISION",
+        "BOOLEAN": "BOOLEAN",
+        "DATETIME": "TIMESTAMPTZ",
+        "DATE": "DATE",
+        "TIME": "TIME",
+        "DURATION": "INTERVAL",
+        "BYTES": "BLOB",
+        "MAP": "JSON",
+        "POINT": "VARCHAR",
+    }
+    if upper in fixed:
+        return fixed[upper]
+
+    custom = {
+        "STR": "VARCHAR",
+        "TEXT": "VARCHAR",
+        "VARCHAR": "VARCHAR",
+        "INT": "BIGINT",
+        "INTEGER": "BIGINT",
+        "BIGINT": "BIGINT",
+        "INT8": "BIGINT",
+        "SMALLINT": "INTEGER",
+        "INT2": "INTEGER",
+        "INT4": "INTEGER",
+        "FLOAT": "DOUBLE PRECISION",
+        "DOUBLE": "DOUBLE PRECISION",
+        "REAL": "DOUBLE PRECISION",
+        "FLOAT8": "DOUBLE PRECISION",
+        "FLOAT4": "REAL",
+        "BOOL": "BOOLEAN",
+        "TIMESTAMP": "TIMESTAMPTZ",
+        "TIMESTAMPTZ": "TIMESTAMPTZ",
+        "TIMETZ": "TIME",
+        "INTERVAL": "INTERVAL",
+        "DECIMAL": "NUMERIC",
+        "NUMERIC": "NUMERIC",
+        "BYTEA": "BLOB",
+        "BLOB": "BLOB",
+        "JSON": "JSON",
+        "JSONB": "JSON",
+        "DICT": "JSON",
+        "ARRAY": "VARCHAR[]",
+        "LIST": "VARCHAR[]",
+        "VECTOR": "FLOAT[]",
+    }
+    return custom.get(upper, "VARCHAR")
+
+
+def _duckdb_column_types(fields: dict[str, Any]) -> dict[str, str]:
+    """Returns DuckDB column types for a model's declared fields, keyed by property name."""
+    column_types: dict[str, str] = {}
+    for attr_name, field_desc in fields.items():
+        property_name = getattr(field_desc, "name", None) or attr_name
+        column_types[str(property_name)] = _duckdb_sql_type(
+            _annotation_type_name(getattr(field_desc, "type_annotation", None))
+        )
+    return column_types
 
 
 def _normalise_record_keys(
@@ -372,6 +503,7 @@ class BulkIngestionPlan:
     dialect: str
     batches_data: list[list[dict[str, Any]]]
     batch_statements: list[str] | None = None
+    column_types: dict[str, str] = dataclass_field(default_factory=dict)
 
     def __iter__(self) -> Iterator[BulkIngestionBatch]:
         """Iterates over executable batch descriptors."""
@@ -452,6 +584,7 @@ def create_bulk_create_plan(
         dialect=dialect,
         batches_data=_records_to_database_names(batches, attr_to_db),
         batch_statements=[statement] * len(batches),
+        column_types=_duckdb_column_types(fields),
     )
 
 
@@ -583,6 +716,7 @@ def create_bulk_merge_plan(
         dialect=dialect,
         batches_data=_records_to_database_names(batches, attr_to_db),
         batch_statements=batch_statements,
+        column_types=_duckdb_column_types(fields),
     )
 
 

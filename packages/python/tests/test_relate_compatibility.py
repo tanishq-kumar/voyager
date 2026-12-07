@@ -217,6 +217,38 @@ def test_relate_zero_copy_polars_streaming(relate_conn):
     assert empty_df.shape == (0, 2)
 
 
+def test_relate_execute_to_polars_uses_canonical_encoder(relate_conn):
+    """Polars export keeps path, point, duration and entity rows exactly like Arrow/stream."""
+    session = Session(bridge=relate_conn, dialect="cypher")
+
+    session.execute(
+        "CREATE (:RelatePerson {id: 1, name: 'Alice'})-[r:LIVES_IN {since: 2020}]->"
+        "(:RelatePerson {id: 2, name: 'Bob'})"
+    )
+
+    queries = [
+        "MATCH p=(a:RelatePerson {id: 1})-[r:LIVES_IN]->(b:RelatePerson {id: 2}) RETURN p",
+        "MATCH (p:RelatePerson {id: 1}) RETURN p",
+        "RETURN point({x: 1.5, y: 2.5}) AS p",
+        "RETURN duration({days: 2}) AS d",
+    ]
+    for statement in queries:
+        arrow = session.execute_to_arrow(statement)
+        frame = session.execute_to_polars(statement)
+        chunks = list(session.stream(statement, as_format="polars"))
+        streamed = pl.concat(chunks) if chunks else pl.DataFrame()
+
+        assert frame.shape == (arrow.num_rows, arrow.num_columns), statement
+        assert frame.schema == streamed.schema, statement
+        assert frame.to_dicts() == streamed.to_dicts(), statement
+
+    point_frame = session.execute_to_polars("RETURN point({x: 1.5, y: 2.5}) AS p")
+    assert point_frame.shape == (1, 1)
+    assert point_frame.schema["p"] == pl.Struct(
+        {"srid": pl.Int64, "x": pl.Float64, "y": pl.Float64, "z": pl.Float64}
+    )
+
+
 def test_relate_bulk_ingestion_unwind(relate_conn):
     """Verifies UNWIND bulk batch ingestion matching Neo4j high-throughput patterns."""
     session = Session(bridge=relate_conn, dialect="cypher")

@@ -693,8 +693,9 @@ def coerce_point_value(value: Any) -> Point | None:
 
     Recognizes ``Point`` instances, Bolt-style ``srid``/``x``/``y`` mappings
     (including the ``{"__voyager_spatial__": ...}`` parameter wrapper),
-    FalkorDB-style ``latitude``/``longitude`` mappings, and duck-typed driver
-    point objects. Non-spatial values return ``None`` instead of raising.
+    FalkorDB-style ``latitude``/``longitude`` mappings and cartesian
+    ``x``/``y`` (optionally ``z``) mappings, and duck-typed driver point
+    objects. Non-spatial values return ``None`` instead of raising.
     """
     if isinstance(value, Point):
         return value
@@ -708,8 +709,9 @@ def coerce_point_value(value: Any) -> Point | None:
         if not keys <= _POINT_MAPPING_KEYS:
             return None
         is_wire = {"srid", "x", "y"} <= keys
+        is_cartesian = {"x", "y"} <= keys
         is_geographic = {"latitude", "longitude"} <= keys
-        if not (is_wire or is_geographic):
+        if not (is_wire or is_cartesian or is_geographic):
             return None
         try:
             return Point.from_spatial(dict(raw))

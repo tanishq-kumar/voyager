@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import polars as pl
 import pytest
 from voyager_ogm import (
@@ -263,3 +265,51 @@ def test_session_bulk_create_relationships_empty_properties_bare_rel():
         "CREATE (_from_server_0)-[_connected_to_0:CONNECTED_TO]->(_to_server_0)" in plan.statement
     )
     assert "SET" not in plan.statement
+
+
+def test_duckdb_bulk_create_uses_model_column_types() -> None:
+    """Auto-created DuckDB tables keep the model's declared column types."""
+    duckdb = pytest.importorskip("duckdb")
+
+    @node("ZzBrgFixTyped")
+    class TypedNode(Node):
+        id: Mapped[int] = Field(primary_key=True)
+        age: Mapped[int] = Field()
+        score: Mapped[float] = Field()
+        active: Mapped[bool] = Field()
+        payload: Mapped[Any] = Field()
+
+    con = duckdb.connect(":memory:")
+    session = Session(bridge=con, dialect="duckpgq")
+    try:
+        session.run_bulk(
+            session.bulk_create(
+                TypedNode,
+                [
+                    {"id": 1, "age": 9, "score": 1.5, "active": True, "payload": "one"},
+                    {"id": 2, "age": 10, "score": 2.5, "active": False, "payload": "two"},
+                ],
+            )
+        )
+
+        assert con.execute(
+            "SELECT id, age, score, active, payload FROM ZzBrgFixTyped ORDER BY id"
+        ).fetchall() == [
+            (1, 9, 1.5, True, "one"),
+            (2, 10, 2.5, False, "two"),
+        ]
+        types = dict(
+            con.execute(
+                "SELECT column_name, data_type FROM information_schema.columns "
+                "WHERE table_name = 'ZzBrgFixTyped'"
+            ).fetchall()
+        )
+        assert types["id"] == "BIGINT"
+        assert types["age"] == "BIGINT"
+        assert types["score"] == "DOUBLE"
+        assert types["active"] == "BOOLEAN"
+        assert types["payload"] == "VARCHAR"
+        assert con.execute("SELECT id FROM ZzBrgFixTyped WHERE age > 9").fetchall() == [(2,)]
+    finally:
+        session.close()
+        con.close()

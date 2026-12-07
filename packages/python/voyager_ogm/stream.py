@@ -110,69 +110,278 @@ def _is_unresolved_null_field(field: Any, array: Any) -> bool:
     )
 
 
-def _widen_probe_field(current: Any, candidate: Any) -> Any:
-    """Widens ``current`` with non-null ``candidate`` when compatible (numeric or decimal scale)."""
+def _field_metadata(field: Any) -> dict[str, str]:
+    """Returns a field's metadata with string keys and values."""
+    raw = getattr(field, "metadata", None) or {}
+    decoded: dict[str, str] = {}
+    for key, value in raw.items():
+        try:
+            decoded[key.decode() if isinstance(key, bytes) else str(key)] = (
+                value.decode() if isinstance(value, bytes) else str(value)
+            )
+        except UnicodeDecodeError:
+            continue
+    return decoded
+
+
+def _format_arrow_type(arrow_type: Any) -> str:
+    """Formats an Arrow type using the native backend's Rust `Debug` names."""
     import pyarrow as pa
 
-    if current.type == candidate.type and current.metadata == candidate.metadata:
-        return current
-    if (pa.types.is_integer(current.type) and pa.types.is_floating(candidate.type)) or (
-        pa.types.is_floating(current.type) and pa.types.is_integer(candidate.type)
-    ):
-        return pa.field(current.name, pa.float64(), nullable=True)
-    if (
-        pa.types.is_decimal(current.type)
-        and pa.types.is_decimal(candidate.type)
-        and current.type.precision == candidate.type.precision
-    ):
-        return pa.field(
-            current.name,
-            pa.decimal128(
-                current.type.precision,
-                max(current.type.scale, candidate.type.scale),
-            ),
-            nullable=True,
+    simple = [
+        (pa.types.is_null, "Null"),
+        (pa.types.is_boolean, "Boolean"),
+        (pa.types.is_int8, "Int8"),
+        (pa.types.is_int16, "Int16"),
+        (pa.types.is_int32, "Int32"),
+        (pa.types.is_int64, "Int64"),
+        (pa.types.is_uint8, "UInt8"),
+        (pa.types.is_uint16, "UInt16"),
+        (pa.types.is_uint32, "UInt32"),
+        (pa.types.is_uint64, "UInt64"),
+        (pa.types.is_float16, "Float16"),
+        (pa.types.is_float32, "Float32"),
+        (pa.types.is_float64, "Float64"),
+        (pa.types.is_string, "Utf8"),
+        (pa.types.is_large_string, "LargeUtf8"),
+        (pa.types.is_binary, "Binary"),
+        (pa.types.is_large_binary, "LargeBinary"),
+        (pa.types.is_date32, "Date32"),
+        (pa.types.is_date64, "Date64"),
+        (pa.types.is_decimal128, "Decimal128"),
+    ]
+    for predicate, name in simple:
+        if predicate(arrow_type):
+            if name == "Decimal128":
+                return f"Decimal128({arrow_type.precision}, {arrow_type.scale})"
+            return name
+    if pa.types.is_timestamp(arrow_type):
+        unit = {
+            "s": "Second",
+            "ms": "Millisecond",
+            "us": "Microsecond",
+            "ns": "Nanosecond",
+        }.get(arrow_type.unit, arrow_type.unit)
+        timezone = f'Some("{arrow_type.tz}")' if arrow_type.tz is not None else "None"
+        return f"Timestamp({unit}, {timezone})"
+    if pa.types.is_duration(arrow_type):
+        unit = {
+            "s": "Second",
+            "ms": "Millisecond",
+            "us": "Microsecond",
+            "ns": "Nanosecond",
+        }.get(arrow_type.unit, arrow_type.unit)
+        return f"Duration({unit})"
+    return str(arrow_type)
+
+
+def _format_field_type(field: Any) -> str:
+    """Formats a field like the native backend's Arrow schema-drift diagnostics."""
+    metadata = _field_metadata(field)
+    formatted_type = _format_arrow_type(field.type)
+    if not metadata:
+        return formatted_type
+    pairs = ", ".join(f"{key}={metadata[key]}" for key in sorted(metadata))
+    return f"{formatted_type} {{{pairs}}}"
+
+
+def _schema_drift_error(
+    column: str,
+    locked_type: str,
+    chunk_type: str,
+    reason: str,
+) -> ValueError:
+    """Builds the same schema-drift error the native Arrow stream raises."""
+    return ValueError(
+        f"SchemaDriftError on column '{column}': locked Arrow type {locked_type} cannot "
+        f'accept chunk type {chunk_type} ({reason}). Use as_format="dicts", add an '
+        "explicit CAST(...) in your query, or increase fetch_size."
+    )
+
+
+def _is_json_encoded_field(field: Any) -> bool:
+    """Returns whether a field is tagged as JSON-encoded UTF-8 text."""
+    import pyarrow as pa
+
+    from voyager_ogm._voyager_rs import META_ENCODING_JSON, VOYAGER_META_ENCODING
+
+    return (
+        pa.types.is_string(field.type)
+        and _field_metadata(field).get(VOYAGER_META_ENCODING) == META_ENCODING_JSON
+    )
+
+
+def _is_generic_json_field(field: Any) -> bool:
+    """Returns whether a field is the generic JSON-encoded UTF-8 widening target."""
+    import pyarrow as pa
+
+    from voyager_ogm._voyager_rs import (
+        META_ENCODING_JSON,
+        META_TYPE_JSON,
+        VOYAGER_META_ENCODING,
+        VOYAGER_META_KIND,
+        VOYAGER_META_TYPE,
+    )
+
+    if not pa.types.is_string(field.type):
+        return False
+    metadata = _field_metadata(field)
+    return (
+        metadata.get(VOYAGER_META_ENCODING) == META_ENCODING_JSON
+        and VOYAGER_META_KIND not in metadata
+        and metadata.get(VOYAGER_META_TYPE) in (None, META_TYPE_JSON)
+    )
+
+
+def _json_safe_value(value: Any) -> Any:
+    """Replaces non-finite floats with ``None`` so JSON output stays valid."""
+    import math
+
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _json_safe_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_value(item) for item in value]
+    return value
+
+
+def _widen_column_to_json_utf8(
+    col: Any,
+    actual_field: Any,
+    locked_field: Any,
+    num_rows: int,
+) -> Any:
+    """Encodes any column as JSON text, matching the native schema-drift widening."""
+    import json
+
+    import pyarrow as pa
+
+    from voyager_ogm.entities import json_default
+
+    if _is_json_encoded_field(actual_field):
+        return col
+    encoded: list[str | None] = []
+    for value in col.to_pylist():
+        if value is None:
+            encoded.append(None)
+            continue
+        encoded.append(
+            json.dumps(
+                _json_safe_value(value),
+                default=json_default,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
         )
-    return current
+    return pa.array(encoded, type=pa.string())
+
+
+def _reconcile_column(
+    col: Any,
+    actual_field: Any,
+    locked_field: Any,
+    num_rows: int,
+) -> Any:
+    """Reconciles one column using only the widenings the native backend permits."""
+    import pyarrow as pa
+
+    locked_type = _format_field_type(locked_field)
+    chunk_type = _format_field_type(actual_field)
+
+    if not locked_field.nullable and col.null_count > 0:
+        raise _schema_drift_error(
+            locked_field.name,
+            locked_type,
+            chunk_type,
+            "non-nullable locked column received NULL values",
+        )
+
+    if actual_field.type == locked_field.type and actual_field.metadata == locked_field.metadata:
+        return col
+
+    if _is_unresolved_null_field(actual_field, col):
+        return pa.nulls(num_rows, type=locked_field.type)
+
+    if (
+        pa.types.is_float64(locked_field.type)
+        and not _field_metadata(locked_field)
+        and pa.types.is_int64(actual_field.type)
+        and not _field_metadata(actual_field)
+    ):
+        return col.cast(pa.float64())
+
+    if pa.types.is_decimal(locked_field.type) and pa.types.is_decimal(actual_field.type):
+        if _field_metadata(locked_field) == _field_metadata(actual_field):
+            locked_precision = locked_field.type.precision
+            locked_scale = locked_field.type.scale
+            actual_precision = actual_field.type.precision
+            actual_scale = actual_field.type.scale
+            if (
+                actual_precision <= locked_precision
+                and actual_scale >= 0
+                and (locked_scale >= actual_scale)
+            ):
+                try:
+                    return col.cast(pa.decimal128(locked_precision, locked_scale))
+                except Exception as exc:
+                    raise _schema_drift_error(
+                        locked_field.name,
+                        locked_type,
+                        chunk_type,
+                        "decimal scale widening exceeded locked precision",
+                    ) from exc
+        raise _schema_drift_error(
+            locked_field.name,
+            locked_type,
+            chunk_type,
+            "cannot narrow Decimal128 scale or precision across chunks",
+        )
+
+    if _is_generic_json_field(locked_field):
+        return _widen_column_to_json_utf8(col, actual_field, locked_field, num_rows)
+
+    raise _schema_drift_error(
+        locked_field.name,
+        locked_type,
+        chunk_type,
+        "incompatible Arrow column type across streaming chunks",
+    )
 
 
 def _reconcile_batch_to_schema(batch: Any, target_schema: Any) -> Any:
-    """Casts or null-fills ``batch`` so its schema matches ``target_schema``."""
+    """Reconciles ``batch`` to ``target_schema`` or raises on incompatible drift."""
     import pyarrow as pa
 
     if batch.schema == target_schema:
         return batch
-    if list(batch.schema.names) != list(target_schema.names):
-        raise ValueError(
-            "Stream schema drift for columns "
-            f"{list(target_schema.names)}: locked {target_schema} but chunk "
-            f"{batch.schema} has different column names; use as_format='dicts' "
-            "or CAST(...) in the query"
+    actual_schema = batch.schema
+    if len(actual_schema) != len(target_schema):
+        raise _schema_drift_error(
+            "<schema>",
+            f"{len(target_schema)} column(s)",
+            f"{len(actual_schema)} column(s)",
+            "column count changed across streaming chunks",
         )
     arrays: list[Any] = []
     num_rows = batch.num_rows
-    for idx, target_field in enumerate(target_schema):
-        col = batch.column(idx)
-        src_field = batch.schema.field(idx)
-        if src_field.type == target_field.type and src_field.metadata == target_field.metadata:
-            arrays.append(col)
-            continue
-        if col.null_count == num_rows:
-            arrays.append(pa.nulls(num_rows, type=target_field.type))
-            continue
-        try:
-            casted = pa.Table.from_arrays(
-                [col],
-                schema=pa.schema([pa.field(target_field.name, src_field.type)]),
-            ).cast(pa.schema([target_field]))
-            arrays.append(casted.column(0).combine_chunks())
-        except Exception as exc:
-            raise ValueError(
-                "Stream schema drift for columns "
-                f"{list(target_schema.names)}: locked {target_schema} but chunk "
-                f"{batch.schema} cannot be cast; use as_format='dicts' "
-                "or CAST(...) in the query"
-            ) from exc
+    for idx, locked_field in enumerate(target_schema):
+        actual_field = actual_schema.field(idx)
+        if actual_field.name != locked_field.name:
+            raise _schema_drift_error(
+                locked_field.name,
+                _format_field_type(locked_field),
+                f"{actual_field.name} ({_format_field_type(actual_field)})",
+                "column name changed across streaming chunks",
+            )
+        arrays.append(
+            _reconcile_column(
+                batch.column(idx),
+                actual_field,
+                locked_field,
+                num_rows,
+            )
+        )
     return pa.RecordBatch.from_arrays(arrays, schema=target_schema)
 
 
@@ -547,8 +756,6 @@ class ResultStream:
                         if idx in unresolved:
                             fields[idx] = nxt_field
                             unresolved.discard(idx)
-                        else:
-                            fields[idx] = _widen_probe_field(fields[idx], nxt_field)
             schema = pa.schema(fields)
             reconciled_head = [_reconcile_batch_to_schema(batch, schema) for batch in buffered]
         except BaseException:
