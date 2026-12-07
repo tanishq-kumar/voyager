@@ -1,0 +1,30 @@
+[package]
+name = "voyager-lex"
+description = "Zero-copy, dialect-aware SQL and Cypher lexer for Voyager OGM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["lexer", "sql", "cypher", "pgq", "no-std"]
+categories = ["compilers", "database", "no-std", "parsing"]
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["alloc"]
+alloc = []
+
+[dev-dependencies]
+criterion = { workspace = true }
+proptest = "1.6"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[[bench]]
+name = "lexer_bench"
+harness = false

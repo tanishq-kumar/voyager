@@ -1,0 +1,1257 @@
+{
+  "cases": [
+    {
+      "id": "pg_scs_off_backslash_quote",
+      "dialect": "sql_postgres_scs_off",
+      "input": "SELECT 'a\\'b'",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: PG 18.6 accepts under scs=off; PG 19 removed scs=off)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "'a\\'b'" }
+      ],
+      "live_probe": {
+        "query": "SELECT 'a\\'b'",
+        "engines": { "pg19_scs_off": "err", "age_scs_off": "ok" }
+      }
+    },
+    {
+      "id": "pg_scs_on_backslash_quote_is_literal",
+      "dialect": "sql_postgres",
+      "input": "SELECT 'a\\'",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: PG 19 & 18.6 under scs=on treat \\ as literal)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "'a\\'" }
+      ],
+      "live_probe": {
+        "query": "SELECT 'a\\'",
+        "engines": { "pg19": "ok", "age_sql": "ok" }
+      }
+    },
+    {
+      "id": "pg_doubled_single_quote",
+      "dialect": "sql_postgres",
+      "input": "SELECT 'a''b'",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: doubled single quote in SQL)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "'a''b'" }
+      ],
+      "live_probe": {
+        "query": "SELECT 'a''b'",
+        "engines": { "pg19": "ok", "age_sql": "ok" }
+      }
+    },
+    {
+      "id": "pg_doubled_double_quote_ident",
+      "dialect": "sql_postgres",
+      "input": "SELECT \"a\"\"b\" FROM t",
+      "expect_error": false,
+      "source": "unit-spec (B.1: SQL \"...\" is QuotedIdent escaped only by doubled \"\")",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "QuotedIdent", "text": "\"a\"\"b\"" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "FROM" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "t" }
+      ]
+    },
+    {
+      "id": "pg_dollar_after_digit",
+      "dialect": "sql_postgres",
+      "input": "SELECT 1$$a$$",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: PG lexes $$a$$ as DollarStringLit after digit 1)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "DollarStringLit", "tag_len": 2, "text": "$$a$$" }
+      ],
+      "live_probe": {
+        "query": "SELECT 1$$a$$",
+        "engines": { "pg19": "err", "age_sql": "err" }
+      }
+    },
+    {
+      "id": "pg_dollar_after_digit_concat",
+      "dialect": "sql_postgres",
+      "input": "SELECT 1 || $$a$$",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: PG concat with dollar string)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "PipePipe", "text": "||" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "DollarStringLit", "tag_len": 2, "text": "$$a$$" }
+      ],
+      "live_probe": {
+        "query": "SELECT 1 || $$a$$",
+        "engines": { "pg19": "ok", "age_sql": "ok" }
+      }
+    },
+    {
+      "id": "pg_dollar_unicode_tag",
+      "dialect": "sql_postgres",
+      "input": "SELECT $é$ok$é$",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: PG allows non-ASCII UTF-8 bytes in dollar-quote tags)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "DollarStringLit", "tag_len": 4, "text": "$é$ok$é$" }
+      ],
+      "live_probe": {
+        "query": "SELECT $é$ok$é$",
+        "engines": { "pg19": "ok", "age_sql": "ok" }
+      }
+    },
+    {
+      "id": "pg_dollar_ident_continuation",
+      "dialect": "sql_postgres",
+      "input": "SELECT x$$ FROM (SELECT 1 AS x$$) t",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: $ continues identifier in PG)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "x$$" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "FROM" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "x$$" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "t" }
+      ],
+      "live_probe": {
+        "query": "SELECT x$$ FROM (SELECT 1 AS x$$) t",
+        "engines": { "pg19": "ok", "age_sql": "ok" }
+      }
+    },
+    {
+      "id": "duckdb_dollar_continues_identifier_three_statements",
+      "dialect": "sql_duckdb",
+      "input": "SELECT 1 AS x$$; SELECT 42; SELECT 2 AS x$$",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 DuckDB 2.0.1 (embedded, in-memory): executes three statements and returns 2; $ continues identifiers",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "x$$" },
+        { "kind": "Semicolon", "text": ";" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "42" },
+        { "kind": "Semicolon", "text": ";" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "2" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "x$$" }
+      ],
+      "expected_statements": [
+        { "text": "SELECT 1 AS x$$", "has_code": true, "has_error": false, "terminated_by_semicolon": true },
+        { "text": " SELECT 42", "has_code": true, "has_error": false, "terminated_by_semicolon": true },
+        { "text": " SELECT 2 AS x$$", "has_code": true, "has_error": false, "terminated_by_semicolon": false }
+      ],
+      "live_probe": {
+        "query": "SELECT 1 AS x$$; SELECT 42; SELECT 2 AS x$$",
+        "engines": { "duckdb_embedded": "ok" }
+      }
+    },
+    {
+      "id": "duckdb_nbsp_between_keywords",
+      "dialect": "sql_duckdb",
+      "input": "DROP\u00a0TABLE zz_fix540_probe",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 DuckDB 2.0.1 (embedded): DROP<NBSP>TABLE drops an existing table, so NBSP separates two keywords",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "DROP" },
+        { "kind": "Whitespace", "text": "\u00a0" },
+        { "kind": "Ident", "text": "TABLE" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "zz_fix540_probe" }
+      ],
+      "live_probe": {
+        "query": "DROP\u00a0TABLE zz_fix540_probe",
+        "engines": { "duckdb_embedded": "ok" }
+      }
+    },
+    {
+      "id": "duckdb_unicode_whitespace_set",
+      "dialect": "sql_duckdb",
+      "input": "DROP\u00a0TABLE\u2000DROP\u200bTABLE\u202fDROP\u205fTABLE\u3000DROP\ufeffTABLE\u000bDROP\u000cTABLE",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 DuckDB 2.0.1 (embedded): each listed character separates DROP from TABLE; NEL, OGHAM, U+180E, U+2028/U+2029 and U+001C-U+001F do not; the full set is swept by tests/duckdb_whitespace_sweep.py",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "DROP" },
+        { "kind": "Whitespace", "text": "\u00a0" },
+        { "kind": "Ident", "text": "TABLE" },
+        { "kind": "Whitespace", "text": "\u2000" },
+        { "kind": "Ident", "text": "DROP" },
+        { "kind": "Whitespace", "text": "\u200b" },
+        { "kind": "Ident", "text": "TABLE" },
+        { "kind": "Whitespace", "text": "\u202f" },
+        { "kind": "Ident", "text": "DROP" },
+        { "kind": "Whitespace", "text": "\u205f" },
+        { "kind": "Ident", "text": "TABLE" },
+        { "kind": "Whitespace", "text": "\u3000" },
+        { "kind": "Ident", "text": "DROP" },
+        { "kind": "Whitespace", "text": "\ufeff" },
+        { "kind": "Ident", "text": "TABLE" },
+        { "kind": "Whitespace", "text": "\u000b" },
+        { "kind": "Ident", "text": "DROP" },
+        { "kind": "Whitespace", "text": "\u000c" },
+        { "kind": "Ident", "text": "TABLE" }
+      ]
+    },
+    {
+      "id": "duckdb_word_joiner_between_keywords",
+      "dialect": "sql_duckdb",
+      "input": "DROP\u2060TABLE zz_fix570b_probe",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 DuckDB 2.0.1 (embedded): DROP<U+2060 WORD JOINER>TABLE drops an existing table, so U+2060 separates two keywords (swept by tests/duckdb_whitespace_sweep.py)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "DROP" },
+        { "kind": "Whitespace", "text": "\u2060" },
+        { "kind": "Ident", "text": "TABLE" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "zz_fix570b_probe" }
+      ],
+      "live_probe": {
+        "query": "DROP\u2060TABLE IF EXISTS zz_fix570b_probe",
+        "engines": { "duckdb_embedded": "ok" }
+      }
+    },
+    {
+      "id": "duckdb_word_joiner_before_alias",
+      "dialect": "sql_duckdb",
+      "input": "SELECT 1\u2060AS x",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 DuckDB 2.0.1 (embedded): U+2060 WORD JOINER separates the alias, so the result column is x (swept by tests/duckdb_whitespace_sweep.py)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": "\u2060" },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "x" }
+      ],
+      "live_probe": {
+        "query": "SELECT 1\u2060AS x",
+        "engines": { "duckdb_embedded": "ok" }
+      }
+    },
+    {
+      "id": "duckdb_backtick_ident_semicolon",
+      "dialect": "sql_duckdb",
+      "input": "SELECT `a;b` FROM (SELECT 1 AS \"a;b\") t",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 DuckDB 2.0.1 (embedded): backtick identifiers hide a semicolon",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "QuotedIdent", "text": "`a;b`" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "FROM" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "QuotedIdent", "text": "\"a;b\"" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "t" }
+      ],
+      "expected_statements": [
+        { "text": "SELECT `a;b` FROM (SELECT 1 AS \"a;b\") t", "has_code": true, "has_error": false, "terminated_by_semicolon": false }
+      ],
+      "live_probe": {
+        "query": "SELECT `a;b` FROM (SELECT 1 AS \"a;b\") t",
+        "engines": { "duckdb_embedded": "ok" }
+      }
+    },
+    {
+      "id": "duckdb_backtick_dollar_quote_like",
+      "dialect": "sql_duckdb",
+      "input": "SELECT `$$` FROM (SELECT 1 AS \"$$\") t",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 DuckDB 2.0.1 (embedded): $$ inside backticks is an identifier, not a dollar quote",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "QuotedIdent", "text": "`$$`" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "FROM" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "QuotedIdent", "text": "\"$$\"" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "t" }
+      ],
+      "live_probe": {
+        "query": "SELECT `$$` FROM (SELECT 1 AS \"$$\") t",
+        "engines": { "duckdb_embedded": "ok" }
+      }
+    },
+    {
+      "id": "duckdb_backtick_doubled_escape",
+      "dialect": "sql_duckdb",
+      "input": "SELECT `a``b` FROM (SELECT 1 AS \"a`b\") t",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 DuckDB 2.0.1 (embedded): doubled backtick escapes inside a backtick identifier",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "QuotedIdent", "text": "`a``b`" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "FROM" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "QuotedIdent", "text": "\"a`b\"" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "t" }
+      ],
+      "live_probe": {
+        "query": "SELECT `a``b` FROM (SELECT 1 AS \"a`b\") t",
+        "engines": { "duckdb_embedded": "ok" }
+      }
+    },
+    {
+      "id": "pg_line_comment_bare_cr",
+      "dialect": "sql_postgres",
+      "input": "SELECT 1 -- c\r+ 2",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: PG stops -- at bare \\r)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LineComment", "text": "-- c" },
+        { "kind": "Newline", "text": "\r" },
+        { "kind": "Plus", "text": "+" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "2" }
+      ],
+      "live_probe": {
+        "query": "SELECT 1 -- c\r+ 2",
+        "engines": { "pg19": "ok", "age_sql": "ok" }
+      }
+    },
+    {
+      "id": "cypher_neo4j_line_comment_bare_cr",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN 1 // c\r+ 2",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: Neo4j 5 & 25 stop // at bare \\r; Memgraph unverified Risk 3)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LineComment", "text": "// c" },
+        { "kind": "Newline", "text": "\r" },
+        { "kind": "Plus", "text": "+" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "2" }
+      ],
+      "live_probe": {
+        "query": "RETURN 1 // c\r+ 2",
+        "engines": { "neo4j5": "ok", "neo4j25": "ok", "age_cypher": "ok", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "cypher_falkordb_line_comment_bare_cr",
+      "dialect": "cypher_falkordb",
+      "input": "RETURN 1 // c\r+ 2",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: FalkorDB does NOT stop // at bare \\r)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LineComment", "text": "// c\r+ 2" }
+      ],
+      "live_probe": {
+        "query": "RETURN 1 // c\r+ 2",
+        "engines": { "falkordb": "ok" }
+      }
+    },
+    {
+      "id": "pg_nested_block_comment",
+      "dialect": "sql_postgres",
+      "input": "SELECT /* a /* b */ 99 */ 1",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: PG nests /* */)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "BlockComment", "nested": true, "text": "/* a /* b */ 99 */" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" }
+      ],
+      "live_probe": {
+        "query": "SELECT /* a /* b */ 99 */ 1",
+        "engines": { "pg19": "ok", "age_sql": "ok" }
+      }
+    },
+    {
+      "id": "cypher_non_nested_block_comment",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN /* a /* b */ 1 // */",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: Cypher engines never nest /* */)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "BlockComment", "nested": false, "text": "/* a /* b */" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LineComment", "text": "// */" }
+      ],
+      "live_probe": {
+        "query": "RETURN /* a /* b */ 1 // */",
+        "engines": { "neo4j5": "ok", "neo4j25": "ok", "memgraph": "ok", "falkordb": "ok", "age_cypher": "ok" }
+      }
+    },
+    {
+      "id": "cypher_nested_block_comment_rejected",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN /* a /* b */ c */ 1",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: inner */ closes block comment early in Cypher)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "BlockComment", "nested": false, "text": "/* a /* b */" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "c" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Star", "text": "*" },
+        { "kind": "Slash", "text": "/" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" }
+      ],
+      "live_probe": {
+        "query": "RETURN /* a /* b */ c */ 1",
+        "engines": { "neo4j5": "err", "neo4j25": "err", "memgraph": "err", "falkordb": "err" }
+      }
+    },
+    {
+      "id": "cypher_double_dash_rel",
+      "dialect": "cypher_neo4j",
+      "input": "MATCH (a)--(b) RETURN count(*)",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: -- is relationship pattern in Cypher, not comment)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "MATCH" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "a" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Minus", "text": "-" },
+        { "kind": "Minus", "text": "-" },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "b" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "count" },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Star", "text": "*" },
+        { "kind": "RParen", "text": ")" }
+      ],
+      "live_probe": {
+        "query": "MATCH (a)--(b) RETURN count(*)",
+        "engines": { "neo4j5": "ok", "neo4j25": "ok", "memgraph": "ok", "falkordb": "ok", "age_cypher": "ok" }
+      }
+    },
+    {
+      "id": "iso_gql_supports_both_line_comments",
+      "dialect": "iso_gql",
+      "input": "MATCH (n) -- sql\nRETURN n // gql",
+      "expect_error": false,
+      "source": "unit-spec (B.1: ISO GQL supports both -- and // line comments)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "MATCH" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "n" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LineComment", "text": "-- sql" },
+        { "kind": "Newline", "text": "\n" },
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "n" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LineComment", "text": "// gql" }
+      ]
+    },
+    {
+      "id": "cypher_neo4j_doubled_single_quote_splits",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN 'a''b'",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: Neo4j & FalkorDB do not double-escape quotes; Memgraph unverified Risk 3)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "'a'" },
+        { "kind": "StringLit", "text": "'b'" }
+      ],
+      "live_probe": {
+        "query": "RETURN 'a''b'",
+        "engines": { "neo4j5": "err", "neo4j25": "err", "falkordb": "err", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "cypher_neo4j_backslash_single_quote",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN 'a\\'b'",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: Neo4j & FalkorDB escape with \\'; Memgraph unverified Risk 3)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "'a\\'b'" }
+      ],
+      "live_probe": {
+        "query": "RETURN 'a\\'b'",
+        "engines": { "neo4j5": "ok", "neo4j25": "ok", "falkordb": "ok", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "cypher_neo4j_doubled_double_quote_splits",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN \"e\"\"f\"",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.1/B.3: Cypher \"...\" does not use doubled \"\" as an escape; Memgraph unverified Risk 3)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "\"e\"" },
+        { "kind": "StringLit", "text": "\"f\"" }
+      ],
+      "live_probe": {
+        "query": "RETURN \"e\"\"f\"",
+        "engines": { "neo4j5": "err", "neo4j25": "err", "falkordb": "err", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "cypher_neo4j_backslash_double_quote",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN \"a\\\"b\"",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.1: Cypher \"...\" is StringLit escaped by \\\"; Memgraph unverified Risk 3)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "\"a\\\"b\"" }
+      ],
+      "live_probe": {
+        "query": "RETURN \"a\\\"b\"",
+        "engines": { "neo4j5": "ok", "neo4j25": "ok", "falkordb": "ok", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "cypher_age_body_accepts_both_escapes",
+      "dialect": "cypher_age_body",
+      "input": "RETURN 'a''b', 'c\\'d', \"e\"\"f\", \"g\\\"h\"",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: AGE cypher() accepts both doubled and backslash escapes)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "'a''b'" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "'c\\'d'" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "\"e\"\"f\"" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "\"g\\\"h\"" }
+      ]
+    },
+    {
+      "id": "cypher_age_body_doubled_single_quote_live",
+      "dialect": "cypher_age_body",
+      "input": "RETURN 'a''b'",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: AGE cypher() doubled single quote)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "'a''b'" }
+      ],
+      "live_probe": {
+        "query": "RETURN 'a''b'",
+        "engines": { "age_cypher": "ok" }
+      }
+    },
+    {
+      "id": "cypher_age_body_backslash_single_quote_live",
+      "dialect": "cypher_age_body",
+      "input": "RETURN 'a\\'b'",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: AGE cypher() backslash single quote)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "StringLit", "text": "'a\\'b'" }
+      ],
+      "live_probe": {
+        "query": "RETURN 'a\\'b'",
+        "engines": { "age_cypher": "ok" }
+      }
+    },
+    {
+      "id": "cypher_neo4j_doubled_backtick",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN 1 AS `a``b`",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: Neo4j & AGE escape backticks via ``; Memgraph unverified Risk 3)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "QuotedIdent", "text": "`a``b`" }
+      ],
+      "live_probe": {
+        "query": "RETURN 1 AS `a``b`",
+        "engines": { "neo4j5": "ok", "neo4j25": "ok", "age_cypher": "ok", "falkordb": "err", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "cypher_neo4j_backslash_backtick_fails",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN 1 AS `a\\`b`",
+      "expect_error": true,
+      "source": "live-proven 2026-12-07 (B.3: \\ does NOT escape backtick in Neo4j/AGE/FalkorDB; Memgraph unverified Risk 3)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "QuotedIdent", "text": "`a\\`" },
+        { "kind": "Ident", "text": "b" },
+        { "kind": "Error", "error": "UnterminatedQuotedIdent", "text": "`" }
+      ],
+      "live_probe": {
+        "query": "RETURN 1 AS `a\\`b`",
+        "engines": { "neo4j5": "err", "neo4j25": "err", "age_cypher": "err", "falkordb": "err", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "cypher_falkordb_doubled_backtick_splits",
+      "dialect": "cypher_falkordb",
+      "input": "RETURN 1 AS `a``b`",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: FalkorDB BacktickMode::NoEscape rejects ``)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "QuotedIdent", "text": "`a`" },
+        { "kind": "QuotedIdent", "text": "`b`" }
+      ]
+    },
+    {
+      "id": "pg_whitespace_vtab_and_ff",
+      "dialect": "sql_postgres",
+      "input": "SELECT\u000b1",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: PG treats \\v and \\f as whitespace)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": "\u000b" },
+        { "kind": "IntLit", "text": "1" }
+      ],
+      "live_probe": {
+        "query": "SELECT\u000b1",
+        "engines": { "pg19": "ok", "age_sql": "ok" }
+      }
+    },
+    {
+      "id": "pg_whitespace_form_feed",
+      "dialect": "sql_postgres",
+      "input": "SELECT\u000c1",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: PG treats \\f as whitespace)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": "\u000c" },
+        { "kind": "IntLit", "text": "1" }
+      ],
+      "live_probe": {
+        "query": "SELECT\u000c1",
+        "engines": { "pg19": "ok", "age_sql": "ok" }
+      }
+    },
+    {
+      "id": "pg_whitespace_nbsp_is_ident",
+      "dialect": "sql_postgres",
+      "input": "SELECT\u00a01",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: PG treats NBSP >= 0x80 as identifier byte)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT\u00a01" }
+      ],
+      "live_probe": {
+        "query": "SELECT\u00a01",
+        "engines": { "pg19": "err", "age_sql": "err" }
+      }
+    },
+    {
+      "id": "neo4j_whitespace_nbsp_and_vtab",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN\u00a01",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: Neo4j accepts Unicode whitespace; Memgraph unverified Risk 3)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": "\u00a0" },
+        { "kind": "IntLit", "text": "1" }
+      ],
+      "live_probe": {
+        "query": "RETURN\u00a01",
+        "engines": { "neo4j5": "ok", "neo4j25": "ok", "age_cypher": "err", "falkordb": "err", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "neo4j_whitespace_vtab",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN\u000b1",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: Neo4j accepts Unicode whitespace; Memgraph unverified Risk 3)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": "\u000b" },
+        { "kind": "IntLit", "text": "1" }
+      ],
+      "live_probe": {
+        "query": "RETURN\u000b1",
+        "engines": { "neo4j5": "ok", "neo4j25": "ok", "age_cypher": "ok", "falkordb": "err", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "falkordb_rejects_vtab_and_nbsp",
+      "dialect": "cypher_falkordb",
+      "input": "RETURN\u000b1",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: FalkorDB AsciiBasic treats \\v as Symbol)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Symbol", "text": "\u000b" },
+        { "kind": "IntLit", "text": "1" }
+      ],
+      "live_probe": {
+        "query": "RETURN\u000b1",
+        "engines": { "neo4j5": "ok", "neo4j25": "ok", "age_cypher": "ok", "falkordb": "err", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "pg_prefixed_literals_all",
+      "dialect": "sql_postgres",
+      "input": "SELECT E'a\\'b', e'c''d', U&'e''f', U&\"col\", B'101', X'ff', N'abc'",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: PG E/U&/B/X/N prefixed literals)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "EscapeStringLit", "text": "E'a\\'b'" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "EscapeStringLit", "text": "e'c''d'" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "UnicodeStringLit", "text": "U&'e''f'" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "QuotedIdent", "text": "U&\"col\"" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "BitStringLit", "text": "B'101'" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "HexStringLit", "text": "X'ff'" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "NationalStringLit", "text": "N'abc'" }
+      ]
+    },
+    {
+      "id": "pg_u_escape_backslash_unterminated",
+      "dialect": "sql_postgres",
+      "input": "SELECT U&'a\\'",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: U&'' does not treat \\ as quote escape; PG rejects invalid Unicode escape)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "UnicodeStringLit", "text": "U&'a\\'" }
+      ],
+      "live_probe": {
+        "query": "SELECT U&'a\\'",
+        "engines": { "pg19": "err", "age_sql": "err" }
+      }
+    },
+    {
+      "id": "pg_u_escape_doubled_quote",
+      "dialect": "sql_postgres",
+      "input": "SELECT U&'a''b'",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: U&'' uses doubled single quote)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "UnicodeStringLit", "text": "U&'a''b'" }
+      ],
+      "live_probe": {
+        "query": "SELECT U&'a''b'",
+        "engines": { "pg19": "ok", "age_sql": "ok" }
+      }
+    },
+    {
+      "id": "pg_ident_ending_in_e_followed_by_string",
+      "dialect": "sql_postgres",
+      "input": "SELECT 1 AS somee'x'",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: somee is Ident, not E'' prefix)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "somee" },
+        { "kind": "StringLit", "text": "'x'" }
+      ],
+      "live_probe": {
+        "query": "SELECT 1 AS somee'x'",
+        "engines": { "pg19": "err", "age_sql": "err" }
+      }
+    },
+    {
+      "id": "unterminated_string_error",
+      "dialect": "sql_postgres",
+      "input": "SELECT 'unterminated",
+      "expect_error": true,
+      "source": "unit-spec (B.1: fail-closed UnterminatedString)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Error", "error": "UnterminatedString", "text": "'unterminated" }
+      ]
+    },
+    {
+      "id": "unterminated_quoted_ident_error",
+      "dialect": "sql_postgres",
+      "input": "SELECT \"col",
+      "expect_error": true,
+      "source": "unit-spec (B.1: fail-closed UnterminatedQuotedIdent)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Error", "error": "UnterminatedQuotedIdent", "text": "\"col" }
+      ]
+    },
+    {
+      "id": "unterminated_dollar_quote_error",
+      "dialect": "sql_postgres",
+      "input": "SELECT $tag$body",
+      "expect_error": true,
+      "source": "unit-spec (B.1: fail-closed UnterminatedDollarQuote)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Error", "error": "UnterminatedDollarQuote", "text": "$tag$body" }
+      ]
+    },
+    {
+      "id": "unterminated_nested_block_comment_error",
+      "dialect": "sql_postgres",
+      "input": "SELECT /* a /* b */ 1",
+      "expect_error": true,
+      "source": "unit-spec (B.1: fail-closed UnterminatedBlockComment when nested)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Error", "error": "UnterminatedBlockComment", "text": "/* a /* b */ 1" }
+      ]
+    },
+    {
+      "id": "parameters_and_age_placeholder",
+      "dialect": "sql_postgres_age",
+      "input": "SELECT $1, $name, %s, $ FROM tbl",
+      "expect_error": false,
+      "source": "unit-spec (B.1: PositionalParam, NamedParam, AgeParamPlaceholder, Dollar)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "PositionalParam", "text": "$1" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "NamedParam", "text": "$name" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "AgeParamPlaceholder", "text": "%s" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Dollar", "text": "$" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "FROM" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "tbl" }
+      ]
+    },
+    {
+      "id": "sql_pgq_graph_table_and_operators",
+      "dialect": "sql_postgres_pgq",
+      "input": "SELECT * FROM GRAPH_TABLE (g MATCH (a)-[r]->(b) WHERE a.id = $1::int COLUMNS (a.name));",
+      "expect_error": false,
+      "source": "unit-spec (B.1/A.2: SQL/PGQ GRAPH_TABLE tokens)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "SELECT" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Star", "text": "*" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "FROM" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "GRAPH_TABLE" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "g" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "MATCH" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "a" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Minus", "text": "-" },
+        { "kind": "LBracket", "text": "[" },
+        { "kind": "Ident", "text": "r" },
+        { "kind": "RBracket", "text": "]" },
+        { "kind": "ArrowRight", "text": "->" },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "b" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "WHERE" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "a" },
+        { "kind": "Dot", "text": "." },
+        { "kind": "Ident", "text": "id" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Eq", "text": "=" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "PositionalParam", "text": "$1" },
+        { "kind": "ColonColon", "text": "::" },
+        { "kind": "Ident", "text": "int" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "COLUMNS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "a" },
+        { "kind": "Dot", "text": "." },
+        { "kind": "Ident", "text": "name" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Semicolon", "text": ";" }
+      ]
+    },
+    {
+      "id": "cypher_25_unicode_ident_and_range",
+      "dialect": "cypher_25",
+      "input": "CYPHER 25 MATCH (p:Person)-[:KNOWS*1..3]->(q) WHERE p.café =~ $rx RETURN p.café",
+      "expect_error": false,
+      "source": "unit-spec (B.1/B.6: Cypher 25 range .., =~, Unicode ident)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "CYPHER" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "25" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "MATCH" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "p" },
+        { "kind": "Colon", "text": ":" },
+        { "kind": "Ident", "text": "Person" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Minus", "text": "-" },
+        { "kind": "LBracket", "text": "[" },
+        { "kind": "Colon", "text": ":" },
+        { "kind": "Ident", "text": "KNOWS" },
+        { "kind": "Star", "text": "*" },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "DotDot", "text": ".." },
+        { "kind": "IntLit", "text": "3" },
+        { "kind": "RBracket", "text": "]" },
+        { "kind": "ArrowRight", "text": "->" },
+        { "kind": "LParen", "text": "(" },
+        { "kind": "Ident", "text": "q" },
+        { "kind": "RParen", "text": ")" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "WHERE" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "p" },
+        { "kind": "Dot", "text": "." },
+        { "kind": "Ident", "text": "café" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "EqTilde", "text": "=~" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "NamedParam", "text": "$rx" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "p" },
+        { "kind": "Dot", "text": "." },
+        { "kind": "Ident", "text": "café" }
+      ]
+    },
+    {
+      "id": "falkordb_rejects_non_ascii_ident",
+      "dialect": "cypher_falkordb",
+      "input": "RETURN 1 AS café",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (FalkorDB rejects non-ASCII identifiers)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "AS" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "caf" },
+        { "kind": "Symbol", "text": "é" }
+      ],
+      "live_probe": {
+        "query": "RETURN 1 AS café",
+        "engines": { "falkordb": "err" }
+      }
+    },
+    {
+      "id": "cypher_25_prefix_live",
+      "dialect": "cypher_25",
+      "input": "CYPHER 25 RETURN 1",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: Neo4j 2026.04 accepts CYPHER 25; Neo4j 5.26 rejects; Memgraph unverified Risk 3)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "CYPHER" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "25" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "1" }
+      ],
+      "live_probe": {
+        "query": "CYPHER 25 RETURN 1",
+        "engines": { "neo4j5": "err", "neo4j25": "ok", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "cypher_dollar_quote_like_rejected",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN $$a$$",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 (B.3: $$ is not a dollar quote in Cypher)",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Dollar", "text": "$" },
+        { "kind": "NamedParam", "text": "$a" },
+        { "kind": "Dollar", "text": "$" },
+        { "kind": "Dollar", "text": "$" }
+      ],
+      "live_probe": {
+        "query": "RETURN $$a$$",
+        "engines": { "neo4j5": "err", "neo4j25": "err", "falkordb": "err", "memgraph": "unverified" }
+      }
+    },
+    {
+      "id": "cypher_digit_and_backtick_params_are_named",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN $1, $1abc, $`a b`, $`a``b`",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 Neo4j 5.26 and 2026.04: $1 is the named parameter \"1\", $1abc is \"1abc\", and backtick-quoted names work",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "NamedParam", "text": "$1" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "NamedParam", "text": "$1abc" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "NamedParam", "text": "$`a b`" },
+        { "kind": "Comma", "text": "," },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "NamedParam", "text": "$`a``b`" }
+      ]
+    },
+    {
+      "id": "cypher_falkordb_backtick_param_name",
+      "dialect": "cypher_falkordb",
+      "input": "RETURN $`a b`",
+      "expect_error": false,
+      "source": "live-proven 2026-12-07 FalkorDB: CYPHER `a b`='two' RETURN $`a b` returns two",
+      "expected_tokens": [
+        { "kind": "Ident", "text": "RETURN" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "NamedParam", "text": "$`a b`" }
+      ]
+    },
+    {
+      "id": "split_empty_segments_are_yielded",
+      "dialect": "sql_postgres",
+      "input": ";;SELECT 1;",
+      "expect_error": false,
+      "source": "unit-spec (split_statements yields a segment per top-level ; and no extra trailing segment)",
+      "expected_statements": [
+        { "text": "", "has_code": false, "has_error": false, "terminated_by_semicolon": true },
+        { "text": "", "has_code": false, "has_error": false, "terminated_by_semicolon": true },
+        { "text": "SELECT 1", "has_code": true, "has_error": false, "terminated_by_semicolon": true }
+      ]
+    },
+    {
+      "id": "split_leading_comment_segment",
+      "dialect": "sql_postgres",
+      "input": "/*c*/; SELECT 1",
+      "expect_error": false,
+      "source": "unit-spec (trivia-only leading segment has has_code=false; callers must filter it)",
+      "expected_statements": [
+        { "text": "/*c*/", "has_code": false, "has_error": false, "terminated_by_semicolon": true },
+        { "text": " SELECT 1", "has_code": true, "has_error": false, "terminated_by_semicolon": false }
+      ]
+    },
+    {
+      "id": "split_sql_statements_with_dollar_and_comments",
+      "dialect": "sql_postgres",
+      "input": "SELECT $$a;b$$; -- semi;\n; SELECT 'x;y'",
+      "expect_error": false,
+      "source": "unit-spec (statement splitting ignores ; in dollar-quotes, strings, and comments)",
+      "expected_statements": [
+        { "text": "SELECT $$a;b$$", "has_code": true, "has_error": false, "terminated_by_semicolon": true },
+        { "text": " -- semi;\n", "has_code": false, "has_error": false, "terminated_by_semicolon": true },
+        { "text": " SELECT 'x;y'", "has_code": true, "has_error": false, "terminated_by_semicolon": false }
+      ]
+    },
+    {
+      "id": "split_cypher_statements_unterminated_error",
+      "dialect": "cypher_neo4j",
+      "input": "RETURN 1; RETURN 'open",
+      "expect_error": true,
+      "source": "unit-spec (statement splitter propagates has_error on unterminated literal)",
+      "expected_statements": [
+        { "text": "RETURN 1", "has_code": true, "has_error": false, "terminated_by_semicolon": true },
+        { "text": " RETURN 'open", "has_code": true, "has_error": true, "terminated_by_semicolon": false }
+      ]
+    },
+    {
+      "id": "numbers_and_operators_coverage",
+      "dialect": "cypher_neo4j",
+      "input": "0x1f 0o77 0b101 1.5e-3 .25 += <- <= <> >= != && || := ? @ ~ ^",
+      "expect_error": false,
+      "source": "unit-spec (numeric literals and full operator coverage)",
+      "expected_tokens": [
+        { "kind": "IntLit", "text": "0x1f" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "0o77" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "IntLit", "text": "0b101" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "FloatLit", "text": "1.5e-3" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "FloatLit", "text": ".25" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "PlusEq", "text": "+=" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "ArrowLeft", "text": "<-" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LtEq", "text": "<=" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "LtGt", "text": "<>" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "GtEq", "text": ">=" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "BangEq", "text": "!=" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "AmpAmp", "text": "&&" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "PipePipe", "text": "||" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "ColonEq", "text": ":=" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Question", "text": "?" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "At", "text": "@" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Tilde", "text": "~" },
+        { "kind": "Whitespace", "text": " " },
+        { "kind": "Caret", "text": "^" }
+      ]
+    }
+  ]
+}

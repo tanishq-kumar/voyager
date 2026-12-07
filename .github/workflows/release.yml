@@ -866,7 +866,7 @@ jobs:
             echo "::warning::$1 ${VERSION} is not visible on the crates.io index yet; continuing."
           }
 
-          for crate in voyager-ogm voyager-drivers voyager-cli; do
+          for crate in voyager-lex voyager-ogm voyager-drivers voyager-cli; do
             if crate_exists "${crate}"; then
               echo "::notice::${crate} ${VERSION} is already published; skipping."
               continue

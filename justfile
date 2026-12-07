@@ -67,6 +67,9 @@ check:
 
 # Check every supported Cargo feature combination with clippy (warnings are errors)
 check-features:
+    cargo clippy -p voyager-lex --no-default-features -- -D warnings
+    cargo clippy -p voyager-lex --no-default-features --features alloc -- -D warnings
+    cargo clippy -p voyager-lex -- -D warnings
     cargo clippy -p voyager-ogm --no-default-features -- -D warnings
     cargo clippy -p voyager-ogm --no-default-features --features serde -- -D warnings
     cargo clippy -p voyager-ogm --no-default-features --features arrow -- -D warnings
