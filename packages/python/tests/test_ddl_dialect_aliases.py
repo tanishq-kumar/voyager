@@ -148,10 +148,12 @@ def test_index_and_constraint_ddl_accept_duck_pgq_alias() -> None:
 
 
 def test_index_ddl_accepts_postgres_age_alias() -> None:
-    age_indexes = SchemaManager.generate_index_ddl(ZzBh15Vector, dialect="age")
-    postgres_age_indexes = SchemaManager.generate_index_ddl(ZzBh15Vector, dialect="postgres_age")
-    assert postgres_age_indexes == age_indexes
-    assert any('ON "age_graph"."ZzBh15Vector"' in statement for statement in postgres_age_indexes)
+    with pytest.raises(NotImplementedError, match="vector indexes") as age_error:
+        SchemaManager.generate_index_ddl(ZzBh15Vector, dialect="age")
+    with pytest.raises(NotImplementedError, match="vector indexes") as alias_error:
+        SchemaManager.generate_index_ddl(ZzBh15Vector, dialect="postgres_age")
+    assert str(alias_error.value) == str(age_error.value)
+    assert getattr(age_error.value, "code", None) == "UNSUPPORTED_FEATURE"
 
 
 def test_table_and_property_graph_ddl_accept_duck_pgq_alias() -> None:

@@ -393,7 +393,7 @@ fn test_pgq_property_graph_ddl() {
     let expected = "\
 CREATE PROPERTY GRAPH social_graph
   VERTEX TABLES (
-    \"user\" KEY (\"user_id\") LABEL \"User\" PROPERTIES (\"age\", \"bio\", \"email\", \"user_id\")
+    \"user\" KEY (\"user_id\") LABEL \"User\" LABEL \"Account\" PROPERTIES (\"age\", \"bio\", \"email\", \"user_id\")
   )
   EDGE TABLES (
     \"follows\"
@@ -1039,7 +1039,8 @@ fn test_pgq_schema_ddl_execution_order() {
     assert_eq!(ddl.len(), 6);
     assert!(ddl[0].starts_with("CREATE TABLE IF NOT EXISTS \"user\""));
     assert!(ddl[1].starts_with("CREATE TABLE IF NOT EXISTS \"follows\""));
-    assert!(ddl[2].starts_with("ALTER TABLE \"user\" ADD CONSTRAINT uq_user_email UNIQUE"));
+    assert!(ddl[2].starts_with("DO $voyager$"));
+    assert!(ddl[2].contains("ALTER TABLE \"user\" ADD CONSTRAINT uq_user_email UNIQUE"));
     assert!(ddl[3].starts_with("CREATE INDEX IF NOT EXISTS idx_user_score ON \"user\""));
     assert!(ddl[4].starts_with("CREATE INDEX IF NOT EXISTS idx_follows_since ON \"follows\""));
     assert!(ddl[5].starts_with("CREATE PROPERTY GRAPH social_g"));
@@ -1214,4 +1215,132 @@ fn test_field_type_to_pgq_all_variants_and_list_parity() {
     // Unsupported inner custom type falls back gracefully in infallible field_type_to_pgq.
     let unknown_inner_list = FieldType::List(Box::new(FieldType::Custom("MY_CUSTOM".to_string())));
     assert_eq!(field_type_to_pgq(&unknown_inner_list), "TEXT[]");
+}
+
+#[test]
+fn test_vector_columns_and_relationship_vector_indexes() {
+    use voyager_ogm::{
+        emit_node_index_ddl, emit_rel_drop_index_ddl, emit_rel_index_ddl, field_type_to_sql_field,
+    };
+
+    let vector = FieldDescriptor::new("embedding", FieldType::List(Box::new(FieldType::Float64)))
+        .with_vector_index(
+            4,
+            voyager_ogm::schema::VectorSimilarity::Cosine,
+            Some("rel_vec_idx".to_string()),
+        );
+    let node = NodeSchema::new("RelVec", vec!["RelVec".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::Int64).primary_key())
+        .with_field(vector.clone());
+    let rel = RelationshipSchema::new("HasVector", "HAS_VECTOR")
+        .with_endpoints(vec!["RelVec".to_string()], vec!["RelVec".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::Int64).primary_key())
+        .with_field(vector);
+
+    let pg = emit_node_table_ddl(&node, "postgres").unwrap();
+    assert!(pg.contains("\"embedding\" vector(4)"), "{pg}");
+    let duck = emit_node_table_ddl(&node, "duckdb").unwrap();
+    assert!(duck.contains("\"embedding\" FLOAT[4]"), "{duck}");
+
+    let cypher_rel = emit_rel_index_ddl(&rel, "cypher").unwrap();
+    assert!(
+        cypher_rel.iter().any(|s| s.contains(
+            "CREATE VECTOR INDEX rel_vec_idx IF NOT EXISTS FOR ()-[r:HAS_VECTOR]-() ON (r.embedding)"
+        )),
+        "{cypher_rel:?}"
+    );
+    let duck_rel = emit_rel_index_ddl(&rel, "duckdb").unwrap();
+    assert!(
+        duck_rel
+            .iter()
+            .any(|s| s.contains("USING HNSW (\"embedding\")")),
+        "{duck_rel:?}"
+    );
+    let sql_rel = emit_rel_index_ddl(&rel, "postgres").unwrap();
+    assert!(
+        sql_rel
+            .iter()
+            .any(|s| s.contains("USING hnsw (\"embedding\" vector_cosine_ops)")),
+        "{sql_rel:?}"
+    );
+    let drop_rel = emit_rel_drop_index_ddl(&rel, "cypher").unwrap();
+    assert!(
+        drop_rel
+            .iter()
+            .any(|s| s.contains("DROP INDEX rel_vec_idx IF EXISTS")),
+        "{drop_rel:?}"
+    );
+
+    // Unknown dimensions are rejected instead of emitting an unusable column.
+    let no_dims = FieldDescriptor::new("embedding", FieldType::List(Box::new(FieldType::Float64)))
+        .with_vector_index(0, voyager_ogm::schema::VectorSimilarity::Cosine, None);
+    let err = field_type_to_sql_field(
+        &no_dims,
+        voyager_ogm::schema::DdlDialect::DuckDb,
+        "embedding",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("without a known dimension"),
+        "{err}"
+    );
+
+    // Apache AGE has no vector column, so node and relationship vector DDL is unsupported.
+    assert!(emit_node_index_ddl(&node, "age").is_err());
+}
+
+#[test]
+fn test_cypher_ddl_quotes_special_identifiers() {
+    use voyager_ogm::{emit_node_constraint_ddl, emit_node_index_ddl};
+
+    let node = NodeSchema::new("Space Model", vec!["Zz Fix Space".to_string()])
+        .with_field(FieldDescriptor::new("zz id", FieldType::String).primary_key())
+        .with_field(FieldDescriptor::new("zz other", FieldType::String).unique());
+
+    let legacy = emit_cypher_node_ddl(&node, false);
+    assert!(
+        legacy
+            .iter()
+            .any(|s| s.contains("FOR (n:`Zz Fix Space`)") && s.contains("n.`zz id`")),
+        "{legacy:?}"
+    );
+    let constraints = emit_node_constraint_ddl(&node, "cypher", false).unwrap();
+    assert!(
+        constraints
+            .iter()
+            .any(|s| s.contains("FOR (n:`Zz Fix Space`)") && s.contains("n.`zz other`")),
+        "{constraints:?}"
+    );
+    let indexed = node.with_field(FieldDescriptor::new("zz idx", FieldType::String).indexed());
+    let indexes = emit_node_index_ddl(&indexed, "cypher").unwrap();
+    assert!(
+        indexes
+            .iter()
+            .any(|s| s.contains("CREATE INDEX `index_zz fix space_zz idx`")),
+        "{indexes:?}"
+    );
+}
+
+#[test]
+fn test_pgq_requires_a_primary_key_and_rejects_polymorphic_endpoints() {
+    use voyager_ogm::emit_pgq_property_graph_ddl;
+
+    let keyless = NodeSchema::new("NoKey", vec!["NoKey".to_string()])
+        .with_field(FieldDescriptor::new("name", FieldType::String));
+    let graph_err = emit_pgq_property_graph_ddl("zz_graph", &[&keyless], &[]).unwrap_err();
+    assert!(graph_err.to_string().contains("requires a primary key"));
+
+    let node = NodeSchema::new("Person", vec!["Person".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::Int64).primary_key());
+    let polymorphic = RelationshipSchema::new("Knows", "KNOWS").with_endpoints(
+        vec!["Person".to_string(), "Company".to_string()],
+        vec!["Person".to_string()],
+    );
+    let rel_err = emit_rel_table_ddl(&polymorphic, &[&node], "postgres").unwrap_err();
+    assert!(
+        rel_err
+            .to_string()
+            .contains("multiple source or target labels"),
+        "{rel_err}"
+    );
 }

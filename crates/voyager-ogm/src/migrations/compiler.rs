@@ -16,8 +16,9 @@ use crate::emitters::ddl::{
     emit_pgq_drop_property_graph_ddl, emit_pgq_property_graph_ddl_from_clauses,
     emit_rel_constraint_ddl_with_graph, emit_rel_drop_constraint_ddl_with_graph,
     emit_rel_drop_index_ddl_with_graph, emit_rel_index_ddl_with_graph, emit_rel_table_ddl,
-    escape_sql_ident, field_type_to_neo4j, field_type_to_pgq, field_type_to_sql,
-    pgq_edge_table_clause, pgq_edge_table_name, pgq_vertex_table_clause, pgq_vertex_table_name,
+    escape_sql_ident, field_type_to_neo4j, field_type_to_pgq, field_type_to_sql_field,
+    pgq_add_unique_constraint_ddl, pgq_edge_table_clause, pgq_edge_table_name,
+    pgq_vertex_table_clause, pgq_vertex_table_name,
 };
 use crate::error::{Error, Result};
 use crate::schema::{
@@ -1487,9 +1488,8 @@ fn compile_constraint_ddl(
                             "ALTER TABLE {q_table} DROP CONSTRAINT IF EXISTS {q_c};"
                         ));
                     } else {
-                        stmts.push(format!(
-                            "ALTER TABLE {q_table} ADD CONSTRAINT {q_c} UNIQUE ({cols_joined});"
-                        ));
+                        let columns: Vec<&str> = properties.iter().map(String::as_str).collect();
+                        stmts.push(pgq_add_unique_constraint_ddl(&table, &c_name, &columns));
                     }
                 }
                 ConstraintKind::Exists => {
@@ -2083,7 +2083,7 @@ fn compile_single_step(
                     EntityKind::Node => pgq_vertex_table_name(label_or_type),
                     EntityKind::Relationship => pgq_edge_table_name(label_or_type),
                 };
-                let sql_type = field_type_to_sql(&fd.field_type, ddl_dialect, property)?;
+                let sql_type = field_type_to_sql_field(&fd, ddl_dialect, property)?;
                 let nullability = if !spec.nullable { " NOT NULL" } else { "" };
                 statements.push(format!(
                     "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {sql_type}{nullability};",

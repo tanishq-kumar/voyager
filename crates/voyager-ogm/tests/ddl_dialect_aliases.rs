@@ -11,6 +11,7 @@ use voyager_ogm::schema::{FieldDescriptor, FieldType, NodeSchema, VectorSimilari
 
 fn indexed_node() -> NodeSchema {
     NodeSchema::new("Article", vec!["Article".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::String).primary_key())
         .with_field(FieldDescriptor::new("title", FieldType::String).indexed())
 }
 
@@ -176,14 +177,10 @@ fn duck_pgq_alias_emits_identical_duckdb_ddl() {
 #[test]
 fn postgres_age_alias_emits_identical_age_ddl() {
     let node = vector_node();
-    let age = emit_node_index_ddl(&node, "age").unwrap();
-    let alias = emit_node_index_ddl(&node, "postgres_age").unwrap();
-    assert_eq!(alias, age);
-    assert!(
-        alias
-            .iter()
-            .any(|s| s.contains("\"age_graph\".\"VectorArticle\""))
-    );
+    let age_err = emit_node_index_ddl(&node, "age").unwrap_err();
+    let alias_err = emit_node_index_ddl(&node, "postgres_age").unwrap_err();
+    assert_eq!(alias_err.to_string(), age_err.to_string());
+    assert!(age_err.to_string().contains("vector indexes"));
 }
 
 #[test]
