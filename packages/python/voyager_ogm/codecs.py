@@ -35,7 +35,7 @@ from voyager_ogm._voyager_rs import (
     VOYAGER_META_ENCODING,
     VOYAGER_META_TYPE,
 )
-from voyager_ogm.errors import VoyagerValueWarning, emit_warning
+from voyager_ogm.errors import VoyagerError, VoyagerValueWarning, emit_warning
 from voyager_ogm.types import Duration, Json, Point, coerce_point_value
 
 _VOYAGER_META_TYPE = VOYAGER_META_TYPE.encode()
@@ -501,8 +501,40 @@ def arrow_table_to_polars(table: Any) -> pl.DataFrame:
     return _ensure_polars_df(pl.from_arrow(pa.Table.from_arrays(arrays, schema=pa.schema(fields))))
 
 
+def ensure_unique_columns(columns: Sequence[str]) -> None:
+    """Rejects repeated result column names for dictionary or Polars output.
+
+    A dictionary can hold each column name once, so materializing duplicate
+    columns would silently overwrite earlier values. Arrow and tuple/list
+    outputs keep every column; callers that need a mapping must alias the
+    duplicates in SQL first.
+    """
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for column in columns:
+        name = str(column)
+        if name in seen and name not in duplicates:
+            duplicates.append(name)
+        seen.add(name)
+    if not duplicates:
+        return
+    names = ", ".join(f"'{name}'" for name in duplicates)
+    raise VoyagerError(
+        "Result column names are not unique: "
+        f"{names}. Rename duplicate columns with SQL aliases (for example "
+        "SELECT a.id AS a_id, b.id AS b_id) before requesting dictionary or Polars rows",
+        code="INVALID_INPUT",
+        context={"columns": duplicates},
+    )
+
+
 def records_to_polars(raw_records: Sequence[dict[str, Any]]) -> pl.DataFrame:
     """Converts bridge records (preserving empty-result ``.columns``) to a Polars DataFrame."""
+    columns = getattr(raw_records, "columns", None)
+    if columns is not None:
+        ensure_unique_columns(columns)
+    elif raw_records and isinstance(raw_records[0], Mapping):
+        ensure_unique_columns(tuple(raw_records[0].keys()))
     return arrow_table_to_polars(records_to_arrow(raw_records))
 
 
