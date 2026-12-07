@@ -821,10 +821,11 @@ def _relationship_query_for_operation(operation: _PendingRelationship, use_batch
         "direction": descriptor.direction,
     }
     rel_alias = _get_next_alias("rel")
+    property_model = descriptor.resolved_model
     if use_batch:
         spec.update(
             {
-                "properties": _property_pairs(operation.properties),
+                "properties": _property_pairs(operation.properties, property_model),
                 "rel_variable": rel_alias if operation.action == "disconnect" else None,
                 "batch_param": "targets",
                 "row_alias": "target_key",
@@ -835,7 +836,7 @@ def _relationship_query_for_operation(operation: _PendingRelationship, use_batch
 
     spec["target_key_value"] = serialize_param_value(target_value)
     if operation.action == "connect":
-        spec["properties"] = _property_pairs(operation.properties)
+        spec["properties"] = _property_pairs(operation.properties, property_model)
         query._native.connect_relationship(spec)
     else:
         spec["rel_variable"] = rel_alias
@@ -860,11 +861,24 @@ def _relationship_key(instance: Any) -> tuple[str, Any]:
     return key_field, value
 
 
-def _property_pairs(properties: dict[str, Any] | None) -> list[tuple[str, Any]]:
-    """Converts a property mapping to native literal pairs."""
+def _property_pairs(
+    properties: dict[str, Any] | None, model: type[Any] | None = None
+) -> list[tuple[str, Any]]:
+    """Converts a property mapping to native literal pairs.
+
+    When the relationship model is known, attribute names are mapped to their
+    declared database property names (``Field(name="since_year")``). Keys that
+    are already database property names pass through unchanged.
+    """
     if not properties:
         return []
-    return [(name, serialize_param_value(value)) for name, value in properties.items()]
+    names: dict[str, str] = {}
+    if model is not None:
+        for attr, field_desc in getattr(model, "_schema_fields", {}).items():
+            names[attr] = getattr(field_desc, "name", None) or attr
+    return [
+        (names.get(name, name), serialize_param_value(value)) for name, value in properties.items()
+    ]
 
 
 def _group_operations(

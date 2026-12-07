@@ -2,7 +2,8 @@
 
 The unit of work tracks in-memory entity state and uses the native Rust scope for
 lifecycle transitions and savepoint bookkeeping. When bound to a session, it also
-snapshots the session identity map so rollback restores entity property values.
+snapshots the identity map, explicit flush registrations and staged relationships
+so rollback restores entity property values and pending writes.
 """
 
 from __future__ import annotations
@@ -22,14 +23,30 @@ _unit_of_work_counter = itertools.count(1)
 
 @dataclass
 class _EntitySnapshot:
-    """Captured in-memory state of one identity-mapped entity."""
+    """Captured in-memory state of one entity tracked by a unit of work.
+
+    ``identity_key`` and ``registry_key`` record where the entity was tracked
+    before the snapshot was taken. Restoring a snapshot reinstates exactly those
+    lookups, so an entity registered inside a transaction is not left behind
+    after a rollback.
+    """
 
     entity: Any
     values: dict[str, Any] | None
     dirty_fields: dict[str, Any] | None
+    identity_key: tuple[type[Any], Any] | None = None
+    registry_key: tuple[type[Any], Any] | None = None
 
 
-_Snapshot = dict[tuple[type[Any], Any], _EntitySnapshot]
+_Snapshot = dict[int, _EntitySnapshot]
+
+
+def _key_for_value(mapping: Any, entity: Any) -> tuple[type[Any], Any] | None:
+    """Returns the mapping key that currently holds ``entity`` by identity."""
+    for key, candidate in list(mapping.items()):
+        if candidate is entity:
+            return key
+    return None
 
 
 def _copy_mapping(values: dict[str, Any]) -> dict[str, Any]:
@@ -245,36 +262,67 @@ class UnitOfWork:
         if self.is_active:
             self.commit()
 
+    def track_entity(self, entity: Any) -> None:
+        """Adds an entity to the rollback snapshot just before a write clears its state.
+
+        A transaction snapshots its identity map, flush registry and pending
+        relationships when it begins. Entities outside both registries (for
+        example an Active Record instance saved inside the transaction without
+        the identity map) are captured here, before ``save()`` or ``flush()``
+        clears their dirty fields. Existing snapshots are never overwritten, so
+        an entity tracked when the transaction began keeps its pre-transaction
+        state.
+        """
+        if self._session is None:
+            return
+        if self._initial_snapshot is not None and id(entity) not in self._initial_snapshot:
+            self._initial_snapshot[id(entity)] = self._capture_entity(entity)
+        for snapshot in self._snapshots.values():
+            if id(entity) not in snapshot:
+                snapshot[id(entity)] = self._capture_entity(entity)
+
+    def _capture_entity(self, entity: Any) -> _EntitySnapshot:
+        """Captures one entity's current property values, dirty fields and lookups."""
+        values = getattr(entity, "_values", None)
+        dirty_fields = getattr(entity, "_dirty_fields", None)
+        return _EntitySnapshot(
+            entity=entity,
+            values=_copy_mapping(values) if isinstance(values, dict) else None,
+            dirty_fields=(_copy_mapping(dirty_fields) if isinstance(dirty_fields, dict) else None),
+            identity_key=_key_for_value(self._session._identity_map, entity),
+            registry_key=_key_for_value(self._session._flush_registrations, entity),
+        )
+
     def _capture_snapshot(self) -> _Snapshot:
-        """Captures the session identity map's entity values and dirty fields."""
+        """Captures session entities, their dirty fields and their lookups."""
         snapshot: _Snapshot = {}
-        for key, entity in list(self._session._identity_map.items()):
-            values = getattr(entity, "_values", None)
-            dirty_fields = getattr(entity, "_dirty_fields", None)
-            snapshot[key] = _EntitySnapshot(
-                entity=entity,
-                values=_copy_mapping(values) if isinstance(values, dict) else None,
-                dirty_fields=(
-                    _copy_mapping(dirty_fields) if isinstance(dirty_fields, dict) else None
-                ),
-            )
+        for entity in list(self._session._identity_map.values()):
+            snapshot[id(entity)] = self._capture_entity(entity)
+        for entity in list(self._session._flush_registrations.values()):
+            snapshot.setdefault(id(entity), self._capture_entity(entity))
         return snapshot
 
     def _restore_snapshot(self, snapshot: _Snapshot) -> None:
-        """Restores session entities to a captured identity-map snapshot."""
+        """Restores session entities, flush registrations and staged relationships."""
         identity_map = self._session._identity_map
-        for key in list(identity_map.keys()):
-            if key not in snapshot:
-                identity_map.pop(key, None)
+        restored_identity: dict[tuple[type[Any], Any], Any] = {}
+        restored_registrations: dict[tuple[type[Any], Any], Any] = {}
 
-        for key, entity_snapshot in snapshot.items():
+        for entity_snapshot in snapshot.values():
             entity = entity_snapshot.entity
             if entity_snapshot.values is not None:
                 entity._values = _copy_mapping(entity_snapshot.values)
             if entity_snapshot.dirty_fields is not None:
                 entity._dirty_fields = _copy_mapping(entity_snapshot.dirty_fields)
-            if identity_map.get(key) is not entity:
-                identity_map[key] = entity
+            if entity_snapshot.identity_key is not None:
+                restored_identity[entity_snapshot.identity_key] = entity
+            if entity_snapshot.registry_key is not None:
+                restored_registrations[entity_snapshot.registry_key] = entity
             attach_session = getattr(entity, "_attach_session", None)
             if attach_session is not None:
                 attach_session(self._session)
+
+        identity_map.clear()
+        for key, entity in restored_identity.items():
+            identity_map[key] = entity
+        self._session._flush_registrations = restored_registrations

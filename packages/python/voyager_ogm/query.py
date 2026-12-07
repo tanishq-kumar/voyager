@@ -342,14 +342,27 @@ class Query:
         return {attr: (getattr(field, "name", None) or attr) for attr, field in schema.items()}
 
     @staticmethod
-    def _extract_instance_properties(entity: Node | Relationship) -> list[tuple[str, Any]]:
-        """Extracts non-None property values explicitly set on an entity instance."""
+    def _extract_instance_properties(
+        entity: Node | Relationship, *, include_explicit_none: bool = False
+    ) -> list[tuple[str, Any]]:
+        """Extracts property values explicitly set on an entity instance.
+
+        Explicitly supplied ``None`` values are omitted unless
+        ``include_explicit_none`` is set. They are then included so a MERGE can
+        clear a stored property, while values filled from a declared default stay
+        omitted unless the caller supplied them.
+        """
         values: dict[str, Any] = getattr(entity, "_values", {})
         dirty: dict[str, Any] = getattr(entity, "_dirty_fields", {})
         names = Query._db_property_names(entity)
         combined: dict[str, Any] = dict(values)
         combined.update(dirty)
-        return [(names.get(k, k), v) for k, v in combined.items() if v is not None]
+        if not include_explicit_none:
+            return [(names.get(k, k), v) for k, v in combined.items() if v is not None]
+        defaulted = set(getattr(entity, "_defaulted_fields", set()))
+        return [
+            (names.get(k, k), v) for k, v in combined.items() if v is not None or k not in defaulted
+        ]
 
     @staticmethod
     def _extract_merge_properties(
@@ -363,7 +376,7 @@ class Query:
         and therefore never participate in the key or the match payload. This
         helper only partitions the values along that native decision.
         """
-        all_props = Query._extract_instance_properties(entity)
+        all_props = Query._extract_instance_properties(entity, include_explicit_none=True)
         names = Query._db_property_names(entity)
         defaulted = {names.get(k, k) for k in getattr(entity, "_defaulted_fields", set())}
         supplied = [name for name, _ in all_props]
