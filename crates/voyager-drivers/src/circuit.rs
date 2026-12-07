@@ -434,6 +434,16 @@ pub fn find_semantic_code(error_msg: &str) -> Option<ErrorCode> {
     }
 
     let lower = error_msg.to_lowercase();
+    // FalkorDB prefixes parser failures with `Invalid input` and includes an
+    // `errCtx: ..., pos N` suffix. They are Cypher syntax errors, not Query
+    // Spec failures, so classify them with the other engines' syntax errors.
+    if lower.contains("errctx")
+        && (lower.contains("invalid input")
+            || lower.contains("syntax error")
+            || lower.contains("unexpected token"))
+    {
+        return Some(ErrorCode::InvalidClause);
+    }
     if is_unique_violation_message(&lower) {
         return Some(ErrorCode::UniqueViolation);
     }
@@ -446,6 +456,16 @@ pub fn find_semantic_code(error_msg: &str) -> Option<ErrorCode> {
         return Some(code);
     }
     find_semantic_pattern(error_msg).map(|sp| sp.code)
+}
+
+/// Classifies a database error message reported by a native driver, using the
+/// same SQLSTATE-first rules as [`classify_driver_exception`].
+///
+/// This keeps transient SQLSTATEs such as `57014` (statement timeout) and
+/// `08xxx` (connection failures) aligned with the bridge classifier instead of
+/// falling back to `EXECUTION_ERROR`.
+pub fn classify_native_database_message(message: &str) -> ErrorCode {
+    classify_driver_exception(&[], message, extract_sqlstate(message), None)
 }
 
 /// Checks if an error message represents a query syntax, semantic, or constraint error.
@@ -1388,6 +1408,47 @@ mod tests {
                 NetError::ExecutionError(message).code(),
                 expected,
                 "NetError SQLSTATE {sqlstate}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_database_message_matches_bridge_sqlstate_classification() {
+        assert_eq!(
+            classify_native_database_message(
+                "ERROR: canceling statement due to statement timeout (SQLSTATE 57014)"
+            ),
+            ErrorCode::Timeout
+        );
+        assert_eq!(find_semantic_code("timed out (SQLSTATE 57014)"), None);
+        assert!(!is_semantic_error("timed out (SQLSTATE 57014)"));
+
+        for (message, expected) in [
+            (
+                "connection failure (SQLSTATE 08006)",
+                ErrorCode::ConnectionFailed,
+            ),
+            (
+                "current transaction is aborted (SQLSTATE 25P02)",
+                ErrorCode::TransactionError,
+            ),
+            (
+                "deadlock detected (SQLSTATE 40P01)",
+                ErrorCode::ExecutionError,
+            ),
+            (
+                "password authentication failed for user (SQLSTATE 28P01)",
+                ErrorCode::AuthenticationFailed,
+            ),
+            (
+                "Invalid input 'RETRUN': expected end of input, errCtx: RETRUN 1, pos 0",
+                ErrorCode::InvalidClause,
+            ),
+        ] {
+            assert_eq!(
+                classify_native_database_message(message),
+                expected,
+                "{message}"
             );
         }
     }

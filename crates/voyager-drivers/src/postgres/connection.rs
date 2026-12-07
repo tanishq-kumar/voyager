@@ -261,6 +261,27 @@ pub struct PostgresConnection {
     pgq_supported: Option<bool>,
 }
 
+/// Rejects semicolon-separated statements on the public `execute()` paths.
+///
+/// The extended query protocol already rejects multi-statement strings, but the
+/// simple-query path used for parameterless SQL does not. Checking the same
+/// PostgreSQL lexical rules before dispatch keeps both result modes consistent
+/// without trying to merge or return several result sets.
+fn reject_multiple_statements(query: &str, operation: &str) -> Result<()> {
+    if voyager_ogm::migrations::split_raw_statements(query).len() <= 1 {
+        return Ok(());
+    }
+    let message = format!(
+        "ERROR: cannot insert multiple commands into a prepared statement (SQLSTATE 42601) ({operation} accepts a single SQL statement)"
+    );
+    let details = DatabaseErrorDetails::new(message)
+        .with_statement(query)
+        .with_hint(
+            "Split the SQL into one execute() call per statement, or run multi-statement scripts through the migration runner".to_string(),
+        );
+    Err(NetError::DatabaseError(Box::new(details)))
+}
+
 fn pg_diag_to_error(diag: &PgDiagnostic, statement: Option<&str>) -> NetError {
     if diag.code == "25006"
         || crate::circuit::is_read_only_rejection(Some(diag.code.as_str()), &diag.message)
@@ -2419,6 +2440,7 @@ impl AsyncConnection for PostgresConnection {
         params: &HashMap<String, ParamValue>,
     ) -> Result<QueryResult> {
         let prepared = prepare_postgres_statement(query, params)?;
+        reject_multiple_statements(&prepared.statement, "execute()")?;
         let options = ExecuteOptions::default();
         reject_unsupported_copy_sql(&prepared.statement)?;
         let effective_ro = enforce_read_only_sql_guard(
@@ -2463,6 +2485,7 @@ impl AsyncConnection for PostgresConnection {
     ) -> Result<QueryResult> {
         let warnings = self.validate_execute_options(options)?;
         let prepared = prepare_postgres_statement(query, params)?;
+        reject_multiple_statements(&prepared.statement, "execute()")?;
         reject_unsupported_copy_sql(&prepared.statement)?;
         let effective_ro = enforce_read_only_sql_guard(
             self.read_only,
@@ -3117,6 +3140,37 @@ mod tests {
         payload.push(0);
         payload.push(0);
         frame(b'E', &payload)
+    }
+
+    #[test]
+    fn multiple_statement_guard_uses_postgres_lexical_rules() {
+        for single in [
+            "SELECT 1",
+            "SELECT 1;",
+            "SELECT ';' AS semi; -- trailing comment",
+            "SELECT 1 /* ; nested /* ; */ still comment */;",
+        ] {
+            assert!(
+                reject_multiple_statements(single, "execute()").is_ok(),
+                "{single}"
+            );
+        }
+        for multi in [
+            "SELECT 1; SELECT 2",
+            "SELECT $$a;b$$; SELECT 2",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1;'; SELECT f()",
+        ] {
+            let error = reject_multiple_statements(multi, "execute()")
+                .expect_err("multi-statement SQL must be rejected");
+            assert_eq!(error.code(), voyager_ogm::ErrorCode::ExecutionError);
+            assert!(error.to_string().contains("42601"), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("execute() accepts a single SQL statement"),
+                "{error}"
+            );
+        }
     }
 
     /// One client-to-server flush, delimited by `Sync` or a simple `Query`.
