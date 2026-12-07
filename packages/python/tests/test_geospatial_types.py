@@ -213,7 +213,7 @@ def test_query_spatial_distance_cross_dialect():
 
     # SQL/PGQ emission
     compiled_pgq = q.compile("sql_pgq")
-    assert "ST_Distance(p.location, point(" in compiled_pgq.statement
+    assert 'ST_Distance("p"."location", point(' in compiled_pgq.statement
 
 
 def test_query_spatial_fn_helpers():

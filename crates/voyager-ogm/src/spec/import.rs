@@ -408,8 +408,28 @@ fn extract_max_hops(val: &Value, path: &SpecPath) -> Result<SpecMaxHops, SpecErr
     }
 }
 
+/// Recognizes the non-finite float sentinel emitted by the Python binding.
+fn json_float_sentinel(value: &Value) -> Option<f64> {
+    let Value::Object(members) = value else {
+        return None;
+    };
+    if members.len() != 1 {
+        return None;
+    }
+    let token = members.get("$voyager_float")?.as_str()?;
+    match token {
+        "NaN" => Some(f64::NAN),
+        "Infinity" => Some(f64::INFINITY),
+        "-Infinity" => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+
 /// Converts a JSON literal value into an AST literal.
 fn json_to_literal(value: &Value) -> Result<LiteralValue, String> {
+    if let Some(float) = json_float_sentinel(value) {
+        return Ok(LiteralValue::Float64(float));
+    }
     match value {
         Value::Null => Ok(LiteralValue::Null),
         Value::Bool(boolean) => Ok(LiteralValue::Bool(*boolean)),
@@ -4583,8 +4603,14 @@ fn sanitize_compile_message(message: &str) -> String {
 }
 
 fn map_compile_error(error: crate::error::Error) -> SpecError {
-    let message = sanitize_compile_message(&error.to_string());
-    match error.code() {
+    let code = error.code();
+    let message = match code {
+        // Unsupported-feature explanations are user-facing guidance, not AST
+        // debug dumps, so never truncate them.
+        ErrorCode::UnsupportedFeature | ErrorCode::UnsupportedDialect => error.to_string(),
+        _ => sanitize_compile_message(&error.to_string()),
+    };
+    match code {
         ErrorCode::UnsupportedFeature | ErrorCode::UnsupportedDialect => {
             SpecError::new(error.code(), Some(String::new()), message)
         }
@@ -5034,11 +5060,11 @@ mod tests {
             ),
             (
                 "sql_pgq",
-                "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS (p.name)) LIMIT $l OFFSET $s",
+                "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\")) LIMIT $l OFFSET $s",
             ),
             (
                 "duckpgq",
-                "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS (p.name)) LIMIT $l OFFSET $s",
+                "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\")) LIMIT $l OFFSET $s",
             ),
         ];
         for (dialect, statement) in cases {

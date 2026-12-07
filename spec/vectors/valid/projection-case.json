@@ -90,7 +90,7 @@
       }
     },
     "sql_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS (CASE p.age WHEN $__v0 THEN $__v1 WHEN $__v2 THEN $__v3 ELSE $__v4 END AS \"age_group\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (CASE \"p\".\"age\" WHEN $__v0 THEN $__v1 WHEN $__v2 THEN $__v3 ELSE $__v4 END AS \"age_group\"))",
       "parameters": {
         "__v0": 18,
         "__v4": "minor",
@@ -100,7 +100,7 @@
       }
     },
     "duck_pgq": {
-      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (p IS \"Person\") COLUMNS (CASE p.age WHEN $__v0 THEN $__v1 WHEN $__v2 THEN $__v3 ELSE $__v4 END AS \"age_group\"))",
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (CASE \"p\".\"age\" WHEN $__v0 THEN $__v1 WHEN $__v2 THEN $__v3 ELSE $__v4 END AS \"age_group\"))",
       "parameters": {
         "__v1": "adult",
         "__v0": 18,

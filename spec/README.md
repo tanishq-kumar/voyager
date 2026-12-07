@@ -688,8 +688,9 @@ Not every construct is available in every dialect. Unsupported constructs raise
 statement (for example `UNWIND`, `WITH`, `LET`/`FILTER` and DML mutations in
 SQL:PGQ):
 
-- `load_csv` renders only in openCypher and Apache AGE; SQL:PGQ and ISO GQL
-  raise `UNSUPPORTED_FEATURE` for it.
+- `load_csv` renders only in openCypher; Apache AGE raises `UNSUPPORTED_FEATURE`
+  because its `cypher()` parser cannot parse `LOAD CSV`, and SQL:PGQ and ISO GQL
+  raise `UNSUPPORTED_FEATURE` for it as well.
 - SQL:PGQ raises `UNSUPPORTED_FEATURE` for `optional: true` on a match,
   `exists`/`count` subqueries, `list_comp`, `pattern_comp`, the label predicate
   expression (`label`), and the `=~` regex operator. Root `distinct: true`

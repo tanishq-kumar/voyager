@@ -332,6 +332,21 @@ impl IsoGqlEmitter {
                 Ok(())
             }
             AstNode::Literal(lit) => {
+                if let LiteralValue::Float64(value) = lit
+                    && !value.is_finite()
+                {
+                    let token = if value.is_nan() {
+                        "NaN"
+                    } else if value.is_sign_negative() {
+                        "-Infinity"
+                    } else {
+                        "Infinity"
+                    };
+                    self.buffer.push_str("CAST('");
+                    self.buffer.push_str(token);
+                    self.buffer.push_str("' AS DOUBLE PRECISION)");
+                    return Ok(());
+                }
                 if let Some(param_name) = self.node_params.get(&handle) {
                     self.buffer.push('$');
                     self.buffer.push_str(param_name);

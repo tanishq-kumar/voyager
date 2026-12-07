@@ -78,15 +78,15 @@ def _names(rows: list[dict[str, Any]]) -> list[str]:
 @pytest.mark.parametrize("dialect", ["sql_pgq", "duckpgq"])
 def test_string_predicates_compile_without_like(dialect: str) -> None:
     statement, parameters = _compile(dialect, "startswith", "10%")
-    assert "starts_with(p.name, $__v0)" in statement
+    assert 'starts_with("p"."name", $__v0)' in statement
     assert parameters == {"__v0": "10%"}
 
     statement, parameters = _compile(dialect, "contains", "a_b")
-    assert "strpos(p.name, $__v0) > 0" in statement
+    assert 'strpos("p"."name", $__v0) > 0' in statement
     assert parameters == {"__v0": "a_b"}
 
     statement, parameters = _compile(dialect, "endswith", "\\")
-    assert "right(p.name, length($__v0)) = $__v0" in statement
+    assert 'right("p"."name", length($__v0)) = $__v0' in statement
     assert parameters == {"__v0": "\\"}
 
     for method in METHODS:

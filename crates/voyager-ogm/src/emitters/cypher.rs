@@ -189,6 +189,111 @@ fn resolve_cypher_function_name<'a>(
     }
 }
 
+/// Returns true when `word` is a reserved word in Apache AGE's Cypher parser.
+///
+/// AGE accepts these identifiers when they are backtick-quoted, while Neo4j,
+/// Memgraph and FalkorDB already accept them unquoted.
+fn is_age_reserved_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "ACYCLIC"
+            | "ALL"
+            | "AND"
+            | "ANY"
+            | "AS"
+            | "ASC"
+            | "ASCENDING"
+            | "BY"
+            | "CALL"
+            | "CASE"
+            | "CONSTRAINT"
+            | "CONTAINS"
+            | "COUNT"
+            | "CREATE"
+            | "CYPHER"
+            | "DELETE"
+            | "DESC"
+            | "DESCENDING"
+            | "DETACH"
+            | "DIFFERENT"
+            | "DISTINCT"
+            | "DROP"
+            | "ELEMENTS"
+            | "ELSE"
+            | "END"
+            | "ENDS"
+            | "EXISTS"
+            | "EXPLAIN"
+            | "FALSE"
+            | "FILTER"
+            | "FINISH"
+            | "FOR"
+            | "FOREACH"
+            | "GRAPH"
+            | "IN"
+            | "INDEX"
+            | "IS"
+            | "LABELED"
+            | "LET"
+            | "LIMIT"
+            | "LOAD"
+            | "MATCH"
+            | "MERGE"
+            | "NEXT"
+            | "NODETACH"
+            | "NONE"
+            | "NOT"
+            | "NULL"
+            | "ON"
+            | "OPTIONAL"
+            | "OR"
+            | "ORDER"
+            | "PROFILE"
+            | "REDUCE"
+            | "RELATIONSHIPS"
+            | "REMOVE"
+            | "REPEATABLE"
+            | "RETURN"
+            | "SET"
+            | "SHORTEST"
+            | "SINGLE"
+            | "SKIP"
+            | "STARTS"
+            | "THEN"
+            | "TRANSACTIONS"
+            | "TRUE"
+            | "UNION"
+            | "UNIQUE"
+            | "UNWIND"
+            | "USE"
+            | "WHEN"
+            | "WHERE"
+            | "WITH"
+            | "XOR"
+            | "YIELD"
+            | "SELECT"
+            | "FROM"
+            | "GROUP"
+            | "HAVING"
+            | "INSERT"
+            | "UPDATE"
+            | "TABLE"
+            | "USER"
+    )
+}
+
+/// Returns true when a literal contains a non-finite float at any depth.
+fn literal_contains_non_finite(lit: &LiteralValue) -> bool {
+    match lit {
+        LiteralValue::Float64(value) => !value.is_finite(),
+        LiteralValue::List(items) => items.iter().any(literal_contains_non_finite),
+        LiteralValue::Map(entries) => entries
+            .iter()
+            .any(|(_, value)| literal_contains_non_finite(value)),
+        _ => false,
+    }
+}
+
 /// Emits standardized, parameterized openCypher 9 and Cypher 25 query strings.
 #[derive(Debug)]
 pub struct CypherEmitter {
@@ -200,6 +305,7 @@ pub struct CypherEmitter {
     age_label_predicates: bool,
     age_aggregates: bool,
     age_where_pushed_predicates: bool,
+    age_quote_reserved: bool,
     falkordb: bool,
     cypher_25: bool,
     dialect_name: &'static str,
@@ -217,6 +323,7 @@ impl CypherEmitter {
             age_label_predicates: false,
             age_aggregates: false,
             age_where_pushed_predicates: false,
+            age_quote_reserved: false,
             falkordb: false,
             cypher_25: false,
             dialect_name: "cypher",
@@ -267,6 +374,86 @@ impl CypherEmitter {
         self
     }
 
+    /// Emits variables, property names and aliases that collide with an Apache
+    /// AGE reserved word as backtick-quoted Cypher identifiers.
+    pub fn with_age_identifier_quoting(mut self) -> Self {
+        self.age_quote_reserved = true;
+        self
+    }
+
+    fn emit_ident(&mut self, ident: &str) {
+        if self.age_quote_reserved && is_age_reserved_word(ident) {
+            self.buffer.push('`');
+            self.buffer.push_str(ident);
+            self.buffer.push('`');
+        } else {
+            self.buffer.push_str(ident);
+        }
+    }
+
+    fn emit_non_finite_float(&mut self, value: f64) {
+        if self.dialect_name == "age" {
+            let token = if value.is_nan() {
+                "NaN"
+            } else if value.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            };
+            self.buffer.push_str("toFloat('");
+            self.buffer.push_str(token);
+            self.buffer.push_str("')");
+        } else {
+            // Neo4j, Memgraph and FalkorDB all evaluate float division by zero
+            // to the IEEE non-finite value; Memgraph's toFloat() returns null.
+            self.buffer
+                .push_str(match (value.is_nan(), value.is_sign_negative()) {
+                    (true, _) => "0.0/0.0",
+                    (false, true) => "-1.0/0.0",
+                    (false, false) => "1.0/0.0",
+                });
+        }
+    }
+
+    fn emit_inline_literal(&mut self, lit: &LiteralValue) -> Result<()> {
+        match lit {
+            LiteralValue::List(items) => {
+                self.buffer.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        self.buffer.push_str(", ");
+                    }
+                    self.emit_inline_literal(item)?;
+                }
+                self.buffer.push(']');
+            }
+            LiteralValue::Map(entries) => {
+                self.buffer.push('{');
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        self.buffer.push_str(", ");
+                    }
+                    self.buffer.push('`');
+                    self.buffer.push_str(&key.replace('`', "``"));
+                    self.buffer.push_str("`: ");
+                    self.emit_inline_literal(value)?;
+                }
+                self.buffer.push('}');
+            }
+            LiteralValue::Float64(value) if !value.is_finite() => {
+                self.emit_non_finite_float(*value);
+            }
+            other => {
+                let param_name = crate::emitters::generated_param_name(self.param_counter);
+                self.param_counter += 1;
+                self.buffer.push('$');
+                self.buffer.push_str(&param_name);
+                self.parameters.insert(param_name, other.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// Enables Apache AGE aggregate null parity (emits `coalesce(sum(...), 0)` for SUM).
     pub fn with_age_aggregates(mut self) -> Self {
         self.age_aggregates = true;
@@ -310,22 +497,22 @@ impl CypherEmitter {
             let left_node = arena.get(*left)?;
             let right_node = arena.get(*right)?;
             if let AstNode::PropertyAccess { property, .. } = left_node {
-                self.buffer.push_str(property);
+                self.emit_ident(property);
                 self.buffer.push_str(": ");
                 self.emit_expression(arena, *right, false)?;
                 return Ok(());
             } else if let AstNode::PropertyAccess { property, .. } = right_node {
-                self.buffer.push_str(property);
+                self.emit_ident(property);
                 self.buffer.push_str(": ");
                 self.emit_expression(arena, *left, false)?;
                 return Ok(());
             } else if let AstNode::Identifier(ident) = left_node {
-                self.buffer.push_str(ident);
+                self.emit_ident(ident);
                 self.buffer.push_str(": ");
                 self.emit_expression(arena, *right, false)?;
                 return Ok(());
             } else if let AstNode::Identifier(ident) = right_node {
-                self.buffer.push_str(ident);
+                self.emit_ident(ident);
                 self.buffer.push_str(": ");
                 self.emit_expression(arena, *left, false)?;
                 return Ok(());
@@ -344,7 +531,17 @@ impl CypherEmitter {
         {
             self.buffer.push('(');
             if let Some(var) = variable {
-                self.buffer.push_str(var);
+                self.emit_ident(var);
+            }
+            if self.falkordb
+                && let Some(expr) = label_expression
+                && expr.to_conjunction_labels().is_none()
+            {
+                return Err(Error::UnsupportedFeature {
+                    dialect: "falkordb".to_string(),
+                    feature: "Label expressions with disjunction ('|'), negation ('!'), grouping, or wildcard ('%') - FalkorDB only supports colon-separated label conjunctions such as '(:Person:Admin)'"
+                        .to_string(),
+                });
             }
             crate::emitters::emit_cypher_node_labels(&mut self.buffer, label_expression.as_ref());
             let mut emitted_inline = 0usize;
@@ -397,7 +594,7 @@ impl CypherEmitter {
             }
 
             if let Some(var) = variable {
-                self.buffer.push_str(var);
+                self.emit_ident(var);
             }
 
             crate::emitters::emit_cypher_edge_labels(&mut self.buffer, label_expression.as_ref());
@@ -539,7 +736,7 @@ impl CypherEmitter {
                     );
                 }
                 if let Some(var) = path_variable {
-                    self.buffer.push_str(var);
+                    self.emit_ident(var);
                     self.buffer.push_str(" = ");
                 }
                 if emit_acyclic {
@@ -584,21 +781,21 @@ impl CypherEmitter {
         let node = arena.get(handle)?;
         match node {
             AstNode::Identifier(id) => {
-                self.buffer.push_str(id);
+                self.emit_ident(id);
                 Ok(())
             }
             AstNode::NodePattern {
                 variable: Some(var),
                 ..
             } => {
-                self.buffer.push_str(var);
+                self.emit_ident(var);
                 Ok(())
             }
             AstNode::EdgePattern {
                 variable: Some(var),
                 ..
             } => {
-                self.buffer.push_str(var);
+                self.emit_ident(var);
                 Ok(())
             }
             AstNode::Parameter(param) => {
@@ -610,13 +807,13 @@ impl CypherEmitter {
                 self.emit_expression(arena, *target, false)?;
                 if !property.is_empty() {
                     self.buffer.push('.');
-                    self.buffer.push_str(property);
+                    self.emit_ident(property);
                 }
                 Ok(())
             }
             AstNode::LabelPredicate { variable, labels } => {
                 if self.cypher_25 {
-                    self.buffer.push_str(variable);
+                    self.emit_ident(variable);
                     self.buffer.push_str(" IS LABELED ");
                     for (index, label) in labels.iter().enumerate() {
                         if index > 0 {
@@ -636,7 +833,7 @@ impl CypherEmitter {
                             self.buffer.push_str(" AND ");
                         }
                         self.buffer.push_str("label(");
-                        self.buffer.push_str(variable);
+                        self.emit_ident(variable);
                         self.buffer.push_str(") = '");
                         self.buffer.push_str(label);
                         self.buffer.push('\'');
@@ -646,7 +843,7 @@ impl CypherEmitter {
                     }
                     return Ok(());
                 }
-                self.buffer.push_str(variable);
+                self.emit_ident(variable);
                 for label in labels {
                     self.buffer.push(':');
                     self.buffer.push_str(label);
@@ -654,6 +851,16 @@ impl CypherEmitter {
                 Ok(())
             }
             AstNode::Literal(lit) => {
+                if let LiteralValue::Float64(value) = lit
+                    && !value.is_finite()
+                {
+                    self.emit_non_finite_float(*value);
+                    return Ok(());
+                }
+                if literal_contains_non_finite(lit) {
+                    self.emit_inline_literal(lit)?;
+                    return Ok(());
+                }
                 if let Some(param_name) = self.node_params.get(&handle) {
                     self.buffer.push('$');
                     self.buffer.push_str(param_name);
@@ -781,7 +988,7 @@ impl CypherEmitter {
                 map_expression,
             } => {
                 self.buffer.push('[');
-                self.buffer.push_str(variable);
+                self.emit_ident(variable);
                 self.buffer.push_str(" IN ");
                 self.emit_expression(arena, *list_expression, false)?;
                 if let Some(wh) = where_filter {
@@ -827,6 +1034,15 @@ impl CypherEmitter {
                 Ok(())
             }
             AstNode::CountSubquery { subquery } => {
+                if self.falkordb {
+                    return Err(Error::UnsupportedFeature {
+                        dialect: "falkordb".to_string(),
+                        feature: "COUNT { MATCH ... } count subqueries (FalkorDB only supports \
+                                  openCypher 9 pattern predicates such as \
+                                  `WHERE (a)-[:REL]->(b)`)"
+                            .to_string(),
+                    });
+                }
                 self.buffer.push_str("COUNT { ");
                 self.emit_subquery_body(arena, *subquery)?;
                 self.buffer.push_str(" }");
@@ -1053,7 +1269,7 @@ impl CypherEmitter {
 
         if let Some(alias) = &proj.alias {
             self.buffer.push_str(" AS ");
-            self.buffer.push_str(alias);
+            self.emit_ident(alias);
         }
         Ok(())
     }
@@ -1248,7 +1464,7 @@ impl CypherEmitter {
             self.buffer.push_str("UNWIND ");
             self.emit_expression(arena, *expression, false)?;
             self.buffer.push_str(" AS ");
-            self.buffer.push_str(alias);
+            self.emit_ident(alias);
             Ok(())
         } else {
             Err(Error::AstInvariantViolation(format!(
@@ -1272,7 +1488,7 @@ impl CypherEmitter {
             self.buffer.push_str("FROM ");
             self.emit_expression(arena, *url, false)?;
             self.buffer.push_str(" AS ");
-            self.buffer.push_str(alias);
+            self.emit_ident(alias);
             Ok(())
         } else {
             Err(Error::AstInvariantViolation(format!(
@@ -1422,14 +1638,14 @@ impl AstVisitor for CypherEmitter {
                         } => {
                             if self.cypher_25 {
                                 self.buffer.push_str("LET ");
-                                self.buffer.push_str(variable);
+                                self.emit_ident(variable);
                                 self.buffer.push_str(" = ");
                                 self.emit_expression(arena, *expression, false)?;
                             } else {
                                 self.buffer.push_str("WITH *, ");
                                 self.emit_expression(arena, *expression, false)?;
                                 self.buffer.push_str(" AS ");
-                                self.buffer.push_str(variable);
+                                self.emit_ident(variable);
                                 can_attach_where = true;
                             }
                         }

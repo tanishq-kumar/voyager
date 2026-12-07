@@ -111,3 +111,69 @@ fn falkordb_rejects_exists_subquery_at_compile_time() {
         other => panic!("expected UnsupportedFeature, got {other:?}"),
     }
 }
+
+#[test]
+fn falkordb_rejects_count_subquery_at_compile_time() {
+    let mut builder = QueryBuilder::new();
+    builder.r#match().node(Some("u"), vec!["User"]);
+    let sub_path = builder.subquery(|q| {
+        q.node(Some("f"), vec!["User"]);
+    });
+    let count = builder.count_subquery(sub_path);
+    builder.r#return().custom_expr(count, Some("friends"));
+    let (arena, root) = builder.build();
+
+    let mut emitter = CypherEmitter::new().for_falkordb();
+    match emitter.visit_query(&arena, root) {
+        Err(Error::UnsupportedFeature { dialect, feature }) => {
+            assert_eq!(dialect, "falkordb");
+            assert!(feature.contains("COUNT"), "feature was: {feature}");
+        }
+        other => panic!("expected UnsupportedFeature, got {other:?}"),
+    }
+}
+
+#[test]
+fn falkordb_rejects_label_expressions_it_cannot_parse() {
+    use voyager_ogm::ast::LabelExpression;
+
+    for expression in ["Person | Company", "!Inactive"] {
+        let mut builder = QueryBuilder::new();
+        let expr = LabelExpression::parse(expression).expect("label expression");
+        builder
+            .node_expr(Some("n"), expr)
+            .select_property("n", "name", None::<&str>);
+        let (arena, root) = builder.build();
+        let mut emitter = CypherEmitter::new().for_falkordb();
+        match emitter.visit_query(&arena, root) {
+            Err(Error::UnsupportedFeature { dialect, feature }) => {
+                assert_eq!(dialect, "falkordb");
+                assert!(
+                    feature.contains("Label expressions"),
+                    "{expression}: {feature}"
+                );
+            }
+            other => panic!("{expression}: expected UnsupportedFeature, got {other:?}"),
+        }
+    }
+
+    // A pure conjunction stays supported.
+    let mut builder = QueryBuilder::new();
+    let expr = LabelExpression::And(
+        Box::new(LabelExpression::label("Person")),
+        Box::new(LabelExpression::label("Admin")),
+    );
+    builder
+        .node_expr(Some("n"), expr)
+        .select_property("n", "name", None::<&str>);
+    let (arena, root) = builder.build();
+    let compiled = CypherEmitter::new()
+        .for_falkordb()
+        .visit_query(&arena, root)
+        .expect("label conjunction is supported");
+    assert!(
+        compiled.statement.contains(":Person:Admin"),
+        "{}",
+        compiled.statement
+    );
+}

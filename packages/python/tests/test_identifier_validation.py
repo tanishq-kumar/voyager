@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from voyager_ogm import VoyagerError
 from voyager_ogm._voyager_rs import compile_query_from_spec
 
 DIALECTS = ["cypher", "age", "iso_gql", "sql_pgq"]
@@ -235,6 +236,11 @@ def test_rejects_injection_in_merge_set_key(dialect: str) -> None:
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_rejects_injection_in_load_csv_alias(dialect: str) -> None:
     spec = _base_spec(load_csv=("file:///data.csv", True, PROP_PAYLOAD))
+    if dialect == "age":
+        with pytest.raises(VoyagerError) as exc_info:
+            _compile(spec, dialect)
+        assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+        return
     _assert_rejected(spec, dialect, "load csv alias", PROP_PAYLOAD)
 
 

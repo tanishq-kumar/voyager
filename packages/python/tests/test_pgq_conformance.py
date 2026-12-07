@@ -20,6 +20,7 @@ from voyager_ogm import (
     Query,
     Relationship,
     Session,
+    VoyagerError,
     fn,
     node,
     relationship,
@@ -73,25 +74,29 @@ def _reset():
 @pytest.mark.parametrize(
     ("expr_builder", "expected_fragment", "expected_params"),
     [
-        (lambda p: p.age == 30, "p.age = $__v0", {"__v0": 30}),
-        (lambda p: p.age != 30, "p.age <> $__v0", {"__v0": 30}),
-        (lambda p: p.age > 21, "p.age > $__v0", {"__v0": 21}),
-        (lambda p: p.age >= 21, "p.age >= $__v0", {"__v0": 21}),
-        (lambda p: p.age < 65, "p.age < $__v0", {"__v0": 65}),
-        (lambda p: p.age <= 65, "p.age <= $__v0", {"__v0": 65}),
+        (lambda p: p.age == 30, '"p"."age" = $__v0', {"__v0": 30}),
+        (lambda p: p.age != 30, '"p"."age" <> $__v0', {"__v0": 30}),
+        (lambda p: p.age > 21, '"p"."age" > $__v0', {"__v0": 21}),
+        (lambda p: p.age >= 21, '"p"."age" >= $__v0', {"__v0": 21}),
+        (lambda p: p.age < 65, '"p"."age" < $__v0', {"__v0": 65}),
+        (lambda p: p.age <= 65, '"p"."age" <= $__v0', {"__v0": 65}),
         (
             lambda p: p.city.in_(["London", "Paris"]),
-            "p.city = ANY($__v0)",
+            '"p"."city" = ANY($__v0)',
             {"__v0": ["London", "Paris"]},
         ),
         (
             lambda p: p.city.not_in(["Rome", "Tokyo"]),
-            "p.city <> ALL($__v0)",
+            '"p"."city" <> ALL($__v0)',
             {"__v0": ["Rome", "Tokyo"]},
         ),
-        (lambda p: p.city.contains("don"), "strpos(p.city, $__v0) > 0", {"__v0": "don"}),
-        (lambda p: p.name.startswith("Al"), "starts_with(p.name, $__v0)", {"__v0": "Al"}),
-        (lambda p: p.name.endswith("ce"), "right(p.name, length($__v0)) = $__v0", {"__v0": "ce"}),
+        (lambda p: p.city.contains("don"), 'strpos("p"."city", $__v0) > 0', {"__v0": "don"}),
+        (lambda p: p.name.startswith("Al"), 'starts_with("p"."name", $__v0)', {"__v0": "Al"}),
+        (
+            lambda p: p.name.endswith("ce"),
+            'right("p"."name", length($__v0)) = $__v0',
+            {"__v0": "ce"},
+        ),
     ],
     ids=[
         "pgq_eq",
@@ -142,11 +147,11 @@ def test_pgq_multi_hop_chain_traversal():
 
     assert "SELECT * FROM GRAPH_TABLE (corp_graph MATCH" in compiled.statement
     assert (
-        '(a IS "Person" WHERE a.name = $__v0) -[r1 IS "KNOWS"]-> (b IS "Person") -[r2 IS "WORKS_AT"]-> (c IS "Company")'
+        '("a" IS "Person" WHERE "a"."name" = $__v0) -["r1" IS "KNOWS"]-> ("b" IS "Person") -["r2" IS "WORKS_AT"]-> ("c" IS "Company")'
         in compiled.statement
     )
     assert (
-        'COLUMNS (a.name AS "person", b.name AS "colleague", c.name AS "company")'
+        'COLUMNS ("a"."name" AS "person", "b"."name" AS "colleague", "c"."name" AS "company")'
         in compiled.statement
     )
 
@@ -154,18 +159,20 @@ def test_pgq_multi_hop_chain_traversal():
 @pytest.mark.parametrize(
     ("min_hops", "max_hops", "expected_quantifier"),
     [
-        (1, 2, '-[r IS "KNOWS"]->{1,2}'),
-        (1, 3, '-[r IS "KNOWS"]->{1,3}'),
-        (2, 5, '-[r IS "KNOWS"]->{2,5}'),
+        (1, 2, '-["r" IS "KNOWS"]->{1,2}'),
+        (1, 3, '-["r" IS "KNOWS"]->{1,3}'),
+        (2, 5, '-["r" IS "KNOWS"]->{2,5}'),
     ],
     ids=["hops_1_2", "hops_1_3", "hops_2_5"],
 )
 def test_pgq_quantified_path_repetition(min_hops, max_hops, expected_quantifier):
-    """SQL:2023 PGQ: Quantified variable-length path hops {min, max}."""
+    """PostgreSQL rejects quantifiers while DuckPGQ keeps the bounded form."""
     a = Person.alias("a")
     b = Person.alias("b")
     q = Query.match(a).to(Knows, "r").hops(min_hops, max_hops).node(b).return_(a.name, b.name)
-    compiled = q.compile("sql_pgq", graph_name="g")
+    with pytest.raises(VoyagerError):
+        q.compile("sql_pgq", graph_name="g")
+    compiled = q.compile("duckpgq", graph_name="g")
     assert expected_quantifier in compiled.statement
 
 
@@ -178,12 +185,12 @@ def test_pgq_scalar_function_mappings():
         split_city=fn.split(p.city, "-"),
     )
     compiled = q.compile("sql_pgq", graph_name="g")
-    assert 'LOWER(p.name) AS "lower_name"' in compiled.statement
-    assert 'UPPER(p.city) AS "upper_city"' in compiled.statement
-    assert 'STRING_TO_ARRAY(p.city, $__v0) AS "split_city"' in compiled.statement
+    assert 'LOWER("p"."name") AS "lower_name"' in compiled.statement
+    assert 'UPPER("p"."city") AS "upper_city"' in compiled.statement
+    assert 'STRING_TO_ARRAY("p"."city", $__v0) AS "split_city"' in compiled.statement
 
     compiled_duck = q.compile("duckpgq", graph_name="g")
-    assert 'STRING_SPLIT(p.city, $__v0) AS "split_city"' in compiled_duck.statement
+    assert 'STRING_SPLIT("p"."city", $__v0) AS "split_city"' in compiled_duck.statement
 
 
 def test_pgq_undirected_and_incoming_traversal():
@@ -192,12 +199,12 @@ def test_pgq_undirected_and_incoming_traversal():
     b = Person.alias("b")
     q_undir = Query.match(a).edge(Knows, "r").node(b).return_(b.name)
     c_undir = q_undir.compile("sql_pgq", graph_name="g")
-    assert '(a IS "Person") -[r IS "KNOWS"]- (b IS "Person")' in c_undir.statement
+    assert '("a" IS "Person") -["r" IS "KNOWS"]- ("b" IS "Person")' in c_undir.statement
 
     c = Company.alias("c")
     q_inc = Query.match(c).from_(WorksAt, "r").node(a).return_(c.name, a.name)
     c_inc = q_inc.compile("sql_pgq", graph_name="g")
-    assert '(c IS "Company") <-[r IS "WORKS_AT"]- (a IS "Person")' in c_inc.statement
+    assert '("c" IS "Company") <-["r" IS "WORKS_AT"]- ("a" IS "Person")' in c_inc.statement
 
 
 # ---------------------------------------------------------------------------
@@ -234,8 +241,11 @@ def test_pgq_aggregations_and_projections():
         'COALESCE(ARRAY_AGG("name") FILTER (WHERE "name" IS NOT NULL), \'{}\') AS "all_names"'
         in compiled.statement
     )
-    assert 'FROM GRAPH_TABLE (g MATCH (p IS "Person")' in compiled.statement
-    assert 'COLUMNS (p.city AS "city", p.name AS "name", p.age AS "age"))' in compiled.statement
+    assert 'FROM GRAPH_TABLE (g MATCH ("p" IS "Person")' in compiled.statement
+    assert (
+        'COLUMNS ("p"."city" AS "city", "p"."name" AS "name", "p"."age" AS "age"))'
+        in compiled.statement
+    )
     assert 'GROUP BY "city"' in compiled.statement
     assert 'ORDER BY "city" ASC NULLS LAST LIMIT 10 OFFSET 5' in compiled.statement
 
@@ -400,7 +410,8 @@ def test_live_duckdb_relational_graph_schema_and_polars():
         .return_(source=p.name, reachable=p2.name)
         .order_by(p.name)
     )
-    hops_records = session.execute(q_hops.compile("sql_pgq", graph_name="corp_graph")).all()
+    hops_compiled = q_hops.compile("duckpgq", graph_name="corp_graph")
+    hops_records = session.execute(hops_compiled).all()
     assert len(hops_records) == 5
 
     # Scenario 6: Grouped Aggregations (COUNT, AVG, MIN, MAX, SUM) + Pagination (LIMIT/OFFSET)
@@ -421,7 +432,7 @@ def test_live_duckdb_relational_graph_schema_and_polars():
     )
     compiled = q_agg.compile("sql_pgq", graph_name="corp_graph")
     assert (
-        'FROM GRAPH_TABLE (corp_graph MATCH (p IS "Person") -[r IS "WORKS_AT"]-> (c IS "Company")'
+        'FROM GRAPH_TABLE (corp_graph MATCH ("p" IS "Person") -["r" IS "WORKS_AT"]-> ("c" IS "Company")'
         in compiled.statement
     )
 

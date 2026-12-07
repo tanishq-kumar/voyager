@@ -233,8 +233,8 @@ def test_multi_dialect_query_compilation_parity():
     pgq_compiled = q.compile(dialect="sql_pgq")
     assert "GRAPH_TABLE" in pgq_compiled.statement
     assert "COLUMNS" in pgq_compiled.statement
-    assert "_person_0.city = $__v0" in pgq_compiled.statement
-    assert "_person_0.age >= $__v1" in pgq_compiled.statement
+    assert '"_person_0"."city" = $__v0' in pgq_compiled.statement
+    assert '"_person_0"."age" >= $__v1' in pgq_compiled.statement
 
 
 # =========================================================================
