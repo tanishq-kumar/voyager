@@ -404,22 +404,72 @@ fn shell_governance_refuses_a_destructive_statement_on_a_protected_profile() {
         parsed: ParsedUri::parse("bolt://localhost").expect("uri"),
         read_only: false,
     };
-    let error = enforce_raw_governance(&resolved, "shell", "MATCH (n) DETACH DELETE n")
-        .expect_err("protected shell must refuse destructive statements");
-    assert_eq!(
-        error.error_code,
-        voyager_ogm::ErrorCode::DestructiveOperationBlocked
-    );
-    assert!(
-        error.format_text().starts_with("error: shell: "),
-        "{error:?}"
-    );
-    assert!(
-        error
-            .format_text()
-            .contains("DESTRUCTIVE_OPERATION_BLOCKED"),
-        "{error:?}"
-    );
+    for statement in [
+        "MATCH (n) DETACH DELETE n",
+        "MATCH (n) SET n += {p: null}",
+        "MATCH (n) SET n += {p: null + 0}",
+        "MATCH (n) SET n += $map",
+        "MATCH (n) SET n.p = null + 0",
+        "MATCH (n) SET n.p = $val",
+    ] {
+        let error = enforce_raw_governance(&resolved, "shell", statement)
+            .expect_err("protected shell must refuse destructive statements");
+        assert_eq!(
+            error.error_code,
+            voyager_ogm::ErrorCode::DestructiveOperationBlocked,
+            "{statement}: {error:?}"
+        );
+        assert!(
+            error.format_text().starts_with("error: shell: "),
+            "{statement}: {error:?}"
+        );
+        assert!(
+            error
+                .format_text()
+                .contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "{statement}: {error:?}"
+        );
+    }
+    for statement in [
+        "MATCH (n) SET n.p = 1 RETURN n",
+        "MATCH (n) SET n += {p: 1} RETURN n",
+    ] {
+        enforce_raw_governance(&resolved, "shell", statement)
+            .expect("non-destructive writes must stay allowed in the shell");
+    }
+}
+
+#[test]
+fn shell_governance_refuses_data_modifying_sql_ctes_on_a_protected_profile() {
+    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+        start_dir: Some(std::env::temp_dir()),
+        ignore_process_env: true,
+        uri: Some("age://localhost/voyager_graph".to_string()),
+        ..voyager_ogm::config::ConfigLoadOptions::default()
+    })
+    .expect("config");
+    let mut cfg = cfg;
+    cfg.effective.protected = true;
+    cfg.effective.allow_destructive = false;
+    let resolved = ResolvedConnection {
+        cfg,
+        parsed: ParsedUri::parse("age://localhost/voyager_graph").expect("uri"),
+        read_only: false,
+    };
+    for statement in [
+        "WITH u AS (UPDATE zz_fix576_t SET email = NULL WHERE id = 1 RETURNING *) SELECT count(*) FROM u",
+        "WITH u AS (DELETE FROM zz_fix576_t RETURNING *) SELECT count(*) FROM u",
+        "WITH u AS (INSERT INTO zz_fix576_t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET email = NULL RETURNING *) SELECT count(*) FROM u",
+        "WITH u AS (MERGE INTO zz_fix576_t USING zz_fix576_s ON zz_fix576_t.id = zz_fix576_s.id WHEN MATCHED THEN UPDATE SET email = NULL RETURNING *) SELECT 1",
+    ] {
+        let error = enforce_raw_governance(&resolved, "shell", statement)
+            .expect_err("protected shell must refuse data-modifying CTEs");
+        assert_eq!(
+            error.error_code,
+            voyager_ogm::ErrorCode::DestructiveOperationBlocked,
+            "{statement}: {error:?}"
+        );
+    }
 }
 
 #[test]

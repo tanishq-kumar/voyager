@@ -171,6 +171,66 @@ fn protected_profile_refuses_raw_destructive_exec_before_connecting() {
 }
 
 #[test]
+fn protected_profile_refuses_set_merge_and_cte_erasure_for_exec_and_explain() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n\n[profiles.pgprot]\nuri = \"age://127.0.0.1:1/voyager_graph\"\nusername = \"postgres\"\nprotected = true\n",
+    );
+    let cypher = [
+        "MATCH (n:ZzFix576Offline) SET n += {p: null} RETURN n",
+        "MATCH (n:ZzFix576Offline) SET n += {p: null + 0} RETURN n",
+        "MATCH (n:ZzFix576Offline) SET n += $map RETURN n",
+        "MATCH (n:ZzFix576Offline) SET n.p = null + 0 RETURN n",
+        "MATCH (n:ZzFix576Offline) SET n.p = $val RETURN n",
+    ];
+    for statement in cypher {
+        for args in [
+            vec!["exec", "--profile", "prot", statement],
+            vec!["explain", "--profile", "prot", "--analyze", statement],
+        ] {
+            let output = run(dir, &args, &[]);
+            assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+            let message = stderr(&output);
+            assert!(
+                message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+                "{statement} must be blocked: {message}"
+            );
+            assert!(
+                !message.contains("CONNECTION_FAILED"),
+                "the guardrail must run before connecting: {statement}: {message}"
+            );
+        }
+    }
+
+    let sql = [
+        "WITH u AS (UPDATE zz_fix576_t SET email = NULL WHERE id = 1 RETURNING *) SELECT count(*) FROM u",
+        "WITH u AS (DELETE FROM zz_fix576_t RETURNING *) SELECT count(*) FROM u",
+        "WITH u AS (INSERT INTO zz_fix576_t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET email = NULL RETURNING *) SELECT count(*) FROM u",
+        "WITH u AS (MERGE INTO zz_fix576_t USING zz_fix576_s ON zz_fix576_t.id = zz_fix576_s.id WHEN MATCHED THEN UPDATE SET email = NULL RETURNING *) SELECT 1",
+    ];
+    for statement in sql {
+        for args in [
+            vec!["exec", "--profile", "pgprot", statement],
+            vec!["explain", "--profile", "pgprot", "--analyze", statement],
+        ] {
+            let output = run(dir, &args, &[]);
+            assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+            let message = stderr(&output);
+            assert!(
+                message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+                "{statement} must be blocked: {message}"
+            );
+            assert!(
+                !message.contains("CONNECTION_FAILED"),
+                "the guardrail must run before connecting: {statement}: {message}"
+            );
+        }
+    }
+}
+
+#[test]
 fn protected_profile_allows_raw_reads_to_reach_the_connection() {
     let temp = TempDir::new();
     let dir = temp.path();
@@ -1000,6 +1060,105 @@ fn live_apache_age_protected_exec_blocks_backslash_and_identifier_bypasses() {
     live_sql_backslash_bypass_check("Apache AGE", "age", 5455);
 }
 
+fn live_sql_data_modifying_cte_check(engine: &str, scheme: &str, port: u16) {
+    if !require_or_skip(port, engine) {
+        return;
+    }
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let suffix = unique_suffix();
+    let table = format!("zz_fix576_cte_{suffix}");
+    let raw_uri = format!(
+        "{scheme}://postgres:voyagerpass123@{}:{port}/voyager_graph",
+        host()
+    );
+    let profile_uri = format!("{scheme}://{}:{port}/voyager_graph", host());
+    write_config(
+        dir,
+        &format!(
+            "[profiles.prot]\nuri = \"{profile_uri}\"\nusername = \"postgres\"\npassword_env = \"VOYAGER_PROFILE_GUARDRAILS_PASSWORD\"\nprotected = true\n"
+        ),
+    );
+    let envs = [("VOYAGER_PROFILE_GUARDRAILS_PASSWORD", "voyagerpass123")];
+
+    let create = format!("CREATE TABLE {table} (id integer PRIMARY KEY, email text)");
+    let output = run(dir, &["exec", "--uri", &raw_uri, &create], &envs);
+    assert!(
+        output.status.success(),
+        "{engine} create: {}",
+        stderr(&output)
+    );
+
+    let insert = format!("INSERT INTO {table} (id, email) VALUES (1, 'kept@example.com')");
+    let output = run(
+        dir,
+        &["exec", "--profile", "prot", &insert, "-f", "json"],
+        &envs,
+    );
+    assert!(
+        output.status.success(),
+        "{engine} plain INSERT must stay allowed on a protected profile: {}",
+        stderr(&output)
+    );
+
+    for blocked in [
+        format!(
+            "WITH u AS (UPDATE {table} SET email = NULL WHERE id = 1 RETURNING *) SELECT count(*) AS n FROM u"
+        ),
+        format!("WITH u AS (DELETE FROM {table} RETURNING *) SELECT count(*) AS n FROM u"),
+        format!("UPDATE {table} SET email = NULL WHERE id = 1 RETURNING id"),
+    ] {
+        let output = run(
+            dir,
+            &["exec", "--profile", "prot", &blocked, "-f", "json"],
+            &envs,
+        );
+        assert!(
+            !output.status.success(),
+            "{engine} destructive statement must fail: {blocked}: {}",
+            stdout(&output)
+        );
+        let payload = run_json_error(&output);
+        assert_eq!(
+            payload["code"], "DESTRUCTIVE_OPERATION_BLOCKED",
+            "{engine}: {blocked} -> {payload}"
+        );
+    }
+
+    let verify = format!("SELECT email FROM {table} WHERE id = 1");
+    let output = run(
+        dir,
+        &["exec", "--uri", &raw_uri, &verify, "-f", "json"],
+        &envs,
+    );
+    assert!(
+        output.status.success(),
+        "{engine} verify: {}",
+        stderr(&output)
+    );
+    let payload: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("verify output is JSON");
+    assert_eq!(payload["rows"][0]["email"], "kept@example.com", "{payload}");
+
+    let drop = format!("DROP TABLE IF EXISTS {table}");
+    let output = run(dir, &["exec", "--uri", &raw_uri, &drop], &envs);
+    assert!(
+        output.status.success(),
+        "{engine} cleanup: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn live_postgresql19_protected_exec_blocks_data_modifying_ctes() {
+    live_sql_data_modifying_cte_check("PostgreSQL 19", "postgresql", 5456);
+}
+
+#[test]
+fn live_apache_age_protected_exec_blocks_data_modifying_ctes() {
+    live_sql_data_modifying_cte_check("Apache AGE", "age", 5455);
+}
+
 fn live_cypher_set_erasure_check(
     engine: &str,
     port: u16,
@@ -1034,6 +1193,11 @@ fn live_cypher_set_erasure_check(
 
     let mut blocked = vec![
         format!("MATCH (n:{label}) SET n.a = null RETURN n"),
+        format!("MATCH (n:{label}) SET n += {{p: null}} RETURN n"),
+        format!("MATCH (n:{label}) SET n += {{p: null + 0}} RETURN n"),
+        format!("MATCH (n:{label}) SET n += $map RETURN n"),
+        format!("MATCH (n:{label}) SET n.p = null + 0 RETURN n"),
+        format!("MATCH (n:{label}) SET n.p = $val RETURN n"),
         format!("MATCH (n:{label}) SET n = {{}} RETURN n"),
         format!("MATCH (n:{label}) SET n = $map RETURN n"),
         format!("MATCH (a:{label})--(b:{label}) DETACH DELETE a"),
@@ -1065,6 +1229,7 @@ fn live_cypher_set_erasure_check(
     for allowed in [
         format!("MATCH (n:{label}) SET n.b = 3 RETURN n.a AS a, n.b AS b"),
         format!("MATCH (n:{label}) SET n += {{c: 4}} RETURN n.a AS a, n.b AS b, n.c AS c"),
+        format!("MATCH (n:{label}) SET n += {{e: 'text'}} RETURN n.e AS e"),
     ] {
         let output = run(
             dir,

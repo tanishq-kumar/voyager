@@ -1865,6 +1865,26 @@ fn compile_raw_statements(
     Ok(out)
 }
 
+/// Runs a DDL emitter, turning an engine-unsupported construct into an
+/// `unsupported` entry when `allow_unsupported` is set.
+fn emit_or_skip_unsupported<F>(
+    allow_unsupported: bool,
+    unsupported: &mut Vec<String>,
+    emit: F,
+) -> Result<Vec<String>>
+where
+    F: FnOnce() -> Result<Vec<String>>,
+{
+    match emit() {
+        Ok(statements) => Ok(statements),
+        Err(Error::UnsupportedDialect { feature, .. }) if allow_unsupported => {
+            unsupported.push(feature);
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn compile_single_step(
     step_index: usize,
     step: &MigrationStep,
@@ -1901,22 +1921,25 @@ fn compile_single_step(
                     graph_name,
                 )?);
             } else {
-                let c_stmts = emit_node_constraint_ddl_with_graph(
-                    &node,
-                    dialect_str,
-                    include_types,
-                    graph_name,
-                )?;
+                let c_stmts =
+                    emit_or_skip_unsupported(opts.allow_unsupported, &mut unsupported, || {
+                        emit_node_constraint_ddl_with_graph(
+                            &node,
+                            dialect_str,
+                            include_types,
+                            graph_name,
+                        )
+                    })?;
                 statements.extend(filter_neo4j_community_statements(
                     c_stmts,
                     target,
                     &mut warnings,
                     &mut unsupported,
                 ));
-                statements.extend(emit_node_index_ddl_with_graph(
-                    &node,
-                    dialect_str,
-                    graph_name,
+                statements.extend(emit_or_skip_unsupported(
+                    opts.allow_unsupported,
+                    &mut unsupported,
+                    || emit_node_index_ddl_with_graph(&node, dialect_str, graph_name),
                 )?);
             }
         }
@@ -1942,22 +1965,25 @@ fn compile_single_step(
                     escape_sql_ident(&table)
                 ));
             } else {
-                let drop_c = emit_node_drop_constraint_ddl_with_graph(
-                    &resolved,
-                    dialect_str,
-                    include_types,
-                    graph_name,
-                )?;
+                let drop_c =
+                    emit_or_skip_unsupported(opts.allow_unsupported, &mut unsupported, || {
+                        emit_node_drop_constraint_ddl_with_graph(
+                            &resolved,
+                            dialect_str,
+                            include_types,
+                            graph_name,
+                        )
+                    })?;
                 statements.extend(filter_neo4j_community_statements(
                     drop_c,
                     target,
                     &mut warnings,
                     &mut Vec::new(),
                 ));
-                statements.extend(emit_node_drop_index_ddl_with_graph(
-                    &resolved,
-                    dialect_str,
-                    graph_name,
+                statements.extend(emit_or_skip_unsupported(
+                    opts.allow_unsupported,
+                    &mut unsupported,
+                    || emit_node_drop_index_ddl_with_graph(&resolved, dialect_str, graph_name),
                 )?);
             }
         }
@@ -1979,22 +2005,25 @@ fn compile_single_step(
                     graph_name,
                 )?);
             } else {
-                let c_stmts = emit_rel_constraint_ddl_with_graph(
-                    &rel,
-                    dialect_str,
-                    include_types,
-                    graph_name,
-                )?;
+                let c_stmts =
+                    emit_or_skip_unsupported(opts.allow_unsupported, &mut unsupported, || {
+                        emit_rel_constraint_ddl_with_graph(
+                            &rel,
+                            dialect_str,
+                            include_types,
+                            graph_name,
+                        )
+                    })?;
                 statements.extend(filter_neo4j_community_statements(
                     c_stmts,
                     target,
                     &mut warnings,
                     &mut unsupported,
                 ));
-                statements.extend(emit_rel_index_ddl_with_graph(
-                    &rel,
-                    dialect_str,
-                    graph_name,
+                statements.extend(emit_or_skip_unsupported(
+                    opts.allow_unsupported,
+                    &mut unsupported,
+                    || emit_rel_index_ddl_with_graph(&rel, dialect_str, graph_name),
                 )?);
             }
         }
@@ -2020,22 +2049,25 @@ fn compile_single_step(
                     escape_sql_ident(&table)
                 ));
             } else {
-                let drop_c = emit_rel_drop_constraint_ddl_with_graph(
-                    &resolved,
-                    dialect_str,
-                    include_types,
-                    graph_name,
-                )?;
+                let drop_c =
+                    emit_or_skip_unsupported(opts.allow_unsupported, &mut unsupported, || {
+                        emit_rel_drop_constraint_ddl_with_graph(
+                            &resolved,
+                            dialect_str,
+                            include_types,
+                            graph_name,
+                        )
+                    })?;
                 statements.extend(filter_neo4j_community_statements(
                     drop_c,
                     target,
                     &mut warnings,
                     &mut Vec::new(),
                 ));
-                statements.extend(emit_rel_drop_index_ddl_with_graph(
-                    &resolved,
-                    dialect_str,
-                    graph_name,
+                statements.extend(emit_or_skip_unsupported(
+                    opts.allow_unsupported,
+                    &mut unsupported,
+                    || emit_rel_drop_index_ddl_with_graph(&resolved, dialect_str, graph_name),
                 )?);
             }
         }
@@ -2103,11 +2135,17 @@ fn compile_single_step(
                     EntityKind::Node => {
                         let node = NodeSchema::new(label_or_type, vec![label_or_type.clone()])
                             .with_field(fd);
-                        let c_stmts = emit_node_constraint_ddl_with_graph(
-                            &node,
-                            dialect_str,
-                            spec.type_constraint,
-                            graph_name,
+                        let c_stmts = emit_or_skip_unsupported(
+                            opts.allow_unsupported,
+                            &mut unsupported,
+                            || {
+                                emit_node_constraint_ddl_with_graph(
+                                    &node,
+                                    dialect_str,
+                                    spec.type_constraint,
+                                    graph_name,
+                                )
+                            },
                         )?;
                         statements.extend(filter_neo4j_community_statements(
                             c_stmts,
@@ -2115,20 +2153,26 @@ fn compile_single_step(
                             &mut warnings,
                             &mut unsupported,
                         ));
-                        statements.extend(emit_node_index_ddl_with_graph(
-                            &node,
-                            dialect_str,
-                            graph_name,
+                        statements.extend(emit_or_skip_unsupported(
+                            opts.allow_unsupported,
+                            &mut unsupported,
+                            || emit_node_index_ddl_with_graph(&node, dialect_str, graph_name),
                         )?);
                     }
                     EntityKind::Relationship => {
                         let rel =
                             RelationshipSchema::new(label_or_type, label_or_type).with_field(fd);
-                        let c_stmts = emit_rel_constraint_ddl_with_graph(
-                            &rel,
-                            dialect_str,
-                            spec.type_constraint,
-                            graph_name,
+                        let c_stmts = emit_or_skip_unsupported(
+                            opts.allow_unsupported,
+                            &mut unsupported,
+                            || {
+                                emit_rel_constraint_ddl_with_graph(
+                                    &rel,
+                                    dialect_str,
+                                    spec.type_constraint,
+                                    graph_name,
+                                )
+                            },
                         )?;
                         statements.extend(filter_neo4j_community_statements(
                             c_stmts,
@@ -2136,10 +2180,10 @@ fn compile_single_step(
                             &mut warnings,
                             &mut unsupported,
                         ));
-                        statements.extend(emit_rel_index_ddl_with_graph(
-                            &rel,
-                            dialect_str,
-                            graph_name,
+                        statements.extend(emit_or_skip_unsupported(
+                            opts.allow_unsupported,
+                            &mut unsupported,
+                            || emit_rel_index_ddl_with_graph(&rel, dialect_str, graph_name),
                         )?);
                     }
                 }
@@ -2183,11 +2227,17 @@ fn compile_single_step(
                     EntityKind::Node => {
                         let node = NodeSchema::new(label_or_type, vec![label_or_type.clone()])
                             .with_field(fd);
-                        let drop_c = emit_node_drop_constraint_ddl_with_graph(
-                            &node,
-                            dialect_str,
-                            had_type,
-                            graph_name,
+                        let drop_c = emit_or_skip_unsupported(
+                            opts.allow_unsupported,
+                            &mut unsupported,
+                            || {
+                                emit_node_drop_constraint_ddl_with_graph(
+                                    &node,
+                                    dialect_str,
+                                    had_type,
+                                    graph_name,
+                                )
+                            },
                         )?;
                         statements.extend(filter_neo4j_community_statements(
                             drop_c,
@@ -2195,20 +2245,26 @@ fn compile_single_step(
                             &mut warnings,
                             &mut Vec::new(),
                         ));
-                        statements.extend(emit_node_drop_index_ddl_with_graph(
-                            &node,
-                            dialect_str,
-                            graph_name,
+                        statements.extend(emit_or_skip_unsupported(
+                            opts.allow_unsupported,
+                            &mut unsupported,
+                            || emit_node_drop_index_ddl_with_graph(&node, dialect_str, graph_name),
                         )?);
                     }
                     EntityKind::Relationship => {
                         let rel =
                             RelationshipSchema::new(label_or_type, label_or_type).with_field(fd);
-                        let drop_c = emit_rel_drop_constraint_ddl_with_graph(
-                            &rel,
-                            dialect_str,
-                            had_type,
-                            graph_name,
+                        let drop_c = emit_or_skip_unsupported(
+                            opts.allow_unsupported,
+                            &mut unsupported,
+                            || {
+                                emit_rel_drop_constraint_ddl_with_graph(
+                                    &rel,
+                                    dialect_str,
+                                    had_type,
+                                    graph_name,
+                                )
+                            },
                         )?;
                         statements.extend(filter_neo4j_community_statements(
                             drop_c,
@@ -2216,10 +2272,10 @@ fn compile_single_step(
                             &mut warnings,
                             &mut Vec::new(),
                         ));
-                        statements.extend(emit_rel_drop_index_ddl_with_graph(
-                            &rel,
-                            dialect_str,
-                            graph_name,
+                        statements.extend(emit_or_skip_unsupported(
+                            opts.allow_unsupported,
+                            &mut unsupported,
+                            || emit_rel_drop_index_ddl_with_graph(&rel, dialect_str, graph_name),
                         )?);
                     }
                 }
@@ -2999,6 +3055,14 @@ fn compile_plan_with_states(
             }
         }
         MigrationDirection::Downgrade => {
+            if let Some(to_id) = to_revision
+                && !to_id.eq_ignore_ascii_case("base")
+                && chain.index_of(to_id).is_none()
+            {
+                return Err(Error::MigrationError(format!(
+                    "Target revision '{to_id}' does not exist"
+                )));
+            }
             let Some(from_id) = from_revision else {
                 resolved_to = None;
                 return finalize_plan(

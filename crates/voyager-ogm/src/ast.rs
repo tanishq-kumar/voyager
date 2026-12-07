@@ -1586,43 +1586,202 @@ fn is_set_clause_terminator(word: &str) -> bool {
     )
 }
 
-fn set_rhs_is_null(rhs: &[char]) -> bool {
+fn trim_chars(chars: &[char]) -> &[char] {
     let mut first = 0usize;
-    let mut last = rhs.len();
+    let mut last = chars.len();
+    while first < last && chars[first].is_whitespace() {
+        first += 1;
+    }
+    while last > first && chars[last - 1].is_whitespace() {
+        last -= 1;
+    }
+    &chars[first..last]
+}
+
+fn strip_outer_parens(rhs: &[char]) -> &[char] {
+    let mut value = trim_chars(rhs);
     loop {
-        while first < last && rhs[first].is_whitespace() {
-            first += 1;
+        if value.len() < 2 || value[0] != '(' || value[value.len() - 1] != ')' {
+            return value;
         }
-        while last > first && rhs[last - 1].is_whitespace() {
-            last -= 1;
-        }
-        if last - first >= 2 && rhs[first] == '(' && rhs[last - 1] == ')' {
-            // Only unwrap parens that pair with each other across the whole RHS.
-            let mut depth = 0usize;
-            let mut wraps_all = true;
-            for (offset, ch) in rhs[first..last].iter().enumerate() {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 && first + offset + 1 < last {
-                            wraps_all = false;
-                            break;
-                        }
+        // Only unwrap parens that pair with each other across the whole value.
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (offset, ch) in value.iter().enumerate() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && offset + 1 < value.len() {
+                        wraps_all = false;
+                        break;
                     }
-                    _ => {}
                 }
+                _ => {}
             }
-            if wraps_all {
-                first += 1;
-                last -= 1;
+        }
+        if !wraps_all {
+            return value;
+        }
+        value = trim_chars(&value[1..value.len() - 1]);
+    }
+}
+
+/// Splits `chars` on `separator` at the top level, ignoring separators nested in
+/// parentheses, brackets, braces, or quoted strings.
+fn split_top_level_chars(chars: &[char], separator: char) -> Vec<&[char]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\'' || ch == '"' || ch == '`' {
+            if let Some(next) = skip_cypher_quoted(chars, index) {
+                index = next;
                 continue;
             }
+            break;
         }
-        break;
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            _ if ch == separator && paren == 0 && bracket == 0 && brace == 0 => {
+                parts.push(&chars[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
     }
-    let trimmed: String = rhs[first..last].iter().collect();
-    trimmed.eq_ignore_ascii_case("NULL")
+    parts.push(&chars[start..]);
+    parts
+}
+
+fn find_top_level_colon(chars: &[char]) -> Option<usize> {
+    let mut index = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\'' || ch == '"' || ch == '`' {
+            if let Some(next) = skip_cypher_quoted(chars, index) {
+                index = next;
+                continue;
+            }
+            return None;
+        }
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            ':' if paren == 0 && bracket == 0 && brace == 0 => return Some(index),
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn is_numeric_literal(chars: &[char]) -> bool {
+    let mut index = 0usize;
+    let mut digits = 0usize;
+    while index < chars.len() && chars[index].is_ascii_digit() {
+        digits += 1;
+        index += 1;
+    }
+    if index < chars.len() && chars[index] == '.' {
+        index += 1;
+        while index < chars.len() && chars[index].is_ascii_digit() {
+            digits += 1;
+            index += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if index < chars.len() && (chars[index] == 'e' || chars[index] == 'E') {
+        index += 1;
+        if index < chars.len() && (chars[index] == '+' || chars[index] == '-') {
+            index += 1;
+        }
+        let mut exponent_digits = 0usize;
+        while index < chars.len() && chars[index].is_ascii_digit() {
+            exponent_digits += 1;
+            index += 1;
+        }
+        if exponent_digits == 0 {
+            return false;
+        }
+    }
+    index == chars.len()
+}
+
+/// Returns `true` when `value` is a literal that cannot evaluate to `NULL`.
+///
+/// The sanitizer replaces quoted strings with spaces, so an empty token is a
+/// non-null string literal. Parameters, identifiers, function calls, and any
+/// other expression are not literals and may evaluate to `NULL`, so they are
+/// treated as destructive.
+fn is_non_null_literal(value: &[char]) -> bool {
+    let value = trim_chars(value);
+    if value.is_empty() {
+        return true;
+    }
+    let word: String = value.iter().collect();
+    if word.eq_ignore_ascii_case("NULL") {
+        return false;
+    }
+    if word.eq_ignore_ascii_case("TRUE") || word.eq_ignore_ascii_case("FALSE") {
+        return true;
+    }
+    match value[0] {
+        '[' => {
+            if value[value.len() - 1] != ']' {
+                return false;
+            }
+            let inner = &value[1..value.len() - 1];
+            split_top_level_chars(inner, ',')
+                .iter()
+                .all(|part| is_non_null_literal(part))
+        }
+        '{' => {
+            if value[value.len() - 1] != '}' {
+                return false;
+            }
+            let inner = trim_chars(&value[1..value.len() - 1]);
+            if inner.is_empty() {
+                return true;
+            }
+            split_top_level_chars(inner, ',').iter().all(|entry| {
+                let entry = trim_chars(entry);
+                let Some(colon) = find_top_level_colon(entry) else {
+                    return false;
+                };
+                is_non_null_literal(&entry[colon + 1..])
+            })
+        }
+        '-' | '+' => is_numeric_literal(trim_chars(&value[1..])),
+        _ => is_numeric_literal(value),
+    }
+}
+
+fn set_map_merge_is_destructive(rhs: &[char]) -> bool {
+    let value = strip_outer_parens(rhs);
+    if value.first() != Some(&'{') || value.last() != Some(&'}') {
+        return true;
+    }
+    !is_non_null_literal(value)
 }
 
 fn set_item_is_destructive(item: &[char], allow_entity_replace: bool) -> bool {
@@ -1631,6 +1790,7 @@ fn set_item_is_destructive(item: &[char], allow_entity_replace: bool) -> bool {
     let mut brace = 0usize;
     let mut i = 0usize;
     let mut eq_pos: Option<usize> = None;
+    let mut merge_plus_pos: Option<usize> = None;
 
     while i < item.len() {
         match item[i] {
@@ -1641,8 +1801,9 @@ fn set_item_is_destructive(item: &[char], allow_entity_replace: bool) -> bool {
             '{' => brace += 1,
             '}' => brace = brace.saturating_sub(1),
             '+' if paren == 0 && bracket == 0 && brace == 0 && item.get(i + 1) == Some(&'=') => {
-                // `SET n += ...` merges properties without replacing or erasing keys.
-                return false;
+                merge_plus_pos = Some(i);
+                eq_pos = Some(i + 1);
+                break;
             }
             ':' if paren == 0 && bracket == 0 && brace == 0 => {
                 // `SET n:Label` only adds labels.
@@ -1660,11 +1821,19 @@ fn set_item_is_destructive(item: &[char], allow_entity_replace: bool) -> bool {
     let Some(eq) = eq_pos else {
         return false;
     };
+    if let Some(plus) = merge_plus_pos {
+        let lhs = &item[..plus];
+        if lhs.iter().any(|&c| c == '.' || c == '[') {
+            // `+=` on a property or element target has no portable merge meaning.
+            return true;
+        }
+        return set_map_merge_is_destructive(&item[eq + 1..]);
+    }
     let lhs = &item[..eq];
     let rhs = &item[eq + 1..];
     let has_property_target = lhs.iter().any(|&c| c == '.' || c == '[');
     if has_property_target {
-        return set_rhs_is_null(rhs);
+        return !is_non_null_literal(rhs);
     }
     allow_entity_replace
 }
@@ -1764,6 +1933,98 @@ fn scan_set_clause_destructive(
         destructive = true;
     }
     (destructive, chars.len())
+}
+
+/// Returns the leading clause of the first data-modifying SQL CTE body.
+///
+/// SQL data-modifying CTEs look like `WITH name AS (UPDATE ...) SELECT ...`; the
+/// leading `WITH` would otherwise hide the mutation from the statement-leading
+/// check. `AS MATERIALIZED (...)` and `AS NOT MATERIALIZED (...)` are accepted.
+fn sql_data_modifying_cte_clause(chars: &[char]) -> Option<&'static str> {
+    let mut index = 0usize;
+    while index < chars.len() {
+        if !is_statement_word_char(chars[index]) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < chars.len() && is_statement_word_char(chars[index]) {
+            index += 1;
+        }
+        let word: String = chars[start..index]
+            .iter()
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if word != "AS" {
+            continue;
+        }
+        let mut open = index;
+        while open < chars.len() && chars[open].is_whitespace() {
+            open += 1;
+        }
+        let (modifier, after_modifier) = next_statement_word(chars, open);
+        if modifier == "MATERIALIZED" {
+            open = after_modifier;
+            while open < chars.len() && chars[open].is_whitespace() {
+                open += 1;
+            }
+        } else if modifier == "NOT" {
+            let (second, after_not) = next_statement_word(chars, after_modifier);
+            if second != "MATERIALIZED" {
+                continue;
+            }
+            open = after_not;
+            while open < chars.len() && chars[open].is_whitespace() {
+                open += 1;
+            }
+        }
+        if chars.get(open) != Some(&'(') {
+            continue;
+        }
+        let (body, _) = next_statement_word(chars, open + 1);
+        match body.as_str() {
+            "UPDATE" => return Some("UPDATE"),
+            "DELETE" => return Some("DELETE"),
+            "MERGE" => return Some("MERGE"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Returns `true` for an `INSERT ... ON CONFLICT ... DO UPDATE` statement.
+fn sql_insert_on_conflict_do_update(chars: &[char]) -> bool {
+    let mut index = 0usize;
+    let mut saw_on_conflict = false;
+    let mut saw_do = false;
+    while index < chars.len() {
+        if !is_statement_word_char(chars[index]) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < chars.len() && is_statement_word_char(chars[index]) {
+            index += 1;
+        }
+        let word: String = chars[start..index]
+            .iter()
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if word == "ON" {
+            let (next_word, after) = next_statement_word(chars, index);
+            if next_word == "CONFLICT" {
+                saw_on_conflict = true;
+                index = after;
+                continue;
+            }
+        }
+        if saw_on_conflict && word == "DO" {
+            saw_do = true;
+        } else if saw_do && word == "UPDATE" {
+            return true;
+        }
+    }
+    false
 }
 
 fn classify_sanitized_mutations(
@@ -1881,6 +2142,14 @@ fn classify_sanitized_mutations(
         }
     }
 
+    if !allow_entity_replace && destructive_clause.is_none() {
+        if let Some(clause) = sql_data_modifying_cte_clause(&chars) {
+            destructive_clause = Some(clause);
+        } else if sql_insert_on_conflict_do_update(&chars) {
+            destructive_clause = Some("UPDATE");
+        }
+    }
+
     StatementMutationInfo {
         contains_mutation: mutation_clause.is_some(),
         contains_destructive_mutation: destructive_clause.is_some(),
@@ -1981,7 +2250,7 @@ pub fn classify_statement_mutations(statement: &str) -> StatementMutationInfo {
 /// Statement-leading keywords that are known to start a read-only query.
 const READ_STATEMENT_KEYWORDS: &[&str] = &[
     "MATCH", "OPTIONAL", "UNWIND", "RETURN", "WITH", "SELECT", "VALUES", "SHOW", "EXPLAIN",
-    "TABLE", "USE", "LET", "FILTER", "FOR",
+    "TABLE", "USE", "LET", "FILTER", "FOR", "INSERT",
 ];
 
 /// Exact procedure names that are known to read data or schema without writing it.
