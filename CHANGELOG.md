@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-07
+
 ### Security
 - **`serde_json` updated to 1.0.157**: picks up the upstream fixes for RUSTSEC-2026-0649 (`RawValue` deserialized from a map skipped JSON validation) and RUSTSEC-2026-0650 (deeply nested untrusted input could overflow the stack while parsing a `Value`).
 
@@ -714,7 +716,9 @@ Breaking changes in the 0.4 line are marked **Breaking** in the sections below (
 
 
 
-[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0...HEAD
+
+[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-rc.1...v0.5.0
 [0.5.0-rc.1]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.3...v0.5.0-rc.1
 [0.5.0-alpha.3]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.2...v0.5.0-alpha.3
