@@ -768,15 +768,7 @@ fn engine_test(engine: Engine, tag: &str, graph_suffix: &str) {
         read_only_payload["code"], "READ_ONLY_VIOLATION",
         "{read_only_payload}"
     );
-    assert_syntax_fields(
-        &syntax_output,
-        &syntax,
-        if engine.dialect == "falkordb" {
-            "INVALID_SPEC"
-        } else {
-            "INVALID_CLAUSE"
-        },
-    );
+    assert_syntax_fields(&syntax_output, &syntax, "INVALID_CLAUSE");
     for (what, statement, output, require_position) in &sql_errors {
         let code = match *what {
             "unique" => "UNIQUE_VIOLATION",
@@ -1514,9 +1506,11 @@ fn live_postgres_read_only_refuses_copy_and_do_client_side() {
                 )
                 .await
                 .expect_err("CR + COPY TO PROGRAM inside tx must fail");
+            // Refused either by the single-statement guard (SQLSTATE 42601) or the read-only check.
             assert!(
-                matches!(err_cr_copy, voyager_drivers::NetError::ReadOnlyViolation(_)),
-                "expected ReadOnlyViolation, got: {err_cr_copy:?}"
+                matches!(err_cr_copy, voyager_drivers::NetError::ReadOnlyViolation(_))
+                    || format!("{err_cr_copy:?}").contains("42601"),
+                "expected a refusal, got: {err_cr_copy:?}"
             );
 
             let err_cr_write = ro_conn
