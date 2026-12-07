@@ -390,6 +390,7 @@ impl AstVisitor for AgeEmitter {
 
         let root_node = arena.get(root)?;
         let mut column_defs = Vec::new();
+        let mut column_names = Vec::new();
         let mut execution_mode = ExecutionMode::Normal;
 
         if let AstNode::QueryStatement {
@@ -403,6 +404,7 @@ impl AstVisitor for AgeEmitter {
             if let AstNode::ReturnClause { projections, .. } = ret_node {
                 let disambiguated = super::disambiguate_projections(arena, projections)?;
                 for col in disambiguated {
+                    column_names.push(col.name.clone());
                     column_defs.push(age_column_definition(&col.name));
                 }
             }
@@ -445,11 +447,23 @@ impl AstVisitor for AgeEmitter {
             prefix, self.graph_name, cypher_compiled.statement, params_arg, as_clause
         );
 
+        // The SQL column-definition list decides the keys PostgreSQL returns, so
+        // report those names instead of the Cypher-side projection names.
+        let mut columns = cypher_compiled.columns;
+        if columns.len() == column_names.len() {
+            for (column, name) in columns.iter_mut().zip(column_names) {
+                column.name = name.clone();
+                if column.alias.is_some() {
+                    column.alias = Some(name);
+                }
+            }
+        }
+
         Ok(CompiledQuery::with_columns(
             wrapped_statement,
             cypher_compiled.parameters,
             execution_mode,
-            cypher_compiled.columns,
+            columns,
         ))
     }
 }
@@ -703,6 +717,64 @@ mod tests {
         assert_eq!(
             compiled.statement,
             "SELECT * FROM cypher('age_graph', $$ MATCH (n:Person) RETURN n.name AS select, n.age AS order $$) AS (\"select\" agtype, \"order\" agtype)"
+        );
+    }
+
+    #[test]
+    fn age_columns_match_emitted_sql_aliases() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .r#match()
+            .node(Some("n"), vec!["Person"])
+            .r#return()
+            .field("n", "name", None::<String>)
+            .field("n", "age", None::<String>);
+
+        let (arena, root) = builder.build();
+        let mut emitter = AgeEmitter::new("age_graph");
+        let compiled = emitter.visit_query(&arena, root).unwrap();
+
+        assert!(
+            compiled
+                .statement
+                .contains("AS (\"name\" agtype, \"age\" agtype)")
+        );
+        assert_eq!(
+            compiled
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["name", "age"]
+        );
+    }
+
+    #[test]
+    fn age_columns_match_disambiguated_sql_aliases() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .r#match()
+            .node(Some("a"), vec!["Person"])
+            .r#return()
+            .field("a", "name", None::<String>)
+            .field("a", "name", None::<String>);
+
+        let (arena, root) = builder.build();
+        let mut emitter = AgeEmitter::new("age_graph");
+        let compiled = emitter.visit_query(&arena, root).unwrap();
+
+        assert!(
+            compiled
+                .statement
+                .contains("AS (\"name\" agtype, \"name_1\" agtype)")
+        );
+        assert_eq!(
+            compiled
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["name", "name_1"]
         );
     }
 
