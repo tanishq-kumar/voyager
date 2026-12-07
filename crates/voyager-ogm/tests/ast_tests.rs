@@ -1338,6 +1338,15 @@ fn test_governance_set_property_erasure_and_replace_all() {
         "MATCH (n) SET n.p = NULL RETURN n",
         "MATCH (n) SET n['p'] = null",
         "MATCH (n) SET n.a = 1, n.p = null",
+        "MATCH (n) SET n += {p: null}",
+        "MATCH (n) SET n += {p: null, q: 1}",
+        "MATCH (n) SET n += {p: null + 0}",
+        "MATCH (n) SET n += $map",
+        "MATCH (n) SET n += {p: $map}",
+        "MATCH (n) SET n.p = null + 0",
+        "MATCH (n) SET n.p = $val",
+        "MATCH (n) SET n.p = coalesce(1, null)",
+        "MATCH (n) SET n.p = 1 + 2",
         "MATCH (n) SET n = {}",
         "MATCH (n) SET n = {a: 1}",
         "MATCH (n) SET n = $map",
@@ -1355,10 +1364,14 @@ fn test_governance_set_property_erasure_and_replace_all() {
 
     for allowed in [
         "MATCH (n) SET n += {a: 1} RETURN n",
-        "MATCH (n) SET n += $map RETURN n",
+        "MATCH (n) SET n += {} RETURN n",
+        "MATCH (n) SET n += {a: 'text', b: [1, 2], c: {d: true}} RETURN n",
         "MATCH (n) SET n.p = 42 RETURN n",
+        "MATCH (n) SET n.p = -1.5e3 RETURN n",
+        "MATCH (n) SET n.p = true RETURN n",
         "MATCH (n) SET n.p = 'null' RETURN n",
-        "MATCH (n) SET n.p = $val RETURN n",
+        "MATCH (n) SET n.p = [1, 'two'] RETURN n",
+        "MATCH (n) SET n.p = {a: 1} RETURN n",
         "MATCH (n) SET n:Active RETURN n",
     ] {
         let info = classify_statement_governance_for_syntax(allowed, GovernanceSyntax::Cypher);
@@ -1382,6 +1395,41 @@ fn test_governance_set_property_erasure_and_replace_all() {
     .unwrap();
     assert_eq!(compiled.contains_destructive_mutation, Some(true));
     assert_eq!(compiled.destructive_clause.as_deref(), Some("SET"));
+}
+
+#[test]
+fn test_governance_blocks_data_modifying_sql_ctes() {
+    use voyager_ogm::ast::{GovernanceSyntax, classify_statement_governance_for_syntax};
+
+    for destructive in [
+        "WITH u AS (UPDATE zz_fix576_t SET email = NULL WHERE id = 1 RETURNING *) SELECT count(*) FROM u",
+        "WITH u AS (DELETE FROM zz_fix576_t RETURNING *) SELECT count(*) FROM u",
+        "WITH u AS (INSERT INTO zz_fix576_t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET email = NULL RETURNING *) SELECT count(*) FROM u",
+        "WITH u AS (MERGE INTO zz_fix576_t USING zz_fix576_s ON zz_fix576_t.id = zz_fix576_s.id WHEN MATCHED THEN UPDATE SET email = NULL RETURNING *) SELECT count(*) FROM u",
+        "WITH u AS MATERIALIZED (UPDATE zz_fix576_t SET email = NULL RETURNING *) SELECT 1",
+        "WITH u AS NOT MATERIALIZED (DELETE FROM zz_fix576_t RETURNING *) SELECT 1",
+        "INSERT INTO zz_fix576_t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET email = NULL",
+    ] {
+        let info = classify_statement_governance_for_syntax(destructive, GovernanceSyntax::Sql);
+        assert!(
+            info.contains_destructive_mutation,
+            "{destructive} must be destructive: {info:?}"
+        );
+    }
+
+    for allowed in [
+        "WITH u AS (SELECT 1 AS x) SELECT * FROM u",
+        "INSERT INTO zz_fix576_t (id, email) VALUES (1, 'kept')",
+        "WITH u AS (INSERT INTO zz_fix576_t (id) VALUES (1) RETURNING *) SELECT count(*) FROM u",
+        "INSERT INTO zz_fix576_t (id) VALUES (1) ON CONFLICT (id) DO NOTHING",
+    ] {
+        let info = classify_statement_governance_for_syntax(allowed, GovernanceSyntax::Sql);
+        assert!(info.recognized, "{allowed} must be recognized: {info:?}");
+        assert!(
+            !info.contains_destructive_mutation,
+            "{allowed} must not be destructive: {info:?}"
+        );
+    }
 }
 
 #[test]

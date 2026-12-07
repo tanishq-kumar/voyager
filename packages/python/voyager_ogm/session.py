@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, S
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVar, cast
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from voyager_ogm._arrow_builder import AgeColumnHint, records_to_arrow
 from voyager_ogm.bridge import (
@@ -45,7 +45,7 @@ from voyager_ogm.bridges.base import (
     call_with_supported_options,
     validate_call_options,
 )
-from voyager_ogm.codecs import arrow_table_to_polars
+from voyager_ogm.codecs import arrow_table_to_polars, ensure_unique_columns
 from voyager_ogm.config import get_config
 from voyager_ogm.errors import (
     ReadOnlyViolation,
@@ -78,7 +78,7 @@ from voyager_ogm.ingestion import (
     create_parquet_ingest_plan,
     create_parquet_rel_ingest_plan,
 )
-from voyager_ogm.models import get_primary_key_field
+from voyager_ogm.models import _require_write_key_field
 from voyager_ogm.query import CompiledQuery, Query
 from voyager_ogm.stream import (
     DEFAULT_STREAM_FETCH_SIZE,
@@ -113,6 +113,9 @@ _ModelT = TypeVar("_ModelT")
 
 
 _EMBEDDED_URI_SCHEMES: frozenset[str] = frozenset({"mock", "duckdb", "relate", "relatedb"})
+_NATIVE_KEY_VALUE_GRAPH_SCHEMES: frozenset[str] = frozenset(
+    {"falkordb", "falkordbs", "redis", "rediss", "valkey", "valkeys"}
+)
 
 
 def _uri_scheme(uri: str) -> str | None:
@@ -193,7 +196,7 @@ def _graph_name_from_uri(uri: str) -> str | None:
             return query_graph
     scheme = parsed.scheme.lower()
     if scheme in _FALKOR_URI_SCHEMES:
-        path_graph = parsed.path.lstrip("/")
+        path_graph = unquote(parsed.path.lstrip("/"))
         return path_graph or "voyager_graph"
     return None
 
@@ -227,6 +230,7 @@ def _stream_to_polars(stream: Any) -> pl.DataFrame:
     """Converts a native ArrowStream into a Polars DataFrame, handling empty schemas."""
     import polars as pl
 
+    ensure_unique_columns(getattr(stream, "columns", ()))
     if getattr(stream, "num_columns", None) == 0:
         return pl.DataFrame()
     return pl.DataFrame(stream)
@@ -444,6 +448,7 @@ class ExecutionResult(list[dict[str, Any]]):
 
     def _ensure_records(self) -> list[dict[str, Any]]:
         """Lazily materializes Python dictionaries from stream or cached DataFrame if not yet loaded."""
+        ensure_unique_columns(self._columns)
         if self._records is None:
             if self._cached_df is not None:
                 self._records = self._cached_df.to_dicts()
@@ -625,6 +630,7 @@ class ExecutionResult(list[dict[str, Any]]):
         When running on the native network backend, streams Arrow C data directly
         into Polars without intermediate Python dict allocation.
         """
+        ensure_unique_columns(self._columns)
         if self._cached_df is not None:
             return self._cached_df
 
@@ -667,7 +673,9 @@ class ExecutionResult(list[dict[str, Any]]):
             self._cached_table = tbl
             return tbl
 
-        records = self._ensure_records()
+        # Arrow keeps every column, including repeated names, so avoid the
+        # dictionary-only duplicate check when materializing records here.
+        records = self._records if self._records is not None else self._ensure_records()
         tbl = records_to_arrow(
             records,
             columns=self._columns,
@@ -707,6 +715,8 @@ class ExecutionResult(list[dict[str, Any]]):
             Successive chunks of the result set.
         """
         chunk_size = max(1, batch_size)
+        if as_format == "dicts":
+            ensure_unique_columns(self._columns)
 
         # 1. Native Rust ArrowStream backend
         if (
@@ -1318,7 +1328,14 @@ class _SessionBase:
             if self._install_duckpgq:
                 self._bridge.set_install_duckpgq(True)
 
-        if resolved_graph is not None:
+        # FalkorDB/Redis graph keys are sent as RESP arguments, not interpolated
+        # into SQL, so the native driver accepts names (such as percent-decoded
+        # paths with spaces) that the AGE/DuckPGQ identifier guard would reject.
+        skip_graph_identifier_check = (
+            self._requested_backend == "native"
+            and self._uri_scheme in _NATIVE_KEY_VALUE_GRAPH_SCHEMES
+        )
+        if resolved_graph is not None and not skip_graph_identifier_check:
             validate_graph_name(resolved_graph)
 
         self._graph_name = resolved_graph
@@ -2414,20 +2431,36 @@ class _SessionBase:
         }
 
     @staticmethod
-    def _resolve_key_field(model: type[Any], key_field: str | None) -> str:
+    def _resolve_key_field(model: type[Any], key_field: str | None, *, layer: str = "write") -> str:
         """Resolves an explicit key field or the model's declared primary key.
 
         Args:
             model: Node or Relationship model class.
             key_field: Explicit key property name, or None to auto-detect.
+            layer: Write path named in the diagnostic when no key can be resolved.
 
         Returns:
             The explicit key field, the model's declared primary key property, or
-            'id' when the model declares no primary key.
+            'id' when the model declares no primary key but does declare an 'id' field.
+
+        Raises:
+            VoyagerError: If the model declares neither a primary key nor an 'id' field
+                and no explicit ``key_field`` was supplied.
         """
-        if key_field is not None:
-            return key_field
-        return get_primary_key_field(model) or "id"
+        return _require_write_key_field(model, key_field, layer=layer)
+
+    def _track_transaction_entities(self, *entities: Any) -> None:
+        """Snapshots entities before `save()` or `flush()` clears their dirty state.
+
+        Called by every OGM write path so a rollback restores pending writes even
+        when the session identity map is disabled and the entity is not registered.
+        """
+        tx = self._active_transaction
+        unit_of_work = getattr(tx, "_unit_of_work", None)
+        if unit_of_work is None:
+            return
+        for entity in entities:
+            unit_of_work.track_entity(entity)
 
     def register(
         self, node: _ModelT, key_field: str | None = None, is_clean: bool = False
@@ -2461,7 +2494,9 @@ class _SessionBase:
         if is_clean and hasattr(node_obj, "clear_dirty"):
             node_obj.clear_dirty()
 
-        resolved_key_field = self._resolve_key_field(type(node_obj), key_field)
+        resolved_key_field = self._resolve_key_field(
+            type(node_obj), key_field, layer="session.register"
+        )
         key_val = (
             node_obj.get(resolved_key_field)
             if hasattr(node_obj, "get")
@@ -2591,7 +2626,9 @@ class _SessionBase:
             for n in nodes:
                 if hasattr(n, "_validate_for_save"):
                     n._validate_for_save()
-            resolved_key_field = self._resolve_key_field(model_cls, key_field)
+            resolved_key_field = self._resolve_key_field(
+                model_cls, key_field, layer="session.flush"
+            )
             batch_data: list[dict[str, Any]] = []
             defaulted_records: list[set[str]] = []
             from voyager_ogm.models import _attr_name_for_property
@@ -4618,6 +4655,9 @@ class Session(_SessionBase):
         """
         self._check_read_only_write("session flush")
         batches = self._prepare_flush_batches(key_field=key_field)
+        tracked_nodes = [node for _, nodes, _ in batches for node in nodes]
+        if tracked_nodes:
+            self._track_transaction_entities(*tracked_nodes)
         results: list[BulkExecutionResult] = []
         for _, nodes, plan in batches:
             res = self.run_bulk(plan)
@@ -6508,6 +6548,9 @@ class AsyncSession(_SessionBase):
         """
         self._check_read_only_write("session flush")
         batches = self._prepare_flush_batches(key_field=key_field)
+        tracked_nodes = [node for _, nodes, _ in batches for node in nodes]
+        if tracked_nodes:
+            self._track_transaction_entities(*tracked_nodes)
         results: list[BulkExecutionResult] = []
         for _, nodes, plan in batches:
             res = await self.run_bulk(plan)

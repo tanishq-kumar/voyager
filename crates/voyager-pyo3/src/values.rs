@@ -5,7 +5,7 @@
 //! canonical Arrow child-field metadata for columnar results, and
 //! [`voyager_drivers::ParamValue`] for query inputs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use pyo3::exceptions::PyValueError;
@@ -1653,6 +1653,35 @@ struct ColumnPlan<'a, 'py> {
     bolt_kind: Option<Option<&'static str>>,
 }
 
+/// Rejects duplicate result column names before building dictionary rows.
+///
+/// A `PyDict` can hold each key only once, so silently inserting a repeated
+/// name would drop earlier values. Arrow and tuple/list outputs keep every
+/// column; dictionary and Polars outputs require unambiguous names.
+fn ensure_unique_result_columns<'a>(columns: impl IntoIterator<Item = &'a str>) -> PyResult<()> {
+    let mut seen = HashSet::new();
+    let mut duplicates = Vec::new();
+    for name in columns {
+        if !seen.insert(name) && !duplicates.iter().any(|duplicate| duplicate == name) {
+            duplicates.push(name.to_string());
+        }
+    }
+    if duplicates.is_empty() {
+        return Ok(());
+    }
+    let names = duplicates
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(crate::make_voyager_err(
+        voyager_ogm::ErrorCode::InvalidInput,
+        format!(
+            "Result column names are not unique: {names}. Rename duplicate columns with SQL aliases (for example SELECT a.id AS a_id, b.id AS b_id) before requesting dictionary or Polars rows"
+        ),
+    ))
+}
+
 pub(crate) fn record_batch_to_py_dicts<'py>(
     batch: &arrow_array::RecordBatch,
     _age_columns: &[bool],
@@ -1665,6 +1694,7 @@ pub(crate) fn record_batch_to_py_dicts<'py>(
     let num_cols = batch.num_columns();
     let schema = batch.schema();
     let fields = schema.fields();
+    ensure_unique_result_columns(fields.iter().map(|field| field.name().as_str()))?;
     let ctors = entity_constructors(py)?;
 
     let mut plans: Vec<ColumnPlan<'_, 'py>> = Vec::with_capacity(num_cols);
@@ -1739,6 +1769,7 @@ pub(crate) fn result_rows_to_py_dicts<'py>(
     rows: &[Vec<ResultValue>],
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyList>> {
+    ensure_unique_result_columns(columns.iter().map(String::as_str))?;
     let names: Vec<Bound<'py, PyString>> = columns
         .iter()
         .map(|name| PyString::intern(py, name))

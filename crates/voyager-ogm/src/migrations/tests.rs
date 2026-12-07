@@ -2561,3 +2561,78 @@ fn scan_sql_statements_matches_postgres_scan_l_tricky_inputs() {
     );
     assert_eq!(cr_split.len(), 4, "{cr_split:#?}");
 }
+
+#[test]
+fn downgrade_to_an_unknown_target_fails_at_base() {
+    let tmp = tempdir().expect("tempdir");
+    write_json(tmp.path(), "0001_user.json", &sample_rev1());
+    let chain = load_migrations_dir(tmp.path()).expect("load");
+
+    for to in [Some("no_such_rev"), Some("base")] {
+        let result = compile_plan(
+            &chain,
+            MigrationDirection::Downgrade,
+            None,
+            to,
+            EngineTarget::Neo4jCommunity,
+            &CompileMigrationOptions::default(),
+        );
+        if to == Some("no_such_rev") {
+            let err = result.expect_err("unknown downgrade target must fail at base");
+            assert_eq!(err.code(), ErrorCode::MigrationError);
+            assert!(
+                err.to_string()
+                    .contains("Target revision 'no_such_rev' does not exist"),
+                "{err}"
+            );
+        } else {
+            let plan = result.expect("base downgrade target stays valid");
+            assert!(plan.is_empty());
+        }
+    }
+}
+
+#[test]
+fn age_create_node_skips_constraint_ddl_with_allow_unsupported() {
+    let node = pgq_test_node("ZzFix576AgeNode", "id", &["email"]);
+    let chain = MigrationChain {
+        revisions: vec![pgq_test_loaded(
+            "0001_age_node",
+            None,
+            vec![MigrationStep::CreateNode(node.clone())],
+            vec![MigrationStep::DropNode(node)],
+        )],
+    };
+    let opts = CompileMigrationOptions {
+        graph_name: Some("zz_fix576_age".to_string()),
+        allow_unsupported: true,
+        ..CompileMigrationOptions::default()
+    };
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Age,
+        &opts,
+    )
+    .expect("AGE create_node must compile when unsupported DDL is allowed");
+    let step = &plan.revisions[0].steps[0];
+    assert!(step.statements.is_empty(), "{:?}", step.statements);
+    assert!(!step.unsupported.is_empty(), "{step:?}");
+    assert!(plan.has_unsupported);
+
+    let strict = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Age,
+        &CompileMigrationOptions {
+            graph_name: Some("zz_fix576_age".to_string()),
+            ..CompileMigrationOptions::default()
+        },
+    )
+    .expect_err("AGE constraint DDL must fail when unsupported DDL is not allowed");
+    assert_eq!(strict.code(), ErrorCode::UnsupportedDialect);
+}

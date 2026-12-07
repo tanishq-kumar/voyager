@@ -239,7 +239,10 @@ def test_live_neo4j_migrations_guardrails_lock_and_drift(
     assert [rev["id"] for rev in dry["plan"]["revisions"]] == [r1, r2]
     assert runner.status()["current_revision"] is None
 
-    # 2. read_only refuses pending changes.
+    # 2. read_only refuses pending changes, but a dry run still previews them.
+    dry_ro = runner.upgrade(dry_run=True, read_only=True)
+    assert dry_ro["dry_run"] is True
+    assert [rev["id"] for rev in dry_ro["plan"]["revisions"]] == [r1, r2]
     with pytest.raises(VoyagerError) as exc_ro:
         runner.upgrade(read_only=True)
     assert exc_ro.value.code == "MIGRATION_GUARDRAIL_BLOCKED"

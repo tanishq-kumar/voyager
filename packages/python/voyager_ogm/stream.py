@@ -32,6 +32,7 @@ from voyager_ogm.bridges.base import (
     apply_bridge_options,
     call_with_supported_options,
 )
+from voyager_ogm.codecs import ensure_unique_columns
 from voyager_ogm.errors import VoyagerError
 
 __all__ = [
@@ -76,6 +77,7 @@ def _is_native_async_source(source: Any) -> bool:
 
 def _chunk_to_dicts(chunk: Any) -> list[dict[str, Any]]:
     """Converts one raw chunk into row dictionaries."""
+    ensure_unique_columns(getattr(chunk, "columns", ()))
     to_dicts = getattr(chunk, "to_dicts", None)
     if callable(to_dicts):
         result = to_dicts()
