@@ -1013,6 +1013,59 @@ async fn live_age_cli_migrations_raw_sql_and_unsupported_drift() {
 }
 
 #[tokio::test]
+async fn live_age_declarative_create_node_skips_constraints_with_allow_unsupported() {
+    if !require_or_skip("Apache AGE", 5455) {
+        return;
+    }
+    let _guard = acquire_age_test_guard().await;
+    let uri = format!(
+        "age://postgres:voyagerpass123@{}:5455/voyager_graph",
+        host()
+    );
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    let label = format!("ZzFix576Age{}", std::process::id());
+    write_rev(
+        tmp.path(),
+        &json!({
+            "schema_version": 1,
+            "id": "0001_age_node",
+            "parent": null,
+            "upgrade": [{
+                "kind": "create_node",
+                "name": label,
+                "labels": [label],
+                "properties": {
+                    "id": {"type": "STRING", "primary_key": true, "nullable": false},
+                    "email": {"type": "STRING", "unique": true}
+                }
+            }],
+            "downgrade": []
+        }),
+    );
+
+    let plan = cli_ok_json(&[
+        "migrate",
+        "plan",
+        "--uri",
+        &uri,
+        "--dir",
+        dir,
+        "--allow-unsupported",
+    ]);
+    let unsupported = plan["revisions"][0]["steps"][0]["unsupported"]
+        .as_array()
+        .unwrap_or_else(|| panic!("AGE create_node must report unsupported DDL: {plan}"));
+    assert!(!unsupported.is_empty(), "{plan}");
+    assert!(
+        plan["revisions"][0]["steps"][0]["statements"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
 async fn live_neo4j_profile_guardrails_block_read_only_and_protected() {
     if !require_or_skip("Neo4j", 7687) {
         return;
@@ -1667,8 +1720,102 @@ async fn live_postgres19_read_only_no_writes_and_downgrade_base_resume() {
     }
     let _ = check_conn.close().await;
 
+    // F3: a dry run with --read-only previews the plan instead of being refused.
+    let dry_ro = cli_ok_json(&[
+        "migrate",
+        "apply",
+        "--uri",
+        &uri,
+        "--dir",
+        dir,
+        "--dry-run",
+        "--read-only",
+    ]);
+    assert_eq!(dry_ro["dry_run"], Value::Bool(true));
+    assert_eq!(dry_ro["plan"]["revisions"].as_array().unwrap().len(), 1);
+    let dry_ro_down = cli_ok_json(&[
+        "migrate",
+        "downgrade",
+        "--uri",
+        &uri,
+        "--dir",
+        dir,
+        "--dry-run",
+        "--read-only",
+    ]);
+    assert_eq!(dry_ro_down["dry_run"], Value::Bool(true));
+
+    // F4: unknown downgrade targets fail at base in both apply and plan.
+    let (_, unknown_down) = cli_err_json(&[
+        "migrate",
+        "downgrade",
+        "--uri",
+        &uri,
+        "--dir",
+        dir,
+        "--to",
+        "no_such_rev",
+    ]);
+    assert_eq!(unknown_down["code"], "MIGRATION_ERROR");
+    assert!(
+        unknown_down["message"]
+            .as_str()
+            .unwrap()
+            .contains("Target revision 'no_such_rev' does not exist"),
+        "{unknown_down}"
+    );
+    let (_, unknown_plan) = cli_err_json(&[
+        "migrate",
+        "plan",
+        "--uri",
+        &uri,
+        "--dir",
+        dir,
+        "--direction",
+        "downgrade",
+        "--to",
+        "no_such_rev",
+    ]);
+    assert_eq!(unknown_plan["code"], "MIGRATION_ERROR");
+
     // Apply rev 1, then run `downgrade --to base` which fails at step 1, fix step 1 (create missing table), and `--resume`!
     cli_ok_json(&["migrate", "apply", "--uri", &uri, "--dir", dir]);
+
+    // F7: --check reports the missing manifest and --allow-missing-sum opts out.
+    let (_, missing_sum) =
+        cli_err_json(&["migrate", "status", "--uri", &uri, "--dir", dir, "--check"]);
+    assert_eq!(missing_sum["code"], "MIGRATION_CHECK_FAILED");
+    assert!(
+        missing_sum["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing voyager.sum checksum manifest"),
+        "{missing_sum}"
+    );
+    cli_ok_json(&[
+        "migrate",
+        "status",
+        "--uri",
+        &uri,
+        "--dir",
+        dir,
+        "--check",
+        "--allow-missing-sum",
+    ]);
+
+    // F6: --force releases a lock even when --owner names a different holder.
+    let parsed_uri = ParsedUri::parse(&uri).unwrap();
+    acquire_migration_lock(&parsed_uri, None, "zz_fix576_holder", 60)
+        .await
+        .unwrap();
+    let unlocked = cli_ok_json(&[
+        "migrate", "unlock", "--uri", &uri, "--owner", "wrong", "--force",
+    ]);
+    assert_eq!(unlocked["released"], Value::Bool(true), "{unlocked}");
+    assert_eq!(unlocked["forced"], Value::Bool(true), "{unlocked}");
+    release_migration_lock(&parsed_uri, None, "zz_fix576_holder")
+        .await
+        .unwrap();
     let (_, down_fail) = cli_err_json(&[
         "migrate",
         "downgrade",

@@ -2884,7 +2884,8 @@ async fn run_migration(
                 graph_name: ctx.effective_graph.clone(),
                 database: ctx.effective_database.clone(),
                 allow_unsupported: options.allow_unsupported,
-                read_only: options.read_only,
+                // A dry run executes nothing, so a read-only runner can still preview the plan.
+                read_only: false,
                 protected: options.protected,
                 allow_destructive: options.allow_destructive,
                 expected_plan_hash: options.plan_hash.clone(),

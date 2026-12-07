@@ -78,9 +78,14 @@ pub(crate) enum MigrateCommands {
         #[arg(long)]
         label_prefix: Option<String>,
 
-        /// Exit non-zero if pending migrations, checksum errors, in-progress runs, or drift exist
+        /// Exit non-zero if pending migrations, a missing checksum manifest, checksum errors,
+        /// in-progress runs, or drift exist
         #[arg(long)]
         check: bool,
+
+        /// Allow a missing `voyager.sum` manifest without failing `--check`
+        #[arg(long)]
+        allow_missing_sum: bool,
 
         /// Output format (overrides `[ui] format`)
         #[arg(short, long, value_enum)]
@@ -800,6 +805,7 @@ pub(crate) async fn run_migrate(
             sample_size,
             label_prefix,
             check,
+            allow_missing_sum,
             format,
         } => {
             let fmt = format.unwrap_or(default_format);
@@ -851,7 +857,7 @@ pub(crate) async fn run_migrate(
                 if report.in_progress.is_some() {
                     reasons.push("interrupted migration in progress".to_string());
                 }
-                if !report.checksum_manifest_present {
+                if !report.checksum_manifest_present && !allow_missing_sum {
                     reasons.push("missing voyager.sum checksum manifest".to_string());
                 }
                 if !report.checksum_errors.is_empty() {
@@ -1434,6 +1440,7 @@ pub(crate) async fn run_migrate(
                 ));
             }
             let parsed = resolve_cfg_uri("unlock", &cfg)?;
+            let owner_filter = if force { None } else { owner.as_deref() };
             let released = {
                 let _spin = out.spinner("Releasing migration lock...");
                 force_release_migration_lock(
@@ -1441,7 +1448,7 @@ pub(crate) async fn run_migrate(
                     cfg.effective.graph_name.as_deref(),
                     cfg.effective.database.as_deref(),
                     explicit_dialect_override(&cfg, None).as_deref(),
-                    owner.as_deref(),
+                    owner_filter,
                 )
                 .await
                 .map_err(|e| map_net_err("unlock", e))?
@@ -1451,8 +1458,8 @@ pub(crate) async fn run_migrate(
                 fmt,
                 Ok(json!({
                     "released": released,
-                    "owner": owner,
-                    "forced": force,
+                    "owner": owner_filter,
+                    "forced": force && released,
                 })),
                 || {
                     if released {
