@@ -97,5 +97,18 @@ CONFORMANCE_CODES: frozenset[str] = frozenset(
     }
 )
 
-#: Union of all registered error, warning, and conformance report codes.
-DIAGNOSTIC_CODES: frozenset[str] = ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES
+#: Report-only migration lint diagnostic codes (`raised_as = "report"`, `report_source = "migrations"` in `registry.toml`).
+MIGRATION_LINT_CODES: frozenset[str] = frozenset(
+    {
+        "MISSING_CHECKSUM_MANIFEST",
+        "EMPTY_REVISION",
+        "MISSING_DOWNGRADE",
+        "DESTRUCTIVE_UPGRADE_STEP",
+        "UNSUPPORTED_BY_ENGINE",
+    }
+)
+
+#: Union of all registered error, warning, conformance, and migration lint codes.
+DIAGNOSTIC_CODES: frozenset[str] = (
+    ERROR_CODES | WARNING_CODES | CONFORMANCE_CODES | MIGRATION_LINT_CODES
+)

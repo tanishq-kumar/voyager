@@ -38,6 +38,7 @@ DEFAULT_RUST_ERRORS = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "error.rs"
 DEFAULT_RUST_GEN = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "error_codes_gen.rs"
 DEFAULT_RUST_DIAG_GEN = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "diagnostics_gen.rs"
 DEFAULT_RUST_SCHEMA = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "schema.rs"
+DEFAULT_RUST_LINT = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "migrations" / "loader.rs"
 DEFAULT_RUST_EMITTERS = REPO_ROOT / "crates" / "voyager-ogm" / "src" / "emitters" / "mod.rs"
 DEFAULT_PYTHON_ERRORS = REPO_ROOT / "packages" / "python" / "voyager_ogm" / "errors.py"
 DEFAULT_PYTHON_GEN = REPO_ROOT / "packages" / "python" / "voyager_ogm" / "_diagnostics_gen.py"
@@ -95,6 +96,10 @@ RUST_SCHEMA_CODE_LITERAL_PATTERN = re.compile(
     r'^"([A-Z][A-Z0-9_]*)"(?:\s*\.\s*(?:to_string|into)\(\s*\))?$'
 )
 RUST_SCHEMA_SEV_PATTERN = re.compile(r"^DiagnosticSeverity::(Error|Warning)$")
+RUST_LINT_SEV_PATTERN = re.compile(r"^LintSeverity::(Error|Warning)$")
+RUST_LINT_DYNAMIC_ERR_PATTERN = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*\.code\(\)\.as_str\(\)(?:\s*\.\s*(?:to_string|into)\(\s*\))?$"
+)
 PYO3_ADHOC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "direct VoyagerError::new_err outside errors.rs (route through errors::core_err_to_py / make_voyager_err)",
@@ -343,7 +348,13 @@ def check_python_errors_imports(python_path: Path) -> list[str]:
         if isinstance(stmt, ast.ImportFrom) and stmt.module == "voyager_ogm._diagnostics_gen":
             for alias in stmt.names:
                 imported.add(alias.name)
-    required = {"ERROR_CODES", "WARNING_CODES", "CONFORMANCE_CODES", "DIAGNOSTIC_CODES"}
+    required = {
+        "ERROR_CODES",
+        "WARNING_CODES",
+        "CONFORMANCE_CODES",
+        "MIGRATION_LINT_CODES",
+        "DIAGNOSTIC_CODES",
+    }
     missing = sorted(required - imported)
     if missing:
         return [
@@ -416,6 +427,66 @@ def extract_rust_schema_diagnostics(
 
     if not found_any and not parse_errors:
         raise ValueError(f"No ConformanceDiagnostic codes found in {schema_path}")
+    return codes, severities, parse_errors
+
+
+def extract_rust_lint_diagnostics(
+    lint_path: Path,
+) -> tuple[set[str], dict[str, set[str]], list[str]]:
+    """Extracts `LintIssue` literal codes and severities structurally from migration lint code."""
+    text = _strip_rust_cfg_test_blocks(lint_path.read_text(encoding="utf-8"))
+    codes: set[str] = set()
+    severities: dict[str, set[str]] = {}
+    parse_errors: list[str] = []
+    found_any = False
+
+    stripped = _strip_rust_non_code(text)
+    for match in re.finditer(r"\bLintIssue\s*\{", stripped):
+        prefix = stripped[: match.start()].rstrip()
+        if re.search(r"(?:->|\bstruct|\bimpl|\btrait)\s*$", prefix):
+            continue
+        found_any = True
+        open_idx = text.find("{", match.start())
+        close_idx = _find_matching_brace(text, open_idx)
+        body = text[open_idx + 1 : close_idx]
+        line_no = text.count("\n", 0, match.start()) + 1
+        fields = dict(_split_top_level_fields(body))
+
+        raw_code = fields.get("code")
+        raw_sev = fields.get("severity")
+        if raw_code is None:
+            parse_errors.append(
+                f"{lint_path.name}:{line_no}: LintIssue construction missing 'code' field"
+            )
+            continue
+        if RUST_LINT_DYNAMIC_ERR_PATTERN.match(raw_code):
+            continue
+        code_match = RUST_SCHEMA_CODE_LITERAL_PATTERN.match(raw_code)
+        if code_match is None:
+            parse_errors.append(
+                f"{lint_path.name}:{line_no}: LintIssue 'code' must be a static string literal "
+                f"or err.code().as_str(), got {raw_code!r}"
+            )
+            continue
+        code = code_match.group(1)
+        codes.add(code)
+
+        if raw_sev is None:
+            parse_errors.append(
+                f"{lint_path.name}:{line_no}: LintIssue for {code} missing 'severity' field"
+            )
+            continue
+        sev_match = RUST_LINT_SEV_PATTERN.match(raw_sev)
+        if sev_match is None:
+            parse_errors.append(
+                f"{lint_path.name}:{line_no}: LintIssue for {code} has non-literal "
+                f"severity {raw_sev!r}"
+            )
+            continue
+        severities.setdefault(code, set()).add(sev_match.group(1).lower())
+
+    if not found_any and not parse_errors:
+        raise ValueError(f"No LintIssue codes found in {lint_path}")
     return codes, severities, parse_errors
 
 
@@ -575,9 +646,11 @@ def extract_rust_raised_codes(
         src_dir = pkg_dir / "src"
         if src_dir.is_dir():
             src_files.extend(sorted(src_dir.rglob("*.rs")))
+    # The CLI exit-code table names every variant to map it; it never raises them.
+    cli_error_path = crates_dir / "voyager-cli" / "src" / "error.rs"
 
     for rs_file in src_files:
-        if rs_file == core_err_path or rs_file == net_err_path:
+        if rs_file in {core_err_path, net_err_path, cli_error_path}:
             continue
         raw = rs_file.read_text(encoding="utf-8")
         cleaned = _strip_rust_non_code(_strip_rust_cfg_test_blocks(raw))
@@ -1137,6 +1210,7 @@ def validate_registry(
     rust_gen_path: Path | None = _UNSET,
     rust_diag_gen_path: Path | None = _UNSET,
     python_gen_path: Path | None = _UNSET,
+    lint_path: Path | None = _UNSET,
 ) -> list[str]:
     """Validates the diagnostics registry, generated tables, and call sites."""
     errors: list[str] = []
@@ -1259,6 +1333,18 @@ def validate_registry(
         if rust_flag is not None and not isinstance(rust_flag, bool):
             errors.append(f"{label}: optional 'rust' field must be a boolean")
 
+        report_source = entry.get("report_source")
+        if report_source is not None and report_source not in {"schema", "migrations"}:
+            errors.append(
+                f"{label}: optional 'report_source' field must be 'schema' or 'migrations' "
+                f"(got {report_source!r})"
+            )
+        if report_source is not None and raised_as != "report":
+            errors.append(
+                f"{label}: 'report_source' is only valid when raised_as='report' "
+                f"(got {raised_as!r})"
+            )
+
         if isinstance(code, str) and code:
             if isinstance(severity, str) and severity in VALID_SEVERITIES:
                 registry_severities[code] = severity
@@ -1329,6 +1415,7 @@ def validate_registry(
     rust_raised_codes: set[str] | None = None
     rust_emitted_warning_codes: set[str] | None = None
     schema_codes: set[str] | None = None
+    lint_codes: set[str] | None = None
     py_raised_codes: set[str] | None = None
     py_emitted_warning_codes: set[str] | None = None
 
@@ -1336,6 +1423,11 @@ def validate_registry(
         (DEFAULT_CRATES_DIR if rust_path == DEFAULT_RUST_ERRORS else None)
         if crates_dir is _UNSET
         else crates_dir
+    )
+    effective_lint_path = (
+        (DEFAULT_RUST_LINT if registry_path == DEFAULT_REGISTRY else None)
+        if lint_path is _UNSET
+        else lint_path
     )
 
     if rust_path is not None:
@@ -1407,6 +1499,39 @@ def validate_registry(
                             f"but registry.toml declares {registered_sev!r}"
                         )
 
+    if effective_lint_path is not None:
+        try:
+            lint_codes, lint_severities, lint_parse_errors = extract_rust_lint_diagnostics(
+                effective_lint_path
+            )
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+        else:
+            errors.extend(lint_parse_errors)
+            missing_lint_codes = sorted(lint_codes - seen_codes)
+            if missing_lint_codes:
+                errors.append(
+                    f"Rust {effective_lint_path.name} diagnostic codes missing from registry.toml: "
+                    + ", ".join(missing_lint_codes)
+                )
+            for code in sorted(lint_codes & set(registry_raised_as)):
+                if registry_raised_as[code] not in {"report", "exception"}:
+                    errors.append(
+                        f"{code}: emitted via LintIssue in {effective_lint_path.name}, "
+                        f"so registry.toml must declare raised_as='report' or 'exception' "
+                        f"(got {registry_raised_as[code]!r})"
+                    )
+            for code, emitted_sevs in sorted(lint_severities.items()):
+                registered_sev = registry_severities.get(code)
+                if registered_sev is None:
+                    continue
+                for emitted in sorted(emitted_sevs):
+                    if emitted != registered_sev:
+                        errors.append(
+                            f"{code}: {effective_lint_path.name} emits severity {emitted!r}, "
+                            f"but registry.toml declares {registered_sev!r}"
+                        )
+
     if python_pkg_dir is not None and python_pkg_dir.exists():
         emitted_warnings, raised_errors, scan_errors = extract_python_callsite_codes(python_pkg_dir)
         errors.extend(scan_errors)
@@ -1460,9 +1585,12 @@ def validate_registry(
                 f"{code}: registered with raised_as='reserved', but a raise/emit site was found"
             )
         elif ra == "report":
-            if schema_codes is not None and code not in schema_codes:
+            report_codes: set[str] | None = None
+            if schema_codes is not None or lint_codes is not None:
+                report_codes = (schema_codes or set()) | (lint_codes or set())
+            if report_codes is not None and code not in report_codes:
                 errors.append(
-                    f"{code}: registered with raised_as='report', but not emitted in schema.rs"
+                    f"{code}: registered with raised_as='report', but not emitted in schema.rs or migrations/loader.rs"
                 )
             if all_raised is not None and code in all_raised:
                 errors.append(

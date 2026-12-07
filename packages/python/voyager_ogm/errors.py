@@ -21,6 +21,7 @@ from voyager_ogm._diagnostics_gen import (
     CONFORMANCE_CODES,
     DIAGNOSTIC_CODES,
     ERROR_CODES,
+    MIGRATION_LINT_CODES,
     WARNING_CODES,
 )
 from voyager_ogm._voyager_rs import (
@@ -430,7 +431,8 @@ def silence_warning(code: str) -> None:
             `"DUCKDB_UNION_POLARS_FALLBACK"`).
 
     Raises:
-        ValueError: If `code` is empty, a report-only conformance code, or not in `WARNING_CODES`.
+        ValueError: If `code` is empty, a report-only conformance or migration lint code, or
+            not in `WARNING_CODES`.
     """
     if not isinstance(code, str) or not code.strip():
         raise ValueError("silence_warning(code) requires a non-empty warning code string.")
@@ -439,6 +441,12 @@ def silence_warning(code: str) -> None:
             f"{code!r} is a schema conformance report code, not a Python VoyagerWarning, "
             "so silence_warning() cannot suppress it. Filter ConformanceReport.warnings or "
             "ConformanceReport.errors instead."
+        )
+    if code in MIGRATION_LINT_CODES:
+        raise ValueError(
+            f"{code!r} is a migration lint report code, not a Python VoyagerWarning, "
+            "so silence_warning() cannot suppress it. Read the migration lint report "
+            "(`voyager migrate lint`) instead."
         )
     if code not in WARNING_CODES:
         known_codes = sorted(WARNING_CODES)
@@ -1028,6 +1036,7 @@ __all__ = [
     "DIAGNOSTIC_CODES",
     "ERROR_CODES",
     "FieldConstraintError",
+    "MIGRATION_LINT_CODES",
     "ReadOnlyViolation",
     "SchemaValidationError",
     "VoyagerDriverWarning",

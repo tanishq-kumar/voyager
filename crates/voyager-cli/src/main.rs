@@ -19,12 +19,14 @@ use clap_complete::Shell;
 use serde_json::{Map, Value, json};
 
 mod config_cmd;
+mod error;
 mod errors_cmd;
 mod exec_cmd;
 mod logging;
 mod migrate;
 mod output;
 
+use error::{EXIT_SUCCESS, Failure};
 use output::{CodedWarning, ColorChoice, OutputSettings, OutputWriter, StyleRole};
 use voyager_drivers::introspect::{DEFAULT_SAMPLE_SIZE, GraphSchema, IntrospectOptions};
 #[cfg(feature = "shell")]
@@ -40,30 +42,15 @@ use voyager_ogm::Dialect;
 use voyager_ogm::ast::LiteralValue;
 use voyager_ogm::spec::{SpecCompileOptions, build_query, compile, compile_with_report};
 
-/// Exit code for a successful command.
-const EXIT_SUCCESS: u8 = 0;
-/// Exit code for an invalid Query Spec document or a rejected compilation.
-const EXIT_INVALID_SPEC: u8 = 1;
-/// Exit code for a CLI argument or usage error (matches clap default).
-const EXIT_USAGE: u8 = 2;
-/// Exit code for a failed connection, check or catalog query (doctor, introspect).
-const EXIT_CHECK: u8 = 3;
-/// Exit code for an input/output error.
-const EXIT_IO: u8 = 4;
-/// Exit code for an engine that `introspect` does not support.
-const EXIT_UNSUPPORTED: u8 = 5;
-/// Exit code for a query cancelled by Ctrl-C.
-const EXIT_CANCELLED: u8 = 130;
-
 const EXIT_HELP: &str = "\
 Exit codes:
   0  success
-  1  invalid Query Spec document or rejected compilation (compile, validate, fmt, errors)
-  2  usage error (bad arguments, missing/empty input, non-interactive confirmation, non-interactive shell)
-  3  connection, check or catalog query failure (doctor, introspect) and execution failure (exec, explain, shell)
-  4  input/output error (cannot read the spec file, query file, or stdin)
-  5  engine not supported by introspect (Apache AGE, DuckDB, PostgreSQL without SQL/PGQ)
-  130 cancelled by Ctrl-C (exec, explain)";
+  1  invalid Query Spec document, schema, or compilation rejection; failed fmt/migration check; internal compiler error
+  2  usage or configuration error (bad arguments, unknown dialect name, missing URI/profile/config, missing credentials)
+  3  database connection, authentication, timeout, execution, lock, or guardrail failure (read_only, protected)
+  4  input/output or path error (missing --env-file, unreadable input, unwritable output)
+  5  unsupported dialect, engine, or feature (including introspect/doctor targets and builds without driver support)
+  130 cancelled by Ctrl-C";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -329,7 +316,7 @@ enum Commands {
                       Accepts a bare Query Spec v1 JSON object or a spec vector envelope \
                       ({\"spec\": ...}) from a file, `-`, or piped stdin. Exits 0 silently when \
                       valid in text mode; in JSON mode prints {\"valid\": true, ...}; on failure \
-                      prints `<json-pointer>: <message> (<CODE>)` to stderr (or structured JSON with \
+                      prints `error: validate: <json-pointer>: <message> (<CODE>)` to stderr (or structured JSON with \
                       --format json) and exits 1. Pass --check-expected on a spec vector envelope \
                       to compare compiled output or expected errors against `expected`.",
         after_help = EXIT_HELP
@@ -411,165 +398,24 @@ enum OutputFormat {
     Json,
 }
 
-#[derive(Debug)]
-struct FailureInner {
-    code: u8,
-    error_code: voyager_ogm::ErrorCode,
-    message: String,
-    text_message: Option<String>,
-    context: Map<String, Value>,
-    statement: Option<String>,
-    hint: Option<String>,
-    position: Option<Value>,
-}
-
-#[derive(Debug)]
-struct Failure(Box<FailureInner>);
-
-impl std::ops::Deref for Failure {
-    type Target = FailureInner;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for Failure {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-fn strip_spec_error_prefix<'a>(message: &'a str, path: Option<&str>) -> &'a str {
-    if let Some(pointer) = path.filter(|pointer| !pointer.is_empty()) {
-        let prefix = format!("Invalid query spec at '{pointer}': ");
-        if let Some(rest) = message.strip_prefix(&prefix) {
-            return rest;
+impl Commands {
+    fn label(&self) -> String {
+        match self {
+            Self::Doctor { .. } => "doctor".to_string(),
+            Self::Introspect { .. } => "introspect".to_string(),
+            Self::Exec(_) => "exec".to_string(),
+            Self::Explain(_) => "explain".to_string(),
+            Self::Shell(_) => "shell".to_string(),
+            Self::Compile { .. } => "compile".to_string(),
+            Self::Validate { .. } => "validate".to_string(),
+            Self::Fmt { .. } => "fmt".to_string(),
+            Self::Completions { .. } => "completions".to_string(),
+            Self::Errors(_) => "errors".to_string(),
+            Self::Migrate(args) => args.label(),
+            Self::Init(_) => "init".to_string(),
+            Self::Config(args) => args.label().to_string(),
+            Self::Trust(_) => "trust".to_string(),
         }
-    } else if let Some(rest) = message.strip_prefix("Invalid query spec at the document root: ") {
-        return rest;
-    }
-    message
-}
-
-impl Failure {
-    fn new(code: u8, error_code: voyager_ogm::ErrorCode, message: impl Into<String>) -> Self {
-        Self(Box::new(FailureInner {
-            code,
-            error_code,
-            message: message.into(),
-            text_message: None,
-            context: Map::new(),
-            statement: None,
-            hint: None,
-            position: None,
-        }))
-    }
-
-    fn with_text_message(mut self, text_message: impl Into<String>) -> Self {
-        self.0.text_message = Some(text_message.into());
-        self
-    }
-
-    fn with_context(mut self, key: impl Into<String>, value: Value) -> Self {
-        self.0.context.insert(key.into(), value);
-        self
-    }
-
-    fn with_statement(mut self, statement: impl Into<String>) -> Self {
-        self.0.statement = Some(statement.into());
-        self
-    }
-
-    fn with_hint(mut self, hint: impl Into<String>) -> Self {
-        self.0.hint = Some(hint.into());
-        self
-    }
-
-    fn with_position(mut self, position: Value) -> Self {
-        self.0.position = Some(position);
-        self
-    }
-
-    fn text(&self) -> &str {
-        self.text_message.as_deref().unwrap_or(&self.message)
-    }
-
-    fn to_json_value(&self) -> Value {
-        let mut document = Map::new();
-        document.insert(
-            "code".to_string(),
-            Value::String(self.error_code.as_str().to_string()),
-        );
-        document.insert("severity".to_string(), Value::String("error".to_string()));
-        document.insert("message".to_string(), Value::String(self.message.clone()));
-        document.insert(
-            "cause_kind".to_string(),
-            Value::String(self.error_code.cause_kind().to_string()),
-        );
-        document.insert("context".to_string(), Value::Object(self.context.clone()));
-        document.insert("docs_url".to_string(), Value::Null);
-        if let Some(statement) = &self.statement {
-            document.insert("statement".to_string(), Value::String(statement.clone()));
-        }
-        if let Some(hint) = &self.hint {
-            document.insert("hint".to_string(), Value::String(hint.clone()));
-        }
-        if let Some(position) = &self.position {
-            document.insert("position".to_string(), position.clone());
-        }
-        Value::Object(document)
-    }
-
-    fn invalid(error: &voyager_ogm::spec::SpecError) -> Self {
-        let path = error
-            .path()
-            .filter(|pointer| !pointer.is_empty())
-            .unwrap_or("<root>");
-        let detail = strip_spec_error_prefix(error.message(), error.path());
-        let mut failure = Self::new(EXIT_INVALID_SPEC, error.code(), format!("{path}: {detail}"))
-            .with_text_message(format!("{path}: {detail} ({})", error.code()));
-        if let Some(pointer) = error.path().filter(|pointer| !pointer.is_empty()) {
-            failure = failure.with_context("path", Value::String(pointer.to_string()));
-        }
-        failure
-    }
-
-    fn invalid_with_hint(
-        error: &voyager_ogm::spec::SpecError,
-        missing_version_and_envelope: bool,
-    ) -> Self {
-        let mut failure = Self::invalid(error);
-        if missing_version_and_envelope {
-            let hint = "\nhint: pass a bare Query Spec with \"spec_version\": 1, or a spec vector envelope {\"spec\": {\"spec_version\": 1, ...}}";
-            failure.message.push_str(hint);
-            if let Some(text) = failure.text_message.as_mut() {
-                text.push_str(hint);
-            }
-        }
-        failure
-    }
-
-    fn invalid_spec(message: impl Into<String>) -> Self {
-        let msg = message.into();
-        let suffix = format!("({})", voyager_ogm::ErrorCode::InvalidSpec);
-        let text = if msg.ends_with(&suffix) {
-            msg.clone()
-        } else {
-            format!("{msg} {suffix}")
-        };
-        Self::new(EXIT_INVALID_SPEC, voyager_ogm::ErrorCode::InvalidSpec, msg)
-            .with_text_message(text)
-    }
-
-    fn io(error_code: voyager_ogm::ErrorCode, message: impl Into<String>) -> Self {
-        Self::new(EXIT_IO, error_code, message)
-    }
-
-    fn check(error_code: voyager_ogm::ErrorCode, message: impl Into<String>) -> Self {
-        let msg = message.into();
-        let text = format!("{msg} ({error_code})");
-        Self::new(EXIT_CHECK, error_code, msg).with_text_message(text)
     }
 }
 
@@ -592,6 +438,22 @@ impl Cli {
             Commands::Completions { .. } => Some(OutputFormat::Text),
         }
     }
+}
+
+/// Validates the global `--env-file` once, before any subcommand runs.
+fn validate_env_file(env_file: Option<&PathBuf>) -> Result<(), Failure> {
+    let Some(path) = env_file else {
+        return Ok(());
+    };
+    std::fs::read_to_string(path).map_err(|error| {
+        Failure::new(
+            voyager_ogm::ErrorCode::InvalidPath,
+            format!("cannot read env file '{}': {error}", path.display()),
+        )
+    })?;
+    voyager_ogm::config::parse_env_file(path)
+        .map(|_| ())
+        .map_err(|error| Failure::new(error.code(), error.to_string()))
 }
 
 fn resolve_ui_settings(env_file: Option<&PathBuf>) -> (OutputFormat, Option<bool>) {
@@ -676,6 +538,59 @@ fn raw_args_request_json() -> bool {
     false
 }
 
+/// Recovers the active command path from raw arguments when clap could not parse them.
+fn raw_args_command() -> Option<String> {
+    let root = Cli::command();
+    let mut current = &root;
+    let mut path: Vec<String> = Vec::new();
+    let mut expect_value = false;
+    for arg in env::args().skip(1) {
+        if expect_value {
+            expect_value = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if let Some(body) = arg.strip_prefix("--") {
+            let (name, value) = body.split_once('=').unwrap_or((body, ""));
+            if let Some(argument) = current
+                .get_arguments()
+                .find(|argument| argument.get_long() == Some(name))
+                && argument.get_action().takes_values()
+                && value.is_empty()
+            {
+                expect_value = true;
+            }
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let cluster = &arg[1..];
+            for (index, short) in cluster.char_indices() {
+                let Some(argument) = current
+                    .get_arguments()
+                    .find(|argument| argument.get_short() == Some(short))
+                else {
+                    break;
+                };
+                if argument.get_action().takes_values() {
+                    if cluster[index + short.len_utf8()..].is_empty() {
+                        expect_value = true;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        let Some(subcommand) = current.find_subcommand(arg.as_str()) else {
+            break;
+        };
+        path.push(subcommand.get_name().to_string());
+        current = subcommand;
+    }
+    (!path.is_empty()).then(|| path.join(" "))
+}
+
 fn raw_args_color_choice() -> ColorChoice {
     let mut prev = false;
     for arg in env::args() {
@@ -738,34 +653,34 @@ async fn run_main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
-            if !err.use_stderr() {
+            if !err.use_stderr()
+                || err.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            {
                 err.exit();
             }
             let (ui_format, cfg_color) = resolve_ui_settings(None);
             let wants_json = raw_args_request_json() || ui_format == OutputFormat::Json;
-            if wants_json {
-                let settings = OutputSettings::resolve(
-                    OutputFormat::Json,
-                    raw_args_color_choice(),
-                    true,
-                    false,
-                    false,
-                    cfg_color,
-                );
-                let out = OutputWriter::new(settings);
-                let failure = Failure::new(
-                    EXIT_USAGE,
-                    voyager_ogm::ErrorCode::InvalidInput,
-                    err.to_string().trim().to_string(),
-                )
-                .with_context("kind", Value::String(format!("{:?}", err.kind())));
-                out.emit_failure(&failure);
-                return ExitCode::from(EXIT_USAGE);
-            }
-            err.exit();
+            let format = if wants_json {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Text
+            };
+            let settings = OutputSettings::resolve(
+                format,
+                raw_args_color_choice(),
+                true,
+                false,
+                false,
+                cfg_color,
+            );
+            let out = OutputWriter::new(settings);
+            let command = raw_args_command().unwrap_or_else(|| "voyager".to_string());
+            let failure = Failure::clap_usage(&err).with_default_command(command);
+            out.emit_failure(&failure);
+            return ExitCode::from(failure.exit_code());
         }
     };
-    let (ui_format, cfg_color) = resolve_ui_settings(cli.env_file.as_ref());
+    let (ui_format, cfg_color) = resolve_ui_settings(None);
     let output_format = cli.cli_output_format().unwrap_or(ui_format);
     let settings = OutputSettings::resolve(
         output_format,
@@ -784,11 +699,19 @@ async fn run_main() -> ExitCode {
         output_format == OutputFormat::Json,
     );
 
+    if let Err(failure) = validate_env_file(cli.env_file.as_ref()) {
+        let failure = failure.with_default_command(cli.command.label());
+        out.emit_failure(&failure);
+        return ExitCode::from(failure.exit_code());
+    }
+
+    let command = cli.command.label();
     match Box::pin(run(cli, &out)).await {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
         Err(failure) => {
+            let failure = failure.with_default_command(command);
             out.emit_failure(&failure);
-            ExitCode::from(failure.code)
+            ExitCode::from(failure.exit_code())
         }
     }
 }
@@ -847,13 +770,10 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
             {
                 let _ = (args, env_file);
                 Err(Failure::new(
-                    EXIT_USAGE,
                     voyager_ogm::ErrorCode::UnsupportedFeature,
-                    "shell: this build was compiled without shell support (enable the shell Cargo feature)",
+                    "this build was compiled without shell support (enable the shell Cargo feature)",
                 )
-                .with_text_message(
-                    "shell: this build was compiled without shell support (enable the shell Cargo feature) (UNSUPPORTED_FEATURE)",
-                ))
+                .with_command("shell"))
             }
         }
         Commands::Compile {
@@ -940,21 +860,18 @@ fn parse_dialect_list(raw: &str, out: &OutputWriter) -> Result<Vec<Dialect>, Fai
     let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
     if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
         return Err(Failure::new(
-            EXIT_USAGE,
             voyager_ogm::ErrorCode::InvalidInput,
             format!("invalid dialect list '{raw}': dialect names cannot be empty"),
         )
-        .with_text_message(format!(
-            "invalid dialect list '{raw}': dialect names cannot be empty (INVALID_INPUT)"
-        ))
+        .with_command("compile")
         .with_context("dialect", Value::String(raw.to_string())));
     }
     let mut dialects = Vec::with_capacity(parts.len());
     let mut seen: Vec<&'static str> = Vec::new();
     for part in parts {
         let parsed: Dialect = part.parse().map_err(|error: voyager_ogm::Error| {
-            Failure::new(EXIT_USAGE, error.code(), error.to_string())
-                .with_text_message(format!("{error} ({})", error.code()))
+            Failure::new(voyager_ogm::ErrorCode::InvalidInput, error.to_string())
+                .with_command("compile")
                 .with_context("dialect", Value::String(part.to_string()))
                 .with_context("reason", Value::String("unknown_dialect".to_string()))
         })?;
@@ -1192,10 +1109,9 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
 }
 
 fn validate_builder(builder: voyager_ogm::builder::QueryBuilder) -> Result<(), Failure> {
-    builder.try_build().map_err(|error| {
-        Failure::new(EXIT_INVALID_SPEC, error.code(), format!("<root>: {error}"))
-            .with_text_message(format!("<root>: {error} ({})", error.code()))
-    })?;
+    builder
+        .try_build()
+        .map_err(|error| Failure::new(error.code(), format!("<root>: {error}")))?;
     Ok(())
 }
 
@@ -1209,7 +1125,7 @@ fn vector_dialect_api_name(key: &str) -> Result<&'static str, Failure> {
     match key.parse::<Dialect>() {
         Ok(parsed) if parsed.canonical_name() == key => Ok(parsed.canonical_name()),
         _ => Err(Failure::invalid_spec(format!(
-            "<root>: unknown dialect '{key}' in vector 'expected' (INVALID_SPEC)"
+            "<root>: unknown dialect '{key}' in vector 'expected'"
         ))),
     }
 }
@@ -1222,7 +1138,7 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
         .and_then(Value::as_object)
         .ok_or_else(|| {
             Failure::invalid_spec(
-                "<root>: --check-expected requires a spec vector envelope with an 'expected' object (INVALID_SPEC)",
+                "<root>: --check-expected requires a spec vector envelope with an 'expected' object",
             )
         })?;
 
@@ -1232,14 +1148,14 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
             Ok(builder) => match builder.try_build() {
                 Ok(_) => {
                     return Err(Failure::invalid_spec(format!(
-                        "<root>: expected {expected_error} at '{expected_path}', but spec validated successfully (MISMATCH)"
+                        "<root>: expected {expected_error} at '{expected_path}', but spec validated successfully"
                     )));
                 }
                 Err(error) => {
                     let actual_code = error.code().to_string();
                     if actual_code != expected_error || !expected_path.is_empty() {
                         return Err(Failure::invalid_spec(format!(
-                            "<root>: expected {expected_error} at '{expected_path}', got {actual_code} at '' (MISMATCH)"
+                            "<root>: expected {expected_error} at '{expected_path}', got {actual_code} at ''"
                         )));
                     }
                 }
@@ -1249,7 +1165,7 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
                 let actual_path = error.path().unwrap_or("");
                 if actual_code != expected_error || actual_path != expected_path {
                     return Err(Failure::invalid_spec(format!(
-                        "<root>: expected {expected_error} at '{expected_path}', got {actual_code} at '{actual_path}' (MISMATCH)"
+                        "<root>: expected {expected_error} at '{expected_path}', got {actual_code} at '{actual_path}'"
                     )));
                 }
             }
@@ -1265,14 +1181,14 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
             match compile(&parsed.spec, api_dialect, &options) {
                 Ok(_) => {
                     return Err(Failure::invalid_spec(format!(
-                        "<root>: {dialect_key}: expected error {expected_error}, but compilation succeeded (MISMATCH)"
+                        "<root>: {dialect_key}: expected error {expected_error}, but compilation succeeded"
                     )));
                 }
                 Err(error) => {
                     let actual_code = error.code().to_string();
                     if actual_code != expected_error {
                         return Err(Failure::invalid_spec(format!(
-                            "<root>: {dialect_key}: expected error {expected_error}, got {actual_code} (MISMATCH)"
+                            "<root>: {dialect_key}: expected error {expected_error}, got {actual_code}"
                         )));
                     }
                 }
@@ -1284,13 +1200,13 @@ fn check_vector_expected(parsed: &ParsedSpecInput) -> Result<(), Failure> {
         let actual_statement = Value::String(result.compiled.statement);
         if actual_statement != expected_entry["statement"] {
             return Err(Failure::invalid_spec(format!(
-                "<root>: {dialect_key}: compiled statement does not match expected (MISMATCH)"
+                "<root>: {dialect_key}: compiled statement does not match expected"
             )));
         }
         let actual_params = parameters_to_json(&result.compiled.parameters)?;
         if actual_params != expected_entry["parameters"] {
             return Err(Failure::invalid_spec(format!(
-                "<root>: {dialect_key}: compiled parameters do not match expected (MISMATCH)"
+                "<root>: {dialect_key}: compiled parameters do not match expected"
             )));
         }
     }
@@ -1372,7 +1288,7 @@ fn canonical_format_spec_text(parsed: &ParsedSpecInput) -> Result<String, Failur
     };
 
     let mut pretty = serde_json::to_string_pretty(&formatted_value).map_err(|error| {
-        Failure::io(
+        Failure::new(
             voyager_ogm::ErrorCode::IoError,
             format!("failed to serialize spec JSON: {error}"),
         )
@@ -1403,13 +1319,8 @@ fn run_fmt(
             let msg = format!(
                 "Query Spec document '{target_label}' is not canonically formatted; run `voyager fmt`"
             );
-            return Err(Failure::new(
-                EXIT_INVALID_SPEC,
-                voyager_ogm::ErrorCode::FmtCheckFailed,
-                msg.clone(),
-            )
-            .with_text_message(format!("{msg} (FMT_CHECK_FAILED)"))
-            .with_context("path", Value::String(target_label)));
+            return Err(Failure::new(voyager_ogm::ErrorCode::FmtCheckFailed, msg)
+                .with_context("path", Value::String(target_label)));
         }
         if format == OutputFormat::Json {
             out.json(&json!({
@@ -1426,14 +1337,18 @@ fn run_fmt(
         && let Some(ref file_path) = path
     {
         write_file_atomic(file_path, canonical.as_bytes()).map_err(|error| {
-            Failure::io(
-                voyager_ogm::ErrorCode::IoError,
+            let code = match error.kind() {
+                io::ErrorKind::NotFound
+                | io::ErrorKind::NotADirectory
+                | io::ErrorKind::IsADirectory
+                | io::ErrorKind::PermissionDenied
+                | io::ErrorKind::InvalidInput => voyager_ogm::ErrorCode::InvalidPath,
+                _ => voyager_ogm::ErrorCode::IoError,
+            };
+            Failure::new(
+                code,
                 format!("cannot write '{}': {error}", file_path.display()),
             )
-            .with_text_message(format!(
-                "error: cannot write '{}': {error}",
-                file_path.display()
-            ))
         })?;
     }
 
@@ -1539,17 +1454,15 @@ pub(crate) fn connection_uri_with_config(
     uri: &str,
     cfg: &voyager_ogm::config::ResolvedVoyagerConfig,
 ) -> Result<ParsedUri, Failure> {
-    let mut parsed = ParsedUri::parse(uri).map_err(|error| {
-        Failure::check(error.code(), format!("{command}: {error}"))
-            .with_context("command", Value::String(command.to_string()))
-    })?;
+    let mut parsed = ParsedUri::parse(uri)
+        .map_err(|error| Failure::new(error.code(), error.to_string()).with_command(command))?;
     let password = match &cfg.effective.password_env {
         Some(variable) => Some(cfg.lookup_env(variable).ok_or_else(|| {
-            Failure::check(
+            Failure::new(
                 voyager_ogm::ErrorCode::MissingCredentials,
-                format!("{command}: environment variable '{variable}' is not set (--password-env)"),
+                format!("environment variable '{variable}' is not set (--password-env)"),
             )
-            .with_context("command", Value::String(command.to_string()))
+            .with_command(command)
         })?),
         None => cfg.effective.password.clone(),
     };
@@ -1597,15 +1510,11 @@ pub(crate) fn resolve_connection_target(
     }
 
     let Some(target_uri) = cfg.effective.uri.as_deref() else {
-        let message = format!(
-            "{command}: no connection URI provided: pass --uri, set VOYAGER_URI, or configure a profile"
+        let message =
+            "no connection URI provided: pass --uri, set VOYAGER_URI, or configure a profile";
+        return Err(
+            Failure::new(voyager_ogm::ErrorCode::InvalidInput, message).with_command(command)
         );
-        return Err(Failure::new(
-            EXIT_USAGE,
-            voyager_ogm::ErrorCode::InvalidInput,
-            message.clone(),
-        )
-        .with_text_message(format!("{message} (INVALID_INPUT)")));
     };
     let mut parsed = connection_uri_with_config(command, target_uri, &cfg)?;
     if let Some(graph) = &cfg.effective.graph_name
@@ -1669,20 +1578,11 @@ async fn run_introspect(req: IntrospectRequest, out: &OutputWriter) -> Result<()
         voyager_drivers::introspect(&parsed, &options)
             .await
             .map_err(|error| {
-                let code = if error.code() == voyager_ogm::ErrorCode::UnsupportedFeature {
-                    EXIT_UNSUPPORTED
-                } else {
-                    EXIT_CHECK
-                };
                 Failure::new(
-                    code,
                     error.code(),
-                    format!(
-                        "introspect: {}",
-                        voyager_drivers::introspect::describe_error(&error)
-                    ),
+                    voyager_drivers::introspect::describe_error(&error),
                 )
-                .with_context("command", Value::String("introspect".to_string()))
+                .with_command("introspect")
             })?
     };
     match format {
@@ -1952,23 +1852,19 @@ fn apply_credentials(
 
     if current_user.is_empty() {
         if !current_password.is_empty() {
-            return Err(Failure::check(
+            return Err(Failure::new(
                 voyager_ogm::ErrorCode::MissingCredentials,
-                format!(
-                    "{command}: a password needs a username; put the username in the URI or pass --username"
-                ),
+                "a password needs a username; put the username in the URI or pass --username",
             )
-            .with_context("command", Value::String(command.to_string())));
+            .with_command(command));
         }
         return match parsed.protocol {
             // PostgreSQL has no anonymous login: the startup message must name a role.
-            DatabaseProtocol::Postgres => Err(Failure::check(
+            DatabaseProtocol::Postgres => Err(Failure::new(
                 voyager_ogm::ErrorCode::MissingCredentials,
-                format!(
-                    "{command}: PostgreSQL requires a username; put it in the URI (for example postgresql://user@host:5432/database) or pass --username"
-                ),
+                "PostgreSQL requires a username; put it in the URI (for example postgresql://user@host:5432/database) or pass --username",
             )
-            .with_context("command", Value::String(command.to_string()))),
+            .with_command(command)),
             // Bolt sends the `none` authentication scheme and Redis skips AUTH, which is
             // what servers without authentication expect.
             _ => {
@@ -1990,10 +1886,7 @@ fn apply_credentials(
     };
     parsed.raw =
         voyager_drivers::inject_uri_credentials(&parsed.raw, Some(&current_user), password_opt)
-            .map_err(|error| {
-                Failure::check(error.code(), format!("{command}: {error}"))
-                    .with_context("command", Value::String(command.to_string()))
-            })?;
+            .map_err(|error| Failure::new(error.code(), error.to_string()).with_command(command))?;
     Ok(())
 }
 
@@ -2039,10 +1932,11 @@ async fn probe_connection(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
                 Err(missing_feature(parsed))
             }
         }
-        DatabaseProtocol::DuckDb => Err(Failure::check(
+        DatabaseProtocol::DuckDb => Err(Failure::new(
             voyager_ogm::ErrorCode::UnsupportedFeature,
-            "doctor: DuckDB is embedded and does not use a network connection; doctor --uri cannot check it",
-        )),
+            "DuckDB is embedded and does not use a network connection; doctor --uri cannot check it",
+        )
+        .with_command("doctor")),
     }
 }
 
@@ -2052,13 +1946,14 @@ async fn probe_connection(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     not(feature = "redis")
 ))]
 fn missing_feature(parsed: &ParsedUri) -> Failure {
-    Failure::check(
+    Failure::new(
         voyager_ogm::ErrorCode::UnsupportedFeature,
         format!(
-            "doctor: this build has no driver support for {} (enable the matching voyager-cli Cargo feature)",
+            "this build has no driver support for {} (enable the matching voyager-cli Cargo feature)",
             parsed.protocol
         ),
     )
+    .with_command("doctor")
 }
 
 #[cfg(feature = "bolt")]
@@ -2072,7 +1967,7 @@ async fn probe_bolt(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
 
     let mut connection = BoltConnection::connect(&config)
         .await
-        .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
+        .map_err(|error| Failure::new(error.code(), error.to_string()).with_command("doctor"))?;
     build_generic_probe_report(parsed, &mut connection, "cypher", None, Vec::new()).await
 }
 
@@ -2087,7 +1982,7 @@ async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
 
     let mut connection = PostgresConnection::connect(parsed)
         .await
-        .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
+        .map_err(|error| Failure::new(error.code(), error.to_string()).with_command("doctor"))?;
 
     let dialect = postgres_probe_dialect(parsed);
     let uses_age = dialect == "age";
@@ -2132,7 +2027,7 @@ async fn probe_redis(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
 
     let mut connection = RedisConnection::connect(parsed)
         .await
-        .map_err(|error| Failure::check(error.code(), format!("doctor: {error}")))?;
+        .map_err(|error| Failure::new(error.code(), error.to_string()).with_command("doctor"))?;
     build_generic_probe_report(parsed, &mut connection, "cypher", None, Vec::new()).await
 }
 
@@ -2182,10 +2077,9 @@ async fn measure_ping(
     connection: &mut impl voyager_drivers::AsyncConnection,
 ) -> Result<Duration, Failure> {
     let started = std::time::Instant::now();
-    connection
-        .ping()
-        .await
-        .map_err(|error| Failure::check(error.code(), format!("doctor: ping failed: {error}")))?;
+    connection.ping().await.map_err(|error| {
+        Failure::new(error.code(), format!("ping failed: {error}")).with_command("doctor")
+    })?;
     Ok(started.elapsed())
 }
 
@@ -2250,11 +2144,10 @@ fn format_latency(latency: Duration) -> String {
 fn read_stdin_string() -> Result<String, Failure> {
     let mut text = String::new();
     io::stdin().read_to_string(&mut text).map_err(|error| {
-        Failure::io(
+        Failure::new(
             voyager_ogm::ErrorCode::IoError,
             format!("cannot read stdin: {error}"),
         )
-        .with_text_message(format!("error: cannot read stdin: {error}"))
     })?;
     Ok(text)
 }
@@ -2264,11 +2157,10 @@ pub(crate) fn read_input(input: &str) -> Result<String, Failure> {
         read_stdin_string()
     } else {
         fs::read_to_string(input).map_err(|error| {
-            Failure::io(
+            Failure::new(
                 voyager_ogm::ErrorCode::InvalidPath,
                 format!("cannot read '{input}': {error}"),
             )
-            .with_text_message(format!("error: cannot read '{input}': {error}"))
         })
     }
 }
@@ -2286,10 +2178,7 @@ pub(crate) fn read_optional_input(
         None => {
             if stdin_tty {
                 let msg = "no input file provided and stdin is a terminal; pass <INPUT> or pipe JSON on stdin";
-                return Err(
-                    Failure::new(EXIT_USAGE, voyager_ogm::ErrorCode::InvalidInput, msg)
-                        .with_text_message(format!("{msg} (INVALID_INPUT)")),
-                );
+                return Err(Failure::new(voyager_ogm::ErrorCode::InvalidInput, msg));
             }
             let text = read_stdin_string()?;
             ensure_non_empty_input(text, "<stdin>")
@@ -2300,12 +2189,7 @@ pub(crate) fn read_optional_input(
 fn ensure_non_empty_input(text: String, label: &str) -> Result<(String, Option<PathBuf>), Failure> {
     if text.trim().is_empty() {
         let msg = format!("{label} is empty; pass a Query Spec JSON document or a file path");
-        return Err(Failure::new(
-            EXIT_USAGE,
-            voyager_ogm::ErrorCode::InvalidInput,
-            msg.clone(),
-        )
-        .with_text_message(format!("{msg} (INVALID_INPUT)")));
+        return Err(Failure::new(voyager_ogm::ErrorCode::InvalidInput, msg));
     }
     Ok((text, None))
 }
@@ -2360,10 +2244,8 @@ fn print_warnings(warnings: &[String], out: &OutputWriter) {
 }
 
 fn parameters_to_json(parameters: &HashMap<String, LiteralValue>) -> Result<Value, Failure> {
-    let driver_params = literal_map_to_driver_params(parameters).map_err(|error| {
-        Failure::new(EXIT_INVALID_SPEC, error.code(), error.to_string())
-            .with_text_message(format!("{error} ({})", error.code()))
-    })?;
+    let driver_params = literal_map_to_driver_params(parameters)
+        .map_err(|error| Failure::new(error.code(), error.to_string()))?;
     let sorted: std::collections::BTreeMap<String, ParamValue> =
         driver_params.into_iter().collect();
     let mut object = Map::new();
@@ -2387,6 +2269,7 @@ fn render_json(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{EXIT_DATA_OR_CHECK, EXIT_RUNTIME, EXIT_USAGE};
     use serde_json::json;
 
     fn assert_subcommands_document_exit_codes(command: &clap::Command, path: &str) {
@@ -2501,7 +2384,7 @@ mod tests {
         let mut parsed = ParsedUri::parse("postgresql://localhost:5432/graph").expect("parse URI");
         let failure =
             apply_credentials("doctor", &mut parsed, None, None).expect_err("username required");
-        assert_eq!(failure.code, EXIT_CHECK);
+        assert_eq!(failure.exit_code(), EXIT_USAGE);
         assert!(
             failure.message.contains("requires a username"),
             "{}",
@@ -2519,7 +2402,7 @@ mod tests {
         let mut parsed = ParsedUri::parse("bolt://localhost:7687").expect("parse URI");
         let failure = apply_credentials("doctor", &mut parsed, None, Some("secret"))
             .expect_err("username required");
-        assert_eq!(failure.code, EXIT_CHECK);
+        assert_eq!(failure.exit_code(), EXIT_USAGE);
         assert!(
             failure.message.contains("needs a username"),
             "{}",
@@ -2592,7 +2475,7 @@ mod tests {
             "projections": [["field", "p", "name", null]]
         });
         let failure = validate_spec_value(&invalid_import, false).expect_err("invalid spec");
-        assert_eq!(failure.code, EXIT_INVALID_SPEC);
+        assert_eq!(failure.exit_code(), EXIT_DATA_OR_CHECK);
         assert_eq!(failure.error_code, voyager_ogm::ErrorCode::InvalidSpec);
 
         // try_build() failure (InvalidClause) preserves error.code() instead of defaulting to InvalidSpec.
@@ -2614,7 +2497,7 @@ mod tests {
         let p_ident = builder.ident("p");
         builder.select_expr(p_ident, None::<String>);
         let clause_failure = validate_builder(builder).expect_err("try_build failure");
-        assert_eq!(clause_failure.code, EXIT_INVALID_SPEC);
+        assert_eq!(clause_failure.exit_code(), EXIT_DATA_OR_CHECK);
         assert_eq!(
             clause_failure.error_code,
             voyager_ogm::ErrorCode::InvalidClause
@@ -2710,10 +2593,10 @@ mod tests {
         let failure = measure_ping(&mut conn)
             .await
             .expect_err("measure_ping should propagate timeout code");
-        assert_eq!(failure.code, EXIT_CHECK);
+        assert_eq!(failure.exit_code(), EXIT_RUNTIME);
         assert_eq!(failure.error_code, voyager_ogm::ErrorCode::Timeout);
         assert!(
-            failure.message.contains("doctor: ping failed:"),
+            failure.message.contains("ping failed:"),
             "{}",
             failure.message
         );
@@ -2767,7 +2650,7 @@ mod tests {
         };
         let _ = done_tx.send(());
         server.await.expect("fake bolt server failed");
-        assert_eq!(failure.code, EXIT_CHECK);
+        assert_eq!(failure.exit_code(), EXIT_RUNTIME);
         assert_ne!(
             failure.error_code,
             voyager_ogm::ErrorCode::ConnectionFailed,
@@ -2775,9 +2658,9 @@ mod tests {
             failure.error_code
         );
         assert!(
-            failure.message.starts_with("doctor: "),
+            failure.format_text().starts_with("error: doctor: "),
             "{}",
-            failure.message
+            failure.format_text()
         );
     }
 }

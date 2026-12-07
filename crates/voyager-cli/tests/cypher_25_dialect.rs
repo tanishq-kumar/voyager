@@ -112,7 +112,7 @@ fn compile_collect_list_runs_on_cypher_25_and_is_coded_on_cypher() {
         &["compile", "-", "--dialect", "cypher", "--format", "json"],
         &spec,
     );
-    assert_eq!(cypher.status.code(), Some(1));
+    assert_eq!(cypher.status.code(), Some(5));
     let payload: Value = serde_json::from_slice(&cypher.stderr).expect("error JSON");
     assert_eq!(payload["code"], "UNSUPPORTED_FEATURE");
     assert_eq!(payload["context"]["dialect"], "cypher");
@@ -130,5 +130,5 @@ fn compile_rejects_cypher_25_aliases() {
     );
     assert_eq!(output.status.code(), Some(2));
     let payload: Value = serde_json::from_slice(&output.stderr).expect("error JSON");
-    assert_eq!(payload["code"], "UNSUPPORTED_DIALECT");
+    assert_eq!(payload["code"], "INVALID_INPUT");
 }

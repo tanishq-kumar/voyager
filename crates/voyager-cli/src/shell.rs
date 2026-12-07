@@ -98,8 +98,9 @@ pub(crate) async fn run_shell(
 ) -> Result<(), Failure> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(usage_error(
-            "shell: requires an interactive terminal (stdin and stdout must be a TTY); use `voyager exec` for piped or scripted queries",
-        ));
+            "requires an interactive terminal (stdin and stdout must be a TTY); use `voyager exec` for piped or scripted queries",
+        )
+        .with_command("shell"));
     }
     let resolved = resolve_connection("shell", &args.connection, env_file, out)?;
     let mut session = ShellSession::connect(resolved, &args, out).await?;
@@ -136,7 +137,7 @@ impl ShellReply {
     }
 
     fn error(error: &Failure) -> Self {
-        Self::default().stderr(error.text())
+        Self::default().stderr(error.format_text_with_default_command("shell"))
     }
 }
 
@@ -337,15 +338,12 @@ fn statement_count(text: &str) -> usize {
 
 fn multiple_statement_error(statement: &str, count: usize) -> Failure {
     Failure::new(
-        crate::EXIT_CHECK,
         voyager_ogm::ErrorCode::ExecutionError,
         format!(
-            "shell: multiple statements in one submission are not supported ({count} top-level statements); submit one statement at a time"
+            "multiple statements in one submission are not supported ({count} top-level statements); submit one statement at a time"
         ),
     )
-    .with_text_message(format!(
-        "shell: multiple statements in one submission are not supported ({count} top-level statements); submit one statement at a time (EXECUTION_ERROR)"
-    ))
+    .with_command("shell")
     .with_statement(statement.to_string())
 }
 
@@ -1069,7 +1067,9 @@ impl ShellSession {
             out: out.clone(),
         };
         if let Err(error) = session.refresh_schema().await {
-            session.startup_warnings.push(error.text().to_string());
+            session
+                .startup_warnings
+                .push(format!("warning: {}", error.message));
         }
         Ok(session)
     }
@@ -1172,11 +1172,11 @@ impl ShellSession {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    return Err(Failure::io(
+                    return Err(Failure::new(
                         voyager_ogm::ErrorCode::IoError,
-                        format!("shell: cannot read terminal input: {error}"),
+                        format!("cannot read terminal input: {error}"),
                     )
-                    .with_text_message(format!("error: cannot read terminal input: {error}")));
+                    .with_command("shell"));
                 }
             }
         }
@@ -1200,9 +1200,9 @@ impl ShellSession {
                 return self.run_command(command).await;
             }
             if trimmed.starts_with(':') {
-                return ShellReply::default().stderr(format!(
+                return ShellReply::error(&usage_error(format!(
                     "unknown meta-command `{trimmed}`; type :help for the list"
-                ));
+                )));
             }
         }
         match self.buffer.push(line) {
@@ -1268,8 +1268,9 @@ impl ShellSession {
                         ShellReply::default()
                             .stdout(format!("format: {}\n", format_name(self.format)))
                     }
-                    None => ShellReply::default()
-                        .stderr("format must be table, json, jsonl or csv (INVALID_INPUT)"),
+                    None => {
+                        ShellReply::error(&usage_error("format must be table, json, jsonl or csv"))
+                    }
                 },
             },
             ShellCommand::Params(text) => self.params_command(text),
@@ -1284,8 +1285,9 @@ impl ShellSession {
                     Some("on") | Some("true") | Some("1") => self.timing = true,
                     Some("off") | Some("false") | Some("0") => self.timing = false,
                     Some(other) => {
-                        return ShellReply::default()
-                            .stderr(format!("timing expects on or off, not `{other}`"));
+                        return ShellReply::error(&usage_error(format!(
+                            "timing expects on or off, not `{other}`"
+                        )));
                     }
                 }
                 ShellReply::default().stdout(format!(
@@ -1309,9 +1311,9 @@ impl ShellSession {
                         self.limit = Some(limit);
                         ShellReply::default().stdout(format!("limit: {limit}\n"))
                     }
-                    Err(_) => ShellReply::default().stderr(format!(
+                    Err(_) => ShellReply::error(&usage_error(format!(
                         "limit expects a non-negative integer, not `{value}`"
-                    )),
+                    ))),
                 },
             },
             ShellCommand::Export(path) => self.export_result(&path),
@@ -1334,9 +1336,9 @@ impl ShellSession {
             ShellCommand::Help => ShellReply::default().stdout(format!("{HELP_TEXT}\n")),
             ShellCommand::Quit => self.quit_reply(),
             ShellCommand::Usage(message) => ShellReply::error(&usage_error(message)),
-            ShellCommand::Unknown(name) => ShellReply::default().stderr(format!(
+            ShellCommand::Unknown(name) => ShellReply::error(&usage_error(format!(
                 "unknown meta-command `{name}`; type :help for the list"
-            )),
+            ))),
         }
     }
 
@@ -1415,12 +1417,13 @@ impl ShellSession {
         let value: Value = match serde_json::from_str(&text) {
             Ok(value) => value,
             Err(error) => {
-                return ShellReply::default()
-                    .stderr(format!("params expects a JSON object: {error}"));
+                return ShellReply::error(&usage_error(format!(
+                    "params expects a JSON object: {error}"
+                )));
             }
         };
         let Value::Object(map) = value else {
-            return ShellReply::default().stderr("params expects a JSON object");
+            return ShellReply::error(&usage_error("params expects a JSON object"));
         };
         self.params = map
             .into_iter()
@@ -1431,7 +1434,7 @@ impl ShellSession {
 
     async fn begin_transaction(&mut self) -> ShellReply {
         if self.tx.is_some() {
-            return ShellReply::default().stderr("a transaction is already open");
+            return ShellReply::error(&usage_error("a transaction is already open"));
         }
         let cancel = CancelHandle::new();
         let _active = ActiveCancelGuard::install(cancel.clone());
@@ -1453,7 +1456,7 @@ impl ShellSession {
 
     async fn commit_transaction(&mut self) -> ShellReply {
         let Some(tx) = self.tx.as_mut() else {
-            return ShellReply::default().stderr("no open transaction");
+            return ShellReply::error(&usage_error("no open transaction"));
         };
         match tx.commit().await {
             Ok(summary) => {
@@ -1478,7 +1481,7 @@ impl ShellSession {
 
     async fn rollback_transaction(&mut self) -> ShellReply {
         let Some(mut tx) = self.tx.take() else {
-            return ShellReply::default().stderr("no open transaction");
+            return ShellReply::error(&usage_error("no open transaction"));
         };
         match tx.rollback().await {
             Ok(()) => ShellReply::default().stdout("transaction: rolled back\n"),
@@ -1489,15 +1492,18 @@ impl ShellSession {
     fn compile_command(&self, input: &str) -> ShellReply {
         let input = input.trim();
         if input.is_empty() {
-            return ShellReply::default()
-                .stderr("compile expects a Query Spec file path or inline JSON");
+            return ShellReply::error(&usage_error(
+                "compile expects a Query Spec file path or inline JSON",
+            ));
         }
         let text = if Path::new(input).is_file() {
             match fs::read_to_string(input) {
                 Ok(text) => text,
                 Err(error) => {
-                    return ShellReply::default()
-                        .stderr(format!("cannot read Query Spec {input}: {error}"));
+                    return ShellReply::error(&Failure::new(
+                        voyager_ogm::ErrorCode::InvalidPath,
+                        format!("cannot read Query Spec {input}: {error}"),
+                    ));
                 }
             }
         } else {
@@ -1507,6 +1513,18 @@ impl ShellSession {
             Ok(parsed) => parsed,
             Err(error) => return ShellReply::error(&error),
         };
+        if let Err(error) = self
+            .resolved
+            .cfg
+            .effective
+            .dialect
+            .parse::<voyager_ogm::Dialect>()
+        {
+            return ShellReply::error(
+                &Failure::new(voyager_ogm::ErrorCode::InvalidInput, error.to_string())
+                    .with_command("shell"),
+            );
+        }
         let options = SpecCompileOptions {
             graph_name: self.resolved.cfg.effective.graph_name.clone(),
             optimize: self.resolved.cfg.effective.optimize,
@@ -1538,8 +1556,9 @@ impl ShellSession {
             match &self.last_result {
                 Some(result) => result.statement.clone(),
                 None => {
-                    return ShellReply::default()
-                        .stderr("explain expects a query or a previous statement");
+                    return ShellReply::error(&usage_error(
+                        "explain expects a query or a previous statement",
+                    ));
                 }
             }
         } else {
@@ -1550,7 +1569,7 @@ impl ShellSession {
             params: self.params.clone(),
             compiled: None,
         };
-        if let Err(error) = enforce_analyze_governance(&self.resolved, &input, analyze) {
+        if let Err(error) = enforce_analyze_governance(&self.resolved, "shell", &input, analyze) {
             return ShellReply::error(&error);
         }
         let cancel = CancelHandle::new();
@@ -1640,7 +1659,7 @@ impl ShellSession {
         }
         self.schema
             .as_ref()
-            .ok_or_else(|| usage_error("shell: schema is unavailable"))
+            .ok_or_else(|| usage_error("schema is unavailable").with_command("shell"))
     }
 
     async fn refresh_schema(&mut self) -> Result<(), Failure> {
@@ -1651,18 +1670,13 @@ impl ShellSession {
         .await
         .map_err(|error| {
             Failure::new(
-                crate::EXIT_CHECK,
                 error.code(),
                 format!(
-                    "shell: cannot introspect schema: {}",
+                    "cannot introspect schema: {}",
                     voyager_drivers::introspect::describe_error(&error)
                 ),
             )
-            .with_text_message(format!(
-                "shell: cannot introspect schema: {} ({})",
-                voyager_drivers::introspect::describe_error(&error),
-                error.code()
-            ))
+            .with_command("shell")
         })?;
         let data = CompletionData::from_schema(&schema);
         *self
@@ -1676,10 +1690,10 @@ impl ShellSession {
     fn export_result(&self, path: &str) -> ShellReply {
         let path = path.trim();
         if path.is_empty() {
-            return ShellReply::default().stderr("export expects a file path");
+            return ShellReply::error(&usage_error("export expects a file path"));
         }
         let Some(result) = &self.last_result else {
-            return ShellReply::default().stderr("no previous result to export");
+            return ShellReply::error(&usage_error("no previous result to export"));
         };
         self.out.clear_warnings();
         let text = if self.format == QueryFormat::Table {

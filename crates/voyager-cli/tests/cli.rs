@@ -305,7 +305,7 @@ fn usage_errors_exit_two_and_implicit_stdin_parses() {
 }
 
 #[test]
-fn compile_unknown_dialect_emits_coded_unsupported_dialect() {
+fn compile_unknown_dialect_emits_coded_invalid_input() {
     let valid = repo_root().join("spec/vectors/valid/basic-match-return.json");
     let valid_str = valid.to_str().expect("vector path");
 
@@ -316,7 +316,7 @@ fn compile_unknown_dialect_emits_coded_unsupported_dialect() {
         err.contains("Unsupported query dialect: 'not_a_dialect'"),
         "{err}"
     );
-    assert!(err.contains("(UNSUPPORTED_DIALECT)"), "{err}");
+    assert!(err.contains("(INVALID_INPUT)"), "{err}");
 
     let json_out = run(&[
         "compile",
@@ -329,7 +329,7 @@ fn compile_unknown_dialect_emits_coded_unsupported_dialect() {
     assert_eq!(json_out.status.code(), Some(2), "{}", stderr(&json_out));
     let payload: Value =
         serde_json::from_slice(&json_out.stderr).expect("JSON error payload on stderr");
-    assert_eq!(payload["code"], "UNSUPPORTED_DIALECT");
+    assert_eq!(payload["code"], "INVALID_INPUT");
     assert_eq!(payload["context"]["dialect"], "not_a_dialect");
     assert_eq!(payload["context"]["reason"], "unknown_dialect");
     assert_eq!(
@@ -473,9 +473,9 @@ fn doctor_connection_failure_exits_three() {
 }
 
 #[test]
-fn doctor_invalid_uri_exits_three() {
+fn doctor_invalid_uri_exits_two() {
     let output = run(&["doctor", "--uri", "not-a-uri"]);
-    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(output.status.code(), Some(2));
     let err = stderr(&output);
     assert!(err.contains("doctor:"), "{err}");
     assert!(err.contains("(INVALID_URI)"), "{err}");
@@ -484,12 +484,12 @@ fn doctor_invalid_uri_exits_three() {
 #[test]
 fn doctor_unsupported_duckdb_and_missing_credentials_carry_codes() {
     let duck = run(&["doctor", "--uri", "duckdb:///tmp/voyager-doctor.db"]);
-    assert_eq!(duck.status.code(), Some(3));
+    assert_eq!(duck.status.code(), Some(5));
     let duck_err = stderr(&duck);
     assert!(duck_err.contains("(UNSUPPORTED_FEATURE)"), "{duck_err}");
 
     let pg = run(&["doctor", "--uri", "postgresql://127.0.0.1:5432/db"]);
-    assert_eq!(pg.status.code(), Some(3));
+    assert_eq!(pg.status.code(), Some(2));
     let pg_err = stderr(&pg);
     assert!(pg_err.contains("(MISSING_CREDENTIALS)"), "{pg_err}");
 }
@@ -511,11 +511,11 @@ fn help_documents_exit_codes_for_the_root_and_subcommands() {
         let text = stdout(&output);
         assert!(text.contains("Exit codes:"), "{args:?}: {text}");
         assert!(
-            text.contains("3  connection, check or catalog query failure"),
+            text.contains("3  database connection, authentication"),
             "{args:?}: {text}"
         );
         assert!(
-            text.contains("5  engine not supported by introspect"),
+            text.contains("5  unsupported dialect, engine, or feature"),
             "{args:?}: {text}"
         );
     }
@@ -535,7 +535,7 @@ fn introspect_unsupported_engine_exits_five() {
     let message = stderr(&output);
     assert!(
         message.starts_with(
-            "introspect: Dialect 'DuckDB' does not support feature: live schema introspection"
+            "error: introspect: Dialect 'DuckDB' does not support feature: live schema introspection"
         ),
         "{message}"
     );
@@ -567,7 +567,7 @@ fn introspect_connection_failure_exits_three() {
     assert!(
         payload["message"]
             .as_str()
-            .is_some_and(|m| m.starts_with("introspect: ")),
+            .is_some_and(|m| !m.starts_with("introspect: ") && !m.starts_with("error: ")),
         "{payload}"
     );
     assert_eq!(payload["context"]["command"], "introspect");
@@ -614,7 +614,7 @@ fn compile_json_missing_file_emits_invalid_path_user_cause_and_clean_message() {
 
     let text_out = run(&["compile", path_str]);
     assert_eq!(text_out.status.code(), Some(4));
-    assert!(stderr(&text_out).starts_with("error: cannot read "));
+    assert!(stderr(&text_out).starts_with("error: compile: cannot read "));
 }
 
 #[test]
@@ -625,7 +625,7 @@ fn compile_duck_pgq_unsupported_feature_reports_duck_pgq_dialect() {
         &["compile", "-", "--dialect", "duck_pgq", "--format", "json"],
         &spec,
     );
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
     let payload: Value =
         serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
     assert_eq!(payload["code"], "UNSUPPORTED_FEATURE");
@@ -639,13 +639,13 @@ fn compile_duck_pgq_unsupported_feature_reports_duck_pgq_dialect() {
 }
 
 #[test]
-fn introspect_postgres_without_a_username_exits_three() {
+fn introspect_postgres_without_a_username_exits_two() {
     let output = run(&[
         "introspect",
         "--uri",
         "postgresql://127.0.0.1:5432/db?graph=g",
     ]);
-    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("introspect: PostgreSQL requires a username"),
         "{}",
@@ -661,7 +661,7 @@ fn introspect_postgres_without_a_username_exits_three() {
     ]);
     assert_eq!(
         json_output.status.code(),
-        Some(3),
+        Some(2),
         "{}",
         stderr(&json_output)
     );
@@ -683,7 +683,7 @@ fn introspect_bad_uri_scheme_json_emits_invalid_uri_user_cause() {
         "--format",
         "json",
     ]);
-    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     let payload: Value =
         serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
     assert_eq!(payload["code"], "INVALID_URI");
@@ -704,7 +704,7 @@ fn introspect_missing_password_env_json_emits_user_cause() {
         "--format",
         "json",
     ]);
-    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     let payload: Value =
         serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
     assert_eq!(payload["code"], "MISSING_CREDENTIALS");
@@ -729,7 +729,7 @@ fn introspect_password_without_username_json_emits_user_cause() {
         ])
         .output()
         .expect("run voyager binary");
-    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     let payload: Value =
         serde_json::from_slice(&output.stderr).expect("JSON error payload on stderr");
     assert_eq!(payload["code"], "MISSING_CREDENTIALS");
@@ -1074,7 +1074,7 @@ fn validate_rejects_all_invalid_vector_envelopes_at_expected_pointer() {
         assert_eq!(output.status.code(), Some(1), "{name}: {}", stderr(&output));
         let err = stderr(&output);
         assert!(
-            err.starts_with(&format!("{display_pointer}: ")),
+            err.starts_with(&format!("error: validate: {display_pointer}: ")),
             "{name}: expected pointer {display_pointer} in {err:?}"
         );
         assert!(
@@ -1167,7 +1167,8 @@ fn validate_check_expected_reports_mismatch() {
     );
     assert_eq!(output.status.code(), Some(1));
     let err = stderr(&output);
-    assert!(err.contains("(MISMATCH)"), "{err}");
+    assert!(err.contains("does not match expected"), "{err}");
+    assert!(!err.contains("(MISMATCH)"), "{err}");
     assert!(err.contains("(INVALID_SPEC)"), "{err}");
 }
 
@@ -1382,7 +1383,7 @@ fn multi_dialect_compile_and_explain_optimizations() {
         );
     }
 
-    // Invalid dialect inside comma list reports coded UNSUPPORTED_DIALECT.
+    // Invalid dialect inside a comma list reports coded INVALID_INPUT.
     let bad = run_with_stdin(
         &[
             "compile",
@@ -1395,7 +1396,7 @@ fn multi_dialect_compile_and_explain_optimizations() {
     );
     assert_eq!(bad.status.code(), Some(2));
     let bad_json: Value = serde_json::from_str(&stderr(&bad)).expect("bad dialect JSON");
-    assert_eq!(bad_json["code"], "UNSUPPORTED_DIALECT");
+    assert_eq!(bad_json["code"], "INVALID_INPUT");
     assert_eq!(bad_json["context"]["dialect"], "unknown_engine");
 }
 
@@ -1576,7 +1577,7 @@ fn json_compile_failure_carries_warnings_into_the_error_payload() {
         &["compile", "--dialect", "falkordb", "--format", "json"],
         spec.to_string().as_bytes(),
     );
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
     assert!(
         !stderr(&output).contains("warning:"),
         "stderr must contain only the JSON error: {}",
@@ -1698,7 +1699,7 @@ fn errors_subcommand_lists_all_and_looks_up_every_registered_code() {
     }
 
     let missing = run(&["errors", "NO_SUCH_CODE_XYZ", "--format", "json"]);
-    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(missing.status.code(), Some(2));
     let err_json: Value = serde_json::from_str(&stderr(&missing)).expect("unknown code JSON");
     assert_eq!(err_json["code"], "INVALID_INPUT");
 }

@@ -437,7 +437,7 @@ fn migrate_plan_rejects_uri_with_dialect_and_keeps_json_stdout_clean_under_verbo
     ]);
     assert!(!both.status.success());
     let both_err: Value = serde_json::from_str(&stderr(&both)).unwrap();
-    assert_eq!(both_err["code"], "MIGRATION_ERROR");
+    assert_eq!(both_err["code"], "INVALID_INPUT");
 
     // `-vv` logs only to stderr, never polluting `--format json` stdout (Addendum A/B).
     let verbose_plan = run(&[
@@ -506,7 +506,7 @@ fn migrate_validate_checks_db_from_env_or_profile_and_respects_no_db() {
     ]);
     assert!(!bad_unlock.status.success());
     let err: Value = serde_json::from_str(&stderr(&bad_unlock)).unwrap();
-    assert_eq!(err["code"], "MIGRATION_ERROR");
+    assert_eq!(err["code"], "INVALID_INPUT");
 }
 
 #[test]

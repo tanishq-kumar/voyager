@@ -25,8 +25,9 @@ use voyager_ogm::ast::{
 };
 use voyager_ogm::spec::SpecCompileOptions;
 
+use crate::OutputFormat;
+use crate::error::Failure;
 use crate::output::OutputWriter;
-use crate::{EXIT_CANCELLED, EXIT_CHECK, EXIT_INVALID_SPEC, EXIT_USAGE, Failure, OutputFormat};
 
 /// Query output format for `exec` and `explain`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -280,6 +281,13 @@ pub(crate) async fn run_exec(
     let resolved = resolve_connection("exec", &args.connection, env_file, out)?;
     let input = resolve_input("exec", &args.input, &resolved.cfg, out)?;
     enforce_exec_governance(&resolved, &input)?;
+    if resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::DuckDb {
+        return Err(Failure::new(
+            voyager_ogm::ErrorCode::UnsupportedFeature,
+            "DuckDB is embedded and is not reachable over a network URI",
+        )
+        .with_command("exec"));
+    }
 
     let timeout = args
         .output
@@ -350,7 +358,7 @@ pub(crate) async fn run_explain(
     });
     let resolved = resolve_connection("explain", &args.connection, env_file, out)?;
     let input = resolve_input("explain", &args.input, &resolved.cfg, out)?;
-    enforce_analyze_governance(&resolved, &input, args.analyze)?;
+    enforce_analyze_governance(&resolved, "explain", &input, args.analyze)?;
 
     let timeout = args.timeout.as_deref().map(parse_duration).transpose()?;
     let mut sink = RowSink::new(args.output.as_deref()).map_err(io_failure)?;
@@ -421,11 +429,10 @@ pub(crate) async fn run_explain(
 }
 
 pub(crate) fn io_failure(error: io::Error) -> Failure {
-    Failure::io(
+    Failure::new(
         voyager_ogm::ErrorCode::IoError,
-        format!("exec: cannot write output: {error}"),
+        format!("cannot write output: {error}"),
     )
-    .with_text_message(format!("error: cannot write output: {error}"))
 }
 
 pub(crate) fn resolve_connection(
@@ -465,11 +472,9 @@ fn resolve_input(
 
     if let Some(query) = &input.query {
         if query.trim().is_empty() {
-            return Err(usage_error(format!(
-                "{command}: the query is empty; pass query text or --file"
-            )));
+            return Err(usage_error("the query is empty; pass query text or --file"));
         }
-        let params = read_raw_params(command, input, &mut stdin_consumed)?;
+        let params = read_raw_params(input, &mut stdin_consumed)?;
         return Ok(ResolvedInput {
             statement: query.clone(),
             params,
@@ -482,11 +487,11 @@ fn resolve_input(
         }
         let text = crate::read_input(file)?;
         if text.trim().is_empty() {
-            return Err(usage_error(format!(
-                "{command}: the query file is empty; pass query text or --file"
-            )));
+            return Err(usage_error(
+                "the query file is empty; pass query text or --file",
+            ));
         }
-        let params = read_raw_params(command, input, &mut stdin_consumed)?;
+        let params = read_raw_params(input, &mut stdin_consumed)?;
         return Ok(ResolvedInput {
             statement: text,
             params,
@@ -494,9 +499,9 @@ fn resolve_input(
         });
     }
     if input.params.is_some() || input.params_file.is_some() {
-        return Err(usage_error(format!(
-            "{command}: --params and --params-file apply only to a raw query or --file"
-        )));
+        return Err(usage_error(
+            "--params and --params-file apply only to a raw query or --file",
+        ));
     }
     if let Some(spec) = &input.spec {
         if spec == "-" {
@@ -505,9 +510,12 @@ fn resolve_input(
         let _ = stdin_consumed;
         let text = crate::read_input(spec)?;
         if text.trim().is_empty() {
-            return Err(usage_error(format!(
-                "{command}: the Query Spec input is empty; pass a document or a file path"
-            )));
+            return Err(usage_error(
+                "the Query Spec input is empty; pass a document or a file path",
+            ));
+        }
+        if let Err(error) = cfg.effective.dialect.parse::<voyager_ogm::Dialect>() {
+            return Err(usage_error(error.to_string()).with_command(command));
         }
         let parsed = crate::parse_spec_input(&text)?;
         let options = SpecCompileOptions {
@@ -535,9 +543,9 @@ fn resolve_input(
     if let Some(path) = &input.compiled {
         let text = crate::read_input(path)?;
         if text.trim().is_empty() {
-            return Err(usage_error(format!(
-                "{command}: the compiled input is empty; pass the JSON from `voyager compile -f json` or a file path"
-            )));
+            return Err(usage_error(
+                "the compiled input is empty; pass the JSON from `voyager compile -f json` or a file path",
+            ));
         }
         let compiled = parse_compiled_input(&text)?;
         let params = compiled
@@ -549,13 +557,12 @@ fn resolve_input(
             compiled: Some(compiled),
         });
     }
-    Err(usage_error(format!(
-        "{command}: no input; pass a query, --file, --spec, or --compiled"
-    )))
+    Err(usage_error(
+        "no input; pass a query, --file, --spec, or --compiled",
+    ))
 }
 
 fn read_raw_params(
-    command: &str,
     input: &QueryInputArgs,
     stdin_consumed: &mut bool,
 ) -> Result<HashMap<String, ParamValue>, Failure> {
@@ -564,9 +571,9 @@ fn read_raw_params(
     } else if let Some(path) = &input.params_file {
         if path == "-" {
             if *stdin_consumed {
-                return Err(usage_error(format!(
-                    "{command}: the query and --params-file cannot both read stdin"
-                )));
+                return Err(usage_error(
+                    "the query and --params-file cannot both read stdin",
+                ));
             }
             *stdin_consumed = true;
         }
@@ -574,15 +581,10 @@ fn read_raw_params(
     } else {
         return Ok(HashMap::new());
     };
-    let value: Value = serde_json::from_str(&raw).map_err(|error| {
-        usage_error(format!(
-            "{command}: --params must be a JSON object: {error}"
-        ))
-    })?;
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|error| usage_error(format!("--params must be a JSON object: {error}")))?;
     let Value::Object(map) = value else {
-        return Err(usage_error(format!(
-            "{command}: --params must be a JSON object"
-        )));
+        return Err(usage_error("--params must be a JSON object"));
     };
     Ok(map
         .into_iter()
@@ -663,7 +665,7 @@ fn enforce_exec_governance(
     input: &ResolvedInput,
 ) -> Result<(), Failure> {
     if let Some(compiled) = input.compiled.as_ref() {
-        return enforce_compiled_governance(connection, Some(compiled));
+        return enforce_compiled_governance(connection, "exec", Some(compiled));
     }
     enforce_raw_governance(connection, "exec", &input.statement)
 }
@@ -690,15 +692,12 @@ pub(crate) fn enforce_raw_governance(
     let mutations = classify_statement_mutations(statement);
     if connection.read_only && mutations.contains_mutation {
         let clause = mutations.mutation_clause.unwrap_or("mutation");
-        let message =
-            format!("{command}: cannot execute mutating query ({clause}) on a read-only profile");
-        return Err(Failure::new(
-            EXIT_CHECK,
-            voyager_ogm::ErrorCode::ReadOnlyViolation,
-            message.clone(),
-        )
-        .with_text_message(format!("{message} (READ_ONLY_VIOLATION)"))
-        .with_context("clause", Value::String(clause.to_string())));
+        let message = format!("cannot execute mutating query ({clause}) on a read-only profile");
+        return Err(
+            Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
+                .with_command(command)
+                .with_context("clause", Value::String(clause.to_string())),
+        );
     }
     if !connection.cfg.effective.protected || connection.cfg.effective.allow_destructive {
         return Ok(());
@@ -712,19 +711,17 @@ pub(crate) fn enforce_raw_governance(
         .destructive_clause
         .or(classification.mutation_clause)
         .unwrap_or("raw statement");
-    let message =
-        format!("{command}: destructive clause ({clause}) is blocked on a protected profile");
-    Err(Failure::new(
-        EXIT_CHECK,
-        voyager_ogm::ErrorCode::DestructiveOperationBlocked,
-        message.clone(),
+    let message = format!("destructive clause ({clause}) is blocked on a protected profile");
+    Err(
+        Failure::new(voyager_ogm::ErrorCode::DestructiveOperationBlocked, message)
+            .with_command(command)
+            .with_context("clause", Value::String(clause.to_string())),
     )
-    .with_text_message(format!("{message} (DESTRUCTIVE_OPERATION_BLOCKED)"))
-    .with_context("clause", Value::String(clause.to_string())))
 }
 
 pub(crate) fn enforce_compiled_governance(
     connection: &ResolvedConnection,
+    command: &str,
     compiled: Option<&CompiledQuery>,
 ) -> Result<(), Failure> {
     let Some(compiled) = compiled else {
@@ -732,15 +729,12 @@ pub(crate) fn enforce_compiled_governance(
     };
     if connection.read_only && compiled.contains_mutation == Some(true) {
         let clause = compiled.mutation_clause.as_deref().unwrap_or("mutation");
-        let message =
-            format!("exec: cannot execute mutating query ({clause}) on a read-only profile");
-        return Err(Failure::new(
-            EXIT_CHECK,
-            voyager_ogm::ErrorCode::ReadOnlyViolation,
-            message.clone(),
-        )
-        .with_text_message(format!("{message} (READ_ONLY_VIOLATION)"))
-        .with_context("clause", Value::String(clause.to_string())));
+        let message = format!("cannot execute mutating query ({clause}) on a read-only profile");
+        return Err(
+            Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
+                .with_command(command)
+                .with_context("clause", Value::String(clause.to_string())),
+        );
     }
     if connection.cfg.effective.protected
         && !connection.cfg.effective.allow_destructive
@@ -750,21 +744,19 @@ pub(crate) fn enforce_compiled_governance(
             .destructive_clause
             .as_deref()
             .unwrap_or("destructive clause");
-        let message =
-            format!("exec: destructive clause ({clause}) is blocked on a protected profile");
-        return Err(Failure::new(
-            EXIT_CHECK,
-            voyager_ogm::ErrorCode::DestructiveOperationBlocked,
-            message.clone(),
-        )
-        .with_text_message(format!("{message} (DESTRUCTIVE_OPERATION_BLOCKED)"))
-        .with_context("clause", Value::String(clause.to_string())));
+        let message = format!("destructive clause ({clause}) is blocked on a protected profile");
+        return Err(
+            Failure::new(voyager_ogm::ErrorCode::DestructiveOperationBlocked, message)
+                .with_command(command)
+                .with_context("clause", Value::String(clause.to_string())),
+        );
     }
     Ok(())
 }
 
 pub(crate) fn enforce_analyze_governance(
     connection: &ResolvedConnection,
+    command: &str,
     input: &ResolvedInput,
     analyze: bool,
 ) -> Result<(), Failure> {
@@ -781,46 +773,40 @@ pub(crate) fn enforce_analyze_governance(
         // has no read-only server-side mode.
         let classification = classify_statement_mutations(&input.statement);
         if protected && !allow_destructive {
-            let message = "explain: --analyze executes a raw statement that cannot be proven non-mutating; destructive clauses are blocked on a protected profile (use --compiled for verified input or --allow-destructive)".to_string();
-            return Err(Failure::new(
-                EXIT_CHECK,
-                voyager_ogm::ErrorCode::DestructiveOperationBlocked,
-                message.clone(),
-            )
-            .with_text_message(format!("{message} (DESTRUCTIVE_OPERATION_BLOCKED)"))
-            .with_context(
-                "clause",
-                Value::String(
-                    classification
-                        .destructive_clause
-                        .or(classification.mutation_clause)
-                        .unwrap_or("raw statement")
-                        .to_string(),
-                ),
-            ));
+            let message = "--analyze executes a raw statement that cannot be proven non-mutating; destructive clauses are blocked on a protected profile (use --compiled for verified input or --allow-destructive)";
+            return Err(
+                Failure::new(voyager_ogm::ErrorCode::DestructiveOperationBlocked, message)
+                    .with_command(command)
+                    .with_context(
+                        "clause",
+                        Value::String(
+                            classification
+                                .destructive_clause
+                                .or(classification.mutation_clause)
+                                .unwrap_or("raw statement")
+                                .to_string(),
+                        ),
+                    ),
+            );
         }
         if connection.read_only && connection.parsed.protocol == DatabaseProtocol::Redis {
-            let message = "explain: --analyze uses FalkorDB GRAPH.PROFILE, which executes the statement and has no read-only server-side mode; pass --compiled with non-mutating metadata instead".to_string();
-            return Err(Failure::new(
-                EXIT_CHECK,
-                voyager_ogm::ErrorCode::ReadOnlyViolation,
-                message.clone(),
-            )
-            .with_text_message(format!("{message} (READ_ONLY_VIOLATION)"))
-            .with_context("clause", Value::String("GRAPH.PROFILE".to_string())));
+            let message = "--analyze uses FalkorDB GRAPH.PROFILE, which executes the statement and has no read-only server-side mode; pass --compiled with non-mutating metadata instead";
+            return Err(
+                Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
+                    .with_command(command)
+                    .with_context("clause", Value::String("GRAPH.PROFILE".to_string())),
+            );
         }
         if connection.read_only && classification.contains_mutation {
             let clause = classification.mutation_clause.unwrap_or("mutation");
             let message = format!(
-                "explain: --analyze executes the statement; mutating query ({clause}) is refused on a read-only profile"
+                "--analyze executes the statement; mutating query ({clause}) is refused on a read-only profile"
             );
-            return Err(Failure::new(
-                EXIT_CHECK,
-                voyager_ogm::ErrorCode::ReadOnlyViolation,
-                message.clone(),
-            )
-            .with_text_message(format!("{message} (READ_ONLY_VIOLATION)"))
-            .with_context("clause", Value::String(clause.to_string())));
+            return Err(
+                Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
+                    .with_command(command)
+                    .with_context("clause", Value::String(clause.to_string())),
+            );
         }
         return Ok(());
     }
@@ -833,15 +819,13 @@ pub(crate) fn enforce_analyze_governance(
     if connection.read_only && has_mutation {
         let clause = compiled.mutation_clause.as_deref().unwrap_or("mutation");
         let message = format!(
-            "explain: --analyze executes the statement; mutating query ({clause}) is refused on a read-only profile"
+            "--analyze executes the statement; mutating query ({clause}) is refused on a read-only profile"
         );
-        return Err(Failure::new(
-            EXIT_CHECK,
-            voyager_ogm::ErrorCode::ReadOnlyViolation,
-            message.clone(),
-        )
-        .with_text_message(format!("{message} (READ_ONLY_VIOLATION)"))
-        .with_context("clause", Value::String(clause.to_string())));
+        return Err(
+            Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
+                .with_command(command)
+                .with_context("clause", Value::String(clause.to_string())),
+        );
     }
     if protected && !allow_destructive && has_destructive {
         let clause = compiled
@@ -849,15 +833,13 @@ pub(crate) fn enforce_analyze_governance(
             .as_deref()
             .unwrap_or("destructive clause");
         let message = format!(
-            "explain: --analyze executes the statement; destructive clause ({clause}) is blocked on a protected profile"
+            "--analyze executes the statement; destructive clause ({clause}) is blocked on a protected profile"
         );
-        return Err(Failure::new(
-            EXIT_CHECK,
-            voyager_ogm::ErrorCode::DestructiveOperationBlocked,
-            message.clone(),
-        )
-        .with_text_message(format!("{message} (DESTRUCTIVE_OPERATION_BLOCKED)"))
-        .with_context("clause", Value::String(clause.to_string())));
+        return Err(
+            Failure::new(voyager_ogm::ErrorCode::DestructiveOperationBlocked, message)
+                .with_command(command)
+                .with_context("clause", Value::String(clause.to_string())),
+        );
     }
     Ok(())
 }
@@ -1172,11 +1154,10 @@ fn disambiguate_columns(columns: &[String]) -> (Vec<String>, bool) {
 }
 
 fn sink_error(error: io::Error) -> Failure {
-    Failure::io(
+    Failure::new(
         voyager_ogm::ErrorCode::IoError,
-        format!("exec: cannot write output: {error}"),
+        format!("cannot write output: {error}"),
     )
-    .with_text_message(format!("error: cannot write output: {error}"))
 }
 
 fn row_object(columns: &[String], row: &[voyager_drivers::ResultValue]) -> Value {
@@ -1322,7 +1303,9 @@ pub(crate) async fn explain_plan(
             if let Some(plan) = summary_plan {
                 return Ok(serde_json::from_str(&plan).unwrap_or(Value::Null));
             }
-            Ok(Value::Array(rows.into_iter().flat_map(plan_cells).collect()))
+            Ok(Value::Array(
+                rows.into_iter().flat_map(plan_cells).collect(),
+            ))
         }
         voyager_drivers::DatabaseProtocol::Postgres => {
             // Keep the client splitter as an early, friendlier error before sending the
@@ -1330,24 +1313,19 @@ pub(crate) async fn explain_plan(
             // where the server itself also rejects more than one command.
             let scanned = voyager_ogm::migrations::scan_sql_statements(&input.statement);
             if scanned.len() > 1 {
-                let message = "explain: PostgreSQL input must contain exactly one statement; refusing to run a second statement".to_string();
-                return Err(Failure::new(
-                    EXIT_CHECK,
-                    voyager_ogm::ErrorCode::ReadOnlyViolation,
-                    message.clone(),
-                )
-                .with_text_message(format!("{message} (READ_ONLY_VIOLATION)"))
-                .with_context("statement_count", Value::from(scanned.len())));
+                let message = "PostgreSQL input must contain exactly one statement; refusing to run a second statement";
+                return Err(
+                    Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
+                        .with_command("explain")
+                        .with_context("statement_count", Value::from(scanned.len())),
+                );
             }
             if scanned.iter().any(|stmt| is_explain_tx_control(stmt)) {
-                let message = "explain: transaction-control statements are refused in explain input"
-                    .to_string();
-                return Err(Failure::new(
-                    EXIT_CHECK,
-                    voyager_ogm::ErrorCode::ReadOnlyViolation,
-                    message.clone(),
-                )
-                .with_text_message(format!("{message} (READ_ONLY_VIOLATION)")));
+                let message = "transaction-control statements are refused in explain input";
+                return Err(
+                    Failure::new(voyager_ogm::ErrorCode::ReadOnlyViolation, message)
+                        .with_command("explain"),
+                );
             }
             let format = if analyze {
                 "EXPLAIN (ANALYZE, FORMAT JSON)"
@@ -1373,7 +1351,11 @@ pub(crate) async fn explain_plan(
                     _ => None,
                 })
                 .unwrap_or_else(|| {
-                    Value::Array(rows.iter().flat_map(|row| plan_cells(row.clone())).collect())
+                    Value::Array(
+                        rows.iter()
+                            .flat_map(|row| plan_cells(row.clone()))
+                            .collect(),
+                    )
                 });
             if let Value::Array(items) = &mut plan
                 && items.len() == 1
@@ -1384,13 +1366,10 @@ pub(crate) async fn explain_plan(
             Ok(plan)
         }
         voyager_drivers::DatabaseProtocol::DuckDb => Err(Failure::new(
-            EXIT_USAGE,
             voyager_ogm::ErrorCode::UnsupportedFeature,
-            "explain: DuckDB is embedded and is not reachable over a network URI",
+            "DuckDB is embedded and is not reachable over a network URI",
         )
-        .with_text_message(
-            "explain: DuckDB is embedded and is not reachable over a network URI (UNSUPPORTED_FEATURE)",
-        )),
+        .with_command("explain")),
     }
 }
 
@@ -1532,13 +1511,10 @@ async fn explain_falkordb(
     _options: &ExecuteOptions,
 ) -> Result<Value, Failure> {
     Err(Failure::new(
-        EXIT_USAGE,
         voyager_ogm::ErrorCode::UnsupportedFeature,
-        "explain: this build has no FalkorDB support (enable the redis Cargo feature)",
+        "this build has no FalkorDB support (enable the redis Cargo feature)",
     )
-    .with_text_message(
-        "explain: this build has no FalkorDB support (enable the redis Cargo feature) (UNSUPPORTED_FEATURE)",
-    ))
+    .with_command("explain"))
 }
 
 #[cfg(feature = "redis")]
@@ -1600,31 +1576,15 @@ fn net_failure_inner(
     known_statement: Option<&str>,
 ) -> Failure {
     let code = error.code();
-    let exit = if code == voyager_ogm::ErrorCode::Cancelled {
-        EXIT_CANCELLED
-    } else if matches!(
-        code,
-        voyager_ogm::ErrorCode::InvalidUri
-            | voyager_ogm::ErrorCode::MissingCredentials
-            | voyager_ogm::ErrorCode::UnsupportedOption
-    ) {
-        EXIT_USAGE
-    } else {
-        EXIT_CHECK
-    };
     let message = redact_error_text(code, &error.to_string());
-    let mut text = format!("{command}: {message} ({code})");
-    let mut failure = Failure::new(exit, code, format!("{command}: {message}"));
+    let mut failure = Failure::new(code, message).with_command(command);
     if let Some(details) = error.database_details() {
         if let Some(statement) = &details.statement {
             let statement = voyager_drivers::redact::redact_uri_credentials(statement);
-            text.push('\n');
-            text.push_str(&render_statement_position(&statement, details));
             failure = failure.with_statement(statement);
         }
         if let Some(hint) = &details.hint {
             let hint = redact_error_text(code, hint);
-            text.push_str(&format!("\nhint: {hint}"));
             failure = failure.with_hint(hint);
         }
         if let Some(position) = &details.position {
@@ -1648,12 +1608,12 @@ fn net_failure_inner(
         )
     }) {
         let statement = voyager_drivers::redact::redact_uri_credentials(statement);
-        text.push_str(&format!("\nstatement: {statement}"));
         failure = failure.with_statement(statement);
     }
-    failure.with_text_message(text)
+    failure
 }
 
+#[cfg(test)]
 fn render_statement_position(
     statement: &str,
     details: &voyager_drivers::DatabaseErrorDetails,
@@ -1674,23 +1634,11 @@ fn render_statement_position(
 }
 
 pub(crate) fn usage_error(message: impl Into<String>) -> Failure {
-    let message = message.into();
-    Failure::new(
-        EXIT_USAGE,
-        voyager_ogm::ErrorCode::InvalidInput,
-        message.clone(),
-    )
-    .with_text_message(format!("{message} (INVALID_INPUT)"))
+    Failure::new(voyager_ogm::ErrorCode::InvalidInput, message)
 }
 
 fn input_document_error(message: impl Into<String>) -> Failure {
-    let message = message.into();
-    Failure::new(
-        EXIT_INVALID_SPEC,
-        voyager_ogm::ErrorCode::InvalidSpec,
-        message.clone(),
-    )
-    .with_text_message(format!("{message} (INVALID_SPEC)"))
+    Failure::new(voyager_ogm::ErrorCode::InvalidSpec, message)
 }
 
 pub(crate) enum RowSink {
@@ -1735,6 +1683,7 @@ impl RowSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{EXIT_DATA_OR_CHECK, EXIT_USAGE};
     use std::fs;
 
     #[test]
@@ -1750,7 +1699,7 @@ mod tests {
     #[test]
     fn out_of_range_timeout_is_a_coded_usage_error() {
         let error = parse_duration(&"9".repeat(400)).expect_err("overflow must fail");
-        assert_eq!(error.code, EXIT_USAGE, "{error:?}");
+        assert_eq!(error.exit_code(), EXIT_USAGE, "{error:?}");
         assert_eq!(error.error_code, voyager_ogm::ErrorCode::InvalidInput);
     }
 
@@ -1883,9 +1832,9 @@ mod tests {
             failure.message
         );
         assert!(
-            !failure.text().contains("supersecret"),
+            !failure.format_text().contains("supersecret"),
             "{}",
-            failure.text()
+            failure.format_text()
         );
         let hint = failure.hint.as_deref().expect("hint");
         assert!(!hint.contains("supersecret"), "{hint}");
@@ -1929,7 +1878,7 @@ mod tests {
     fn protected_profile_blocks_destructive_compiled_statement() {
         let connection =
             connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nprotected = true\n");
-        let error = enforce_compiled_governance(&connection, Some(&compiled_destructive()))
+        let error = enforce_compiled_governance(&connection, "exec", Some(&compiled_destructive()))
             .expect_err("protected profile must block");
         assert_eq!(
             error.error_code,
@@ -2162,13 +2111,13 @@ mod tests {
         let connection =
             connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nread_only = true\n");
         let mut connection = connection;
-        let error = enforce_compiled_governance(&connection, Some(&compiled_destructive()))
+        let error = enforce_compiled_governance(&connection, "exec", Some(&compiled_destructive()))
             .expect_err("read-only profile must block");
         assert_eq!(error.error_code, voyager_ogm::ErrorCode::ReadOnlyViolation);
         connection.read_only = false;
         connection.cfg.effective.read_only = false;
         let read_only = CompiledQuery::new("MATCH (n) RETURN n".to_string(), HashMap::new());
-        enforce_compiled_governance(&connection, Some(&read_only))
+        enforce_compiled_governance(&connection, "exec", Some(&read_only))
             .expect("read-only query is allowed");
     }
 
@@ -2194,7 +2143,7 @@ mod tests {
             connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nprotected = true\n");
         let input =
             raw_input("SELECT * FROM cypher('g', $$ CREATE (n:ZzExec494Hidden) $$) AS (v agtype)");
-        let error = enforce_analyze_governance(&connection, &input, true)
+        let error = enforce_analyze_governance(&connection, "explain", &input, true)
             .expect_err("raw --analyze must fail closed on a protected profile");
         assert_eq!(
             error.error_code,
@@ -2203,7 +2152,7 @@ mod tests {
 
         let mut allowed = connection;
         allowed.cfg.effective.allow_destructive = true;
-        enforce_analyze_governance(&allowed, &input, true)
+        enforce_analyze_governance(&allowed, "explain", &input, true)
             .expect("--allow-destructive lifts the protected block");
     }
 
@@ -2213,8 +2162,13 @@ mod tests {
             "[profiles.p]\nuri = \"falkordb://localhost\"\nread_only = true\n",
         );
         connection.parsed = ParsedUri::parse("falkordb://localhost").expect("URI");
-        let error = enforce_analyze_governance(&connection, &raw_input("MATCH (n) RETURN n"), true)
-            .expect_err("FalkorDB PROFILE has no read-only mode");
+        let error = enforce_analyze_governance(
+            &connection,
+            "explain",
+            &raw_input("MATCH (n) RETURN n"),
+            true,
+        )
+        .expect_err("FalkorDB PROFILE has no read-only mode");
         assert_eq!(error.error_code, voyager_ogm::ErrorCode::ReadOnlyViolation);
     }
 
@@ -2223,10 +2177,16 @@ mod tests {
         let mut connection =
             connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nread_only = true\n");
         connection.parsed = ParsedUri::parse("bolt://localhost").expect("URI");
-        enforce_analyze_governance(&connection, &raw_input("MATCH (n) RETURN n"), true)
-            .expect("Bolt mode r backstops a read-only ANALYZE");
-        let error = enforce_analyze_governance(&connection, &raw_input("CREATE (n)"), true)
-            .expect_err("a recognized mutation stays refused");
+        enforce_analyze_governance(
+            &connection,
+            "explain",
+            &raw_input("MATCH (n) RETURN n"),
+            true,
+        )
+        .expect("Bolt mode r backstops a read-only ANALYZE");
+        let error =
+            enforce_analyze_governance(&connection, "explain", &raw_input("CREATE (n)"), true)
+                .expect_err("a recognized mutation stays refused");
         assert_eq!(error.error_code, voyager_ogm::ErrorCode::ReadOnlyViolation);
     }
 
@@ -2238,14 +2198,14 @@ mod tests {
             "MATCH (n) RETURN n".to_string(),
             HashMap::new(),
         ));
-        let error = enforce_analyze_governance(&connection, &unknown, true)
+        let error = enforce_analyze_governance(&connection, "explain", &unknown, true)
             .expect_err("unknown mutation metadata must fail closed");
         assert_eq!(error.error_code, voyager_ogm::ErrorCode::ReadOnlyViolation);
 
         let mut read_only = CompiledQuery::new("MATCH (n) RETURN n".to_string(), HashMap::new());
         read_only.contains_mutation = Some(false);
         read_only.contains_destructive_mutation = Some(false);
-        enforce_analyze_governance(&connection, &compiled_input(read_only), true)
+        enforce_analyze_governance(&connection, "explain", &compiled_input(read_only), true)
             .expect("verified non-mutating compiled input is allowed");
     }
 
@@ -2269,13 +2229,13 @@ mod tests {
 
         let error =
             resolve_input("exec", &input(Some(&empty), None), &cfg, &out).expect_err("empty spec");
-        assert_eq!(error.code, EXIT_USAGE);
+        assert_eq!(error.exit_code(), EXIT_USAGE);
         let error = resolve_input("exec", &input(None, Some(&empty)), &cfg, &out)
             .expect_err("empty compiled");
-        assert_eq!(error.code, EXIT_USAGE);
+        assert_eq!(error.exit_code(), EXIT_USAGE);
         let error = resolve_input("exec", &input(None, Some(&malformed)), &cfg, &out)
             .expect_err("malformed compiled");
-        assert_eq!(error.code, EXIT_INVALID_SPEC);
+        assert_eq!(error.exit_code(), EXIT_DATA_OR_CHECK);
         let _ = fs::remove_dir_all(&dir);
     }
 

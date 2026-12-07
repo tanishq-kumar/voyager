@@ -981,6 +981,63 @@ fn with_literals<'a>(_: &'a str) -> ConformanceDiagnostic {
         )
         assert errors == []
 
+    def test_fails_when_lint_code_missing_or_severity_drifts(self, tmp_path: Path) -> None:
+        checker = _load_checker()
+        reg = tmp_path / "registry.toml"
+        reg.write_text(
+            """
+[meta]
+version = 1
+retired = []
+
+[[diagnostic]]
+code = "DRIFTED_LINT"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "report"
+rust = false
+summary = "Summary."
+why = "Why."
+fix = "Fix."
+engines = ["all"]
+example = "# pass"
+""",
+            encoding="utf-8",
+        )
+        lint_rs = tmp_path / "loader.rs"
+        lint_rs.write_text(
+            """
+fn lint() {
+    issues.push(LintIssue {
+        severity: LintSeverity::Warning,
+        revision_id: None,
+        code: "DRIFTED_LINT".to_string(),
+        message: "msg".to_string(),
+    });
+    issues.push(LintIssue {
+        severity: LintSeverity::Warning,
+        revision_id: None,
+        code: "UNREGISTERED_LINT".to_string(),
+        message: "msg".to_string(),
+    });
+}
+""",
+            encoding="utf-8",
+        )
+        errors = checker.validate_registry(
+            reg,
+            rust_path=None,
+            python_path=None,
+            schema_path=None,
+            python_pkg_dir=None,
+            emitters_path=None,
+            pyo3_path=None,
+            lint_path=lint_rs,
+        )
+        assert any("UNREGISTERED_LINT" in err for err in errors)
+        assert any("DRIFTED_LINT" in err and "severity" in err for err in errors)
+
     def test_registry_examples_parse_and_avoid_known_wrong_apis(self) -> None:
         import ast
         import builtins

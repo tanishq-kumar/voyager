@@ -380,8 +380,11 @@ fn multiple_top_level_statements_use_the_execution_error() {
     assert_eq!(statement_count("SELECT 1; SELECT 2"), 2);
     let error = multiple_statement_error("SELECT 1; SELECT 2", 2);
     assert_eq!(error.error_code, voyager_ogm::ErrorCode::ExecutionError);
-    assert!(error.text().contains("EXECUTION_ERROR"), "{error:?}");
-    assert!(error.text().contains("multiple statements"), "{error:?}");
+    assert!(error.format_text().contains("EXECUTION_ERROR"), "{error:?}");
+    assert!(
+        error.format_text().contains("multiple statements"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -408,7 +411,47 @@ fn shell_governance_refuses_a_destructive_statement_on_a_protected_profile() {
         voyager_ogm::ErrorCode::DestructiveOperationBlocked
     );
     assert!(
-        error.text().contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+        error.format_text().starts_with("error: shell: "),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .format_text()
+            .contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn shell_analyze_governance_uses_the_shell_command_label() {
+    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+        start_dir: Some(std::env::temp_dir()),
+        ignore_process_env: true,
+        uri: Some("bolt://localhost".to_string()),
+        ..voyager_ogm::config::ConfigLoadOptions::default()
+    })
+    .expect("config");
+    let mut cfg = cfg;
+    cfg.effective.protected = true;
+    cfg.effective.allow_destructive = false;
+    let resolved = ResolvedConnection {
+        cfg,
+        parsed: ParsedUri::parse("bolt://localhost").expect("uri"),
+        read_only: false,
+    };
+    let input = ResolvedInput {
+        statement: "CREATE (n)".to_string(),
+        params: std::collections::HashMap::new(),
+        compiled: None,
+    };
+    let error = enforce_analyze_governance(&resolved, "shell", &input, true)
+        .expect_err("protected shell must refuse raw --analyze");
+    assert_eq!(
+        error.error_code,
+        voyager_ogm::ErrorCode::DestructiveOperationBlocked
+    );
+    assert!(
+        error.format_text().starts_with("error: shell: "),
         "{error:?}"
     );
 }
@@ -703,6 +746,65 @@ async fn live_shell_neo4j_query_explain_and_begin_rollback() {
     let cleanup = submit(&mut verify, &format!("MATCH (n:{label}) DETACH DELETE n;")).await;
     assert_ok(&cleanup, "cleanup after quit");
     verify.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_shell_meta_command_errors_use_the_shared_renderer() {
+    if !reachable(7687) {
+        eprintln!("[SKIP] Neo4j is not reachable on {}:7687", live_host());
+        return;
+    }
+    let uri = format!("bolt://neo4j:voyagerpass123@{}:7687", live_host());
+    let _guard = lock_live_shell().await;
+    let mut session = live_session(&uri).await;
+
+    let cases = [
+        ("format xml", "format must be table, json, jsonl or csv"),
+        (
+            "limit nope",
+            "limit expects a non-negative integer, not `nope`",
+        ),
+        (
+            "bogus",
+            "unknown meta-command `:bogus`; type :help for the list",
+        ),
+        ("timing maybe", "timing expects on or off, not `maybe`"),
+        ("commit", "no open transaction"),
+        ("rollback", "no open transaction"),
+        ("export", "export expects a file path"),
+        ("explain", "explain expects a query or a previous statement"),
+    ];
+    for (line, message) in cases {
+        let reply = submit(&mut session, &format!(":{line}")).await;
+        assert!(reply.stdout.is_empty(), "{line}: {reply:?}");
+        assert_eq!(
+            reply.stderr,
+            format!("error: shell: {message} (INVALID_INPUT)"),
+            "{line}: {reply:?}"
+        );
+    }
+
+    let params = submit(&mut session, ":params nope").await;
+    assert!(params.stdout.is_empty(), "{params:?}");
+    assert!(
+        params
+            .stderr
+            .starts_with("error: shell: params expects a JSON object: "),
+        "{params:?}"
+    );
+    assert!(params.stderr.ends_with(" (INVALID_INPUT)"), "{params:?}");
+
+    let begin = submit(&mut session, ":begin").await;
+    assert_ok(&begin, ":begin");
+    let again = submit(&mut session, ":begin").await;
+    assert_eq!(
+        again.stderr, "error: shell: a transaction is already open (INVALID_INPUT)",
+        "{again:?}"
+    );
+    let rollback = submit(&mut session, ":rollback").await;
+    assert_ok(&rollback, ":rollback");
+
+    session.shutdown().await;
 }
 
 #[tokio::test]
