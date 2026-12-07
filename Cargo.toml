@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/voyager-lex",
     "crates/voyager-ogm",
     "crates/voyager-cli",
     "crates/voyager-pyo3",

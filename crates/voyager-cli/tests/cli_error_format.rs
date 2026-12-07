@@ -452,7 +452,8 @@ fn bare_voyager_prints_clap_help_and_other_clap_errors_keep_the_code_on_the_firs
     assert!(!bare_err.starts_with("error:"), "{bare_err}");
     assert!(!bare_err.contains("(INVALID_INPUT)"), "{bare_err}");
     assert!(
-        bare_err.contains("Usage: voyager [OPTIONS] <COMMAND>"),
+        // `voyager.exe` on Windows.
+        bare_err.contains("Usage: voyager") && bare_err.contains("[OPTIONS] <COMMAND>"),
         "{bare_err}"
     );
 
@@ -467,7 +468,10 @@ fn bare_voyager_prints_clap_help_and_other_clap_errors_keep_the_code_on_the_firs
     );
     assert!(first.ends_with("(INVALID_INPUT)"), "{bad_err}");
     let rest = lines.collect::<Vec<_>>().join("\n");
-    assert!(rest.contains("Usage: voyager compile"), "{bad_err}");
+    assert!(
+        rest.contains("Usage: voyager") && rest.contains(" compile"),
+        "{bad_err}"
+    );
     assert!(!rest.ends_with("(INVALID_INPUT)"), "{bad_err}");
 
     let json = run_in(&dir, &["compile", "--bogus", "-f", "json"], &[]);

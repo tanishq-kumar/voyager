@@ -185,6 +185,12 @@ jobs:
             .
             crates/*
 
+      - name: Check voyager-lex feature combinations
+        run: |
+          cargo clippy -p voyager-lex --no-default-features -- -D warnings
+          cargo clippy -p voyager-lex --no-default-features --features alloc -- -D warnings
+          cargo clippy -p voyager-lex -- -D warnings
+
       - name: Check voyager-ogm feature combinations
         run: |
           cargo clippy -p voyager-ogm --no-default-features -- -D warnings
