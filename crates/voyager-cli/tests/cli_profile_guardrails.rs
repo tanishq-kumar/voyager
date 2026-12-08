@@ -473,16 +473,22 @@ fn config_show_and_doctor_never_leak_a_password_fragment_as_a_host() {
                 &["config", "show", "--profile", "dev", "-f", fmt],
                 &envs,
             );
-            assert!(output.status.success(), "{pw} {fmt}: {}", stderr(&output));
             let shown = stdout(&output);
-            assert!(
-                shown.contains("bolt://neo4j:***@127.0.0.1:7687"),
-                "whole password must be masked for {pw} ({fmt}): {shown}"
-            );
+            let message = stderr(&output);
+            if output.status.success() {
+                assert!(
+                    shown.contains("bolt://neo4j:***@127.0.0.1:7687"),
+                    "whole password must be masked for {pw} ({fmt}): {shown}"
+                );
+            } else {
+                // An unencoded password in the URI is now rejected by the shared URI parser.
+                assert_eq!(output.status.code(), Some(2), "{pw} {fmt}: {message}");
+                assert!(message.contains("INVALID_URI"), "{pw} {fmt}: {message}");
+            }
             for leaked in &fragments {
                 assert!(
-                    !shown.contains(leaked),
-                    "leaked {leaked} in config show ({fmt}) for {pw}: {shown}"
+                    !shown.contains(leaked) && !message.contains(leaked),
+                    "leaked {leaked} in config show ({fmt}) for {pw}: {shown}{message}"
                 );
             }
         }

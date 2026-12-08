@@ -19,6 +19,7 @@ use clap_complete::Shell;
 use serde_json::{Map, Value, json};
 
 mod config_cmd;
+mod connection;
 mod error;
 mod errors_cmd;
 mod exec_cmd;
@@ -26,9 +27,10 @@ mod logging;
 mod migrate;
 mod output;
 
+use connection::{ConnectionArgs, resolve_optional_connection};
 use error::{EXIT_SUCCESS, Failure};
 use output::{CodedWarning, ColorChoice, OutputSettings, OutputWriter, StyleRole};
-use voyager_drivers::introspect::{DEFAULT_SAMPLE_SIZE, GraphSchema, IntrospectOptions};
+use voyager_drivers::introspect::{GraphSchema, IntrospectOptions};
 #[cfg(feature = "shell")]
 mod shell;
 
@@ -37,7 +39,7 @@ use voyager_drivers::introspect::{
     PGQ_UNSUPPORTED_WARNING_CODE, PgqSupport, pgq_unavailable_guidance, probe_pgq_support,
 };
 use voyager_drivers::uri::{DatabaseProtocol, ParsedUri};
-use voyager_drivers::{Auth, ParamValue, literal_map_to_driver_params};
+use voyager_drivers::{ParamValue, literal_map_to_driver_params};
 use voyager_ogm::Dialect;
 use voyager_ogm::ast::LiteralValue;
 use voyager_ogm::spec::{SpecCompileOptions, build_query, compile, compile_with_report};
@@ -117,9 +119,12 @@ impl CompletionShell {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Show build facts, or check a database connection with --uri
+    /// Show build facts, or check a resolved database connection
     #[command(
-        long_about = "Show build facts, or check a database connection with --uri\n\n\
+        long_about = "Show build facts, or check a resolved database connection\n\n\
+                      Resolves the same profile, URI, database, graph name, dialect and credentials \
+                      as exec, introspect and migrate, so doctor checks the target those commands \
+                      would use. Pass --build-only to print build facts without a connection check. \
                       Credentials are optional. With no username and no password, doctor connects \
                       without authentication: Bolt uses the `none` authentication scheme and Redis \
                       skips AUTH. PostgreSQL still requires a username. Put the username in the URI \
@@ -128,22 +133,12 @@ enum Commands {
         after_help = EXIT_HELP
     )]
     Doctor {
-        /// Connection URI to check (bolt://, neo4j://, postgresql://, age://, redis://, falkordb://;
-        /// TLS: bolt+s://, bolt+ssc://, rediss://, ?sslmode=..., with ?tls_ca_file=<PEM> for a private CA)
-        #[arg(long)]
-        uri: Option<String>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
 
-        /// Username for the connection check (overrides the URI userinfo); omit it for servers that do not authenticate
+        /// Show build facts only, without resolving or checking a connection
         #[arg(long)]
-        username: Option<String>,
-
-        /// Environment variable holding the password (never pass a password on the command line)
-        #[arg(long, value_name = "VAR")]
-        password_env: Option<String>,
-
-        /// Named configuration profile from voyager.toml / pyproject.toml
-        #[arg(long)]
-        profile: Option<String>,
+        build_only: bool,
 
         /// Output format (overrides `[ui] format`)
         #[arg(short, long, value_enum)]
@@ -169,29 +164,16 @@ enum Commands {
         after_help = EXIT_HELP
     )]
     Introspect {
-        /// Connection URI (bolt://, neo4j://, redis://, falkordb://, postgresql://...?graph=<name>)
-        #[arg(long)]
-        uri: Option<String>,
-
-        /// Named configuration profile from voyager.toml / pyproject.toml
-        #[arg(long)]
-        profile: Option<String>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
 
         /// Output format (overrides `[ui] format`)
         #[arg(short, long, value_enum)]
         format: Option<OutputFormat>,
 
-        /// Username (overrides the URI userinfo); omit it for servers that do not authenticate
-        #[arg(long)]
-        username: Option<String>,
-
-        /// Environment variable holding the password (never pass on the command line)
-        #[arg(long, value_name = "VAR")]
-        password_env: Option<String>,
-
-        /// Maximum entities sampled per label or relationship type for property types and endpoints (0 disables sampling)
-        #[arg(long, value_name = "N", default_value_t = DEFAULT_SAMPLE_SIZE)]
-        sample_size: usize,
+        /// Maximum entities sampled per label or relationship type for property types and endpoints (0 disables sampling; default is `[defaults] sample_size`)
+        #[arg(long, value_name = "N")]
+        sample_size: Option<usize>,
     },
 
     /// Run a raw query, Query Spec, or compiled query and stream the rows
@@ -372,7 +354,13 @@ enum Commands {
     Errors(errors_cmd::ErrorsArgs),
 
     /// Manage versioned schema migrations and report live schema drift
-    #[command(after_help = EXIT_HELP)]
+    #[command(
+        long_about = "Manage versioned schema migrations and report live schema drift\n\n\
+                      `status`, `plan`, `apply`, `downgrade`, `lint` and `validate` accept \
+                      `--migrations-dir` (visible alias `--dir`); `drift`, `unlock` and \
+                      `progress clear` use the configured `[migrations] directory`.",
+        after_help = EXIT_HELP
+    )]
     Migrate(migrate::MigrateArgs),
 
     /// Initialize a starter voyager.toml (or [tool.voyager] in pyproject.toml)
@@ -720,17 +708,13 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
     let env_file = cli.env_file;
     match cli.command {
         Commands::Doctor {
-            uri,
-            username,
-            password_env,
-            profile,
+            connection,
+            build_only,
             format,
         } => {
             Box::pin(run_doctor(
-                uri,
-                username,
-                password_env,
-                profile,
+                connection,
+                build_only,
                 env_file,
                 format.unwrap_or(out.settings().format),
                 out,
@@ -738,20 +722,14 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
             .await
         }
         Commands::Introspect {
-            uri,
-            profile,
+            connection,
             format,
-            username,
-            password_env,
             sample_size,
         } => {
             Box::pin(run_introspect(
                 IntrospectRequest {
-                    uri,
-                    profile,
+                    connection,
                     format: format.unwrap_or(out.settings().format),
-                    username,
-                    password_env,
                     sample_size,
                     env_file,
                 },
@@ -976,6 +954,9 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
         ..voyager_ogm::config::ConfigLoadOptions::default()
     })
     .map_err(|err| config_cmd::map_config_err("compile", err))?;
+    for warning in &cfg.warnings {
+        out.warn(warning);
+    }
 
     let raw_dialect = cli_single_or_multi.unwrap_or_else(|| cfg.effective.dialect.clone());
     let dialects = parse_dialect_list(&raw_dialect, out)?;
@@ -1384,198 +1365,118 @@ fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 async fn run_doctor(
-    uri: Option<String>,
-    username: Option<String>,
-    password_env: Option<String>,
-    profile: Option<String>,
+    connection: ConnectionArgs,
+    build_only: bool,
     env_file: Option<PathBuf>,
     format: OutputFormat,
     out: &OutputWriter,
 ) -> Result<(), Failure> {
-    let explicit_target = uri.is_some()
-        || profile.is_some()
-        || env::var_os("VOYAGER_URI").is_some_and(|v| !v.is_empty())
-        || env::var_os("VOYAGER_PROFILE").is_some_and(|v| !v.is_empty());
-
-    if !explicit_target && env_file.is_none() {
-        if username.is_some() || password_env.is_some() {
-            out.warn("--username and --password-env only apply to doctor --uri; ignoring them");
-        }
-        print_build_facts(format, out);
+    if build_only {
+        warn_ignored_doctor_flags(&connection, true, out);
+        print_build_facts(format, out, "skipped by --build-only");
         return Ok(());
     }
 
-    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
-        env_file,
-        profile,
-        uri: uri.clone(),
-        username: username.clone(),
-        password_env: password_env.clone(),
-        ..voyager_ogm::config::ConfigLoadOptions::default()
-    })
-    .map_err(|err| config_cmd::map_config_err("doctor", err))?;
-
-    for warning in &cfg.warnings {
-        out.warn(warning);
-    }
-
-    let effective_uri = if explicit_target {
-        cfg.effective.uri.clone()
-    } else {
-        uri.or_else(|| {
-            cfg.lookup_env("VOYAGER_URI")
-                .filter(|v| !v.trim().is_empty())
-        })
+    let target = match resolve_optional_connection("doctor", &connection, env_file, out) {
+        Ok(target) => target,
+        Err(failure)
+            if connection.uri.is_none()
+                && connection.profile.profile.is_none()
+                && failure.error_code == voyager_ogm::ErrorCode::ConfigError =>
+        {
+            out.warn_coded("CONFIG_ERROR", &failure.message);
+            warn_ignored_doctor_flags(&connection, false, out);
+            print_build_facts(
+                format,
+                out,
+                "skipped because project configuration failed to load",
+            );
+            return Ok(());
+        }
+        Err(failure) => return Err(failure),
     };
 
-    match effective_uri {
-        None => {
-            if username.is_some() || password_env.is_some() {
-                out.warn("--username and --password-env only apply to doctor --uri; ignoring them");
-            }
-            print_build_facts(format, out);
-            Ok(())
+    let Some(target) = target else {
+        warn_ignored_doctor_flags(&connection, false, out);
+        print_build_facts(
+            format,
+            out,
+            "skipped (no target configured; pass --uri or -p <PROFILE>, or use --build-only)",
+        );
+        return Ok(());
+    };
+
+    let report = {
+        let _spin = out.spinner("Checking database connection...");
+        probe_connection(&target.parsed).await?
+    };
+    print_connection_report(&target, &report, format, out);
+    Ok(())
+}
+
+fn warn_ignored_doctor_flags(connection: &ConnectionArgs, build_only: bool, out: &OutputWriter) {
+    if build_only {
+        let mut flags = Vec::new();
+        if connection.uri.is_some() {
+            flags.push("--uri");
         }
-        Some(target_uri) => {
-            let parsed = connection_uri_with_config("doctor", &target_uri, &cfg)?;
-            let report = {
-                let _spin = out.spinner("Checking database connection...");
-                probe_connection(&parsed).await?
-            };
-            print_connection_report(&parsed, &report, format, out);
-            Ok(())
+        if connection.profile.profile.is_some() {
+            flags.push("--profile");
         }
+        if connection.username.is_some() {
+            flags.push("--username");
+        }
+        if connection.password_env.is_some() {
+            flags.push("--password-env");
+        }
+        if connection.database.is_some() {
+            flags.push("--database");
+        }
+        if connection.graph_name.is_some() {
+            flags.push("--graph-name");
+        }
+        if connection.dialect.is_some() {
+            flags.push("--dialect");
+        }
+        if !flags.is_empty() {
+            out.warn(&format!("{} ignored by --build-only", flags.join(", ")));
+        }
+        return;
+    }
+    if connection.username.is_some()
+        || connection.password_env.is_some()
+        || connection.database.is_some()
+        || connection.graph_name.is_some()
+        || connection.dialect.is_some()
+    {
+        out.warn(
+            "--username, --password-env, --database, --graph-name and --dialect only apply to doctor --uri; ignoring them",
+        );
     }
 }
 
 /// Parses `uri` and applies credentials resolved from CLI flags, env / `--env-file`, and config.
-pub(crate) fn connection_uri_with_config(
-    command: &str,
-    uri: &str,
-    cfg: &voyager_ogm::config::ResolvedVoyagerConfig,
-) -> Result<ParsedUri, Failure> {
-    let mut parsed = ParsedUri::parse(uri)
-        .map_err(|error| Failure::new(error.code(), error.to_string()).with_command(command))?;
-    let password = match &cfg.effective.password_env {
-        Some(variable) => Some(cfg.lookup_env(variable).ok_or_else(|| {
-            Failure::new(
-                voyager_ogm::ErrorCode::MissingCredentials,
-                format!("environment variable '{variable}' is not set (--password-env)"),
-            )
-            .with_command(command)
-        })?),
-        None => cfg.effective.password.clone(),
-    };
-    apply_credentials(
-        command,
-        &mut parsed,
-        cfg.effective.username.as_deref(),
-        password.as_deref(),
-    )?;
-    Ok(parsed)
-}
-
-/// Connection target resolved from CLI flags, environment variables, and project config.
-pub(crate) struct ConnectionTarget {
-    pub(crate) cfg: voyager_ogm::config::ResolvedVoyagerConfig,
-    pub(crate) parsed: ParsedUri,
-}
-
-/// Resolves a connection URI with the same precedence for every networked command.
-///
-/// An explicit `--profile` wins over `VOYAGER_URI`, then project defaults apply;
-/// `VOYAGER_PROFILE` and `[project] default_profile` work without `--profile` or
-/// `--uri` because clap no longer treats `--uri` as mandatory.
-pub(crate) fn resolve_connection_target(
-    command: &str,
-    uri: Option<String>,
-    profile: Option<String>,
-    username: Option<String>,
-    password_env: Option<String>,
-    env_file: Option<PathBuf>,
-    out: &OutputWriter,
-) -> Result<ConnectionTarget, Failure> {
-    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
-        env_file,
-        profile,
-        uri,
-        username,
-        password_env,
-        ..voyager_ogm::config::ConfigLoadOptions::default()
-    })
-    .map_err(|error| config_cmd::map_config_err(command, error))?;
-
-    for warning in &cfg.warnings {
-        out.warn(warning);
-    }
-
-    let Some(target_uri) = cfg.effective.uri.as_deref() else {
-        let message =
-            "no connection URI provided: pass --uri, set VOYAGER_URI, or configure a profile";
-        return Err(
-            Failure::new(voyager_ogm::ErrorCode::InvalidInput, message).with_command(command)
-        );
-    };
-    let mut parsed = connection_uri_with_config(command, target_uri, &cfg)?;
-    if let Some(graph) = &cfg.effective.graph_name
-        && matches!(
-            parsed.protocol,
-            DatabaseProtocol::Redis | DatabaseProtocol::Postgres
-        )
-    {
-        parsed.params.insert("graph".to_string(), graph.clone());
-        if parsed.protocol == DatabaseProtocol::Redis {
-            parsed.database = Some(graph.clone());
-        }
-    }
-    if parsed.protocol == DatabaseProtocol::Postgres
-        && cfg.effective.dialect.eq_ignore_ascii_case("age")
-    {
-        parsed
-            .params
-            .insert("dialect".to_string(), "age".to_string());
-    }
-    if let Some(database) = &cfg.effective.database
-        && parsed.protocol != DatabaseProtocol::Redis
-    {
-        parsed.database = Some(database.clone());
-    }
-    Ok(ConnectionTarget { cfg, parsed })
-}
-
 struct IntrospectRequest {
-    uri: Option<String>,
-    profile: Option<String>,
+    connection: ConnectionArgs,
     format: OutputFormat,
-    username: Option<String>,
-    password_env: Option<String>,
-    sample_size: usize,
+    sample_size: Option<usize>,
     env_file: Option<PathBuf>,
 }
 
 async fn run_introspect(req: IntrospectRequest, out: &OutputWriter) -> Result<(), Failure> {
     let IntrospectRequest {
-        uri,
-        profile,
+        connection,
         format,
-        username,
-        password_env,
         sample_size,
         env_file,
     } = req;
-    let ConnectionTarget { parsed, .. } = resolve_connection_target(
-        "introspect",
-        uri,
-        profile,
-        username,
-        password_env,
-        env_file,
-        out,
-    )?;
-    let options = IntrospectOptions { sample_size };
+    let target = connection::resolve_connection("introspect", &connection, env_file, out)?;
+    let options = IntrospectOptions {
+        sample_size: sample_size.unwrap_or(target.cfg.defaults.sample_size),
+    };
     let schema = {
         let _spin = out.spinner("Introspecting database schema...");
-        voyager_drivers::introspect(&parsed, &options)
+        voyager_drivers::introspect(&target.parsed, &options)
             .await
             .map_err(|error| {
                 Failure::new(
@@ -1756,7 +1657,7 @@ pub(crate) fn render_schema_text(schema: &GraphSchema) -> String {
     out
 }
 
-fn print_build_facts(format: OutputFormat, out: &OutputWriter) {
+fn print_build_facts(format: OutputFormat, out: &OutputWriter, skip_reason: &str) {
     let tls_summary = if voyager_drivers::TLS_AVAILABLE {
         "enabled (rustls; bolt+s, rediss, PostgreSQL sslmode)"
     } else {
@@ -1782,6 +1683,8 @@ fn print_build_facts(format: OutputFormat, out: &OutputWriter) {
             "supported_dialects": voyager_ogm::SUPPORTED_QUERY_DIALECTS,
             "query_spec_version": voyager_ogm::spec::SPEC_VERSION,
             "query_spec_revision": voyager_ogm::spec::SPEC_REVISION,
+            "checked": false,
+            "skip_reason": skip_reason,
             "status": "ok",
         }));
         return;
@@ -1804,10 +1707,7 @@ fn print_build_facts(format: OutputFormat, out: &OutputWriter) {
                 voyager_ogm::spec::SPEC_REVISION
             ),
         ),
-        (
-            "connection checks",
-            "run `voyager doctor --uri <URI>`".to_string(),
-        ),
+        ("connection check", skip_reason.to_string()),
     ];
     out.kv_block(&rows);
 }
@@ -1830,71 +1730,10 @@ fn enabled_driver_features() -> String {
     }
 }
 
-fn apply_credentials(
-    command: &str,
-    parsed: &mut ParsedUri,
-    username: Option<&str>,
-    password: Option<&str>,
-) -> Result<(), Failure> {
-    let (mut current_user, mut current_password) = match &parsed.auth {
-        Auth::Basic {
-            username, password, ..
-        } => (username.clone(), password.clone()),
-        _ => (String::new(), String::new()),
-    };
-
-    if let Some(username) = username {
-        current_user = username.to_string();
-    }
-    if let Some(password) = password {
-        current_password = password.to_string();
-    }
-
-    if current_user.is_empty() {
-        if !current_password.is_empty() {
-            return Err(Failure::new(
-                voyager_ogm::ErrorCode::MissingCredentials,
-                "a password needs a username; put the username in the URI or pass --username",
-            )
-            .with_command(command));
-        }
-        return match parsed.protocol {
-            // PostgreSQL has no anonymous login: the startup message must name a role.
-            DatabaseProtocol::Postgres => Err(Failure::new(
-                voyager_ogm::ErrorCode::MissingCredentials,
-                "PostgreSQL requires a username; put it in the URI (for example postgresql://user@host:5432/database) or pass --username",
-            )
-            .with_command(command)),
-            // Bolt sends the `none` authentication scheme and Redis skips AUTH, which is
-            // what servers without authentication expect.
-            _ => {
-                parsed.auth = Auth::None;
-                Ok(())
-            }
-        };
-    }
-
-    parsed.auth = Auth::Basic {
-        username: current_user.clone(),
-        password: current_password.clone(),
-        realm: None,
-    };
-    let password_opt = if current_password.is_empty() {
-        None
-    } else {
-        Some(current_password.as_str())
-    };
-    parsed.raw =
-        voyager_drivers::inject_uri_credentials(&parsed.raw, Some(&current_user), password_opt)
-            .map_err(|error| Failure::new(error.code(), error.to_string()).with_command(command))?;
-    Ok(())
-}
-
 struct ProbeReport {
     protocol: String,
     server_version: Option<String>,
     latency: Duration,
-    dialect: &'static str,
     pgq_supported: Option<bool>,
     /// Non-fatal findings printed as `warning:` lines; the connection itself is healthy.
     warnings: Vec<CodedWarning>,
@@ -1968,12 +1807,7 @@ async fn probe_bolt(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     let mut connection = BoltConnection::connect(&config)
         .await
         .map_err(|error| Failure::new(error.code(), error.to_string()).with_command("doctor"))?;
-    build_generic_probe_report(parsed, &mut connection, "cypher", None, Vec::new()).await
-}
-
-#[cfg(feature = "postgres")]
-fn postgres_probe_dialect(parsed: &ParsedUri) -> &'static str {
-    if parsed.uses_age() { "age" } else { "sql_pgq" }
+    build_generic_probe_report(parsed, &mut connection, None, Vec::new()).await
 }
 
 #[cfg(feature = "postgres")]
@@ -1984,8 +1818,7 @@ async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
         .await
         .map_err(|error| Failure::new(error.code(), error.to_string()).with_command("doctor"))?;
 
-    let dialect = postgres_probe_dialect(parsed);
-    let uses_age = dialect == "age";
+    let uses_age = parsed.uses_age();
 
     // The connection is healthy either way: a server without SQL/PGQ is reported
     // as a coded warning, since a plain postgresql:// URI does not say SQL/PGQ is wanted.
@@ -2013,8 +1846,7 @@ async fn probe_postgres(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
         }
     }
     let mut report =
-        build_generic_probe_report(parsed, &mut connection, dialect, pgq_supported, warnings)
-            .await?;
+        build_generic_probe_report(parsed, &mut connection, pgq_supported, warnings).await?;
     if report.server_version.is_none() {
         report.server_version = detected_server_version;
     }
@@ -2028,14 +1860,13 @@ async fn probe_redis(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
     let mut connection = RedisConnection::connect(parsed)
         .await
         .map_err(|error| Failure::new(error.code(), error.to_string()).with_command("doctor"))?;
-    build_generic_probe_report(parsed, &mut connection, "cypher", None, Vec::new()).await
+    build_generic_probe_report(parsed, &mut connection, None, Vec::new()).await
 }
 
 #[cfg(any(feature = "bolt", feature = "postgres", feature = "redis"))]
 async fn build_generic_probe_report(
     parsed: &ParsedUri,
     connection: &mut impl voyager_drivers::AsyncConnection,
-    dialect: &'static str,
     pgq_supported: Option<bool>,
     warnings: Vec<CodedWarning>,
 ) -> Result<ProbeReport, Failure> {
@@ -2061,7 +1892,6 @@ async fn build_generic_probe_report(
         protocol,
         server_version,
         latency,
-        dialect,
         pgq_supported,
         warnings,
     })
@@ -2084,22 +1914,39 @@ async fn measure_ping(
 }
 
 fn print_connection_report(
-    parsed: &ParsedUri,
+    target: &connection::ConnectionTarget,
     report: &ProbeReport,
     format: OutputFormat,
     out: &OutputWriter,
 ) {
+    let parsed = &target.parsed;
+    let graph_name = target
+        .cfg
+        .effective
+        .graph_name
+        .clone()
+        .or_else(|| parsed.params.get("graph").cloned());
+    let engine = if parsed.uses_age() {
+        "age"
+    } else {
+        exec_cmd::engine_label(parsed.protocol)
+    };
     for warning in &report.warnings {
         out.emit_warning(warning);
     }
     if format == OutputFormat::Json {
         let latency_ms = (report.latency.as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
         let mut payload = json!({
+            "checked": true,
+            "profile": target.cfg.active_profile,
+            "uri_source": target.uri_source.as_str(),
             "endpoint": parsed.socket_addr(),
             "database": parsed.database,
+            "graph_name": graph_name,
+            "engine": engine,
             "protocol": report.protocol,
             "server_version": report.server_version,
-            "dialect": report.dialect,
+            "dialect": target.effective_dialect,
             "latency_ms": latency_ms,
             "status": "ok",
         });
@@ -2110,10 +1957,18 @@ fn print_connection_report(
         return;
     }
 
-    let mut rows = vec![("endpoint", parsed.socket_addr())];
+    let mut rows = Vec::new();
+    if let Some(profile) = &target.cfg.active_profile {
+        rows.push(("profile", profile.clone()));
+    }
+    rows.push(("endpoint", parsed.socket_addr()));
     if let Some(database) = &parsed.database {
         rows.push(("database", database.clone()));
     }
+    if let Some(graph) = &graph_name {
+        rows.push(("graph", graph.clone()));
+    }
+    rows.push(("engine", engine.to_string()));
     rows.push(("protocol", report.protocol.clone()));
     rows.push((
         "server version",
@@ -2122,7 +1977,7 @@ fn print_connection_report(
             .clone()
             .unwrap_or_else(|| "unavailable".to_string()),
     ));
-    rows.push(("dialect", report.dialect.to_string()));
+    rows.push(("dialect", target.effective_dialect.clone()));
     if let Some(pgq) = report.pgq_supported {
         rows.push((
             "sql/pgq",
@@ -2268,9 +2123,11 @@ fn render_json(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::connection::apply_credentials;
     use super::*;
     use crate::error::{EXIT_DATA_OR_CHECK, EXIT_RUNTIME, EXIT_USAGE};
     use serde_json::json;
+    use voyager_drivers::Auth;
 
     fn assert_subcommands_document_exit_codes(command: &clap::Command, path: &str) {
         for subcommand in command.get_subcommands() {
@@ -2462,7 +2319,8 @@ mod tests {
             ),
         ] {
             let parsed = ParsedUri::parse(uri).expect("parse URI");
-            assert_eq!(postgres_probe_dialect(&parsed), expected_dialect, "{uri}");
+            let dialect = if parsed.uses_age() { "age" } else { "sql_pgq" };
+            assert_eq!(dialect, expected_dialect, "{uri}");
         }
     }
 

@@ -26,6 +26,7 @@ use voyager_ogm::ast::{
 use voyager_ogm::spec::SpecCompileOptions;
 
 use crate::OutputFormat;
+pub(crate) use crate::connection::ConnectionArgs;
 use crate::error::Failure;
 use crate::output::OutputWriter;
 
@@ -49,6 +50,8 @@ pub(crate) struct ExecArgs {
     #[command(flatten)]
     connection: ConnectionArgs,
     #[command(flatten)]
+    guardrails: GuardrailArgs,
+    #[command(flatten)]
     output: ExecOutputArgs,
 }
 
@@ -56,6 +59,8 @@ pub(crate) struct ExecArgs {
 pub(crate) struct ShellArgs {
     #[command(flatten)]
     pub(crate) connection: ConnectionArgs,
+    #[command(flatten)]
+    pub(crate) guardrails: GuardrailArgs,
 
     /// Initial result format (`table` by default)
     #[arg(short, long, value_enum)]
@@ -83,6 +88,8 @@ pub(crate) struct ExplainArgs {
     input: QueryInputArgs,
     #[command(flatten)]
     connection: ConnectionArgs,
+    #[command(flatten)]
+    guardrails: GuardrailArgs,
     /// Print the plan with PROFILE / EXPLAIN ANALYZE / GRAPH.PROFILE (executes the statement)
     #[arg(long)]
     analyze: bool,
@@ -130,24 +137,9 @@ struct QueryInputArgs {
     params_file: Option<String>,
 }
 
-#[derive(Args, Debug, Default)]
-pub(crate) struct ConnectionArgs {
-    /// Connection URI (bolt://, neo4j://, postgresql://, age://, redis://, falkordb://)
-    #[arg(long)]
-    pub(crate) uri: Option<String>,
-
-    /// Named configuration profile from voyager.toml / pyproject.toml
-    #[arg(short = 'p', long)]
-    pub(crate) profile: Option<String>,
-
-    /// Username (overrides the URI userinfo)
-    #[arg(long)]
-    pub(crate) username: Option<String>,
-
-    /// Environment variable holding the password (never pass on the command line)
-    #[arg(long, value_name = "VAR")]
-    pub(crate) password_env: Option<String>,
-
+/// Per-invocation guardrail flags shared by `exec`, `explain` and `shell`.
+#[derive(Args, Debug, Default, Clone, Copy)]
+pub(crate) struct GuardrailArgs {
     /// Enforce wire-level read-only access (can only tighten a read-only profile)
     #[arg(long)]
     pub(crate) read_only: bool,
@@ -278,7 +270,7 @@ pub(crate) async fn run_exec(
             OutputFormat::Json => QueryFormat::Json,
             OutputFormat::Text => QueryFormat::Table,
         });
-    let resolved = resolve_connection("exec", &args.connection, env_file, out)?;
+    let resolved = resolve_connection("exec", &args.connection, &args.guardrails, env_file, out)?;
     let input = resolve_input("exec", &args.input, &resolved.cfg, out)?;
     enforce_exec_governance(&resolved, &input)?;
     if resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::DuckDb {
@@ -356,7 +348,8 @@ pub(crate) async fn run_explain(
         OutputFormat::Json => QueryFormat::Json,
         OutputFormat::Text => QueryFormat::Table,
     });
-    let resolved = resolve_connection("explain", &args.connection, env_file, out)?;
+    let resolved =
+        resolve_connection("explain", &args.connection, &args.guardrails, env_file, out)?;
     let input = resolve_input("explain", &args.input, &resolved.cfg, out)?;
     enforce_analyze_governance(&resolved, "explain", &input, args.analyze)?;
 
@@ -438,26 +431,19 @@ pub(crate) fn io_failure(error: io::Error) -> Failure {
 pub(crate) fn resolve_connection(
     command: &str,
     connection: &ConnectionArgs,
+    guardrails: &GuardrailArgs,
     env_file: Option<PathBuf>,
     out: &OutputWriter,
 ) -> Result<ResolvedConnection, Failure> {
-    let crate::ConnectionTarget { cfg, parsed } = crate::resolve_connection_target(
-        command,
-        connection.uri.clone(),
-        connection.profile.clone(),
-        connection.username.clone(),
-        connection.password_env.clone(),
-        env_file,
-        out,
-    )?;
-    let read_only = cfg.effective.read_only || connection.read_only;
-    let mut cfg = cfg;
-    if connection.allow_destructive {
+    let target = crate::connection::resolve_connection(command, connection, env_file, out)?;
+    let read_only = target.cfg.effective.read_only || guardrails.read_only;
+    let mut cfg = target.cfg;
+    if guardrails.allow_destructive {
         cfg.effective.allow_destructive = true;
     }
     Ok(ResolvedConnection {
         cfg,
-        parsed,
+        parsed: target.parsed,
         read_only,
     })
 }
@@ -548,6 +534,9 @@ fn resolve_input(
             ));
         }
         let compiled = parse_compiled_input(&text)?;
+        for warning in &compiled.warnings {
+            out.warn(warning);
+        }
         let params = compiled
             .driver_params()
             .map_err(|error| net_failure(command, error))?;

@@ -111,7 +111,7 @@ fn live_doctor_checks_falkordb_without_credentials() {
     let text = stdout(&output);
     assert!(text.contains("protocol: Redis/RESP"), "{text}");
     assert!(text.contains("server version:"), "{text}");
-    assert!(text.contains("dialect: cypher"), "{text}");
+    assert!(text.contains("dialect: falkordb"), "{text}");
     assert!(
         text.contains("latency:") && text.contains("ping round trip"),
         "{text}"

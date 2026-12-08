@@ -574,6 +574,7 @@ async fn live_session(uri: &str) -> ShellSession {
     };
     let args = ShellArgs {
         connection: crate::exec_cmd::ConnectionArgs::default(),
+        guardrails: crate::exec_cmd::GuardrailArgs::default(),
         format: Some(QueryFormat::Json),
         limit: Some(50),
         timeout: Some("30s".to_string()),

@@ -13,6 +13,7 @@ use voyager_ogm::config::{
 };
 
 use crate::OutputFormat;
+use crate::connection::ConnectionArgs;
 use crate::error::Failure;
 use crate::output::OutputWriter;
 
@@ -58,9 +59,8 @@ pub(crate) enum ConfigCommands {
     /// Print the resolved configuration across all layers with secrets redacted
     #[command(after_help = crate::EXIT_HELP)]
     Show {
-        /// Select a named connection profile
-        #[arg(long)]
-        profile: Option<String>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
 
         /// Directory to start upward project discovery from (defaults to current directory)
         #[arg(long, value_name = "DIR")]
@@ -173,18 +173,22 @@ pub(crate) fn run_config(
 ) -> Result<(), Failure> {
     match args.action {
         ConfigCommands::Show {
-            profile,
+            connection,
             dir,
             format,
         } => {
-            let mut resolved = load_project_config(&ConfigLoadOptions {
-                start_dir: dir,
+            let mut resolved = crate::connection::resolve_config_with(
+                "config show",
+                &connection,
                 env_file,
-                profile,
-                allow_outside_committed_paths: true,
-                ..ConfigLoadOptions::default()
-            })
-            .map_err(|err| map_config_err("config show", err))?;
+                ConfigLoadOptions {
+                    start_dir: dir,
+                    allow_outside_committed_paths: true,
+                    ..ConfigLoadOptions::default()
+                },
+                out,
+            )?;
+            let emitted_warnings = resolved.warnings.len();
 
             let mut stale_reason: Option<String> = None;
             if resolved.project.schema_command_trusted
@@ -213,7 +217,7 @@ pub(crate) fn run_config(
             }
 
             let fmt = format.unwrap_or(out.settings().format);
-            for warning in &resolved.warnings {
+            for warning in &resolved.warnings[emitted_warnings..] {
                 out.warn(warning);
             }
 
@@ -318,6 +322,9 @@ pub(crate) fn run_trust(
         ..ConfigLoadOptions::default()
     })
     .map_err(|err| map_config_err("trust", err))?;
+    for warning in &resolved.warnings {
+        out.warn(warning);
+    }
 
     let root = resolved
         .project_root

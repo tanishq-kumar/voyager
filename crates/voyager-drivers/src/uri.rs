@@ -321,8 +321,10 @@ impl ParsedUri {
         scheme.eq_ignore_ascii_case("age")
             || scheme.eq_ignore_ascii_case("age+s")
             || scheme.eq_ignore_ascii_case("age+ssc")
-            || self.params.contains_key("age")
-            || self.params.get("dialect").map(String::as_str) == Some("age")
+            || self.params.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("age")
+                    || (key.eq_ignore_ascii_case("dialect") && value.eq_ignore_ascii_case("age"))
+            })
     }
 }
 

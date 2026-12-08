@@ -119,6 +119,52 @@ error: validate: /bogus: Unknown root key 'bogus' in query spec dictionary (INVA
 
 A failure at the document root uses `<root>` in place of the JSON pointer.
 
+## Connection flags and resolution
+
+`doctor`, `introspect`, `exec`, `explain`, `shell`, every `migrate` subcommand
+that opens a connection, and `config show` accept the same flags with the same
+meaning: `-p/--profile`, `--uri`, `--database`, `--graph-name`, `--dialect`,
+`--username`, `--password-env`, plus the global `--env-file`. `migrate status`,
+`plan`, `apply`, `downgrade`, `lint` and `validate` accept `--migrations-dir`
+for the migrations directory (`--dir` remains a visible alias, not a deprecated
+spelling); `migrate drift`, `unlock` and `progress clear` use the configured
+`[migrations] directory` instead.
+
+On Redis/FalkorDB the graph name selects the graph database. It comes from
+`--graph-name`, a profile `graph_name`, or a URI `?graph=`/`/graph` segment.
+`--database` (or a profile `database`) is still accepted as the graph name when
+none of those is set, but the CLI recommends `--graph-name` with a warning.
+Read-only commands (`config show`, `doctor`, `introspect`, `migrate status`) do
+not create a FalkorDB graph as a side effect of inspecting it.
+
+Values for `--database`, `--graph-name` and `--dialect` are trimmed; a value
+that is empty after trimming counts as unset.
+
+The resolver applies one precedence order:
+
+1. CLI flag (`--uri`, `--database`, `--graph-name`, `--dialect`, `--username`,
+   `--password-env`, `--profile`)
+2. environment variable (`VOYAGER_URI`, `VOYAGER_PROFILE`, `VOYAGER_DIALECT`)
+   from the process first and the `--env-file` second
+3. project configuration (`.voyager.local.toml`, then `voyager.toml` or
+   `pyproject.toml [tool.voyager]`, then the user config)
+4. the active profile's defaults
+
+`[project] default_profile` and `VOYAGER_PROFILE` select a profile without
+`--profile`. An explicit `--profile` or `VOYAGER_PROFILE` makes that profile's
+URI win over `VOYAGER_URI`; without an explicit profile, `VOYAGER_URI` wins over
+the `default_profile` URI. Profile credentials are used only when that profile's
+URI is the target, so `--uri` and `VOYAGER_URI` never receive another profile's
+password.
+
+When a connection URI is present and neither `--dialect`, `VOYAGER_DIALECT`, a
+profile, nor an explicit `[defaults] dialect` sets one, the dialect
+is inferred from the URI scheme: `bolt://`/`neo4j://`/`memgraph://` -> `cypher`,
+`redis://`/`falkordb://` -> `falkordb`, `age://` or a PostgreSQL URI with
+`?dialect=age` -> `age`, `postgresql://` -> `sql_pgq`, and `duckdb://` ->
+`duck_pgq`. An explicit `[defaults] dialect = "cypher"` therefore keeps
+openCypher even on a PostgreSQL URI.
+
 ## `voyager compile`
 
 ```bash
@@ -378,6 +424,12 @@ records them (bound per profile to its committed URI scheme and `host:port`, so
 changing a committed URI invalidates approval) or `--password-env` is passed,
 and committed `[migrations]` paths must resolve inside the project root.
 
+`voyager config show` accepts `--password-env` as the same per-invocation escape
+hatch as `exec` and the migration command: it lets a committed profile's
+`password_env` name load for that one command without a `voyager trust` record,
+and it never prints the secret. Prefer `voyager trust` to approve the variable
+persistently.
+
 `voyager trust` records the `[project] schema_command` text, `voyager.toml` (or
 the `[tool.voyager]` table of `pyproject.toml`), `.voyager.local.toml` when and
 only when it defines `[project] schema_command` (independently of git tracking
@@ -407,7 +459,9 @@ to stderr and exits `1`.
 
 ### Build facts
 
-Without `--uri`, `doctor` prints only facts it can check in the current build:
+Without a connection target (no `--uri`, `VOYAGER_URI`, or profile URI), or
+with `--build-only`, `doctor` prints only facts it can check in the current
+build:
 
 ```text
 $ voyager doctor
@@ -416,8 +470,14 @@ voyager-ogm 0.4.0
 driver protocol features: bolt, postgres, redis
 TLS: enabled (rustls; bolt+s, rediss, PostgreSQL sslmode)
 supported dialects: cypher, cypher_25, falkordb, age, iso_gql, sql_pgq, duck_pgq
-connection checks: run `voyager doctor --uri <URI>`
+connection check: skipped (no target configured; pass --uri or -p <PROFILE>, or use --build-only)
 ```
+
+With `--build-only` the connection-check row says it was skipped by that flag
+instead, and an unused `--uri` or profile is reported as ignored. In a project
+whose configuration fails to load, plain `doctor` with no explicit target prints
+the configuration error as a warning and still exits `0` with build facts; an
+explicit `--uri` or `--profile` keeps the configuration error fatal.
 
 `driver protocol features` lists the driver protocols compiled into this
 binary. Builds can opt out with Cargo features (`--no-default-features` and then
@@ -429,12 +489,14 @@ build without `tls`.
 
 ```bash
 voyager doctor --uri bolt://localhost:7687 --username neo4j --password-env NEO4J_PASSWORD
-voyager doctor --uri age://postgres:secret@localhost:5455/voyager_graph
+voyager doctor -p local
+voyager doctor --uri age://postgres:secret@localhost:5455/voyager_graph --graph-name social
 voyager doctor --uri bolt://localhost:7688
 voyager doctor --uri redis://localhost:6379
 voyager doctor --uri 'bolt+s://neo4j@db.example.com:7687' --password-env NEO4J_PASSWORD
 voyager doctor --uri 'rediss://cache.internal:6380?tls_ca_file=/etc/voyager/ca.pem'
 voyager doctor --uri 'postgresql://app@pg.internal/graph?sslmode=verify-full&sslrootcert=/etc/voyager/ca.pem' --password-env PGPASSWORD
+voyager doctor --build-only
 ```
 
 TLS URIs (`bolt+s://`, `bolt+ssc://`, `rediss://`, PostgreSQL `sslmode`) work as in
@@ -443,14 +505,18 @@ URI parameters (`tls_ca_file` / `sslrootcert`, `tls_cert_file` / `sslcert`,
 `tls_key_file` / `sslkey`, `tls_server_name`). The reported protocol ends in
 `over TLS` when the connection is encrypted.
 
-With `--uri`, `doctor` parses the URI, connects through `voyager-drivers`,
-sends a `ping` (a trivial round trip), and reports:
+With a connection target, `doctor` resolves the profile and flags exactly like
+`exec`/`introspect`, connects through `voyager-drivers`, sends a `ping` (a
+trivial round trip), and reports:
 
-- the endpoint and database;
-- the protocol, including the negotiated Bolt version or RESP version;
+- the active profile, and in JSON output where the URI came from (`uri_source`:
+  `flag`, `profile`, `env`, or `env_file`);
+- the endpoint, database and graph name;
+- the engine and protocol, including the negotiated Bolt version or RESP
+  version;
 - the server version when the driver exposes it (Bolt server agent,
   PostgreSQL `server_version`, or Redis/FalkorDB version);
-- the matching dialect (`cypher`, `age` or `sql_pgq`);
+- the resolved dialect (`cypher`, `falkordb`, `age`, `sql_pgq`, ...);
 - the ping round-trip latency in milliseconds.
 
 ### Credentials
@@ -500,7 +566,11 @@ voyager introspect --uri "falkordb://localhost:6379?graph=social"
 voyager introspect --uri "postgresql://postgres@localhost:5456/voyager_graph?graph=social" --password-env PGPASSWORD
 ```
 
-Credentials work as for `doctor`. `--format text` (the default) prints a
+Credentials work as for `doctor`, and `introspect` accepts the same connection
+flags (`-p/--profile`, `--uri`, `--database`, `--graph-name`, `--dialect`,
+`--username`, `--password-env`, `--env-file`). `--sample-size` falls back to
+`[defaults] sample_size` (default `1000`) when omitted. `--format text` (the
+default) prints a
 summary; `--format json` prints the same JSON as the library call
 (`voyager_drivers::introspect` in Rust, `voyager_ogm.introspect_schema` in
 Python). `nodes` and `relationships` have the shape of the Python

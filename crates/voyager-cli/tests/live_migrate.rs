@@ -2758,8 +2758,10 @@ async fn live_falkordb_and_age_target_identity_parity_and_database_retarget() {
         assert_eq!(on_p["plan"]["plan_hash"], off_p_hash);
         assert_eq!(on_p["applied_revisions"], json!(["0001_zz_fk_par"]));
 
-        // (c) --database h on ?graph=g profile retargets BOTH plan hash and actual execution graph to h!
-        let off_retarget = run_in_repo(&[
+        // (c) --graph-name h on a ?graph=g profile retargets BOTH the plan hash and
+        // the actual execution graph to h; --database is only a fallback when no
+        // graph name is otherwise set.
+        let off_database_fallback = run_in_repo(&[
             "migrate",
             "plan",
             "--profile",
@@ -2767,6 +2769,21 @@ async fn live_falkordb_and_age_target_identity_parity_and_database_retarget() {
             "--dialect",
             "falkordb",
             "--database",
+            &g_retarget,
+            "--format",
+            "json",
+        ]);
+        assert_eq!(off_database_fallback["graph_name"], g_query);
+        assert_eq!(off_database_fallback["plan_hash"], off_q_hash);
+
+        let off_retarget = run_in_repo(&[
+            "migrate",
+            "plan",
+            "--profile",
+            "fk_query",
+            "--dialect",
+            "falkordb",
+            "--graph-name",
             &g_retarget,
             "--format",
             "json",
@@ -2779,7 +2796,7 @@ async fn live_falkordb_and_age_target_identity_parity_and_database_retarget() {
             "apply",
             "--profile",
             "fk_query",
-            "--database",
+            "--graph-name",
             &g_retarget,
             "--plan-hash",
             &retarget_hash,
