@@ -895,7 +895,12 @@ fn export_set_clause_items(
             is_merge,
         } = node(arena, item)?
         else {
-            return Err(unsupported("a SET entry that is not a set item"));
+            return Err(match node(arena, item)? {
+                AstNode::SetLabels { .. } => unsupported(
+                    "a label addition (SET n:Label); Query Spec v1 has no label-mutation set item",
+                ),
+                _ => unsupported("a SET entry that is not a set item"),
+            });
         };
         if *is_merge {
             let AstNode::Identifier(variable) = node(arena, *target)? else {
@@ -936,7 +941,12 @@ fn export_set_entries(
             is_merge,
         } = node(arena, item)?
         else {
-            return Err(unsupported("a SET entry that is not a set item"));
+            return Err(match node(arena, item)? {
+                AstNode::SetLabels { .. } => unsupported(
+                    "a label addition (SET n:Label); Query Spec v1 has no label-mutation set item",
+                ),
+                _ => unsupported("a SET entry that is not a set item"),
+            });
         };
         if *is_merge {
             return Err(unsupported("a `SET variable += map` map merge"));

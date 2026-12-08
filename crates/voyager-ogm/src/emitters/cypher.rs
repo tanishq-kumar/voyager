@@ -1465,24 +1465,32 @@ impl CypherEmitter {
 
     fn emit_set_item(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
         let node = arena.get(handle)?;
-        if let AstNode::SetItem {
-            target,
-            value,
-            is_merge,
-        } = node
-        {
-            self.emit_expression(arena, *target, false)?;
-            if *is_merge {
-                self.buffer.push_str(" += ");
-            } else {
-                self.buffer.push_str(" = ");
+        match node {
+            AstNode::SetItem {
+                target,
+                value,
+                is_merge,
+            } => {
+                self.emit_expression(arena, *target, false)?;
+                if *is_merge {
+                    self.buffer.push_str(" += ");
+                } else {
+                    self.buffer.push_str(" = ");
+                }
+                self.emit_expression(arena, *value, false)?;
+                Ok(())
             }
-            self.emit_expression(arena, *value, false)?;
-            Ok(())
-        } else {
-            Err(Error::AstInvariantViolation(format!(
-                "Expected SetItem, got {node:?}"
-            )))
+            AstNode::SetLabels { variable, labels } => {
+                self.emit_ident(variable);
+                for label in labels {
+                    self.buffer.push(':');
+                    self.emit_ident(label);
+                }
+                Ok(())
+            }
+            other => Err(Error::AstInvariantViolation(format!(
+                "Expected SetItem or SetLabels, got {other:?}"
+            ))),
         }
     }
 

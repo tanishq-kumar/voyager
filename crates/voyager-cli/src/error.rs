@@ -34,6 +34,7 @@ fn exit_code_for_error_checked(code: ErrorCode) -> Option<u8> {
         | ErrorCode::MissingField
         | ErrorCode::InvalidSchema
         | ErrorCode::SchemaError
+        | ErrorCode::AmbiguousModel
         | ErrorCode::UnsupportedTopologyVersion
         | ErrorCode::UnknownNodeLabel
         | ErrorCode::UnknownRelationshipType
