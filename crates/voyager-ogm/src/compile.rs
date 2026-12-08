@@ -259,10 +259,10 @@ impl CompileInput for (&QueryAstArena, NodeHandle) {
 }
 
 fn extract_path_mode(arena: &QueryAstArena, root: NodeHandle) -> Option<String> {
-    let Ok(AstNode::QueryStatement { matches, .. }) = arena.get(root) else {
+    let Ok(root_node) = arena.get(root) else {
         return None;
     };
-    for &match_h in matches {
+    for match_h in root_node.query_matches() {
         if let Ok(AstNode::MatchClause { paths, .. }) = arena.get(match_h) {
             for &path_h in paths {
                 if let Ok(AstNode::PathChain { path_mode, .. }) = arena.get(path_h)
@@ -303,10 +303,10 @@ fn warnings_for_query_path_modes(
         return dialect.warnings_for_path_mode(extract_path_mode(arena, root).as_deref());
     }
 
-    let Ok(AstNode::QueryStatement { matches, .. }) = arena.get(root) else {
+    let Ok(root_node) = arena.get(root) else {
         return Vec::new();
     };
-    for &match_h in matches {
+    for match_h in root_node.query_matches() {
         if let Ok(AstNode::MatchClause { paths, .. }) = arena.get(match_h) {
             let has_unbounded = paths_have_unbounded_quantifier(arena, paths);
             for &path_h in paths {

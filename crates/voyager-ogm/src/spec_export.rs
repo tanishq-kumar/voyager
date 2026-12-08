@@ -9,7 +9,7 @@
 
 use crate::ast::{
     AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LiteralValue, NodeHandle,
-    PaginationValue, PathMode, ProjectionItem, QueryAstArena, UnaryOp,
+    PaginationValue, PathMode, ProjectionItem, QueryAstArena, QueryClause, UnaryOp,
 };
 use std::fmt;
 
@@ -271,17 +271,7 @@ fn export_literal(value: &LiteralValue) -> SpecExportResult<SpecValue> {
 /// Serialises a finished query arena and root statement into a Query Spec value.
 pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResult<SpecValue> {
     let root_node = node(arena, root)?;
-    let AstNode::QueryStatement {
-        execution_mode,
-        load_csv,
-        unwinds,
-        matches,
-        linear_clauses,
-        with_clauses,
-        mutations,
-        return_clause,
-    } = root_node
-    else {
+    let AstNode::QueryStatement { execution_mode, .. } = root_node else {
         return Err(match root_node {
             AstNode::ProcedureCall { .. } => {
                 unsupported("a procedure call (CALL ...), including vector and full-text search")
@@ -289,6 +279,13 @@ pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResul
             _ => unsupported("a query root that is not a complete query statement"),
         });
     };
+    let load_csv = root_node.query_load_csv();
+    let mut unwinds = root_node.query_unwinds().peekable();
+    let mut matches = root_node.query_matches().peekable();
+    let mut linear_clauses = root_node.query_linear_clauses().peekable();
+    let mut with_clauses = root_node.query_with_clauses().peekable();
+    let mut mutations = root_node.query_mutations().peekable();
+    let return_clause = root_node.query_return_clause();
 
     let mut members = vec![
         (
@@ -303,65 +300,61 @@ pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResul
     let mut produced = false;
 
     if let Some(handle) = load_csv {
-        members.push(("load_csv".to_string(), export_load_csv(arena, *handle)?));
+        members.push(("load_csv".to_string(), export_load_csv(arena, handle)?));
         produced = true;
     }
-    if !unwinds.is_empty() {
+    if unwinds.peek().is_some() {
         members.push((
             "unwinds".to_string(),
             SpecValue::Array(
                 unwinds
-                    .iter()
-                    .map(|handle| export_unwind(arena, *handle))
+                    .map(|handle| export_unwind(arena, handle))
                     .collect::<SpecExportResult<Vec<_>>>()?,
             ),
         ));
         produced = true;
     }
-    if !matches.is_empty() {
+    if matches.peek().is_some() {
         members.push((
             "matches".to_string(),
             SpecValue::Array(
                 matches
-                    .iter()
-                    .map(|handle| export_match(arena, *handle))
+                    .map(|handle| export_match(arena, handle))
                     .collect::<SpecExportResult<Vec<_>>>()?,
             ),
         ));
         produced = true;
     }
-    if !mutations.is_empty() {
+    if mutations.peek().is_some() {
         let mut entries = Vec::new();
-        for &handle in mutations {
+        for handle in mutations {
             entries.extend(export_mutation(arena, handle)?);
         }
         members.push(("mutations".to_string(), SpecValue::Array(entries)));
         produced = true;
     }
-    if !with_clauses.is_empty() {
+    if with_clauses.peek().is_some() {
         members.push((
             "with_clauses".to_string(),
             SpecValue::Array(
                 with_clauses
-                    .iter()
-                    .map(|handle| export_with(arena, *handle))
+                    .map(|handle| export_with(arena, handle))
                     .collect::<SpecExportResult<Vec<_>>>()?,
             ),
         ));
         produced = true;
     }
     if let Some(handle) = return_clause {
-        let mut return_members = export_return_members(arena, *handle)?;
+        let mut return_members = export_return_members(arena, handle)?;
         members.append(&mut return_members);
         produced = true;
     }
-    if !linear_clauses.is_empty() {
+    if linear_clauses.peek().is_some() {
         members.push((
             "linear_clauses".to_string(),
             SpecValue::Array(
                 linear_clauses
-                    .iter()
-                    .map(|handle| export_linear(arena, *handle))
+                    .map(|handle| export_linear(arena, handle))
                     .collect::<SpecExportResult<Vec<_>>>()?,
             ),
         ));
@@ -1194,22 +1187,13 @@ fn export_pattern_path(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportR
             paths,
             where_clause: None,
         } if paths.len() == 1 => export_path(arena, paths[0]),
-        AstNode::QueryStatement {
-            load_csv: None,
-            unwinds,
-            matches,
-            linear_clauses,
-            with_clauses,
-            mutations,
-            return_clause: None,
-            ..
-        } if unwinds.is_empty()
-            && linear_clauses.is_empty()
-            && with_clauses.is_empty()
-            && mutations.is_empty()
-            && matches.len() == 1 =>
+        AstNode::QueryStatement { clauses, .. }
+            if matches!(clauses.as_slice(), [QueryClause::Match(_)]) =>
         {
-            export_pattern_path(arena, matches[0])
+            let [QueryClause::Match(match_handle)] = clauses.as_slice() else {
+                unreachable!("guarded by the match arm pattern")
+            };
+            export_pattern_path(arena, *match_handle)
         }
         _ => Err(unsupported(
             "a pattern comprehension path that is not one plain path pattern",

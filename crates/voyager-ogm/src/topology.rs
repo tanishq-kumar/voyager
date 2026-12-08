@@ -438,19 +438,14 @@ fn collect_paths_and_wheres_from_root(
 ) {
     if let Ok(ast_node) = arena.get(root) {
         match ast_node {
-            AstNode::QueryStatement {
-                matches,
-                mutations,
-                with_clauses,
-                ..
-            } => {
-                for &m_h in matches {
-                    collect_paths_and_wheres_from_root(arena, m_h, paths, wheres);
+            AstNode::QueryStatement { .. } => {
+                for match_h in ast_node.query_matches() {
+                    collect_paths_and_wheres_from_root(arena, match_h, paths, wheres);
                 }
-                for &mut_h in mutations {
-                    collect_paths_and_wheres_from_root(arena, mut_h, paths, wheres);
+                for mutation_h in ast_node.query_mutations() {
+                    collect_paths_and_wheres_from_root(arena, mutation_h, paths, wheres);
                 }
-                for &with_h in with_clauses {
+                for with_h in ast_node.query_with_clauses() {
                     if let Ok(AstNode::WithClause {
                         where_clause: Some(wh),
                         ..

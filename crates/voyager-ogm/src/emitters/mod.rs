@@ -164,11 +164,12 @@ fn pattern_paths_all_have_edges(arena: &QueryAstArena, handle: NodeHandle) -> Re
             }
             Ok(true)
         }
-        AstNode::QueryStatement { matches, .. } => {
-            if matches.is_empty() {
+        AstNode::QueryStatement { .. } => {
+            let mut matches = arena.get(handle)?.query_matches().peekable();
+            if matches.peek().is_none() {
                 return Ok(false);
             }
-            for &clause in matches {
+            for clause in matches {
                 if !pattern_paths_all_have_edges(arena, clause)? {
                     return Ok(false);
                 }
@@ -529,23 +530,10 @@ fn validate_node_identifiers(
         AstNode::FilterClause { predicate } => {
             validate_node_identifiers(arena, *predicate, visited)?;
         }
-        AstNode::QueryStatement {
-            load_csv,
-            unwinds,
-            matches,
-            linear_clauses,
-            with_clauses,
-            mutations,
-            return_clause,
-            ..
-        } => {
-            validate_optional_handle(arena, *load_csv, visited)?;
-            validate_handle_list(arena, unwinds, visited)?;
-            validate_handle_list(arena, matches, visited)?;
-            validate_handle_list(arena, linear_clauses, visited)?;
-            validate_handle_list(arena, with_clauses, visited)?;
-            validate_handle_list(arena, mutations, visited)?;
-            validate_optional_handle(arena, *return_clause, visited)?;
+        AstNode::QueryStatement { clauses, .. } => {
+            for clause in clauses {
+                validate_node_identifiers(arena, clause.handle(), visited)?;
+            }
         }
     }
     Ok(())

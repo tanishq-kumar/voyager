@@ -87,14 +87,12 @@ fn test_fluent_query_builder_simple_match() {
     assert!(!arena.is_empty());
 
     let root_node = arena.get(root).expect("Root statement must exist");
-    if let AstNode::QueryStatement {
-        matches,
-        return_clause,
-        ..
-    } = root_node
-    {
+    if let AstNode::QueryStatement { .. } = root_node {
+        let matches = root_node.query_matches().collect::<Vec<_>>();
         assert_eq!(matches.len(), 1);
-        let ret_handle = return_clause.expect("Return clause should exist");
+        let ret_handle = root_node
+            .query_return_clause()
+            .expect("Return clause should exist");
         let ret_node = arena.get(ret_handle).unwrap();
 
         if let AstNode::ReturnClause {
@@ -141,7 +139,8 @@ fn test_fluent_query_builder_multi_hop_traversal() {
     assert!(arena.len() >= 6);
 
     let root_node = arena.get(root).unwrap();
-    if let AstNode::QueryStatement { matches, .. } = root_node {
+    if let AstNode::QueryStatement { .. } = root_node {
+        let matches = root_node.query_matches().collect::<Vec<_>>();
         assert_eq!(matches.len(), 1);
         let match_node = arena.get(matches[0]).unwrap();
         if let AstNode::MatchClause { paths, .. } = match_node {
@@ -221,14 +220,10 @@ fn test_intuitive_builder_aliases() {
     assert!(!arena.is_empty());
 
     let root_node = arena.get(root).unwrap();
-    if let AstNode::QueryStatement {
-        matches,
-        return_clause,
-        ..
-    } = root_node
-    {
+    if let AstNode::QueryStatement { .. } = root_node {
+        let matches = root_node.query_matches().collect::<Vec<_>>();
         assert_eq!(matches.len(), 1);
-        let ret = arena.get(return_clause.unwrap()).unwrap();
+        let ret = arena.get(root_node.query_return_clause().unwrap()).unwrap();
         if let AstNode::ReturnClause {
             projections,
             limit,
@@ -268,13 +263,8 @@ fn test_memgraph_gqlalchemy_chaining_style() {
 
     let (arena, root) = builder.build();
     let root_node = arena.get(root).unwrap();
-
-    if let AstNode::QueryStatement {
-        matches,
-        return_clause,
-        ..
-    } = root_node
-    {
+    if let AstNode::QueryStatement { .. } = root_node {
+        let matches = root_node.query_matches().collect::<Vec<_>>();
         assert_eq!(matches.len(), 1);
         let match_node = arena.get(matches[0]).unwrap();
         if let AstNode::MatchClause {
@@ -376,7 +366,7 @@ fn test_memgraph_gqlalchemy_chaining_style() {
             }
         }
 
-        let ret = arena.get(return_clause.unwrap()).unwrap();
+        let ret = arena.get(root_node.query_return_clause().unwrap()).unwrap();
         if let AstNode::ReturnClause {
             projections, limit, ..
         } = ret
@@ -467,7 +457,8 @@ fn test_query_builder_import_match_patterns_deduplication() {
 
     let (arena, root) = main_b.build();
     let root_node = arena.get(root).unwrap();
-    if let AstNode::QueryStatement { matches, .. } = root_node {
+    if let AstNode::QueryStatement { .. } = root_node {
+        let matches = root_node.query_matches().collect::<Vec<_>>();
         assert_eq!(matches.len(), 1);
         let match_node = arena.get(matches[0]).unwrap();
         if let AstNode::MatchClause { paths, .. } = match_node {

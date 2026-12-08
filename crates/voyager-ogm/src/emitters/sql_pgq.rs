@@ -1242,18 +1242,14 @@ impl SqlPgqEmitter {
         }
     }
 
-    fn emit_matches_and_where(
-        &mut self,
-        arena: &QueryAstArena,
-        matches: &[NodeHandle],
-    ) -> Result<()> {
+    fn emit_matches_and_where(&mut self, arena: &QueryAstArena, root_node: &AstNode) -> Result<()> {
         // All path patterns come first, then a single WHERE: SQL/PGQ allows only
         // one graph pattern WHERE clause after the comma-separated path list, so
         // `MATCH (a) WHERE x, (b) WHERE y` is a syntax error. The predicates of
         // every MATCH clause are combined as `(x) AND (y)`.
         let mut where_clauses: Vec<NodeHandle> = Vec::new();
         let mut first_path = true;
-        for &match_handle in matches {
+        for match_handle in root_node.query_matches() {
             let match_node = arena.get(match_handle)?;
             if let AstNode::MatchClause {
                 optional,
@@ -1392,8 +1388,8 @@ impl SqlPgqEmitter {
         Ok(())
     }
 
-    fn validate_matches(&self, arena: &QueryAstArena, matches: &[NodeHandle]) -> Result<()> {
-        for &match_handle in matches {
+    fn validate_matches(&self, arena: &QueryAstArena, root_node: &AstNode) -> Result<()> {
+        for match_handle in root_node.query_matches() {
             let match_node = arena.get(match_handle)?;
             if let AstNode::MatchClause {
                 optional, paths, ..
@@ -1452,7 +1448,7 @@ impl SqlPgqEmitter {
         }
         if self.flavor == SqlPgqFlavor::Postgres {
             let mut total_paths = 0usize;
-            for &match_handle in matches {
+            for match_handle in root_node.query_matches() {
                 if let AstNode::MatchClause { paths, .. } = arena.get(match_handle)? {
                     total_paths += paths.len();
                 }
@@ -1469,22 +1465,22 @@ impl SqlPgqEmitter {
 
     /// Opens the row source of an outer `SELECT`: `GRAPH_TABLE (g MATCH ... COLUMNS (`
     /// for a graph pattern, or a derived table `(SELECT ` for a projection-only query.
-    fn open_row_source(&mut self, arena: &QueryAstArena, matches: &[NodeHandle]) -> Result<()> {
-        if matches.is_empty() {
+    fn open_row_source(&mut self, arena: &QueryAstArena, root_node: &AstNode) -> Result<()> {
+        if root_node.query_matches().next().is_none() {
             self.buffer.push_str(" FROM (SELECT ");
             return Ok(());
         }
         self.buffer.push_str(" FROM GRAPH_TABLE (");
         self.buffer.push_str(&self.graph_name);
         self.buffer.push_str(" MATCH ");
-        self.emit_matches_and_where(arena, matches)?;
+        self.emit_matches_and_where(arena, root_node)?;
         self.buffer.push_str(" COLUMNS (");
         Ok(())
     }
 
     /// Closes the row source opened by [`Self::open_row_source`].
-    fn close_row_source(&mut self, matches: &[NodeHandle]) {
-        if matches.is_empty() {
+    fn close_row_source(&mut self, root_node: &AstNode) {
+        if root_node.query_matches().next().is_none() {
             self.buffer.push_str(") AS \"_q\"");
         } else {
             self.buffer.push_str("))");
@@ -1572,45 +1568,35 @@ impl AstVisitor for SqlPgqEmitter {
         self.param_counter = 0;
 
         let root_node = arena.get(root)?;
-        if let AstNode::QueryStatement {
-            execution_mode,
-            load_csv,
-            unwinds,
-            matches,
-            linear_clauses,
-            with_clauses,
-            mutations,
-            return_clause,
-        } = root_node
-        {
-            if !mutations.is_empty() {
+        if let AstNode::QueryStatement { execution_mode, .. } = root_node {
+            if root_node.query_mutations().next().is_some() {
                 return Err(Error::UnsupportedFeature {
                     dialect: self.dialect_name.clone(),
                     feature: "DML mutations (CREATE, MERGE, SET, DELETE) - GRAPH_TABLE is a read-only query operator".to_string(),
                 });
             }
-            if load_csv.is_some() {
+            if root_node.query_load_csv().is_some() {
                 return Err(Error::UnsupportedFeature {
                     dialect: self.dialect_name.clone(),
                     feature: "LOAD CSV clauses (load_csv) - GRAPH_TABLE is a read-only query operator over a registered property graph"
                         .to_string(),
                 });
             }
-            if !unwinds.is_empty() {
+            if root_node.query_unwinds().next().is_some() {
                 return Err(Error::UnsupportedFeature {
                     dialect: self.dialect_name.clone(),
                     feature: "UNWIND clauses - GRAPH_TABLE is a read-only query operator"
                         .to_string(),
                 });
             }
-            if !linear_clauses.is_empty() {
+            if root_node.query_linear_clauses().next().is_some() {
                 return Err(Error::UnsupportedFeature {
                     dialect: self.dialect_name.clone(),
                     feature: "Linear statements (LET, FILTER) - SQL:2023 PGQ GRAPH_TABLE does not support linear statements"
                         .to_string(),
                 });
             }
-            if !with_clauses.is_empty() {
+            if root_node.query_with_clauses().next().is_some() {
                 return Err(Error::UnsupportedFeature {
                     dialect: self.dialect_name.clone(),
                     feature: "WITH clauses - SQL:PGQ GRAPH_TABLE operator does not support Cypher-style intermediate WITH projection pipelines"
@@ -1624,8 +1610,8 @@ impl AstVisitor for SqlPgqEmitter {
             let mut distinct = false;
             let mut projections_list: Vec<ProjectionItem> = Vec::new();
 
-            if let Some(ret_handle) = return_clause {
-                let ret_node = arena.get(*ret_handle)?;
+            if let Some(ret_handle) = root_node.query_return_clause() {
+                let ret_node = arena.get(ret_handle)?;
                 if let AstNode::ReturnClause {
                     distinct: return_distinct,
                     projections,
@@ -1648,7 +1634,7 @@ impl AstVisitor for SqlPgqEmitter {
                 ExecutionMode::Profile | ExecutionMode::ExplainAndProfile => "EXPLAIN ANALYZE ",
             };
 
-            self.validate_matches(arena, matches)?;
+            self.validate_matches(arena, root_node)?;
 
             if projections_list.is_empty() {
                 return Err(Error::EmissionError(
@@ -1914,7 +1900,7 @@ impl AstVisitor for SqlPgqEmitter {
                     }
                     self.buffer.push_str(item);
                 }
-                self.open_row_source(arena, matches)?;
+                self.open_row_source(arena, root_node)?;
                 for (i, (expr_sql, alias)) in inner_columns.iter().enumerate() {
                     if i > 0 {
                         self.buffer.push_str(", ");
@@ -1923,7 +1909,7 @@ impl AstVisitor for SqlPgqEmitter {
                     self.buffer.push_str(" AS ");
                     self.buffer.push_str(&quote_sql_ident(alias));
                 }
-                self.close_row_source(matches);
+                self.close_row_source(root_node);
 
                 if !group_by_keys.is_empty() {
                     self.buffer.push_str(" GROUP BY ");
@@ -1943,7 +1929,7 @@ impl AstVisitor for SqlPgqEmitter {
                     }
                     self.buffer.push_str(&quote_sql_ident(&d.name));
                 }
-                self.open_row_source(arena, matches)?;
+                self.open_row_source(arena, root_node)?;
                 for (i, proj) in projections_list.iter().enumerate() {
                     if i > 0 {
                         self.buffer.push_str(", ");
@@ -1951,7 +1937,7 @@ impl AstVisitor for SqlPgqEmitter {
                     self.emit_expression(arena, proj.expression, false)?;
                     // A derived table has no GRAPH_TABLE property-name defaulting,
                     // so every column is named explicitly there.
-                    let alias = if matches.is_empty() {
+                    let alias = if root_node.query_matches().next().is_none() {
                         Some(&disambiguated[i].name)
                     } else {
                         disambiguated[i].emitted_alias.as_ref()
@@ -1967,8 +1953,8 @@ impl AstVisitor for SqlPgqEmitter {
                     self.buffer.push_str(" AS ");
                     self.buffer.push_str(&quote_sql_ident(alias));
                 }
-                self.close_row_source(matches);
-            } else if matches.is_empty() {
+                self.close_row_source(root_node);
+            } else if root_node.query_matches().next().is_none() {
                 // Projection-only query (`RETURN 1 AS x`): there is no graph pattern,
                 // and GRAPH_TABLE requires one, so emit a plain SELECT.
                 self.buffer.push_str(prefix);
@@ -1996,7 +1982,7 @@ impl AstVisitor for SqlPgqEmitter {
                 self.buffer.push_str(&self.graph_name);
                 self.buffer.push_str(" MATCH ");
 
-                self.emit_matches_and_where(arena, matches)?;
+                self.emit_matches_and_where(arena, root_node)?;
 
                 self.emit_columns(arena, &projections_list, &disambiguated)?;
                 self.buffer.push(')');

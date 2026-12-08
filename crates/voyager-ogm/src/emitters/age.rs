@@ -1,6 +1,6 @@
 //! Apache AGE (PostgreSQL Embedded Cypher) Emitter.
 
-use crate::ast::{AstNode, ExecutionMode, LabelExpression, NodeHandle, QueryAstArena};
+use crate::ast::{AstNode, ExecutionMode, LabelExpression, NodeHandle, QueryAstArena, QueryClause};
 use crate::emitters::cypher::CypherEmitter;
 use crate::error::{Error, Result};
 use crate::visitor::{AstVisitor, CompiledQuery};
@@ -346,32 +346,17 @@ fn validate_age_node(
                 validate_age_node(arena, arg, visited)?;
             }
         }
-        AstNode::QueryStatement {
-            load_csv,
-            unwinds,
-            matches,
-            mutations,
-            with_clauses,
-            return_clause,
-            ..
-        } => {
-            if let Some(load) = load_csv {
-                validate_age_node(arena, *load, visited)?;
-            }
-            for &u in unwinds {
-                validate_age_node(arena, u, visited)?;
-            }
-            for &m in matches {
-                validate_age_node(arena, m, visited)?;
-            }
-            for &m in mutations {
-                validate_age_node(arena, m, visited)?;
-            }
-            for &w in with_clauses {
-                validate_age_node(arena, w, visited)?;
-            }
-            if let Some(ret) = return_clause {
-                validate_age_node(arena, *ret, visited)?;
+        AstNode::QueryStatement { clauses, .. } => {
+            for clause in clauses {
+                match clause {
+                    QueryClause::LoadCsv(handle)
+                    | QueryClause::Unwind(handle)
+                    | QueryClause::Match(handle)
+                    | QueryClause::Mutation(handle)
+                    | QueryClause::With(handle)
+                    | QueryClause::Return(handle) => validate_age_node(arena, *handle, visited)?,
+                    QueryClause::Linear(_) => {}
+                }
             }
         }
         _ => {}
@@ -405,25 +390,20 @@ impl AstVisitor for AgeEmitter {
 
         if let AstNode::QueryStatement {
             execution_mode: mode,
-            return_clause: Some(ret_handle),
             ..
         } = root_node
         {
             execution_mode = *mode;
-            let ret_node = arena.get(*ret_handle)?;
-            if let AstNode::ReturnClause { projections, .. } = ret_node {
-                let disambiguated = super::disambiguate_projections(arena, projections)?;
-                for col in disambiguated {
-                    column_names.push(col.name.clone());
-                    column_defs.push(age_column_definition(&col.name));
+            if let Some(ret_handle) = root_node.query_return_clause() {
+                let ret_node = arena.get(ret_handle)?;
+                if let AstNode::ReturnClause { projections, .. } = ret_node {
+                    let disambiguated = super::disambiguate_projections(arena, projections)?;
+                    for col in disambiguated {
+                        column_names.push(col.name.clone());
+                        column_defs.push(age_column_definition(&col.name));
+                    }
                 }
             }
-        } else if let AstNode::QueryStatement {
-            execution_mode: mode,
-            ..
-        } = root_node
-        {
-            execution_mode = *mode;
         } else if let AstNode::ProcedureCall {
             execution_mode: mode,
             ..
@@ -938,6 +918,41 @@ mod tests {
             compiled.statement,
             "SELECT * FROM cypher('age_graph', $$ MATCH (`match`:Person) WHERE `match`.`order` = $__v0 RETURN `match`.`order` $$, %s) AS (\"order\" agtype)"
         );
+    }
+
+    #[test]
+    fn age_validation_reports_with_error_before_mutation_error() {
+        let mut builder = QueryBuilder::new();
+        builder.match_node(Some("p"), vec!["Person"]);
+
+        let path = builder.subquery(|q| {
+            q.node_var("p")
+                .to_types(vec!["KNOWS"])
+                .node(Some("f"), vec!["Person"]);
+        });
+        let projected = builder.prop("f", "name");
+        let comprehension = builder.pattern_comprehension(path, None, projected);
+        builder
+            .r#with()
+            .custom_expr(comprehension, Some("friend_names"));
+
+        builder.create().node(Some("n"), vec!["Person", "Employee"]);
+
+        let (arena, root) = builder.build();
+        let error = AgeEmitter::new("age_graph")
+            .visit_query(&arena, root)
+            .unwrap_err();
+
+        match error {
+            Error::UnsupportedFeature { dialect, feature } => {
+                assert_eq!(dialect, "age");
+                // Pipeline order validates WITH before the later CREATE, so the
+                // WITH pattern-comprehension error wins over the multi-label one.
+                assert!(feature.contains("Pattern comprehension"), "{feature}");
+                assert!(!feature.contains("multiple labels"), "{feature}");
+            }
+            other => panic!("Expected UnsupportedFeature, got {other:?}"),
+        }
     }
 
     #[test]

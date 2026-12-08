@@ -912,9 +912,7 @@ fn first_edge_handle(
     arena: &voyager_ogm::ast::QueryAstArena,
     root: voyager_ogm::ast::NodeHandle,
 ) -> voyager_ogm::ast::NodeHandle {
-    let AstNode::QueryStatement { matches, .. } = arena.get(root).unwrap() else {
-        panic!("expected QueryStatement");
-    };
+    let matches = arena.get(root).unwrap().query_matches().collect::<Vec<_>>();
     let AstNode::MatchClause { paths, .. } = arena.get(matches[0]).unwrap() else {
         panic!("expected MatchClause");
     };
