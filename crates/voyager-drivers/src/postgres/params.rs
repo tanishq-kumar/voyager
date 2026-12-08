@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
+use voyager_lex::{DialectConfig, LexErrorKind, Lexer, Token, TokenKind};
 
 use crate::error::{NetError, Result};
 use crate::params::{ParamValue, format_datetime_iso, format_iso_date, format_iso_time};
@@ -69,16 +70,44 @@ fn unparameterized(statement: &str) -> PreparedPostgresStatement {
 /// Prepares a PostgreSQL / Apache AGE statement for the extended query protocol.
 ///
 /// The returned SQL text never contains a caller-supplied parameter value.
+///
+/// This wrapper assumes PostgreSQL's default `standard_conforming_strings = on`.
+/// Use [`prepare_postgres_statement_with_scs`] to follow the value the server
+/// reported in its `ParameterStatus` messages.
+#[inline]
 pub fn prepare_postgres_statement(
     query: &str,
     params: &HashMap<String, ParamValue>,
+) -> Result<PreparedPostgresStatement> {
+    prepare_postgres_statement_with_scs(query, params, true)
+}
+
+/// Prepares a PostgreSQL / Apache AGE statement using the server's
+/// `standard_conforming_strings` setting.
+///
+/// The returned SQL text never contains a caller-supplied parameter value.
+/// Literals, quoted identifiers, dollar-quoted bodies, and comments are never
+/// rewritten, so `%s` and `$name` text inside them is left untouched.
+///
+/// Extra keys in `params` are ignored for named `$name` statements, as plain
+/// PostgreSQL ignores them. Returns
+/// [`NetError::InvalidParameterName`] (code `INVALID_INPUT`) when a placeholder
+/// in the statement cannot be bound from a named map: a positional `$1`, a
+/// referenced `$name` with no entry in `params`, or a referenced name that is not
+/// a letter or underscore followed by letters, digits, or underscores.
+#[inline]
+pub fn prepare_postgres_statement_with_scs(
+    query: &str,
+    params: &HashMap<String, ParamValue>,
+    standard_conforming_strings: bool,
 ) -> Result<PreparedPostgresStatement> {
     if params.is_empty() {
         return Ok(unparameterized(query));
     }
 
     if looks_like_age_statement(query) {
-        let (rewritten, age_placeholders) = rewrite_age_parameter_placeholders(query);
+        let dialect = DialectConfig::sql_postgres_age(standard_conforming_strings);
+        let (rewritten, age_placeholders) = rewrite_age_parameter_placeholders(query, dialect);
         if age_placeholders > 0 {
             return Ok(PreparedPostgresStatement {
                 statement: rewritten,
@@ -91,7 +120,8 @@ pub fn prepare_postgres_statement(
         }
     }
 
-    let (statement, bound) = rewrite_named_placeholders(query, params)?;
+    let dialect = DialectConfig::sql_postgres(standard_conforming_strings);
+    let (statement, bound) = rewrite_named_placeholders(query, params, dialect)?;
     if bound.is_empty() {
         return Ok(unparameterized(query));
     }
@@ -347,6 +377,29 @@ fn looks_like_age_statement(query: &str) -> bool {
     lower.contains("cypher(") || lower.contains("ag_catalog.cypher")
 }
 
+/// Returns `true` when `name` is a placeholder-shaped parameter name.
+///
+/// The compiler only generates `[A-Za-z_][A-Za-z0-9_]*` names so every emitter
+/// can bind them. The driver also accepts the Unicode letters and digits that
+/// PostgreSQL and Apache AGE accept in unquoted identifiers, because raw
+/// `prepare_postgres_statement` callers can use those names directly on those
+/// servers. Digit-first or punctuated names are rejected when the statement
+/// references them instead of being silently left unbound in SQL the server
+/// then rejects.
+fn is_parameter_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_alphabetic()) && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
+}
+
+fn invalid_parameter_name(name: &str) -> NetError {
+    NetError::InvalidParameterName(format!(
+        "invalid parameter name {name:?}: parameter names must start with a letter or underscore and contain only letters, digits, and underscores; use ASCII [A-Za-z_][A-Za-z0-9_]* for portability across PostgreSQL, Apache AGE, FalkorDB, and DuckDB"
+    ))
+}
+
 /// Serializes the full AGE parameter map into a deterministic JSON object.
 fn age_parameter_map(params: &HashMap<String, ParamValue>) -> Result<Vec<u8>> {
     let sorted: BTreeMap<&str, &ParamValue> = params
@@ -367,67 +420,23 @@ fn age_parameter_map(params: &HashMap<String, ParamValue>) -> Result<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
-/// Rewrites the AGE `%s` driver placeholder (outside `$$ ... $$`) to `$1`.
+/// Rewrites the AGE `%s` driver placeholder (outside string literals,
+/// quoted identifiers, dollar-quoted bodies, and comments) to `$1`.
 ///
-/// AGE text is left untouched. Returns the statement and the number of
-/// placeholders rewritten.
-fn rewrite_age_parameter_placeholders(query: &str) -> (String, usize) {
-    let bytes = query.as_bytes();
+/// Returns the statement and the number of placeholders rewritten.
+fn rewrite_age_parameter_placeholders(query: &str, dialect: DialectConfig) -> (String, usize) {
     let mut out = String::with_capacity(query.len());
     let mut count = 0usize;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'E' | b'e'
-                if bytes.get(i + 1) == Some(&b'\'') && !is_preceded_by_ident_cont(bytes, i) =>
-            {
-                let end = skip_escape_single_quoted(bytes, i + 2);
-                push_slice(&mut out, query, i, end);
-                i = end;
-            }
-            b'\'' => {
-                let end = skip_single_quoted(bytes, i);
-                push_slice(&mut out, query, i, end);
-                i = end;
-            }
-            b'"' => {
-                let end = skip_double_quoted(bytes, i);
-                push_slice(&mut out, query, i, end);
-                i = end;
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                let end = skip_line_comment(bytes, i);
-                push_slice(&mut out, query, i, end);
-                i = end;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                let end = skip_block_comment(bytes, i);
-                push_slice(&mut out, query, i, end);
-                i = end;
-            }
-            b'$' => {
-                if let Some((opener_len, delimiter)) = dollar_quote_opener(bytes, i) {
-                    let end = dollar_quote_end(query, i + opener_len, &delimiter);
-                    push_slice(&mut out, query, i, end);
-                    i = end;
-                } else {
-                    out.push('$');
-                    i += 1;
-                }
-            }
-            b'%' if bytes.get(i + 1) == Some(&b's') => {
-                out.push_str("$1");
-                count += 1;
-                i += 2;
-            }
-            _ => {
-                push_char(&mut out, query, i);
-                i += char_len(query, i);
-            }
+    let mut copied = 0usize;
+    for token in Lexer::new(query, dialect).non_trivia() {
+        if token.kind == TokenKind::AgeParamPlaceholder {
+            out.push_str(&query[copied..token.span.start as usize]);
+            out.push_str("$1");
+            copied = token.span.end as usize;
+            count += 1;
         }
     }
-
+    out.push_str(&query[copied..]);
     (out, count)
 }
 
@@ -435,97 +444,59 @@ fn rewrite_age_parameter_placeholders(query: &str) -> (String, usize) {
 type BoundParameter = (Option<Vec<u8>>, i32);
 
 /// Rewrites named `$name` placeholders to positional `$1`, `$2`, ... values.
+///
+/// The shared PostgreSQL lexer skips string literals, quoted identifiers,
+/// dollar-quoted bodies, comments, and `$` inside unquoted identifiers, so
+/// only real placeholders are rewritten.
 fn rewrite_named_placeholders(
     query: &str,
     params: &HashMap<String, ParamValue>,
+    dialect: DialectConfig,
 ) -> Result<(String, Vec<BoundParameter>)> {
-    let bytes = query.as_bytes();
     let mut out = String::with_capacity(query.len());
     let mut bound: Vec<BoundParameter> = Vec::new();
-    let mut indices: HashMap<String, usize> = HashMap::new();
-    let mut i = 0usize;
+    let mut indices: HashMap<&str, usize> = HashMap::new();
+    let mut copied = 0usize;
 
-    while i < bytes.len() {
-        match bytes[i] {
-            b'E' | b'e'
-                if bytes.get(i + 1) == Some(&b'\'') && !is_preceded_by_ident_cont(bytes, i) =>
-            {
-                let end = skip_escape_single_quoted(bytes, i + 2);
-                push_slice(&mut out, query, i, end);
-                i = end;
-            }
-            b'\'' => {
-                let end = skip_single_quoted(bytes, i);
-                push_slice(&mut out, query, i, end);
-                i = end;
-            }
-            b'"' => {
-                let end = skip_double_quoted(bytes, i);
-                push_slice(&mut out, query, i, end);
-                i = end;
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                let end = skip_line_comment(bytes, i);
-                push_slice(&mut out, query, i, end);
-                i = end;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                let end = skip_block_comment(bytes, i);
-                push_slice(&mut out, query, i, end);
-                i = end;
-            }
-            b'$' => {
-                if let Some((opener_len, delimiter)) = dollar_quote_opener(bytes, i) {
-                    let end = dollar_quote_end(query, i + opener_len, &delimiter);
-                    push_slice(&mut out, query, i, end);
-                    i = end;
-                    continue;
-                }
-
-                // A `$` inside an unquoted identifier (PostgreSQL permits
-                // `col$name`) is not a parameter placeholder.
-                if i > 0 && (is_placeholder_name_byte(bytes[i - 1]) || bytes[i - 1] == b'$') {
-                    out.push('$');
-                    i += 1;
-                    continue;
-                }
-
-                let name_start = i + 1;
-                let mut name_end = name_start;
-                while name_end < bytes.len() && is_placeholder_name_byte(bytes[name_end]) {
-                    name_end += 1;
-                }
-
-                if name_end > name_start {
-                    let name = &query[name_start..name_end];
-                    if let Some(value) = params.get(name) {
-                        let index = match indices.get(name) {
-                            Some(index) => *index,
-                            None => {
-                                let index = bound.len() + 1;
-                                indices.insert(name.to_string(), index);
-                                let force_json = placeholder_forces_json(bytes, name_end);
-                                bound.push(bind_value(value, force_json)?);
-                                index
-                            }
-                        };
-                        out.push('$');
-                        out.push_str(&index.to_string());
-                    } else {
-                        push_slice(&mut out, query, i, name_end);
-                    }
-                    i = name_end;
-                } else {
-                    out.push('$');
-                    i += 1;
-                }
-            }
-            _ => {
-                push_char(&mut out, query, i);
-                i += char_len(query, i);
-            }
+    for token in Lexer::new(query, dialect).non_trivia() {
+        if token.kind == TokenKind::PositionalParam {
+            return Err(NetError::InvalidParameterName(format!(
+                "the statement references the positional placeholder {} but parameters were supplied as a named map; use $name placeholders with this map, or bind values positionally",
+                token.text(query)
+            )));
         }
+        if token.kind != TokenKind::NamedParam {
+            continue;
+        }
+
+        // `NamedParam` always starts with `$`; the name is the remainder.
+        let name_start = token.span.start as usize + 1;
+        let name = &query[name_start..token.span.end as usize];
+        if !is_parameter_name(name) {
+            return Err(invalid_parameter_name(name));
+        }
+        let Some(value) = params.get(name) else {
+            return Err(NetError::InvalidParameterName(format!(
+                "the statement references ${name}, which is not present in the parameter map; supply a value for every referenced $name placeholder"
+            )));
+        };
+
+        let index = match indices.get(name) {
+            Some(index) => *index,
+            None => {
+                let index = bound.len() + 1;
+                indices.insert(name, index);
+                let force_json = placeholder_forces_json(query.as_bytes(), token.span.end as usize);
+                bound.push(bind_value(value, force_json)?);
+                index
+            }
+        };
+        out.push_str(&query[copied..token.span.start as usize]);
+        out.push('$');
+        out.push_str(&index.to_string());
+        copied = token.span.end as usize;
     }
+    out.push_str(&query[copied..]);
 
     Ok((out, bound))
 }
@@ -913,217 +884,80 @@ fn escape_and_quote_element(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn is_placeholder_name_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
+/// One top-level statement collected for the PostgreSQL guard checks.
+struct GuardStatement {
+    tokens: Vec<Token>,
 }
 
-fn push_slice(out: &mut String, query: &str, start: usize, end: usize) {
-    if let Some(slice) = query.get(start..end) {
-        out.push_str(slice);
-    }
+/// Non-trivia tokens for every top-level statement in a query, collected in one lexical pass.
+struct ScannedStatements {
+    statements: Vec<GuardStatement>,
+    first_error: Option<(LexErrorKind, u32)>,
 }
 
-fn char_len(query: &str, index: usize) -> usize {
-    query[index..].chars().next().map_or(1, char::len_utf8)
-}
-
-fn push_char(out: &mut String, query: &str, index: usize) {
-    if let Some(ch) = query[index..].chars().next() {
-        out.push(ch);
-    }
-}
-
-fn is_preceded_by_ident_cont(bytes: &[u8], pos: usize) -> bool {
-    pos > 0
-        && (bytes[pos - 1].is_ascii_alphanumeric()
-            || bytes[pos - 1] == b'_'
-            || bytes[pos - 1] == b'$'
-            || bytes[pos - 1] >= 0x80)
-}
-
-fn skip_escape_single_quoted(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            if i + 1 < bytes.len() {
-                i += 2;
-                while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
-                    i += 1;
-                }
-                continue;
-            }
-            return bytes.len();
-        }
-        if bytes[i] == b'\'' {
-            if bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-                continue;
-            }
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_single_quoted(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            if bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-                continue;
-            }
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_double_quoted(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            if bytes.get(i + 1) == Some(&b'"') {
-                i += 2;
-                continue;
-            }
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_line_comment(bytes: &[u8], start: usize) -> usize {
-    let mut i = start + 2;
-    while i < bytes.len() {
-        if bytes[i] == b'\n' || bytes[i] == b'\r' {
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
-    let mut depth = 1usize;
-    let mut i = start + 2;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            depth += 1;
-            i += 2;
-        } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-            depth -= 1;
-            i += 2;
-            if depth == 0 {
-                return i;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    bytes.len()
-}
-
-/// Detects a PostgreSQL dollar-quote opener (`$$` or `$tag$`), rejecting `$` that continues an identifier.
-fn dollar_quote_opener(bytes: &[u8], start: usize) -> Option<(usize, String)> {
-    if bytes.get(start) != Some(&b'$') {
-        return None;
-    }
-    if start > 0 {
-        let mut back = start;
-        while back > 0
-            && (bytes[back - 1].is_ascii_alphanumeric()
-                || bytes[back - 1] == b'_'
-                || bytes[back - 1] == b'$'
-                || bytes[back - 1] >= 0x80)
-        {
-            back -= 1;
-        }
-        if back < start
-            && (bytes[back].is_ascii_alphabetic() || bytes[back] == b'_' || bytes[back] >= 0x80)
-        {
-            return None;
-        }
-    }
-    let mut i = start + 1;
-    if bytes.get(i) == Some(&b'$') {
-        return Some((2, "$$".to_string()));
-    }
-    if !bytes
-        .get(i)
-        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b >= 0x80)
-    {
-        return None;
-    }
-    i += 1;
-    while i < bytes.len() && (is_placeholder_name_byte(bytes[i]) || bytes[i] >= 0x80) {
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b'$') {
-        let delimiter = String::from_utf8_lossy(&bytes[start..=i]).into_owned();
-        return Some((i + 1 - start, delimiter));
-    }
-    None
-}
-
-/// Returns the byte index just past the closing dollar-quote delimiter.
-fn dollar_quote_end(query: &str, body_start: usize, delimiter: &str) -> usize {
-    match query[body_start..].find(delimiter) {
-        Some(offset) => body_start + offset + delimiter.len(),
-        None => query.len(),
-    }
-}
-
-/// Returns the leading keyword of every top-level SQL statement in `query`.
+/// Lexes `query` once into top-level statements using the shared PostgreSQL lexer.
 ///
-/// Scanning uses the shared PostgreSQL-compatible lexer so string literals (`'...'`,
-/// `E'...'`, `U&'...'`, `$$...$$`), quoted identifiers, `$`-in-identifiers (`x$$`),
-/// and line or nested block comments are handled consistently.
-pub fn sql_statement_leading_keywords(query: &str) -> Vec<String> {
-    use voyager_ogm::migrations::{SqlTokenKind, scan_sql_statements};
-    scan_sql_statements(query)
-        .into_iter()
-        .filter_map(|tokens| {
-            tokens
-                .first()
-                .filter(|tok| tok.kind == SqlTokenKind::Ident)
-                .map(|tok| tok.text.to_ascii_uppercase())
-        })
-        .collect()
+/// Token spans stay relative to `query`, so callers pass the original text to
+/// [`Token::text`]. An unterminated string, quoted identifier, block comment, or
+/// dollar-quoted string is recorded with its opening byte offset so security
+/// guards can fail closed and name the construct.
+fn scan_guard_statements(query: &str, dialect: DialectConfig) -> ScannedStatements {
+    let mut statements = Vec::new();
+    let mut tokens = Vec::new();
+    let mut first_error = None;
+    for token in Lexer::new(query, dialect) {
+        if token.kind == TokenKind::Semicolon {
+            if !tokens.is_empty() {
+                statements.push(GuardStatement {
+                    tokens: std::mem::take(&mut tokens),
+                });
+            }
+            continue;
+        }
+        if let TokenKind::Error(kind) = token.kind
+            && first_error.is_none()
+        {
+            first_error = Some((kind, token.span.start));
+        }
+        if !token.is_trivia() {
+            tokens.push(token);
+        }
+    }
+    if !tokens.is_empty() {
+        statements.push(GuardStatement { tokens });
+    }
+    ScannedStatements {
+        statements,
+        first_error,
+    }
 }
 
-/// Unwraps a leading `EXPLAIN [options]` prefix so the explained inner statement can be inspected.
-fn unwrap_explain_tokens<'a>(
-    tokens: &'a [voyager_ogm::migrations::SqlToken<'a>],
-) -> &'a [voyager_ogm::migrations::SqlToken<'a>] {
-    use voyager_ogm::migrations::SqlTokenKind;
+/// Returns the tokens after a leading `EXPLAIN [options]` prefix.
+fn unwrap_explain_tokens<'a>(tokens: &'a [Token], source: &str) -> &'a [Token] {
     let Some(first) = tokens.first() else {
         return tokens;
     };
-    if first.kind != SqlTokenKind::Ident || !first.text.eq_ignore_ascii_case("EXPLAIN") {
+    if first.kind != TokenKind::Ident || !first.text(source).eq_ignore_ascii_case("EXPLAIN") {
         return tokens;
     }
     let mut i = 1usize;
     while i < tokens.len() {
-        let tok = &tokens[i];
-        if tok.kind == SqlTokenKind::LParen {
+        let token = tokens[i];
+        if token.kind == TokenKind::LParen {
             let mut depth = 1usize;
             i += 1;
             while i < tokens.len() && depth > 0 {
                 match tokens[i].kind {
-                    SqlTokenKind::LParen => depth += 1,
-                    SqlTokenKind::RParen => depth -= 1,
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen => depth -= 1,
                     _ => {}
                 }
                 i += 1;
             }
             continue;
         }
-        if tok.kind == SqlTokenKind::Ident {
-            let upper = tok.text.to_ascii_uppercase();
+        if token.kind == TokenKind::Ident {
+            let upper = token.text(source).to_ascii_uppercase();
             if upper == "FORMAT" {
                 i = (i + 2).min(tokens.len());
                 continue;
@@ -1152,43 +986,111 @@ fn unwrap_explain_tokens<'a>(
     &tokens[i..]
 }
 
-/// Checks whether a PostgreSQL query uses `COPY ... TO STDOUT` or `COPY ... FROM STDIN`.
+fn unterminated_construct(kind: LexErrorKind) -> &'static str {
+    match kind {
+        LexErrorKind::UnterminatedString => "string literal",
+        LexErrorKind::UnterminatedQuotedIdent => "quoted identifier",
+        LexErrorKind::UnterminatedBlockComment => "block comment",
+        LexErrorKind::UnterminatedDollarQuote => "dollar-quoted string",
+        _ => "string, quoted identifier, comment, or dollar-quoted string",
+    }
+}
+
+fn unterminated_message(kind: LexErrorKind, offset: u32) -> String {
+    format!(
+        "unterminated {} in query text at byte offset {offset} (syntax error); the statement is refused before it is sent because it cannot be classified safely",
+        unterminated_construct(kind)
+    )
+}
+
+/// Returns the shipped unterminated-query-text message for `query`, if it ends inside a token.
 ///
-/// The PostgreSQL wire driver does not implement `CopyOut` / `CopyIn` streaming, so these
-/// statements are refused client-side before sending on every connection.
-pub fn unsupported_copy_reason(query: &str) -> Option<String> {
-    use voyager_ogm::migrations::{SqlTokenKind, scan_sql_statements};
-    for stmt in scan_sql_statements(query) {
-        let effective = unwrap_explain_tokens(&stmt);
+/// Used before the multi-statement split so a query such as `SELECT 1; SELECT 'x`
+/// reports the unterminated construct instead of a generic multi-statement error.
+pub(crate) fn unterminated_query_text_message(
+    query: &str,
+    standard_conforming_strings: bool,
+) -> Option<String> {
+    let scanned = scan_guard_statements(
+        query,
+        DialectConfig::sql_postgres(standard_conforming_strings),
+    );
+    scanned
+        .first_error
+        .map(|(kind, offset)| unterminated_message(kind, offset))
+}
+
+#[cfg(test)]
+fn unterminated_guard_reason(guard: &str, kind: LexErrorKind, offset: u32) -> String {
+    format!(
+        "unterminated {} in query text at byte offset {offset} (syntax error); refusing the {guard} check because the statement cannot be classified safely",
+        unterminated_construct(kind)
+    )
+}
+
+/// A PostgreSQL statement refused before it is sent on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SqlGuardViolation {
+    /// The statement text ends inside a string, quoted identifier, comment, or dollar quote.
+    UnterminatedQueryText(String),
+    /// The statement uses `COPY ... TO STDOUT` or `COPY ... FROM STDIN` streaming.
+    CopyStreaming(String),
+    /// The statement is refused on a read-only connection.
+    ReadOnly(String),
+}
+
+/// Returns the leading keyword of every top-level SQL statement in `query`.
+///
+/// Best-effort only: lexical errors are ignored so a malformed statement still
+/// yields the keyword the lexer saw first. Never use this for guardrails; use
+/// [`sql_guard_violation`] instead, which fails closed.
+#[cfg(test)]
+fn sql_statement_leading_keywords(query: &str) -> Vec<String> {
+    let scanned = scan_guard_statements(query, DialectConfig::SQL_POSTGRES);
+    scanned
+        .statements
+        .iter()
+        .filter_map(|statement| {
+            statement
+                .tokens
+                .first()
+                .filter(|token| token.kind == TokenKind::Ident)
+                .map(|token| token.text(query).to_ascii_uppercase())
+        })
+        .collect()
+}
+
+fn copy_streaming_reason(scanned: &ScannedStatements, source: &str) -> Option<String> {
+    for statement in &scanned.statements {
+        let effective = unwrap_explain_tokens(&statement.tokens, source);
         let Some(first) = effective.first() else {
             continue;
         };
-        if first.kind != SqlTokenKind::Ident || !first.text.eq_ignore_ascii_case("COPY") {
+        if first.kind != TokenKind::Ident || !first.text(source).eq_ignore_ascii_case("COPY") {
             continue;
         }
         let mut depth = 0usize;
         let mut i = 1usize;
         while i < effective.len() {
             match effective[i].kind {
-                SqlTokenKind::LParen => depth += 1,
-                SqlTokenKind::RParen => depth = depth.saturating_sub(1),
-                SqlTokenKind::Ident if depth == 0 => {
-                    if effective[i].text.eq_ignore_ascii_case("FROM")
-                        && effective.get(i + 1).is_some_and(|next| {
-                            next.kind == SqlTokenKind::Ident
-                                && next.text.eq_ignore_ascii_case("STDIN")
-                        })
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => depth = depth.saturating_sub(1),
+                TokenKind::Ident if depth == 0 => {
+                    let word = effective[i].text(source);
+                    let next = effective
+                        .get(i + 1)
+                        .filter(|next| next.kind == TokenKind::Ident)
+                        .map(|next| next.text(source));
+                    if word.eq_ignore_ascii_case("FROM")
+                        && next.is_some_and(|next| next.eq_ignore_ascii_case("STDIN"))
                     {
                         return Some(
                             "COPY ... FROM STDIN streaming is not supported by the PostgreSQL driver; use SELECT or parameterized queries instead"
                                 .to_string(),
                         );
                     }
-                    if effective[i].text.eq_ignore_ascii_case("TO")
-                        && effective.get(i + 1).is_some_and(|next| {
-                            next.kind == SqlTokenKind::Ident
-                                && next.text.eq_ignore_ascii_case("STDOUT")
-                        })
+                    if word.eq_ignore_ascii_case("TO")
+                        && next.is_some_and(|next| next.eq_ignore_ascii_case("STDOUT"))
                     {
                         return Some(
                             "COPY ... TO STDOUT streaming is not supported by the PostgreSQL driver; use SELECT to query rows instead"
@@ -1204,27 +1106,23 @@ pub fn unsupported_copy_reason(query: &str) -> Option<String> {
     None
 }
 
-/// Checks whether a PostgreSQL query contains statements refused on a read-only connection.
-///
-/// Refuses `COPY ... FROM`, `COPY ... TO PROGRAM`, file-target `COPY`, and `DO` blocks
-/// (including inside `EXPLAIN`) because `DO` bodies can call functions with side effects.
-pub fn read_only_violation_reason(query: &str) -> Option<String> {
-    use voyager_ogm::migrations::{SqlTokenKind, scan_sql_statements};
-    for stmt in scan_sql_statements(query) {
-        let effective = unwrap_explain_tokens(&stmt);
+fn read_only_unsafe_reason(scanned: &ScannedStatements, source: &str) -> Option<String> {
+    for statement in &scanned.statements {
+        let effective = unwrap_explain_tokens(&statement.tokens, source);
         let Some(first) = effective.first() else {
             continue;
         };
-        if first.kind != SqlTokenKind::Ident {
+        if first.kind != TokenKind::Ident {
             continue;
         }
-        if first.text.eq_ignore_ascii_case("DO") {
+        let word = first.text(source);
+        if word.eq_ignore_ascii_case("DO") {
             return Some(
                 "DO statements are refused on a read-only connection because DO bodies can call functions with side effects; read_only is a client-side guardrail, not a sandbox, so use a least-privilege database role for isolation"
                     .to_string(),
             );
         }
-        if first.text.eq_ignore_ascii_case("COPY") {
+        if word.eq_ignore_ascii_case("COPY") {
             return Some(
                 "COPY statements with FROM, PROGRAM, or file targets are refused on a read-only connection; read_only is a client-side guardrail, not a sandbox, so use a least-privilege database role for isolation"
                     .to_string(),
@@ -1232,6 +1130,91 @@ pub fn read_only_violation_reason(query: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Lexes `query` once and returns the COPY, read-only, or unterminated-text refusal.
+///
+/// The COPY verdict is checked before the read-only verdict, matching the order the
+/// connection used when each guard lexed the statement separately.
+pub(crate) fn sql_guard_violation(
+    query: &str,
+    standard_conforming_strings: bool,
+    check_read_only: bool,
+) -> Option<SqlGuardViolation> {
+    let dialect = DialectConfig::sql_postgres(standard_conforming_strings);
+    let scanned = scan_guard_statements(query, dialect);
+    if let Some((kind, offset)) = scanned.first_error {
+        return Some(SqlGuardViolation::UnterminatedQueryText(
+            unterminated_message(kind, offset),
+        ));
+    }
+    if let Some(reason) = copy_streaming_reason(&scanned, query) {
+        return Some(SqlGuardViolation::CopyStreaming(reason));
+    }
+    if check_read_only {
+        if let Some(reason) = read_only_unsafe_reason(&scanned, query) {
+            return Some(SqlGuardViolation::ReadOnly(reason));
+        }
+    }
+    None
+}
+
+/// Checks whether a PostgreSQL query uses `COPY ... TO STDOUT` or `COPY ... FROM STDIN`.
+///
+/// The PostgreSQL wire driver does not implement `CopyOut` / `CopyIn` streaming, so these
+/// statements are refused client-side before sending on every connection.
+///
+/// This wrapper assumes `standard_conforming_strings = on`. Use
+/// [`unsupported_copy_reason_with_scs`] to follow the server-reported value.
+#[cfg(test)]
+fn unsupported_copy_reason(query: &str) -> Option<String> {
+    unsupported_copy_reason_with_scs(query, true)
+}
+
+/// Like [`unsupported_copy_reason`], using the server's `standard_conforming_strings` setting.
+///
+/// Unterminated strings, quoted identifiers, block comments, and dollar-quoted
+/// strings make the statement unclassifiable, so the check fails closed.
+#[cfg(test)]
+pub(crate) fn unsupported_copy_reason_with_scs(
+    query: &str,
+    standard_conforming_strings: bool,
+) -> Option<String> {
+    let dialect = DialectConfig::sql_postgres(standard_conforming_strings);
+    let scanned = scan_guard_statements(query, dialect);
+    if let Some((kind, offset)) = scanned.first_error {
+        return Some(unterminated_guard_reason("COPY", kind, offset));
+    }
+    copy_streaming_reason(&scanned, query)
+}
+
+/// Checks whether a PostgreSQL query contains statements refused on a read-only connection.
+///
+/// Refuses `COPY ... FROM`, `COPY ... TO PROGRAM`, file-target `COPY`, and `DO` blocks
+/// (including inside `EXPLAIN`) because `DO` bodies can call functions with side effects.
+///
+/// This wrapper assumes `standard_conforming_strings = on`. Use
+/// [`read_only_violation_reason_with_scs`] to follow the server-reported value.
+#[cfg(test)]
+fn read_only_violation_reason(query: &str) -> Option<String> {
+    read_only_violation_reason_with_scs(query, true)
+}
+
+/// Like [`read_only_violation_reason`], using the server's `standard_conforming_strings` setting.
+///
+/// Unterminated strings, quoted identifiers, block comments, and dollar-quoted
+/// strings make the statement unclassifiable, so the check fails closed.
+#[cfg(test)]
+pub(crate) fn read_only_violation_reason_with_scs(
+    query: &str,
+    standard_conforming_strings: bool,
+) -> Option<String> {
+    let dialect = DialectConfig::sql_postgres(standard_conforming_strings);
+    let scanned = scan_guard_statements(query, dialect);
+    if let Some((kind, offset)) = scanned.first_error {
+        return Some(unterminated_guard_reason("read-only", kind, offset));
+    }
+    read_only_unsafe_reason(&scanned, query)
 }
 
 #[cfg(test)]
@@ -1964,5 +1947,427 @@ mod tests {
         assert_eq!(prep_cr.statement, "SELECT 1 -- x\r; SELECT $1");
         let prep_e = prepare_postgres_statement("SELECT E'\\'$p', $p", &p).unwrap();
         assert_eq!(prep_e.statement, "SELECT E'\\'$p', $1");
+    }
+
+    #[test]
+    fn rewrites_skip_sql_prefixed_literals_and_doubled_quotes() {
+        let p = params(&[("p", json!(1))]);
+        let query = "SELECT 'a''$p', E'$p\\'', U&'$p', U&\"$p\", B'$p', X'$p', N'$p', $p";
+        let prepared = prepare_postgres_statement(query, &p).expect("prepare should succeed");
+
+        assert_eq!(
+            prepared.statement,
+            "SELECT 'a''$p', E'$p\\'', U&'$p', U&\"$p\", B'$p', X'$p', N'$p', $1"
+        );
+    }
+
+    #[test]
+    fn rewrites_handle_unicode_and_digit_dollar_quote_tags() {
+        let p = params(&[("p", json!(1))]);
+        let query = "SELECT 1$$a$$, $é$ $p $é$, $tag$ $p $tag$, $p";
+        let prepared = prepare_postgres_statement(query, &p).expect("prepare should succeed");
+
+        assert_eq!(
+            prepared.statement,
+            "SELECT 1$$a$$, $é$ $p $é$, $tag$ $p $tag$, $1"
+        );
+    }
+
+    #[test]
+    fn standard_conforming_strings_controls_backslash_string_escapes() {
+        let p = params(&[("p", json!(1))]);
+        let query = "SELECT 'a\\'b', $p";
+
+        // With scs=on the second quote closes the string, so the trailing quote
+        // opens an unterminated string and the final `$p` is not rewritten.
+        let on = prepare_postgres_statement_with_scs(query, &p, true).unwrap();
+        assert_eq!(on.statement, query);
+
+        // With scs=off the backslash escapes the quote, the string is valid, and
+        // the final placeholder is rewritten.
+        let off = prepare_postgres_statement_with_scs(query, &p, false).unwrap();
+        assert_eq!(off.statement, "SELECT 'a\\'b', $1");
+
+        // E'...' always honors backslash escapes, independent of scs.
+        let e_query = "SELECT E'a\\'b', $p";
+        assert_eq!(
+            prepare_postgres_statement_with_scs(e_query, &p, true)
+                .unwrap()
+                .statement,
+            "SELECT E'a\\'b', $1"
+        );
+        assert_eq!(
+            prepare_postgres_statement_with_scs(e_query, &p, false)
+                .unwrap()
+                .statement,
+            "SELECT E'a\\'b', $1"
+        );
+
+        // N'...' follows the same rule as a plain '...' literal.
+        let n_query = "SELECT N'a\\'b', $p";
+        assert_eq!(
+            prepare_postgres_statement_with_scs(n_query, &p, true)
+                .unwrap()
+                .statement,
+            n_query
+        );
+        assert_eq!(
+            prepare_postgres_statement_with_scs(n_query, &p, false)
+                .unwrap()
+                .statement,
+            "SELECT N'a\\'b', $1"
+        );
+    }
+
+    #[test]
+    fn rewrites_support_unicode_parameter_names() {
+        let prepared = prepare_postgres_statement(
+            "SELECT $hé, $p",
+            &params(&[("hé", json!(1)), ("p", json!(2))]),
+        )
+        .expect("prepare should succeed");
+
+        assert_eq!(
+            prepared.statement, "SELECT $1, $2",
+            "non-ASCII parameter names must not be split into a parameter plus identifier bytes"
+        );
+    }
+
+    #[test]
+    fn rewrites_skip_nested_block_comments() {
+        let p = params(&[("p", json!(1))]);
+        let prepared =
+            prepare_postgres_statement("SELECT /* outer /* $p */ still */ $p", &p).unwrap();
+
+        assert_eq!(prepared.statement, "SELECT /* outer /* $p */ still */ $1");
+    }
+
+    #[test]
+    fn age_percent_placeholder_skips_tagged_quoted_and_commented_bodies() {
+        let p = params(&[("p", json!("body"))]);
+        let query = "SELECT * FROM cypher('g', $body$ RETURN '$p %s', E'%s' $body$, %s) AS (v agtype) -- %s\n";
+        let prepared = prepare_postgres_statement(query, &p).expect("prepare should succeed");
+
+        assert_eq!(
+            prepared.statement,
+            "SELECT * FROM cypher('g', $body$ RETURN '$p %s', E'%s' $body$, $1) AS (v agtype) -- %s\n"
+        );
+    }
+
+    #[test]
+    fn guards_fail_closed_on_unterminated_tokens() {
+        for (query, construct, offset) in [
+            ("SELECT 'unterminated", "unterminated string literal", 7),
+            ("SELECT \"unterminated", "unterminated quoted identifier", 7),
+            ("SELECT /* unterminated", "unterminated block comment", 7),
+            ("DO $$ unterminated", "unterminated dollar-quoted string", 3),
+        ] {
+            let copy = unsupported_copy_reason(query)
+                .unwrap_or_else(|| panic!("COPY guard must refuse {query}"));
+            assert!(copy.contains(construct), "{copy}");
+            assert!(
+                copy.contains(&format!("byte offset {offset}")),
+                "expected byte offset {offset} in {copy}"
+            );
+            let read_only = read_only_violation_reason(query)
+                .unwrap_or_else(|| panic!("read-only guard must refuse {query}"));
+            assert!(read_only.contains(construct), "{read_only}");
+            assert!(
+                read_only.contains(&format!("byte offset {offset}")),
+                "expected byte offset {offset} in {read_only}"
+            );
+        }
+
+        assert!(unsupported_copy_reason("SELECT 1").is_none());
+        assert!(read_only_violation_reason("SELECT 1").is_none());
+    }
+
+    #[test]
+    fn guard_scs_flag_controls_backslash_string_termination() {
+        let query = "SELECT 'a\\'b'";
+
+        for reason in [
+            unsupported_copy_reason_with_scs(query, true)
+                .expect("COPY guard must refuse the scs=on form"),
+            read_only_violation_reason_with_scs(query, true)
+                .expect("read-only guard must refuse the scs=on form"),
+        ] {
+            assert!(reason.contains("unterminated string literal"), "{reason}");
+            assert!(reason.contains("byte offset 11"), "{reason}");
+        }
+
+        assert!(unsupported_copy_reason_with_scs(query, false).is_none());
+        assert!(read_only_violation_reason_with_scs(query, false).is_none());
+    }
+
+    #[test]
+    fn age_placeholder_inside_dollar_quote_is_not_rewritten_with_scs_off() {
+        let query = "SELECT * FROM cypher('g', $body$ RETURN '$p %s' $body$, %s) AS (v agtype)";
+        let prepared =
+            prepare_postgres_statement_with_scs(query, &params(&[("p", json!("body"))]), false)
+                .expect("prepare should succeed with scs=off");
+
+        assert_eq!(
+            prepared.statement,
+            "SELECT * FROM cypher('g', $body$ RETURN '$p %s' $body$, $1) AS (v agtype)"
+        );
+        assert_eq!(
+            prepared.placeholder_style,
+            ParameterPlaceholderStyle::AgeParameterMap
+        );
+    }
+
+    #[test]
+    fn unused_parameter_keys_are_ignored() {
+        // Plain PostgreSQL ignores extra keys in the map; only placeholders that
+        // the statement actually references are bound.
+        let prepared = prepare_postgres_statement("SELECT 1 AS v", &params(&[("1", json!(1))]))
+            .expect("unused keys must not be rejected");
+        assert_eq!(prepared.statement, "SELECT 1 AS v");
+        assert!(!prepared.is_parameterized());
+        assert_eq!(prepared.placeholder_style, ParameterPlaceholderStyle::None);
+
+        let prepared = prepare_postgres_statement(
+            "SELECT $p AS v",
+            &params(&[("p", json!(1)), ("a-b", json!(2)), ("", json!(3))]),
+        )
+        .expect("unused invalid keys must not be rejected");
+        assert_eq!(prepared.statement, "SELECT $1 AS v");
+        assert_eq!(prepared.placeholder_style, ParameterPlaceholderStyle::Named);
+    }
+
+    #[test]
+    fn unreferenceable_placeholders_are_rejected_with_invalid_input() {
+        // A positional placeholder cannot be bound from a named map: leaving it
+        // untouched would silently bind `$1` to an unrelated value or reach the
+        // server as an unbound parameter.
+        let error = prepare_postgres_statement("SELECT $1::text AS v", &params(&[("1", json!(1))]))
+            .expect_err("a positional placeholder with a named map must be rejected");
+        match &error {
+            NetError::InvalidParameterName(message) => {
+                assert!(message.contains("$1"), "{message}");
+                assert!(message.contains("named map"), "{message}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        assert_eq!(error.code(), voyager_ogm::ErrorCode::InvalidInput);
+
+        // A referenced name that is not a valid identifier cannot be bound.
+        let error = prepare_postgres_statement("SELECT $€ AS v", &params(&[("€", json!(1))]))
+            .expect_err("a referenced non-identifier must be rejected");
+        match &error {
+            NetError::InvalidParameterName(message) => {
+                assert!(message.contains("invalid parameter name"), "{message}");
+                assert!(message.contains("€"), "{message}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        assert_eq!(error.code(), voyager_ogm::ErrorCode::InvalidInput);
+
+        // A referenced name that is absent from the map cannot be bound either.
+        let error = prepare_postgres_statement("SELECT $p AS v", &params(&[("q", json!(1))]))
+            .expect_err("a referenced name missing from the map must be rejected");
+        match &error {
+            NetError::InvalidParameterName(message) => {
+                assert!(message.contains("$p"), "{message}");
+                assert!(
+                    message.contains("not present in the parameter map"),
+                    "{message}"
+                );
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        assert_eq!(error.code(), voyager_ogm::ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn sql_guard_violation_reports_unterminated_copy_read_only_precedence_and_shipped_messages() {
+        // Unterminated text wins over the COPY and read-only verdicts.
+        let query = "COPY (SELECT 1) TO PROGRAM 'x'; SELECT 'x";
+        let offset = query.rfind('\'').expect("quote offset");
+        assert_eq!(
+            sql_guard_violation(query, true, true),
+            Some(SqlGuardViolation::UnterminatedQueryText(format!(
+                "unterminated string literal in query text at byte offset {offset} (syntax error); the statement is refused before it is sent because it cannot be classified safely"
+            )))
+        );
+
+        // COPY streaming wins over the read-only verdict and is checked even
+        // when read-only checks are disabled.
+        let copy_stdout = "COPY (SELECT 1) TO STDOUT";
+        let expected_copy = Some(SqlGuardViolation::CopyStreaming(
+            "COPY ... TO STDOUT streaming is not supported by the PostgreSQL driver; use SELECT to query rows instead"
+                .to_string(),
+        ));
+        assert_eq!(sql_guard_violation(copy_stdout, true, true), expected_copy);
+        assert_eq!(
+            sql_guard_violation(copy_stdout, true, false),
+            Some(SqlGuardViolation::CopyStreaming(
+                "COPY ... TO STDOUT streaming is not supported by the PostgreSQL driver; use SELECT to query rows instead"
+                    .to_string(),
+            ))
+        );
+
+        let copy_stdin = "COPY zz_target FROM STDIN";
+        assert_eq!(
+            sql_guard_violation(copy_stdin, true, false),
+            Some(SqlGuardViolation::CopyStreaming(
+                "COPY ... FROM STDIN streaming is not supported by the PostgreSQL driver; use SELECT or parameterized queries instead"
+                    .to_string(),
+            ))
+        );
+
+        // Read-only refusals carry the shipped message and disappear when the
+        // read-only check is disabled.
+        let do_block = "DO $$ BEGIN PERFORM 1; END $$";
+        assert_eq!(
+            sql_guard_violation(do_block, true, true),
+            Some(SqlGuardViolation::ReadOnly(
+                "DO statements are refused on a read-only connection because DO bodies can call functions with side effects; read_only is a client-side guardrail, not a sandbox, so use a least-privilege database role for isolation"
+                    .to_string(),
+            ))
+        );
+        assert_eq!(sql_guard_violation(do_block, true, false), None);
+
+        let copy_program = "COPY (SELECT 1) TO PROGRAM 'exit 7'";
+        assert_eq!(
+            sql_guard_violation(copy_program, true, true),
+            Some(SqlGuardViolation::ReadOnly(
+                "COPY statements with FROM, PROGRAM, or file targets are refused on a read-only connection; read_only is a client-side guardrail, not a sandbox, so use a least-privilege database role for isolation"
+                    .to_string(),
+            ))
+        );
+        assert_eq!(sql_guard_violation(copy_program, true, false), None);
+        assert_eq!(sql_guard_violation("SELECT 1", true, true), None);
+    }
+
+    #[test]
+    fn leading_keywords_handle_digit_and_unicode_dollar_tags() {
+        assert_eq!(
+            sql_statement_leading_keywords(
+                "SELECT 1$$a$$; SELECT $é$COPY$é$; COPY users FROM STDIN"
+            ),
+            vec!["SELECT", "SELECT", "COPY"]
+        );
+    }
+
+    /// Golden outputs captured from the hand-written scanner that preceded the
+    /// shared lexer for every pre-existing rewrite test input.
+    #[test]
+    fn lexer_rewrites_match_legacy_golden_outputs() {
+        let cases: &[(&str, &[&str], &str)] = &[
+            (
+                "SELECT * FROM cypher('g', $$ MATCH (n) WHERE n.name = $p0 RETURN n $$, %s) AS (n agtype)",
+                &["p0"],
+                "SELECT * FROM cypher('g', $$ MATCH (n) WHERE n.name = $p0 RETURN n $$, $1) AS (n agtype)",
+            ),
+            (
+                "SELECT * FROM cypher('g', $$ RETURN '$p0 %s' $$, %s) AS (v agtype) -- %s\n",
+                &["p0"],
+                "SELECT * FROM cypher('g', $$ RETURN '$p0 %s' $$, $1) AS (v agtype) -- %s\n",
+            ),
+            (
+                "SELECT * FROM cypher('g', $$ RETURN $p0 $$, %s) AS (v agtype)",
+                &["p0", "p1", "p2"],
+                "SELECT * FROM cypher('g', $$ RETURN $p0 $$, $1) AS (v agtype)",
+            ),
+            (
+                "SELECT * FROM t WHERE a = $p10 AND b = $p1 AND c = $p10 AND d = $p2",
+                &["p1", "p10", "p2"],
+                "SELECT * FROM t WHERE a = $1 AND b = $2 AND c = $1 AND d = $3",
+            ),
+            (
+                "SELECT $$ $p0 $$, '$p0', \"$p0\", /* $p0 */ $p0, my$p0 -- $p0\n",
+                &["p0"],
+                "SELECT $$ $p0 $$, '$p0', \"$p0\", /* $p0 */ $1, my$p0 -- $p0\n",
+            ),
+            ("SELECT $a, $b, $c", &["a", "b", "c"], "SELECT $1, $2, $3"),
+            (
+                "SELECT $bool, $int, $float, $text, $null, $map, $list, $empty, $mixed",
+                &[
+                    "bool", "int", "float", "text", "null", "map", "list", "empty", "mixed",
+                ],
+                "SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9",
+            ),
+            (
+                "SELECT $bools, $ints, $floats, $objects, $nested, $nulls",
+                &["bools", "ints", "floats", "objects", "nested", "nulls"],
+                "SELECT $1, $2, $3, $4, $5, $6",
+            ),
+            (
+                "SELECT $empty, $strings, $numbers, $bools, $nulls, $nested, $maps",
+                &[
+                    "empty", "strings", "numbers", "bools", "nulls", "nested", "maps",
+                ],
+                "SELECT $1, $2, $3, $4, $5, $6, $7",
+            ),
+            (
+                "SELECT $empty::jsonb, $ints::jsonb, $plain :: jsonb, $array_cast::bigint[], \
+                     $maps::jsonb, $nested::jsonb",
+                &["empty", "ints", "plain", "array_cast", "maps", "nested"],
+                "SELECT $1::jsonb, $2::jsonb, $3 :: jsonb, $4::bigint[], $5::jsonb, $6::jsonb",
+            ),
+            (
+                "SELECT $null::jsonb, $inf, $map",
+                &["null", "inf", "map"],
+                "SELECT $1::jsonb, $2, $3",
+            ),
+            (
+                "SELECT * FROM cypher('g', $$ RETURN 1 $$) AS (v agtype)",
+                &[],
+                "SELECT * FROM cypher('g', $$ RETURN 1 $$) AS (v agtype)",
+            ),
+            (
+                "SELECT $d, $t, $tz, $ts, $tstz, $iv, $neg_iv, $u, $num, $b, $raw_str",
+                &[
+                    "d", "t", "tz", "ts", "tstz", "iv", "neg_iv", "u", "num", "b", "raw_str",
+                ],
+                "SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11",
+            ),
+            (
+                "SELECT $dates, $times, $timetzs, $tss, $tstzs, $ivs, $uuids, $nums, $byteas, $mixed",
+                &[
+                    "dates", "times", "timetzs", "tss", "tstzs", "ivs", "uuids", "nums", "byteas",
+                    "mixed",
+                ],
+                "SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10",
+            ),
+            (
+                "SELECT * FROM cypher('g', $$ RETURN $d, $dec, $u $$, %s) AS (v agtype)",
+                &["d", "dec", "u"],
+                "SELECT * FROM cypher('g', $$ RETURN $d, $dec, $u $$, $1) AS (v agtype)",
+            ),
+            (
+                "SELECT * FROM users WHERE id = $p10 AND age = $p1;",
+                &["p1", "p10"],
+                "SELECT * FROM users WHERE id = $1 AND age = $2;",
+            ),
+            (
+                "SELECT * FROM authors WHERE name = $name;",
+                &["name"],
+                "SELECT * FROM authors WHERE name = $1;",
+            ),
+            (
+                "SELECT * FROM t WHERE a = $p10 AND b = $p1 AND c = $p10",
+                &["p1", "p10"],
+                "SELECT * FROM t WHERE a = $1 AND b = $2 AND c = $1",
+            ),
+            (
+                "SELECT 1 -- x\r; SELECT $p",
+                &["p"],
+                "SELECT 1 -- x\r; SELECT $1",
+            ),
+            ("SELECT E'\\'$p', $p", &["p"], "SELECT E'\\'$p', $1"),
+        ];
+
+        for (query, names, expected) in cases {
+            let param_map: HashMap<String, ParamValue> = names
+                .iter()
+                .map(|name| ((*name).to_string(), ParamValue::from(json!(1))))
+                .collect();
+            let prepared =
+                prepare_postgres_statement(query, &param_map).expect("prepare should succeed");
+            assert_eq!(&prepared.statement, expected, "query: {query}");
+        }
     }
 }

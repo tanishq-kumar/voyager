@@ -24,5 +24,6 @@ pub use message::{
 };
 pub use params::{
     ParameterPlaceholderStyle, PreparedPostgresStatement, prepare_postgres_statement,
+    prepare_postgres_statement_with_scs,
 };
 pub use transaction::PostgresTransaction;
