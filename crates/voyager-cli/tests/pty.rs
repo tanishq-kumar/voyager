@@ -223,10 +223,16 @@ fn sigint_during_a_spinner_exits_130_and_clears_the_line() {
         "expected an active spinner before SIGINT: {:?}",
         String::from_utf8_lossy(&bytes)
     );
+    let text = String::from_utf8_lossy(&bytes);
+    let error_at = text
+        .find("cancelled by user (CANCELLED)")
+        .unwrap_or_else(|| panic!("missing cancellation error: {text:?}"));
+    let last_clear = text
+        .rfind("\r\u{1b}[2K")
+        .unwrap_or_else(|| panic!("spinner line was not cleared: {text:?}"));
     assert!(
-        bytes.ends_with(b"\r\x1b[2K"),
-        "final bytes must clear the spinner line: {:?}",
-        String::from_utf8_lossy(&bytes)
+        last_clear < error_at,
+        "spinner must be cleared before the error line: {text:?}"
     );
 }
 

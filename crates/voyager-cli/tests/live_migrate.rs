@@ -133,6 +133,12 @@ fn cli_err_json(args: &[&str]) -> (Option<i32>, Value) {
         full,
         String::from_utf8_lossy(&out.stdout),
     );
+    assert!(
+        out.stdout.is_empty(),
+        "failure wrote a payload to stdout for {:?}: {}",
+        full,
+        String::from_utf8_lossy(&out.stdout),
+    );
     let val: Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|e| {
         panic!(
             "invalid JSON stderr for {:?}: {e}\n{}",
@@ -409,6 +415,7 @@ async fn live_neo4j_cli_migrations_lock_resume_and_drift() {
         cli_err_json(&["migrate", "status", "--uri", &uri, "--dir", dir, "--check"]);
     assert_eq!(status_code, Some(1));
     assert_eq!(status_err["code"], "MIGRATION_CHECK_FAILED");
+    assert!(status_err["context"]["report"].is_object(), "{status_err}");
 
     // 2. Dry run leaves DB clean.
     let dry = cli_ok_json(&["migrate", "apply", "--uri", &uri, "--dir", dir, "--dry-run"]);
@@ -677,6 +684,12 @@ async fn live_neo4j_cli_migrations_lock_resume_and_drift() {
     ]);
     assert_eq!(drift_code, Some(1));
     assert_eq!(drift_err["code"], "MIGRATION_CHECK_FAILED");
+    assert!(drift_err["context"]["report"].is_object(), "{drift_err}");
+    assert_eq!(
+        drift_err["context"]["report"]["has_drift"],
+        Value::Bool(true),
+        "{drift_err}"
+    );
 
     // 8. Downgrade back to base.
     let down = cli_ok_json(&[
@@ -818,8 +831,22 @@ async fn live_falkordb_cli_migrations_round_trip() {
 
     let applied = cli_ok_json(&["migrate", "apply", "--uri", &uri, "--dir", dir]);
     assert_eq!(applied["applied_revisions"], json!(["0001_fk"]));
+    assert_eq!(applied["engine"], "falkordb");
+    assert_eq!(applied["protocol"], "redis");
+    assert_eq!(applied["engine_target"], "falkordb");
+    assert_eq!(applied["plan"]["engine_target"], "falkordb");
+    assert!(applied["plan"].get("engine").is_none(), "{applied}");
     let noop = cli_ok_json(&["migrate", "apply", "--uri", &uri, "--dir", dir]);
     assert_eq!(noop["executed_statements"], 0);
+
+    let status = cli_ok_json(&["migrate", "status", "--uri", &uri, "--dir", dir]);
+    assert_eq!(status["engine"], "falkordb");
+    assert_eq!(status["protocol"], "redis");
+    assert_eq!(status["engine_target"], "falkordb");
+    let plan = cli_ok_json(&["migrate", "plan", "--uri", &uri, "--dir", dir]);
+    assert_eq!(plan["engine"], "falkordb");
+    assert_eq!(plan["protocol"], "redis");
+    assert_eq!(plan["engine_target"], "falkordb");
 
     let parsed_uri = ParsedUri::parse(&uri).unwrap();
     acquire_migration_lock(&parsed_uri, Some(&graph), "fk-holder", 30)

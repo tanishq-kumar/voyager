@@ -7,7 +7,7 @@ use std::io::{self, BufRead, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -21,6 +21,23 @@ use crate::{OutputFormat, render_json};
 static STDERR_GUARD: Mutex<()> = Mutex::new(());
 /// Whether a spinner thread currently owns the status line on stderr.
 static SPINNER_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Resolved output format for the active command (0 = text, 1 = JSON).
+static ACTIVE_OUTPUT_FORMAT: AtomicU8 = AtomicU8::new(0);
+
+/// Records the resolved output format as soon as it is known, before dispatch.
+pub(crate) fn set_active_output_format(format: OutputFormat) {
+    ACTIVE_OUTPUT_FORMAT.store(
+        match format {
+            OutputFormat::Text => 0,
+            OutputFormat::Json => 1,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+fn active_output_is_json() -> bool {
+    ACTIVE_OUTPUT_FORMAT.load(Ordering::Relaxed) == 1
+}
 
 /// Color output mode (`--color`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default, ValueEnum)]
@@ -193,6 +210,35 @@ pub(crate) fn write_stderr_line(_color: bool, text: &str) {
 pub(crate) fn clear_spinner_and_exit_130() -> ! {
     if let Ok(_guard) = STDERR_GUARD.try_lock() {
         clear_spinner_locked();
+        if active_output_is_json() {
+            let payload = json!({
+                "code": "CANCELLED",
+                "severity": "error",
+                "message": "cancelled by user",
+                "cause_kind": "user",
+                "context": {},
+                "docs_url": null,
+                "warnings": [],
+            });
+            let mut err = io::stderr().lock();
+            let _ = writeln!(err, "{}", render_json(&payload));
+            let _ = err.flush();
+        }
+    } else if active_output_is_json() {
+        // JSON mode has no spinner and no concurrent progress output, so a best-effort
+        // write without the guard still leaves one parseable error object on stderr.
+        let payload = json!({
+            "code": "CANCELLED",
+            "severity": "error",
+            "message": "cancelled by user",
+            "cause_kind": "user",
+            "context": {},
+            "docs_url": null,
+            "warnings": [],
+        });
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "{}", render_json(&payload));
+        let _ = err.flush();
     }
     std::process::exit(i32::from(EXIT_CANCELLED));
 }
