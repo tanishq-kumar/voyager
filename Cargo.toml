@@ -25,6 +25,7 @@ repository = "https://github.com/tanishq-kumar/voyager"
 [workspace.dependencies]
 # Internal workspace crates
 voyager-ogm = { path = "crates/voyager-ogm", version = "0.6.0-alpha.0" }
+voyager-lex = { path = "crates/voyager-lex", version = "0.6.0-alpha.0" }
 # default-features = false here, so a member can choose its own protocols
 # (an inherited dependency cannot turn its defaults off).
 voyager-drivers = { path = "crates/voyager-drivers", version = "0.6.0-alpha.0", default-features = false }

@@ -30,7 +30,9 @@ use crate::postgres::message::{
     AuthenticationRequest, BackendMessage, FrontendMessage, PgDiagnostic, StartupMessage,
     TransactionStatus,
 };
-use crate::postgres::params::{PreparedPostgresStatement, prepare_postgres_statement};
+use crate::postgres::params::{
+    PreparedPostgresStatement, SqlGuardViolation, prepare_postgres_statement_with_scs,
+};
 use crate::stream::{ResultChunk, StreamCursor, StreamOptions};
 use crate::tls::{NetStream, SslMode, SslNegotiation, TlsOptions};
 use crate::uri::ParsedUri;
@@ -266,9 +268,35 @@ pub struct PostgresConnection {
 /// The extended query protocol already rejects multi-statement strings, but the
 /// simple-query path used for parameterless SQL does not. Checking the same
 /// PostgreSQL lexical rules before dispatch keeps both result modes consistent
-/// without trying to merge or return several result sets.
-fn reject_multiple_statements(query: &str, operation: &str) -> Result<()> {
-    if voyager_ogm::migrations::split_raw_statements(query).len() <= 1 {
+/// without trying to merge or return several result sets. The connection's
+/// `standard_conforming_strings` setting decides whether a backslash escapes a
+/// quote, so a single string containing `\';` is not split into two statements
+/// on a server that reports `off`.
+fn reject_multiple_statements(
+    query: &str,
+    operation: &str,
+    standard_conforming_strings: bool,
+) -> Result<()> {
+    let mut statements = 0usize;
+    let mut has_error = false;
+    for statement in voyager_lex::split_statements(
+        query,
+        voyager_lex::DialectConfig::sql_postgres(standard_conforming_strings),
+    ) {
+        has_error |= statement.has_error;
+        if statement.has_code {
+            statements += 1;
+        }
+    }
+    if has_error {
+        if let Some(message) = crate::postgres::params::unterminated_query_text_message(
+            query,
+            standard_conforming_strings,
+        ) {
+            return Err(NetError::UnterminatedQueryText(message));
+        }
+    }
+    if statements <= 1 {
         return Ok(());
     }
     let message = format!(
@@ -1025,12 +1053,13 @@ impl PostgresConnection {
     /// Executes a simple query string via PostgreSQL Simple Query Protocol (`'Q'`).
     pub async fn execute_simple(&mut self, query: &str) -> Result<QueryResult> {
         let options = ExecuteOptions::default();
-        reject_unsupported_copy_sql(query)?;
-        enforce_read_only_sql_guard(
+        let standard_conforming_strings = self.standard_conforming_strings();
+        enforce_sql_guards(
             self.read_only,
             self.transaction_status != TransactionStatus::Idle,
             &options,
             query,
+            standard_conforming_strings,
         )?;
         self.execute_simple_with_timeout(query, None, &options)
             .await
@@ -1042,13 +1071,6 @@ impl PostgresConnection {
         mode: Option<ResultMode>,
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
-        reject_unsupported_copy_sql(query)?;
-        enforce_read_only_sql_guard(
-            self.read_only,
-            self.transaction_status != TransactionStatus::Idle,
-            options,
-            query,
-        )?;
         let effective_timeout = options.timeout.or(self.query_timeout);
         let cancel = options.cancel.as_ref();
         let mut wire_state = PgWireCancelState::default();
@@ -1475,13 +1497,6 @@ impl PostgresConnection {
         mode: Option<ResultMode>,
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
-        reject_unsupported_copy_sql(&prepared.statement)?;
-        enforce_read_only_sql_guard(
-            self.read_only,
-            self.transaction_status != TransactionStatus::Idle,
-            options,
-            &prepared.statement,
-        )?;
         let effective_timeout = options.timeout.or(self.query_timeout);
         let cancel = options.cancel.as_ref();
         let mut wire_state = PgWireCancelState::default();
@@ -1645,13 +1660,6 @@ impl PostgresConnection {
         mode: Option<ResultMode>,
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
-        reject_unsupported_copy_sql(&prepared.statement)?;
-        enforce_read_only_sql_guard(
-            self.read_only,
-            self.transaction_status != TransactionStatus::Idle,
-            options,
-            &prepared.statement,
-        )?;
         let effective_timeout = options.timeout.or(self.query_timeout);
         let cancel = options.cancel.as_ref();
         let mut wire_state = PgWireCancelState::default();
@@ -1697,6 +1705,16 @@ impl PostgresConnection {
     /// Returns the server parameters collected during handshake.
     pub fn server_parameters(&self) -> &HashMap<String, String> {
         &self.server_parameters
+    }
+
+    /// Returns the server-reported `standard_conforming_strings` setting.
+    ///
+    /// PostgreSQL defaults to `on`, and PostgreSQL 19 removed the `off` mode, so
+    /// an absent parameter means `on`.
+    fn standard_conforming_strings(&self) -> bool {
+        self.server_parameters
+            .get("standard_conforming_strings")
+            .is_none_or(|value| !value.eq_ignore_ascii_case("off"))
     }
 
     /// Returns the backend process ID.
@@ -1809,7 +1827,8 @@ impl PostgresConnection {
         }
 
         let start_time = Instant::now();
-        let prepared = prepare_postgres_statement(query, params)?;
+        let prepared =
+            prepare_postgres_statement_with_scs(query, params, self.standard_conforming_strings())?;
         let parameter_count = prepared.parameter_values.len();
         let key = StatementKey::new(&prepared);
         let mut retried_invalid_statement = false;
@@ -2390,46 +2409,40 @@ impl PostgresConnection {
     }
 }
 
-/// Refuses `COPY ... TO STDOUT` and `COPY ... FROM STDIN` streaming on every PostgreSQL
-/// connection before any bytes are sent on the wire so the protocol cannot desync.
-fn reject_unsupported_copy_sql(statement: &str) -> Result<()> {
-    if let Some(feature) = crate::postgres::params::unsupported_copy_reason(statement) {
-        return Err(NetError::CoreError(
-            voyager_ogm::Error::UnsupportedFeature {
-                dialect: "postgresql".to_string(),
-                feature,
-            },
-        ));
-    }
-    Ok(())
-}
-
-/// Refuses server-side program or side-effect execution that a read-only transaction does not block.
+/// Refuses statements that cannot be safely sent on this PostgreSQL connection.
 ///
-/// `DO` bodies are always refused on read-only connections because they can invoke functions with
-/// side effects; `COPY ... FROM`, `COPY ... TO PROGRAM`, and file-target `COPY` are refused.
-fn reject_read_only_unsafe_sql(statement: &str) -> Result<()> {
-    if let Some(reason) = crate::postgres::params::read_only_violation_reason(statement) {
-        return Err(NetError::ReadOnlyViolation(reason));
-    }
-    Ok(())
-}
-
-fn enforce_read_only_sql_guard(
+/// One lexical pass produces both the always-on COPY verdict and, when the connection
+/// resolves to read-only, the read-only verdict. `COPY` streaming is still reported
+/// before a read-only refusal so the error precedence is unchanged.
+fn enforce_sql_guards(
     connection_read_only: bool,
     in_transaction: bool,
     options: &ExecuteOptions,
     statement: &str,
+    standard_conforming_strings: bool,
 ) -> Result<bool> {
     let effective_read_only = crate::engine::resolve_read_only_mode(
         connection_read_only,
         in_transaction,
         options.read_only,
     )?;
-    if effective_read_only {
-        reject_read_only_unsafe_sql(statement)?;
+    match crate::postgres::params::sql_guard_violation(
+        statement,
+        standard_conforming_strings,
+        effective_read_only,
+    ) {
+        Some(SqlGuardViolation::UnterminatedQueryText(message)) => {
+            Err(NetError::UnterminatedQueryText(message))
+        }
+        Some(SqlGuardViolation::CopyStreaming(feature)) => Err(NetError::CoreError(
+            voyager_ogm::Error::UnsupportedFeature {
+                dialect: "postgresql".to_string(),
+                feature,
+            },
+        )),
+        Some(SqlGuardViolation::ReadOnly(reason)) => Err(NetError::ReadOnlyViolation(reason)),
+        None => Ok(effective_read_only),
     }
-    Ok(effective_read_only)
 }
 
 #[async_trait]
@@ -2439,15 +2452,21 @@ impl AsyncConnection for PostgresConnection {
         query: &str,
         params: &HashMap<String, ParamValue>,
     ) -> Result<QueryResult> {
-        let prepared = prepare_postgres_statement(query, params)?;
-        reject_multiple_statements(&prepared.statement, "execute()")?;
+        let standard_conforming_strings = self.standard_conforming_strings();
+        let prepared =
+            prepare_postgres_statement_with_scs(query, params, standard_conforming_strings)?;
+        reject_multiple_statements(
+            &prepared.statement,
+            "execute()",
+            standard_conforming_strings,
+        )?;
         let options = ExecuteOptions::default();
-        reject_unsupported_copy_sql(&prepared.statement)?;
-        let effective_ro = enforce_read_only_sql_guard(
+        let effective_ro = enforce_sql_guards(
             self.read_only,
             self.transaction_status != TransactionStatus::Idle,
             &options,
             &prepared.statement,
+            standard_conforming_strings,
         )?;
         if self.needs_autocommit_read_only(&options)? {
             return self
@@ -2484,14 +2503,20 @@ impl AsyncConnection for PostgresConnection {
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
         let warnings = self.validate_execute_options(options)?;
-        let prepared = prepare_postgres_statement(query, params)?;
-        reject_multiple_statements(&prepared.statement, "execute()")?;
-        reject_unsupported_copy_sql(&prepared.statement)?;
-        let effective_ro = enforce_read_only_sql_guard(
+        let standard_conforming_strings = self.standard_conforming_strings();
+        let prepared =
+            prepare_postgres_statement_with_scs(query, params, standard_conforming_strings)?;
+        reject_multiple_statements(
+            &prepared.statement,
+            "execute()",
+            standard_conforming_strings,
+        )?;
+        let effective_ro = enforce_sql_guards(
             self.read_only,
             self.transaction_status != TransactionStatus::Idle,
             options,
             &prepared.statement,
+            standard_conforming_strings,
         )?;
         let mut result = if self.needs_autocommit_read_only(options)? {
             // Non-parameterized statements also take the extended path: a simple
@@ -2519,13 +2544,15 @@ impl AsyncConnection for PostgresConnection {
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
         let warnings = self.validate_execute_options(options)?;
-        let prepared = prepare_postgres_statement(query, params)?;
-        reject_unsupported_copy_sql(&prepared.statement)?;
-        enforce_read_only_sql_guard(
+        let standard_conforming_strings = self.standard_conforming_strings();
+        let prepared =
+            prepare_postgres_statement_with_scs(query, params, standard_conforming_strings)?;
+        enforce_sql_guards(
             self.read_only,
             self.transaction_status != TransactionStatus::Idle,
             options,
             &prepared.statement,
+            standard_conforming_strings,
         )?;
         let mut result = if self.needs_autocommit_read_only(options)? {
             self.execute_extended_read_only_autocommit_with_timeout(&prepared, Some(mode), options)
@@ -2723,12 +2750,13 @@ impl AsyncConnection for PostgresConnection {
         exec_options: &ExecuteOptions,
     ) -> Result<(StreamCursor, Vec<DriverWarning>)> {
         let warnings = self.validate_execute_options(exec_options)?;
-        reject_unsupported_copy_sql(query)?;
-        enforce_read_only_sql_guard(
+        let standard_conforming_strings = self.standard_conforming_strings();
+        enforce_sql_guards(
             self.read_only,
             self.transaction_status != TransactionStatus::Idle,
             exec_options,
             query,
+            standard_conforming_strings,
         )?;
         let fetch_size = i32::try_from(options.validate_fetch_size()?)
             .map_err(|_| NetError::ProtocolError("Stream fetch_size overflows i32".to_string()))?;
@@ -3151,7 +3179,7 @@ mod tests {
             "SELECT 1 /* ; nested /* ; */ still comment */;",
         ] {
             assert!(
-                reject_multiple_statements(single, "execute()").is_ok(),
+                reject_multiple_statements(single, "execute()", true).is_ok(),
                 "{single}"
             );
         }
@@ -3160,7 +3188,7 @@ mod tests {
             "SELECT $$a;b$$; SELECT 2",
             "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1;'; SELECT f()",
         ] {
-            let error = reject_multiple_statements(multi, "execute()")
+            let error = reject_multiple_statements(multi, "execute()", true)
                 .expect_err("multi-statement SQL must be rejected");
             assert_eq!(error.code(), voyager_ogm::ErrorCode::ExecutionError);
             assert!(error.to_string().contains("42601"), "{error}");
@@ -3170,6 +3198,48 @@ mod tests {
                     .contains("execute() accepts a single SQL statement"),
                 "{error}"
             );
+        }
+
+        // With standard_conforming_strings=off a backslash keeps the quote open,
+        // so this is one statement and must not be split at the `;`.
+        let scs_off_single = "SELECT 'a\\';b' AS s";
+        assert!(reject_multiple_statements(scs_off_single, "execute()", false).is_ok());
+        let scs_on_error = reject_multiple_statements(scs_off_single, "execute()", true)
+            .expect_err("scs=on closes the string before the semicolon");
+        assert_eq!(
+            scs_on_error.code(),
+            voyager_ogm::ErrorCode::UnterminatedQueryText
+        );
+        assert!(
+            scs_on_error
+                .to_string()
+                .contains("unterminated string literal"),
+            "{scs_on_error}"
+        );
+    }
+
+    #[test]
+    fn unterminated_text_is_reported_before_the_multi_statement_split() {
+        for query in [
+            "SELECT 1; SELECT 'x",
+            "SELECT 1; SELECT \"x",
+            "SELECT 1; SELECT /* x",
+            "SELECT 1; DO $$ x",
+        ] {
+            let error = reject_multiple_statements(query, "execute()", true)
+                .expect_err("unterminated text must be refused");
+            assert_eq!(
+                error.code(),
+                voyager_ogm::ErrorCode::UnterminatedQueryText,
+                "{query}: {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("the statement is refused before it is sent"),
+                "{query}: {error}"
+            );
+            assert!(!error.to_string().contains("42601"), "{query}: {error}");
         }
     }
 

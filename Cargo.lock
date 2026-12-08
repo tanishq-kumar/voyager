@@ -2914,6 +2914,7 @@ dependencies = [
  "tracing",
  "url",
  "voyager-drivers",
+ "voyager-lex",
  "voyager-ogm",
 ]
 

@@ -435,7 +435,7 @@ impl<'a> Lexer<'a> {
             (b'N' | b'n', Some(b'\'')) => Some(self.scan_quoted(
                 start + 2,
                 b'\'',
-                false,
+                self.dialect.single_quote_backslash_escape,
                 true,
                 TokenKind::NationalStringLit,
                 LexErrorKind::UnterminatedString,
@@ -864,11 +864,11 @@ mod tests {
     #[cfg(feature = "alloc")]
     use crate::dialect::DialectConfig;
     #[cfg(feature = "alloc")]
-    use crate::token::TokenKind;
+    use crate::token::{LexErrorKind, TokenKind};
     #[cfg(feature = "alloc")]
     extern crate std;
     #[cfg(feature = "alloc")]
-    use alloc::{format, vec::Vec};
+    use alloc::{format, vec, vec::Vec};
     #[cfg(feature = "alloc")]
     use std::println;
 
@@ -880,6 +880,39 @@ mod tests {
         assert_eq!(floor_char_boundary(src, 2), 1);
         assert_eq!(floor_char_boundary(src, 3), 3);
         assert_eq!(floor_char_boundary(src, 99), 3);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn national_string_literals_follow_single_quote_backslash_escape() {
+        // scs=off: the backslash escapes the quote, so the literal stays open
+        // until the final quote.
+        let scs_off: Vec<_> = Lexer::new("N'a\\'b'", DialectConfig::SQL_POSTGRES_SCS_OFF)
+            .map(|token| token.kind)
+            .collect();
+        assert_eq!(scs_off, vec![TokenKind::NationalStringLit]);
+
+        // scs=on: the backslash is literal, the quote after it closes the
+        // literal, and the trailing `b'` is an unterminated bit-string literal.
+        let scs_on: Vec<_> = Lexer::new("N'a\\'b'", DialectConfig::SQL_POSTGRES)
+            .map(|token| token.kind)
+            .collect();
+        assert_eq!(scs_on.len(), 2, "{scs_on:?}");
+        assert_eq!(scs_on[0], TokenKind::NationalStringLit);
+        assert!(
+            matches!(
+                scs_on[1],
+                TokenKind::Error(LexErrorKind::UnterminatedString)
+            ),
+            "{scs_on:?}"
+        );
+
+        // A semicolon inside the escaped quote stays inside the literal on scs=off.
+        let scs_off_semicolon: Vec<_> =
+            Lexer::new("N'a\\';b'", DialectConfig::SQL_POSTGRES_SCS_OFF)
+                .map(|token| token.kind)
+                .collect();
+        assert_eq!(scs_off_semicolon, vec![TokenKind::NationalStringLit]);
     }
 
     #[cfg(feature = "alloc")]

@@ -963,6 +963,8 @@ _NON_TRANSPORT_ERROR_CODES: frozenset[str] = frozenset(
         "READ_ONLY_UNSUPPORTED",
         "DESTRUCTIVE_OPERATION_BLOCKED",
         "POSTGRES_PGQ_UNAVAILABLE",
+        "INVALID_INPUT",
+        "UNTERMINATED_QUERY_TEXT",
     }
 )
 

@@ -165,6 +165,15 @@ pub enum NetError {
     #[error("Read-only violation: {0}")]
     ReadOnlyViolation(String),
 
+    /// PostgreSQL or Apache AGE query text ends inside a string, quoted identifier, comment, or
+    /// dollar-quoted string, so the driver cannot classify it for COPY or read-only guardrails.
+    #[error("Unterminated query text: {0}")]
+    UnterminatedQueryText(String),
+
+    /// A parameter map key is not a placeholder-shaped identifier.
+    #[error("Invalid parameter name: {0}")]
+    InvalidParameterName(String),
+
     /// Target PostgreSQL server lacks SQL/PGQ property graph support.
     #[error("{message}")]
     PostgresPgqUnavailable {
@@ -335,6 +344,8 @@ impl NetError {
             Self::Cancelled(_) => voyager_ogm::ErrorCode::Cancelled,
             Self::UnsupportedOption(_) => voyager_ogm::ErrorCode::UnsupportedOption,
             Self::ReadOnlyViolation(_) => voyager_ogm::ErrorCode::ReadOnlyViolation,
+            Self::UnterminatedQueryText(_) => voyager_ogm::ErrorCode::UnterminatedQueryText,
+            Self::InvalidParameterName(_) => voyager_ogm::ErrorCode::InvalidInput,
             Self::PostgresPgqUnavailable { .. } => voyager_ogm::ErrorCode::PostgresPgqUnavailable,
         }
     }
