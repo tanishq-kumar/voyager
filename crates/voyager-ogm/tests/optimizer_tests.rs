@@ -291,6 +291,121 @@ fn test_optimizer_functions_over_parameters_hoisting() {
 }
 
 #[test]
+fn test_optimizer_predicate_pushdown_stops_at_with_barrier() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .match_node(Some("p"), vec!["Person"])
+        .r#with()
+        .field("p", "", None::<&str>)
+        .r#match()
+        .node(Some("q"), vec!["Person"])
+        .where_eq("p", "name", "Alice")
+        .field("p", "name", Some("name"));
+    let (mut arena, root) = builder.build();
+    AstOptimizer::new(OptimizationLevel::Standard)
+        .optimize(&mut arena, root)
+        .unwrap();
+    let statement = CypherEmitter::new()
+        .visit_query(&arena, root)
+        .unwrap()
+        .statement;
+    assert!(!statement.contains("(p:Person {name:"), "{statement}");
+    assert!(
+        statement.contains("MATCH (q:Person) WHERE p.name = $__v0"),
+        "{statement}"
+    );
+}
+
+#[test]
+fn test_optimizer_predicate_pushdown_stops_at_unwind_barrier() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("p"), vec!["Person"]);
+    builder.unwind_param("items", "item");
+    builder
+        .match_node(Some("q"), vec!["Person"])
+        .where_eq("p", "name", "Alice")
+        .field("p", "name", Some("name"));
+    let (mut arena, root) = builder.build();
+    AstOptimizer::new(OptimizationLevel::Standard)
+        .optimize(&mut arena, root)
+        .unwrap();
+    let statement = CypherEmitter::new()
+        .visit_query(&arena, root)
+        .unwrap()
+        .statement;
+    assert!(!statement.contains("(p:Person {name:"), "{statement}");
+    assert!(statement.contains("WHERE p.name = $"), "{statement}");
+}
+
+#[test]
+fn test_optimizer_predicate_pushdown_stops_at_load_csv_barrier() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .match_node(Some("p"), vec!["Person"])
+        .load_csv("file:///people.csv", true, "row")
+        .r#match()
+        .node(Some("q"), vec!["Person"])
+        .where_eq("p", "name", "Alice")
+        .field("p", "name", Some("name"));
+    let (mut arena, root) = builder.build();
+    AstOptimizer::new(OptimizationLevel::Standard)
+        .optimize(&mut arena, root)
+        .unwrap();
+    let statement = CypherEmitter::new()
+        .visit_query(&arena, root)
+        .unwrap()
+        .statement;
+    assert!(!statement.contains("(p:Person {name:"), "{statement}");
+    assert!(statement.contains("WHERE p.name = $"), "{statement}");
+}
+
+#[test]
+fn test_optimizer_predicate_pushdown_stops_at_mutation_barrier() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .match_node(Some("p"), vec!["Person"])
+        .set_property("p", "age", 30i64)
+        .match_node(Some("q"), vec!["Person"])
+        .where_eq("p", "name", "Alice")
+        .field("p", "name", Some("name"));
+    let (mut arena, root) = builder.build();
+    AstOptimizer::new(OptimizationLevel::Standard)
+        .optimize(&mut arena, root)
+        .unwrap();
+    let statement = CypherEmitter::new()
+        .visit_query(&arena, root)
+        .unwrap()
+        .statement;
+    assert!(!statement.contains("(p:Person {name:"), "{statement}");
+    assert!(statement.contains("WHERE p.name = $"), "{statement}");
+}
+
+#[test]
+fn test_optimizer_aggressive_pruning_keeps_variables_used_across_with() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .match_node(Some("p"), vec!["Person"])
+        .r#with()
+        .field("p", "name", Some("name"))
+        .r#match()
+        .node(Some("q"), vec!["Person"])
+        .where_eq("q", "name", "Alice")
+        .r#return()
+        .field("name", "", None::<&str>)
+        .field("q", "name", None::<&str>);
+    let (mut arena, root) = builder.try_build().unwrap();
+    AstOptimizer::new(OptimizationLevel::Aggressive)
+        .optimize(&mut arena, root)
+        .unwrap();
+    let statement = CypherEmitter::new()
+        .visit_query(&arena, root)
+        .unwrap()
+        .statement;
+    assert!(statement.contains("WITH p.name AS name"), "{statement}");
+    assert!(statement.contains("RETURN name, q.name"), "{statement}");
+}
+
+#[test]
 fn test_optimizer_constant_folding_integer_arithmetic() {
     use voyager_ogm::ast::{BinaryOp, LiteralValue};
 

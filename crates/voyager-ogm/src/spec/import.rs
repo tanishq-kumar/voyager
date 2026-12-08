@@ -4936,6 +4936,41 @@ mod tests {
     }
 
     #[test]
+    fn spec_export_rejects_a_non_canonical_pipeline_order() {
+        let mut builder = crate::builder::QueryBuilder::new();
+        builder
+            .r#match()
+            .node(Some("p"), vec!["Person"])
+            .r#with()
+            .field("p", "", None::<&str>)
+            .r#match()
+            .node(Some("q"), vec!["Person"])
+            .r#return()
+            .field("q", "name", None::<&str>);
+        let (arena, root) = builder.try_build().expect("valid multi-stage pipeline");
+        let error = crate::spec_export::spec_from_ast(&arena, root).unwrap_err();
+        assert!(error.to_string().contains("Query Spec v1 order"), "{error}");
+    }
+
+    #[test]
+    fn spec_export_keeps_a_canonical_single_stage_pipeline() {
+        let mut builder = crate::builder::QueryBuilder::new();
+        builder
+            .r#match()
+            .node(Some("p"), vec!["Person"])
+            .r#with()
+            .field("p", "", None::<&str>)
+            .set_property("p", "age", 1i64)
+            .r#return()
+            .field("p", "name", None::<&str>);
+        let (arena, root) = builder.try_build().expect("valid WITH then SET");
+        let exported = crate::spec_export::spec_from_ast(&arena, root).unwrap();
+        let exported_json = exported.to_json_value();
+        assert!(exported_json["with_clauses"].is_array());
+        assert!(exported_json["mutations"].is_array());
+    }
+
+    #[test]
     fn non_object_document_reports_the_root() {
         let error = build_query(&json!(["spec_version", 1])).unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidSpec);
@@ -5255,7 +5290,7 @@ mod tests {
         let result = compile_cypher(&where_spec).unwrap();
         assert_eq!(
             result.compiled.statement,
-            "MATCH (p:Person) WITH DISTINCT p.city AS city WHERE p.city IS NOT NULL RETURN city"
+            "MATCH (p:Person) WITH p WHERE p.city IS NOT NULL WITH DISTINCT p.city AS city RETURN city"
         );
     }
 
