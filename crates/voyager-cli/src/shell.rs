@@ -103,7 +103,9 @@ pub(crate) async fn run_shell(
         .with_command("shell"));
     }
     let resolved = resolve_connection("shell", &args.connection, &args.guardrails, env_file, out)?;
-    let mut session = ShellSession::connect(resolved, &args, out).await?;
+    let mut session =
+        crate::exec_cmd::run_with_cancel("shell", ShellSession::connect(resolved, &args, out))
+            .await?;
     crate::exec_cmd::set_shell_active(true);
     let result = session.run_repl().await;
     session.shutdown().await;
@@ -1019,7 +1021,6 @@ pub(crate) struct ShellSession {
     completion: Arc<RwLock<CompletionData>>,
     last_result: Option<LastResult>,
     buffer: StatementBuffer,
-    startup_warnings: Vec<String>,
     out: OutputWriter,
 }
 
@@ -1063,13 +1064,10 @@ impl ShellSession {
             completion: Arc::new(RwLock::new(CompletionData::default())),
             last_result: None,
             buffer: StatementBuffer::new(),
-            startup_warnings: Vec::new(),
             out: out.clone(),
         };
         if let Err(error) = session.refresh_schema().await {
-            session
-                .startup_warnings
-                .push(format!("warning: {}", error.message));
+            session.out.warn(&error.message);
         }
         Ok(session)
     }
@@ -1134,8 +1132,8 @@ impl ShellSession {
                     editor = editor.with_history(Box::new(FilteredHistory { inner: history }));
                 }
                 Err(error) => {
-                    self.startup_warnings.push(format!(
-                        "warning: cannot open shell history {}: {error}",
+                    self.out.warn(&format!(
+                        "cannot open shell history {}: {error}",
                         path.display()
                     ));
                 }
@@ -1144,10 +1142,6 @@ impl ShellSession {
         let prompt = ShellPrompt {
             label: self.prompt_label(),
         };
-        let startup_warnings = std::mem::take(&mut self.startup_warnings);
-        for warning in startup_warnings {
-            self.emit(&ShellReply::default().stderr(warning));
-        }
         loop {
             match editor.read_line(&prompt) {
                 Ok(Signal::Success(line)) => {
@@ -1582,8 +1576,8 @@ impl ShellSession {
             options = options.with_read_only(true);
         }
         match explain_plan(&self.resolved, &input, analyze, &options).await {
-            Ok(plan) => {
-                let lines = plan_rows(&plan);
+            Ok(result) => {
+                let lines = plan_rows(&result.plan);
                 ShellReply::default().stdout(list_lines(lines))
             }
             Err(error) => ShellReply::error(&error),
@@ -1715,15 +1709,17 @@ impl ShellSession {
         } else {
             render_buffered_rows(&result.columns, &result.rows, self.format, None, self.out()).text
         };
-        let mut sink = match RowSink::new(Some(Path::new(path))) {
+        let mut sink = match RowSink::new_for("shell", Some(Path::new(path))) {
             Ok(sink) => sink,
-            Err(error) => return ShellReply::error(&io_failure(error)),
+            Err(error) => {
+                return ShellReply::error(&io_failure("shell", Some(Path::new(path)), error));
+            }
         };
         if let Err(error) = write_sink(&mut sink, &text) {
             return ShellReply::error(&error);
         }
         if let Err(error) = sink.commit() {
-            return ShellReply::error(&io_failure(error));
+            return ShellReply::error(&io_failure("shell", Some(Path::new(path)), error));
         }
         ShellReply::default().stdout(format!("exported {} row(s) to {path}\n", result.rows.len()))
     }
