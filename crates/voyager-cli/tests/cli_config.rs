@@ -76,6 +76,8 @@ fn init_generates_valid_voyager_toml_and_pyproject_without_plaintext_secrets() {
 
     let toml_text = fs::read_to_string(proj_a.join("voyager.toml")).unwrap();
     assert!(toml_text.contains("[project]"));
+    // The default `--dir .` names the project after the current directory.
+    assert!(toml_text.contains("name = \"app_a\""), "{toml_text}");
     assert!(toml_text.contains("[migrations]"));
     assert!(toml_text.contains("[defaults]"));
     assert!(toml_text.contains("limit = 100"));
@@ -108,6 +110,136 @@ fn init_generates_valid_voyager_toml_and_pyproject_without_plaintext_secrets() {
     let py_text = fs::read_to_string(proj_b.join("pyproject.toml")).unwrap();
     assert!(py_text.contains("[tool.voyager.defaults]"));
     assert!(py_text.contains("dialect = \"falkordb\""));
+    assert!(py_text.contains("name = \"app_b\""), "{py_text}");
+}
+
+#[test]
+fn trust_requires_yes_when_non_interactive() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("gen.sh"), "echo '{}'\n").unwrap();
+    fs::write(
+        repo.join("voyager.toml"),
+        "[project]\nschema_command = \"sh gen.sh\"\n",
+    )
+    .unwrap();
+
+    let blocked = base_cmd(&repo, &home)
+        .args(["trust", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(blocked.status.code(), Some(2), "{}", stderr(&blocked));
+    let error: Value = serde_json::from_str(&stderr(&blocked)).unwrap();
+    assert_eq!(error["code"], "NON_INTERACTIVE_PROMPT");
+    assert!(
+        error["message"].as_str().unwrap_or("").contains("--yes"),
+        "{error}"
+    );
+    assert!(
+        !home.join(".config/voyager/trusted.toml").exists(),
+        "a declined prompt must not write the trust store"
+    );
+
+    let confirmed = base_cmd(&repo, &home)
+        .args(["trust", "--yes", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(confirmed.status.success(), "{}", stderr(&confirmed));
+    assert!(home.join(".config/voyager/trusted.toml").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn init_force_leaves_a_read_only_config_intact_on_write_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let config = repo.join("voyager.toml");
+    fs::write(&config, "original\n").unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let output = base_cmd(&repo, &home)
+        .args(["init", "--force", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    let error: Value = serde_json::from_str(&stderr(&output)).expect("init error JSON");
+    assert_eq!(error["code"], "INVALID_PATH", "{error}");
+    assert_eq!(fs::read_to_string(&config).unwrap(), "original\n");
+    assert!(
+        fs::read_dir(&repo).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("voyager-tmp-")),
+        "temporary file left behind"
+    );
+
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn trust_refuses_a_read_only_trust_store_with_invalid_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(home.join(".config/voyager")).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("voyager.toml"),
+        "[project]\nschema_command = \"echo ok\"\n",
+    )
+    .unwrap();
+    let trust_store = home.join(".config/voyager/trusted.toml");
+    fs::write(&trust_store, "").unwrap();
+    fs::set_permissions(&trust_store, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let output = base_cmd(&repo, &home)
+        .args(["trust", "--yes", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    let error: Value = serde_json::from_str(&stderr(&output)).expect("trust error JSON");
+    assert_eq!(error["code"], "INVALID_PATH", "{error}");
+    assert_eq!(fs::read_to_string(&trust_store).unwrap(), "");
+
+    fs::set_permissions(&trust_store, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn env_file_inline_comments_are_stripped_from_unquoted_values() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let env_file = repo.join("profile.env");
+    fs::write(&env_file, "VOYAGER_DIALECT=cypher # local override\n").unwrap();
+
+    let output = base_cmd(&repo, &home)
+        .args([
+            "config",
+            "show",
+            "--env-file",
+            env_file.to_str().unwrap(),
+            "-f",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let shown: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(shown["effective"]["dialect"], "cypher", "{shown}");
 }
 
 #[test]
@@ -366,7 +498,7 @@ fn migrate_respects_migrations_section_profile_guardrails_and_trust_boundary() {
 
     // Running `voyager trust` persists trust so subsequent runs no longer need `--trust-schema-command`.
     let trust_out = base_cmd(&repo, &home)
-        .args(["trust", "--format", "json"])
+        .args(["trust", "--yes", "--format", "json"])
         .output()
         .unwrap();
     assert!(trust_out.status.success(), "{}", stderr(&trust_out));
@@ -457,7 +589,7 @@ fn trust_and_list_redact_schema_command_secrets() {
     .unwrap();
 
     let trust_out = base_cmd(&repo, &home)
-        .args(["trust", "--format", "json"])
+        .args(["trust", "--yes", "--format", "json"])
         .output()
         .unwrap();
     assert!(trust_out.status.success(), "{}", stderr(&trust_out));
@@ -616,7 +748,7 @@ fn outside_committed_migrations_dir_is_rescued_by_dir_and_visible_in_config_show
     );
 
     let trust = base_cmd(&repo, &home)
-        .args(["trust", "-f", "json"])
+        .args(["trust", "--yes", "-f", "json"])
         .output()
         .unwrap();
     assert!(trust.status.success(), "{}", stderr(&trust));
@@ -665,7 +797,7 @@ fn trust_binds_uri_reports_stale_in_config_show_and_matches_help() {
     )
     .unwrap();
     let trust_out = base_cmd(&repo, &home)
-        .args(["trust", "-f", "json"])
+        .args(["trust", "--yes", "-f", "json"])
         .output()
         .unwrap();
     assert!(trust_out.status.success(), "{}", stderr(&trust_out));

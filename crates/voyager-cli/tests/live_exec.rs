@@ -853,6 +853,93 @@ fn live_exec_all_modes_pg19() {
     );
 }
 
+/// A positional `-` must read the statement from stdin and really run it.
+///
+/// Every reachable engine is exercised with a statement that needs no fixture, and each
+/// run must return the piped row (a silently skipped live test would report no row).
+#[test]
+fn live_exec_positional_dash_runs_the_piped_statement() {
+    let engines = [
+        Engine::new("Neo4j", 7687, "bolt", Some("neo4j"), "cypher"),
+        Engine::new("Memgraph", 7688, "bolt", None, "cypher"),
+        Engine::new("FalkorDB", 6379, "falkordb", None, "falkordb"),
+        Engine::new("Apache AGE", 5455, "age", Some("postgres"), "age"),
+        Engine::new(
+            "PostgreSQL 19",
+            5456,
+            "postgresql",
+            Some("postgres"),
+            "sql_pgq",
+        ),
+    ];
+
+    let mut checked = 0usize;
+    for engine in engines {
+        if engine.skip() {
+            continue;
+        }
+        let temp = TempDir::new();
+        let graph = unique_prefix("zz_f543b_exec_stdin_");
+        let (uri, statement) = match engine.dialect {
+            "age" | "sql_pgq" => (engine.raw_uri.clone(), "SELECT 1 AS name"),
+            "falkordb" => (
+                format!("{}?graph={graph}", engine.raw_uri),
+                "RETURN 1 AS name",
+            ),
+            _ => (engine.raw_uri.clone(), "RETURN 1 AS name"),
+        };
+
+        let started = std::time::Instant::now();
+        let output = run_with_stdin(
+            temp.path(),
+            &["exec", "-", "--uri", &uri, "--format", "json"],
+            statement.as_bytes(),
+            &[],
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            output.status.success(),
+            "{}: exec - failed: {}",
+            engine.name,
+            stderr(&output)
+        );
+        let payload = json_stdout(&output);
+        assert_eq!(
+            payload["rows"][0]["name"],
+            json!(1),
+            "{}: piped statement did not run: {payload}",
+            engine.name
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(2),
+            "{}: exec - returned in {elapsed:?}, too fast to have reached a database",
+            engine.name
+        );
+        eprintln!("[live] {} exec - took {elapsed:?}", engine.name);
+
+        if engine.dialect == "falkordb" {
+            if let Ok(parsed) = voyager_drivers::ParsedUri::parse(&engine.raw_uri) {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                runtime.block_on(async move {
+                    if let Ok(mut conn) = voyager_drivers::RedisConnection::connect(&parsed).await {
+                        let _ = conn.execute_raw(&["GRAPH.DELETE", &graph]).await;
+                        let _ = conn.close().await;
+                    }
+                });
+            }
+        }
+        checked += 1;
+    }
+
+    assert!(
+        checked > 0,
+        "no engine was reachable; the piped-statement test verified nothing"
+    );
+}
+
 #[test]
 fn live_analyze_write_is_rejected_by_the_server_read_only_mode() {
     let host = host();

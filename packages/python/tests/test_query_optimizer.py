@@ -331,6 +331,27 @@ def test_compile_defaults_standard_and_spec_opt_out():
     assert "{city:" not in compiled_opt_out["statement"]
 
 
+def test_invalid_optimization_level_raises_coded_error():
+    """Verify an unknown optimiser level fails instead of silently falling back to standard."""
+    from voyager_ogm import compile_query_from_spec
+    from voyager_ogm.errors import VoyagerError
+
+    p = Person.alias("p")
+    query = Query.match(p).return_(p.name)
+
+    with pytest.raises(VoyagerError) as fluent_exc:
+        query.optimize("bogus").compile("cypher")
+    assert fluent_exc.value.code == "INVALID_INPUT"
+
+    with pytest.raises(VoyagerError) as compile_exc:
+        query.compile("cypher", optimization_level="minimal")
+    assert compile_exc.value.code == "INVALID_INPUT"
+
+    with pytest.raises(VoyagerError) as spec_exc:
+        compile_query_from_spec(query.to_spec(), "cypher", optimization_level="bogus")
+    assert spec_exc.value.code == "INVALID_INPUT"
+
+
 def test_compile_unknown_dialect_coded_error():
     """Verify every Python compile entry point raises coded UNSUPPORTED_DIALECT errors."""
     from voyager_ogm._voyager_rs import AstExpr, NativeQueryBuilder, compile_query_from_spec
