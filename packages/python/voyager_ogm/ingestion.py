@@ -24,7 +24,7 @@ from voyager_ogm._voyager_rs import (
     compile_bulk_create_rel as _rs_compile_bulk_create_rel,
 )
 from voyager_ogm._voyager_rs import (
-    compile_bulk_merge_create_only as _rs_compile_bulk_merge,
+    compile_bulk_merge_labels as _rs_compile_bulk_merge_labels,
 )
 from voyager_ogm.errors import VoyagerError
 from voyager_ogm.types import serialize_param_value
@@ -542,6 +542,8 @@ def create_bulk_create_plan(
 ) -> BulkIngestionPlan:
     """Creates a bulk creation execution plan.
 
+    Every label declared in ``model.__labels__`` is written, in declaration order.
+
     Args:
         model: The Voyager OGM Node class.
         data: Records or DataFrame to ingest.
@@ -552,8 +554,9 @@ def create_bulk_create_plan(
     Returns:
         The generated execution plan with chunked parameter batches.
     """
-    labels = getattr(model, "__labels__", [model.__name__])
-    label = labels[0] if labels else model.__name__
+    labels = list(getattr(model, "__labels__", [model.__name__]) or [model.__name__])
+    if not labels:
+        labels = [model.__name__]
     fields = getattr(model, "_schema_fields", getattr(model, "__fields__", {}))
     attr_to_db, _ = _field_name_maps(fields)
 
@@ -568,7 +571,7 @@ def create_bulk_create_plan(
     properties = [attr_to_db.get(name, name) for name in properties]
 
     compiled = _rs_compile_bulk_create(
-        label=label,
+        labels=labels,
         properties=properties,
         batch_param="batch",
         row_alias="row",
@@ -598,6 +601,10 @@ def create_bulk_merge_plan(
     defaulted_fields: Sequence[set[str]] | None = None,
 ) -> BulkIngestionPlan:
     """Creates an idempotent bulk upsert (MERGE) execution plan.
+
+    The MERGE anchors on the storage label (``model.__labels__[0]``). Any remaining
+    declared labels are added in ``ON CREATE SET`` only, so merging an existing
+    single-label node never relabels it.
 
     Only properties a record actually supplies are written to ``ON CREATE SET``
     and ``ON MATCH SET``, so merging a partial row preserves properties the row
@@ -640,8 +647,11 @@ def create_bulk_merge_plan(
         The generated execution plan with chunked parameter batches. Each batch
         carries the statement compiled for its group's create-only fields.
     """
-    labels = getattr(model, "__labels__", [model.__name__])
-    label = labels[0] if labels else model.__name__
+    labels = list(getattr(model, "__labels__", [model.__name__]) or [model.__name__])
+    if not labels:
+        labels = [model.__name__]
+    label = labels[0]
+    extra_labels = labels[1:]
     fields = getattr(model, "_schema_fields", getattr(model, "__fields__", {}))
     attr_to_db, db_to_attr = _field_name_maps(fields)
     key_attr, key_db = _normalise_key_field(key_field, attr_to_db, db_to_attr)
@@ -682,11 +692,12 @@ def create_bulk_merge_plan(
             attr_to_db.get(name, name) for name in ordered if name in defaulted
         ]
 
-        compiled = _rs_compile_bulk_merge(
+        compiled = _rs_compile_bulk_merge_labels(
             label=label,
             key_property=key_db,
             properties=properties,
             create_only_properties=create_only_properties,
+            extra_labels=extra_labels,
             dialect=dialect,
             graph_name=graph_name,
         )
@@ -699,11 +710,12 @@ def create_bulk_merge_plan(
     if batch_statements:
         first_statement = batch_statements[0]
     else:
-        compiled = _rs_compile_bulk_merge(
+        compiled = _rs_compile_bulk_merge_labels(
             label=label,
             key_property=key_db,
             properties=[attr_to_db.get(name, name) for name in merge_fields],
             create_only_properties=[],
+            extra_labels=extra_labels,
             dialect=dialect,
             graph_name=graph_name,
         )

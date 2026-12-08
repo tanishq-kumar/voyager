@@ -605,7 +605,7 @@ def extract_rust_raised_codes(
             close_b = _find_matching_brace(core_text, open_b)
             body = core_text[open_b + 1 : close_b]
             for err_var, code_var in re.findall(
-                r"Self::([A-Za-z0-9_]+)(?:\([^)]*\)|\{\s*\.\.\s*\})?\s*=>\s*ErrorCode::([A-Za-z0-9_]+)",
+                r"Self::([A-Za-z0-9_]+)(?:\([^)]*\)|\s*\{\s*\.\.\s*\})?\s*=>\s*ErrorCode::([A-Za-z0-9_]+)",
                 body,
             ):
                 if code_var in variant_to_code:

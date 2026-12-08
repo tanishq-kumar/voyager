@@ -19,7 +19,7 @@ fn cypher_aliases_keep_emitting_cypher() {
         "falkordb",
         "falkor",
     ] {
-        let query = compile_bulk_create("Person", &["name"], "batch", "row", dialect)
+        let query = compile_bulk_create(&["Person"], &["name"], "batch", "row", dialect)
             .unwrap_or_else(|e| panic!("{dialect}: {e}"));
         assert!(
             query
@@ -33,7 +33,7 @@ fn cypher_aliases_keep_emitting_cypher() {
 
 #[test]
 fn iso_gql_and_age_keep_their_emitters() {
-    let gql = compile_bulk_create("Person", &["name"], "batch", "row", "iso_gql").unwrap();
+    let gql = compile_bulk_create(&["Person"], &["name"], "batch", "row", "iso_gql").unwrap();
     assert!(
         gql.statement
             .starts_with("UNWIND $batch AS row INSERT (_person_0:Person)"),
@@ -42,7 +42,7 @@ fn iso_gql_and_age_keep_their_emitters() {
     );
 
     let age = compile_bulk_create_with_graph(
-        "Person",
+        &["Person"],
         &["name"],
         "batch",
         "row",
@@ -60,7 +60,7 @@ fn iso_gql_and_age_keep_their_emitters() {
 }
 
 fn assert_sql_pgq_rejected(dialect: &str) {
-    let error = compile_bulk_create("Person", &["name"], "batch", "row", dialect)
+    let error = compile_bulk_create(&["Person"], &["name"], "batch", "row", dialect)
         .expect_err("SQL/PGQ bulk create must not fall back to Cypher");
     assert_eq!(error.code(), ErrorCode::UnsupportedFeature);
     assert!(
@@ -88,6 +88,7 @@ fn sql_pgq_merge_and_relationship_bulk_writes_are_rejected() {
         key_property: "id",
         properties: &["name"],
         create_only_properties: &[],
+        extra_labels: &[],
         batch_param: "batch",
         row_alias: "row",
         dialect: "duckpgq",
@@ -129,7 +130,7 @@ fn sql_pgq_merge_and_relationship_bulk_writes_are_rejected() {
 
 #[test]
 fn unknown_dialect_is_rejected() {
-    let error = compile_bulk_create("Person", &["name"], "batch", "row", "not_a_dialect")
+    let error = compile_bulk_create(&["Person"], &["name"], "batch", "row", "not_a_dialect")
         .expect_err("an unknown dialect must not fall back to Cypher");
     assert_eq!(error.code(), ErrorCode::UnsupportedDialect);
     let msg = error.to_string();

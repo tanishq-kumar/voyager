@@ -907,6 +907,31 @@ impl RelationshipDeclaration {
     }
 }
 
+/// A model selected by resolving a graph element's label set against declared signatures.
+///
+/// A model's declared labels are its required signature: every declared label must be
+/// present on the element, and [`NodeSchema::primary_label`] (the first declared label)
+/// is the storage label. Resolution never depends on registration or import order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct ModelBinding {
+    /// Unique model identity when the source carries one (for example `package.module.User`).
+    pub model_id: Option<String>,
+    /// Declared model name.
+    pub name: String,
+    /// Declared required-signature labels in declaration order; the first is the storage label.
+    pub labels: Vec<String>,
+    /// Declared primary key property, if any.
+    pub primary_key: Option<String>,
+}
+
+impl ModelBinding {
+    /// Returns the storage label (the first declared label) when the signature is non-empty.
+    pub fn storage_label(&self) -> Option<&str> {
+        self.labels.first().map(String::as_str)
+    }
+}
+
 /// Metadata schema defining a Graph Node entity.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -1233,6 +1258,91 @@ fn merge_key_names(
     available.into_iter().cloned().collect()
 }
 
+/// One `(model identity, model name, declared labels, primary key)` signature candidate.
+type SignatureCandidate<'a> = (Option<&'a str>, &'a str, &'a [String], Option<&'a str>);
+
+/// Removes duplicate labels while preserving first-occurrence order.
+pub(crate) fn deduplicate_labels(labels: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    labels
+        .iter()
+        .filter(|label| seen.insert(label.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Resolves a loaded label set against declared required signatures.
+///
+/// Each candidate is `(model identity, model name, declared labels, primary key)`.
+/// Empty signatures never match; ties on the largest signature size are returned as
+/// [`Error::AmbiguousModel`] with sorted candidate identities.
+pub(crate) fn resolve_model_signature<'a, I>(
+    labels: &[&str],
+    candidates: I,
+) -> Result<Option<ModelBinding>>
+where
+    I: IntoIterator<Item = SignatureCandidate<'a>>,
+{
+    let loaded: std::collections::BTreeSet<&str> = labels.iter().copied().collect();
+    let mut best: Vec<SignatureCandidate<'a>> = Vec::new();
+    let mut best_len = 0usize;
+
+    for (model_id, name, declared, primary_key) in candidates {
+        if declared.is_empty() {
+            continue;
+        }
+        if !declared.iter().all(|label| loaded.contains(label.as_str())) {
+            continue;
+        }
+        let signature_len = declared
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if signature_len > best_len {
+            best.clear();
+            best_len = signature_len;
+            best.push((model_id, name, declared, primary_key));
+        } else if signature_len == best_len {
+            best.push((model_id, name, declared, primary_key));
+        }
+    }
+
+    // Entries that share an identity are one model; keep the first occurrence so a
+    // duplicated document entry cannot turn a single candidate into a false tie.
+    let mut seen_identities = std::collections::BTreeSet::new();
+    best.retain(|candidate| seen_identities.insert(candidate.0.unwrap_or(candidate.1)));
+
+    match best.len() {
+        0 => Ok(None),
+        1 => {
+            let (model_id, name, declared, primary_key) = best.pop().expect("one candidate");
+            Ok(Some(ModelBinding {
+                model_id: model_id.map(str::to_string),
+                name: name.to_string(),
+                labels: declared.to_vec(),
+                primary_key: primary_key.map(str::to_string),
+            }))
+        }
+        _ => {
+            let mut candidate_ids: Vec<String> = best
+                .iter()
+                .map(|(model_id, name, _, _)| (*model_id).unwrap_or(name).to_string())
+                .collect();
+            candidate_ids.sort();
+            candidate_ids.dedup();
+            let mut loaded_labels: Vec<String> =
+                labels.iter().map(|label| (*label).to_string()).collect();
+            loaded_labels.sort();
+            loaded_labels.dedup();
+            Err(Error::AmbiguousModel {
+                labels: loaded_labels,
+                candidates: candidate_ids,
+            })
+        }
+    }
+}
+
 /// Central, thread-safe registry holding graph entity schemas and property metadata.
 ///
 /// Entries are keyed by model identity such as `"package.module.User"` so two
@@ -1358,6 +1468,7 @@ impl SchemaRegistry {
         model_id: impl Into<String>,
         mut schema: NodeSchema,
     ) -> Result<()> {
+        schema.labels = deduplicate_labels(&schema.labels);
         schema.primary_key = schema.derived_primary_key()?;
         let model_id = model_id.into();
         let order = self.next_registration_order();
@@ -1458,7 +1569,10 @@ impl SchemaRegistry {
     /// Retrieves a node schema by primary or secondary label (case-insensitive).
     ///
     /// If several registrations share a matching label, the most recently
-    /// registered one is returned.
+    /// registered one is returned. This is a label lookup, not a model binding:
+    /// it cannot distinguish models that declare overlapping multi-label
+    /// signatures. Use [`SchemaRegistry::resolve_signature`] to bind a loaded
+    /// label set to the most specific model deterministically.
     pub fn get_node_by_label(&self, label: &str) -> Option<NodeSchema> {
         let nodes = self.nodes.read().ok()?;
         let order = self.node_order.read().ok()?;
@@ -1467,6 +1581,35 @@ impl SchemaRegistry {
             .filter(|(_, n)| n.labels.iter().any(|l| l.eq_ignore_ascii_case(label)))
             .max_by_key(|(identity, _)| order.get(*identity).copied().unwrap_or(0))
             .map(|(_, schema)| schema.clone())
+    }
+
+    /// Resolves a loaded label set to the model with the largest matching required signature.
+    ///
+    /// A model is a candidate when every declared label is present in `labels`; the
+    /// candidate with the most declared labels wins. Signature matching is exact and
+    /// case-sensitive. Models that declare no labels are not candidates. Registration
+    /// and import order never affect the result.
+    ///
+    /// # Errors
+    /// Returns [`Error::AmbiguousModel`] when two or more candidates tie on signature
+    /// size, naming every sorted candidate identity. Returns `Ok(None)` when no model
+    /// matches, which callers treat as an unmapped element.
+    pub fn resolve_signature(&self, labels: &[&str]) -> Result<Option<ModelBinding>> {
+        let nodes = self
+            .nodes
+            .read()
+            .map_err(|e| Error::SchemaError(format!("SchemaRegistry node lock poisoned: {e}")))?;
+        resolve_model_signature(
+            labels,
+            nodes.iter().map(|(model_id, schema)| {
+                (
+                    Some(model_id.as_str()),
+                    schema.name.as_str(),
+                    schema.labels.as_slice(),
+                    schema.primary_key.as_deref(),
+                )
+            }),
+        )
     }
 
     /// Retrieves a relationship schema by model identity or bare class name.

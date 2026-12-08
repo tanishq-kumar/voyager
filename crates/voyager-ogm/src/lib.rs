@@ -80,10 +80,10 @@ pub use optimizer::{AstOptimizer, OptimizationLevel, OptimizationReport};
 pub use schema::{
     ConformanceDiagnostic, ConformanceReport, DEFAULT_MEMGRAPH_VECTOR_CAPACITY,
     DEFAULT_VECTOR_DIMENSIONS, DdlDialect, DiagnosticSeverity, FieldDescriptor, FieldType,
-    FullTextIndexConfig, IndexType, NodeSchema, RelationshipSchema, ResolvedFullTextSearch,
-    SchemaRegistry, SchemaSnapshot, VectorIndexConfig, VectorSimilarity, adapt_tantivy_query,
-    canonical_fulltext_index_name, canonical_vector_index_name, global_schema_registry,
-    resolve_fulltext_search,
+    FullTextIndexConfig, IndexType, ModelBinding, NodeSchema, RelationshipSchema,
+    ResolvedFullTextSearch, SchemaRegistry, SchemaSnapshot, VectorIndexConfig, VectorSimilarity,
+    adapt_tantivy_query, canonical_fulltext_index_name, canonical_vector_index_name,
+    global_schema_registry, resolve_fulltext_search,
 };
 pub use schema_diff::{
     DiffChangeKind, DiffSeverity, EngineCapabilities, EngineTarget, TypeEquivalenceClass,

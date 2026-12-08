@@ -28,6 +28,8 @@ pub(crate) enum PyErrorKind {
     Transaction,
     /// `SchemaValidationError` (subclass of `VoyagerError`) for `INVALID_SCHEMA`.
     SchemaValidation,
+    /// `AmbiguousModelError` (subclass of `SchemaValidationError`) for ambiguous signatures.
+    AmbiguousModel,
     /// `ReadOnlyViolation` (subclass of `VoyagerRuntimeError`) for `READ_ONLY_VIOLATION`.
     ReadOnlyViolation,
     /// `NotImplementedError` used by schema DDL helpers for unsupported dialects/features.
@@ -244,7 +246,7 @@ pub(crate) fn prepare_err(
 }
 
 pub(crate) fn prepare_core_err(err: &voyager_ogm::Error) -> ConvertedError {
-    prepare_err(
+    let mut converted = prepare_err(
         err.code(),
         err.to_string(),
         None,
@@ -252,7 +254,11 @@ pub(crate) fn prepare_core_err(err: &voyager_ogm::Error) -> ConvertedError {
         None,
         Vec::new(),
         false,
-    )
+    );
+    if matches!(err, voyager_ogm::Error::AmbiguousModel { .. }) {
+        converted.kind = PyErrorKind::AmbiguousModel;
+    }
+    converted
 }
 
 pub(crate) fn prepare_ddl_err(err: &voyager_ogm::Error) -> ConvertedError {
@@ -361,6 +367,12 @@ pub(crate) fn build_py_err(converted: ConvertedError) -> PyErr {
             PyErrorKind::SchemaValidation => py
                 .import("voyager_ogm.errors")
                 .and_then(|m| m.getattr("SchemaValidationError"))
+                .and_then(|cls| cls.call1((converted.message.as_str(),)))
+                .map(PyErr::from_value)
+                .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),
+            PyErrorKind::AmbiguousModel => py
+                .import("voyager_ogm.errors")
+                .and_then(|m| m.getattr("AmbiguousModelError"))
                 .and_then(|cls| cls.call1((converted.message.as_str(),)))
                 .map(PyErr::from_value)
                 .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),

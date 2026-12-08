@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -----------------------------------------------------------------------
     println!("--- [1] Bulk Node Creation Template ---");
     let create_cypher = compile_bulk_create(
-        "User",
+        &["User"],
         &["id", "username", "department", "score"],
         "batch",
         "row",
@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Parameters: {:?}\n", create_cypher.parameters);
 
     let create_gql = compile_bulk_create(
-        "User",
+        &["User"],
         &["id", "username", "department", "score"],
         "batch",
         "row",
