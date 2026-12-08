@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_voyager")
@@ -1398,6 +1398,189 @@ fn multi_dialect_compile_and_explain_optimizations() {
     let bad_json: Value = serde_json::from_str(&stderr(&bad)).expect("bad dialect JSON");
     assert_eq!(bad_json["code"], "INVALID_INPUT");
     assert_eq!(bad_json["context"]["dialect"], "unknown_engine");
+}
+
+#[test]
+fn optimization_level_and_optimize_flags_are_validated() {
+    let document = valid_vector("basic-match-return.json");
+    let spec = serde_json::to_vec(&document["spec"]).expect("serialize spec");
+
+    let bogus = run_with_stdin(
+        &[
+            "compile",
+            "--dialect",
+            "cypher",
+            "--optimization-level",
+            "bogus",
+            "--format",
+            "json",
+        ],
+        &spec,
+    );
+    assert_eq!(bogus.status.code(), Some(2), "{}", stderr(&bogus));
+    let bogus_json: Value = serde_json::from_str(&stderr(&bogus)).expect("usage error JSON");
+    assert_eq!(bogus_json["code"], "INVALID_INPUT");
+
+    let minimal = run_with_stdin(
+        &[
+            "compile",
+            "--dialect",
+            "cypher",
+            "--optimization-level",
+            "minimal",
+            "--format",
+            "json",
+        ],
+        &spec,
+    );
+    assert_eq!(minimal.status.code(), Some(2), "{}", stderr(&minimal));
+    let minimal_json: Value = serde_json::from_str(&stderr(&minimal)).expect("usage error JSON");
+    assert_eq!(minimal_json["code"], "INVALID_INPUT");
+
+    let conflict = run_with_stdin(
+        &[
+            "compile",
+            "--dialect",
+            "cypher",
+            "--optimize",
+            "--no-optimize",
+        ],
+        &spec,
+    );
+    assert_eq!(conflict.status.code(), Some(2), "{}", stderr(&conflict));
+
+    for extra in [
+        ["--optimize", "--optimization-level", "standard"],
+        ["--no-optimize", "--optimization-level", "aggressive"],
+    ] {
+        let mut args = vec!["compile", "--dialect", "cypher"];
+        args.extend(extra);
+        args.extend(["--format", "json"]);
+        let conflict = run_with_stdin(&args, &spec);
+        assert_eq!(
+            conflict.status.code(),
+            Some(2),
+            "{extra:?}: {}",
+            stderr(&conflict)
+        );
+        let json: Value = serde_json::from_str(&stderr(&conflict)).expect("usage error JSON");
+        assert_eq!(json["code"], "INVALID_INPUT", "{extra:?}: {json}");
+    }
+
+    let none = run_with_stdin(
+        &[
+            "compile",
+            "--dialect",
+            "cypher",
+            "--optimization-level",
+            "none",
+            "--format",
+            "json",
+        ],
+        &spec,
+    );
+    assert!(none.status.success(), "{}", stderr(&none));
+    let no_optimize = run_with_stdin(
+        &[
+            "compile",
+            "--dialect",
+            "cypher",
+            "--no-optimize",
+            "--format",
+            "json",
+        ],
+        &spec,
+    );
+    assert!(no_optimize.status.success(), "{}", stderr(&no_optimize));
+    let none_json: Value = serde_json::from_str(&stdout(&none)).unwrap();
+    let no_optimize_json: Value = serde_json::from_str(&stdout(&no_optimize)).unwrap();
+    assert_eq!(none_json["statement"], no_optimize_json["statement"]);
+    assert_eq!(none_json["parameters"], no_optimize_json["parameters"]);
+}
+
+#[test]
+fn optimize_flags_win_over_the_configured_level() {
+    let document = valid_vector("basic-match-return.json");
+    let spec = serde_json::to_vec(&document["spec"]).expect("serialize spec");
+    let dir = std::env::temp_dir().join(format!(
+        "voyager-optimize-config-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("spec.json"), &spec).unwrap();
+    std::fs::write(
+        dir.join("voyager.toml"),
+        "[defaults]\noptimization_level = \"none\"\n",
+    )
+    .unwrap();
+
+    let level = |from_config: &Output| -> Value {
+        assert!(from_config.status.success(), "{}", stderr(from_config));
+        let payload: Value = serde_json::from_str(&stdout(from_config)).expect("compile JSON");
+        payload["optimizations"]["level"].clone()
+    };
+
+    let base = [
+        "compile",
+        "spec.json",
+        "--dialect",
+        "cypher",
+        "--explain-optimizations",
+        "--format",
+        "json",
+    ];
+    let configured = run_in_dir(&base, &dir);
+    assert_eq!(level(&configured), json!("none"));
+
+    let mut forced = base.to_vec();
+    forced.push("--optimize");
+    let forced = run_in_dir(&forced, &dir);
+    assert_eq!(
+        level(&forced),
+        json!("standard"),
+        "--optimize must override a configured level"
+    );
+
+    std::fs::write(
+        dir.join("voyager.toml"),
+        "[defaults]\noptimization_level = \"aggressive\"\n",
+    )
+    .unwrap();
+    let mut disabled = base.to_vec();
+    disabled.push("--no-optimize");
+    let disabled = run_in_dir(&disabled, &dir);
+    assert_eq!(
+        level(&disabled),
+        json!("none"),
+        "--no-optimize must override a configured level"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exec_and_explain_positional_dash_reads_stdin() {
+    for command in ["exec", "explain"] {
+        let output = run_with_stdin(
+            &[command, "-", "--uri", "duckdb://memory", "--format", "json"],
+            b"",
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{command}: {}",
+            stderr(&output)
+        );
+        let error: Value = serde_json::from_str(&stderr(&output)).expect("stdin error JSON");
+        assert_eq!(error["code"], "INVALID_INPUT", "{command}: {error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("stdin is empty"),
+            "{command}: {error}"
+        );
+    }
 }
 
 #[test]

@@ -632,6 +632,7 @@ fn migrate_no_read_only_is_a_noop_without_a_profile_guardrail() {
             "--force",
             "--no-read-only",
             "--non-interactive",
+            "--yes",
         ],
         &[],
     );

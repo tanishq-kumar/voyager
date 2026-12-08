@@ -1744,27 +1744,15 @@ impl AstOptimizer {
                             } => {
                                 self.collect_path_vars(arena, *path, used_vars, true)?;
                                 for &item in on_create_set {
-                                    let item_node = arena.get(item)?;
-                                    if let AstNode::SetItem { target, value, .. } = item_node {
-                                        self.collect_expr_vars(arena, *target, used_vars)?;
-                                        self.collect_expr_vars(arena, *value, used_vars)?;
-                                    }
+                                    self.collect_set_item_vars(arena, item, used_vars)?;
                                 }
                                 for &item in on_match_set {
-                                    let item_node = arena.get(item)?;
-                                    if let AstNode::SetItem { target, value, .. } = item_node {
-                                        self.collect_expr_vars(arena, *target, used_vars)?;
-                                        self.collect_expr_vars(arena, *value, used_vars)?;
-                                    }
+                                    self.collect_set_item_vars(arena, item, used_vars)?;
                                 }
                             }
                             AstNode::SetClause { items } => {
                                 for &item in items {
-                                    let item_node = arena.get(item)?;
-                                    if let AstNode::SetItem { target, value, .. } = item_node {
-                                        self.collect_expr_vars(arena, *target, used_vars)?;
-                                        self.collect_expr_vars(arena, *value, used_vars)?;
-                                    }
+                                    self.collect_set_item_vars(arena, item, used_vars)?;
                                 }
                             }
                             AstNode::DeleteClause { targets, .. } => {
@@ -1798,6 +1786,30 @@ impl AstOptimizer {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Marks every variable a single `SET` item depends on as used.
+    ///
+    /// `SetItem` reads its assignment target and value; `SetLabels` reads only the
+    /// bound node variable it relabels, so a variable referenced solely by
+    /// `SET n:Label` must survive dead-variable pruning.
+    fn collect_set_item_vars(
+        &self,
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+        used_vars: &mut HashSet<String>,
+    ) -> Result<()> {
+        match arena.get(handle)? {
+            AstNode::SetItem { target, value, .. } => {
+                self.collect_expr_vars(arena, *target, used_vars)?;
+                self.collect_expr_vars(arena, *value, used_vars)?;
+            }
+            AstNode::SetLabels { variable, .. } => {
+                used_vars.insert(variable.clone());
+            }
+            _ => {}
         }
         Ok(())
     }

@@ -670,10 +670,46 @@ pub fn parse_env_file(path: &Path) -> Result<BTreeMap<String, String>> {
                 path.display()
             )));
         }
-        let val = unquote_env_value(raw_val.trim());
+        let val = unquote_env_value(strip_env_comment(raw_val));
         vars.insert(key.to_string(), val);
     }
     Ok(vars)
+}
+
+/// Strips an unquoted trailing ` # comment`, keeping `#` inside quoted values and after a
+/// closing quote when it belongs to the value (only whitespace before a comment marker starts
+/// one).
+fn strip_env_comment(raw: &str) -> &str {
+    let raw = raw.trim();
+    if let Some(quote) = raw.chars().next().filter(|ch| *ch == '"' || *ch == '\'') {
+        let mut escaped = false;
+        for (index, ch) in raw.char_indices().skip(1) {
+            if quote == '"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if quote == '"' && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                let rest = &raw[index + ch.len_utf8()..];
+                if rest.trim().is_empty() || rest.trim_start().starts_with('#') {
+                    return &raw[..index + ch.len_utf8()];
+                }
+                return raw;
+            }
+        }
+        return raw;
+    }
+    let mut previous_whitespace = false;
+    for (index, ch) in raw.char_indices() {
+        if ch == '#' && previous_whitespace {
+            return raw[..index].trim_end();
+        }
+        previous_whitespace = ch.is_whitespace();
+    }
+    raw
 }
 
 fn unquote_env_value(raw: &str) -> String {
@@ -1893,6 +1929,17 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
     if !defaults.optimize && !has_explicit_opt_level {
         defaults.optimization_level = "none".to_string();
     }
+    // The optimiser only understands these three names; an unknown value would otherwise be
+    // echoed by `config show` and silently treated as `standard` by the compiler.
+    if !matches!(
+        defaults.optimization_level.as_str(),
+        "none" | "standard" | "aggressive"
+    ) {
+        return Err(Error::ConfigError(format!(
+            "Invalid [defaults] optimization_level '{}'; expected 'none', 'standard' or 'aggressive'",
+            defaults.optimization_level
+        )));
+    }
 
     let raw_ui = merged.ui.unwrap_or_default();
     let mut ui = UiSection {
@@ -2212,43 +2259,213 @@ fn write_trust_store(trust_path: &Path, store: &TrustedStore) -> Result<()> {
     let body = toml::to_string_pretty(store)
         .map_err(|err| Error::ConfigError(format!("Cannot serialize trust store: {err}")))?;
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(
-        ".trusted.toml.tmp.{}.{}",
-        std::process::id(),
-        nanos
-    ));
+    let mut file = AtomicFile::create(trust_path, Some(0o600)).map_err(Error::IoError)?;
+    // The trust store records credential approvals, so a previous file with a wider mode never
+    // keeps it: the committed file is always mode 0600.
+    file.force_mode(0o600);
+    file.write_all(body.as_bytes()).map_err(Error::IoError)?;
+    file.commit().map_err(Error::IoError)
+}
 
-    let write_res = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
+/// Streaming atomic file writer: a sibling temporary file, `fsync`, then a rename.
+///
+/// The CLI's command output files go through this type, either directly through
+/// [`write_file_atomic`] or through the streaming [`AtomicFile`] API used by `fmt`,
+/// `exec --output`, and shell exports. The interactive shell's history file is the one
+/// exception: reedline's `FileBackedHistory` writes it and sets mode 0600.
+///
+/// Existing symlinks are followed so the link survives, an existing target's permissions are
+/// preserved, and a read-only target is refused. On Unix, `new_file_mode` sets the permissions
+/// of a target that does not exist yet; an existing target always keeps its own permissions.
+/// Dropping a writer without committing removes the temporary file and leaves the target
+/// untouched.
+pub struct AtomicFile {
+    writer: std::io::BufWriter<fs::File>,
+    temp: PathBuf,
+    target: PathBuf,
+    permissions: Option<fs::Permissions>,
+    committed: bool,
+}
+
+impl AtomicFile {
+    /// Opens a streaming atomic writer for `path`.
+    pub fn create(path: &Path, new_file_mode: Option<u32>) -> std::io::Result<Self> {
+        #[cfg(not(unix))]
+        let _ = new_file_mode;
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let raw = path.to_string_lossy();
+        if path.as_os_str().is_empty() || raw.ends_with(['/', '\\']) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                if let Err(error) = fs::metadata(path) {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("{} is a dangling symlink", path.display()),
+                        ));
+                    }
+                    return Err(error);
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+
+        // Write through an existing symlink so the link itself survives and only its target changes.
+        let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let permissions = match fs::metadata(&target) {
+            Ok(metadata) => {
+                if !metadata.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("{} is not a regular file", target.display()),
+                    ));
+                }
+                if metadata.permissions().readonly() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("{} is read-only", target.display()),
+                    ));
+                }
+                Some(metadata.permissions())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+
+        let parent = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent_metadata = fs::metadata(parent).map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!(
+                    "{} is not a usable output directory: {error}",
+                    parent.display()
+                ),
+            )
+        })?;
+        if !parent_metadata.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a directory", parent.display()),
+            ));
+        }
+
+        let name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "voyager-output".to_string());
+        let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = parent.join(format!(
+            ".{name}.voyager-tmp-{}-{sequence}",
+            std::process::id()
+        ));
+
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            if let Some(mode) = new_file_mode {
+                options.mode(mode);
+            }
         }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(body.as_bytes())?;
-        file.sync_all()?;
+        let file = options.open(&temp)?;
+        Ok(Self {
+            writer: std::io::BufWriter::new(file),
+            temp,
+            target,
+            permissions,
+            committed: false,
+        })
+    }
+
+    /// Overrides the permissions of the committed file, including when the target already
+    /// exists with a different mode.
+    ///
+    /// [`Self::create`] preserves an existing target's permissions; secret files such as the
+    /// trust store use this to keep mode `0600` instead of inheriting a wider mode.
+    pub fn force_mode(&mut self, mode: u32) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            self.permissions = Some(fs::Permissions::from_mode(mode));
         }
-        drop(file);
-        fs::rename(&tmp_path, trust_path)?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(Error::IoError(err));
+        #[cfg(not(unix))]
+        let _ = mode;
     }
-    Ok(())
+
+    /// Writes bytes to the temporary file.
+    pub fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        self.writer.write_all(bytes)
+    }
+
+    /// Flushes buffered bytes to the temporary file.
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        use std::io::Write as _;
+        self.writer.flush()
+    }
+
+    /// Flushes, syncs, restores permissions, and renames the temporary file over the target.
+    pub fn commit(&mut self) -> std::io::Result<()> {
+        use std::io::Write as _;
+        self.writer.flush()?;
+        self.writer.get_ref().sync_all()?;
+        if let Some(permissions) = self.permissions.clone() {
+            fs::set_permissions(&self.temp, permissions)?;
+        }
+        match fs::symlink_metadata(&self.target) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("{} is a symlink", self.target.display()),
+                    ));
+                }
+                if !metadata.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("{} is not a regular file", self.target.display()),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(&self.temp, &self.target)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.temp);
+        }
+    }
+}
+
+/// Writes `bytes` to `path` through [`AtomicFile`].
+pub fn write_file_atomic(
+    path: &Path,
+    bytes: &[u8],
+    new_file_mode: Option<u32>,
+) -> std::io::Result<()> {
+    let mut file = AtomicFile::create(path, new_file_mode)?;
+    file.write_all(bytes)?;
+    file.commit()
 }
 
 const MAX_TRUSTED_INPUT_BYTES: u64 = 1024 * 1024;
@@ -3769,13 +3986,13 @@ pub fn init_project(options: &InitProjectOptions) -> Result<PathBuf> {
                 };
                 format!("{existing}{sep}{snippet}")
             };
-            fs::write(&target, updated)?;
+            write_file_atomic(&target, updated.as_bytes(), None)?;
         } else {
             let header = format!(
                 "[project]\nname = {:?}\nversion = \"0.1.0\"\n\n{snippet}",
                 resolved_name
             );
-            fs::write(&target, header)?;
+            write_file_atomic(&target, header.as_bytes(), None)?;
         }
         return Ok(target);
     }
@@ -3798,7 +4015,7 @@ pub fn init_project(options: &InitProjectOptions) -> Result<PathBuf> {
 
     let body =
         render_voyager_toml_template(&resolved_name, &options.dialect, &options.migrations_dir);
-    fs::write(&target, body)?;
+    write_file_atomic(&target, body.as_bytes(), None)?;
     Ok(target)
 }
 
@@ -4197,6 +4414,99 @@ allow_destructive = true
         .expect_err("plaintext password must be rejected");
         assert_eq!(err.code(), ErrorCode::ConfigError);
         assert!(err.to_string().contains("Plaintext 'password'"));
+    }
+
+    #[test]
+    fn env_file_strips_unquoted_inline_comments_and_keeps_quoted_hashes() {
+        let tmp = tempdir().expect("tempdir");
+        let env_path = tmp.path().join(".env");
+        fs::write(
+            &env_path,
+            "PLAIN=value # comment\nHASH=abc#def\nDOUBLE=\"value # kept\"\nSINGLE='value # kept'\nTRAILING=\"value\" # comment\n",
+        )
+        .expect("write .env");
+
+        let vars = parse_env_file(&env_path).expect("parse env file");
+        assert_eq!(vars.get("PLAIN").map(String::as_str), Some("value"));
+        assert_eq!(vars.get("HASH").map(String::as_str), Some("abc#def"));
+        assert_eq!(vars.get("DOUBLE").map(String::as_str), Some("value # kept"));
+        assert_eq!(vars.get("SINGLE").map(String::as_str), Some("value # kept"));
+        assert_eq!(vars.get("TRAILING").map(String::as_str), Some("value"));
+    }
+
+    #[test]
+    fn env_file_keeps_escaped_quotes_hash_only_values_and_trims_trailing_spaces() {
+        let tmp = tempdir().expect("tempdir");
+        let env_path = tmp.path().join(".env");
+        fs::write(
+            &env_path,
+            "ESCAPED=\"va\\\"lue\"\nHASH_ONLY=#value\nTRAILING_SPACES=value   \n",
+        )
+        .expect("write .env");
+
+        let vars = parse_env_file(&env_path).expect("parse env file");
+        assert_eq!(vars.get("ESCAPED").map(String::as_str), Some("va\"lue"));
+        assert_eq!(vars.get("HASH_ONLY").map(String::as_str), Some("#value"));
+        assert_eq!(
+            vars.get("TRAILING_SPACES").map(String::as_str),
+            Some("value")
+        );
+    }
+
+    #[test]
+    fn invalid_defaults_optimization_level_is_a_config_error() {
+        let tmp = tempdir().expect("tempdir");
+        fs::write(
+            tmp.path().join("voyager.toml"),
+            "[defaults]\noptimization_level = \"bogus\"\n",
+        )
+        .expect("write voyager.toml");
+
+        let err = load_project_config(&ConfigLoadOptions {
+            start_dir: Some(tmp.path().to_path_buf()),
+            user_config_path: Some(tmp.path().join("missing-user.toml")),
+            trust_file_path: Some(tmp.path().join("trusted.toml")),
+            ignore_process_env: true,
+            ..ConfigLoadOptions::default()
+        })
+        .expect_err("an unknown optimization_level must fail configuration resolution");
+        assert_eq!(err.code(), ErrorCode::ConfigError);
+        assert!(
+            err.to_string()
+                .contains("Invalid [defaults] optimization_level 'bogus'"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_refuses_a_read_only_target_and_keeps_it_intact() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().expect("tempdir");
+        let path = tmp.path().join("voyager.toml");
+        fs::write(&path, "original\n").expect("write original");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).expect("chmod read-only");
+
+        let error = write_file_atomic(&path, b"replacement\n", None)
+            .expect_err("read-only target must be refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs::read_to_string(&path).expect("read original"),
+            "original\n"
+        );
+        assert!(
+            fs::read_dir(tmp.path())
+                .expect("list tempdir")
+                .all(|entry| !entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("voyager-tmp-")),
+            "temporary file left behind"
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("restore mode");
     }
 
     #[test]
@@ -4698,6 +5008,29 @@ allow_destructive = true
         assert_eq!(
             format_windows_cmd_payload("type \"C:\\Program Files\\schema.json\""),
             "\"type \"C:\\Program Files\\schema.json\"\""
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_store_rewrite_forces_0600_over_a_wider_existing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().expect("tempdir");
+        let trust_path = tmp.path().join("trusted.toml");
+        fs::write(&trust_path, "").expect("write existing trust store");
+        fs::set_permissions(&trust_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+        trust_schema_command(tmp.path(), "echo ok", Some(&trust_path)).expect("trust");
+
+        let mode = fs::metadata(&trust_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "an existing wider mode must be tightened to 0600, got {mode:o}"
+        );
+        assert!(
+            is_schema_command_trusted(tmp.path(), "echo ok", Some(&trust_path)).unwrap(),
+            "the rewritten store must still hold the trust record"
         );
     }
 

@@ -8,6 +8,27 @@ use crate::compile::{CompileOptions, Dialect};
 use crate::error::{Error, Result};
 use crate::visitor::CompiledQuery;
 
+/// Removes duplicate labels while preserving first-occurrence order.
+fn deduplicate_label_refs<'a>(labels: &[&'a str]) -> Vec<&'a str> {
+    let mut seen = std::collections::HashSet::new();
+    labels
+        .iter()
+        .copied()
+        .filter(|label| seen.insert(*label))
+        .collect()
+}
+
+/// Rejects a label that cannot be written as a plain identifier, naming the label.
+fn validate_bulk_label(label: &str) -> Result<()> {
+    if crate::emitters::is_plain_identifier(label) {
+        Ok(())
+    } else {
+        Err(Error::InvalidClause(format!(
+            "Invalid label name {label:?}: labels must start with a Unicode letter or '_' and contain only Unicode letters, digits, and '_'"
+        )))
+    }
+}
+
 /// Emits a compiled bulk statement for `dialect`.
 ///
 /// openCypher and the Cypher-speaking servers share the Cypher emitter, ISO GQL
@@ -37,39 +58,50 @@ fn emit_bulk_query(
     crate::compile((arena, root_handle), parsed_dialect, &options)
 }
 
-/// Compiles a high-throughput `UNWIND $batch AS row CREATE (n:Label) SET n.prop = row.prop` query.
+/// Compiles a high-throughput `UNWIND $batch AS row CREATE (n:Label1:Label2) SET n.prop = row.prop` query.
+///
+/// Every declared label is written; the first label is the storage label used for the
+/// generated variable name. Apache AGE rejects more than one label because AGE vertices
+/// support exactly one.
 ///
 /// # Examples
 /// ```rust
 /// use voyager_ogm::bulk::compile_bulk_create;
 ///
-/// let query = compile_bulk_create("Person", &["name", "age"], "batch", "row", "cypher").unwrap();
+/// let query = compile_bulk_create(&["Person"], &["name", "age"], "batch", "row", "cypher").unwrap();
 /// assert_eq!(
 ///     query.statement,
 ///     "UNWIND $batch AS row CREATE (_person_0:Person) SET _person_0.name = row.name, _person_0.age = row.age"
 /// );
 /// ```
 pub fn compile_bulk_create(
-    label: &str,
+    labels: &[&str],
     properties: &[&str],
     batch_param: &str,
     row_alias: &str,
     dialect: &str,
 ) -> Result<CompiledQuery> {
-    compile_bulk_create_with_graph(label, properties, batch_param, row_alias, dialect, None)
+    compile_bulk_create_with_graph(labels, properties, batch_param, row_alias, dialect, None)
 }
 
-/// Compiles a high-throughput `UNWIND $batch AS row CREATE (n:Label) SET n.prop = row.prop` query with optional graph name.
+/// Compiles a high-throughput `UNWIND $batch AS row CREATE (n:Label1:Label2) SET n.prop = row.prop` query with optional graph name.
 pub fn compile_bulk_create_with_graph(
-    label: &str,
+    labels: &[&str],
     properties: &[&str],
     batch_param: &str,
     row_alias: &str,
     dialect: &str,
     graph_name: Option<&str>,
 ) -> Result<CompiledQuery> {
+    let labels = deduplicate_label_refs(labels);
+    let storage_label = labels.first().copied().ok_or_else(|| {
+        Error::InvalidClause("bulk create requires at least one declared label".to_string())
+    })?;
+    for &label in &labels {
+        validate_bulk_label(label)?;
+    }
     let mut arena = QueryAstArena::new();
-    let node_var = format!("_{}_0", label.to_lowercase());
+    let node_var = format!("_{}_0", storage_label.to_lowercase());
 
     // 1. UNWIND $batch AS row
     let batch_param_handle = arena.alloc(AstNode::Parameter(batch_param.to_string()));
@@ -78,10 +110,14 @@ pub fn compile_bulk_create_with_graph(
         alias: row_alias.to_string(),
     });
 
-    // 2. CREATE (node_var:Label)
+    // 2. CREATE (node_var:Label1:Label2)
+    let label_expression = labels.iter().skip(1).fold(
+        LabelExpression::Label(storage_label.to_string()),
+        |left, label| LabelExpression::and(left, LabelExpression::Label((*label).to_string())),
+    );
     let node_pattern_handle = arena.alloc(AstNode::NodePattern {
         variable: Some(node_var.clone()),
-        label_expression: Some(LabelExpression::Label(label.to_string())),
+        label_expression: Some(label_expression),
         predicates: Vec::new(),
     });
     let create_handle = arena.alloc(AstNode::CreateClause {
@@ -148,6 +184,7 @@ pub fn compile_bulk_merge(
         key_property,
         properties,
         create_only_properties: &[],
+        extra_labels: &[],
         batch_param,
         row_alias,
         dialect,
@@ -170,6 +207,7 @@ pub fn compile_bulk_merge_with_graph(
         key_property,
         properties,
         create_only_properties: &[],
+        extra_labels: &[],
         batch_param,
         row_alias,
         dialect,
@@ -180,7 +218,7 @@ pub fn compile_bulk_merge_with_graph(
 /// Configuration options for bulk MERGE query compilation.
 #[derive(Debug, Clone)]
 pub struct BulkMergeConfig<'a> {
-    /// Node label to merge.
+    /// Storage label to merge on (the first declared label).
     pub label: &'a str,
     /// Property used to match an existing node.
     pub key_property: &'a str,
@@ -188,6 +226,8 @@ pub struct BulkMergeConfig<'a> {
     pub properties: &'a [&'a str],
     /// Property names assigned only on create.
     pub create_only_properties: &'a [&'a str],
+    /// Additional declared labels added only when the node is created.
+    pub extra_labels: &'a [&'a str],
     /// Batch parameter identifier name.
     pub batch_param: &'a str,
     /// Row alias identifier in the UNWIND clause.
@@ -202,16 +242,54 @@ pub struct BulkMergeConfig<'a> {
 ///
 /// Properties listed in `create_only_properties` appear in `ON CREATE SET` but
 /// never in `ON MATCH SET`, so an existing node keeps its stored values. They
-/// are also excluded from the MERGE key by the caller.
+/// are also excluded from the MERGE key by the caller. `extra_labels` likewise
+/// appear only in `ON CREATE SET`.
+///
+/// # Errors
+/// Returns [`Error::UnsupportedFeature`] when `extra_labels` is non-empty on
+/// Apache AGE (vertices have exactly one label) or ISO GQL (its `UPSERT` has no
+/// create-only branch).
 pub fn compile_bulk_merge_split(config: &BulkMergeConfig<'_>) -> Result<CompiledQuery> {
     let label = config.label;
+    validate_bulk_label(label)?;
     let key_property = config.key_property;
     let properties = config.properties;
     let create_only_properties = config.create_only_properties;
+    let extra_labels: Vec<&str> = deduplicate_label_refs(config.extra_labels)
+        .into_iter()
+        .filter(|extra| *extra != label)
+        .collect();
+    for &extra in &extra_labels {
+        validate_bulk_label(extra)?;
+    }
     let batch_param = config.batch_param;
     let row_alias = config.row_alias;
     let dialect = config.dialect;
     let graph_name = config.graph_name;
+
+    if !extra_labels.is_empty() {
+        match dialect.parse::<Dialect>()? {
+            Dialect::Age { .. } => {
+                return Err(Error::UnsupportedFeature {
+                    dialect: "age".to_string(),
+                    feature: format!(
+                        "bulk merge adding labels ({}) on create - Apache AGE vertices support exactly one label",
+                        extra_labels.join(", ")
+                    ),
+                });
+            }
+            Dialect::IsoGql => {
+                return Err(Error::UnsupportedFeature {
+                    dialect: "iso_gql".to_string(),
+                    feature: format!(
+                        "bulk merge adding labels ({}) on create - ISO GQL UPSERT has no create-only branch",
+                        extra_labels.join(", ")
+                    ),
+                });
+            }
+            _ => {}
+        }
+    }
 
     let mut arena = QueryAstArena::new();
     let node_var = format!("_{}_0", label.to_lowercase());
@@ -250,6 +328,18 @@ pub fn compile_bulk_merge_split(config: &BulkMergeConfig<'_>) -> Result<Compiled
     // 3. ON CREATE / ON MATCH SET items
     let mut on_create_set = Vec::new();
     let mut on_match_set = Vec::new();
+
+    if !extra_labels.is_empty() {
+        on_create_set.push(
+            arena.alloc(AstNode::SetLabels {
+                variable: node_var.clone(),
+                labels: extra_labels
+                    .iter()
+                    .map(|label| (*label).to_string())
+                    .collect(),
+            }),
+        );
+    }
 
     for &prop in properties {
         let target_prop = arena.alloc(AstNode::PropertyAccess {

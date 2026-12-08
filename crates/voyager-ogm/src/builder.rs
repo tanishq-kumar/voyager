@@ -3229,6 +3229,7 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
             *target = remap_handle(*target, offset);
             *value = remap_handle(*value, offset);
         }
+        AstNode::SetLabels { .. } => {}
         AstNode::DeleteClause { targets, .. } => {
             for t in targets {
                 *t = remap_handle(*t, offset);

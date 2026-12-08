@@ -251,8 +251,8 @@ use voyager_ogm::compile::{CompileOptions, Dialect};
 use voyager_ogm::optimizer::OptimizationLevel;
 use voyager_ogm::schema::{
     ConformanceReport, DEFAULT_VECTOR_DIMENSIONS, DdlDialect, FieldDescriptor, FieldType,
-    FullTextIndexConfig, IndexType, NodeSchema, RelationshipDeclaration, RelationshipSchema,
-    SchemaRegistry, VectorIndexConfig, VectorSimilarity,
+    FullTextIndexConfig, IndexType, ModelBinding, NodeSchema, RelationshipDeclaration,
+    RelationshipSchema, SchemaRegistry, VectorIndexConfig, VectorSimilarity,
     adapt_tantivy_query as core_adapt_tantivy_query,
     canonical_fulltext_index_name as core_canonical_fulltext_index_name,
     canonical_vector_index_name as core_canonical_vector_index_name, global_schema_registry,
@@ -2920,8 +2920,9 @@ impl PyQueryBuilder {
     ) -> PyResult<Bound<'py, PyDict>> {
         let parsed_dialect: Dialect = dialect.parse().map_err(errors::core_err_to_py)?;
 
+        let parsed_level = errors::optimization_level_from_python(optimization_level)?;
         let opt_level = if optimize {
-            OptimizationLevel::from_str_opt(optimization_level)
+            parsed_level
         } else {
             OptimizationLevel::None
         };
@@ -3325,6 +3326,7 @@ fn compile_query_from_spec<'py>(
     use_cache: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = py_spec_to_json_value(spec)?;
+    errors::optimization_level_from_python(optimization_level)?;
     let options = voyager_ogm::spec::SpecCompileOptions {
         graph_name,
         optimize,
@@ -3469,20 +3471,36 @@ impl PyUnitOfWorkScope {
 }
 
 /// Compiles a high-speed bulk create Cypher/GQL query: `UNWIND $batch AS row CREATE ...`.
+///
+/// `labels` accepts either one label string or the full declared label list. The
+/// keyword alias `label` is accepted for callers that used the old parameter name.
 #[pyfunction]
-#[pyo3(signature = (label, properties, batch_param="batch", row_alias="row", dialect="cypher", graph_name=None))]
+#[pyo3(signature = (labels=None, properties=None, batch_param="batch", row_alias="row", dialect="cypher", graph_name=None, *, label=None))]
 fn compile_bulk_create<'py>(
-    py: Python<'py>,
-    label: String,
-    properties: Vec<String>,
+    labels: Option<Bound<'py, PyAny>>,
+    properties: Option<Vec<String>>,
     batch_param: &str,
     row_alias: &str,
     dialect: &str,
     graph_name: Option<String>,
+    label: Option<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let labels = labels.or(label).ok_or_else(|| {
+        PyTypeError::new_err("compile_bulk_create() missing required argument: 'labels'")
+    })?;
+    let py = labels.py();
+    let properties = properties.ok_or_else(|| {
+        PyTypeError::new_err("compile_bulk_create() missing required argument: 'properties'")
+    })?;
+    let label_strings: Vec<String> = if let Ok(single) = labels.extract::<String>() {
+        vec![single]
+    } else {
+        labels.extract::<Vec<String>>()?
+    };
+    let label_refs: Vec<&str> = label_strings.iter().map(String::as_str).collect();
     let prop_refs: Vec<&str> = properties.iter().map(|s| s.as_str()).collect();
     let compiled = voyager_ogm::bulk::compile_bulk_create_with_graph(
-        &label,
+        &label_refs,
         &prop_refs,
         batch_param,
         row_alias,
@@ -3557,6 +3575,51 @@ fn compile_bulk_merge_create_only<'py>(
             key_property: &key_property,
             properties: &prop_refs,
             create_only_properties: &create_only_refs,
+            extra_labels: &[],
+            batch_param: "batch",
+            row_alias: "row",
+            dialect,
+            graph_name: graph_name.as_deref(),
+        })
+        .map_err(errors::core_err_to_py)?;
+
+    let dict = PyDict::new(py);
+    dict.set_item("statement", compiled.statement)?;
+    let params_dict = PyDict::new(py);
+    for (k, v) in compiled.parameters {
+        params_dict.set_item(k, literal_to_py(&v, py)?)?;
+    }
+    dict.set_item("parameters", params_dict)?;
+    Ok(dict)
+}
+
+/// Compiles a bulk upsert with create-only fields and additional create-only labels.
+///
+/// Uses the fixed `batch`/`row` names the ingestion plans emit. `extra_labels` are
+/// added only when the node is created.
+#[pyfunction]
+#[pyo3(signature = (label, key_property, properties, create_only_properties, extra_labels, dialect="cypher", graph_name=None))]
+fn compile_bulk_merge_labels<'py>(
+    label: String,
+    key_property: String,
+    properties: Bound<'py, PyAny>,
+    create_only_properties: Vec<String>,
+    extra_labels: Vec<String>,
+    dialect: &str,
+    graph_name: Option<String>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let py = properties.py();
+    let prop_strings: Vec<String> = properties.extract()?;
+    let prop_refs: Vec<&str> = prop_strings.iter().map(|s| s.as_str()).collect();
+    let create_only_refs: Vec<&str> = create_only_properties.iter().map(|s| s.as_str()).collect();
+    let extra_label_refs: Vec<&str> = extra_labels.iter().map(String::as_str).collect();
+    let compiled =
+        voyager_ogm::bulk::compile_bulk_merge_split(&voyager_ogm::bulk::BulkMergeConfig {
+            label: &label,
+            key_property: &key_property,
+            properties: &prop_refs,
+            create_only_properties: &create_only_refs,
+            extra_labels: &extra_label_refs,
             batch_param: "batch",
             row_alias: "row",
             dialect,
@@ -7673,6 +7736,54 @@ fn extract_rel_schema(obj: &Bound<'_, PyAny>) -> PyResult<RelationshipSchema> {
     }
 }
 
+/// A model selected by resolving a graph element's label set against declared signatures.
+#[pyclass(
+    name = "ModelBinding",
+    module = "voyager_ogm._voyager_rs",
+    skip_from_py_object
+)]
+#[derive(Debug, Clone)]
+pub struct PyModelBinding {
+    /// Unique model identity when the source carries one.
+    #[pyo3(get)]
+    pub model_id: Option<String>,
+    /// Declared model name.
+    #[pyo3(get)]
+    pub name: String,
+    /// Declared required-signature labels in declaration order.
+    #[pyo3(get)]
+    pub labels: Vec<String>,
+    /// Declared primary key property, if any.
+    #[pyo3(get)]
+    pub primary_key: Option<String>,
+}
+
+impl From<ModelBinding> for PyModelBinding {
+    fn from(binding: ModelBinding) -> Self {
+        Self {
+            model_id: binding.model_id,
+            name: binding.name,
+            labels: binding.labels,
+            primary_key: binding.primary_key,
+        }
+    }
+}
+
+#[pymethods]
+impl PyModelBinding {
+    /// Returns the storage label (the first declared label), if any.
+    fn storage_label(&self) -> Option<&str> {
+        self.labels.first().map(String::as_str)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ModelBinding(model_id={:?}, name={:?}, labels={:?}, primary_key={:?})",
+            self.model_id, self.name, self.labels, self.primary_key
+        )
+    }
+}
+
 enum RegistryStorage {
     Owned(Arc<SchemaRegistry>),
     Global,
@@ -8062,6 +8173,18 @@ impl PyNativeSchemaRegistry {
         } else {
             Ok(None)
         }
+    }
+
+    /// Resolves a loaded label set to the model with the largest matching signature.
+    ///
+    /// Returns ``None`` for an unmapped label set and raises ``AmbiguousModelError``
+    /// when two or more models tie on signature size.
+    fn resolve_signature(&self, labels: Vec<String>) -> PyResult<Option<PyModelBinding>> {
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        self.registry()
+            .resolve_signature(&label_refs)
+            .map(|binding| binding.map(PyModelBinding::from))
+            .map_err(errors::core_err_to_py)
     }
 
     /// Retrieves a relationship schema by model name.
@@ -9796,6 +9919,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compile_bulk_create, m)?)?;
     m.add_function(wrap_pyfunction!(compile_bulk_merge, m)?)?;
     m.add_function(wrap_pyfunction!(compile_bulk_merge_create_only, m)?)?;
+    m.add_function(wrap_pyfunction!(compile_bulk_merge_labels, m)?)?;
     m.add_function(wrap_pyfunction!(compile_bulk_create_rel, m)?)?;
     m.add_function(wrap_pyfunction!(get_query_cache_stats, m)?)?;
     m.add_function(wrap_pyfunction!(clear_query_cache, m)?)?;
@@ -9863,6 +9987,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNativeCircuitRouter>()?;
     m.add_class::<PyUnitOfWork>()?;
     m.add_class::<PyUnitOfWorkScope>()?;
+    m.add_class::<PyModelBinding>()?;
     m.add_class::<PyNativeSchemaRegistry>()?;
     m.add("VoyagerError", m.py().get_type::<VoyagerError>())?;
     // pyo3::create_exception! generates a standard PyErr type whose C-level tp_init rejects keyword arguments.

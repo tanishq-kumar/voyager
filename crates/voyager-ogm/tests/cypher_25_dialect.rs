@@ -137,7 +137,8 @@ fn query_spec_compiles_on_cypher_25() {
 
 #[test]
 fn bulk_compile_accepts_cypher_25() {
-    let compiled = compile_bulk_create("Person", &["name"], "batch", "row", "cypher_25").unwrap();
+    let compiled =
+        compile_bulk_create(&["Person"], &["name"], "batch", "row", "cypher_25").unwrap();
     assert_eq!(
         compiled.statement,
         "UNWIND $batch AS row CREATE (_person_0:Person) SET _person_0.name = row.name"

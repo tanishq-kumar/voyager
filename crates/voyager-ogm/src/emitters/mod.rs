@@ -486,6 +486,17 @@ fn validate_node_identifiers(
             validate_node_identifiers(arena, *target, visited)?;
             validate_node_identifiers(arena, *value, visited)?;
         }
+        AstNode::SetLabels { variable, labels } => {
+            validate_identifier("label target variable", variable)?;
+            if labels.is_empty() {
+                return Err(Error::InvalidClause(
+                    "Invalid label addition: at least one label is required".to_string(),
+                ));
+            }
+            for label in labels {
+                validate_identifier("label name", label)?;
+            }
+        }
         AstNode::DeleteClause { targets, .. } => {
             for &target in targets {
                 if let AstNode::Identifier(identifier) = arena.get(target)? {

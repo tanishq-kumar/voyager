@@ -105,7 +105,7 @@ fn run_cli(args: &[&str]) -> Output {
 
 fn cli_ok_json(args: &[&str]) -> Value {
     let mut full = args.to_vec();
-    full.extend(["--format", "json"]);
+    full.extend(["--format", "json", "--yes"]);
     let out = run_cli(&full);
     assert!(
         out.status.success(),
@@ -473,6 +473,7 @@ async fn live_neo4j_cli_migrations_lock_resume_and_drift() {
         "--to",
         "base",
         "--allow-destructive",
+        "--yes",
     ]);
     assert_eq!(locked_err["code"], "MIGRATION_LOCKED");
     release_migration_lock(&parsed_uri, None, "cli-lock-holder")
@@ -766,6 +767,7 @@ async fn live_memgraph_cli_migrations_round_trip() {
         "--to",
         "base",
         "--allow-destructive",
+        "--yes",
     ]);
     assert_eq!(locked_err["code"], "MIGRATION_LOCKED");
     release_migration_lock(&parsed_uri, None, "mg-holder")
@@ -862,6 +864,7 @@ async fn live_falkordb_cli_migrations_round_trip() {
         "--to",
         "base",
         "--allow-destructive",
+        "--yes",
     ]);
     assert_eq!(locked_err["code"], "MIGRATION_LOCKED");
     release_migration_lock(&parsed_uri, Some(&graph), "fk-holder")
@@ -951,6 +954,7 @@ async fn live_postgres19_sql_pgq_cli_migrations_round_trip() {
         "--to",
         "base",
         "--allow-destructive",
+        "--yes",
     ]);
     assert_eq!(locked_err["code"], "MIGRATION_LOCKED");
     release_migration_lock(&parsed_uri, Some(&graph), "pg-holder")
@@ -1182,6 +1186,7 @@ async fn live_neo4j_profile_guardrails_block_read_only_and_protected() {
         "prod",
         "--to",
         "base",
+        "--yes",
         "--format",
         "json",
     ]);
@@ -1198,6 +1203,7 @@ async fn live_neo4j_profile_guardrails_block_read_only_and_protected() {
         "--to",
         "base",
         "--allow-destructive",
+        "--yes",
         "--format",
         "json",
     ]);
@@ -1757,6 +1763,7 @@ async fn live_neo4j_cli_guardrails_warnings_secrets_and_recovery_commands() {
         "base",
         "--allow-destructive",
         "--allow-unsupported",
+        "--yes",
     ]);
     assert!(
         quiet_down.status.success(),
@@ -1920,6 +1927,7 @@ async fn live_postgres19_read_only_no_writes_and_downgrade_base_resume() {
         dir,
         "--to",
         "no_such_rev",
+        "--yes",
     ]);
     assert_eq!(unknown_down["code"], "MIGRATION_ERROR");
     assert!(
@@ -1991,6 +1999,7 @@ async fn live_postgres19_read_only_no_writes_and_downgrade_base_resume() {
         "--to",
         "base",
         "--allow-destructive",
+        "--yes",
     ]);
     // SQLSTATE 42P01 ("relation ... does not exist") maps to UNKNOWN_NODE_LABEL via SEMANTIC_PATTERNS.
     assert_eq!(down_fail["code"], "UNKNOWN_NODE_LABEL");
@@ -2401,6 +2410,7 @@ async fn live_pg19_and_neo4j_protected_stale_progress_read_only_and_clear_count(
             "--to",
             "base",
             "--protected",
+            "--yes",
         ]);
         assert_eq!(prot_err["code"], "MIGRATION_GUARDRAIL_BLOCKED");
 
@@ -3100,6 +3110,7 @@ async fn live_falkordb_and_age_target_identity_parity_and_database_retarget() {
             "--to",
             "base",
             "--allow-destructive",
+            "--yes",
             "--format",
             "json",
         ]);
@@ -3173,6 +3184,7 @@ async fn live_pg19_protected_refusal_with_non_settled_progress_never_takes_lock(
         "--to",
         "base",
         "--protected",
+        "--yes",
     ]);
     assert_eq!(prot_err["code"], "MIGRATION_GUARDRAIL_BLOCKED");
 

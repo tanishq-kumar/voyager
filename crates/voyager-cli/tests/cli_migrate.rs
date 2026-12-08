@@ -274,6 +274,34 @@ fn migrate_plan_and_lint_load_bom_prefixed_raw_file() {
 }
 
 #[test]
+fn migrate_downgrade_dry_run_never_prompts() {
+    let tmp = tempdir().unwrap();
+    let migrations = tmp.path().join("migrations");
+    fs::create_dir_all(&migrations).unwrap();
+    write_sample_revisions(&migrations);
+    let dir = migrations.to_str().unwrap();
+
+    // A dry run takes no lock and runs no DDL, so it must reach the connection attempt
+    // instead of failing `NON_INTERACTIVE_PROMPT` (exit 2) like a real downgrade does.
+    let output = run(&[
+        "migrate",
+        "downgrade",
+        "--uri",
+        "neo4j://127.0.0.1:1",
+        "--dir",
+        dir,
+        "--to",
+        "base",
+        "--dry-run",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let error: Value = serde_json::from_str(&stderr(&output)).unwrap();
+    assert_eq!(error["code"], "CONNECTION_FAILED", "{error}");
+}
+
+#[test]
 fn migrate_plan_lint_and_apply_reject_malformed_raw_header() {
     let tmp = tempdir().unwrap();
     fs::write(
@@ -353,6 +381,43 @@ fn migrate_validate_writes_and_checks_voyager_sum() {
     assert!(!tampered.status.success());
     let err_json: Value = serde_json::from_str(&stderr(&tampered)).expect("tampered error json");
     assert_eq!(err_json["code"], "MIGRATION_CHECKSUM_MISMATCH");
+}
+
+#[cfg(unix)]
+#[test]
+fn migrate_write_sum_failure_keeps_the_existing_manifest() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    write_sample_revisions(tmp.path());
+    let dir = tmp.path().to_str().unwrap();
+    let sum = tmp.path().join("voyager.sum");
+    fs::write(&sum, "previous manifest\n").unwrap();
+    fs::set_permissions(&sum, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let output = run(&[
+        "migrate",
+        "validate",
+        "--dir",
+        dir,
+        "--write-sum",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    let error: Value = serde_json::from_str(&stderr(&output)).expect("write-sum error JSON");
+    assert_eq!(error["code"], "INVALID_PATH", "{error}");
+    assert_eq!(fs::read_to_string(&sum).unwrap(), "previous manifest\n");
+    assert!(
+        fs::read_dir(tmp.path()).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("voyager-tmp-")),
+        "temporary file left behind"
+    );
+
+    fs::set_permissions(&sum, fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 #[test]
@@ -829,6 +894,7 @@ fn migrate_unlock_and_progress_clear_refuse_under_read_only_profile_unless_overr
             "ro",
             "--no-read-only",
             "--force",
+            "--yes",
             "--format",
             "json",
         ])
@@ -844,6 +910,81 @@ fn migrate_unlock_and_progress_clear_refuse_under_read_only_profile_unless_overr
         override_err["code"], "MIGRATION_GUARDRAIL_BLOCKED",
         "{override_err}"
     );
+}
+
+#[test]
+fn migrate_destructive_commands_prompt_and_honor_yes() {
+    let tmp = tempdir().unwrap();
+    let migrations = tmp.path().join("migrations");
+    fs::create_dir_all(&migrations).unwrap();
+    write_sample_revisions(&migrations);
+    let dir = migrations.to_str().unwrap();
+
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "downgrade",
+            vec![
+                "migrate",
+                "downgrade",
+                "--uri",
+                "neo4j://127.0.0.1:1",
+                "--dir",
+                dir,
+                "--to",
+                "base",
+            ],
+        ),
+        (
+            "unlock --force",
+            vec![
+                "migrate",
+                "unlock",
+                "--uri",
+                "neo4j://127.0.0.1:1",
+                "--force",
+            ],
+        ),
+        (
+            "progress clear",
+            vec![
+                "migrate",
+                "progress",
+                "clear",
+                "--uri",
+                "neo4j://127.0.0.1:1",
+            ],
+        ),
+    ];
+
+    for (label, args) in &cases {
+        let mut blocked = args.clone();
+        blocked.extend(["--format", "json"]);
+        let output = run(&blocked);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{label}: {}",
+            stderr(&output)
+        );
+        let error: Value = serde_json::from_str(&stderr(&output)).unwrap();
+        assert_eq!(error["code"], "NON_INTERACTIVE_PROMPT", "{label}: {error}");
+        assert!(
+            error["message"].as_str().unwrap_or("").contains("--yes"),
+            "{label}: {error}"
+        );
+
+        let mut confirmed = args.clone();
+        confirmed.extend(["--yes", "--format", "json"]);
+        let output = run(&confirmed);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{label}: {}",
+            stderr(&output)
+        );
+        let error: Value = serde_json::from_str(&stderr(&output)).unwrap();
+        assert_eq!(error["code"], "CONNECTION_FAILED", "{label}: {error}");
+    }
 }
 
 #[test]

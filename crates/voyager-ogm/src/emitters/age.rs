@@ -367,6 +367,15 @@ fn validate_age_node(
             validate_age_node(arena, *target, visited)?;
             validate_age_node(arena, *value, visited)?;
         }
+        AstNode::SetLabels { labels, .. } => {
+            return Err(Error::UnsupportedFeature {
+                dialect: "age".to_string(),
+                feature: format!(
+                    "adding labels ({}) to an existing vertex - Apache AGE vertices support exactly one label",
+                    labels.join(", ")
+                ),
+            });
+        }
         AstNode::DeleteClause { targets, .. } => {
             for &t in targets {
                 validate_age_node(arena, t, visited)?;

@@ -116,6 +116,28 @@ class SchemaValidationError(VoyagerError):
         )
 
 
+class AmbiguousModelError(SchemaValidationError):
+    """Raised when several models match an element's labels equally well."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *args: Any,
+        code: str = "AMBIGUOUS_MODEL",
+        context: dict[str, Any] | None = None,
+        docs_url: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            message,
+            *args,
+            code=code,
+            context=context,
+            docs_url=docs_url,
+            **kwargs,
+        )
+
+
 class FieldConstraintError(SchemaValidationError, ValueError):
     """Raised when a field value violates declared field constraints.
 
@@ -1035,6 +1057,7 @@ __all__ = [
     "CONFORMANCE_CODES",
     "DIAGNOSTIC_CODES",
     "ERROR_CODES",
+    "AmbiguousModelError",
     "FieldConstraintError",
     "MIGRATION_LINT_CODES",
     "ReadOnlyViolation",

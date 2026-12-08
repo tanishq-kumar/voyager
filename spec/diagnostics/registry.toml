@@ -540,6 +540,20 @@ SchemaManager.apply_schema(session, Person)
 """
 
 [[diagnostic]]
+code = "AMBIGUOUS_MODEL"
+severity = "error"
+area = "schema"
+cause_kind = "user"
+raised_as = "exception"
+summary = "Two or more declared models match an element's labels equally well."
+why = "A loaded label set matches more than one model with the same required-label signature, so resolving it to one model would depend on registration or import order."
+fix = "Declare a single model that lists every label in the loaded set, or declare distinct signatures so exactly one model matches."
+engines = ["all"]
+example = """
+registry.resolve_signature(["Person", "Employee"])
+"""
+
+[[diagnostic]]
 code = "IO_ERROR"
 severity = "error"
 area = "driver"

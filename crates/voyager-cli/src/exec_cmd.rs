@@ -118,7 +118,7 @@ pub(crate) struct ExplainArgs {
         .args(["query", "file", "spec", "compiled"])
 ))]
 struct QueryInputArgs {
-    /// Raw query text to run as-is
+    /// Raw query text to run as-is, or `-` to read it from stdin
     #[arg(value_name = "QUERY")]
     query: Option<String>,
 
@@ -591,6 +591,21 @@ fn resolve_input(
     if let Some(query) = &input.query {
         if query.trim().is_empty() {
             return Err(usage_error("the query is empty; pass query text or --file"));
+        }
+        if query == "-" {
+            stdin_consumed = true;
+            let text = crate::read_input(query)?;
+            if text.trim().is_empty() {
+                return Err(usage_error(
+                    "stdin is empty; pass query text, --file, or pipe SQL on stdin",
+                ));
+            }
+            let params = read_raw_params(input, &mut stdin_consumed)?;
+            return Ok(ResolvedInput {
+                statement: text,
+                params,
+                compiled: None,
+            });
         }
         let params = read_raw_params(input, &mut stdin_consumed)?;
         return Ok(ResolvedInput {

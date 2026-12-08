@@ -1048,6 +1048,16 @@ pub enum AstNode {
         /// Whether this is a map merge assignment (`+=`)
         is_merge: bool,
     },
+    /// Label addition in a SET clause: `SET n:Label1:Label2`.
+    ///
+    /// Emitted as a SET item so `MERGE ... ON CREATE SET n:Extra` can add labels
+    /// only when the node is created.
+    SetLabels {
+        /// Bound node variable receiving the labels.
+        variable: String,
+        /// Labels to add; always non-empty.
+        labels: Vec<String>,
+    },
     /// DELETE node or relationship entity clause: `DELETE p` or `DETACH DELETE p`.
     DeleteClause {
         /// Whether to detach connecting relationships before deleting (`DETACH DELETE`)
@@ -2985,7 +2995,7 @@ impl AstNode {
         match self {
             Self::CreateClause { .. } => Some("CREATE"),
             Self::MergeClause { .. } => Some("MERGE"),
-            Self::SetClause { .. } | Self::SetItem { .. } => Some("SET"),
+            Self::SetClause { .. } | Self::SetItem { .. } | Self::SetLabels { .. } => Some("SET"),
             Self::DeleteClause { detach: true, .. } => Some("DETACH DELETE"),
             Self::DeleteClause { detach: false, .. } => Some("DELETE"),
             Self::RemoveClause { .. } => Some("REMOVE"),

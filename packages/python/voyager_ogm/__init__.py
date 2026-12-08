@@ -8,6 +8,7 @@ from voyager_ogm._voyager_rs import (
     QUERY_SPEC_VERSION,
     ArrowStream,
     AstExpr,
+    ModelBinding,
     NativeCircuitRouter,
     NativeClient,
     NativeQueryBuilder,
@@ -59,6 +60,7 @@ from voyager_ogm.errors import (
     ERROR_CODES,
     MIGRATION_LINT_CODES,
     WARNING_CODES,
+    AmbiguousModelError,
     ReadOnlyViolation,
     VoyagerDriverWarning,
     VoyagerInputValueError,
@@ -262,6 +264,7 @@ GraphQuery = Query
 
 __all__ = [
     "AliasProxy",
+    "AmbiguousModelError",
     "AliasedExpr",
     "ArrowStream",
     "AstExpr",
@@ -314,6 +317,7 @@ __all__ = [
     "ListLiteralExpr",
     "LiteralExpr",
     "Mapped",
+    "ModelBinding",
     "MappingsResult",
     "MigrationRunner",
     "Migrator",

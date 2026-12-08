@@ -429,6 +429,18 @@ pub enum ErrorCode {
     /// Review skipped constraints or schema validation diagnostics.
     /// ```
     SchemaError,
+    /// Two or more registered models match an element's labels equally well.
+    ///
+    /// - **Cause (`user`):** A loaded label set matches more than one declared model with the
+    ///   same required-label signature, so no deterministic model can be chosen.
+    /// - **Engines:** All.
+    /// - **Fix:** Declare a single model that lists every label in the loaded set, or declare
+    ///   distinct signatures so exactly one model matches.
+    ///
+    /// ```text
+    /// registry.resolve_signature(["Person", "Employee"])
+    /// ```
+    AmbiguousModel,
     /// An underlying operating system or network socket I/O error occurred.
     ///
     /// - **Cause (`transient`):** Reading from or writing to a network socket or stream failed at
@@ -729,6 +741,7 @@ impl ErrorCode {
                 | Self::InvalidUri
                 | Self::MissingCredentials
                 | Self::SchemaError
+                | Self::AmbiguousModel
                 | Self::InvalidPath
                 | Self::RecursionDepthExceeded
                 | Self::ForkedProcessHandle
@@ -826,6 +839,15 @@ pub enum Error {
     #[error("Schema error: {0}")]
     SchemaError(String),
 
+    /// Two or more registered models match an element's labels equally well.
+    #[error("Ambiguous model signature for labels {labels:?}: candidates {candidates:?}")]
+    AmbiguousModel {
+        /// Loaded labels that were resolved.
+        labels: Vec<String>,
+        /// Competing model identities, sorted for deterministic diagnostics.
+        candidates: Vec<String>,
+    },
+
     /// Invalid query specification dictionary or protocol structure.
     #[error("Invalid query specification: {0}")]
     InvalidSpec(String),
@@ -920,6 +942,7 @@ impl Error {
             Self::ArrowError(_) => ErrorCode::ArrowError,
             Self::TransactionError(_) => ErrorCode::TransactionError,
             Self::SchemaError(_) => ErrorCode::SchemaError,
+            Self::AmbiguousModel { .. } => ErrorCode::AmbiguousModel,
             Self::InvalidSpec(_) => ErrorCode::InvalidSpec,
             Self::InvalidClause(_) => ErrorCode::InvalidClause,
             Self::MissingCoordinates(_) => ErrorCode::MissingCoordinates,

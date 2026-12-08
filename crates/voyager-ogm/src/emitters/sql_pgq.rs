@@ -111,6 +111,7 @@ fn ast_node_kind(node: &AstNode) -> &'static str {
         AstNode::MergeClause { .. } => "MergeClause",
         AstNode::SetClause { .. } => "SetClause",
         AstNode::SetItem { .. } => "SetItem",
+        AstNode::SetLabels { .. } => "SetLabels",
         AstNode::DeleteClause { .. } => "DeleteClause",
         AstNode::RemoveClause { .. } => "RemoveClause",
         AstNode::LoadCsvClause { .. } => "LoadCsvClause",
