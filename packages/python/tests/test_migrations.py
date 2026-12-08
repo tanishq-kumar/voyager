@@ -365,6 +365,32 @@ def test_raw_sql_escaping_and_safety_safe_rejection(tmp_path: Path) -> None:
     assert "caution" in err_msg and "destructive" in err_msg
 
 
+def test_raw_bom_prefixed_file_loads_and_malformed_header_fails(tmp_path: Path) -> None:
+    header = "-- @voyager id: 0001_bom\n-- @voyager dialect: sql\n"
+    bom_dir = tmp_path / "bom"
+    bom_dir.mkdir()
+    (bom_dir / "0001_bom.sql").write_text("\ufeff" + header + "SELECT 1;\n", encoding="utf-8")
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    (plain_dir / "0001_bom.sql").write_text(header + "SELECT 1;\n", encoding="utf-8")
+
+    bom_plan = plan_migrations_offline(bom_dir, "postgres19")
+    plain_plan = plan_migrations_offline(plain_dir, "postgres19")
+    assert bom_plan["revisions"][0]["steps"][0]["statements"] == ["SELECT 1"]
+    assert bom_plan["plan_hash"] == plain_plan["plan_hash"]
+
+    bad_dir = tmp_path / "bad_header"
+    bad_dir.mkdir()
+    (bad_dir / "0001_bad.sql").write_text(
+        "-- @voyager direction: upgrade\nSELECT 1;\n", encoding="utf-8"
+    )
+    with pytest.raises(VoyagerError) as exc_bad:
+        plan_migrations_offline(bad_dir, "postgres19")
+    assert exc_bad.value.code == "MIGRATION_ERROR"
+    message = str(exc_bad.value)
+    assert "0001_bad.sql" in message and "line 1" in message, message
+
+
 def test_raw_cypher_targets_without_dialect_and_default_database_hash(tmp_path: Path) -> None:
     raw_dir = tmp_path / "raw_cypher"
     raw_dir.mkdir()

@@ -228,6 +228,96 @@ fn migrate_lint_validates_good_and_rejects_broken_chains() {
 }
 
 #[test]
+fn migrate_plan_and_lint_load_bom_prefixed_raw_file() {
+    const BOM: char = '\u{feff}';
+    let tmp = tempdir().unwrap();
+    fs::write(
+        tmp.path().join("0001_bom.cypher"),
+        format!("{BOM}// @voyager id: 0001_bom\nRETURN 1 AS value;\n"),
+    )
+    .unwrap();
+    let dir = tmp.path().to_str().unwrap();
+
+    let plan = run(&[
+        "migrate",
+        "plan",
+        "--dir",
+        dir,
+        "--dialect",
+        "neo4j",
+        "--format",
+        "json",
+    ]);
+    assert!(plan.status.success(), "{}", stderr(&plan));
+    let parsed: Value = serde_json::from_str(&stdout(&plan)).expect("plan json");
+    assert_eq!(parsed["revisions"][0]["id"], json!("0001_bom"));
+    assert_eq!(
+        parsed["revisions"][0]["steps"][0]["statements"],
+        json!(["RETURN 1 AS value"]),
+        "a BOM must not leak into the statement sent to the engine"
+    );
+
+    let lint = run(&[
+        "migrate",
+        "lint",
+        "--dir",
+        dir,
+        "--dialect",
+        "neo4j",
+        "--format",
+        "json",
+    ]);
+    assert!(lint.status.success(), "{}", stderr(&lint));
+    let lint_json: Value = serde_json::from_str(&stdout(&lint)).expect("lint json");
+    assert_eq!(lint_json["valid"], Value::Bool(true));
+    assert_eq!(lint_json["revision_ids"], json!(["0001_bom"]));
+}
+
+#[test]
+fn migrate_plan_lint_and_apply_reject_malformed_raw_header() {
+    let tmp = tempdir().unwrap();
+    fs::write(
+        tmp.path().join("0001_bad.sql"),
+        "-- @voyager id: 0001 bad\nSELECT 1;\n",
+    )
+    .unwrap();
+    let dir = tmp.path().to_str().unwrap();
+
+    // `apply` fails during loading, before it would connect, so an unreachable URI is enough.
+    let cases: [(&[&str], &str); 3] = [
+        (
+            &["migrate", "plan", "--dir", dir, "--dialect", "age"],
+            "plan",
+        ),
+        (&["migrate", "lint", "--dir", dir], "lint"),
+        (
+            &[
+                "migrate",
+                "apply",
+                "--dir",
+                dir,
+                "--uri",
+                "bolt://127.0.0.1:1",
+            ],
+            "apply",
+        ),
+    ];
+
+    for (args, label) in cases {
+        let mut argv = args.to_vec();
+        argv.extend_from_slice(&["--format", "json"]);
+        let output = run(&argv);
+        assert!(!output.status.success(), "{label} must fail");
+        let err: Value = serde_json::from_str(&stderr(&output))
+            .unwrap_or_else(|_| panic!("{label} error json: {}", stderr(&output)));
+        assert_eq!(err["code"], json!("MIGRATION_ERROR"), "{label}: {err}");
+        let message = err["message"].as_str().unwrap_or_default();
+        assert!(message.contains("0001_bad.sql"), "{label}: {message}");
+        assert!(message.contains("line 1"), "{label}: {message}");
+    }
+}
+
+#[test]
 fn migrate_validate_writes_and_checks_voyager_sum() {
     let tmp = tempdir().unwrap();
     write_sample_revisions(tmp.path());
