@@ -1436,6 +1436,11 @@ async fn read_applied_migrations(
     Ok(applied)
 }
 
+fn is_empty_falkordb_graph(uri: &ParsedUri, err: &NetError) -> bool {
+    uri.protocol == DatabaseProtocol::Redis
+        && err.to_string().to_ascii_lowercase().contains("empty key")
+}
+
 fn sort_applied_migrations(applied: &mut [AppliedMigration]) {
     applied.sort_by(|a, b| {
         a.seq
@@ -2534,10 +2539,21 @@ pub async fn status(
     let graph_override = drift_options.and_then(|d| d.graph_name.as_deref());
     let db_override = drift_options.and_then(|d| d.database.as_deref());
     let dialect_override = drift_options.and_then(|d| d.dialect.as_deref());
-    let (mut conn, target, backend, exec_opts, _) =
+    let (mut conn, target, backend, mut exec_opts, _) =
         open_connection(uri, graph_override, db_override, dialect_override).await?;
-    let applied = read_applied_migrations(&mut conn, backend, &exec_opts).await?;
-    let in_progress = read_progress(&mut conn, backend, &exec_opts).await?;
+    // Status is read-only: route FalkorDB reads through GRAPH.RO_QUERY so a
+    // missing graph is not created as a side effect of checking migrations.
+    exec_opts.read_only = Some(true);
+    let applied = match read_applied_migrations(&mut conn, backend, &exec_opts).await {
+        Ok(applied) => applied,
+        Err(err) if is_empty_falkordb_graph(uri, &err) => Vec::new(),
+        Err(err) => return Err(err),
+    };
+    let in_progress = match read_progress(&mut conn, backend, &exec_opts).await {
+        Ok(progress) => progress,
+        Err(err) if is_empty_falkordb_graph(uri, &err) => None,
+        Err(err) => return Err(err),
+    };
     let _ = conn.close().await;
 
     let (current_revision, db_errs) = validate_applied_chain(&chain, &applied);

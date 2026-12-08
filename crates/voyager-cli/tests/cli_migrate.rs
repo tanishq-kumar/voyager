@@ -960,8 +960,8 @@ fn migrate_plan_offline_parity_across_falkordb_age_pg_memgraph_and_neo4j_profile
     ]);
     assert_eq!(fk_q["plan_hash"], fk_q_explicit["plan_hash"]);
 
-    // F3: --database h overrides ?graph=g on FalkorDB in both graph_name and database.
-    let fk_retarget = run_plan(&[
+    // FalkorDB: URI ?graph= wins over the --database fallback; --graph-name overrides both.
+    let fk_database_fallback = run_plan(&[
         "migrate",
         "plan",
         "--dir",
@@ -975,8 +975,24 @@ fn migrate_plan_offline_parity_across_falkordb_age_pg_memgraph_and_neo4j_profile
         "--format",
         "json",
     ]);
-    assert_eq!(fk_retarget["graph_name"], "zz_h_graph");
-    assert_eq!(fk_retarget["database"], "zz_h_graph");
+    assert_eq!(fk_database_fallback["graph_name"], "zz_q_graph");
+    assert_eq!(fk_database_fallback["database"], "zz_q_graph");
+    let fk_graph_name = run_plan(&[
+        "migrate",
+        "plan",
+        "--dir",
+        dir_str,
+        "--profile",
+        "fk_query",
+        "--dialect",
+        "falkordb",
+        "--graph-name",
+        "zz_h_graph",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(fk_graph_name["graph_name"], "zz_h_graph");
+    assert_eq!(fk_graph_name["database"], "zz_h_graph");
     let fk_retarget_db_only = run_plan(&[
         "migrate",
         "plan",
@@ -989,7 +1005,8 @@ fn migrate_plan_offline_parity_across_falkordb_age_pg_memgraph_and_neo4j_profile
         "--format",
         "json",
     ]);
-    assert_eq!(fk_retarget["plan_hash"], fk_retarget_db_only["plan_hash"]);
+    assert_eq!(fk_retarget_db_only["graph_name"], "zz_h_graph");
+    assert_eq!(fk_graph_name["plan_hash"], fk_retarget_db_only["plan_hash"]);
 
     let fk_p = run_plan(&[
         "migrate",

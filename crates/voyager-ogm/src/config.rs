@@ -431,6 +431,9 @@ pub struct ResolvedVoyagerConfig {
     pub migrations: MigrationsSection,
     /// Resolved `[defaults]` section.
     pub defaults: DefaultsSection,
+    /// True when `[defaults] dialect` was set explicitly by a config file or environment layer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defaults_dialect_explicit: bool,
     /// Resolved `[ui]` section.
     pub ui: UiSection,
     /// Resolved `[codegen]` section.
@@ -1872,6 +1875,7 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
 
     let raw_def = merged.defaults.unwrap_or_default();
     let has_explicit_opt_level = raw_def.optimization_level.is_some();
+    let defaults_dialect_in_file = raw_def.dialect.is_some();
     let mut defaults = DefaultsSection {
         dialect: raw_def
             .dialect
@@ -2016,6 +2020,7 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
     if let Some(d) = &env_dialect {
         defaults.dialect = d.clone();
     }
+    let defaults_dialect_explicit = defaults_dialect_in_file || env_dialect.is_some();
     if let Some(opt_raw) = env_optimize {
         let (opt, level) = parse_optimize_env(&opt_raw)?;
         defaults.optimize = opt;
@@ -2153,6 +2158,7 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
         project,
         migrations,
         defaults,
+        defaults_dialect_explicit,
         ui,
         codegen,
         profiles,
@@ -4039,6 +4045,63 @@ allow_destructive = true
         assert_eq!(resolved_cli.effective.optimization_level, "none");
         assert!(resolved_cli.effective.read_only);
         assert!(!resolved_cli.effective.protected);
+    }
+
+    #[test]
+    fn defaults_dialect_explicit_tracks_set_defaults_layers() {
+        let tmp = tempdir().expect("tempdir");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(&project).expect("project dir");
+        let user_config = tmp.path().join("user.toml");
+        let missing_user = tmp.path().join("missing-user.toml");
+        let trust_path = tmp.path().join("trusted.toml");
+
+        let load = |user: &Path, env_overrides: BTreeMap<String, String>| {
+            load_project_config(&ConfigLoadOptions {
+                start_dir: Some(project.clone()),
+                user_config_path: Some(user.to_path_buf()),
+                trust_file_path: Some(trust_path.clone()),
+                env_overrides,
+                ignore_process_env: true,
+                ..ConfigLoadOptions::default()
+            })
+            .expect("load config")
+        };
+
+        let no_config = load(&missing_user, BTreeMap::new());
+        assert!(!no_config.defaults_dialect_explicit);
+        assert_eq!(no_config.defaults.dialect, "cypher");
+
+        // A profile dialect is not a `[defaults]` dialect.
+        fs::write(
+            project.join("voyager.toml"),
+            "[profiles.dev]\ndialect = \"age\"\n",
+        )
+        .expect("write profile dialect");
+        let profile_only = load(&missing_user, BTreeMap::new());
+        assert!(!profile_only.defaults_dialect_explicit);
+
+        fs::write(
+            project.join("voyager.toml"),
+            "[defaults]\ndialect = \"cypher\"\n",
+        )
+        .expect("write project defaults");
+        let project_explicit = load(&missing_user, BTreeMap::new());
+        assert!(project_explicit.defaults_dialect_explicit);
+        assert_eq!(project_explicit.defaults.dialect, "cypher");
+
+        fs::remove_file(project.join("voyager.toml")).expect("remove project config");
+        fs::write(&user_config, "[defaults]\ndialect = \"age\"\n").expect("write user config");
+        let user_explicit = load(&user_config, BTreeMap::new());
+        assert!(user_explicit.defaults_dialect_explicit);
+        assert_eq!(user_explicit.defaults.dialect, "age");
+
+        fs::remove_file(&user_config).expect("remove user config");
+        let mut env_overrides = BTreeMap::new();
+        env_overrides.insert("VOYAGER_DIALECT".to_string(), "duck_pgq".to_string());
+        let env_explicit = load(&missing_user, env_overrides);
+        assert!(env_explicit.defaults_dialect_explicit);
+        assert_eq!(env_explicit.defaults.dialect, "duck_pgq");
     }
 
     #[test]

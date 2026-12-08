@@ -102,7 +102,7 @@ pub(crate) async fn run_shell(
         )
         .with_command("shell"));
     }
-    let resolved = resolve_connection("shell", &args.connection, env_file, out)?;
+    let resolved = resolve_connection("shell", &args.connection, &args.guardrails, env_file, out)?;
     let mut session = ShellSession::connect(resolved, &args, out).await?;
     crate::exec_cmd::set_shell_active(true);
     let result = session.run_repl().await;

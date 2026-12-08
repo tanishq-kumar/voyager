@@ -12,9 +12,7 @@ use voyager_drivers::migrations::{
     upgrade,
 };
 use voyager_drivers::{DatabaseProtocol, NetError, ParsedUri};
-use voyager_ogm::config::{
-    ConfigLoadOptions, ResolvedVoyagerConfig, execute_schema_command, load_project_config,
-};
+use voyager_ogm::config::{ConfigLoadOptions, ResolvedVoyagerConfig, execute_schema_command};
 use voyager_ogm::migrations::{
     CompileMigrationOptions, DriftReport, LintReport, LintSeverity, MigrationDirection,
     MigrationPlan, check_plan_guardrails, compile_plan, lint_migrations_with_sum,
@@ -23,9 +21,10 @@ use voyager_ogm::migrations::{
 use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::schema_ir::SchemaDocument;
 
+use crate::connection::{ConnectionArgs, ProfileArg, target_uri_for_cfg};
 use crate::error::Failure;
 use crate::output::OutputWriter;
-use crate::{OutputFormat, connection_uri_with_config, read_input};
+use crate::{OutputFormat, read_input};
 
 #[derive(Args, Debug)]
 pub(crate) struct MigrateArgs {
@@ -38,29 +37,12 @@ pub(crate) enum MigrateCommands {
     /// Show applied revisions, pending revisions, and optional live schema drift
     #[command(after_help = crate::EXIT_HELP)]
     Status {
-        /// Database connection URI (defaults to active profile / VOYAGER_URI)
-        #[arg(long)]
-        uri: Option<String>,
-
-        /// Named configuration profile from voyager.toml / pyproject.toml
-        #[arg(long)]
-        profile: Option<String>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
 
         /// Directory containing migration files and optional voyager.sum
-        #[arg(long, value_name = "DIR")]
-        dir: Option<PathBuf>,
-
-        /// Username (overrides URI userinfo and profile username)
-        #[arg(long)]
-        username: Option<String>,
-
-        /// Environment variable holding the database password
-        #[arg(long, value_name = "VAR")]
-        password_env: Option<String>,
-
-        /// Optional graph name override (FalkorDB, PostgreSQL SQL/PGQ, Apache AGE)
-        #[arg(long)]
-        graph_name: Option<String>,
+        #[arg(long = "migrations-dir", visible_alias = "dir", value_name = "DIR")]
+        migrations_dir: Option<PathBuf>,
 
         /// Optional Schema Spec v1 JSON file (`-` for stdin) to include drift check
         #[arg(long, value_name = "PATH")]
@@ -95,21 +77,12 @@ pub(crate) enum MigrateCommands {
     /// Compute and print the compiled migration plan and plan hash without executing
     #[command(after_help = crate::EXIT_HELP)]
     Plan {
-        /// Database connection URI (optional when --dialect is passed for offline planning)
-        #[arg(long)]
-        uri: Option<String>,
-
-        /// Named configuration profile from voyager.toml / pyproject.toml
-        #[arg(long)]
-        profile: Option<String>,
-
-        /// Target dialect/engine for offline planning (`neo4j_community`, `neo4j_enterprise`, `memgraph`, `falkordb`, `postgres19`, `age`, `duckpgq`)
-        #[arg(long, value_name = "DIALECT")]
-        dialect: Option<String>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
 
         /// Directory containing migration files
-        #[arg(long, value_name = "DIR")]
-        dir: Option<PathBuf>,
+        #[arg(long = "migrations-dir", visible_alias = "dir", value_name = "DIR")]
+        migrations_dir: Option<PathBuf>,
 
         /// Migration direction (`upgrade` or `downgrade`)
         #[arg(long, default_value = "upgrade")]
@@ -122,22 +95,6 @@ pub(crate) enum MigrateCommands {
         /// Target revision id (or `base` for downgrade)
         #[arg(long, value_name = "REV")]
         to: Option<String>,
-
-        /// Username (overrides URI userinfo)
-        #[arg(long)]
-        username: Option<String>,
-
-        /// Environment variable holding the database password
-        #[arg(long, value_name = "VAR")]
-        password_env: Option<String>,
-
-        /// Optional graph name override
-        #[arg(long)]
-        graph_name: Option<String>,
-
-        /// Target database name (bound into plan hash; defaults to profile or engine default)
-        #[arg(long, value_name = "NAME")]
-        database: Option<String>,
 
         /// Refuse destructive steps in guardrail checks
         #[arg(long, overrides_with = "no_protected")]
@@ -171,17 +128,12 @@ pub(crate) enum MigrateCommands {
     /// Apply pending forward migrations (or print DDL with --dry-run)
     #[command(after_help = crate::EXIT_HELP)]
     Apply {
-        /// Database connection URI (defaults to active profile / VOYAGER_URI)
-        #[arg(long)]
-        uri: Option<String>,
-
-        /// Named configuration profile from voyager.toml / pyproject.toml
-        #[arg(long)]
-        profile: Option<String>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
 
         /// Directory containing migration files
-        #[arg(long, value_name = "DIR")]
-        dir: Option<PathBuf>,
+        #[arg(long = "migrations-dir", visible_alias = "dir", value_name = "DIR")]
+        migrations_dir: Option<PathBuf>,
 
         /// Target revision id (defaults to head or `[migrations] default_target`)
         #[arg(long, value_name = "REV")]
@@ -235,22 +187,6 @@ pub(crate) enum MigrateCommands {
         #[arg(long)]
         lock_ttl: Option<u64>,
 
-        /// Username (overrides URI userinfo)
-        #[arg(long)]
-        username: Option<String>,
-
-        /// Environment variable holding the database password
-        #[arg(long, value_name = "VAR")]
-        password_env: Option<String>,
-
-        /// Optional graph name override
-        #[arg(long)]
-        graph_name: Option<String>,
-
-        /// Target database name override (overrides URI path and profile database)
-        #[arg(long, value_name = "NAME")]
-        database: Option<String>,
-
         /// Output format (overrides `[ui] format`)
         #[arg(short, long, value_enum)]
         format: Option<OutputFormat>,
@@ -259,17 +195,12 @@ pub(crate) enum MigrateCommands {
     /// Roll back applied migrations to a target revision (or 1 step / `base`)
     #[command(after_help = crate::EXIT_HELP)]
     Downgrade {
-        /// Database connection URI (defaults to active profile / VOYAGER_URI)
-        #[arg(long)]
-        uri: Option<String>,
-
-        /// Named configuration profile from voyager.toml / pyproject.toml
-        #[arg(long)]
-        profile: Option<String>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
 
         /// Directory containing migration files
-        #[arg(long, value_name = "DIR")]
-        dir: Option<PathBuf>,
+        #[arg(long = "migrations-dir", visible_alias = "dir", value_name = "DIR")]
+        migrations_dir: Option<PathBuf>,
 
         /// Target revision id to keep, or `base` to roll back all revisions (defaults to parent of current head)
         #[arg(long, value_name = "REV")]
@@ -323,22 +254,6 @@ pub(crate) enum MigrateCommands {
         #[arg(long)]
         lock_ttl: Option<u64>,
 
-        /// Username (overrides URI userinfo)
-        #[arg(long)]
-        username: Option<String>,
-
-        /// Environment variable holding the database password
-        #[arg(long, value_name = "VAR")]
-        password_env: Option<String>,
-
-        /// Optional graph name override
-        #[arg(long)]
-        graph_name: Option<String>,
-
-        /// Target database name override (overrides URI path and profile database)
-        #[arg(long, value_name = "NAME")]
-        database: Option<String>,
-
         /// Output format (overrides `[ui] format`)
         #[arg(short, long, value_enum)]
         format: Option<OutputFormat>,
@@ -347,13 +262,12 @@ pub(crate) enum MigrateCommands {
     /// Lint migration files for ordering, missing downgrades, checksums, and engine compatibility
     #[command(after_help = crate::EXIT_HELP)]
     Lint {
-        /// Directory containing migration files
-        #[arg(long, value_name = "DIR")]
-        dir: Option<PathBuf>,
+        #[command(flatten)]
+        profile: ProfileArg,
 
-        /// Named configuration profile from voyager.toml / pyproject.toml
-        #[arg(long)]
-        profile: Option<String>,
+        /// Directory containing migration files
+        #[arg(long = "migrations-dir", visible_alias = "dir", value_name = "DIR")]
+        migrations_dir: Option<PathBuf>,
 
         /// Optional target dialect/engine for capability and compilation checks
         #[arg(long, value_name = "DIALECT")]
@@ -371,17 +285,12 @@ pub(crate) enum MigrateCommands {
     /// Validate migration chain, `voyager.sum` checksums, and optional live applied checksums
     #[command(after_help = crate::EXIT_HELP)]
     Validate {
+        #[command(flatten)]
+        connection: ConnectionArgs,
+
         /// Directory containing migration files
-        #[arg(long, value_name = "DIR")]
-        dir: Option<PathBuf>,
-
-        /// Optional database URI to verify applied revision checksums against disk
-        #[arg(long)]
-        uri: Option<String>,
-
-        /// Named configuration profile to check applied revision checksums against
-        #[arg(long)]
-        profile: Option<String>,
+        #[arg(long = "migrations-dir", visible_alias = "dir", value_name = "DIR")]
+        migrations_dir: Option<PathBuf>,
 
         /// Write or refresh `voyager.sum` from the migration files on disk
         #[arg(long)]
@@ -395,18 +304,6 @@ pub(crate) enum MigrateCommands {
         #[arg(long)]
         no_db: bool,
 
-        /// Username (overrides URI userinfo)
-        #[arg(long)]
-        username: Option<String>,
-
-        /// Environment variable holding the database password
-        #[arg(long, value_name = "VAR")]
-        password_env: Option<String>,
-
-        /// Optional graph name override
-        #[arg(long)]
-        graph_name: Option<String>,
-
         /// Output format (overrides `[ui] format`)
         #[arg(short, long, value_enum)]
         format: Option<OutputFormat>,
@@ -415,13 +312,8 @@ pub(crate) enum MigrateCommands {
     /// Report schema drift between declared models (Schema Spec v1 JSON) and a live database
     #[command(after_help = crate::EXIT_HELP)]
     Drift {
-        /// Database connection URI (defaults to active profile / VOYAGER_URI)
-        #[arg(long)]
-        uri: Option<String>,
-
-        /// Named configuration profile from voyager.toml / pyproject.toml
-        #[arg(long)]
-        profile: Option<String>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
 
         /// Path to declared Schema Spec v1 JSON file (`-` for stdin; falls back to `[project] schema_command`)
         #[arg(long, value_name = "PATH")]
@@ -439,21 +331,9 @@ pub(crate) enum MigrateCommands {
         #[arg(long)]
         label_prefix: Option<String>,
 
-        /// Optional graph name override
-        #[arg(long)]
-        graph_name: Option<String>,
-
         /// Exit non-zero when drift is detected
         #[arg(long)]
         check: bool,
-
-        /// Username (overrides URI userinfo)
-        #[arg(long)]
-        username: Option<String>,
-
-        /// Environment variable holding the database password
-        #[arg(long, value_name = "VAR")]
-        password_env: Option<String>,
 
         /// Output format (overrides `[ui] format`)
         #[arg(short, long, value_enum)]
@@ -463,13 +343,8 @@ pub(crate) enum MigrateCommands {
     /// Release a stuck migration lease lock
     #[command(after_help = crate::EXIT_HELP)]
     Unlock {
-        /// Database connection URI (defaults to active profile / VOYAGER_URI)
-        #[arg(long)]
-        uri: Option<String>,
-
-        /// Named configuration profile from voyager.toml / pyproject.toml
-        #[arg(long)]
-        profile: Option<String>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
 
         /// Release lock only if currently held by this owner id
         #[arg(long)]
@@ -486,18 +361,6 @@ pub(crate) enum MigrateCommands {
         /// Override profile `read_only = true`
         #[arg(long, overrides_with = "read_only")]
         no_read_only: bool,
-
-        /// Username (overrides URI userinfo)
-        #[arg(long)]
-        username: Option<String>,
-
-        /// Environment variable holding the database password
-        #[arg(long, value_name = "VAR")]
-        password_env: Option<String>,
-
-        /// Optional graph name override
-        #[arg(long)]
-        graph_name: Option<String>,
 
         /// Output format (overrides `[ui] format`)
         #[arg(short, long, value_enum)]
@@ -517,13 +380,8 @@ pub(crate) enum ProgressCommands {
     /// Clear recorded migration progress checkpoint(s)
     #[command(after_help = crate::EXIT_HELP)]
     Clear {
-        /// Database connection URI (defaults to active profile / VOYAGER_URI)
-        #[arg(long)]
-        uri: Option<String>,
-
-        /// Named configuration profile from voyager.toml / pyproject.toml
-        #[arg(long)]
-        profile: Option<String>,
+        #[command(flatten)]
+        connection: ConnectionArgs,
 
         /// Optional revision id to clear (clears all progress rows when omitted)
         #[arg(long)]
@@ -536,18 +394,6 @@ pub(crate) enum ProgressCommands {
         /// Override profile `read_only = true`
         #[arg(long, overrides_with = "read_only")]
         no_read_only: bool,
-
-        /// Username (overrides URI userinfo)
-        #[arg(long)]
-        username: Option<String>,
-
-        /// Environment variable holding the database password
-        #[arg(long, value_name = "VAR")]
-        password_env: Option<String>,
-
-        /// Optional graph name override
-        #[arg(long)]
-        graph_name: Option<String>,
 
         /// Output format (overrides `[ui] format`)
         #[arg(short, long, value_enum)]
@@ -646,14 +492,36 @@ fn normalize_upgrade_target(raw: Option<String>) -> Option<String> {
 
 fn load_migrate_config(
     command: &str,
+    connection: &ConnectionArgs,
+    env_file: Option<PathBuf>,
     opts: ConfigLoadOptions,
     out: &OutputWriter,
 ) -> Result<ResolvedVoyagerConfig, Failure> {
-    let cfg = load_project_config(&opts).map_err(|err| map_core_err(command, err))?;
-    for warning in &cfg.warnings {
-        out.warn(warning);
-    }
-    Ok(cfg)
+    crate::connection::resolve_config_with(
+        &format!("migrate {command}"),
+        connection,
+        env_file,
+        opts,
+        out,
+    )
+}
+
+/// Loads migration configuration without protocol dialect inference for offline linting.
+fn load_migrate_config_offline(
+    command: &str,
+    connection: &ConnectionArgs,
+    env_file: Option<PathBuf>,
+    opts: ConfigLoadOptions,
+    out: &OutputWriter,
+) -> Result<ResolvedVoyagerConfig, Failure> {
+    crate::connection::resolve_config_with_inference(
+        &format!("migrate {command}"),
+        connection,
+        env_file,
+        opts,
+        false,
+        out,
+    )
 }
 
 fn explicit_dialect_override(
@@ -752,16 +620,8 @@ fn emit_guardrail_override_warnings(cfg: &ResolvedVoyagerConfig, out: &OutputWri
 }
 
 fn resolve_cfg_uri(command: &str, cfg: &ResolvedVoyagerConfig) -> Result<ParsedUri, Failure> {
-    let uri = cfg.effective.uri.as_deref().ok_or_else(|| {
-        map_core_err(
-            command,
-            voyager_ogm::Error::ConfigError(
-                "No connection URI provided: pass --uri, set VOYAGER_URI, or configure a profile with --profile"
-                    .to_string(),
-            ),
-        )
-    })?;
-    connection_uri_with_config(&format!("migrate {command}"), uri, cfg)
+    let (parsed, _) = target_uri_for_cfg(&format!("migrate {command}"), cfg)?;
+    Ok(parsed)
 }
 
 fn resolve_schema_input(
@@ -794,12 +654,8 @@ pub(crate) async fn run_migrate(
     let default_format = out.settings().format;
     match args.action {
         MigrateCommands::Status {
-            uri,
-            profile,
-            dir,
-            username,
-            password_env,
-            graph_name,
+            connection,
+            migrations_dir,
             schema,
             trust_schema_command,
             sample_size,
@@ -811,20 +667,16 @@ pub(crate) async fn run_migrate(
             let fmt = format.unwrap_or(default_format);
             let cfg = load_migrate_config(
                 "status",
+                &connection,
+                env_file,
                 ConfigLoadOptions {
-                    env_file,
-                    profile,
-                    uri,
-                    username,
-                    password_env,
-                    graph_name,
-                    migrations_dir: dir.clone(),
+                    migrations_dir: migrations_dir.clone(),
                     ..ConfigLoadOptions::default()
                 },
                 out,
             )?;
             let parsed = resolve_cfg_uri("status", &cfg)?;
-            let migrations_dir = dir.unwrap_or_else(|| cfg.migrations.directory.clone());
+            let migrations_dir = migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone());
             let declared =
                 resolve_schema_input("status", schema.as_deref(), &cfg, trust_schema_command)?;
             let drift_opts = DriftOptions {
@@ -879,17 +731,11 @@ pub(crate) async fn run_migrate(
             Ok(())
         }
         MigrateCommands::Plan {
-            uri,
-            profile,
-            dialect,
-            dir,
+            connection,
+            migrations_dir,
             direction,
             from,
             to,
-            username,
-            password_env,
-            graph_name,
-            database,
             protected,
             no_protected,
             allow_destructive,
@@ -899,26 +745,20 @@ pub(crate) async fn run_migrate(
             format,
         } => {
             let fmt = format.unwrap_or(default_format);
-            if uri.is_some() && dialect.is_some() {
+            if connection.uri.is_some() && connection.dialect.is_some() {
                 return Err(invalid_input(
                     "plan",
                     "Cannot pass both --uri and --dialect to `voyager migrate plan`",
                 ));
             }
             let dir_kind = parse_direction(&direction)?;
-            let cli_dialect = dialect.clone();
+            let cli_dialect = connection.dialect.clone();
             let cfg = load_migrate_config(
                 "plan",
+                &connection,
+                env_file,
                 ConfigLoadOptions {
-                    env_file,
-                    profile,
-                    uri: uri.clone(),
-                    dialect,
-                    username,
-                    password_env,
-                    graph_name,
-                    database,
-                    migrations_dir: dir.clone(),
+                    migrations_dir: migrations_dir.clone(),
                     protected: resolve_tri_bool(protected, no_protected),
                     allow_destructive: resolve_tri_bool(allow_destructive, no_allow_destructive),
                     allow_unsupported: resolve_tri_bool(allow_unsupported, no_allow_unsupported),
@@ -927,7 +767,7 @@ pub(crate) async fn run_migrate(
                 out,
             )?;
             confirm_guardrail_loosening("plan", &cfg, false, no_protected, out)?;
-            let migrations_dir = dir.unwrap_or_else(|| cfg.migrations.directory.clone());
+            let migrations_dir = migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone());
             let effective_to = if dir_kind == MigrationDirection::Upgrade {
                 normalize_upgrade_target(to.or_else(|| cfg.migrations.default_target.clone()))
             } else {
@@ -935,10 +775,8 @@ pub(crate) async fn run_migrate(
             };
             emit_guardrail_override_warnings(&cfg, out);
 
-            let plan_result = if let Some(u) = cfg.effective.uri.as_deref()
-                && cli_dialect.is_none()
-            {
-                let parsed = connection_uri_with_config("migrate plan", u, &cfg)?;
+            let plan_result = if cfg.effective.uri.is_some() && cli_dialect.is_none() {
+                let parsed = resolve_cfg_uri("plan", &cfg)?;
                 let opts = MigrationRunOptions {
                     migrations_dir,
                     sum_file: cfg.migrations.sum_file.clone(),
@@ -1024,9 +862,8 @@ pub(crate) async fn run_migrate(
             Ok(())
         }
         MigrateCommands::Apply {
-            uri,
-            profile,
-            dir,
+            connection,
+            migrations_dir,
             to,
             dry_run,
             plan_hash,
@@ -1040,24 +877,15 @@ pub(crate) async fn run_migrate(
             allow_unsupported,
             no_allow_unsupported,
             lock_ttl,
-            username,
-            password_env,
-            graph_name,
-            database,
             format,
         } => {
             let fmt = format.unwrap_or(default_format);
             let cfg = load_migrate_config(
                 "apply",
+                &connection,
+                env_file,
                 ConfigLoadOptions {
-                    env_file,
-                    profile,
-                    uri,
-                    username,
-                    password_env,
-                    graph_name,
-                    database,
-                    migrations_dir: dir.clone(),
+                    migrations_dir: migrations_dir.clone(),
                     read_only: resolve_tri_bool(read_only, no_read_only),
                     protected: resolve_tri_bool(protected, no_protected),
                     allow_destructive: resolve_tri_bool(allow_destructive, no_allow_destructive),
@@ -1070,7 +898,7 @@ pub(crate) async fn run_migrate(
             let parsed = resolve_cfg_uri("apply", &cfg)?;
             emit_guardrail_override_warnings(&cfg, out);
             let opts = MigrationRunOptions {
-                migrations_dir: dir.unwrap_or_else(|| cfg.migrations.directory.clone()),
+                migrations_dir: migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone()),
                 sum_file: cfg.migrations.sum_file.clone(),
                 to: normalize_upgrade_target(to.or_else(|| cfg.migrations.default_target.clone())),
                 dry_run,
@@ -1099,9 +927,8 @@ pub(crate) async fn run_migrate(
             Ok(())
         }
         MigrateCommands::Downgrade {
-            uri,
-            profile,
-            dir,
+            connection,
+            migrations_dir,
             to,
             dry_run,
             plan_hash,
@@ -1115,24 +942,15 @@ pub(crate) async fn run_migrate(
             allow_unsupported,
             no_allow_unsupported,
             lock_ttl,
-            username,
-            password_env,
-            graph_name,
-            database,
             format,
         } => {
             let fmt = format.unwrap_or(default_format);
             let cfg = load_migrate_config(
                 "downgrade",
+                &connection,
+                env_file,
                 ConfigLoadOptions {
-                    env_file,
-                    profile,
-                    uri,
-                    username,
-                    password_env,
-                    graph_name,
-                    database,
-                    migrations_dir: dir.clone(),
+                    migrations_dir: migrations_dir.clone(),
                     read_only: resolve_tri_bool(read_only, no_read_only),
                     protected: resolve_tri_bool(protected, no_protected),
                     allow_destructive: resolve_tri_bool(allow_destructive, no_allow_destructive),
@@ -1145,7 +963,7 @@ pub(crate) async fn run_migrate(
             let parsed = resolve_cfg_uri("downgrade", &cfg)?;
             emit_guardrail_override_warnings(&cfg, out);
             let opts = MigrationRunOptions {
-                migrations_dir: dir.unwrap_or_else(|| cfg.migrations.directory.clone()),
+                migrations_dir: migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone()),
                 sum_file: cfg.migrations.sum_file.clone(),
                 to,
                 dry_run,
@@ -1174,28 +992,32 @@ pub(crate) async fn run_migrate(
             Ok(())
         }
         MigrateCommands::Lint {
-            dir,
             profile,
+            migrations_dir,
             dialect,
             strict,
             format,
         } => {
             let fmt = format.unwrap_or(default_format);
             let cli_dialect = dialect.clone();
-            let cfg = load_migrate_config(
+            let connection = ConnectionArgs {
+                profile: profile.clone(),
+                dialect,
+                ..ConnectionArgs::default()
+            };
+            let cfg = load_migrate_config_offline(
                 "lint",
+                &connection,
+                env_file,
                 ConfigLoadOptions {
-                    env_file,
-                    profile: profile.clone(),
-                    dialect,
-                    migrations_dir: dir.clone(),
+                    migrations_dir: migrations_dir.clone(),
                     ..ConfigLoadOptions::default()
                 },
                 out,
             )?;
-            let migrations_dir = dir.unwrap_or_else(|| cfg.migrations.directory.clone());
+            let migrations_dir = migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone());
             let effective_dialect = cli_dialect.or_else(|| {
-                if profile.is_some() || cfg.active_profile.is_some() {
+                if profile.profile.is_some() || cfg.active_profile.is_some() {
                     Some(cfg.effective.dialect.clone())
                 } else {
                     None
@@ -1230,34 +1052,26 @@ pub(crate) async fn run_migrate(
             Ok(())
         }
         MigrateCommands::Validate {
-            dir,
-            uri,
-            profile,
+            connection,
+            migrations_dir,
             write_sum,
             allow_missing_sum,
             no_db,
-            username,
-            password_env,
-            graph_name,
             format,
         } => {
             let fmt = format.unwrap_or(default_format);
             let cfg = load_migrate_config(
                 "validate",
+                &connection,
+                env_file,
                 ConfigLoadOptions {
-                    env_file,
-                    profile,
-                    uri,
-                    username,
-                    password_env,
-                    graph_name,
-                    migrations_dir: dir.clone(),
+                    migrations_dir: migrations_dir.clone(),
                     ..ConfigLoadOptions::default()
                 },
                 out,
             )?;
             let check_db = !no_db && cfg.effective.uri.is_some();
-            let migrations_dir = dir.unwrap_or_else(|| cfg.migrations.directory.clone());
+            let migrations_dir = migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone());
             let chain =
                 load_migrations_dir(&migrations_dir).map_err(|e| map_core_err("validate", e))?;
             let sum_path = resolve_sum_path(&migrations_dir, cfg.migrations.sum_file.as_deref());
@@ -1332,30 +1146,20 @@ pub(crate) async fn run_migrate(
             Ok(())
         }
         MigrateCommands::Drift {
-            uri,
-            profile,
+            connection,
             schema,
             trust_schema_command,
             sample_size,
             label_prefix,
-            graph_name,
             check,
-            username,
-            password_env,
             format,
         } => {
             let fmt = format.unwrap_or(default_format);
             let cfg = load_migrate_config(
                 "drift",
-                ConfigLoadOptions {
-                    env_file,
-                    profile,
-                    uri,
-                    username,
-                    password_env,
-                    graph_name,
-                    ..ConfigLoadOptions::default()
-                },
+                &connection,
+                env_file,
+                ConfigLoadOptions::default(),
                 out,
             )?;
             let parsed = resolve_cfg_uri("drift", &cfg)?;
@@ -1397,15 +1201,11 @@ pub(crate) async fn run_migrate(
             Ok(())
         }
         MigrateCommands::Unlock {
-            uri,
-            profile,
+            connection,
             owner,
             force,
             read_only,
             no_read_only,
-            username,
-            password_env,
-            graph_name,
             format,
         } => {
             let fmt = format.unwrap_or(default_format);
@@ -1417,13 +1217,9 @@ pub(crate) async fn run_migrate(
             }
             let cfg = load_migrate_config(
                 "unlock",
+                &connection,
+                env_file,
                 ConfigLoadOptions {
-                    env_file,
-                    profile,
-                    uri,
-                    username,
-                    password_env,
-                    graph_name,
                     read_only: resolve_tri_bool(read_only, no_read_only),
                     ..ConfigLoadOptions::default()
                 },
@@ -1474,27 +1270,19 @@ pub(crate) async fn run_migrate(
         MigrateCommands::Progress {
             action:
                 ProgressCommands::Clear {
-                    uri,
-                    profile,
+                    connection,
                     revision,
                     read_only,
                     no_read_only,
-                    username,
-                    password_env,
-                    graph_name,
                     format,
                 },
         } => {
             let fmt = format.unwrap_or(default_format);
             let cfg = load_migrate_config(
                 "progress clear",
+                &connection,
+                env_file,
                 ConfigLoadOptions {
-                    env_file,
-                    profile,
-                    uri,
-                    username,
-                    password_env,
-                    graph_name,
                     read_only: resolve_tri_bool(read_only, no_read_only),
                     ..ConfigLoadOptions::default()
                 },
