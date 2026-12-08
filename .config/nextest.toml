@@ -1,0 +1,15 @@
+# cargo-nextest configuration.
+#
+# The live migration tests share a single database per engine and a single migration lock, so
+# they must not run concurrently with each other: the stale-lock recovery and lease-renewal
+# tests deliberately fence out the holder of the lock, which fails an unrelated test that
+# happens to hold it. Running the `live_migrate` binary in one test group with one thread
+# serialises them without slowing down any other suite.
+
+[test-groups]
+live-migrations = { max-threads = 1 }
+
+[[profile.default.overrides]]
+# Only the `voyager-cli` live migration integration test binary.
+filter = "binary(live_migrate)"
+test-group = "live-migrations"

@@ -610,6 +610,154 @@ SELECT 42;
 }
 
 #[test]
+fn raw_file_with_bom_loads_like_the_same_file_without_bom() {
+    let bom = '\u{FEFF}';
+
+    // Standalone raw revision: the marker line is behind a BOM.
+    let body = "CREATE TABLE IF NOT EXISTS public.zz_migbom_t (id TEXT PRIMARY KEY);\n";
+    let header = "-- @voyager id: 0001_bom\n-- @voyager dialect: age\n";
+    let with_bom = tempdir().expect("tempdir");
+    fs::write(
+        with_bom.path().join("0001_bom.sql"),
+        format!("{bom}{header}{body}"),
+    )
+    .expect("write bom raw file");
+    let without_bom = tempdir().expect("tempdir");
+    fs::write(
+        without_bom.path().join("0001_bom.sql"),
+        format!("{header}{body}"),
+    )
+    .expect("write plain raw file");
+
+    let bom_chain = load_migrations_dir(with_bom.path()).expect("BOM-prefixed raw file must load");
+    let plain_chain = load_migrations_dir(without_bom.path()).expect("plain raw file must load");
+    assert_eq!(bom_chain.revisions.len(), 1);
+    assert_eq!(bom_chain.revisions[0].revision.id, "0001_bom");
+
+    let statements = match &bom_chain.revisions[0].revision.upgrade[0] {
+        MigrationStep::Raw { statements, .. } => statements,
+        other => panic!("expected raw step, got {other:?}"),
+    };
+    assert_eq!(statements.len(), 1, "{statements:#?}");
+    assert!(
+        statements[0].starts_with("CREATE TABLE"),
+        "BOM must not leak into the statement: {}",
+        statements[0]
+    );
+    assert!(!statements[0].contains(bom));
+    assert_eq!(
+        bom_chain.revisions[0].checksum, plain_chain.revisions[0].checksum,
+        "a BOM must not change the standalone raw revision checksum"
+    );
+
+    // Raw file referenced by a JSON revision.
+    let json_rev = |id: &str| MigrationRevision {
+        schema_version: MIGRATION_SCHEMA_VERSION,
+        id: id.to_string(),
+        parent: None,
+        description: None,
+        upgrade: vec![MigrationStep::RawFile {
+            dialect: Some("age".to_string()),
+            path: "raw_step.sql".to_string(),
+            safety: None,
+        }],
+        downgrade: Vec::new(),
+    };
+    let json_bom = tempdir().expect("tempdir");
+    write_json(json_bom.path(), "0001_json.json", &json_rev("0001_json"));
+    fs::write(
+        json_bom.path().join("raw_step.sql"),
+        format!("{bom}CREATE TABLE public.zz_migbom_j (id TEXT PRIMARY KEY);\n"),
+    )
+    .expect("write bom referenced file");
+    let json_plain = tempdir().expect("tempdir");
+    write_json(json_plain.path(), "0001_json.json", &json_rev("0001_json"));
+    fs::write(
+        json_plain.path().join("raw_step.sql"),
+        "CREATE TABLE public.zz_migbom_j (id TEXT PRIMARY KEY);\n",
+    )
+    .expect("write plain referenced file");
+
+    let bom_ref = load_migrations_dir(json_bom.path()).expect("BOM-referenced raw file must load");
+    let plain_ref =
+        load_migrations_dir(json_plain.path()).expect("plain referenced file must load");
+    let target = EngineTarget::parse("age", None).expect("age target");
+    let bom_plan = compile_plan(
+        &bom_ref,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        target,
+        &CompileMigrationOptions::default(),
+    )
+    .expect("compile BOM chain");
+    assert_eq!(bom_plan.revisions[0].steps[0].statements.len(), 1);
+    assert!(
+        bom_plan.revisions[0].steps[0].statements[0].starts_with("CREATE TABLE"),
+        "BOM must not leak into the compiled statement: {}",
+        bom_plan.revisions[0].steps[0].statements[0]
+    );
+    assert_eq!(
+        bom_ref.revisions[0].checksum, plain_ref.revisions[0].checksum,
+        "a BOM must not change a JSON revision checksum"
+    );
+}
+
+#[test]
+fn raw_file_with_malformed_marker_names_file_and_line() {
+    let bom = '\u{FEFF}';
+    let cases: [(&str, &str, usize); 5] = [
+        // Marker without an `id` field.
+        (
+            "0001_missing_id.sql",
+            "-- @voyager direction: upgrade\nSELECT 1;\n",
+            1,
+        ),
+        // Marker with a bare tag and no key/value pairs at all.
+        ("0001_bare.sql", "SELECT 1;\n-- @voyager\n", 2),
+        // Id that fails revision-id validation (space is not allowed).
+        (
+            "0001_bad_id.sql",
+            "-- @voyager id: 0001 bad\nSELECT 1;\n",
+            1,
+        ),
+        // Empty id.
+        ("0001_empty_id.sql", "-- @voyager id:\nSELECT 1;\n", 1),
+        // A BOM must not hide the malformed marker.
+        (
+            "0001_bom_missing_id.sql",
+            "-- @voyager dialect: age\nSELECT 1;\n",
+            1,
+        ),
+    ];
+
+    for (filename, content, line) in cases {
+        let tmp = tempdir().expect("tempdir");
+        let content = if filename.contains("bom") {
+            format!("{bom}{content}")
+        } else {
+            content.to_string()
+        };
+        fs::write(tmp.path().join(filename), content).expect("write malformed raw file");
+        let err = load_migrations_dir(tmp.path())
+            .expect_err("malformed @voyager header must fail the load");
+        assert_eq!(err.code(), ErrorCode::MigrationError, "{filename}");
+        let message = err.to_string();
+        assert!(message.contains(filename), "{filename}: {message}");
+        assert!(
+            message.contains(&format!("line {line}")),
+            "{filename}: {message}"
+        );
+    }
+
+    // A file without any marker stays opt-out and is still skipped.
+    let tmp = tempdir().expect("tempdir");
+    fs::write(tmp.path().join("0001_plain.sql"), "SELECT 1;\n").expect("write markerless file");
+    let chain = load_migrations_dir(tmp.path()).expect("markerless file is skipped");
+    assert!(chain.revisions.is_empty());
+}
+
+#[test]
 fn raw_and_raw_file_splitting_derives_cypher_vs_sql_from_every_engine_target() {
     let cypher_targets = [
         EngineTarget::Neo4jCommunity,
