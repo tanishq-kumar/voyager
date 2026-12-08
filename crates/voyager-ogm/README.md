@@ -101,6 +101,41 @@ let compiled = emitter.visit_query(&arena, root).unwrap();
 assert!(compiled.statement.contains("CONTAINS"));
 ```
 
+### Set operations
+
+Combine two complete queries with `union_all()` (keeps duplicates) or `union()` (deduplicates). Both branches must return the same number of columns with the same output names in the same order; give every branch projection the same alias. Mixing `union` and `union_all` on one chain is rejected.
+
+```rust
+# use voyager_ogm::builder::QueryBuilder;
+# use voyager_ogm::compile::{compile, CompileOptions, Dialect};
+let mut people = QueryBuilder::new();
+people
+    .match_node(Some("p"), vec!["Person"])
+    .field("p", "name", Some("name"));
+let mut employees = QueryBuilder::new();
+employees
+    .match_node(Some("p"), vec!["Employee"])
+    .field("p", "name", Some("name"));
+people.union_all(employees);
+let output = people.ident("name");
+people.order_by(output, true).limit(10);
+
+let compiled = compile(people, Dialect::Cypher25, &CompileOptions::default()).unwrap();
+assert!(compiled.statement.contains("UNION ALL"));
+assert!(
+    compiled
+        .statement
+        .contains("NEXT RETURN name ORDER BY name ASC LIMIT 10")
+);
+```
+
+`order_by()` / `skip()` / `limit()` called after `union()` / `union_all()` apply to the combined result; any other clause (including another projection) is rejected with `INVALID_CLAUSE` because the union is the final statement. Whole-union pagination is lowered per dialect:
+
+- Cypher 25 and ISO GQL append `NEXT RETURN` and require an explicit alias on every branch projection that is not a bare variable.
+- Apache AGE applies `ORDER BY` / `LIMIT` / `OFFSET` on the outer PostgreSQL `SELECT`, so a whole-union `SKIP`/`LIMIT` must be a literal row count; parameterised pagination is rejected with `UNSUPPORTED_FEATURE`.
+- SQL/PGQ and DuckPGQ apply the outer SQL `ORDER BY` / `LIMIT` / `OFFSET`.
+- openCypher and FalkorDB reject whole-union pagination with `UNSUPPORTED_FEATURE`; order and page each branch instead.
+
 ### Direct AST allocation
 
 `QueryAstArena` is the same contiguous arena the builder writes to. Allocate nodes directly when you need full control:

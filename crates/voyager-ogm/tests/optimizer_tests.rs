@@ -944,3 +944,43 @@ fn test_optimizer_path_variable_aggressive_pruning() {
         res2.statement
     );
 }
+
+#[test]
+fn optimizer_walks_union_branches() {
+    let mut left = QueryBuilder::new();
+    left.match_node(Some("p"), vec!["Person"])
+        .where_eq("p", "name", "Alice")
+        .field("p", "name", Some("name"));
+    let mut right = QueryBuilder::new();
+    right
+        .match_node(Some("p"), vec!["Employee"])
+        .where_eq("p", "name", "Alice")
+        .field("p", "name", Some("name"));
+    left.union_all(right);
+
+    let (mut arena, root) = left.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Aggressive);
+    optimizer.optimize(&mut arena, root).unwrap();
+
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).unwrap();
+    assert!(
+        compiled
+            .statement
+            .contains("MATCH (p:Person {name: $__v0})"),
+        "Expected pushdown inside the first union branch, got: {}",
+        compiled.statement
+    );
+    assert!(
+        compiled
+            .statement
+            .contains("MATCH (p:Employee {name: $__v1})"),
+        "Expected pushdown inside the second union branch, got: {}",
+        compiled.statement
+    );
+    assert!(
+        compiled.statement.contains(" UNION ALL "),
+        "Expected the union separator to survive optimization, got: {}",
+        compiled.statement
+    );
+}

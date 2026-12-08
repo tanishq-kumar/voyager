@@ -68,6 +68,7 @@ pub struct IsoGqlEmitter {
     path_variables: HashSet<String>,
     in_scope: Vec<String>,
     mutation_barrier: bool,
+    preserve_state: bool,
 }
 
 impl IsoGqlEmitter {
@@ -82,6 +83,7 @@ impl IsoGqlEmitter {
             path_variables: HashSet::new(),
             in_scope: Vec::new(),
             mutation_barrier: false,
+            preserve_state: false,
         }
     }
 
@@ -682,7 +684,7 @@ impl IsoGqlEmitter {
                     self.emit_where(arena, *wh)?;
                 }
             }
-            AstNode::QueryStatement { .. } => {
+            AstNode::QueryStatement { .. } | AstNode::UnionStatement { .. } => {
                 let mut nested_emitter = IsoGqlEmitter::new().without_execution_mode();
                 nested_emitter.param_counter = self.param_counter;
                 let compiled = nested_emitter.visit_query(arena, handle)?;
@@ -1194,11 +1196,13 @@ fn set_lists_equivalent(
 impl AstVisitor for IsoGqlEmitter {
     fn visit_query(&mut self, arena: &QueryAstArena, root: NodeHandle) -> Result<CompiledQuery> {
         crate::emitters::validate_query_identifiers(arena, root)?;
-        self.buffer.clear();
-        self.parameters.clear();
-        self.node_params.clear();
-        self.path_variables.clear();
-        self.param_counter = 0;
+        if !self.preserve_state {
+            self.buffer.clear();
+            self.parameters.clear();
+            self.node_params.clear();
+            self.path_variables.clear();
+            self.param_counter = 0;
+        }
 
         let root_node = arena.get(root)?;
         if let AstNode::ProcedureCall {
@@ -1250,6 +1254,112 @@ impl AstVisitor for IsoGqlEmitter {
                 std::mem::take(&mut self.buffer),
                 std::mem::take(&mut self.parameters),
                 final_mode,
+            ));
+        }
+
+        if let AstNode::UnionStatement {
+            execution_mode,
+            queries,
+            all,
+            order_by,
+            skip,
+            limit,
+        } = root_node
+        {
+            if queries.len() < 2 {
+                return Err(Error::InvalidClause(
+                    "UNION requires at least 2 branches".to_string(),
+                ));
+            }
+            let final_mode = if self.ignore_execution_mode {
+                ExecutionMode::Normal
+            } else {
+                *execution_mode
+            };
+            if !self.ignore_execution_mode {
+                match execution_mode {
+                    ExecutionMode::Normal => {}
+                    ExecutionMode::Explain => {
+                        self.buffer.push_str("EXPLAIN ");
+                    }
+                    ExecutionMode::Profile | ExecutionMode::ExplainAndProfile => {
+                        self.buffer.push_str("PROFILE ");
+                    }
+                }
+            }
+
+            for &branch in queries {
+                if let AstNode::UnionStatement {
+                    all: nested_all,
+                    order_by: nested_order_by,
+                    skip: nested_skip,
+                    limit: nested_limit,
+                    ..
+                } = arena.get(branch)?
+                {
+                    if nested_all != all {
+                        return Err(Error::InvalidClause(
+                            "UNION and UNION ALL cannot be mixed in one UNION chain; use the same operator for every branch".to_string(),
+                        ));
+                    }
+                    if !nested_order_by.is_empty()
+                        || nested_skip.is_some()
+                        || nested_limit.is_some()
+                    {
+                        return Err(Error::UnsupportedFeature {
+                            dialect: "iso_gql".to_string(),
+                            feature: "a nested UNION with its own ORDER BY/OFFSET/LIMIT; apply the ordering and pagination to the outer UNION instead".to_string(),
+                        });
+                    }
+                }
+            }
+
+            let mut columns = Vec::new();
+            let mut branch_statements = Vec::with_capacity(queries.len());
+            let saved_ignore_execution_mode = self.ignore_execution_mode;
+            let saved_preserve_state = self.preserve_state;
+            self.ignore_execution_mode = true;
+            self.preserve_state = true;
+            let mut emitted = Ok(());
+            for (index, &branch) in queries.iter().enumerate() {
+                match self.visit_query(arena, branch) {
+                    Ok(compiled) => {
+                        if index == 0 {
+                            columns = compiled.columns;
+                        }
+                        branch_statements.push(compiled.statement);
+                        self.parameters.extend(compiled.parameters);
+                    }
+                    Err(error) => {
+                        emitted = Err(error);
+                        break;
+                    }
+                }
+            }
+            self.preserve_state = saved_preserve_state;
+            self.ignore_execution_mode = saved_ignore_execution_mode;
+            emitted?;
+
+            self.buffer = branch_statements.join(if *all { " UNION ALL " } else { " UNION " });
+
+            if !order_by.is_empty() || skip.is_some() || limit.is_some() {
+                crate::emitters::validate_union_next_return_aliases(arena, queries, "iso_gql")?;
+                self.buffer.push_str(" NEXT RETURN ");
+                for (index, column) in columns.iter().enumerate() {
+                    if index > 0 {
+                        self.buffer.push_str(", ");
+                    }
+                    self.buffer
+                        .push_str(&crate::emitters::union_output_identifier(&column.name));
+                }
+                self.emit_order_skip_limit(arena, order_by, skip, limit)?;
+            }
+
+            return Ok(CompiledQuery::with_columns(
+                std::mem::take(&mut self.buffer),
+                std::mem::take(&mut self.parameters),
+                final_mode,
+                columns,
             ));
         }
 

@@ -456,6 +456,16 @@ fn collect_paths_and_wheres_from_root(
                     }
                 }
             }
+            AstNode::UnionStatement {
+                queries, order_by, ..
+            } => {
+                for &query in queries {
+                    collect_paths_and_wheres_from_root(arena, query, paths, wheres);
+                }
+                for &(expression, _) in order_by {
+                    descend_expression_for_subqueries(arena, expression, paths, wheres);
+                }
+            }
             AstNode::MatchClause {
                 paths: match_paths,
                 where_clause,

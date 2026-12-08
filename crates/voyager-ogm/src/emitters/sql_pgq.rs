@@ -52,6 +52,36 @@ fn is_likely_string_expr(arena: &QueryAstArena, handle: NodeHandle) -> bool {
     }
 }
 
+/// Returns true when the statement root already emits its own `ORDER BY`,
+/// `LIMIT` or `OFFSET`, so a `UNION` branch must be parenthesized.
+fn sql_pgq_statement_has_pagination(arena: &QueryAstArena, root: NodeHandle) -> Result<bool> {
+    let node = arena.get(root)?;
+    let (order_by, skip, limit) = match node {
+        AstNode::QueryStatement { .. } => {
+            let Some(return_clause) = node.query_return_clause() else {
+                return Ok(false);
+            };
+            match arena.get(return_clause)? {
+                AstNode::ReturnClause {
+                    order_by,
+                    skip,
+                    limit,
+                    ..
+                } => (order_by, skip, limit),
+                _ => return Ok(false),
+            }
+        }
+        AstNode::UnionStatement {
+            order_by,
+            skip,
+            limit,
+            ..
+        } => (order_by, skip, limit),
+        _ => return Ok(false),
+    };
+    Ok(!order_by.is_empty() || skip.is_some() || limit.is_some())
+}
+
 /// Returns the AST node variant name without rendering its contents.
 fn ast_node_kind(node: &AstNode) -> &'static str {
     match node {
@@ -89,6 +119,7 @@ fn ast_node_kind(node: &AstNode) -> &'static str {
         AstNode::LetClause { .. } => "LetClause",
         AstNode::FilterClause { .. } => "FilterClause",
         AstNode::QueryStatement { .. } => "QueryStatement",
+        AstNode::UnionStatement { .. } => "UnionStatement",
     }
 }
 
@@ -220,6 +251,8 @@ pub struct SqlPgqEmitter {
     buffer: String,
     flavor: SqlPgqFlavor,
     dialect_name: String,
+    preserve_state: bool,
+    ignore_execution_mode: bool,
 }
 
 impl Default for SqlPgqEmitter {
@@ -238,6 +271,8 @@ impl SqlPgqEmitter {
             buffer: String::with_capacity(256),
             flavor: SqlPgqFlavor::Postgres,
             dialect_name: "sql_pgq".to_string(),
+            preserve_state: false,
+            ignore_execution_mode: false,
         }
     }
 
@@ -1564,11 +1599,130 @@ impl AstVisitor for SqlPgqEmitter {
 
         crate::emitters::validate_query_identifiers(arena, root)?;
 
-        self.buffer.clear();
-        self.parameters.clear();
-        self.param_counter = 0;
+        if !self.preserve_state {
+            self.buffer.clear();
+            self.parameters.clear();
+            self.param_counter = 0;
+        }
 
         let root_node = arena.get(root)?;
+        if let AstNode::UnionStatement {
+            execution_mode,
+            queries,
+            all,
+            order_by,
+            skip,
+            limit,
+        } = root_node
+        {
+            if queries.len() < 2 {
+                return Err(Error::InvalidClause(
+                    "UNION requires at least 2 branches".to_string(),
+                ));
+            }
+            let final_mode = if self.ignore_execution_mode {
+                ExecutionMode::Normal
+            } else {
+                *execution_mode
+            };
+            let prefix = if self.ignore_execution_mode {
+                ""
+            } else {
+                match execution_mode {
+                    ExecutionMode::Normal => "",
+                    ExecutionMode::Explain => "EXPLAIN ",
+                    ExecutionMode::Profile | ExecutionMode::ExplainAndProfile => "EXPLAIN ANALYZE ",
+                }
+            };
+
+            let mut statements = Vec::with_capacity(queries.len());
+            let mut columns = Vec::new();
+            let saved_preserve_state = self.preserve_state;
+            let saved_ignore_execution_mode = self.ignore_execution_mode;
+            self.preserve_state = true;
+            self.ignore_execution_mode = true;
+            let mut emitted = Ok(());
+            for (index, &branch) in queries.iter().enumerate() {
+                let branch_node = arena.get(branch)?;
+                if let AstNode::UnionStatement {
+                    all: nested_all,
+                    order_by: nested_order_by,
+                    skip: nested_skip,
+                    limit: nested_limit,
+                    ..
+                } = branch_node
+                {
+                    if nested_all != all {
+                        emitted = Err(Error::InvalidClause(
+                            "UNION and UNION ALL cannot be mixed in one UNION chain; use the same operator for every branch".to_string(),
+                        ));
+                        break;
+                    }
+                    if !nested_order_by.is_empty()
+                        || nested_skip.is_some()
+                        || nested_limit.is_some()
+                    {
+                        emitted = Err(Error::UnsupportedFeature {
+                            dialect: self.dialect_name.clone(),
+                            feature: "a nested UNION with its own ORDER BY/SKIP/LIMIT; apply the ordering and pagination to the outer UNION instead".to_string(),
+                        });
+                        break;
+                    }
+                }
+                match self.visit_query(arena, branch) {
+                    Ok(compiled) => {
+                        let mut statement = compiled.statement;
+                        if sql_pgq_statement_has_pagination(arena, branch)? {
+                            statement = format!("({statement})");
+                        }
+                        statements.push(statement);
+                        self.parameters.extend(compiled.parameters);
+                        if index == 0 {
+                            columns = compiled.columns;
+                        }
+                    }
+                    Err(error) => {
+                        emitted = Err(error);
+                        break;
+                    }
+                }
+            }
+            self.preserve_state = saved_preserve_state;
+            self.ignore_execution_mode = saved_ignore_execution_mode;
+            emitted?;
+
+            self.buffer.push_str(prefix);
+            self.buffer
+                .push_str(&statements.join(if *all { " UNION ALL " } else { " UNION " }));
+
+            if !order_by.is_empty() {
+                self.buffer.push_str(" ORDER BY ");
+                for (index, &(expression, ascending)) in order_by.iter().enumerate() {
+                    if index > 0 {
+                        self.buffer.push_str(", ");
+                    }
+                    self.emit_expression(arena, expression, false)?;
+                    self.buffer.push_str(if ascending {
+                        " ASC NULLS LAST"
+                    } else {
+                        " DESC NULLS FIRST"
+                    });
+                }
+            }
+            if let Some(limit) = limit {
+                self.buffer.push_str(&format!(" LIMIT {limit}"));
+            }
+            if let Some(skip) = skip {
+                self.buffer.push_str(&format!(" OFFSET {skip}"));
+            }
+
+            return Ok(CompiledQuery::with_columns(
+                std::mem::take(&mut self.buffer),
+                std::mem::take(&mut self.parameters),
+                final_mode,
+                columns,
+            ));
+        }
         if let AstNode::QueryStatement { execution_mode, .. } = root_node {
             if root_node.query_mutations().next().is_some() {
                 return Err(Error::UnsupportedFeature {
@@ -1629,10 +1783,14 @@ impl AstVisitor for SqlPgqEmitter {
                 }
             }
 
-            let prefix = match execution_mode {
-                ExecutionMode::Normal => "",
-                ExecutionMode::Explain => "EXPLAIN ",
-                ExecutionMode::Profile | ExecutionMode::ExplainAndProfile => "EXPLAIN ANALYZE ",
+            let prefix = if self.ignore_execution_mode {
+                ""
+            } else {
+                match execution_mode {
+                    ExecutionMode::Normal => "",
+                    ExecutionMode::Explain => "EXPLAIN ",
+                    ExecutionMode::Profile | ExecutionMode::ExplainAndProfile => "EXPLAIN ANALYZE ",
+                }
             };
 
             self.validate_matches(arena, root_node)?;
@@ -2017,7 +2175,11 @@ impl AstVisitor for SqlPgqEmitter {
             Ok(CompiledQuery::with_columns(
                 std::mem::take(&mut self.buffer),
                 std::mem::take(&mut self.parameters),
-                *execution_mode,
+                if self.ignore_execution_mode {
+                    ExecutionMode::Normal
+                } else {
+                    *execution_mode
+                },
                 columns,
             ))
         } else {
