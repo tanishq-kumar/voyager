@@ -34,6 +34,7 @@ pub enum EngineTarget {
     /// PostgreSQL 19+ SQL/PGQ.
     Postgres19,
     /// DuckDB with DuckPGQ.
+    #[cfg_attr(feature = "serde", serde(rename = "duckpgq", alias = "duck_pgq"))]
     DuckPgq,
     /// PostgreSQL with Apache AGE.
     Age,
@@ -44,6 +45,7 @@ pub enum EngineTarget {
     /// Memgraph.
     Memgraph,
     /// FalkorDB.
+    #[cfg_attr(feature = "serde", serde(rename = "falkordb", alias = "falkor_db"))]
     FalkorDb,
 }
 
@@ -757,6 +759,7 @@ pub struct SchemaChange {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchemaDiff {
     /// Engine profile whose capabilities drove this diff.
+    #[serde(rename = "engine_target")]
     pub engine: EngineTarget,
     /// Ordered list of classified schema changes.
     pub changes: Vec<SchemaChange>,

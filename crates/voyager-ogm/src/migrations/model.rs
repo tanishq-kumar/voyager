@@ -595,6 +595,7 @@ pub struct LintReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DriftReport {
     /// Engine profile used for capability-aware diffing.
+    #[serde(rename = "engine_target")]
     pub engine: EngineTarget,
     /// `true` when additive or destructive schema drift exists.
     pub has_drift: bool,

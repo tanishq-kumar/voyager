@@ -129,7 +129,9 @@ enum Commands {
                       without authentication: Bolt uses the `none` authentication scheme and Redis \
                       skips AUTH. PostgreSQL still requires a username. Put the username in the URI \
                       userinfo or pass --username, and read the password from an environment \
-                      variable with --password-env. A password without a username is an error.",
+                      variable with --password-env. A password without a username is an error. \
+                      JSON output reports the detected server product as `engine` and the wire \
+                      protocol as `protocol`, with the negotiated version in `protocol_detail`.",
         after_help = EXIT_HELP
     )]
     Doctor {
@@ -151,9 +153,11 @@ enum Commands {
                       Reads labels, relationship types with their endpoints, properties, constraints \
                       and indexes. The JSON format outputs `nodes`, `relationships`, `constraints`, \
                       `indexes` and `source`. Keys a database cannot know (model, attribute, \
-                      description, has_default, constraints) are null. Property value types and \
-                      relationship endpoints come from a sample of at most --sample-size entities \
-                      per label or relationship type, unless the engine declares them (PostgreSQL).\n\n\
+                      description, has_default, constraints) are null. `source` reports the \
+                      server product as `engine` and the wire protocol as `protocol`. Property \
+                      value types and relationship endpoints come from a sample of at most \
+                      --sample-size entities per label or relationship type, unless the engine \
+                      declares them (PostgreSQL).\n\n\
                       Supported: Neo4j 5.13+ and Memgraph (bolt://), FalkorDB (redis:// or \
                       falkordb://, graph from the URI), PostgreSQL SQL/PGQ (experimental: \
                       PostgreSQL 19 Beta 1-3 and 20 development builds) property graphs \
@@ -189,8 +193,9 @@ enum Commands {
                       table, jsonl and csv print one `ROW_LIMIT_REACHED` warning to stderr. \
                       --limit 0 or --all disables the cap, and -o writes a plain ASCII output \
                       to a file atomically without a cap unless --limit is explicit. On error \
-                      or Ctrl-C the -o target is not replaced and stdout JSON closes with a \
-                      coded error object.\n\n\
+                      or Ctrl-C the -o target is not replaced and stdout JSON closes with \
+                      `truncated: true` and `aborted: true`, while the single error object is \
+                      written to stderr without being duplicated on stdout.\n\n\
                       A profile's read_only guardrail uses wire-level read-only access mode on \
                       Neo4j, Memgraph, PostgreSQL, Apache AGE and FalkorDB; --read-only can only \
                       tighten it. read_only is a guardrail, not a sandbox: use a least-privilege \
@@ -417,7 +422,7 @@ impl Cli {
             | Commands::Fmt { format, .. } => *format,
             Commands::Exec(args) => args.output_format(),
             Commands::Explain(args) => args.output_format(),
-            Commands::Shell(_) => Some(OutputFormat::Text),
+            Commands::Shell(args) => args.output_format(),
             Commands::Errors(args) => args.format,
             Commands::Migrate(args) => args.output_format(),
             Commands::Init(args) => args.format,
@@ -653,6 +658,7 @@ async fn run_main() -> ExitCode {
             } else {
                 OutputFormat::Text
             };
+            output::set_active_output_format(format);
             let settings = OutputSettings::resolve(
                 format,
                 raw_args_color_choice(),
@@ -670,6 +676,7 @@ async fn run_main() -> ExitCode {
     };
     let (ui_format, cfg_color) = resolve_ui_settings(None);
     let output_format = cli.cli_output_format().unwrap_or(ui_format);
+    output::set_active_output_format(output_format);
     let settings = OutputSettings::resolve(
         output_format,
         cli.color,
@@ -1408,7 +1415,7 @@ async fn run_doctor(
 
     let report = {
         let _spin = out.spinner("Checking database connection...");
-        probe_connection(&target.parsed).await?
+        exec_cmd::run_with_cancel("doctor", probe_connection(&target.parsed)).await?
     };
     print_connection_report(&target, &report, format, out);
     Ok(())
@@ -1476,18 +1483,30 @@ async fn run_introspect(req: IntrospectRequest, out: &OutputWriter) -> Result<()
     };
     let schema = {
         let _spin = out.spinner("Introspecting database schema...");
-        voyager_drivers::introspect(&target.parsed, &options)
-            .await
-            .map_err(|error| {
-                Failure::new(
-                    error.code(),
-                    voyager_drivers::introspect::describe_error(&error),
-                )
-                .with_command("introspect")
-            })?
+        exec_cmd::run_with_cancel("introspect", async {
+            voyager_drivers::introspect(&target.parsed, &options)
+                .await
+                .map_err(|error| {
+                    Failure::new(
+                        error.code(),
+                        voyager_drivers::introspect::describe_error(&error),
+                    )
+                    .with_command("introspect")
+                })
+        })
+        .await?
     };
     match format {
-        OutputFormat::Json => out.json(&schema.to_json_value()),
+        OutputFormat::Json => {
+            let mut payload = schema.to_json_value();
+            if let Some(source) = payload.get_mut("source").and_then(Value::as_object_mut) {
+                source.insert(
+                    "protocol".to_string(),
+                    Value::String(exec_cmd::protocol_label(target.parsed.protocol).to_string()),
+                );
+            }
+            out.json(&payload);
+        }
         OutputFormat::Text => out.stdout_str(&render_schema_text(&schema)),
     }
     Ok(())
@@ -1731,7 +1750,12 @@ fn enabled_driver_features() -> String {
 }
 
 struct ProbeReport {
-    protocol: String,
+    /// Server product detected from the handshake (`neo4j`, `memgraph`, ...).
+    engine: String,
+    /// Wire protocol label (`bolt`, `postgres`, `redis`, `duckdb`).
+    protocol: &'static str,
+    /// Negotiated protocol detail (for example `Bolt v5.26`).
+    protocol_detail: String,
     server_version: Option<String>,
     latency: Duration,
     pgq_supported: Option<bool>,
@@ -1871,8 +1895,9 @@ async fn build_generic_probe_report(
     warnings: Vec<CodedWarning>,
 ) -> Result<ProbeReport, Failure> {
     let info = connection.server_info();
+    let engine = exec_cmd::engine_product(parsed.protocol, parsed.uses_age(), Some(&info));
     let tls = tls_label(connection.is_tls());
-    let protocol = match parsed.protocol {
+    let protocol_detail = match parsed.protocol {
         DatabaseProtocol::Bolt => format!(
             "Bolt v{}{tls}",
             info.protocol_version.as_deref().unwrap_or("?")
@@ -1889,7 +1914,9 @@ async fn build_generic_probe_report(
     let _ = connection.close().await;
 
     Ok(ProbeReport {
-        protocol,
+        engine: engine.to_string(),
+        protocol: exec_cmd::protocol_label(parsed.protocol),
+        protocol_detail,
         server_version,
         latency,
         pgq_supported,
@@ -1926,11 +1953,6 @@ fn print_connection_report(
         .graph_name
         .clone()
         .or_else(|| parsed.params.get("graph").cloned());
-    let engine = if parsed.uses_age() {
-        "age"
-    } else {
-        exec_cmd::engine_label(parsed.protocol)
-    };
     for warning in &report.warnings {
         out.emit_warning(warning);
     }
@@ -1943,8 +1965,9 @@ fn print_connection_report(
             "endpoint": parsed.socket_addr(),
             "database": parsed.database,
             "graph_name": graph_name,
-            "engine": engine,
+            "engine": report.engine,
             "protocol": report.protocol,
+            "protocol_detail": report.protocol_detail,
             "server_version": report.server_version,
             "dialect": target.effective_dialect,
             "latency_ms": latency_ms,
@@ -1968,8 +1991,11 @@ fn print_connection_report(
     if let Some(graph) = &graph_name {
         rows.push(("graph", graph.clone()));
     }
-    rows.push(("engine", engine.to_string()));
-    rows.push(("protocol", report.protocol.clone()));
+    rows.push(("engine", report.engine.clone()));
+    rows.push((
+        "protocol",
+        format!("{} ({})", report.protocol, report.protocol_detail),
+    ));
     rows.push((
         "server version",
         report

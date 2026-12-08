@@ -1138,8 +1138,24 @@ fn live_exec_ctrl_c_cancels_and_exits_130() {
         "missing row_count: {payload}"
     );
     assert_eq!(
-        payload["error"]["code"], "CANCELLED",
-        "cancelled output must carry the coded error: {payload}"
+        payload["aborted"],
+        Value::Bool(true),
+        "cancelled document must be marked aborted: {payload}"
+    );
+    assert_eq!(
+        payload["truncated"],
+        Value::Bool(true),
+        "cancelled document must be marked truncated: {payload}"
+    );
+    assert!(
+        payload.get("error").is_none(),
+        "cancelled document must not duplicate the error: {payload}"
+    );
+    let error_payload: Value = serde_json::from_str(stderr(&output).trim())
+        .unwrap_or_else(|error| panic!("stderr is not JSON ({error}): {}", stderr(&output)));
+    assert_eq!(
+        error_payload["code"], "CANCELLED",
+        "cancelled stderr must carry the coded error: {error_payload}"
     );
 }
 

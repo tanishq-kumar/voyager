@@ -229,7 +229,7 @@ def drift_report(
         dialect: Optional target dialect override (e.g. ``"age"``).
 
     Returns:
-        ``DriftReport`` dictionary with ``engine``, ``has_drift``, ``diff``, and grouped
+        ``DriftReport`` dictionary with ``engine_target``, ``has_drift``, ``diff``, and grouped
         missing/extra/changed constraints and indexes. Bookkeeping migration entities are hidden.
     """
     _validate_sample_size(sample_size)

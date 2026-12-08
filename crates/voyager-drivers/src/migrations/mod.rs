@@ -93,6 +93,7 @@ pub struct MigrationProgress {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MigrationStatus {
     /// Detected database engine profile.
+    #[serde(rename = "engine_target")]
     pub engine: EngineTarget,
     /// Applied revisions recorded in the database.
     pub applied: Vec<AppliedMigration>,
@@ -186,6 +187,7 @@ pub struct MigrationApplyResult {
     /// `upgrade` or `downgrade`.
     pub direction: MigrationDirection,
     /// Target engine profile.
+    #[serde(rename = "engine_target")]
     pub engine: EngineTarget,
     /// Whether this was a dry run.
     pub dry_run: bool,

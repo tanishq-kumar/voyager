@@ -119,6 +119,16 @@ error: validate: /bogus: Unknown root key 'bogus' in query spec dictionary (INVA
 
 A failure at the document root uses `<root>` in place of the JSON pointer.
 
+In `--format json`, a failing command leaves stdout empty and writes exactly one
+JSON error object to stderr. The `migrate validate`, `migrate lint --strict`,
+`migrate status --check` and `migrate drift --check` failures keep their
+structured report under `context.report` instead of printing it to stdout. A
+mid-stream `exec` failure instead closes the open stdout document with
+`"truncated": true`, `"aborted": true` and writes the single error object only to
+stderr. Ctrl-C
+during a connect or handshake cancels promptly, exits `130`, and writes the JSON
+`CANCELLED` error object in JSON mode.
+
 ## Connection flags and resolution
 
 `doctor`, `introspect`, `exec`, `explain`, `shell`, every `migrate` subcommand
@@ -139,6 +149,16 @@ not create a FalkorDB graph as a side effect of inspecting it.
 
 Values for `--database`, `--graph-name` and `--dialect` are trimmed; a value
 that is empty after trimming counts as unset.
+
+JSON reporters use two separate keys: `protocol` is the wire protocol (`bolt`,
+`postgres`, `redis`, `duckdb`) and `engine` is the server product detected from
+the handshake (`neo4j`, `memgraph`, `falkordb`, `postgresql`, `age`, `duckdb`).
+Commands that never handshake (`config show`, and `migrate plan|lint` without a
+connection) report `engine` as `null` and keep `protocol` and the resolved
+dialect. `doctor` adds `protocol_detail` with the negotiated version, and
+`migrate` keeps the capability profile in `engine_target` alongside `engine` and
+`protocol`; its nested `plan`, `drift`, and `diff` documents also use
+`engine_target`.
 
 The resolver applies one precedence order:
 
@@ -272,8 +292,9 @@ Output formats:
 
 - `--format table` (default) renders an aligned table after buffering up to the
   row cap.
-- `--format json` emits one object with `columns`, `rows` (objects keyed by
-  column), `row_count`, `truncated`, and the shared top-level `warnings` array.
+- `--format json` emits one object with `engine`, `protocol`, `columns`, `rows`
+  (objects keyed by column), `row_count`, `truncated`, and the shared top-level
+  `warnings` array.
 - `--format jsonl` writes one JSON object per row.
 - `--format csv` writes a header row followed by comma-separated values.
 
@@ -289,7 +310,9 @@ format to a file atomically (sibling temporary file then rename), preserves the
 existing file's permissions, refuses a read-only target, writes a plain ASCII
 table, and is unlimited unless `--limit` is explicit. On an error or Ctrl-C the
 temporary file is discarded and the previous target is left untouched; stdout
-JSON is closed with a coded error object so it stays valid JSON.
+JSON is closed with `"truncated": true`, `"aborted": true` and the single JSON
+error object is written to stderr so the document stays valid without
+duplicating the error.
 
 `--timeout <duration>` accepts `500ms`, `5s`, `2m`, or plain seconds and is
 passed to the driver's execution timeout. Ctrl-C cancels the running query
@@ -326,8 +349,8 @@ Memgraph, PostgreSQL and Apache AGE. FalkorDB uses `GRAPH.EXPLAIN`, and
 every engine.
 
 Text output prints the plan; `--format json` returns it under `plan` (structured
-where the engine provides structure) with `engine`, `mode`, `statement`, and the
-shared `warnings` array.
+where the engine provides structure) with `engine`, `protocol`, `mode`,
+`statement`, and the shared `warnings` array.
 
 ## `voyager shell`
 
@@ -350,7 +373,11 @@ check described for `voyager explain`. Tab opens the completion menu; for exampl
 prompt, Ctrl-C at the prompt clears the current input, and Ctrl-D exits. `shell`
 requires an interactive stdin and stdout: when either is piped it fails
 immediately with a usage error (exit `2`) that points at `voyager exec` for
-scripted work. Database text is escaped before table and plain-text output, so
+scripted work. With `-f json`, startup failures render as the canonical JSON
+error object on stderr and startup warnings (history or schema introspection)
+are recorded in the JSON `warnings` array; other result formats keep the text
+error line. Database
+text is escaped before table and plain-text output, so
 control characters in a value, column name or server error cannot drive the
 terminal.
 
@@ -512,8 +539,8 @@ trivial round trip), and reports:
 - the active profile, and in JSON output where the URI came from (`uri_source`:
   `flag`, `profile`, `env`, or `env_file`);
 - the endpoint, database and graph name;
-- the engine and protocol, including the negotiated Bolt version or RESP
-  version;
+- the engine product and the wire protocol, including the negotiated Bolt or
+  RESP version (`protocol_detail` in JSON);
 - the server version when the driver exposes it (Bolt server agent,
   PostgreSQL `server_version`, or Redis/FalkorDB version);
 - the resolved dialect (`cypher`, `falkordb`, `age`, `sql_pgq`, ...);
@@ -575,9 +602,9 @@ summary; `--format json` prints the same JSON as the library call
 (`voyager_drivers::introspect` in Rust, `voyager_ogm.introspect_schema` in
 Python). `nodes` and `relationships` have the shape of the Python
 `export_schema(models)` result, so a model export and a live database can be
-compared key by key. `constraints`, `indexes` and `source` (engine, version,
-edition, database, sample size) are added. Keys a database cannot know are
-`null`: `model`, `description`, `attribute`, `has_default`, `constraints`
+compared key by key. `constraints`, `indexes` and `source` (engine, protocol,
+version, edition, database, sample size) are added. Keys a database cannot know
+are `null`: `model`, `description`, `attribute`, `has_default`, `constraints`
 (the `Field` value constraints) and a node's `relationship_attributes`.
 
 How properties are filled in:
