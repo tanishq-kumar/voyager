@@ -682,6 +682,18 @@ pub enum ErrorCode {
     /// voyager errors INVALID_SPEC
     /// ```
     InvalidInput,
+    /// PostgreSQL or Apache AGE query text ends inside a string, quoted identifier, comment, or
+    /// dollar-quoted string.
+    ///
+    /// - **Cause (`user`):** The statement could not be lexed to the end, so the driver refuses to
+    ///   classify it for COPY or read-only guardrails.
+    /// - **Engines:** PostgreSQL and Apache AGE.
+    /// - **Fix:** Close the construct named in the message at the reported byte offset.
+    ///
+    /// ```text
+    /// session.execute("SELECT 'unterminated")
+    /// ```
+    UnterminatedQueryText,
 }
 
 include!("error_codes_gen.rs");
@@ -749,6 +761,7 @@ impl ErrorCode {
                 | Self::FmtCheckFailed
                 | Self::NonInteractivePrompt
                 | Self::InvalidInput
+                | Self::UnterminatedQueryText
         )
     }
 

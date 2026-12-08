@@ -89,16 +89,26 @@ async fn main() {
             "SELECT * FROM t WHERE a = $p10 AND b = $p1 AND c = $p2 AND d = $p11 AND e = $p12;";
 
         let iters = 100_000;
-        let start = Instant::now();
+        // Warm up the allocator and the lexer before measuring.
         for _ in 0..iters {
             let _ = prepare_postgres_statement(query, &params);
         }
-        let elapsed = start.elapsed();
-        let per_op_us = elapsed.as_secs_f64() * 1_000_000.0 / iters as f64;
-        let qps = iters as f64 / elapsed.as_secs_f64();
+        let mut runs = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..iters {
+                let _ = prepare_postgres_statement(query, &params);
+            }
+            runs.push(start.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64);
+        }
+        runs.sort_by(f64::total_cmp);
+        let per_op_us = runs[runs.len() / 2];
+        let qps = 1_000_000.0 / per_op_us;
         println!(
-            "PostgreSQL Param Binding Preparation (Positional Rewrite):      {:>6.2} µs/op | {:>10.0} qps",
-            per_op_us, qps
+            "PostgreSQL Param Binding Preparation (Positional Rewrite):      {:>6.2} µs/op | {:>10.0} qps (median of {} runs)",
+            per_op_us,
+            qps,
+            runs.len()
         );
     }
 

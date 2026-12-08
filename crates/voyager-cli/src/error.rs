@@ -61,6 +61,7 @@ fn exit_code_for_error_checked(code: ErrorCode) -> Option<u8> {
         | ErrorCode::MissingCredentials
         | ErrorCode::UnsupportedOption
         | ErrorCode::NonInteractivePrompt
+        | ErrorCode::UnterminatedQueryText
         | ErrorCode::UntrustedSchemaCommand => Some(EXIT_USAGE),
 
         // 3: database connection, TLS, auth, timeout, execution, lock contention, guardrails
@@ -403,6 +404,10 @@ mod tests {
             EXIT_DATA_OR_CHECK
         );
         assert_eq!(exit_code_for_error(ErrorCode::InvalidInput), EXIT_USAGE);
+        assert_eq!(
+            exit_code_for_error(ErrorCode::UnterminatedQueryText),
+            EXIT_USAGE
+        );
         assert_eq!(exit_code_for_error(ErrorCode::ConfigError), EXIT_USAGE);
         assert_eq!(exit_code_for_error(ErrorCode::InvalidUri), EXIT_USAGE);
         assert_eq!(

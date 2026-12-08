@@ -74,8 +74,10 @@ The JSON conformance table is checked offline for every preset. Live lanes exist
 
 ## Fail-Closed Error Tokens
 
-Unterminated strings, quoted identifiers, dollar-quoted strings, and block comments emit `TokenKind::Error(LexErrorKind::...)` spanning through EOF rather than panicking or silently treating the input as valid. [`TokenKind::Symbol`] is also fail-closed for guardrails: a server may reject or reinterpret a symbol byte, so guardrail callers must not treat it as ordinary code.
+Unterminated strings, quoted identifiers, dollar-quoted strings, and block comments emit `TokenKind::Error(LexErrorKind::...)` spanning through EOF rather than panicking or silently treating the input as valid. [`TokenKind::Symbol`] is also fail-closed for guardrails: a server may reject or reinterpret a symbol byte, so guardrail callers must not treat it as ordinary code. The PostgreSQL/Apache AGE driver guards apply the `Error` rule (they refuse unterminated input and report the construct and byte offset as `UNTERMINATED_QUERY_TEXT`) and classify the leading keyword otherwise; they do not reject a statement merely because a `Symbol` token occurs inside it.
 
 ## Performance
 
-The Criterion bench (`benches/lexer_bench.rs`) is kept as a tracked follow-up. On this laptop the 90-byte SQL fixture measured roughly 109-126 MiB/s (634-739 ns) and the larger fixtures reached roughly 135-263 MiB/s; the design's aspirational 500 MB/s and under-200-ns budget is not met yet. There is no caller on the hot path in stage 1, so the budget is revisited in stage 3 with real caller numbers before any optimization promise is made.
+The Criterion bench (`benches/lexer_bench.rs`) is kept as a tracked follow-up. On this laptop the 90-byte SQL fixture measured roughly 109-126 MiB/s (634-739 ns) and the larger fixtures reached roughly 135-263 MiB/s; the design's aspirational 500 MB/s and under-200-ns budget is not met yet.
+
+The first caller on the hot path is `voyager_drivers::postgres::prepare_postgres_statement`. `bench_security_overhead` section 3 measures that preparation on the same 81-byte statement with warmup and the median of five runs: `origin/main` `ae4cc57` measured 1.21 µs/op and the lexer-backed implementation measured 1.46 µs/op, about +0.25 µs per call (+21%). The absolute cost is about 0.25% of a local database round trip (>=100 µs). The COPY and read-only guards share one lexical pass per call instead of scanning once per guard; the separate multi-statement check is its own pass.

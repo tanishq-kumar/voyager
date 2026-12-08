@@ -282,27 +282,11 @@ fn dollar_quote_tag_end(chars: &[char], start: usize) -> Option<usize> {
     if start + 1 < len && chars[start + 1] == '$' {
         return Some(start + 2);
     }
-    let first = *chars.get(start + 1)?;
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return None;
-    }
-    let mut i = start + 2;
-    while i < len {
-        let ch = chars[i];
-        if ch == '$' {
-            return Some(i + 1);
-        }
-        if !(ch.is_ascii_alphanumeric() || ch == '_') {
-            return None;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn match_dollar_tag_at(chars: &[char], pos: usize, tag: &[char]) -> bool {
-    let tag_len = tag.len();
-    pos + tag_len <= chars.len() && chars[pos..pos + tag_len] == *tag
+    let end = (start + 2..len).find(|&i| chars[i] == '$')?;
+    let tag: String = chars[start..=end].iter().collect();
+    // Delegate tag recognition to the shared PostgreSQL lexer so non-ASCII tags
+    // (`$é$`, `$täg$`) are accepted exactly as PostgreSQL accepts them.
+    voyager_lex::is_pg_dollar_tag(&tag).then_some(end + 1)
 }
 
 const SQL_IDENTIFIER_SHAPE_KEYWORDS: &[&str] = &[
@@ -357,7 +341,7 @@ fn redact_sql_span(
         let mut j = 0;
         let mut closed = false;
         while j < len {
-            if match_dollar_tag_at(chars, j, &tag) {
+            if chars[j..].starts_with(&tag) {
                 for &t in &tag {
                     out.push(t);
                 }
@@ -418,7 +402,7 @@ fn redact_sql_span(
             let mut j = tag_end;
             let mut closed = false;
             while j < len {
-                if match_dollar_tag_at(chars, j, &tag) {
+                if chars[j..].starts_with(&tag) {
                     for &t in &tag {
                         out.push(t);
                     }
@@ -5591,6 +5575,20 @@ mod tests {
             "{redacted_contr}"
         );
         assert!(!redacted_contr.contains("SECRET_VAL"), "{redacted_contr}");
+    }
+
+    #[test]
+    fn sql_redaction_masks_non_ascii_dollar_quote_tags() {
+        let closed = "ERROR: syntax error at $täg$SECRET_BODY$täg$ (SQLSTATE 42601)";
+        let redacted = redact_statement_fragments_for_dialect(closed, true);
+        assert!(!redacted.contains("SECRET_BODY"), "{redacted}");
+        assert!(redacted.contains("$täg$***$täg$"), "{redacted}");
+
+        let unterminated =
+            "ERROR: unterminated dollar-quoted string at $é$SECRET_TAIL (SQLSTATE 42601)";
+        let redacted = redact_statement_fragments_for_dialect(unterminated, true);
+        assert!(!redacted.contains("SECRET_TAIL"), "{redacted}");
+        assert!(redacted.contains("$é$***"), "{redacted}");
     }
 
     #[test]

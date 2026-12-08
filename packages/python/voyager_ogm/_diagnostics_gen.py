@@ -39,6 +39,7 @@ ERROR_CODES: frozenset[str] = frozenset(
         "INVALID_URI",
         "MISSING_CREDENTIALS",
         "EXECUTION_ERROR",
+        "UNTERMINATED_QUERY_TEXT",
         "ARROW_ERROR",
         "TRANSACTION_ERROR",
         "SCHEMA_ERROR",
