@@ -2,7 +2,7 @@
 
 use crate::ast::{
     AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LiteralValue, NodeHandle,
-    PaginationValue, PathMode, ProjectionItem, QueryAstArena, UnaryOp,
+    PaginationValue, PathMode, ProjectionItem, QueryAstArena, QueryClause, UnaryOp,
 };
 use crate::error::{Error, Result};
 use crate::visitor::{AstVisitor, ColumnMeta, CompiledQuery};
@@ -757,8 +757,14 @@ impl CypherEmitter {
                 }
                 Ok(())
             }
-            AstNode::QueryStatement { matches, .. } if !matches.is_empty() => {
-                for (m_idx, &m) in matches.iter().enumerate() {
+            AstNode::QueryStatement { .. } => {
+                let mut matches = arena.get(handle)?.query_matches().enumerate().peekable();
+                if matches.peek().is_none() {
+                    return Err(Error::AstInvariantViolation(format!(
+                        "Expected PathChain or NodePattern, got {node:?}"
+                    )));
+                }
+                for (m_idx, m) in matches {
                     if m_idx > 0 {
                         self.buffer.push_str(", ");
                     }
@@ -1568,13 +1574,7 @@ impl AstVisitor for CypherEmitter {
         match root_node {
             AstNode::QueryStatement {
                 execution_mode,
-                load_csv,
-                unwinds,
-                matches,
-                linear_clauses,
-                with_clauses,
-                mutations,
-                return_clause,
+                clauses,
             } => {
                 if !self.ignore_execution_mode {
                     match execution_mode {
@@ -1590,132 +1590,138 @@ impl AstVisitor for CypherEmitter {
 
                 let mut has_emitted = false;
                 let mut can_attach_where = false;
-
-                if let Some(load_csv_handle) = load_csv {
-                    self.emit_load_csv(arena, *load_csv_handle)?;
-                    has_emitted = true;
-                    can_attach_where = false;
-                }
-
-                for &unwind_handle in unwinds {
-                    if has_emitted {
-                        self.buffer.push(' ');
-                    }
-                    has_emitted = true;
-                    can_attach_where = false;
-                    self.emit_unwind(arena, unwind_handle)?;
-                }
-
-                for &match_handle in matches {
-                    if has_emitted {
-                        self.buffer.push(' ');
-                    }
-                    has_emitted = true;
-
-                    let match_node = arena.get(match_handle)?;
-                    if let AstNode::MatchClause {
-                        optional,
-                        paths,
-                        where_clause,
-                    } = match_node
-                    {
-                        let emitted_where =
-                            self.emit_match_clause(arena, *optional, paths, *where_clause)?;
-                        can_attach_where = !emitted_where;
-                    }
-                }
-
-                for &lin_handle in linear_clauses {
-                    if has_emitted {
-                        self.buffer.push(' ');
-                    }
-                    has_emitted = true;
-                    let lin_node = arena.get(lin_handle)?;
-                    match lin_node {
-                        AstNode::LetClause {
-                            variable,
-                            expression,
-                        } => {
-                            if self.cypher_25 {
-                                self.buffer.push_str("LET ");
-                                self.emit_ident(variable);
-                                self.buffer.push_str(" = ");
-                                self.emit_expression(arena, *expression, false)?;
-                            } else {
-                                self.buffer.push_str("WITH *, ");
-                                self.emit_expression(arena, *expression, false)?;
-                                self.buffer.push_str(" AS ");
-                                self.emit_ident(variable);
-                                can_attach_where = true;
-                            }
-                        }
-                        AstNode::FilterClause { predicate } => {
-                            if self.cypher_25 {
-                                self.buffer.push_str("FILTER ");
-                                self.emit_expression(arena, *predicate, false)?;
-                            } else {
-                                if can_attach_where {
-                                    self.buffer.push_str("WHERE ");
-                                    can_attach_where = false;
-                                } else {
-                                    self.buffer.push_str("WITH * WHERE ");
-                                }
-                                self.emit_expression(arena, *predicate, false)?;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                for &with_handle in with_clauses {
-                    if has_emitted {
-                        self.buffer.push(' ');
-                    }
-                    has_emitted = true;
-                    self.emit_with(arena, with_handle)?;
-                }
-
-                for &mut_handle in mutations {
-                    if has_emitted {
-                        self.buffer.push(' ');
-                    }
-                    has_emitted = true;
-
-                    let mut_node = arena.get(mut_handle)?;
-                    match mut_node {
-                        AstNode::CreateClause { .. } => self.emit_create(arena, mut_handle)?,
-                        AstNode::MergeClause { .. } => self.emit_merge(arena, mut_handle)?,
-                        AstNode::SetClause { .. } => self.emit_set(arena, mut_handle)?,
-                        AstNode::DeleteClause { .. } => self.emit_delete(arena, mut_handle)?,
-                        AstNode::RemoveClause { .. } => self.emit_remove(arena, mut_handle)?,
-                        other => {
-                            return Err(Error::AstInvariantViolation(format!(
-                                "Unsupported mutation clause in QueryStatement: {other:?}"
-                            )));
-                        }
-                    }
-                }
-
                 let mut columns = Vec::new();
-                if let Some(ret_handle) = return_clause {
-                    let ret_node = arena.get(*ret_handle)?;
-                    if let AstNode::ReturnClause {
-                        distinct,
-                        projections,
-                        order_by,
-                        skip,
-                        limit,
-                    } = ret_node
-                    {
-                        self.emit_return(
-                            arena,
-                            projections,
-                            *distinct,
-                            order_by,
-                            skip.clone(),
-                            limit.clone(),
-                        )?;
-                        columns = ColumnMeta::from_projections(arena, projections);
+
+                for clause in clauses {
+                    match *clause {
+                        QueryClause::LoadCsv(load_csv_handle) => {
+                            self.emit_load_csv(arena, load_csv_handle)?;
+                            has_emitted = true;
+                            can_attach_where = false;
+                        }
+                        QueryClause::Unwind(unwind_handle) => {
+                            if has_emitted {
+                                self.buffer.push(' ');
+                            }
+                            has_emitted = true;
+                            can_attach_where = false;
+                            self.emit_unwind(arena, unwind_handle)?;
+                        }
+                        QueryClause::Match(match_handle) => {
+                            if has_emitted {
+                                self.buffer.push(' ');
+                            }
+                            has_emitted = true;
+
+                            let match_node = arena.get(match_handle)?;
+                            if let AstNode::MatchClause {
+                                optional,
+                                paths,
+                                where_clause,
+                            } = match_node
+                            {
+                                let emitted_where =
+                                    self.emit_match_clause(arena, *optional, paths, *where_clause)?;
+                                can_attach_where = !emitted_where;
+                            }
+                        }
+                        QueryClause::Linear(lin_handle) => {
+                            if has_emitted {
+                                self.buffer.push(' ');
+                            }
+                            has_emitted = true;
+                            let lin_node = arena.get(lin_handle)?;
+                            match lin_node {
+                                AstNode::LetClause {
+                                    variable,
+                                    expression,
+                                } => {
+                                    if self.cypher_25 {
+                                        self.buffer.push_str("LET ");
+                                        self.emit_ident(variable);
+                                        self.buffer.push_str(" = ");
+                                        self.emit_expression(arena, *expression, false)?;
+                                    } else {
+                                        self.buffer.push_str("WITH *, ");
+                                        self.emit_expression(arena, *expression, false)?;
+                                        self.buffer.push_str(" AS ");
+                                        self.emit_ident(variable);
+                                        can_attach_where = true;
+                                    }
+                                }
+                                AstNode::FilterClause { predicate } => {
+                                    if self.cypher_25 {
+                                        self.buffer.push_str("FILTER ");
+                                        self.emit_expression(arena, *predicate, false)?;
+                                    } else {
+                                        if can_attach_where {
+                                            self.buffer.push_str("WHERE ");
+                                            can_attach_where = false;
+                                        } else {
+                                            self.buffer.push_str("WITH * WHERE ");
+                                        }
+                                        self.emit_expression(arena, *predicate, false)?;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        QueryClause::With(with_handle) => {
+                            if has_emitted {
+                                self.buffer.push(' ');
+                            }
+                            has_emitted = true;
+                            self.emit_with(arena, with_handle)?;
+                        }
+                        QueryClause::Mutation(mut_handle) => {
+                            if has_emitted {
+                                self.buffer.push(' ');
+                            }
+                            has_emitted = true;
+
+                            let mut_node = arena.get(mut_handle)?;
+                            match mut_node {
+                                AstNode::CreateClause { .. } => {
+                                    self.emit_create(arena, mut_handle)?
+                                }
+                                AstNode::MergeClause { .. } => {
+                                    self.emit_merge(arena, mut_handle)?
+                                }
+                                AstNode::SetClause { .. } => self.emit_set(arena, mut_handle)?,
+                                AstNode::DeleteClause { .. } => {
+                                    self.emit_delete(arena, mut_handle)?
+                                }
+                                AstNode::RemoveClause { .. } => {
+                                    self.emit_remove(arena, mut_handle)?
+                                }
+                                other => {
+                                    return Err(Error::AstInvariantViolation(format!(
+                                        "Unsupported mutation clause in QueryStatement: {other:?}"
+                                    )));
+                                }
+                            }
+                        }
+                        QueryClause::Return(ret_handle) => {
+                            let ret_node = arena.get(ret_handle)?;
+                            if let AstNode::ReturnClause {
+                                distinct,
+                                projections,
+                                order_by,
+                                skip,
+                                limit,
+                            } = ret_node
+                            {
+                                self.emit_return(
+                                    arena,
+                                    projections,
+                                    *distinct,
+                                    order_by,
+                                    skip.clone(),
+                                    limit.clone(),
+                                )?;
+                                columns = ColumnMeta::from_projections(arena, projections);
+                            }
+                        }
                     }
                 }
 

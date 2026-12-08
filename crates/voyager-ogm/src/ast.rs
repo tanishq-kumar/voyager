@@ -808,6 +808,43 @@ fn parse_primary(
     }
 }
 
+/// One ordered clause in a [`AstNode::QueryStatement`] pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum QueryClause {
+    /// `LOAD CSV` clause handle.
+    LoadCsv(NodeHandle),
+    /// `UNWIND` clause handle.
+    Unwind(NodeHandle),
+    /// `MATCH` / `OPTIONAL MATCH` clause handle.
+    Match(NodeHandle),
+    /// Linear `LET` / `FILTER` statement handle.
+    Linear(NodeHandle),
+    /// Intermediate `WITH` projection handle.
+    With(NodeHandle),
+    /// Mutation clause handle (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`).
+    Mutation(NodeHandle),
+    /// Final `RETURN` projection handle.
+    Return(NodeHandle),
+}
+
+impl QueryClause {
+    /// Returns the AST handle backing this pipeline clause.
+    #[inline(always)]
+    pub fn handle(self) -> NodeHandle {
+        match self {
+            Self::LoadCsv(handle)
+            | Self::Unwind(handle)
+            | Self::Match(handle)
+            | Self::Linear(handle)
+            | Self::With(handle)
+            | Self::Mutation(handle)
+            | Self::Return(handle) => handle,
+        }
+    }
+}
+
 /// The core Abstract Syntax Tree (AST) node enum.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -1059,25 +1096,94 @@ pub enum AstNode {
         /// Filter predicate expression handle
         predicate: NodeHandle,
     },
-    /// Complete graph query statement combining load csv, unwinds, match blocks, linear statements, with pipelines, mutations, and projections.
+    /// Complete graph query statement with clauses in emission order.
     QueryStatement {
         /// Execution mode (Normal, Explain, Profile, ExplainAndProfile)
         execution_mode: ExecutionMode,
-        /// Optional LOAD CSV clause
-        load_csv: Option<NodeHandle>,
-        /// Sequence of UNWIND clauses
-        unwinds: Vec<NodeHandle>,
-        /// Sequence of MATCH clauses
-        matches: Vec<NodeHandle>,
-        /// Sequence of linear statements (LET, FILTER)
-        linear_clauses: Vec<NodeHandle>,
-        /// Sequence of intermediate WITH clauses
-        with_clauses: Vec<NodeHandle>,
-        /// Sequence of mutation clauses (CREATE, MERGE, SET, DELETE, REMOVE)
-        mutations: Vec<NodeHandle>,
-        /// Optional RETURN projection clause
-        return_clause: Option<NodeHandle>,
+        /// Ordered clause pipeline (LOAD CSV, UNWIND, MATCH, linear statements,
+        /// WITH, mutations, and RETURN).
+        clauses: Vec<QueryClause>,
     },
+}
+
+impl AstNode {
+    /// Returns the ordered clause pipeline when this node is a `QueryStatement`.
+    #[inline(always)]
+    pub fn query_clauses(&self) -> Option<&[QueryClause]> {
+        match self {
+            Self::QueryStatement { clauses, .. } => Some(clauses),
+            _ => None,
+        }
+    }
+
+    /// Returns the handle of the first `LOAD CSV` clause in this statement's
+    /// pipeline, or `None` when the pipeline has no `LOAD CSV` clause.
+    ///
+    /// A validated [`AstNode::QueryStatement`] has at most one `LOAD CSV`, so
+    /// "first" is also "the only" one; scope validation rejects a second.
+    pub fn query_load_csv(&self) -> Option<NodeHandle> {
+        self.query_clauses()?
+            .iter()
+            .find_map(|clause| match clause {
+                QueryClause::LoadCsv(handle) => Some(*handle),
+                _ => None,
+            })
+    }
+
+    /// Iterates over the handles of pipeline clauses accepted by `predicate`,
+    /// in pipeline order, without allocating.
+    ///
+    /// Returns an empty iterator when this node is not a `QueryStatement`.
+    pub fn query_clause_handles<'a>(
+        &'a self,
+        predicate: impl Fn(&QueryClause) -> bool + 'a,
+    ) -> impl Iterator<Item = NodeHandle> + 'a {
+        self.query_clauses()
+            .into_iter()
+            .flatten()
+            .filter(move |clause| predicate(clause))
+            .map(|clause| clause.handle())
+    }
+
+    /// Iterates over all `UNWIND` handles in pipeline order.
+    pub fn query_unwinds(&self) -> impl Iterator<Item = NodeHandle> + '_ {
+        self.query_clause_handles(|clause| matches!(clause, QueryClause::Unwind(_)))
+    }
+
+    /// Iterates over all `MATCH` handles in pipeline order.
+    pub fn query_matches(&self) -> impl Iterator<Item = NodeHandle> + '_ {
+        self.query_clause_handles(|clause| matches!(clause, QueryClause::Match(_)))
+    }
+
+    /// Iterates over all linear `LET` / `FILTER` handles in pipeline order.
+    pub fn query_linear_clauses(&self) -> impl Iterator<Item = NodeHandle> + '_ {
+        self.query_clause_handles(|clause| matches!(clause, QueryClause::Linear(_)))
+    }
+
+    /// Iterates over all `WITH` handles in pipeline order.
+    pub fn query_with_clauses(&self) -> impl Iterator<Item = NodeHandle> + '_ {
+        self.query_clause_handles(|clause| matches!(clause, QueryClause::With(_)))
+    }
+
+    /// Iterates over all mutation handles in pipeline order.
+    pub fn query_mutations(&self) -> impl Iterator<Item = NodeHandle> + '_ {
+        self.query_clause_handles(|clause| matches!(clause, QueryClause::Mutation(_)))
+    }
+
+    /// Returns the handle of the first `RETURN` clause in this statement's
+    /// pipeline, or `None` when the pipeline has no `RETURN` clause.
+    ///
+    /// A validated [`AstNode::QueryStatement`] has at most one `RETURN`, so
+    /// "first" is also "the only" one and it is the final clause; scope
+    /// validation rejects a second.
+    pub fn query_return_clause(&self) -> Option<NodeHandle> {
+        self.query_clauses()?
+            .iter()
+            .find_map(|clause| match clause {
+                QueryClause::Return(handle) => Some(*handle),
+                _ => None,
+            })
+    }
 }
 
 /// Procedure-name prefixes known to write to the graph or schema.

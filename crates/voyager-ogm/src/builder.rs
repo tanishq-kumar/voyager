@@ -28,7 +28,7 @@ use std::collections::HashSet;
 
 use crate::ast::{
     AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LabelExpression, LiteralValue,
-    NodeHandle, PaginationValue, PathMode, ProjectionItem, QueryAstArena, UnaryOp,
+    NodeHandle, PaginationValue, PathMode, ProjectionItem, QueryAstArena, QueryClause, UnaryOp,
 };
 use crate::error::{Error, Result};
 use crate::schema::{DdlDialect, resolve_fulltext_search};
@@ -2560,13 +2560,15 @@ impl QueryBuilder {
 
         let root_handle = self.arena.alloc(AstNode::QueryStatement {
             execution_mode: self.execution_mode,
-            load_csv: self.load_csv,
-            unwinds: self.unwind_clauses,
-            matches: self.match_clauses,
-            linear_clauses: self.linear_clauses,
-            with_clauses: self.with_clauses,
-            mutations: self.mutation_clauses,
-            return_clause,
+            clauses: query_clauses_from_builder_parts(
+                self.load_csv,
+                self.unwind_clauses,
+                self.match_clauses,
+                self.linear_clauses,
+                self.with_clauses,
+                self.mutation_clauses,
+                return_clause,
+            ),
         });
 
         if check_scope {
@@ -2871,6 +2873,50 @@ fn remap_handle(h: NodeHandle, offset: u32) -> NodeHandle {
     }
 }
 
+fn remap_query_clause(clause: QueryClause, offset: u32) -> QueryClause {
+    match clause {
+        QueryClause::LoadCsv(handle) => QueryClause::LoadCsv(remap_handle(handle, offset)),
+        QueryClause::Unwind(handle) => QueryClause::Unwind(remap_handle(handle, offset)),
+        QueryClause::Match(handle) => QueryClause::Match(remap_handle(handle, offset)),
+        QueryClause::Linear(handle) => QueryClause::Linear(remap_handle(handle, offset)),
+        QueryClause::With(handle) => QueryClause::With(remap_handle(handle, offset)),
+        QueryClause::Mutation(handle) => QueryClause::Mutation(remap_handle(handle, offset)),
+        QueryClause::Return(handle) => QueryClause::Return(remap_handle(handle, offset)),
+    }
+}
+
+fn query_clauses_from_builder_parts(
+    load_csv: Option<NodeHandle>,
+    unwinds: Vec<NodeHandle>,
+    matches: Vec<NodeHandle>,
+    linear_clauses: Vec<NodeHandle>,
+    with_clauses: Vec<NodeHandle>,
+    mutations: Vec<NodeHandle>,
+    return_clause: Option<NodeHandle>,
+) -> Vec<QueryClause> {
+    let mut clauses = Vec::with_capacity(
+        usize::from(load_csv.is_some())
+            + unwinds.len()
+            + matches.len()
+            + linear_clauses.len()
+            + with_clauses.len()
+            + mutations.len()
+            + usize::from(return_clause.is_some()),
+    );
+    if let Some(handle) = load_csv {
+        clauses.push(QueryClause::LoadCsv(handle));
+    }
+    clauses.extend(unwinds.into_iter().map(QueryClause::Unwind));
+    clauses.extend(matches.into_iter().map(QueryClause::Match));
+    clauses.extend(linear_clauses.into_iter().map(QueryClause::Linear));
+    clauses.extend(with_clauses.into_iter().map(QueryClause::With));
+    clauses.extend(mutations.into_iter().map(QueryClause::Mutation));
+    if let Some(handle) = return_clause {
+        clauses.push(QueryClause::Return(handle));
+    }
+    clauses
+}
+
 fn remap_ast_node(node: &mut AstNode, offset: u32) {
     match node {
         AstNode::NodePattern { predicates, .. } => {
@@ -3057,36 +3103,9 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
         AstNode::FilterClause { predicate } => {
             *predicate = remap_handle(*predicate, offset);
         }
-        AstNode::QueryStatement {
-            load_csv,
-            unwinds,
-            matches,
-            linear_clauses,
-            with_clauses,
-            mutations,
-            return_clause,
-            ..
-        } => {
-            if let Some(lc) = load_csv {
-                *lc = remap_handle(*lc, offset);
-            }
-            for u in unwinds {
-                *u = remap_handle(*u, offset);
-            }
-            for m in matches {
-                *m = remap_handle(*m, offset);
-            }
-            for l in linear_clauses {
-                *l = remap_handle(*l, offset);
-            }
-            for w in with_clauses {
-                *w = remap_handle(*w, offset);
-            }
-            for mut_item in mutations {
-                *mut_item = remap_handle(*mut_item, offset);
-            }
-            if let Some(rc) = return_clause {
-                *rc = remap_handle(*rc, offset);
+        AstNode::QueryStatement { clauses, .. } => {
+            for clause in clauses {
+                *clause = remap_query_clause(*clause, offset);
             }
         }
         AstNode::Literal(_) | AstNode::Identifier(_) | AstNode::Parameter(_) => {}

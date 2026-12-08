@@ -58,13 +58,10 @@ fn main() {
     // 4. Combine into root QueryStatement
     let root_handle = arena.alloc(AstNode::QueryStatement {
         execution_mode: ExecutionMode::Normal,
-        load_csv: None,
-        unwinds: vec![],
-        matches: vec![match_handle],
-        linear_clauses: vec![],
-        with_clauses: vec![],
-        mutations: vec![],
-        return_clause: Some(return_handle),
+        clauses: vec![
+            QueryClause::Match(match_handle),
+            QueryClause::Return(return_handle),
+        ],
     });
 
     println!(" Total AST nodes in contiguous arena: {}", arena.len());

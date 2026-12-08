@@ -49,7 +49,7 @@ pub mod visitor;
 
 pub use ast::{
     AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LabelExpression, LiteralValue,
-    NodeHandle, PaginationValue, ProjectionItem, QueryAstArena,
+    NodeHandle, PaginationValue, ProjectionItem, QueryAstArena, QueryClause,
 };
 pub use bridge::{DatabaseBridge, MockDatabaseBridge, QueryResult, QuerySummary};
 pub use builder::QueryBuilder;
