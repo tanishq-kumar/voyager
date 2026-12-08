@@ -5,6 +5,10 @@ use crate::ast::{
     PaginationValue, PathMode, ProjectionItem, QueryAstArena, QueryClause, UnaryOp,
 };
 use crate::error::{Error, Result};
+use crate::scope::{
+    collect_bound_path_names, collect_expression_identifiers, projection_is_aggregation,
+    projection_output_name,
+};
 use crate::visitor::{AstVisitor, ColumnMeta, CompiledQuery};
 use std::collections::{HashMap, HashSet};
 
@@ -62,6 +66,8 @@ pub struct IsoGqlEmitter {
     ignore_execution_mode: bool,
     node_params: HashMap<NodeHandle, String>,
     path_variables: HashSet<String>,
+    in_scope: Vec<String>,
+    mutation_barrier: bool,
 }
 
 impl IsoGqlEmitter {
@@ -74,7 +80,67 @@ impl IsoGqlEmitter {
             ignore_execution_mode: false,
             node_params: HashMap::new(),
             path_variables: HashSet::new(),
+            in_scope: Vec::new(),
+            mutation_barrier: false,
         }
+    }
+
+    /// Keeps the emitter's in-scope list unique and ordered by first binding.
+    fn bind_names(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            if !self.in_scope.contains(&name) {
+                self.in_scope.push(name);
+            }
+        }
+    }
+
+    /// Replaces the in-scope list with the names a `WITH` projects.
+    fn replace_scope(&mut self, names: Vec<String>) {
+        let mut unique = Vec::new();
+        for name in names {
+            if !unique.contains(&name) {
+                unique.push(name);
+            }
+        }
+        self.in_scope = unique;
+    }
+
+    /// Separates a read clause from a preceding mutation with an explicit `WITH`.
+    fn emit_read_barrier(&mut self) {
+        if !self.mutation_barrier {
+            return;
+        }
+        self.buffer.push_str(" WITH ");
+        if self.in_scope.is_empty() {
+            self.buffer.push_str("1 AS __voyager_barrier");
+        } else {
+            self.buffer.push_str(&self.in_scope.join(", "));
+        }
+        self.mutation_barrier = false;
+    }
+
+    fn bind_match_names(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+        let names = collect_bound_path_names(arena, handle)?;
+        self.bind_names(names);
+        Ok(())
+    }
+
+    fn bind_mutation_names(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+        match arena.get(handle)? {
+            AstNode::CreateClause { paths } => {
+                let mut names = Vec::new();
+                for &path in paths {
+                    names.extend(collect_bound_path_names(arena, path)?);
+                }
+                self.bind_names(names);
+            }
+            AstNode::MergeClause { path, .. } => {
+                let names = collect_bound_path_names(arena, *path)?;
+                self.bind_names(names);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Configures the emitter to ignore execution mode prefixes (used by subqueries).
@@ -679,7 +745,12 @@ impl IsoGqlEmitter {
         Ok(())
     }
 
-    fn emit_with(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+    fn emit_with(
+        &mut self,
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+        in_scope_before: &[String],
+    ) -> Result<Vec<String>> {
         let node = arena.get(handle)?;
         if let AstNode::WithClause {
             distinct,
@@ -690,44 +761,132 @@ impl IsoGqlEmitter {
             where_clause,
         } = node
         {
-            self.buffer.push_str("WITH ");
-            if *distinct {
-                self.buffer.push_str("DISTINCT ");
-            }
-
             let path_variables_before = self.path_variables.clone();
-            for (i, proj) in projections.iter().enumerate() {
-                if i > 0 {
-                    self.buffer.push_str(", ");
+            let projected_names: Vec<String> = projections
+                .iter()
+                .filter_map(|proj| projection_output_name(arena, proj))
+                .collect();
+            let all_named = projected_names.len() == projections.len();
+            let order_page = !order_by.is_empty() || skip.is_some() || limit.is_some();
+            let where_ids = match where_clause {
+                Some(where_clause) => collect_expression_identifiers(arena, *where_clause)?,
+                None => Vec::new(),
+            };
+            let order_ids: Vec<String> = order_by
+                .iter()
+                .map(|&(expression, _)| collect_expression_identifiers(arena, expression))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
+            let projected_set: HashSet<&str> = projected_names.iter().map(String::as_str).collect();
+            let before_set: HashSet<&str> = in_scope_before.iter().map(String::as_str).collect();
+            let where_references_projected = where_ids
+                .iter()
+                .any(|name| projected_set.contains(name.as_str()));
+            let where_references_unprojected = where_ids.iter().any(|name| {
+                before_set.contains(name.as_str()) && !projected_set.contains(name.as_str())
+            });
+            let only_projected = *distinct
+                || projections
+                    .iter()
+                    .any(|item| projection_is_aggregation(arena, item));
+            let split_filter =
+                where_clause.is_some() && all_named && (order_page || where_references_unprojected);
+
+            if split_filter {
+                let case_a = !where_references_projected;
+                let mut needed = HashSet::new();
+                for name in where_ids.iter().chain(order_ids.iter()) {
+                    needed.insert(name.as_str());
                 }
-                self.emit_projection_item(arena, proj)?;
-            }
+                let carried: Vec<String> = in_scope_before
+                    .iter()
+                    .filter(|name| {
+                        needed.contains(name.as_str()) && !projected_set.contains(name.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if !case_a && only_projected && !carried.is_empty() {
+                    return Err(Error::InvalidClause(
+                        "a WITH with DISTINCT or an aggregation cannot carry the non-projected names its WHERE/ORDER BY reads through a split filter; reference the projected aliases instead".to_string(),
+                    ));
+                }
 
-            if let Some(wh) = where_clause {
-                self.emit_where(arena, *wh)?;
-            }
+                if case_a {
+                    self.buffer.push_str("WITH ");
+                    if in_scope_before.is_empty() {
+                        self.buffer.push_str("1 AS __voyager_barrier");
+                    } else {
+                        self.buffer.push_str(&in_scope_before.join(", "));
+                    }
+                    if let Some(where_clause) = where_clause {
+                        self.emit_where(arena, *where_clause)?;
+                    }
+                    self.buffer.push_str(" WITH ");
+                    if *distinct {
+                        self.buffer.push_str("DISTINCT ");
+                    }
+                    for (index, proj) in projections.iter().enumerate() {
+                        if index > 0 {
+                            self.buffer.push_str(", ");
+                        }
+                        self.emit_projection_item(arena, proj)?;
+                    }
+                } else {
+                    self.buffer.push_str("WITH ");
+                    if *distinct {
+                        self.buffer.push_str("DISTINCT ");
+                    }
+                    for (index, proj) in projections.iter().enumerate() {
+                        if index > 0 {
+                            self.buffer.push_str(", ");
+                        }
+                        self.emit_projection_item(arena, proj)?;
+                    }
+                    for name in &carried {
+                        self.buffer.push_str(", ");
+                        self.buffer.push_str(name);
+                    }
+                    if let Some(where_clause) = where_clause {
+                        self.emit_where(arena, *where_clause)?;
+                    }
+                    self.buffer.push_str(" WITH ");
+                    self.buffer.push_str(&projected_names.join(", "));
+                }
 
-            if !order_by.is_empty() {
-                self.buffer.push_str(" ORDER BY ");
-                for (i, (order_expr, is_asc)) in order_by.iter().enumerate() {
-                    if i > 0 {
+                let order_extras: Vec<String> = in_scope_before
+                    .iter()
+                    .filter(|name| {
+                        order_ids.iter().any(|order| order == *name)
+                            && !projected_set.contains(name.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if !order_extras.is_empty() {
+                    self.buffer.push_str(", ");
+                    self.buffer.push_str(&order_extras.join(", "));
+                }
+                self.emit_order_skip_limit(arena, order_by, skip, limit)?;
+                if !order_extras.is_empty() {
+                    self.buffer.push_str(" WITH ");
+                    self.buffer.push_str(&projected_names.join(", "));
+                }
+            } else {
+                self.buffer.push_str("WITH ");
+                if *distinct {
+                    self.buffer.push_str("DISTINCT ");
+                }
+                for (index, proj) in projections.iter().enumerate() {
+                    if index > 0 {
                         self.buffer.push_str(", ");
                     }
-                    self.emit_expression(arena, *order_expr, false)?;
-                    if *is_asc {
-                        self.buffer.push_str(" ASC");
-                    } else {
-                        self.buffer.push_str(" DESC");
-                    }
+                    self.emit_projection_item(arena, proj)?;
                 }
-            }
-
-            if let Some(s) = skip {
-                self.buffer.push_str(&format!(" OFFSET {s}"));
-            }
-
-            if let Some(l) = limit {
-                self.buffer.push_str(&format!(" LIMIT {l}"));
+                if let Some(where_clause) = where_clause {
+                    self.emit_where(arena, *where_clause)?;
+                }
+                self.emit_order_skip_limit(arena, order_by, skip, limit)?;
             }
 
             // A WITH replaces the names in scope: keep the path kind only for names the
@@ -746,12 +905,42 @@ impl IsoGqlEmitter {
             }
             self.path_variables = path_variables_after;
 
-            Ok(())
+            Ok(projected_names)
         } else {
             Err(Error::AstInvariantViolation(format!(
                 "Expected WithClause, got {node:?}"
             )))
         }
+    }
+
+    fn emit_order_skip_limit(
+        &mut self,
+        arena: &QueryAstArena,
+        order_by: &[(NodeHandle, bool)],
+        skip: &Option<PaginationValue>,
+        limit: &Option<PaginationValue>,
+    ) -> Result<()> {
+        if !order_by.is_empty() {
+            self.buffer.push_str(" ORDER BY ");
+            for (index, (order_expr, is_asc)) in order_by.iter().enumerate() {
+                if index > 0 {
+                    self.buffer.push_str(", ");
+                }
+                self.emit_expression(arena, *order_expr, false)?;
+                if *is_asc {
+                    self.buffer.push_str(" ASC");
+                } else {
+                    self.buffer.push_str(" DESC");
+                }
+            }
+        }
+        if let Some(s) = skip {
+            self.buffer.push_str(&format!(" OFFSET {s}"));
+        }
+        if let Some(l) = limit {
+            self.buffer.push_str(&format!(" LIMIT {l}"));
+        }
+        Ok(())
     }
 
     fn emit_return(
@@ -1087,18 +1276,25 @@ impl AstVisitor for IsoGqlEmitter {
 
             let mut has_emitted = false;
             let mut columns = Vec::new();
+            self.in_scope.clear();
+            self.mutation_barrier = false;
 
             for clause in clauses {
                 match *clause {
                     QueryClause::LoadCsv(_) => {}
                     QueryClause::Unwind(unwind_handle) => {
+                        self.emit_read_barrier();
                         if has_emitted {
                             self.buffer.push(' ');
                         }
                         has_emitted = true;
                         self.emit_unwind(arena, unwind_handle)?;
+                        if let AstNode::UnwindClause { alias, .. } = arena.get(unwind_handle)? {
+                            self.bind_names([alias.clone()]);
+                        }
                     }
                     QueryClause::Match(match_handle) => {
+                        self.emit_read_barrier();
                         if has_emitted {
                             self.buffer.push(' ');
                         }
@@ -1129,6 +1325,7 @@ impl AstVisitor for IsoGqlEmitter {
                                 self.emit_where(arena, *wh)?;
                             }
                         }
+                        self.bind_match_names(arena, match_handle)?;
                     }
                     QueryClause::Linear(lin_handle) => {
                         if has_emitted {
@@ -1145,6 +1342,7 @@ impl AstVisitor for IsoGqlEmitter {
                                 self.buffer.push_str(variable);
                                 self.buffer.push_str(" = ");
                                 self.emit_expression(arena, *expression, false)?;
+                                self.bind_names([variable.clone()]);
                             }
                             AstNode::FilterClause { predicate } => {
                                 self.buffer.push_str("FILTER ");
@@ -1158,7 +1356,11 @@ impl AstVisitor for IsoGqlEmitter {
                             self.buffer.push(' ');
                         }
                         has_emitted = true;
-                        self.emit_with(arena, with_handle)?;
+                        let in_scope_before = self.in_scope.clone();
+                        let in_scope_after =
+                            self.emit_with(arena, with_handle, &in_scope_before)?;
+                        self.replace_scope(in_scope_after);
+                        self.mutation_barrier = false;
                     }
                     QueryClause::Mutation(mut_handle) => {
                         if has_emitted {
@@ -1179,6 +1381,8 @@ impl AstVisitor for IsoGqlEmitter {
                                 )));
                             }
                         }
+                        self.bind_mutation_names(arena, mut_handle)?;
+                        self.mutation_barrier = true;
                     }
                     QueryClause::Return(ret_handle) => {
                         let ret_node = arena.get(ret_handle)?;

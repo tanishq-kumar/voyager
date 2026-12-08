@@ -523,7 +523,7 @@ def test_with_where_may_read_the_scope_before_the_with() -> None:
         "projections": [["expr", ["ident", "name"], None]],
     }
     assert compile_cypher(spec)["statement"] == (
-        "MATCH (p:Person) WITH p.name AS name WHERE p.age > $__v0 RETURN name"
+        "MATCH (p:Person) WITH p WHERE p.age > $__v0 WITH p.name AS name RETURN name"
     )
 
 
@@ -879,7 +879,7 @@ DISTINCT_ORDER_BY_CASES: list[tuple[str, dict[str, Any], tuple[Any, ...]]] = [
         },
         (
             "accept",
-            "MATCH (p:Person) WITH DISTINCT p.city AS city WHERE p.city IS NOT NULL RETURN city",
+            "MATCH (p:Person) WITH p WHERE p.city IS NOT NULL WITH DISTINCT p.city AS city RETURN city",
             {},
         ),
     ),

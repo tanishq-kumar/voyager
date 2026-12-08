@@ -313,7 +313,7 @@ def test_query_with_where_before_order_by():
     )
     compiled = query.compile("cypher")
     assert (
-        "WITH p.name AS name, p.age AS age WHERE age > $__v0 ORDER BY age ASC LIMIT 5 RETURN name"
+        "WITH p.name AS name, p.age AS age WHERE age > $__v0 WITH name, age ORDER BY age ASC LIMIT 5 RETURN name"
         in compiled.statement
     )
 
