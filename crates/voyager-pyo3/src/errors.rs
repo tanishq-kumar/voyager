@@ -481,6 +481,27 @@ pub(crate) fn make_voyager_err(code: ErrorCode, msg: impl Into<String>) -> PyErr
     make_voyager_err_with_context(code, msg, None, None)
 }
 
+/// Parses an optimisation level passed from Python, rejecting unknown names.
+///
+/// The bindings used to fall back to `standard` for an unrecognised name, so a typo
+/// silently changed the compiled statement. Unknown names now raise a coded
+/// `INVALID_INPUT` error instead.
+pub(crate) fn optimization_level_from_python(
+    raw: &str,
+) -> Result<voyager_ogm::OptimizationLevel, PyErr> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(voyager_ogm::OptimizationLevel::None),
+        "standard" => Ok(voyager_ogm::OptimizationLevel::Standard),
+        "aggressive" => Ok(voyager_ogm::OptimizationLevel::Aggressive),
+        _ => Err(make_voyager_err(
+            ErrorCode::InvalidInput,
+            format!(
+                "invalid optimization level '{raw}'; expected 'none', 'standard' or 'aggressive'"
+            ),
+        )),
+    }
+}
+
 pub(crate) fn make_native_transaction_err(msg: impl Into<String>) -> PyErr {
     make_voyager_err_with_context(ErrorCode::TransactionError, msg, None, Some("native"))
 }

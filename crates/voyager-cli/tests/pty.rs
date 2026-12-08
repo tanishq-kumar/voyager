@@ -2,7 +2,7 @@
 
 #![cfg(unix)]
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
@@ -44,6 +44,98 @@ fn run_in_pty(args: &[&str], set: &[(&str, &str)], remove: &[&str]) -> (i32, Vec
         let _ = reader.read_to_end(&mut bytes);
         bytes
     });
+    let status = child.wait().expect("wait for pty child");
+    let bytes = output.join().expect("join pty reader");
+    (status.exit_code() as i32, bytes)
+}
+
+fn run_in_pty_with_input(
+    args: &[&str],
+    set: &[(&str, &str)],
+    remove: &[&str],
+    input: &[u8],
+) -> (i32, Vec<u8>) {
+    run_in_pty_with_input_at(args, None, set, remove, input)
+}
+
+fn run_in_pty_with_input_at(
+    args: &[&str],
+    cwd: Option<&std::path::Path>,
+    set: &[(&str, &str)],
+    remove: &[&str],
+    input: &[u8],
+) -> (i32, Vec<u8>) {
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 40,
+            cols: 160,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open pty");
+
+    let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_voyager"));
+    for arg in args {
+        command.arg(arg);
+    }
+    if let Some(cwd) = cwd {
+        command.cwd(cwd);
+    }
+    let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pty-home");
+    std::fs::create_dir_all(&home).expect("create pty home");
+    command.env("HOME", home.to_string_lossy().to_string());
+    command.env("XDG_CONFIG_HOME", home.to_string_lossy().to_string());
+    command.env("TERM", "xterm-256color");
+    command.env_remove("NO_COLOR");
+    command.env_remove("CI");
+    for (key, value) in set {
+        command.env(key, value);
+    }
+    for key in remove {
+        command.env_remove(key);
+    }
+
+    let mut child = pair.slave.spawn_command(command).expect("spawn in pty");
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader().expect("pty reader");
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+    let output = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let chunk = buffer[..read].to_vec();
+                    bytes.extend_from_slice(&chunk);
+                    let _ = sender.send(chunk);
+                }
+                Err(_) => break,
+            }
+        }
+        bytes
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut observed = Vec::new();
+    while std::time::Instant::now() < deadline {
+        match receiver.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(chunk) => {
+                observed.extend_from_slice(&chunk);
+                if String::from_utf8_lossy(&observed).contains("[y/N]") {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    writer.write_all(input).expect("write prompt answer");
+    writer.flush().expect("flush prompt answer");
+
     let status = child.wait().expect("wait for pty child");
     let bytes = output.join().expect("join pty reader");
     (status.exit_code() as i32, bytes)
@@ -234,6 +326,132 @@ fn sigint_during_a_spinner_exits_130_and_clears_the_line() {
         last_clear < error_at,
         "spinner must be cleared before the error line: {text:?}"
     );
+}
+
+#[test]
+fn declining_init_overwrite_is_a_clean_cancel() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("pty-init-cancel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create init target");
+    let config = dir.join("voyager.toml");
+    std::fs::write(&config, "original\n").expect("write original config");
+
+    let (code, bytes) = run_in_pty_with_input(
+        &["init", "--dir", dir.to_str().expect("dir path")],
+        &[],
+        &[],
+        b"n\n",
+    );
+    let text = String::from_utf8_lossy(&bytes);
+    assert_eq!(code, 0, "declining a prompt must exit 0: {text}");
+    assert!(text.contains("Cancelled"), "missing cancel message: {text}");
+    assert_eq!(
+        std::fs::read_to_string(&config).expect("read original config"),
+        "original\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn pty_scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("pty-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create pty scratch dir");
+    dir
+}
+
+/// Runs a prompting command on a real terminal, answers no, and asserts the clean cancel.
+fn decline_prompt_in_cwd(name: &str, args: &[&str]) -> (String, std::path::PathBuf) {
+    let root = pty_scratch(name);
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).expect("create pty home");
+    let home_str = home.to_str().expect("home path").to_string();
+    let (code, bytes) = run_in_pty_with_input_at(
+        args,
+        Some(&root),
+        &[
+            ("HOME", home_str.as_str()),
+            ("XDG_CONFIG_HOME", home_str.as_str()),
+        ],
+        &[],
+        b"n\n",
+    );
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    assert_eq!(code, 0, "declining a prompt must exit 0: {text}");
+    assert!(text.contains("Cancelled"), "missing cancel message: {text}");
+    (text, home)
+}
+
+#[test]
+fn declining_trust_is_a_clean_cancel() {
+    let root = pty_scratch("trust-decline");
+    std::fs::write(
+        root.join("voyager.toml"),
+        "[project]\nschema_command = \"echo ok\"\n",
+    )
+    .expect("write voyager.toml");
+    let (_, home) = decline_prompt_in_cwd("trust-decline", &["trust"]);
+    assert!(
+        !home.join("voyager/trusted.toml").exists()
+            && !home.join(".config/voyager/trusted.toml").exists(),
+        "a declined prompt must not write the trust store"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn declining_downgrade_is_a_clean_cancel() {
+    let root = pty_scratch("downgrade-decline");
+    let migrations = root.join("migrations");
+    std::fs::create_dir_all(&migrations).expect("create migrations dir");
+    let migrations = migrations.to_str().expect("migrations path").to_string();
+    decline_prompt_in_cwd(
+        "downgrade-decline",
+        &[
+            "migrate",
+            "downgrade",
+            "--uri",
+            "bolt://127.0.0.1:1",
+            "--dir",
+            &migrations,
+            "--to",
+            "base",
+        ],
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn declining_unlock_force_is_a_clean_cancel() {
+    let root = pty_scratch("unlock-decline");
+    decline_prompt_in_cwd(
+        "unlock-decline",
+        &[
+            "migrate",
+            "unlock",
+            "--uri",
+            "bolt://127.0.0.1:1",
+            "--force",
+        ],
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn declining_progress_clear_is_a_clean_cancel() {
+    let root = pty_scratch("progress-decline");
+    decline_prompt_in_cwd(
+        "progress-decline",
+        &[
+            "migrate",
+            "progress",
+            "clear",
+            "--uri",
+            "bolt://127.0.0.1:1",
+        ],
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

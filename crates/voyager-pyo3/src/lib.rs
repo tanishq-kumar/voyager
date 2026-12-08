@@ -2920,8 +2920,9 @@ impl PyQueryBuilder {
     ) -> PyResult<Bound<'py, PyDict>> {
         let parsed_dialect: Dialect = dialect.parse().map_err(errors::core_err_to_py)?;
 
+        let parsed_level = errors::optimization_level_from_python(optimization_level)?;
         let opt_level = if optimize {
-            OptimizationLevel::from_str_opt(optimization_level)
+            parsed_level
         } else {
             OptimizationLevel::None
         };
@@ -3325,6 +3326,7 @@ fn compile_query_from_spec<'py>(
     use_cache: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = py_spec_to_json_value(spec)?;
+    errors::optimization_level_from_python(optimization_level)?;
     let options = voyager_ogm::spec::SpecCompileOptions {
         graph_name,
         optimize,

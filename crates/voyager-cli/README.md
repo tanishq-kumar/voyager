@@ -19,7 +19,10 @@ The command-line interface for Voyager OGM. It is a single binary, `voyager`
 - `fmt` canonically formats a Query Spec v1 JSON document (or checks formatting with `--check`).
 - `errors` looks up registered diagnostic codes offline (or lists all registered codes).
 - `completions` generates shell completion scripts (`bash`, `zsh`, `fish`, `powershell`).
-- `migrate`, `init`, `config`, and `trust` manage project configuration and schema migrations.
+- `init` writes a starter `voyager.toml` (or `[tool.voyager]` in `pyproject.toml`).
+- `config show` prints the resolved configuration with secrets redacted.
+- `trust` approves a project's `[project] schema_command` and committed `password_env` names.
+- `migrate` plans, applies, validates, lints and rolls back versioned schema migrations and reports live drift.
 
 `compile`, `validate`, and `fmt` take Query Spec v1 JSON. They do not parse
 openCypher, ISO GQL or SQL/PGQ text; use the Rust or Python query builders for
@@ -170,6 +173,15 @@ The resolver applies one precedence order:
    `pyproject.toml [tool.voyager]`, then the user config)
 4. the active profile's defaults
 
+`--env-file` uses the same `KEY=value` syntax as a `.env` file. An unquoted
+inline ` # comment` is stripped from the value, while a `#` inside a quoted
+value (or with no whitespace before it) is kept:
+
+```dotenv
+VOYAGER_DIALECT=cypher # local override
+VOYAGER_PASSWORD="p#ss # word"
+```
+
 `[project] default_profile` and `VOYAGER_PROFILE` select a profile without
 `--profile`. An explicit `--profile` or `VOYAGER_PROFILE` makes that profile's
 URI win over `VOYAGER_URI`; without an explicit profile, `VOYAGER_URI` wins over
@@ -230,8 +242,13 @@ stderr, so stderr carries at most one JSON object (the failure) when a command
 fails.
 
 `--graph-name <NAME>` sets the graph name used by the SQL/PGQ and Apache AGE
-emitters. `--optimize` and `--optimization-level <minimal|standard|aggressive>`
-control the AST optimiser.
+emitters. `--optimization-level <none|standard|aggressive>` selects the AST
+optimiser level; `standard` is the default. `--optimize` is an explicit
+`--optimization-level standard` and `--no-optimize` an explicit
+`--optimization-level none`, so either flag wins over `[defaults]
+optimization_level`. Passing more than one of `--optimize`, `--no-optimize`
+and `--optimization-level` is a usage error (exit `2`), as is any level name
+outside `none`, `standard` and `aggressive`.
 
 ### Multiple dialects
 
@@ -261,6 +278,7 @@ invocation exits `2` instead of guessing:
 voyager exec -p local 'MATCH (p:Person) RETURN p.name'
 voyager exec -p local --file query.cypher --params '{"name":"Ada"}'
 voyager exec -p local --file query.cypher --params-file params.json
+cat query.cypher | voyager exec - -p local
 
 # 2. Query Spec (compiled with the profile/default dialect)
 voyager exec -p local --spec query.spec.json
@@ -268,6 +286,10 @@ voyager exec -p local --spec query.spec.json
 # 3. The JSON emitted by `voyager compile -f json`
 voyager compile query.spec.json -f json | voyager exec --compiled - -p local
 ```
+
+A positional `-` reads the raw query from stdin, exactly like `--file -`, and
+`explain` accepts it too. Only one input may consume stdin, so `exec -
+--params-file -` is a usage error.
 
 `--params` and `--params-file` apply only to a raw query or `--file`; `--spec`
 and `--compiled` already carry their parameters. They are usage errors with
@@ -326,10 +348,12 @@ credentials in statements are redacted.
 
 ## `voyager explain`
 
-`explain` accepts the same input modes and connection flags as `exec`:
+`explain` accepts the same input modes and connection flags as `exec`,
+including a positional `-` that reads the raw statement from stdin:
 
 ```bash
 voyager explain -p local 'MATCH (p:Person) RETURN p.name'
+cat query.cypher | voyager explain - -p local
 voyager explain -p local --spec query.spec.json
 voyager explain -p local --analyze 'MATCH (p:Person) RETURN p.name'
 ```
@@ -427,6 +451,69 @@ The REPL is built with the default-on `shell` Cargo feature (reedline). Build
 with `--no-default-features` for a minimal binary; the `shell` subcommand stays
 present but exits with a coded error saying shell support was not compiled in.
 
+## `voyager init`
+
+```bash
+voyager init
+voyager init --dir services/api --dialect falkordb
+voyager init --pyproject --force
+voyager init --name billing
+```
+
+`init` writes a starter `voyager.toml` with `[project]`, `[migrations]`,
+`[defaults]`, `[ui]`, `[codegen]` and a `[profiles.local]` example that reads its
+password from `VOYAGER_PASSWORD`; `--pyproject` writes `[tool.voyager]` into an
+existing or new `pyproject.toml` instead. The project name defaults to the
+target directory's name, so `--dir .` uses the current directory; pass `--name`
+to override it. `--dialect` accepts the same names as `compile` and an unknown
+name is a usage error (exit `2`) before anything is written.
+
+An existing configuration is overwritten only with `--force`, or after the
+overwrite prompt is answered yes. `--force` means "overwrite without asking" and
+is the flag to use in scripts; the global `--yes` answers the prompt yes. Both
+writes go through the shared atomic writer, so a failed or interrupted write
+leaves the previous file intact and a read-only target fails with `INVALID_PATH`
+(exit `4`).
+
+## `voyager config`
+
+```bash
+voyager config show
+voyager config show --profile prod --format json
+voyager config show --dir services/api
+```
+
+`config show` prints the merged project, local, user, environment and profile
+configuration with secrets redacted, including the effective connection and
+dialect. It never connects, so `engine` is `null` and `protocol` and the resolved
+dialect are still reported.
+
+## `voyager migrate`
+
+```bash
+voyager migrate status --uri bolt://localhost:7687
+voyager migrate plan --dialect cypher --dir migrations
+voyager migrate apply --profile local --dry-run
+voyager migrate downgrade --profile local --to base --yes
+voyager migrate validate --dir migrations --write-sum
+voyager migrate lint --dir migrations --strict
+voyager migrate unlock --profile local --force --yes
+voyager migrate progress clear --profile local --yes
+```
+
+`status`, `plan`, `apply`, `downgrade`, `lint` and `validate` accept
+`--migrations-dir` (visible alias `--dir`); `drift`, `unlock` and `progress
+clear` use the configured `[migrations] directory`. `downgrade`, `unlock
+--force` and `progress clear` ask for confirmation before changing the database.
+Answering no exits `0` with `Cancelled; no changes were made.`; `--yes` answers
+the prompt, and a non-interactive run without it fails with
+`NON_INTERACTIVE_PROMPT` (exit `2`). Pass `--yes` in scripts that downgrade or
+force-recover a lock. `migrate downgrade --dry-run` takes no lock and executes
+no DDL, so it never prompts.
+
+`--write-sum` writes `voyager.sum` atomically. A failed write leaves any
+previous checksum manifest untouched.
+
 ## Project configuration and `voyager trust`
 
 Upward project config discovery checks `voyager.toml` (or `pyproject.toml`
@@ -456,6 +543,11 @@ hatch as `exec` and the migration command: it lets a committed profile's
 `password_env` name load for that one command without a `voyager trust` record,
 and it never prints the secret. Prefer `voyager trust` to approve the variable
 persistently.
+
+`voyager trust` asks for confirmation before it writes the trust record. `--yes`
+answers that prompt; without it, a non-interactive run exits `2` with
+`NON_INTERACTIVE_PROMPT` and writes nothing. `--list` and `--revoke` never
+prompt. Answering no prints `Cancelled; no changes were made.` and exits `0`.
 
 `voyager trust` records the `[project] schema_command` text, `voyager.toml` (or
 the `[tool.voyager]` table of `pyproject.toml`), `.voyager.local.toml` when and
@@ -492,11 +584,12 @@ build:
 
 ```text
 $ voyager doctor
-voyager 0.4.0
-voyager-ogm 0.4.0
+voyager: 0.6.0-alpha.0
+voyager-ogm: 0.6.0-alpha.0
 driver protocol features: bolt, postgres, redis
 TLS: enabled (rustls; bolt+s, rediss, PostgreSQL sslmode)
 supported dialects: cypher, cypher_25, falkordb, age, iso_gql, sql_pgq, duck_pgq
+query spec: v1 revision 1
 connection check: skipped (no target configured; pass --uri or -p <PROFILE>, or use --build-only)
 ```
 
@@ -684,14 +777,19 @@ Global options apply to every subcommand:
 - `--non-interactive` disables prompts, spinners, and auto color.
 - `--yes` / `-y` answers confirmation prompts without reading stdin; without it,
   a prompt in a non-interactive run exits `2` with `NON_INTERACTIVE_PROMPT`.
+  JSON mode (`--format json`, or `[ui] format = "json"`) is always
+  non-interactive, so a prompting command needs `--yes` there even on a TTY; a
+  declined prompt is only possible in text mode and prints
+  `Cancelled; no changes were made.` on stderr.
 - `--quiet` suppresses warnings and informational diagnostics on stderr (JSON
   payloads still carry `warnings`).
 - `--verbose` / `-v`, `-vv`, and `RUST_LOG` control stderr logging.
 
-On a TTY, `doctor` and other key/value output use bordered Unicode tables; piped
-output keeps plain `key: value` and columnar lines. Spinners appear only on an
-interactive stderr and never in JSON mode, and the spinner line is cleared on
-errors, panics, and Ctrl-C (exit `130`).
+On a TTY, `doctor`, `errors`, `trust --list` and `exec` tables use bordered
+Unicode tables; `introspect`, `explain`, `migrate` and `config show` print plain
+text. Piped output keeps plain `key: value` and columnar lines. Spinners appear
+only on an interactive stderr and never in JSON mode, and the spinner line is
+cleared on errors, panics, and Ctrl-C (exit `130`).
 
 ## MSRV
 
