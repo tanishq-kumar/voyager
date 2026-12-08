@@ -753,6 +753,9 @@ impl ScopeValidator<'_> {
                     self.validate_set_item(item, scope, last_with, depth)?;
                 }
             }
+            AstNode::SetLabels { .. } => {
+                self.validate_set_item(handle, scope, last_with, depth)?;
+            }
             AstNode::DeleteClause { targets, .. } => {
                 for &target in targets {
                     self.validate_expr(target, scope, Clause::Mutation, last_with, depth + 1)?;
@@ -775,11 +778,16 @@ impl ScopeValidator<'_> {
         last_with: Option<usize>,
         depth: usize,
     ) -> Result<()> {
-        let AstNode::SetItem { target, value, .. } = self.arena.get(handle)? else {
-            return Ok(());
-        };
-        self.validate_expr(*target, scope, Clause::Mutation, last_with, depth + 1)?;
-        self.validate_expr(*value, scope, Clause::Mutation, last_with, depth + 1)
+        match self.arena.get(handle)? {
+            AstNode::SetItem { target, value, .. } => {
+                self.validate_expr(*target, scope, Clause::Mutation, last_with, depth + 1)?;
+                self.validate_expr(*value, scope, Clause::Mutation, last_with, depth + 1)
+            }
+            AstNode::SetLabels { variable, .. } => {
+                self.ensure_in_scope(variable, scope, Clause::Mutation, last_with)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn validate_where(
@@ -1229,6 +1237,45 @@ mod tests {
         builder.set_property("p", "age", 30);
         builder.r#return().field("p", "name", None::<String>);
         assert_accepted(builder);
+    }
+
+    #[test]
+    fn set_labels_requires_a_bound_target_variable() {
+        let mut arena = QueryAstArena::new();
+        let set_labels = arena.alloc(AstNode::SetLabels {
+            variable: "missing".to_string(),
+            labels: vec!["Person".to_string()],
+        });
+        let root = arena.alloc(AstNode::QueryStatement {
+            execution_mode: crate::ast::ExecutionMode::Normal,
+            clauses: vec![crate::ast::QueryClause::Mutation(set_labels)],
+        });
+        let error = validate_query_scope(&arena, root).expect_err("target must be bound");
+        assert_eq!(error.code(), ErrorCode::InvalidClause);
+        assert!(error.to_string().contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn set_labels_accepts_a_variable_created_by_create() {
+        let mut arena = QueryAstArena::new();
+        let node = arena.alloc(AstNode::NodePattern {
+            variable: Some("n".to_string()),
+            label_expression: None,
+            predicates: Vec::new(),
+        });
+        let create = arena.alloc(AstNode::CreateClause { paths: vec![node] });
+        let set_labels = arena.alloc(AstNode::SetLabels {
+            variable: "n".to_string(),
+            labels: vec!["Person".to_string()],
+        });
+        let root = arena.alloc(AstNode::QueryStatement {
+            execution_mode: crate::ast::ExecutionMode::Normal,
+            clauses: vec![
+                crate::ast::QueryClause::Mutation(create),
+                crate::ast::QueryClause::Mutation(set_labels),
+            ],
+        });
+        assert!(validate_query_scope(&arena, root).is_ok());
     }
 
     #[test]

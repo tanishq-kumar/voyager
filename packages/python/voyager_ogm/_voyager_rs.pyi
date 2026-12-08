@@ -204,6 +204,15 @@ class NativeUnitOfWork:
     def is_empty(self) -> bool: ...
     def clear(self) -> None: ...
 
+class ModelBinding:
+    """A model selected by resolving a graph element's label set against declared signatures."""
+
+    model_id: str | None
+    name: str
+    labels: list[str]
+    primary_key: str | None
+    def storage_label(self) -> str | None: ...
+
 class NativeSchemaRegistry:
     """Centralized, thread-safe Native Schema Registry for graph models and property metadata."""
 
@@ -255,6 +264,7 @@ class NativeSchemaRegistry:
     ) -> list[str] | None: ...
     def get_node(self, name: str) -> dict[str, Any] | None: ...
     def get_node_by_label(self, label: str) -> dict[str, Any] | None: ...
+    def resolve_signature(self, labels: list[str]) -> ModelBinding | None: ...
     def get_relationship(self, name: str) -> dict[str, Any] | None: ...
     def get_relationship_by_type(self, type_name: str) -> dict[str, Any] | None: ...
     def has_node(self, name: str) -> bool: ...
@@ -821,12 +831,14 @@ def inspect_native_wire(
 def version() -> str: ...
 def pgq_unavailable_guidance(server_version: str | None = None) -> str: ...
 def compile_bulk_create(
-    label: str,
-    properties: list[str],
+    labels: str | list[str] | None = None,
+    properties: list[str] | None = None,
     batch_param: str = "batch",
     row_alias: str = "row",
     dialect: str = "cypher",
     graph_name: str | None = None,
+    *,
+    label: str | list[str] | None = None,
 ) -> dict[str, Any]: ...
 def compile_bulk_merge(
     label: str,
@@ -842,6 +854,15 @@ def compile_bulk_merge_create_only(
     key_property: str,
     properties: list[str],
     create_only_properties: list[str],
+    dialect: str = "cypher",
+    graph_name: str | None = None,
+) -> dict[str, Any]: ...
+def compile_bulk_merge_labels(
+    label: str,
+    key_property: str,
+    properties: list[str],
+    create_only_properties: list[str],
+    extra_labels: list[str],
     dialect: str = "cypher",
     graph_name: str | None = None,
 ) -> dict[str, Any]: ...
