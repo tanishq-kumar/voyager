@@ -279,6 +279,7 @@ pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResul
             _ => unsupported("a query root that is not a complete query statement"),
         });
     };
+    ensure_canonical_clause_order(root_node)?;
     let load_csv = root_node.query_load_csv();
     let mut unwinds = root_node.query_unwinds().peekable();
     let mut matches = root_node.query_matches().peekable();
@@ -374,6 +375,41 @@ pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResul
     }
 
     Ok(SpecValue::Object(members))
+}
+
+/// Returns the Query Spec v1 bucket rank of a clause.
+///
+/// Query Spec v1 stores each clause kind in its own top-level array, so the
+/// importer can only rebuild the canonical order where each kind appears in one
+/// group. A pipeline whose clauses interleave these ranks cannot be exported
+/// without changing its meaning.
+fn clause_rank(clause: &QueryClause) -> u8 {
+    match clause {
+        QueryClause::LoadCsv(_) => 0,
+        QueryClause::Unwind(_) => 1,
+        QueryClause::Match(_) => 2,
+        QueryClause::Linear(_) => 3,
+        QueryClause::With(_) => 4,
+        QueryClause::Mutation(_) => 5,
+        QueryClause::Return(_) => 6,
+    }
+}
+
+fn ensure_canonical_clause_order(root_node: &AstNode) -> SpecExportResult<()> {
+    let AstNode::QueryStatement { clauses, .. } = root_node else {
+        return Err(invalid("expected a complete query statement"));
+    };
+    let mut last_rank = 0;
+    for clause in clauses {
+        let rank = clause_rank(clause);
+        if rank < last_rank {
+            return Err(unsupported(
+                "a query whose clauses are not in Query Spec v1 order (for example MATCH ... WITH ... MATCH, a read after a mutation, or a mutation after a WITH); multi-stage pipeline export needs the ordered pipeline revision of Query Spec",
+            ));
+        }
+        last_rank = rank;
+    }
+    Ok(())
 }
 
 fn export_load_csv(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportResult<SpecValue> {
@@ -859,7 +895,12 @@ fn export_set_clause_items(
             is_merge,
         } = node(arena, item)?
         else {
-            return Err(unsupported("a SET entry that is not a set item"));
+            return Err(match node(arena, item)? {
+                AstNode::SetLabels { .. } => unsupported(
+                    "a label addition (SET n:Label); Query Spec v1 has no label-mutation set item",
+                ),
+                _ => unsupported("a SET entry that is not a set item"),
+            });
         };
         if *is_merge {
             let AstNode::Identifier(variable) = node(arena, *target)? else {
@@ -900,7 +941,12 @@ fn export_set_entries(
             is_merge,
         } = node(arena, item)?
         else {
-            return Err(unsupported("a SET entry that is not a set item"));
+            return Err(match node(arena, item)? {
+                AstNode::SetLabels { .. } => unsupported(
+                    "a label addition (SET n:Label); Query Spec v1 has no label-mutation set item",
+                ),
+                _ => unsupported("a SET entry that is not a set item"),
+            });
         };
         if *is_merge {
             return Err(unsupported("a `SET variable += map` map merge"));

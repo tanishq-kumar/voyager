@@ -1063,8 +1063,9 @@ pub fn write_voyager_sum(dir: &Path, chain: &MigrationChain) -> Result<PathBuf> 
 
 /// Writes a checksum manifest for `chain` to `sum_path`.
 ///
-/// The write is atomic (sibling temporary file plus rename) and refuses a target that is a
-/// symbolic link, not a regular file, or has multiple hard links on Unix.
+/// The write goes through the shared atomic writer, so a failed or interrupted write leaves
+/// any existing manifest untouched, and it refuses a target that is a symbolic link, not a
+/// regular file, or has multiple hard links on Unix.
 pub fn write_voyager_sum_at(sum_path: &Path, chain: &MigrationChain) -> Result<PathBuf> {
     let manifest = ChecksumManifest {
         entries: chain.checksum_map(),
@@ -1075,26 +1076,8 @@ pub fn write_voyager_sum_at(sum_path: &Path, chain: &MigrationChain) -> Result<P
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let temp = parent.join(format!(".voyager.sum.tmp.{}.{nanos}", std::process::id()));
-    let write_result = (|| -> std::io::Result<()> {
-        use std::io::Write as _;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(manifest.render().as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, sum_path)
-    })();
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(Error::IoError(err));
-    }
+    crate::config::write_file_atomic(sum_path, manifest.render().as_bytes(), None)
+        .map_err(Error::IoError)?;
     Ok(sum_path.to_path_buf())
 }
 

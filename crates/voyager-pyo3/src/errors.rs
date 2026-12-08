@@ -28,6 +28,8 @@ pub(crate) enum PyErrorKind {
     Transaction,
     /// `SchemaValidationError` (subclass of `VoyagerError`) for `INVALID_SCHEMA`.
     SchemaValidation,
+    /// `AmbiguousModelError` (subclass of `SchemaValidationError`) for ambiguous signatures.
+    AmbiguousModel,
     /// `ReadOnlyViolation` (subclass of `VoyagerRuntimeError`) for `READ_ONLY_VIOLATION`.
     ReadOnlyViolation,
     /// `NotImplementedError` used by schema DDL helpers for unsupported dialects/features.
@@ -244,7 +246,7 @@ pub(crate) fn prepare_err(
 }
 
 pub(crate) fn prepare_core_err(err: &voyager_ogm::Error) -> ConvertedError {
-    prepare_err(
+    let mut converted = prepare_err(
         err.code(),
         err.to_string(),
         None,
@@ -252,7 +254,11 @@ pub(crate) fn prepare_core_err(err: &voyager_ogm::Error) -> ConvertedError {
         None,
         Vec::new(),
         false,
-    )
+    );
+    if matches!(err, voyager_ogm::Error::AmbiguousModel { .. }) {
+        converted.kind = PyErrorKind::AmbiguousModel;
+    }
+    converted
 }
 
 pub(crate) fn prepare_ddl_err(err: &voyager_ogm::Error) -> ConvertedError {
@@ -364,6 +370,12 @@ pub(crate) fn build_py_err(converted: ConvertedError) -> PyErr {
                 .and_then(|cls| cls.call1((converted.message.as_str(),)))
                 .map(PyErr::from_value)
                 .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),
+            PyErrorKind::AmbiguousModel => py
+                .import("voyager_ogm.errors")
+                .and_then(|m| m.getattr("AmbiguousModelError"))
+                .and_then(|cls| cls.call1((converted.message.as_str(),)))
+                .map(PyErr::from_value)
+                .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),
             PyErrorKind::ReadOnlyViolation => py
                 .import("voyager_ogm.errors")
                 .and_then(|m| m.getattr("ReadOnlyViolation"))
@@ -467,6 +479,27 @@ pub(crate) fn make_voyager_err_with_context(
 
 pub(crate) fn make_voyager_err(code: ErrorCode, msg: impl Into<String>) -> PyErr {
     make_voyager_err_with_context(code, msg, None, None)
+}
+
+/// Parses an optimisation level passed from Python, rejecting unknown names.
+///
+/// The bindings used to fall back to `standard` for an unrecognised name, so a typo
+/// silently changed the compiled statement. Unknown names now raise a coded
+/// `INVALID_INPUT` error instead.
+pub(crate) fn optimization_level_from_python(
+    raw: &str,
+) -> Result<voyager_ogm::OptimizationLevel, PyErr> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(voyager_ogm::OptimizationLevel::None),
+        "standard" => Ok(voyager_ogm::OptimizationLevel::Standard),
+        "aggressive" => Ok(voyager_ogm::OptimizationLevel::Aggressive),
+        _ => Err(make_voyager_err(
+            ErrorCode::InvalidInput,
+            format!(
+                "invalid optimization level '{raw}'; expected 'none', 'standard' or 'aggressive'"
+            ),
+        )),
+    }
 }
 
 pub(crate) fn make_native_transaction_err(msg: impl Into<String>) -> PyErr {

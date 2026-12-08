@@ -172,8 +172,10 @@ Prebuilt binaries for Linux, macOS and Windows are attached to each GitHub
 Release; those archives also include the short alias `voy`. See the
 [CLI README](crates/voyager-cli/README.md#install) for every install option.
 
-The CLI works on Query Spec v1 JSON; it does not parse query text. Compile a
-document from a file or stdin:
+The CLI compiles and validates Query Spec v1 JSON documents. `compile`, `validate`
+and `fmt` take Query Spec JSON; `exec`, `explain` and `shell` run raw query text
+(`exec` and `explain` also accept a Query Spec or `compile --format json` output).
+Compile a document from a file or stdin:
 
 ```bash
 voyager compile query.spec.json --dialect iso_gql
@@ -186,7 +188,7 @@ parameters behind `--show-params` on stderr. `--format json` prints
 JSON mode never prints warnings to stderr. `--dialect` accepts a
 comma-separated list: text output prints one `-- [<dialect>]` section per
 dialect, and JSON output keys the results by canonical dialect name. Dialects
-are `cypher`, `falkordb`, `age`, `iso_gql`, `sql_pgq` and `duck_pgq`.
+are `cypher`, `cypher_25`, `falkordb`, `age`, `iso_gql`, `sql_pgq` and `duck_pgq`.
 
 Omitting the input reads piped stdin; a terminal with no input or empty piped
 input exits `2`.
@@ -210,6 +212,22 @@ voyager validate query.spec.json
 Validation is silent on success. On failure it prints
 `error: validate: <json-pointer>: <message> (<ERROR_CODE>)` to stderr and exits
 `1`, so it works as a CI gate.
+
+Run a raw query, a Query Spec document, or `compile --format json` output against
+a profile and stream rows back:
+
+```bash
+voyager exec -p local 'MATCH (p:Person) RETURN p.name'
+cat query.cypher | voyager exec - -p local
+voyager exec -p local --spec query.spec.json
+voyager compile query.spec.json --format json | voyager exec --compiled - -p local
+voyager explain -p local --analyze 'MATCH (p:Person) RETURN p.name'
+```
+
+`exec` and `explain` accept the same connection flags as `doctor`, treat a
+positional `-` exactly like `--file -` (read the statement from stdin), and
+stream a table, JSON, JSONL, or CSV; `exec -o <FILE>` writes that output through
+the same atomic writer as `fmt`.
 
 `doctor` reports build facts, or checks a live connection:
 
@@ -235,6 +253,27 @@ of `export_schema`:
 ```bash
 voyager introspect --uri bolt://localhost:7688 --format json
 ```
+
+Create and inspect project configuration, approve a trustworthy schema command,
+and manage schema migrations:
+
+```bash
+voyager init --dialect falkordb
+mkdir -p migrations
+voyager config show --format json
+voyager trust --yes
+voyager migrate status --profile local
+voyager migrate plan --dialect cypher --dir migrations --to head
+voyager migrate apply --profile local --dry-run
+voyager migrate downgrade --profile local --to base --yes
+```
+
+`init` names the project after the target directory (including `--dir .`) and
+validates `--dialect` before writing. `trust`, `migrate downgrade`, `migrate
+unlock --force` and `migrate progress clear` ask for confirmation; pass `--yes`
+in scripts, and answering no exits `0` without changing anything. See the
+[CLI README](crates/voyager-cli/README.md#project-configuration-and-voyager-trust)
+for the trust rules and the full command reference.
 
 Exit codes are `0` for success, `1` for an invalid spec, schema, rejected
 compilation, failed `fmt`/migration check, or internal compiler error, `2` for a

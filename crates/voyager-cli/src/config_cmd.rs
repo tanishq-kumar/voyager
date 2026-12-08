@@ -106,7 +106,34 @@ pub(crate) struct TrustArgs {
 }
 
 pub(crate) fn map_config_err(command: &str, err: voyager_ogm::Error) -> Failure {
-    Failure::new(err.code(), err.to_string()).with_command(command)
+    // The shared atomic writer refuses an unusable target with one of these I/O kinds (a
+    // read-only file reports `PermissionDenied`); report them as path failures like `fmt`,
+    // `exec -o` and `migrate` do.
+    let code = match &err {
+        voyager_ogm::Error::IoError(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::IsADirectory
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            voyager_ogm::ErrorCode::InvalidPath
+        }
+        _ => err.code(),
+    };
+    Failure::new(code, err.to_string()).with_command(command)
+}
+
+/// Names a project after the target directory, resolving `.` to the current directory.
+fn project_name_for_dir(dir: &std::path::Path) -> Option<String> {
+    std::path::absolute(dir)
+        .ok()
+        .and_then(|absolute| absolute.file_name().map(|name| name.to_owned()))
+        .and_then(|name| name.to_str().map(str::to_string))
+        .filter(|name| !name.is_empty())
 }
 
 pub(crate) fn run_init(args: InitArgs, out: &OutputWriter) -> Result<(), Failure> {
@@ -132,18 +159,23 @@ pub(crate) fn run_init(args: InitArgs, out: &OutputWriter) -> Result<(), Failure
             target.is_file()
         };
         if has_existing_config
-            && out
+            && !out
                 .confirm(&format!("Overwrite existing {}?", target.display()))
                 .map_err(|failure| failure.with_default_command("init"))?
         {
+            out.cancelled();
+            return Ok(());
+        }
+        if has_existing_config {
             force = true;
         }
     }
+    let name = args.name.or_else(|| project_name_for_dir(&args.dir));
     let opts = InitProjectOptions {
         dir: args.dir,
         pyproject: args.pyproject,
         force,
-        name: args.name,
+        name,
         dialect: args.dialect,
         migrations_dir: args.migrations_dir,
     };
@@ -376,6 +408,26 @@ pub(crate) fn run_trust(
                     .to_string(),
             ),
         ));
+    }
+
+    let prompt = match command.as_deref() {
+        Some(cmd) => format!(
+            "Trust schema_command '{}' for {}?",
+            voyager_ogm::config::redact_command(cmd),
+            root.display()
+        ),
+        None => format!(
+            "Allow committed password_env ({}) for {}?",
+            resolved.committed_password_env.join(", "),
+            root.display()
+        ),
+    };
+    if !out
+        .confirm(&prompt)
+        .map_err(|failure| failure.with_default_command("trust"))?
+    {
+        out.cancelled();
+        return Ok(());
     }
 
     let store_path = trust_project_with_bindings(

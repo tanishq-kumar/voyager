@@ -3,7 +3,9 @@
 //! The CLI compiles and validates Query Spec v1 JSON documents with the Rust
 //! consumer in [`voyager_ogm::spec`], diagnoses database connections through
 //! [`voyager_drivers`], and prints a live database schema with
-//! [`voyager_drivers::introspect`]. It does not parse query text and does not
+//! [`voyager_drivers::introspect`]. `compile`, `validate` and `fmt` consume Query
+//! Spec JSON; `exec`, `explain` and `shell` run raw query text (and `exec` and
+//! `explain` also accept a Query Spec or compiled JSON). The CLI does not
 //! reimplement the spec consumer.
 
 use std::collections::HashMap;
@@ -104,6 +106,27 @@ enum CompletionShell {
     Zsh,
     Fish,
     Powershell,
+}
+
+/// AST optimizer level accepted by `compile --optimization-level`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum OptimizationLevelArg {
+    /// No optimization passes
+    None,
+    /// Predicate pushdown and boolean simplification (default)
+    Standard,
+    /// Standard passes plus dead-variable pruning
+    Aggressive,
+}
+
+impl OptimizationLevelArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Standard => "standard",
+            Self::Aggressive => "aggressive",
+        }
+    }
 }
 
 impl CompletionShell {
@@ -284,17 +307,17 @@ enum Commands {
         #[arg(long)]
         graph_name: Option<String>,
 
-        /// Run the AST optimiser before emission (default: enabled at `standard`)
-        #[arg(long, overrides_with = "no_optimize")]
+        /// Run the AST optimiser at `standard`, overriding `[defaults] optimization_level`
+        #[arg(long, conflicts_with_all = ["no_optimize", "optimization_level"])]
         optimize: bool,
 
-        /// Disable AST optimisation before emission (equivalent to `--optimization-level none`)
-        #[arg(long, overrides_with = "optimize")]
+        /// Disable AST optimisation (equivalent to `--optimization-level none`)
+        #[arg(long, conflicts_with_all = ["optimize", "optimization_level"])]
         no_optimize: bool,
 
         /// Optimiser level: none, standard or aggressive
-        #[arg(long, value_name = "LEVEL")]
-        optimization_level: Option<String>,
+        #[arg(long, value_name = "LEVEL", value_enum, conflicts_with_all = ["optimize", "no_optimize"])]
+        optimization_level: Option<OptimizationLevelArg>,
     },
 
     /// Validate a Query Spec v1 document without compiling output
@@ -363,13 +386,23 @@ enum Commands {
         long_about = "Manage versioned schema migrations and report live schema drift\n\n\
                       `status`, `plan`, `apply`, `downgrade`, `lint` and `validate` accept \
                       `--migrations-dir` (visible alias `--dir`); `drift`, `unlock` and \
-                      `progress clear` use the configured `[migrations] directory`.",
+                      `progress clear` use the configured `[migrations] directory`.\n\n\
+                      `downgrade`, `unlock --force` and `progress clear` ask for confirmation \
+                      before changing the database. `--yes` answers that prompt; without it a \
+                      non-interactive run fails with `NON_INTERACTIVE_PROMPT`.",
         after_help = EXIT_HELP
     )]
     Migrate(migrate::MigrateArgs),
 
     /// Initialize a starter voyager.toml (or [tool.voyager] in pyproject.toml)
-    #[command(after_help = EXIT_HELP)]
+    #[command(
+        long_about = "Initialize a starter voyager.toml (or [tool.voyager] in pyproject.toml)\n\n\
+                      The project name defaults to the target directory's name (`--dir .` uses \
+                      the current directory). `--dialect` accepts the same dialect names as \
+                      `compile`. `--force` overwrites an existing configuration without asking; \
+                      `--yes` answers the overwrite prompt yes instead.",
+        after_help = EXIT_HELP
+    )]
     Init(config_cmd::InitArgs),
 
     /// Inspect resolved project configuration with secrets redacted
@@ -377,7 +410,14 @@ enum Commands {
     Config(config_cmd::ConfigArgs),
 
     /// Manage trust for `[project] schema_command` and committed `password_env` variables
-    #[command(after_help = EXIT_HELP)]
+    #[command(
+        long_about = "Manage trust for `[project] schema_command` and committed `password_env` variables\n\n\
+                      Granting trust records the command and its in-project inputs in the user \
+                      trust store. It asks for confirmation; `--yes` answers that prompt, and a \
+                      non-interactive run without it fails with `NON_INTERACTIVE_PROMPT`. \
+                      `--list` and `--revoke` never prompt.",
+        after_help = EXIT_HELP
+    )]
     Trust(config_cmd::TrustArgs),
 }
 
@@ -786,7 +826,15 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
                 } else {
                     None
                 },
-                optimization_level,
+                // `--optimize` is an explicit `standard`, so it wins over a configured
+                // `optimization_level`, and `--no-optimize` is an explicit `none`.
+                optimization_level: if optimize {
+                    Some("standard".to_string())
+                } else if no_optimize {
+                    Some("none".to_string())
+                } else {
+                    optimization_level.map(|level| level.as_str().to_string())
+                },
                 env_file,
             },
             out,
@@ -1363,12 +1411,10 @@ fn run_fmt(
     Ok(())
 }
 
-/// Writes `bytes` to a sibling temporary file and renames it over the resolved target,
+/// Writes `bytes` through the shared atomic writer (sibling temporary file, fsync and rename),
 /// resolving symlinks and preserving the original file's permissions.
 fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    let mut writer = output::open_atomic_file(path)?;
-    writer.write_all(bytes)?;
-    writer.commit()
+    voyager_ogm::config::write_file_atomic(path, bytes, None)
 }
 
 async fn run_doctor(
@@ -2173,6 +2219,38 @@ mod tests {
     #[test]
     fn every_subcommand_documents_exit_codes() {
         assert_subcommands_document_exit_codes(&Cli::command(), "voyager");
+    }
+
+    fn assert_help_renders(command: &mut clap::Command, path: &str) {
+        let help = command.render_long_help().to_string();
+        assert!(!help.trim().is_empty(), "{path} --help rendered nothing");
+        for removed in [
+            "minimal",
+            "voyager-app",
+            "--output-format",
+            "--pretty",
+            "--no-color",
+        ] {
+            assert!(
+                !help.contains(removed),
+                "{path} --help still mentions removed item '{removed}'"
+            );
+        }
+        let names: Vec<String> = command
+            .get_subcommands()
+            .map(|subcommand| subcommand.get_name().to_string())
+            .collect();
+        for name in names {
+            let subcommand = command
+                .find_subcommand_mut(&name)
+                .expect("subcommand present");
+            assert_help_renders(subcommand, &format!("{path} {name}"));
+        }
+    }
+
+    #[test]
+    fn every_subcommand_help_renders_without_removed_flags() {
+        assert_help_renders(&mut Cli::command(), "voyager");
     }
 
     #[test]

@@ -43,6 +43,7 @@ ERROR_CODES: frozenset[str] = frozenset(
         "ARROW_ERROR",
         "TRANSACTION_ERROR",
         "SCHEMA_ERROR",
+        "AMBIGUOUS_MODEL",
         "IO_ERROR",
         "INVALID_PATH",
         "INTERNAL_ERROR",

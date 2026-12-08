@@ -270,7 +270,7 @@ fn test_bulk_compilation_with_age_graph() {
 
     let props = ["name", "age"];
     let c = compile_bulk_create_with_graph(
-        "User",
+        &["User"],
         &props,
         "batch",
         "row",

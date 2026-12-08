@@ -13,8 +13,8 @@ use serde_json::{Map, Value};
 use crate::ast::LiteralValue;
 use crate::error::{Error, Result};
 use crate::schema::{
-    FieldDescriptor, FieldType, IndexType, NodeSchema, RelationshipDeclaration, RelationshipSchema,
-    SchemaRegistry,
+    FieldDescriptor, FieldType, IndexType, ModelBinding, NodeSchema, RelationshipDeclaration,
+    RelationshipSchema, SchemaRegistry, deduplicate_labels, resolve_model_signature,
 };
 
 /// The major Schema Spec version produced and accepted by this crate.
@@ -465,6 +465,30 @@ impl SchemaDocument {
         }
     }
 
+    /// Resolves a loaded label set to the node entry with the largest matching required signature.
+    ///
+    /// Every declared label on an entry must be present in `labels`; matching is exact
+    /// and case-sensitive. Entries with no labels are not candidates, and document
+    /// order never breaks a tie. The returned binding carries the entry's model identity
+    /// when it declares one, otherwise its name.
+    ///
+    /// # Errors
+    /// Returns [`Error::AmbiguousModel`] when two or more entries tie on signature size,
+    /// naming every sorted candidate identity. Returns `Ok(None)` for an unmapped label set.
+    pub fn resolve_signature(&self, labels: &[&str]) -> Result<Option<ModelBinding>> {
+        resolve_model_signature(
+            labels,
+            self.nodes.iter().map(|entry| {
+                (
+                    entry.model.as_deref(),
+                    entry.name.as_str(),
+                    entry.labels.as_slice(),
+                    entry.primary_key.as_deref(),
+                )
+            }),
+        )
+    }
+
     /// Validates structural invariants of this document (version, non-empty names,
     /// and valid constraint/index references).
     pub fn validate(&self) -> Result<()> {
@@ -581,7 +605,7 @@ impl SchemaDocument {
                 model: model_extras
                     .and_then(|m| m.model.clone())
                     .or_else(|| model_id.map(str::to_string)),
-                labels: node.labels.clone(),
+                labels: deduplicate_labels(&node.labels),
                 description: node.description.clone(),
                 primary_key: node.primary_key.clone(),
                 properties,

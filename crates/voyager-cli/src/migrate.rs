@@ -193,7 +193,14 @@ pub(crate) enum MigrateCommands {
     },
 
     /// Roll back applied migrations to a target revision (or 1 step / `base`)
-    #[command(after_help = crate::EXIT_HELP)]
+    #[command(
+        long_about = "Roll back applied migrations to a target revision (or 1 step / `base`)\n\n\
+                      Asks for confirmation before changing the database. `--yes` answers \
+                      that prompt, and a non-interactive run without it fails with \
+                      `NON_INTERACTIVE_PROMPT`. `--dry-run` prints the compiled plan \
+                      without asking, acquiring locks or executing DDL.",
+        after_help = crate::EXIT_HELP
+    )]
     Downgrade {
         #[command(flatten)]
         connection: ConnectionArgs,
@@ -341,7 +348,14 @@ pub(crate) enum MigrateCommands {
     },
 
     /// Release a stuck migration lease lock
-    #[command(after_help = crate::EXIT_HELP)]
+    #[command(
+        long_about = "Release a stuck migration lease lock\n\n\
+                      `--force` asks for confirmation before releasing any active lock. \
+                      `--yes` answers that prompt, and a non-interactive run without it \
+                      fails with `NON_INTERACTIVE_PROMPT`. Unlocking a lock held by \
+                      `--owner` does not prompt.",
+        after_help = crate::EXIT_HELP
+    )]
     Unlock {
         #[command(flatten)]
         connection: ConnectionArgs,
@@ -378,7 +392,13 @@ pub(crate) enum MigrateCommands {
 #[derive(Subcommand, Debug)]
 pub(crate) enum ProgressCommands {
     /// Clear recorded migration progress checkpoint(s)
-    #[command(after_help = crate::EXIT_HELP)]
+    #[command(
+        long_about = "Clear recorded migration progress checkpoint(s)\n\n\
+                      Asks for confirmation before changing the database. `--yes` answers \
+                      that prompt, and a non-interactive run without it fails with \
+                      `NON_INTERACTIVE_PROMPT`.",
+        after_help = crate::EXIT_HELP
+    )]
     Clear {
         #[command(flatten)]
         connection: ConnectionArgs,
@@ -638,19 +658,22 @@ fn emit_step_warnings_stderr(res: &MigrationApplyResult, out: &OutputWriter) {
 }
 
 /// Confirms an explicit `--no-read-only` / `--no-protected` override when the active
-/// profile set that guardrail. Returns `Ok(())` without prompting when nothing is loosened.
+/// profile set that guardrail.
+///
+/// Returns `Ok(true)` without prompting when nothing is loosened, and `Ok(false)` after
+/// reporting a clean cancellation when the user declines.
 fn confirm_guardrail_loosening(
     command: &str,
     cfg: &ResolvedVoyagerConfig,
     no_read_only: bool,
     no_protected: bool,
     out: &OutputWriter,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     let Some(profile_name) = cfg.active_profile.as_deref() else {
-        return Ok(());
+        return Ok(true);
     };
     let Some(profile) = cfg.profiles.get(profile_name) else {
-        return Ok(());
+        return Ok(true);
     };
     for (flag, guardrail, enabled) in [
         (
@@ -671,21 +694,33 @@ fn confirm_guardrail_loosening(
             "migrate {command}: {flag} loosens profile '{profile_name}' guardrail {guardrail} = true"
         );
         out.warn_coded("PROFILE_GUARDRAIL_OVERRIDDEN", &message);
-        if out
+        if !out
             .confirm(&format!(
                 "Loosen the {guardrail} guardrail from profile '{profile_name}'?"
             ))
             .map_err(|f| f.with_default_command(format!("migrate {command}")))?
         {
-            continue;
+            out.cancelled();
+            return Ok(false);
         }
-        return Err(Failure::new(
-            voyager_ogm::ErrorCode::InvalidInput,
-            format!("{guardrail} guardrail from profile '{profile_name}' was kept"),
-        )
-        .with_command(format!("migrate {command}")));
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Confirms a destructive migration action, reporting a declined prompt as a clean cancel.
+fn confirm_migration_action(
+    command: &str,
+    prompt: &str,
+    out: &OutputWriter,
+) -> Result<bool, Failure> {
+    if out
+        .confirm(prompt)
+        .map_err(|failure| failure.with_default_command(command))?
+    {
+        return Ok(true);
+    }
+    out.cancelled();
+    Ok(false)
 }
 
 fn emit_guardrail_override_warnings(cfg: &ResolvedVoyagerConfig, out: &OutputWriter) {
@@ -852,7 +887,9 @@ pub(crate) async fn run_migrate(
                 },
                 out,
             )?;
-            confirm_guardrail_loosening("plan", &cfg, false, no_protected, out)?;
+            if !confirm_guardrail_loosening("plan", &cfg, false, no_protected, out)? {
+                return Ok(());
+            }
             let migrations_dir = migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone());
             let effective_to = if dir_kind == MigrationDirection::Upgrade {
                 normalize_upgrade_target(to.or_else(|| cfg.migrations.default_target.clone()))
@@ -990,7 +1027,9 @@ pub(crate) async fn run_migrate(
                 },
                 out,
             )?;
-            confirm_guardrail_loosening("apply", &cfg, no_read_only, no_protected, out)?;
+            if !confirm_guardrail_loosening("apply", &cfg, no_read_only, no_protected, out)? {
+                return Ok(());
+            }
             let parsed = resolve_cfg_uri("apply", &cfg)?;
             emit_guardrail_override_warnings(&cfg, out);
             let migrations_dir = migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone());
@@ -1063,7 +1102,9 @@ pub(crate) async fn run_migrate(
                 },
                 out,
             )?;
-            confirm_guardrail_loosening("downgrade", &cfg, no_read_only, no_protected, out)?;
+            if !confirm_guardrail_loosening("downgrade", &cfg, no_read_only, no_protected, out)? {
+                return Ok(());
+            }
             let parsed = resolve_cfg_uri("downgrade", &cfg)?;
             emit_guardrail_override_warnings(&cfg, out);
             let migrations_dir = migrations_dir.unwrap_or_else(|| cfg.migrations.directory.clone());
@@ -1085,6 +1126,20 @@ pub(crate) async fn run_migrate(
                 lock_ttl_seconds: lock_ttl.unwrap_or(cfg.migrations.lock_ttl_seconds),
                 owner_id: None,
             };
+            // A dry run takes no lock and executes no DDL, so it never asks for confirmation
+            // (matching `migrate apply --dry-run`).
+            if !dry_run
+                && !confirm_migration_action(
+                    "downgrade",
+                    &format!(
+                        "Roll back migrations in '{}'?",
+                        opts.migrations_dir.display()
+                    ),
+                    out,
+                )?
+            {
+                return Ok(());
+            }
             let result = {
                 let _spin = out.spinner("Rolling back migrations...");
                 crate::exec_cmd::run_with_cancel("migrate downgrade", async {
@@ -1353,7 +1408,9 @@ pub(crate) async fn run_migrate(
                 },
                 out,
             )?;
-            confirm_guardrail_loosening("unlock", &cfg, no_read_only, false, out)?;
+            if !confirm_guardrail_loosening("unlock", &cfg, no_read_only, false, out)? {
+                return Ok(());
+            }
             if cfg.effective.read_only {
                 return Err(map_core_err(
                     "unlock",
@@ -1365,6 +1422,21 @@ pub(crate) async fn run_migrate(
             }
             let parsed = resolve_cfg_uri("unlock", &cfg)?;
             let owner_filter = if force { None } else { owner.as_deref() };
+            if force
+                && !confirm_migration_action(
+                    "unlock",
+                    &format!(
+                        "Force-release the migration lock for '{}'?",
+                        cfg.effective
+                            .graph_name
+                            .as_deref()
+                            .unwrap_or("the default graph")
+                    ),
+                    out,
+                )?
+            {
+                return Ok(());
+            }
             let released = {
                 let _spin = out.spinner("Releasing migration lock...");
                 crate::exec_cmd::run_with_cancel("migrate unlock", async {
@@ -1419,7 +1491,9 @@ pub(crate) async fn run_migrate(
                 },
                 out,
             )?;
-            confirm_guardrail_loosening("progress clear", &cfg, no_read_only, false, out)?;
+            if !confirm_guardrail_loosening("progress clear", &cfg, no_read_only, false, out)? {
+                return Ok(());
+            }
             if cfg.effective.read_only {
                 return Err(map_core_err(
                     "progress clear",
@@ -1430,6 +1504,13 @@ pub(crate) async fn run_migrate(
                 ));
             }
             let parsed = resolve_cfg_uri("progress clear", &cfg)?;
+            let prompt = revision.as_deref().map_or_else(
+                || "Clear all recorded migration progress?".to_string(),
+                |revision| format!("Clear recorded migration progress for '{revision}'?"),
+            );
+            if !confirm_migration_action("progress clear", &prompt, out)? {
+                return Ok(());
+            }
             let cleared = {
                 let _spin = out.spinner("Clearing migration progress...");
                 crate::exec_cmd::run_with_cancel("migrate progress clear", async {

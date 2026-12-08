@@ -2,9 +2,8 @@
 
 use std::env;
 use std::fmt::Write as _;
-use std::fs;
 use std::io::{self, BufRead, IsTerminal as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -443,6 +442,9 @@ impl OutputWriter {
 
     /// Prompts for confirmation on an interactive terminal, honors `--yes`, or fails fast
     /// with `NON_INTERACTIVE_PROMPT` when running non-interactively.
+    ///
+    /// A declined prompt is not an error: callers report it with [`Self::cancelled`] and return
+    /// success.
     pub(crate) fn confirm(&self, prompt: &str) -> Result<bool, Failure> {
         if self.settings.yes {
             return Ok(true);
@@ -473,6 +475,16 @@ impl OutputWriter {
         })?;
         let trimmed = line.trim();
         Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
+    }
+
+    /// Reports a declined confirmation as a clean cancellation (exit `0`, no changes made).
+    ///
+    /// JSON mode is never interactive, so this is only reached in text mode.
+    pub(crate) fn cancelled(&self) {
+        write_stderr_line(
+            self.settings.stderr_color,
+            "Cancelled; no changes were made.",
+        );
     }
 }
 
@@ -621,162 +633,18 @@ fn render_unicode_table(headers: &[&str], rows: &[Vec<String>], color: bool) -> 
     out
 }
 
-/// Streaming atomic file writer shared by `fmt` and `exec --output`.
+/// Streaming atomic file writer shared by `fmt`, `exec --output`, and shell exports.
 ///
-/// Writes to a sibling temporary file and renames it over the resolved target on
-/// commit. Symlinks are followed so the link survives, an existing target's
-/// permissions are preserved, and a read-only target is refused.
-pub(crate) struct AtomicFileWriter {
-    writer: io::BufWriter<fs::File>,
-    temp: PathBuf,
-    target: PathBuf,
-    permissions: Option<fs::Permissions>,
-    committed: bool,
-}
+/// This is the same [`voyager_ogm::config::AtomicFile`] implementation used by `init`,
+/// `trust`, and migration checksum writes. Writes go to a sibling temporary file and
+/// are renamed over the resolved target on commit; symlinks are followed so the link
+/// survives, an existing target's permissions are preserved, and a read-only target
+/// is refused.
+pub(crate) use voyager_ogm::config::AtomicFile as AtomicFileWriter;
 
 /// Opens a streaming atomic writer for `path`.
 pub(crate) fn open_atomic_file(path: &Path) -> io::Result<AtomicFileWriter> {
-    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-    let raw_str = path.to_string_lossy();
-    if path.as_os_str().is_empty() || raw_str.ends_with(['/', '\\']) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
-
-    let symlink_meta = match fs::symlink_metadata(path) {
-        Ok(meta) => Some(meta),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    if let Some(meta) = &symlink_meta
-        && meta.file_type().is_symlink()
-        && let Err(error) = fs::metadata(path)
-    {
-        if error.kind() == io::ErrorKind::NotFound {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} is a dangling symlink", path.display()),
-            ));
-        }
-        return Err(error);
-    }
-
-    // Write through existing symlinks so the link itself survives and the target is updated.
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let permissions = match fs::metadata(&target) {
-        Ok(metadata) => {
-            if !metadata.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{} is not a regular file", target.display()),
-                ));
-            }
-            if metadata.permissions().readonly() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("{} is read-only", target.display()),
-                ));
-            }
-            Some(metadata.permissions())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let parent_metadata = fs::metadata(parent).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "{} is not a usable output directory: {error}",
-                parent.display()
-            ),
-        )
-    })?;
-    if !parent_metadata.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a directory", parent.display()),
-        ));
-    }
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "voyager-output".to_string());
-    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = parent.join(format!(
-        ".{name}.voyager-tmp-{}-{sequence}",
-        std::process::id()
-    ));
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    if let Some(permissions) = permissions.clone() {
-        fs::set_permissions(&temp, permissions)?;
-    }
-    Ok(AtomicFileWriter {
-        writer: io::BufWriter::new(file),
-        temp,
-        target,
-        permissions,
-        committed: false,
-    })
-}
-
-impl AtomicFileWriter {
-    /// Writes bytes to the temporary file.
-    pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.writer.write_all(bytes)
-    }
-
-    /// Flushes buffered bytes to the temporary file.
-    pub(crate) fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
-
-    /// Flushes, syncs and renames the temporary file over the target.
-    pub(crate) fn commit(&mut self) -> io::Result<()> {
-        self.writer.flush()?;
-        self.writer.get_ref().sync_all()?;
-        if let Some(permissions) = self.permissions.clone() {
-            fs::set_permissions(&self.temp, permissions)?;
-        }
-        match fs::symlink_metadata(&self.target) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("{} is a symlink", self.target.display()),
-                    ));
-                }
-                if !meta.file_type().is_file() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("{} is not a regular file", self.target.display()),
-                    ));
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        fs::rename(&self.temp, &self.target)?;
-        self.committed = true;
-        Ok(())
-    }
-}
-
-impl Drop for AtomicFileWriter {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.temp);
-        }
-    }
+    voyager_ogm::config::AtomicFile::create(path, None)
 }
 
 fn render_plain_table(headers: &[&str], rows: &[Vec<String>], color: bool) -> String {

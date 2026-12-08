@@ -1,20 +1,17 @@
-"""Tests for clear builder errors when clauses would be silently re-ordered across WITH."""
+"""Tests for multi-stage query pipelines that cross WITH boundaries."""
 
 from __future__ import annotations
-
-from collections.abc import Callable
-from typing import Any
 
 import pytest
 from voyager_ogm import (
     Field,
     Node,
-    Path,
     Query,
     Relationship,
     VoyagerError,
     col,
     compile_query_from_spec,
+    fn,
     lit,
     node,
     relationship,
@@ -38,92 +35,65 @@ class Knows(Relationship):
     since = Field()
 
 
-def _assert_reorder_error(error: VoyagerError, expected_prefix: str) -> None:
-    assert error.code == "INVALID_CLAUSE", str(error)
-    message = str(error)
-    assert expected_prefix in message, message
-    assert "fixed order" in message, message
-    assert "Multi-stage queries are not supported yet" in message, message
-    assert "run two separate queries" in message, message
-    assert "not in scope" not in message, message
-    assert "#" not in message, message
-
-
-def test_bh09_match_after_with_raises_immediately_on_builder_call() -> None:
-    """BH-09 repro raises immediately at .match(), never as a confusing scope error."""
+def test_match_with_match_keeps_pipeline_order() -> None:
     p1 = Person.alias("p1")
     p2 = Person.alias("p2")
     k = Knows.alias("k")
 
-    q = Query.match(p1).where(p1.name == "Alice").with_(p1)
+    q = (
+        Query.match(p1)
+        .where(p1.name == "Alice")
+        .with_(p1)
+        .match(p1)
+        .to(k)
+        .node(p2)
+        .return_(a=p1.name, b=p2.name)
+    )
+    statement = q.compile("cypher").statement
+    assert "WITH p1 MATCH (p1:Person)-[k:KNOWS]->(p2:Person)" in statement, statement
+    assert statement.index("WITH p1") < statement.index("MATCH (p1:Person)-[k:KNOWS]"), statement
+
+
+def test_clauses_after_with_are_accepted_and_stay_after_with() -> None:
+    p = Person.alias("p")
+    q = Person.alias("q")
+
+    unwind_query = Query.match(p).with_(p).unwind("$items", "item").return_(p.name, "item")
+    statement = unwind_query.compile("cypher").statement
+    assert "WITH p UNWIND $items AS item" in statement, statement
+
+    optional_query = (
+        Query.match(p).with_(p).optional_match(p).to(Knows, "k").node(q).return_(p.name, q.name)
+    )
+    statement = optional_query.compile("cypher").statement
+    assert "WITH p OPTIONAL MATCH (p:Person)-[k:KNOWS]->(q:Person)" in statement, statement
+
+    let_query = Query.match(p).with_(p).let_("x", lit(1)).return_(p.name, "x")
+    statement = let_query.compile("cypher").statement
+    assert "WITH p WITH *, $__v0 AS x" in statement, statement
+
+    csv_query = Query.load_csv("file:///people.csv").with_("row").match(p).return_(p.name, "row")
+    statement = csv_query.compile("cypher").statement
+    assert "LOAD CSV WITH HEADERS FROM" in statement and "WITH row MATCH (p:Person)" in statement, (
+        statement
+    )
+
+
+def test_with_can_follow_a_mutation() -> None:
+    p = Person.alias("p")
+    q = Query.match(p).set(p.name == "Bob").with_(p).return_(p.name)
+    statement = q.compile("cypher").statement
+    assert statement == "MATCH (p:Person) SET p.name = $__v0 WITH p RETURN p.name"
+
+
+def test_with_after_return_is_still_rejected() -> None:
+    p = Person.alias("p")
+    q = Query.match(p).return_(p.name)
     with pytest.raises(VoyagerError) as exc_info:
-        q.match(p1).to(k).node(p2).return_(a=p1.name, b=p2.name)
-
-    _assert_reorder_error(exc_info.value, "MATCH after WITH is not supported")
-    assert "before .with_()" in str(exc_info.value)
-
-    # Original builder remains valid and compilable when the error is caught.
-    compiled = q.return_(a=p1.name).compile("cypher")
-    assert compiled.statement == "MATCH (p1:Person {name: $__v0}) WITH p1 RETURN p1.name AS a"
-
-
-def test_clauses_before_with_cannot_be_added_after_with() -> None:
-    """Every pre-WITH clause raises immediately when chained after .with_()."""
-    p1 = Person.alias("p1")
-    p2 = Person.alias("p2")
-    k = Knows.alias("k")
-
-    cases: list[tuple[str, Callable[[Query], Any]]] = [
-        ("MATCH after WITH is not supported", lambda q: q.match(p2)),
-        ("MATCH after WITH is not supported", lambda q: q.match_node("p2", ["Person"])),
-        (
-            "MATCH after WITH is not supported",
-            lambda q: q.match_patterns(Path.match(p2)),
-        ),
-        (
-            "OPTIONAL MATCH after WITH is not supported",
-            lambda q: q.optional_match(p1).to(k).node(p2),
-        ),
-        ("UNWIND after WITH is not supported", lambda q: q.unwind("$items", "item")),
-        ("LOAD CSV after WITH is not supported", lambda q: q.load_csv("file:///a.csv")),
-        ("LET after WITH is not supported", lambda q: q.let_("x", lit(1))),
-        ("FILTER after WITH is not supported", lambda q: q.linear_filter(col("n") == "Alice")),
-        ("FILTER after WITH is not supported", lambda q: q.filter_(col("n") == "Alice")),
-    ]
-
-    for expected_prefix, action in cases:
-        q = Query.match(p1).with_(n=p1.name)
-        with pytest.raises(VoyagerError) as exc_info:
-            action(q)
-        _assert_reorder_error(exc_info.value, expected_prefix)
-
-
-def test_with_cannot_follow_mutations_or_return() -> None:
-    """Calling .with_() after a mutation or .return_() raises immediately."""
-    p1 = Person.alias("p1")
-    p2 = Person.alias("p2")
-
-    mutation_cases: list[Callable[[], Any]] = [
-        lambda: Query.create(p1).with_(p1),
-        lambda: Query.merge(p1).with_(p1),
-        lambda: Query.match(p1).set(p1.name == "Bob").with_(p1),
-        lambda: Query.match(p1).set_merge(p1, {"name": "Bob"}).with_(p1),
-        lambda: Query.match(p1).delete(p1).with_(p1),
-        lambda: Query.match(p1).detach_delete(p1).with_(p1),
-        lambda: Query.match(p1).remove(p1.age).with_(p1),
-        lambda: Query.match(p1).with_(p1).set(p1.name == "Bob").with_(p1),
-        lambda: Query.match(p1).match(p2).create_relationship(p1, Knows, p2).with_(p1),
-        lambda: Query.match(p1).match(p2).merge_relationship(p1, Knows, p2).with_(p1),
-    ]
-
-    for factory in mutation_cases:
-        with pytest.raises(VoyagerError) as exc_info:
-            factory()
-        _assert_reorder_error(exc_info.value, "WITH after a mutation is not supported")
-
-    with pytest.raises(VoyagerError) as ret_exc:
-        Query.match(p1).return_(p1.name).with_(p1)
-    _assert_reorder_error(ret_exc.value, "WITH after RETURN is not supported")
+        q.with_(p)
+    message = str(exc_info.value)
+    assert exc_info.value.code == "INVALID_CLAUSE", message
+    assert "WITH after RETURN is not supported" in message, message
 
 
 def test_valid_with_pipelines_and_spec_roundtrip_unchanged() -> None:
@@ -144,3 +114,234 @@ def test_valid_with_pipelines_and_spec_roundtrip_unchanged() -> None:
     assert (
         q_chain.compile("cypher").statement == "MATCH (p:Person) WITH p.name AS n WITH n RETURN n"
     )
+
+
+def test_with_where_and_order_limit_compiles_to_split_clauses() -> None:
+    p = Person.alias("p")
+    q = Query.match(p).with_(p).where(p.age > 5).order_by(p.age).limit(2).return_(p.name)
+    assert q.compile("cypher").statement == (
+        "MATCH (p:Person) WITH p WHERE p.age > $__v0 WITH p ORDER BY p.age ASC LIMIT 2 RETURN p.name"
+    )
+    assert q.compile("falkordb").statement == (
+        "MATCH (p:Person) WITH p WHERE p.age > $__v0 WITH p ORDER BY p.age ASC LIMIT 2 RETURN p.name"
+    )
+
+
+@pytest.mark.parametrize("dialect", ["cypher", "cypher_25", "falkordb", "age", "iso_gql"])
+def test_with_where_on_a_dropped_variable_filters_first(dialect: str) -> None:
+    """A WITH whose WHERE reads a pre-WITH name filters before it projects."""
+    p = Person.alias("p")
+    q = Query.match(p).with_(n=p.name).where(p.age > 20).return_(col("n"))
+    statement = q.compile(dialect, graph_name="graph").statement
+    assert "WITH p WHERE p.age > $__v0 WITH p.name AS n" in statement, statement
+
+
+@pytest.mark.parametrize("dialect", ["cypher", "cypher_25", "falkordb", "age", "iso_gql"])
+def test_with_where_order_limit_on_a_dropped_variable_carries_and_drops_it(dialect: str) -> None:
+    """ORDER BY can read a carried pre-WITH name, then a third WITH drops it."""
+    p = Person.alias("p")
+    q = Query.match(p).with_(n=p.name).where(p.age > 5).order_by(p.age).limit(2).return_(col("n"))
+    statement = q.compile(dialect, graph_name="graph").statement
+    assert (
+        "WITH p WHERE p.age > $__v0 WITH p.name AS n, p ORDER BY p.age ASC LIMIT 2" in statement
+    ), statement
+    assert "WITH n RETURN n" in statement, statement
+
+
+def test_distinct_with_where_and_order_by_a_dropped_name_is_invalid() -> None:
+    p = Person.alias("p")
+    q = (
+        Query.match(p)
+        .with_(n=p.name)
+        .distinct()
+        .where(col("n") != "x")
+        .order_by(p.name)
+        .limit(1)
+        .return_(col("n"))
+    )
+    with pytest.raises(VoyagerError) as exc_info:
+        q.compile("cypher")
+    assert exc_info.value.code == "INVALID_CLAUSE", str(exc_info.value)
+    assert "only exposes the projected names" in str(exc_info.value), str(exc_info.value)
+
+
+AGGREGATE_METHODS = ["count", "sum", "avg", "min", "max", "collect"]
+AGGREGATE_FUNCTIONS = [
+    *AGGREGATE_METHODS,
+    "count_distinct",
+    "collect_list",
+    "stdev_samp",
+    "percentile_disc",
+]
+
+
+@pytest.mark.parametrize("name", AGGREGATE_METHODS)
+def test_typed_aggregate_is_rejected_for_a_non_projected_with_order_by(name: str) -> None:
+    a = Person.alias("a")
+    q = (
+        Query.match(a)
+        .with_(c=getattr(a.age, name)())
+        .where(col("c") > 0)
+        .order_by(a.age)
+        .limit(1)
+        .return_(c=col("c"))
+    )
+    with pytest.raises(VoyagerError) as exc_info:
+        q.compile("cypher")
+    assert exc_info.value.code == "INVALID_CLAUSE", str(exc_info.value)
+    assert "WITH clause 1 ORDER BY" in str(exc_info.value), str(exc_info.value)
+
+
+@pytest.mark.parametrize("name", AGGREGATE_FUNCTIONS)
+def test_function_aggregate_is_rejected_for_a_non_projected_with_order_by(name: str) -> None:
+    a = Person.alias("a")
+    q = (
+        Query.match(a)
+        .with_(c=getattr(fn, name)(a))
+        .where(col("c") > 0)
+        .order_by(a.age)
+        .limit(1)
+        .return_(c=col("c"))
+    )
+    with pytest.raises(VoyagerError) as exc_info:
+        q.compile("cypher")
+    assert exc_info.value.code == "INVALID_CLAUSE", str(exc_info.value)
+    assert "WITH clause 1 ORDER BY" in str(exc_info.value), str(exc_info.value)
+
+
+@pytest.mark.parametrize("name", AGGREGATE_METHODS)
+def test_typed_aggregate_is_rejected_for_a_non_projected_root_order_by(name: str) -> None:
+    a = Person.alias("a")
+    q = Query.match(a).return_(c=getattr(a.age, name)()).order_by(a.age)
+    with pytest.raises(VoyagerError) as exc_info:
+        q.compile("cypher")
+    assert exc_info.value.code == "INVALID_CLAUSE", str(exc_info.value)
+    assert "root ORDER BY" in str(exc_info.value), str(exc_info.value)
+
+
+@pytest.mark.parametrize("name", AGGREGATE_FUNCTIONS)
+def test_function_aggregate_is_rejected_for_a_non_projected_root_order_by(name: str) -> None:
+    a = Person.alias("a")
+    q = Query.match(a).return_(c=getattr(fn, name)(a)).order_by(a.age)
+    with pytest.raises(VoyagerError) as exc_info:
+        q.compile("cypher")
+    assert exc_info.value.code == "INVALID_CLAUSE", str(exc_info.value)
+    assert "root ORDER BY" in str(exc_info.value), str(exc_info.value)
+
+
+@pytest.mark.parametrize("dialect", ["cypher", "cypher_25", "falkordb", "age", "iso_gql"])
+def test_dotted_identifier_order_by_after_a_projected_alias_where(dialect: str) -> None:
+    """`col("a.age")` resolves to its root, so the split carries and drops `a`."""
+    a = Person.alias("a")
+    q = (
+        Query.match(a)
+        .with_(n=a.name, age=a.age)
+        .where(col("age") > 20)
+        .order_by(col("a.age"))
+        .limit(2)
+        .return_(n=col("n"))
+    )
+    statement = q.compile(dialect, graph_name="graph").statement
+    assert "a.age AS age" in statement, statement
+    assert "ORDER BY a.age ASC LIMIT 2" in statement, statement
+    assert ", a" in statement, statement
+
+
+@pytest.mark.parametrize("dialect", ["cypher", "cypher_25", "falkordb", "age", "iso_gql"])
+def test_dotted_identifier_where_on_a_dropped_name_filters_first(dialect: str) -> None:
+    """`col("a.age")` in WHERE sees `a` before the projection drops it."""
+    a = Person.alias("a")
+    q = Query.match(a).with_(n=a.name).where(col("a.age") > 20).return_(n=col("n"))
+    statement = q.compile(dialect, graph_name="graph").statement
+    assert "WHERE a.age > $__v0 WITH a.name AS n" in statement, statement
+
+
+def test_second_load_csv_is_an_invalid_clause() -> None:
+    q = Query.load_csv("file:///one.csv").load_csv("file:///two.csv").return_(row=col("row"))
+    with pytest.raises(VoyagerError) as exc_info:
+        q.compile("cypher")
+    assert exc_info.value.code == "INVALID_CLAUSE", str(exc_info.value)
+    assert "only one LOAD CSV" in str(exc_info.value), str(exc_info.value)
+
+
+def test_path_helpers_after_return_are_rejected() -> None:
+    p = Person.alias("p")
+    q = Person.alias("q")
+
+    with pytest.raises(VoyagerError) as exc_info:
+        Query.match(p).return_(x=p.name).node(q).compile("cypher")
+    assert exc_info.value.code == "INVALID_CLAUSE", str(exc_info.value)
+    assert "MATCH after RETURN is not supported" in str(exc_info.value), str(exc_info.value)
+
+    with pytest.raises(VoyagerError) as exc_info:
+        Query.match(p).return_(x=p.name).to(Knows, "k").compile("cypher")
+    assert exc_info.value.code == "INVALID_CLAUSE", str(exc_info.value)
+    assert "relationship traversal after RETURN" in str(exc_info.value), str(exc_info.value)
+
+    with pytest.raises(VoyagerError) as exc_info:
+        Query.match(p).return_(x=p.name).where(p.age > 20).compile("cypher")
+    assert exc_info.value.code == "INVALID_CLAUSE", str(exc_info.value)
+    assert "WHERE after RETURN is not supported" in str(exc_info.value), str(exc_info.value)
+
+
+@pytest.mark.parametrize("dialect", ["cypher", "cypher_25", "falkordb", "age", "iso_gql"])
+def test_read_after_write_gets_an_explicit_with(dialect: str) -> None:
+    p = Person.alias("p")
+    q = Person.alias("q")
+
+    set_then_match = Query.match(p).set(p.age == 1).match(q).return_(q.name)
+    statement = set_then_match.compile(dialect, graph_name="graph").statement
+    assert "SET p.age = $__v0 WITH p MATCH (q:Person)" in statement, statement
+
+    create_then_unwind = (
+        Query.match(p).create().node(q).unwind("$items", "item").return_(q.name, "item")
+    )
+    statement = create_then_unwind.compile(dialect, graph_name="graph").statement
+    create_clause = "INSERT (q:Person)" if dialect == "iso_gql" else "CREATE (q:Person)"
+    assert f"{create_clause} WITH p, q UNWIND $items AS item" in statement, statement
+
+
+def test_filter_after_with_where_combines_and_after_mutation_gets_a_with() -> None:
+    p = Person.alias("p")
+    with_filter = Query.match(p).with_(p).where(p.age > 1).filter_(p.age < 5).return_(p.name)
+    assert with_filter.compile("cypher").statement == (
+        "MATCH (p:Person) WITH p WHERE (p.age > $__v0) AND (p.age < $__v1) RETURN p.name"
+    )
+
+    after_set = Query.match(p).set(p.age == 1).filter_(p.age < 5).return_(p.name)
+    assert after_set.compile("cypher").statement == (
+        "MATCH (p:Person) SET p.age = $__v0 WITH p WHERE p.age < $__v1 RETURN p.name"
+    )
+
+
+def test_age_reserved_alias_stays_quoted_in_the_second_with() -> None:
+    p = Person.alias("p")
+    q = (
+        Query.match(p)
+        .with_(**{"match": p.name})
+        .where(col("match") != "x")
+        .order_by(col("match"))
+        .limit(1)
+        .return_(**{"match": col("match")})
+    )
+    statement = q.compile("age", graph_name="graph").statement
+    assert "AS `match` WHERE `match`" in statement, statement
+    assert "WITH `match` ORDER BY `match`" in statement, statement
+    assert "WITH match" not in statement, statement
+
+
+def test_spec_export_rejects_a_multi_stage_pipeline() -> None:
+    p = Person.alias("p")
+    q = Person.alias("q")
+    multi_stage = Query.match(p).with_(p).match(q).return_(q.name)
+    with pytest.raises(VoyagerError) as exc_info:
+        multi_stage.to_spec_dict()
+    assert exc_info.value.code == "UNSUPPORTED_FEATURE", str(exc_info.value)
+    assert "Query Spec v1 order" in str(exc_info.value), str(exc_info.value)
+
+
+def test_spec_export_round_trips_a_single_stage_query() -> None:
+    p = Person.alias("p")
+    single_stage = Query.match(p).with_(p).where(p.age > 1).return_(p.name)
+    direct = single_stage.compile("cypher").statement
+    assert compile_query_from_spec(single_stage.to_spec_dict(), "cypher")["statement"] == direct
