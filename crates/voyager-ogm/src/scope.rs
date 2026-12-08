@@ -3,7 +3,7 @@
 //! The Query Spec consumer validates variable scope against the document before
 //! it builds an AST (see `spec::import`). The fluent builder compiles an AST
 //! directly, so it needs the same rules applied to the finished statement. This
-//! module walks the AST in the fixed emission order the emitters use and
+//! module walks the AST in call order, the same order the emitters use, and
 //! rejects a variable reference that cannot resolve at that point with
 //! [`ErrorCode::InvalidClause`](crate::error::ErrorCode::InvalidClause).
 //!
@@ -13,10 +13,14 @@
 //! - a match path binds its node, edge and path variables; its `WHERE` sees
 //!   those plus everything bound before the match;
 //! - a linear `LET` binds its variable from that entry onward and `FILTER` sees
-//!   the entries before it;
+//!   the names bound before it;
 //! - a `WITH` keeps only the names it projects, but its own `WHERE`/`ORDER BY`
 //!   also see the scope before the `WITH` unless the clause is `DISTINCT` or
 //!   contains an aggregation;
+//! - a `WITH` with `DISTINCT` or an aggregation, a `WHERE`, and an
+//!   `ORDER BY`/`SKIP`/`LIMIT` is emitted as two `WITH` clauses because some
+//!   engines reject `WHERE` before ordering; its `ORDER BY` may then only read
+//!   names the clause projects;
 //! - mutations and `RETURN` see the scope after the last `WITH` (plus names the
 //!   earlier mutations created); root `ORDER BY` additionally sees the names
 //!   `RETURN` projects. A `WITH` or `RETURN` that is `DISTINCT` or aggregates
@@ -114,6 +118,56 @@ fn aggregation_name(function: AggregationFunc) -> &'static str {
     }
 }
 
+/// True when `name` spells an aggregation function the emitters recognise.
+///
+/// The fluent `fn.<name>(...)` spelling reaches the AST as a plain function
+/// call, so the split and the scope checker have to recognise the aggregation
+/// by name. The list covers the typed [`AggregationFunc`] names plus the
+/// aggregate functions the Cypher-family emitters pass through (`collect_list`
+/// and the statistical/percentile functions).
+pub(crate) fn is_aggregate_function_name(name: &str) -> bool {
+    [
+        "count",
+        "count_distinct",
+        "countdistinct",
+        "sum",
+        "avg",
+        "min",
+        "max",
+        "collect",
+        "collect_list",
+        "stdev",
+        "stdev_samp",
+        "stdev_pop",
+        "stdevp",
+        "percentile",
+        "percentile_cont",
+        "percentile_disc",
+        "percentilecont",
+        "percentiledisc",
+    ]
+    .iter()
+    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+/// True when a projection item aggregates.
+///
+/// The typed spelling carries [`ProjectionItem::aggregation`], while the
+/// `fn.count(...)` spelling is an ordinary function-call expression, so both
+/// have to count as an aggregation wherever a clause collapses its scope.
+pub(crate) fn projection_is_aggregation(arena: &QueryAstArena, item: &ProjectionItem) -> bool {
+    item.aggregation.is_some()
+        || matches!(
+            arena.get(item.expression),
+            Ok(AstNode::FunctionCall { name, .. }) if is_aggregate_function_name(name)
+        )
+}
+
+/// The root variable of a dotted identifier expression (`a.age` -> `a`).
+fn identifier_root(name: &str) -> &str {
+    name.split_once('.').map_or(name, |(root, _)| root)
+}
+
 /// Where a variable reference sits in the fixed emission order.
 #[derive(Clone, Copy)]
 enum Clause {
@@ -135,14 +189,14 @@ fn missing_variable(name: &str, clause: Clause, last_with: Option<usize>) -> Err
             "the UNWIND expression can only read names bound by an earlier clause".to_string()
         }
         Clause::Match => {
-            "MATCH clauses can only read variables bound by an earlier LOAD CSV, UNWIND or MATCH path"
+            "MATCH clauses can only read names bound by an earlier clause; after a WITH, only the names that WITH projects remain in scope"
                 .to_string()
         }
         Clause::LinearLet => {
             "a linear LET binds its variable only from that entry onward".to_string()
         }
         Clause::LinearFilter => {
-            "linear FILTER statements are emitted before WITH clauses and can only read names bound before them"
+            "linear FILTER statements can only read names bound before them; after a WITH, only the names that WITH projects remain in scope"
                 .to_string()
         }
         Clause::WithProjection { index } => format!(
@@ -216,6 +270,306 @@ struct ScopeValidator<'a> {
     arena: &'a QueryAstArena,
 }
 
+/// Resolves the name a `WITH`/`RETURN` projection introduces for later clauses.
+///
+/// An alias wins, `field(var, "")` is the bare variable, an unaliased
+/// `field(var, prop)` is named `prop`, and an unaliased aggregation introduces
+/// no referenceable name. A dotted identifier (`col("a.age")`) resolves to its
+/// root variable, the same way a property access does.
+pub(crate) fn projection_output_name(
+    arena: &QueryAstArena,
+    item: &ProjectionItem,
+) -> Option<String> {
+    if let Some(alias) = &item.alias {
+        return Some(alias.clone());
+    }
+    if item.aggregation.is_some() {
+        return None;
+    }
+    match arena.get(item.expression).ok()? {
+        AstNode::Identifier(name) => Some(identifier_root(name).to_string()),
+        AstNode::PropertyAccess { target, property } => match arena.get(*target).ok()? {
+            AstNode::Identifier(variable) if property.is_empty() => Some(variable.clone()),
+            AstNode::Identifier(_) => Some(property.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Collects the variable names a path-like node binds.
+///
+/// The walker covers node and edge patterns, path chains, match clauses and
+/// complete query statements. Names are returned in emission order without
+/// deduplication.
+pub(crate) fn collect_bound_path_names(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+) -> Result<Vec<String>> {
+    fn walk(
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+        names: &mut Vec<String>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_SCOPE_DEPTH {
+            return Ok(());
+        }
+        match arena.get(handle)? {
+            AstNode::NodePattern {
+                variable: Some(variable),
+                ..
+            } => names.push(variable.clone()),
+            AstNode::NodePattern { variable: None, .. } => {}
+            AstNode::EdgePattern {
+                variable,
+                target_node,
+                ..
+            } => {
+                if let Some(variable) = variable {
+                    names.push(variable.clone());
+                }
+                walk(arena, *target_node, names, depth + 1)?;
+            }
+            AstNode::PathChain {
+                path_variable,
+                start_node,
+                edges,
+                ..
+            } => {
+                if let Some(path_variable) = path_variable {
+                    names.push(path_variable.clone());
+                }
+                walk(arena, *start_node, names, depth + 1)?;
+                for &edge in edges {
+                    walk(arena, edge, names, depth + 1)?;
+                }
+            }
+            AstNode::MatchClause { paths, .. } => {
+                for &path in paths {
+                    walk(arena, path, names, depth + 1)?;
+                }
+            }
+            AstNode::QueryStatement { clauses, .. } => {
+                for clause in clauses {
+                    if let QueryClause::Match(match_clause) = clause {
+                        walk(arena, *match_clause, names, depth + 1)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let mut names = Vec::new();
+    walk(arena, handle, &mut names, 0)?;
+    Ok(names)
+}
+
+/// Collects every identifier name referenced by an expression subtree.
+///
+/// Function names and local comprehension variables are not identifiers, so
+/// this returns only the names an expression reads from the surrounding scope.
+/// Names introduced by a nested subquery are included; callers normally filter
+/// the result against the scope they already know.
+pub(crate) fn collect_expression_identifiers(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+) -> Result<Vec<String>> {
+    fn walk(
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+        names: &mut Vec<String>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_SCOPE_DEPTH {
+            return Ok(());
+        }
+        match arena.get(handle)? {
+            AstNode::Identifier(name) => names.push(identifier_root(name).to_string()),
+            AstNode::LabelPredicate { variable, .. } => names.push(variable.clone()),
+            AstNode::PropertyAccess { target, .. } => {
+                walk(arena, *target, names, depth + 1)?;
+            }
+            AstNode::BinaryExpression { left, right, .. } => {
+                walk(arena, *left, names, depth + 1)?;
+                walk(arena, *right, names, depth + 1)?;
+            }
+            AstNode::UnaryExpression { operand, .. } => {
+                walk(arena, *operand, names, depth + 1)?;
+            }
+            AstNode::FunctionCall { arguments, .. } => {
+                for &argument in arguments {
+                    walk(arena, argument, names, depth + 1)?;
+                }
+            }
+            AstNode::CaseExpression {
+                operand,
+                when_then_branches,
+                else_branch,
+            } => {
+                if let Some(operand) = operand {
+                    walk(arena, *operand, names, depth + 1)?;
+                }
+                for &(when, then) in when_then_branches {
+                    walk(arena, when, names, depth + 1)?;
+                    walk(arena, then, names, depth + 1)?;
+                }
+                if let Some(else_branch) = else_branch {
+                    walk(arena, *else_branch, names, depth + 1)?;
+                }
+            }
+            AstNode::ListComprehension {
+                list_expression,
+                where_filter,
+                map_expression,
+                ..
+            } => {
+                walk(arena, *list_expression, names, depth + 1)?;
+                if let Some(where_filter) = where_filter {
+                    walk(arena, *where_filter, names, depth + 1)?;
+                }
+                if let Some(map_expression) = map_expression {
+                    walk(arena, *map_expression, names, depth + 1)?;
+                }
+            }
+            AstNode::PatternComprehension {
+                where_filter,
+                projection,
+                ..
+            } => {
+                if let Some(where_filter) = where_filter {
+                    walk(arena, *where_filter, names, depth + 1)?;
+                }
+                walk(arena, *projection, names, depth + 1)?;
+            }
+            AstNode::ListLiteral(items) => {
+                for &item in items {
+                    walk(arena, item, names, depth + 1)?;
+                }
+            }
+            AstNode::WhereClause { root_predicate } => {
+                walk(arena, *root_predicate, names, depth + 1)?;
+            }
+            AstNode::ExistsSubquery { subquery } | AstNode::CountSubquery { subquery } => {
+                walk(arena, *subquery, names, depth + 1)?;
+            }
+            AstNode::MatchClause {
+                paths,
+                where_clause,
+                ..
+            } => {
+                for &path in paths {
+                    walk(arena, path, names, depth + 1)?;
+                }
+                if let Some(where_clause) = where_clause {
+                    walk(arena, *where_clause, names, depth + 1)?;
+                }
+            }
+            AstNode::QueryStatement { clauses, .. } => {
+                walk_statement_clauses(arena, clauses, names, depth + 1)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn walk_statement_clauses(
+        arena: &QueryAstArena,
+        clauses: &[QueryClause],
+        names: &mut Vec<String>,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_SCOPE_DEPTH {
+            return Ok(());
+        }
+        for clause in clauses {
+            match clause {
+                QueryClause::LoadCsv(handle) | QueryClause::Unwind(handle) => {
+                    if let AstNode::LoadCsvClause { url, .. } = arena.get(*handle)? {
+                        walk(arena, *url, names, depth + 1)?;
+                    } else if let AstNode::UnwindClause { expression, .. } = arena.get(*handle)? {
+                        walk(arena, *expression, names, depth + 1)?;
+                    }
+                }
+                QueryClause::Match(handle) => {
+                    walk(arena, *handle, names, depth + 1)?;
+                }
+                QueryClause::Linear(handle) => match arena.get(*handle)? {
+                    AstNode::LetClause { expression, .. } => {
+                        walk(arena, *expression, names, depth + 1)?;
+                    }
+                    AstNode::FilterClause { predicate } => {
+                        walk(arena, *predicate, names, depth + 1)?;
+                    }
+                    _ => {}
+                },
+                QueryClause::With(handle) => {
+                    if let AstNode::WithClause {
+                        projections,
+                        order_by,
+                        where_clause,
+                        ..
+                    } = arena.get(*handle)?
+                    {
+                        for projection in projections {
+                            walk(arena, projection.expression, names, depth + 1)?;
+                        }
+                        for &(order, _) in order_by {
+                            walk(arena, order, names, depth + 1)?;
+                        }
+                        if let Some(where_clause) = where_clause {
+                            walk(arena, *where_clause, names, depth + 1)?;
+                        }
+                    }
+                }
+                QueryClause::Mutation(handle) => match arena.get(*handle)? {
+                    AstNode::SetClause { items } => {
+                        for &item in items {
+                            if let AstNode::SetItem { target, value, .. } = arena.get(item)? {
+                                walk(arena, *target, names, depth + 1)?;
+                                walk(arena, *value, names, depth + 1)?;
+                            }
+                        }
+                    }
+                    AstNode::DeleteClause { targets, .. } => {
+                        for &target in targets {
+                            walk(arena, target, names, depth + 1)?;
+                        }
+                    }
+                    AstNode::RemoveClause { items } => {
+                        for &item in items {
+                            walk(arena, item, names, depth + 1)?;
+                        }
+                    }
+                    _ => {}
+                },
+                QueryClause::Return(handle) => {
+                    if let AstNode::ReturnClause {
+                        projections,
+                        order_by,
+                        ..
+                    } = arena.get(*handle)?
+                    {
+                        for projection in projections {
+                            walk(arena, projection.expression, names, depth + 1)?;
+                        }
+                        for &(order, _) in order_by {
+                            walk(arena, order, names, depth + 1)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut names = Vec::new();
+    walk(arena, handle, &mut names, 0)?;
+    Ok(names)
+}
+
 /// Validates every variable reference reachable from `root`.
 ///
 /// The caller must invoke this on the root `QueryStatement`; nested statements
@@ -249,21 +603,7 @@ impl ScopeValidator<'_> {
     /// bare variable, an unaliased `field(var, prop)` is named `prop`, and an
     /// unaliased aggregation introduces no referenceable name.
     fn projection_output(&self, item: &ProjectionItem) -> Option<String> {
-        if let Some(alias) = &item.alias {
-            return Some(alias.clone());
-        }
-        if item.aggregation.is_some() {
-            return None;
-        }
-        match self.arena.get(item.expression).ok()? {
-            AstNode::Identifier(name) => Some(name.clone()),
-            AstNode::PropertyAccess { target, property } => match self.arena.get(*target).ok()? {
-                AstNode::Identifier(variable) if property.is_empty() => Some(variable.clone()),
-                AstNode::Identifier(_) => Some(property.clone()),
-                _ => None,
-            },
-            _ => None,
-        }
+        projection_output_name(self.arena, item)
     }
 
     /// True when `expression` repeats a projection of a `DISTINCT` or
@@ -478,8 +818,8 @@ impl ScopeValidator<'_> {
             match clause {
                 QueryClause::LoadCsv(load_csv) => {
                     if seen_load_csv {
-                        return Err(Error::AstInvariantViolation(
-                            "QueryStatement contains more than one LOAD CSV clause".to_string(),
+                        return Err(Error::InvalidClause(
+                            "only one LOAD CSV clause is supported per query statement; move the second LOAD CSV into a separate query".to_string(),
                         ));
                     }
                     seen_load_csv = true;
@@ -528,15 +868,20 @@ impl ScopeValidator<'_> {
                         distinct,
                         projections,
                         order_by,
+                        skip,
+                        limit,
                         where_clause,
-                        ..
                     } = self.arena.get(*with_clause)?
                     else {
                         continue;
                     };
                     let before = scope.clone();
-                    let only_projected =
-                        *distinct || projections.iter().any(|item| item.aggregation.is_some());
+                    let only_projected = *distinct
+                        || projections
+                            .iter()
+                            .any(|item| projection_is_aggregation(self.arena, item));
+                    let split_filter = where_clause.is_some()
+                        && (!order_by.is_empty() || skip.is_some() || limit.is_some());
                     let mut projected = Scope::empty(before.valid_identifiers);
                     for item in projections {
                         self.validate_projection_item(
@@ -571,6 +916,15 @@ impl ScopeValidator<'_> {
                         let mut order_scope = projected.clone();
                         if !only_projected {
                             order_scope.include(&before);
+                        }
+                        if split_filter
+                            && only_projected
+                            && !self.expression_is_derivable(expression, &[], &projected, 0)
+                        {
+                            return Err(Error::InvalidClause(format!(
+                                "WITH clause {} ORDER BY cannot use an expression that reads a name this WITH drops: a WITH with DISTINCT or an aggregation, together with WHERE and ORDER BY/SKIP/LIMIT, is emitted as two WITH clauses whose second one only exposes the projected names; reference a projected alias or add the ORDER BY expression to the projections",
+                                index + 1
+                            )));
                         }
                         if only_projected
                             && self.expression_is_derivable(
@@ -628,8 +982,10 @@ impl ScopeValidator<'_> {
                             return_names.push(name);
                         }
                     }
-                    let only_projected =
-                        *distinct || projections.iter().any(|item| item.aggregation.is_some());
+                    let only_projected = *distinct
+                        || projections
+                            .iter()
+                            .any(|item| projection_is_aggregation(self.arena, item));
                     let mut order_scope = if only_projected {
                         Scope::empty(scope.valid_identifiers)
                     } else {
@@ -980,50 +1336,7 @@ impl ScopeValidator<'_> {
         if depth > MAX_SCOPE_DEPTH {
             return Ok(());
         }
-        match self.arena.get(handle)? {
-            AstNode::NodePattern {
-                variable: Some(variable),
-                ..
-            } => names.push(variable.clone()),
-            AstNode::NodePattern { variable: None, .. } => {}
-            AstNode::EdgePattern {
-                variable,
-                target_node,
-                ..
-            } => {
-                if let Some(variable) = variable {
-                    names.push(variable.clone());
-                }
-                self.collect_path_names(*target_node, names, depth + 1)?;
-            }
-            AstNode::PathChain {
-                path_variable,
-                start_node,
-                edges,
-                ..
-            } => {
-                if let Some(path_variable) = path_variable {
-                    names.push(path_variable.clone());
-                }
-                self.collect_path_names(*start_node, names, depth + 1)?;
-                for &edge in edges {
-                    self.collect_path_names(edge, names, depth + 1)?;
-                }
-            }
-            AstNode::MatchClause { paths, .. } => {
-                for &path in paths {
-                    self.collect_path_names(path, names, depth + 1)?;
-                }
-            }
-            AstNode::QueryStatement { clauses, .. } => {
-                for clause in clauses {
-                    if let QueryClause::Match(match_clause) = clause {
-                        self.collect_path_names(*match_clause, names, depth + 1)?;
-                    }
-                }
-            }
-            _ => {}
-        }
+        names.extend(collect_bound_path_names(self.arena, handle)?);
         Ok(())
     }
 
@@ -1202,6 +1515,60 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_function_calls_are_aggregations_in_a_with_split() {
+        for name in [
+            "count",
+            "count_distinct",
+            "sum",
+            "avg",
+            "min",
+            "max",
+            "collect",
+            "collect_list",
+            "stdev_samp",
+            "percentile_disc",
+            "COUNT",
+        ] {
+            let mut builder = person_match();
+            builder.r#with();
+            let target = builder.ident("p");
+            let call = builder.function(name, vec![target]);
+            builder.select_expr(call, Some("c"));
+            let alias = builder.ident("c");
+            let zero = builder.literal(0i64);
+            let predicate = builder.binary_expr(alias, crate::ast::BinaryOp::Gt, zero);
+            builder.where_expr(predicate);
+            builder.order_by_property("p", "age", true);
+            builder.r#return().field("c", "", None::<String>);
+            let error = match built(builder) {
+                Err(error) => error,
+                Ok((arena, root)) => {
+                    validate_query_scope(&arena, root).expect_err("query should be rejected")
+                }
+            };
+            assert_eq!(error.code(), ErrorCode::InvalidClause);
+            let message = error.to_string();
+            assert!(
+                message.contains("WITH clause 1 ORDER BY"),
+                "message should name the WITH ORDER BY clause: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_function_calls_are_aggregations_in_a_root_return() {
+        for name in ["count", "sum", "avg", "min", "max", "collect"] {
+            let mut builder = person_match();
+            builder.r#return();
+            let target = builder.ident("p");
+            let call = builder.function(name, vec![target]);
+            builder.select_expr(call, Some("c"));
+            builder.order_by_property("p", "age", true);
+            assert_rejected(builder, "p", "root ORDER BY");
+        }
+    }
+
+    #[test]
     fn aggregating_with_where_sees_only_projected_names() {
         let mut builder = person_match();
         builder.r#with().field("p", "name", Some("name"));
@@ -1218,6 +1585,49 @@ mod tests {
         builder.r#with().field("p", "", None::<String>);
         builder.r#return().field("p", "name", None::<String>);
         assert_accepted(builder);
+    }
+
+    #[test]
+    fn match_after_with_accepts_a_projected_name() {
+        let mut builder = person_match();
+        builder.r#with().field("p", "name", Some("name"));
+        builder.r#match().node(Some("q"), vec!["Person"]);
+        builder.r#return().field("name", "", None::<String>);
+        assert_accepted(builder);
+    }
+
+    #[test]
+    fn match_after_with_rejects_a_dropped_match_variable() {
+        let mut builder = person_match();
+        builder.r#match().node(Some("q"), vec!["Person"]);
+        builder.r#with().field("p", "name", Some("name"));
+        builder.r#match().node(Some("r"), vec!["Person"]);
+        builder.where_gt("q", "age", 1);
+        builder.r#return().field("name", "", None::<String>);
+        assert_rejected(builder, "q", "MATCH");
+    }
+
+    #[test]
+    fn aggregating_with_exposes_only_projected_names_to_the_next_stage() {
+        let mut builder = person_match();
+        builder.r#with().field("p", "name", Some("name"));
+        let target = builder.ident("p");
+        builder.select_aggregate(target, crate::ast::AggregationFunc::Count, Some("c"));
+        builder.r#match().node(Some("q"), vec!["Person"]);
+        builder.where_gt("p", "age", 1);
+        builder.r#return().field("name", "", None::<String>);
+        assert_rejected(builder, "p", "MATCH");
+    }
+
+    #[test]
+    fn distinct_with_exposes_only_projected_names_to_the_next_stage() {
+        let mut builder = person_match();
+        builder.r#with().field("p", "name", Some("name"));
+        builder.distinct(true);
+        builder.r#match().node(Some("q"), vec!["Person"]);
+        builder.where_gt("p", "age", 1);
+        builder.r#return().field("name", "", None::<String>);
+        assert_rejected(builder, "p", "MATCH");
     }
 
     #[test]
@@ -1526,7 +1936,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_load_csv_clause_is_an_ast_invariant_violation() {
+    fn duplicate_load_csv_clause_is_an_invalid_clause() {
         let mut builder = QueryBuilder::new();
         builder.load_csv("file:///data.csv", true, "row");
         builder.r#return().field("row", "name", None::<String>);
@@ -1537,13 +1947,7 @@ mod tests {
         }
 
         let error = validate_query_scope(&arena, root).unwrap_err();
-        assert!(
-            matches!(error, Error::AstInvariantViolation(_)),
-            "{error:?}"
-        );
-        assert!(
-            error.to_string().contains("more than one LOAD CSV"),
-            "{error}"
-        );
+        assert_eq!(error.code(), ErrorCode::InvalidClause);
+        assert!(error.to_string().contains("only one LOAD CSV"), "{error}");
     }
 }

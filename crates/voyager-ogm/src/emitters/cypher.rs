@@ -5,8 +5,12 @@ use crate::ast::{
     PaginationValue, PathMode, ProjectionItem, QueryAstArena, QueryClause, UnaryOp,
 };
 use crate::error::{Error, Result};
+use crate::scope::{
+    collect_bound_path_names, collect_expression_identifiers, projection_is_aggregation,
+    projection_output_name,
+};
 use crate::visitor::{AstVisitor, ColumnMeta, CompiledQuery};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy)]
 enum CypherAliasRule {
@@ -309,6 +313,27 @@ pub struct CypherEmitter {
     falkordb: bool,
     cypher_25: bool,
     dialect_name: &'static str,
+    in_scope: Vec<String>,
+    mutation_barrier: bool,
+    last_filter_fallback: Option<FilterFallback>,
+}
+
+/// How a `FILTER` that immediately follows a `WITH` is lowered.
+#[derive(Debug, Clone)]
+enum FilterFallback {
+    /// Append `AND (<predicate>)` (or add the first `WHERE`) to the emitted `WITH`.
+    Combine {
+        insert_pos: usize,
+        where_start: Option<usize>,
+    },
+    /// Emit a new `WITH <names> WHERE <predicate>` after an ordered/paged `WITH`.
+    NewWith { names: Vec<String> },
+}
+
+/// The state a completed `WITH` leaves for the following clause.
+struct WithEmitOutcome {
+    in_scope_after: Vec<String>,
+    filter_fallback: Option<FilterFallback>,
 }
 
 impl CypherEmitter {
@@ -327,6 +352,9 @@ impl CypherEmitter {
             falkordb: false,
             cypher_25: false,
             dialect_name: "cypher",
+            in_scope: Vec::new(),
+            mutation_barrier: false,
+            last_filter_fallback: None,
         }
     }
 
@@ -381,14 +409,122 @@ impl CypherEmitter {
         self
     }
 
-    fn emit_ident(&mut self, ident: &str) {
+    fn ident_text(&self, ident: &str) -> String {
         if self.age_quote_reserved && is_age_reserved_word(ident) {
-            self.buffer.push('`');
-            self.buffer.push_str(ident);
-            self.buffer.push('`');
+            format!("`{ident}`")
         } else {
-            self.buffer.push_str(ident);
+            ident.to_string()
         }
+    }
+
+    fn emit_ident(&mut self, ident: &str) {
+        let text = self.ident_text(ident);
+        self.buffer.push_str(&text);
+    }
+
+    fn emit_ident_list(&mut self, idents: &[String]) {
+        for (index, ident) in idents.iter().enumerate() {
+            if index > 0 {
+                self.buffer.push_str(", ");
+            }
+            self.emit_ident(ident);
+        }
+    }
+
+    /// Keeps the emitter's in-scope list unique and ordered by first binding.
+    fn bind_names(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            if !self.in_scope.contains(&name) {
+                self.in_scope.push(name);
+            }
+        }
+    }
+
+    /// Replaces the in-scope list with the names a `WITH` projects.
+    fn replace_scope(&mut self, names: Vec<String>) {
+        let mut unique = Vec::new();
+        for name in names {
+            if !unique.contains(&name) {
+                unique.push(name);
+            }
+        }
+        self.in_scope = unique;
+    }
+
+    /// Applies a pending `FILTER` predicate to the clause it follows.
+    fn emit_filter_after(&mut self, arena: &QueryAstArena, predicate: NodeHandle) -> Result<()> {
+        match self.last_filter_fallback.take() {
+            Some(FilterFallback::Combine {
+                insert_pos,
+                where_start,
+            }) => {
+                let tail = self.buffer.split_off(insert_pos);
+                if let Some(where_start) = where_start {
+                    self.buffer.push_str(") AND (");
+                    self.emit_expression(arena, predicate, false)?;
+                    self.buffer.push(')');
+                    self.buffer.push_str(&tail);
+                    self.buffer.insert(where_start, '(');
+                } else {
+                    self.buffer.push_str(" WHERE (");
+                    self.emit_expression(arena, predicate, false)?;
+                    self.buffer.push(')');
+                    self.buffer.push_str(&tail);
+                }
+            }
+            Some(FilterFallback::NewWith { names }) => {
+                self.buffer.push_str(" WITH ");
+                self.emit_ident_list(&names);
+                self.buffer.push_str(" WHERE ");
+                self.emit_expression(arena, predicate, false)?;
+            }
+            None => {
+                self.buffer.push_str(" WITH * WHERE ");
+                self.emit_expression(arena, predicate, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Separates a read clause from a preceding mutation with an explicit `WITH`.
+    fn emit_read_barrier(&mut self) {
+        if !self.mutation_barrier {
+            return;
+        }
+        self.buffer.push_str(" WITH ");
+        if self.in_scope.is_empty() {
+            self.buffer.push_str("1 AS __voyager_barrier");
+        } else {
+            let names = self.in_scope.clone();
+            self.emit_ident_list(&names);
+        }
+        self.mutation_barrier = false;
+    }
+
+    /// Binds the variables a `MATCH` path introduces into the in-scope list.
+    fn bind_match_names(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+        let names = collect_bound_path_names(arena, handle)?;
+        self.bind_names(names);
+        Ok(())
+    }
+
+    /// Binds the variables a `CREATE` or `MERGE` pattern introduces.
+    fn bind_mutation_names(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+        match arena.get(handle)? {
+            AstNode::CreateClause { paths } => {
+                let mut names = Vec::new();
+                for &path in paths {
+                    names.extend(collect_bound_path_names(arena, path)?);
+                }
+                self.bind_names(names);
+            }
+            AstNode::MergeClause { path, .. } => {
+                let names = collect_bound_path_names(arena, *path)?;
+                self.bind_names(names);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn emit_non_finite_float(&mut self, value: f64) {
@@ -1511,7 +1647,12 @@ impl CypherEmitter {
         }
     }
 
-    fn emit_with(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+    fn emit_with(
+        &mut self,
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+        in_scope_before: &[String],
+    ) -> Result<WithEmitOutcome> {
         let node = arena.get(handle)?;
         if let AstNode::WithClause {
             distinct,
@@ -1522,44 +1663,228 @@ impl CypherEmitter {
             where_clause,
         } = node
         {
-            self.buffer.push_str("WITH ");
-            if *distinct {
-                self.buffer.push_str("DISTINCT ");
-            }
-            for (i, item) in projections.iter().enumerate() {
-                if i > 0 {
-                    self.buffer.push_str(", ");
+            let projected_names: Vec<String> = projections
+                .iter()
+                .filter_map(|item| projection_output_name(arena, item))
+                .collect();
+            let all_named = projected_names.len() == projections.len();
+            let order_page = !order_by.is_empty() || skip.is_some() || limit.is_some();
+
+            let where_ids = match where_clause {
+                Some(where_clause) => collect_expression_identifiers(arena, *where_clause)?,
+                None => Vec::new(),
+            };
+            let order_ids: Vec<String> = order_by
+                .iter()
+                .map(|&(expression, _)| collect_expression_identifiers(arena, expression))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
+            let projected_set: HashSet<&str> = projected_names.iter().map(String::as_str).collect();
+            let before_set: HashSet<&str> = in_scope_before.iter().map(String::as_str).collect();
+            let where_references_projected = where_ids
+                .iter()
+                .any(|name| projected_set.contains(name.as_str()));
+            let where_references_unprojected = where_ids.iter().any(|name| {
+                before_set.contains(name.as_str()) && !projected_set.contains(name.as_str())
+            });
+            let only_projected = *distinct
+                || projections
+                    .iter()
+                    .any(|item| projection_is_aggregation(arena, item));
+            // A Cypher WITH filters before it sorts and pages, but Memgraph and
+            // Apache AGE reject WHERE before ORDER BY/SKIP/LIMIT, and AGE also
+            // rejects a WHERE that reads a name the projection drops. Emitting
+            // the filter in a first WITH and ordering/paging in a second one
+            // keeps the filter-then-order/limit meaning on every engine.
+            let split_filter =
+                where_clause.is_some() && all_named && (order_page || where_references_unprojected);
+
+            let outcome = if split_filter {
+                let case_a = !where_references_projected;
+                let mut needed = HashSet::new();
+                for name in where_ids.iter().chain(order_ids.iter()) {
+                    needed.insert(name.as_str());
                 }
-                self.emit_projection_item(arena, item)?;
-            }
-            if let Some(wh) = where_clause {
-                self.emit_where(arena, *wh)?;
-            }
-            if !order_by.is_empty() {
-                self.buffer.push_str(" ORDER BY ");
-                for (i, &(expr_handle, is_asc)) in order_by.iter().enumerate() {
-                    if i > 0 {
+                let carried: Vec<String> = in_scope_before
+                    .iter()
+                    .filter(|name| {
+                        needed.contains(name.as_str()) && !projected_set.contains(name.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if !case_a && only_projected && !carried.is_empty() {
+                    return Err(Error::InvalidClause(
+                        "a WITH with DISTINCT or an aggregation cannot carry the non-projected names its WHERE/ORDER BY reads through a split filter; reference the projected aliases instead".to_string(),
+                    ));
+                }
+
+                if case_a {
+                    self.buffer.push_str("WITH ");
+                    if in_scope_before.is_empty() {
+                        self.buffer.push_str("1 AS __voyager_barrier");
+                    } else {
+                        self.emit_ident_list(in_scope_before);
+                    }
+                    if let Some(where_clause) = where_clause {
+                        self.emit_where(arena, *where_clause)?;
+                    }
+                    self.buffer.push_str(" WITH ");
+                    if *distinct {
+                        self.buffer.push_str("DISTINCT ");
+                    }
+                    for (index, item) in projections.iter().enumerate() {
+                        if index > 0 {
+                            self.buffer.push_str(", ");
+                        }
+                        self.emit_projection_item(arena, item)?;
+                    }
+                } else {
+                    self.buffer.push_str("WITH ");
+                    if *distinct {
+                        self.buffer.push_str("DISTINCT ");
+                    }
+                    for (index, item) in projections.iter().enumerate() {
+                        if index > 0 {
+                            self.buffer.push_str(", ");
+                        }
+                        self.emit_projection_item(arena, item)?;
+                    }
+                    for name in &carried {
+                        self.buffer.push_str(", ");
+                        self.emit_ident(name);
+                    }
+                    if let Some(where_clause) = where_clause {
+                        self.emit_where(arena, *where_clause)?;
+                    }
+                    self.buffer.push_str(" WITH ");
+                    let escaped: Vec<String> = projected_names
+                        .iter()
+                        .map(|name| self.ident_text(name))
+                        .collect();
+                    self.buffer.push_str(&escaped.join(", "));
+                }
+
+                let order_extras: Vec<String> = in_scope_before
+                    .iter()
+                    .filter(|name| {
+                        order_ids.iter().any(|order| order == *name)
+                            && !projected_set.contains(name.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if !order_extras.is_empty() {
+                    self.buffer.push_str(", ");
+                    self.emit_ident_list(&order_extras);
+                }
+                let projection_end = self.buffer.len();
+                self.emit_order_by(arena, order_by)?;
+                self.emit_skip_limit(skip, limit);
+                let filter_fallback = if order_extras.is_empty() {
+                    if order_page {
+                        Some(FilterFallback::NewWith {
+                            names: projected_names.clone(),
+                        })
+                    } else {
+                        Some(FilterFallback::Combine {
+                            insert_pos: projection_end,
+                            where_start: None,
+                        })
+                    }
+                } else {
+                    self.buffer.push_str(" WITH ");
+                    let escaped: Vec<String> = projected_names
+                        .iter()
+                        .map(|name| self.ident_text(name))
+                        .collect();
+                    self.buffer.push_str(&escaped.join(", "));
+                    Some(FilterFallback::Combine {
+                        insert_pos: self.buffer.len(),
+                        where_start: None,
+                    })
+                };
+                WithEmitOutcome {
+                    in_scope_after: projected_names.clone(),
+                    filter_fallback,
+                }
+            } else {
+                self.buffer.push_str("WITH ");
+                if *distinct {
+                    self.buffer.push_str("DISTINCT ");
+                }
+                for (index, item) in projections.iter().enumerate() {
+                    if index > 0 {
                         self.buffer.push_str(", ");
                     }
-                    self.emit_expression(arena, expr_handle, false)?;
-                    if is_asc {
-                        self.buffer.push_str(" ASC");
-                    } else {
-                        self.buffer.push_str(" DESC");
-                    }
+                    self.emit_projection_item(arena, item)?;
                 }
-            }
-            if let Some(s) = skip {
-                self.buffer.push_str(&format!(" SKIP {s}"));
-            }
-            if let Some(l) = limit {
-                self.buffer.push_str(&format!(" LIMIT {l}"));
-            }
-            Ok(())
+                let projection_end = self.buffer.len();
+                let mut where_start = None;
+                if let Some(where_clause) = where_clause {
+                    where_start = Some(self.buffer.len() + " WHERE ".len());
+                    self.emit_where(arena, *where_clause)?;
+                }
+                let where_end = self.buffer.len();
+                self.emit_order_by(arena, order_by)?;
+                self.emit_skip_limit(skip, limit);
+                let filter_fallback = if order_page {
+                    Some(FilterFallback::NewWith {
+                        names: projected_names.clone(),
+                    })
+                } else if where_start.is_some() {
+                    Some(FilterFallback::Combine {
+                        insert_pos: where_end,
+                        where_start,
+                    })
+                } else {
+                    Some(FilterFallback::Combine {
+                        insert_pos: projection_end,
+                        where_start: None,
+                    })
+                };
+                WithEmitOutcome {
+                    in_scope_after: projected_names.clone(),
+                    filter_fallback,
+                }
+            };
+            Ok(outcome)
         } else {
             Err(Error::AstInvariantViolation(format!(
                 "Expected WithClause, got {node:?}"
             )))
+        }
+    }
+
+    fn emit_order_by(
+        &mut self,
+        arena: &QueryAstArena,
+        order_by: &[(NodeHandle, bool)],
+    ) -> Result<()> {
+        if order_by.is_empty() {
+            return Ok(());
+        }
+        self.buffer.push_str(" ORDER BY ");
+        for (index, &(expr_handle, is_asc)) in order_by.iter().enumerate() {
+            if index > 0 {
+                self.buffer.push_str(", ");
+            }
+            self.emit_expression(arena, expr_handle, false)?;
+            if is_asc {
+                self.buffer.push_str(" ASC");
+            } else {
+                self.buffer.push_str(" DESC");
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_skip_limit(&mut self, skip: &Option<PaginationValue>, limit: &Option<PaginationValue>) {
+        if let Some(s) = skip {
+            self.buffer.push_str(&format!(" SKIP {s}"));
+        }
+        if let Some(l) = limit {
+            self.buffer.push_str(&format!(" LIMIT {l}"));
         }
     }
 }
@@ -1599,27 +1924,47 @@ impl AstVisitor for CypherEmitter {
                 let mut has_emitted = false;
                 let mut can_attach_where = false;
                 let mut columns = Vec::new();
+                self.in_scope.clear();
+                self.mutation_barrier = false;
+                self.last_filter_fallback = None;
 
                 for clause in clauses {
                     match *clause {
                         QueryClause::LoadCsv(load_csv_handle) => {
-                            self.emit_load_csv(arena, load_csv_handle)?;
+                            self.emit_read_barrier();
+                            if has_emitted {
+                                self.buffer.push(' ');
+                            }
                             has_emitted = true;
                             can_attach_where = false;
+                            self.last_filter_fallback = None;
+                            self.emit_load_csv(arena, load_csv_handle)?;
+                            if let AstNode::LoadCsvClause { alias, .. } =
+                                arena.get(load_csv_handle)?
+                            {
+                                self.bind_names([alias.clone()]);
+                            }
                         }
                         QueryClause::Unwind(unwind_handle) => {
+                            self.emit_read_barrier();
                             if has_emitted {
                                 self.buffer.push(' ');
                             }
                             has_emitted = true;
                             can_attach_where = false;
+                            self.last_filter_fallback = None;
                             self.emit_unwind(arena, unwind_handle)?;
+                            if let AstNode::UnwindClause { alias, .. } = arena.get(unwind_handle)? {
+                                self.bind_names([alias.clone()]);
+                            }
                         }
                         QueryClause::Match(match_handle) => {
+                            self.emit_read_barrier();
                             if has_emitted {
                                 self.buffer.push(' ');
                             }
                             has_emitted = true;
+                            self.last_filter_fallback = None;
 
                             let match_node = arena.get(match_handle)?;
                             if let AstNode::MatchClause {
@@ -1632,18 +1977,20 @@ impl AstVisitor for CypherEmitter {
                                     self.emit_match_clause(arena, *optional, paths, *where_clause)?;
                                 can_attach_where = !emitted_where;
                             }
+                            self.bind_match_names(arena, match_handle)?;
                         }
                         QueryClause::Linear(lin_handle) => {
-                            if has_emitted {
-                                self.buffer.push(' ');
-                            }
-                            has_emitted = true;
                             let lin_node = arena.get(lin_handle)?;
                             match lin_node {
                                 AstNode::LetClause {
                                     variable,
                                     expression,
                                 } => {
+                                    if has_emitted {
+                                        self.buffer.push(' ');
+                                    }
+                                    has_emitted = true;
+                                    self.last_filter_fallback = None;
                                     if self.cypher_25 {
                                         self.buffer.push_str("LET ");
                                         self.emit_ident(variable);
@@ -1655,21 +2002,38 @@ impl AstVisitor for CypherEmitter {
                                         self.buffer.push_str(" AS ");
                                         self.emit_ident(variable);
                                         can_attach_where = true;
+                                        self.mutation_barrier = false;
                                     }
+                                    self.bind_names([variable.clone()]);
                                 }
                                 AstNode::FilterClause { predicate } => {
                                     if self.cypher_25 {
+                                        if has_emitted {
+                                            self.buffer.push(' ');
+                                        }
+                                        has_emitted = true;
+                                        self.last_filter_fallback = None;
                                         self.buffer.push_str("FILTER ");
                                         self.emit_expression(arena, *predicate, false)?;
                                     } else {
-                                        if can_attach_where {
-                                            self.buffer.push_str("WHERE ");
-                                            can_attach_where = false;
+                                        has_emitted = true;
+                                        if let Some(fallback) = self.last_filter_fallback.take() {
+                                            self.last_filter_fallback = Some(fallback);
+                                            self.emit_filter_after(arena, *predicate)?;
+                                        } else if can_attach_where {
+                                            self.buffer.push_str(" WHERE ");
+                                            self.emit_expression(arena, *predicate, false)?;
+                                        } else if self.mutation_barrier {
+                                            self.emit_read_barrier();
+                                            self.buffer.push_str(" WHERE ");
+                                            self.emit_expression(arena, *predicate, false)?;
                                         } else {
-                                            self.buffer.push_str("WITH * WHERE ");
+                                            self.buffer.push_str(" WITH * WHERE ");
+                                            self.emit_expression(arena, *predicate, false)?;
                                         }
-                                        self.emit_expression(arena, *predicate, false)?;
                                     }
+                                    can_attach_where = false;
+                                    self.last_filter_fallback = None;
                                 }
                                 _ => {}
                             }
@@ -1679,13 +2043,20 @@ impl AstVisitor for CypherEmitter {
                                 self.buffer.push(' ');
                             }
                             has_emitted = true;
-                            self.emit_with(arena, with_handle)?;
+                            let in_scope_before = self.in_scope.clone();
+                            let outcome = self.emit_with(arena, with_handle, &in_scope_before)?;
+                            self.replace_scope(outcome.in_scope_after);
+                            self.last_filter_fallback = outcome.filter_fallback;
+                            can_attach_where = false;
+                            self.mutation_barrier = false;
                         }
                         QueryClause::Mutation(mut_handle) => {
                             if has_emitted {
                                 self.buffer.push(' ');
                             }
                             has_emitted = true;
+                            self.last_filter_fallback = None;
+                            can_attach_where = false;
 
                             let mut_node = arena.get(mut_handle)?;
                             match mut_node {
@@ -1708,8 +2079,11 @@ impl AstVisitor for CypherEmitter {
                                     )));
                                 }
                             }
+                            self.bind_mutation_names(arena, mut_handle)?;
+                            self.mutation_barrier = true;
                         }
                         QueryClause::Return(ret_handle) => {
+                            self.last_filter_fallback = None;
                             let ret_node = arena.get(ret_handle)?;
                             if let AstNode::ReturnClause {
                                 distinct,

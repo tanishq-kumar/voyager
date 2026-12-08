@@ -355,7 +355,7 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
             .where(Person.alias("p").age > 1)
             .return_("name")
         ),
-        "MATCH (p:Person) WITH p.name AS name WHERE p.age > $__v0 RETURN name",
+        "MATCH (p:Person) WITH p WHERE p.age > $__v0 WITH p.name AS name RETURN name",
     ),
     (
         "with-where-on-a-projected-alias",
@@ -408,7 +408,7 @@ VALID_CASES: list[tuple[str, Callable[[], Query], str]] = [
             .with_(Person.alias("p"), "row", "item")
             .return_("row.name")
         ),
-        "LOAD CSV WITH HEADERS FROM $__v0 AS row UNWIND $batch AS item MATCH (p:Person) WITH p, row, item RETURN row.name",
+        "LOAD CSV WITH HEADERS FROM $__v0 AS row MATCH (p:Person) UNWIND $batch AS item WITH p, row, item RETURN row.name",
     ),
     (
         "linear-let-binds-from-its-own-entry-onward",
@@ -557,7 +557,7 @@ def test_issue_287_corrected_with_where_still_compiles() -> None:
     p = Person.alias("p")
     compiled = Query.match(p).with_(name=p.name).where(p.age > 1).return_("name").compile("cypher")
     assert compiled.statement == (
-        "MATCH (p:Person) WITH p.name AS name WHERE p.age > $__v0 RETURN name"
+        "MATCH (p:Person) WITH p WHERE p.age > $__v0 WITH p.name AS name RETURN name"
     )
 
 
@@ -676,7 +676,7 @@ DISTINCT_ORDER_BY_CASES: list[tuple[str, Callable[[], Query], Any]] = [
             .where(Person.alias("p").city.is_not_null())
             .return_("city")
         ),
-        "MATCH (p:Person) WITH DISTINCT p.city AS city WHERE p.city IS NOT NULL RETURN city",
+        "MATCH (p:Person) WITH p WHERE p.city IS NOT NULL WITH DISTINCT p.city AS city RETURN city",
     ),
     (
         "distinct-with-order-by-unprojected-field",

@@ -185,12 +185,7 @@ enum ClauseMode {
 pub struct QueryBuilder {
     arena: QueryAstArena,
     execution_mode: ExecutionMode,
-    load_csv: Option<NodeHandle>,
-    unwind_clauses: Vec<NodeHandle>,
-    match_clauses: Vec<NodeHandle>,
-    linear_clauses: Vec<NodeHandle>,
-    with_clauses: Vec<NodeHandle>,
-    mutation_clauses: Vec<NodeHandle>,
+    clauses: Vec<QueryClause>,
     procedure_call: Option<NodeHandle>,
     clause_mode: Option<ClauseMode>,
     is_optional_match: bool,
@@ -245,58 +240,11 @@ impl QueryBuilder {
         }
     }
 
-    fn has_with_clause(&self) -> bool {
-        self.clause_mode == Some(ClauseMode::With) || !self.with_clauses.is_empty()
-    }
-
-    // Multi-stage query pipelines (MATCH/clauses after WITH, mutations between WITH
-    // stages) are tracked in GitHub issue #154 for v0.6.0. Until then, reject any
-    // clause that would be silently re-ordered across a WITH boundary.
-    fn reject_clause_after_with(&mut self, clause: &str, restructure_subject: &str) -> bool {
-        if !self.ignore_clause_order && self.has_with_clause() {
+    fn reject_clause_after_return(&mut self, clause: &str) -> bool {
+        if !self.ignore_clause_order && self.has_return {
             self.record_build_error(format!(
-                "{clause} after WITH is not supported: the query builder emits clauses in a fixed order \
-                 (LOAD CSV, UNWIND, MATCH, LET/FILTER, WITH, mutations, RETURN), so {clause} after WITH \
-                 would move before WITH and change the query's meaning. Multi-stage queries are not \
-                 supported yet; put {restructure_subject} before .with_(), or run two separate queries."
+                "{clause} after RETURN is not supported: RETURN must be the final clause in a query statement. Move {clause} before .return_(), or run a separate query."
             ));
-            return true;
-        }
-        false
-    }
-
-    fn check_clause_after_with(&mut self, clause: &str, restructure_subject: &str) -> Result<()> {
-        if self.reject_clause_after_with(clause, restructure_subject) {
-            let msg = self.build_error.take().unwrap_or_default();
-            return Err(Error::InvalidClause(msg));
-        }
-        Ok(())
-    }
-
-    fn reject_with_after_later_clause(&mut self) -> bool {
-        if self.ignore_clause_order {
-            return false;
-        }
-        // Issue #154: WITH emits before mutations and RETURN, so adding WITH after
-        // either would silently move WITH earlier or discard RETURN projections.
-        if self.has_mutations() {
-            self.record_build_error(
-                "WITH after a mutation is not supported: the query builder emits clauses in a fixed order \
-                 (LOAD CSV, UNWIND, MATCH, LET/FILTER, WITH, mutations, RETURN), so WITH after a mutation \
-                 would move before it and change the query's meaning. Multi-stage queries are not \
-                 supported yet; put .with_() before mutations, or run two separate queries."
-                    .to_string(),
-            );
-            return true;
-        }
-        if self.has_return {
-            self.record_build_error(
-                "WITH after RETURN is not supported: the query builder emits clauses in a fixed order \
-                 (LOAD CSV, UNWIND, MATCH, LET/FILTER, WITH, mutations, RETURN), so WITH after RETURN \
-                 would move before it and discard or reorder the projection. Multi-stage queries are not \
-                 supported yet; put .with_() before .return_(), or run two separate queries."
-                    .to_string(),
-            );
             return true;
         }
         false
@@ -563,7 +511,7 @@ impl QueryBuilder {
 
     /// Adds an UNWIND batch expansion clause: `UNWIND <expr> AS <alias>`.
     pub fn unwind(&mut self, expr: NodeHandle, alias: impl Into<String>) -> &mut Self {
-        if self.reject_clause_after_with("UNWIND", "UNWIND clauses") {
+        if self.reject_clause_after_return("UNWIND") {
             return self;
         }
         self.flush_current_path();
@@ -571,7 +519,7 @@ impl QueryBuilder {
             expression: expr,
             alias: alias.into(),
         });
-        self.unwind_clauses.push(unwind);
+        self.clauses.push(QueryClause::Unwind(unwind));
         self
     }
 
@@ -581,7 +529,7 @@ impl QueryBuilder {
         param_name: impl Into<String>,
         alias: impl Into<String>,
     ) -> &mut Self {
-        if self.reject_clause_after_with("UNWIND", "UNWIND clauses") {
+        if self.reject_clause_after_return("UNWIND") {
             return self;
         }
         self.flush_current_path();
@@ -590,7 +538,7 @@ impl QueryBuilder {
             expression: expr,
             alias: alias.into(),
         });
-        self.unwind_clauses.push(unwind);
+        self.clauses.push(QueryClause::Unwind(unwind));
         self
     }
 
@@ -601,7 +549,7 @@ impl QueryBuilder {
         with_headers: bool,
         alias: impl Into<String>,
     ) -> &mut Self {
-        if self.reject_clause_after_with("LOAD CSV", "LOAD CSV") {
+        if self.reject_clause_after_return("LOAD CSV") {
             return self;
         }
         self.flush_current_path();
@@ -611,7 +559,7 @@ impl QueryBuilder {
             with_headers,
             alias: alias.into(),
         });
-        self.load_csv = Some(clause);
+        self.clauses.push(QueryClause::LoadCsv(clause));
         self
     }
 
@@ -704,7 +652,7 @@ impl QueryBuilder {
 
     /// Starts a new mandatory `MATCH` block.
     pub fn r#match(&mut self) -> &mut Self {
-        if self.reject_clause_after_with("MATCH", "all MATCH clauses") {
+        if self.reject_clause_after_return("MATCH") {
             return self;
         }
         self.flush_current_path();
@@ -716,7 +664,7 @@ impl QueryBuilder {
 
     /// Starts a new `OPTIONAL MATCH` block.
     pub fn optional_match(&mut self) -> &mut Self {
-        if self.reject_clause_after_with("OPTIONAL MATCH", "all MATCH and OPTIONAL MATCH clauses") {
+        if self.reject_clause_after_return("OPTIONAL MATCH") {
             return self;
         }
         self.flush_current_path();
@@ -728,6 +676,9 @@ impl QueryBuilder {
 
     /// Starts a new `CREATE` mutation block: `CREATE (p:Person {name: 'Alice'})`.
     pub fn create(&mut self) -> &mut Self {
+        if self.reject_clause_after_return("CREATE") {
+            return self;
+        }
         self.flush_current_path();
         self.clause_mode = Some(ClauseMode::Create);
         self.last_merged_variable = None;
@@ -736,6 +687,9 @@ impl QueryBuilder {
 
     /// Starts a new `MERGE` idempotent upsert block: `MERGE (p:Person {id: $__v0})`.
     pub fn merge(&mut self) -> &mut Self {
+        if self.reject_clause_after_return("MERGE") {
+            return self;
+        }
         self.flush_current_path();
         self.clause_mode = Some(ClauseMode::Merge);
         self.last_merged_variable = None;
@@ -951,7 +905,6 @@ impl QueryBuilder {
     /// edge still runs from `target` to `source`. Undirected is created outgoing
     /// from `source` to `target`, matching [`Self::create_relationship`].
     pub fn connect_relationship(&mut self, spec: &RelationshipConnectSpec) -> Result<&mut Self> {
-        self.check_clause_after_with("MATCH", "all MATCH clauses")?;
         self.r#match();
         self.node_with_props(
             Some(spec.source.variable.clone()),
@@ -984,7 +937,6 @@ impl QueryBuilder {
         &mut self,
         spec: &RelationshipDisconnectSpec,
     ) -> Result<&mut Self> {
-        self.check_clause_after_with("MATCH", "all MATCH clauses")?;
         self.r#match();
         self.node_with_props(
             Some(spec.source.variable.clone()),
@@ -1013,7 +965,6 @@ impl QueryBuilder {
     /// `DELETE rel`. The batch parameter is supplied at execution time as a list
     /// of target key values.
     pub fn relationship_batch(&mut self, spec: &RelationshipBatchSpec) -> Result<&mut Self> {
-        self.check_clause_after_with("UNWIND", "UNWIND and MATCH clauses")?;
         let batch_expr = self.param(spec.batch_param.clone());
         self.unwind(batch_expr, spec.row_alias.clone());
         if let Some(rel_variable) = &spec.rel_variable {
@@ -1169,6 +1120,9 @@ impl QueryBuilder {
         prop: impl Into<String>,
         expr: NodeHandle,
     ) -> &mut Self {
+        if self.reject_clause_after_return("SET") {
+            return self;
+        }
         let target = self.prop(var, prop);
         let item = self.arena.alloc(AstNode::SetItem {
             target,
@@ -1191,6 +1145,9 @@ impl QueryBuilder {
 
     /// Adds a `SET var += expr` map merge assignment using an explicit AST expression handle.
     pub fn set_merge_expr(&mut self, var: impl Into<String>, expr: NodeHandle) -> &mut Self {
+        if self.reject_clause_after_return("SET") {
+            return self;
+        }
         let target = self.ident(var);
         let item = self.arena.alloc(AstNode::SetItem {
             target,
@@ -1203,25 +1160,31 @@ impl QueryBuilder {
 
     /// Adds a `DELETE` clause for one or more entity variables.
     pub fn delete(&mut self, targets: Vec<impl Into<String>>) -> &mut Self {
+        if self.reject_clause_after_return("DELETE") {
+            return self;
+        }
         self.flush_current_path();
         let target_handles = targets.into_iter().map(|t| self.ident(t)).collect();
         let del = self.arena.alloc(AstNode::DeleteClause {
             detach: false,
             targets: target_handles,
         });
-        self.mutation_clauses.push(del);
+        self.clauses.push(QueryClause::Mutation(del));
         self
     }
 
     /// Adds a `DETACH DELETE` clause for one or more entity variables.
     pub fn detach_delete(&mut self, targets: Vec<impl Into<String>>) -> &mut Self {
+        if self.reject_clause_after_return("DETACH DELETE") {
+            return self;
+        }
         self.flush_current_path();
         let target_handles = targets.into_iter().map(|t| self.ident(t)).collect();
         let del = self.arena.alloc(AstNode::DeleteClause {
             detach: true,
             targets: target_handles,
         });
-        self.mutation_clauses.push(del);
+        self.clauses.push(QueryClause::Mutation(del));
         self
     }
 
@@ -1231,12 +1194,15 @@ impl QueryBuilder {
         var: impl Into<String>,
         prop: impl Into<String>,
     ) -> &mut Self {
+        if self.reject_clause_after_return("REMOVE") {
+            return self;
+        }
         self.flush_current_path();
         let target = self.prop(var, prop);
         let rem = self.arena.alloc(AstNode::RemoveClause {
             items: vec![target],
         });
-        self.mutation_clauses.push(rem);
+        self.clauses.push(QueryClause::Mutation(rem));
         self
     }
 
@@ -1360,6 +1326,9 @@ impl QueryBuilder {
         label_expression: Option<LabelExpression>,
         predicates: Vec<NodeHandle>,
     ) -> &mut Self {
+        if self.reject_clause_after_return("MATCH") {
+            return self;
+        }
         if self.clause_mode == Some(ClauseMode::Merge) {
             if let Some(ref v) = variable {
                 self.last_merged_variable = Some(v.clone());
@@ -1451,6 +1420,9 @@ impl QueryBuilder {
         expr: Option<LabelExpression>,
         variable: Option<impl Into<String>>,
     ) -> &mut Self {
+        if self.reject_clause_after_return("relationship traversal") {
+            return self;
+        }
         self.pending_edge = Some(PendingEdge {
             direction: Direction::Outgoing,
             label_expression: expr,
@@ -1849,7 +1821,10 @@ impl QueryBuilder {
                 return Some(path_mode.as_str().to_string());
             }
         }
-        for &m_h in &self.match_clauses {
+        for &m_h in self.clauses.iter().filter_map(|clause| match clause {
+            QueryClause::Match(handle) => Some(handle),
+            _ => None,
+        }) {
             if let Ok(AstNode::MatchClause { paths, .. }) = self.arena.get(m_h) {
                 for &p_h in paths {
                     if let Ok(AstNode::PathChain { path_mode, .. }) = self.arena.get(p_h)
@@ -1869,6 +1844,9 @@ impl QueryBuilder {
 
     /// Appends a WHERE predicate expression to the active match block.
     pub fn where_predicate(&mut self, predicate: NodeHandle) -> &mut Self {
+        if self.reject_clause_after_return("WHERE") {
+            return self;
+        }
         self.current_where_predicates.push(predicate);
         self
     }
@@ -2039,7 +2017,7 @@ impl QueryBuilder {
 
     /// Starts a new intermediate `WITH` projection block: `WITH p.name, p.age [WHERE ...]`.
     pub fn r#with(&mut self) -> &mut Self {
-        if self.reject_with_after_later_clause() {
+        if self.reject_clause_after_return("WITH") {
             return self;
         }
         self.flush_current_path();
@@ -2063,7 +2041,7 @@ impl QueryBuilder {
         limit: Option<u64>,
         where_clause: Option<NodeHandle>,
     ) -> &mut Self {
-        if self.reject_with_after_later_clause() {
+        if self.reject_clause_after_return("WITH") {
             return self;
         }
         self.flush_current_path();
@@ -2075,7 +2053,7 @@ impl QueryBuilder {
             limit: limit.map(PaginationValue::Count),
             where_clause,
         });
-        self.with_clauses.push(with_handle);
+        self.clauses.push(QueryClause::With(with_handle));
         self
     }
 
@@ -2295,7 +2273,7 @@ impl QueryBuilder {
 
     /// Adds a `LET variable = expression` linear statement (ISO GQL standard).
     pub fn let_(&mut self, variable: impl Into<String>, expression: NodeHandle) -> &mut Self {
-        if self.reject_clause_after_with("LET", "LET clauses") {
+        if self.reject_clause_after_return("LET") {
             return self;
         }
         self.flush_current_path();
@@ -2303,18 +2281,18 @@ impl QueryBuilder {
             variable: variable.into(),
             expression,
         });
-        self.linear_clauses.push(let_h);
+        self.clauses.push(QueryClause::Linear(let_h));
         self
     }
 
     /// Adds a `FILTER predicate` standalone linear record filter statement (ISO GQL standard).
     pub fn filter_(&mut self, predicate: NodeHandle) -> &mut Self {
-        if self.reject_clause_after_with("FILTER", "FILTER clauses") {
+        if self.reject_clause_after_return("FILTER") {
             return self;
         }
         self.flush_current_path();
         let filter_h = self.arena.alloc(AstNode::FilterClause { predicate });
-        self.linear_clauses.push(filter_h);
+        self.clauses.push(QueryClause::Linear(filter_h));
         self
     }
 
@@ -2357,7 +2335,12 @@ impl QueryBuilder {
                     limit,
                     where_clause,
                 });
-                self.with_clauses.push(with_handle);
+                self.clauses.push(QueryClause::With(with_handle));
+                if !self.current_set_items.is_empty() {
+                    let items = std::mem::take(&mut self.current_set_items);
+                    let set_clause = self.arena.alloc(AstNode::SetClause { items });
+                    self.clauses.push(QueryClause::Mutation(set_clause));
+                }
             } else {
                 self.current_where_predicates.clear();
                 self.order_bys.clear();
@@ -2408,7 +2391,7 @@ impl QueryBuilder {
             match self.clause_mode {
                 Some(ClauseMode::Create) => {
                     let create_handle = self.arena.alloc(AstNode::CreateClause { paths });
-                    self.mutation_clauses.push(create_handle);
+                    self.clauses.push(QueryClause::Mutation(create_handle));
                 }
                 Some(ClauseMode::Merge) => {
                     if !self.current_where_predicates.is_empty() {
@@ -2423,7 +2406,7 @@ impl QueryBuilder {
                         on_create_set,
                         on_match_set,
                     });
-                    self.mutation_clauses.push(merge_handle);
+                    self.clauses.push(QueryClause::Mutation(merge_handle));
                 }
                 _ => {
                     let where_clause = if self.current_where_predicates.is_empty() {
@@ -2454,7 +2437,7 @@ impl QueryBuilder {
                         where_clause,
                     });
 
-                    self.match_clauses.push(match_handle);
+                    self.clauses.push(QueryClause::Match(match_handle));
                 }
             }
         }
@@ -2462,7 +2445,7 @@ impl QueryBuilder {
         if !self.current_set_items.is_empty() {
             let items = std::mem::take(&mut self.current_set_items);
             let set_clause = self.arena.alloc(AstNode::SetClause { items });
-            self.mutation_clauses.push(set_clause);
+            self.clauses.push(QueryClause::Mutation(set_clause));
         }
     }
 
@@ -2473,7 +2456,15 @@ impl QueryBuilder {
     /// "Expression in WITH must be aliased (use AS)". RETURN keeps its
     /// alias-free property projections.
     fn validate_with_projection_aliases(&self) -> Result<()> {
-        for (with_index, &with_handle) in self.with_clauses.iter().enumerate() {
+        for (with_index, with_handle) in self
+            .clauses
+            .iter()
+            .filter_map(|clause| match clause {
+                QueryClause::With(handle) => Some(*handle),
+                _ => None,
+            })
+            .enumerate()
+        {
             let with_node = self.arena.get(with_handle)?;
             let AstNode::WithClause { projections, .. } = with_node else {
                 continue;
@@ -2558,17 +2549,25 @@ impl QueryBuilder {
             Some(ret)
         };
 
+        let mut clauses = std::mem::take(&mut self.clauses);
+        if self.ignore_clause_order {
+            clauses.sort_by_key(|clause| match clause {
+                QueryClause::LoadCsv(_) => 0,
+                QueryClause::Unwind(_) => 1,
+                QueryClause::Match(_) => 2,
+                QueryClause::Linear(_) => 3,
+                QueryClause::With(_) => 4,
+                QueryClause::Mutation(_) => 5,
+                QueryClause::Return(_) => 6,
+            });
+        }
+        if let Some(return_clause) = return_clause {
+            clauses.push(QueryClause::Return(return_clause));
+        }
+
         let root_handle = self.arena.alloc(AstNode::QueryStatement {
             execution_mode: self.execution_mode,
-            clauses: query_clauses_from_builder_parts(
-                self.load_csv,
-                self.unwind_clauses,
-                self.match_clauses,
-                self.linear_clauses,
-                self.with_clauses,
-                self.mutation_clauses,
-                return_clause,
-            ),
+            clauses,
         });
 
         if check_scope {
@@ -2641,7 +2640,9 @@ impl QueryBuilder {
 
     /// Returns true if this query builder contains any mutation clauses (CREATE, MERGE, SET, DELETE, REMOVE).
     pub fn has_mutations(&self) -> bool {
-        !self.mutation_clauses.is_empty()
+        self.clauses
+            .iter()
+            .any(|clause| matches!(clause, QueryClause::Mutation(_)))
             || !self.current_set_items.is_empty()
             || !self.current_on_create_set.is_empty()
             || !self.current_on_match_set.is_empty()
@@ -2690,16 +2691,16 @@ impl QueryBuilder {
         other: &mut QueryBuilder,
         seen_vars: &mut HashSet<String>,
     ) {
-        if self.reject_clause_after_with("MATCH", "all MATCH clauses") {
-            return;
-        }
         other.flush_current_path();
 
         if self.clause_mode.is_none() {
             self.r#match();
         }
 
-        for &match_handle in &other.match_clauses {
+        for match_handle in other.clauses.iter().filter_map(|clause| match clause {
+            QueryClause::Match(handle) => Some(*handle),
+            _ => None,
+        }) {
             let (paths, where_clause) = match other.arena.get(match_handle) {
                 Ok(AstNode::MatchClause {
                     paths,
@@ -2883,38 +2884,6 @@ fn remap_query_clause(clause: QueryClause, offset: u32) -> QueryClause {
         QueryClause::Mutation(handle) => QueryClause::Mutation(remap_handle(handle, offset)),
         QueryClause::Return(handle) => QueryClause::Return(remap_handle(handle, offset)),
     }
-}
-
-fn query_clauses_from_builder_parts(
-    load_csv: Option<NodeHandle>,
-    unwinds: Vec<NodeHandle>,
-    matches: Vec<NodeHandle>,
-    linear_clauses: Vec<NodeHandle>,
-    with_clauses: Vec<NodeHandle>,
-    mutations: Vec<NodeHandle>,
-    return_clause: Option<NodeHandle>,
-) -> Vec<QueryClause> {
-    let mut clauses = Vec::with_capacity(
-        usize::from(load_csv.is_some())
-            + unwinds.len()
-            + matches.len()
-            + linear_clauses.len()
-            + with_clauses.len()
-            + mutations.len()
-            + usize::from(return_clause.is_some()),
-    );
-    if let Some(handle) = load_csv {
-        clauses.push(QueryClause::LoadCsv(handle));
-    }
-    clauses.extend(unwinds.into_iter().map(QueryClause::Unwind));
-    clauses.extend(matches.into_iter().map(QueryClause::Match));
-    clauses.extend(linear_clauses.into_iter().map(QueryClause::Linear));
-    clauses.extend(with_clauses.into_iter().map(QueryClause::With));
-    clauses.extend(mutations.into_iter().map(QueryClause::Mutation));
-    if let Some(handle) = return_clause {
-        clauses.push(QueryClause::Return(handle));
-    }
-    clauses
 }
 
 fn remap_ast_node(node: &mut AstNode, offset: u32) {
