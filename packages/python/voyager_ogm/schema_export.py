@@ -208,7 +208,7 @@ def diff_schemas(
         edition: Optional server edition (e.g. ``community`` or ``enterprise`` for Neo4j).
 
     Returns:
-        Dict with ``engine`` and ``changes`` (list of classified change dicts).
+        Dict with ``engine_target`` and ``changes`` (list of classified change dicts).
     """
     from voyager_ogm._voyager_rs import diff_schemas_json
 

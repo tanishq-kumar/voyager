@@ -222,9 +222,11 @@ voyager doctor --uri redis://localhost:6379
 
 Without `--uri` it reports the CLI and engine versions, the driver protocol
 features compiled into the binary, and the supported dialects. With `--uri` it
-connects through `voyager-drivers`, pings the server, and reports the protocol,
-server version, matching dialect and ping round-trip latency. Passwords come
-from `--password-env` or the URI userinfo, never from the command line.
+connects through `voyager-drivers`, pings the server, and reports the server
+product (`engine`), the stable wire label (`protocol`), the negotiated detail
+(`protocol_detail`), server version, matching dialect and ping round-trip
+latency. Passwords come from `--password-env` or the URI userinfo, never from
+the command line.
 
 `introspect` prints a live database's graph schema (Neo4j, Memgraph, FalkorDB
 and PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) property graphs) as text, or with `--format json` in the shape

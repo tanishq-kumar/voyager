@@ -88,6 +88,11 @@ fn own(schema: &Value, prefix: &str) -> Value {
         )
     };
     let starts = |value: &Value| value.as_str().is_some_and(|s| s.starts_with(prefix));
+    let mut source = schema["source"].clone();
+    if let Some(source) = source.as_object_mut() {
+        // `protocol` is a CLI-only addition; the library result does not carry it.
+        source.remove("protocol");
+    }
     json!({
         "schema_version": schema["schema_version"],
         "nodes": keep("nodes", &|item| starts(&item["name"])),
@@ -98,7 +103,7 @@ fn own(schema: &Value, prefix: &str) -> Value {
                 .as_array()
                 .is_some_and(|labels| labels.iter().any(starts))
         }),
-        "source": schema["source"],
+        "source": source,
         "confidence": schema["confidence"],
         "physical": schema["physical"],
     })

@@ -130,6 +130,7 @@ pub struct MigrationPlan {
     /// `upgrade` or `downgrade`.
     pub direction: MigrationDirection,
     /// Target engine profile.
+    #[serde(rename = "engine_target")]
     pub engine: EngineTarget,
     /// Current applied head revision before this plan (`None` when empty).
     #[serde(default)]

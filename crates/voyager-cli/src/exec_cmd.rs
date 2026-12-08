@@ -16,7 +16,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use voyager_drivers::{
     AsyncConnection, CancelHandle, CompiledQueryDriverExt, ConnectOptions, DatabaseProtocol,
-    ExecuteOptions, NativeClient, ParamValue, ParsedUri, ResultMode, ResultStream, StreamOptions,
+    ExecuteOptions, NativeClient, ParamValue, ParsedUri, ResultMode, ResultStream, ServerInfo,
+    StreamOptions,
 };
 use voyager_ogm::CompiledQuery;
 use voyager_ogm::ast::{
@@ -79,6 +80,11 @@ impl ShellArgs {
     #[cfg(feature = "shell")]
     pub(crate) fn initial_format(&self) -> QueryFormat {
         self.format.unwrap_or(QueryFormat::Table)
+    }
+
+    /// Startup failures honour `-f json`; other shell result formats stay textual.
+    pub(crate) fn output_format(&self) -> Option<OutputFormat> {
+        self.format.map(query_format_output)
     }
 }
 
@@ -258,6 +264,74 @@ impl Drop for ActiveCancelGuard {
     }
 }
 
+/// Structured failure for Ctrl-C cancellation.
+pub(crate) fn cancellation_failure(command: &str) -> Failure {
+    Failure::new(voyager_ogm::ErrorCode::Cancelled, "cancelled by user").with_command(command)
+}
+
+/// Runs a command future under a fresh active cancel handle, so Ctrl-C during
+/// connect or handshake aborts promptly and reports `CANCELLED`.
+pub(crate) async fn run_with_cancel<T, F>(command: &str, future: F) -> Result<T, Failure>
+where
+    F: std::future::Future<Output = Result<T, Failure>>,
+{
+    let cancel = CancelHandle::new();
+    let _active = ActiveCancelGuard::install(cancel.clone());
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(cancellation_failure(command)),
+        result = future => result,
+    }
+}
+
+/// Wire-protocol label shared by every JSON reporting surface.
+pub(crate) fn protocol_label(protocol: DatabaseProtocol) -> &'static str {
+    match protocol {
+        DatabaseProtocol::Bolt => "bolt",
+        DatabaseProtocol::Postgres => "postgres",
+        DatabaseProtocol::Redis => "redis",
+        DatabaseProtocol::DuckDb => "duckdb",
+    }
+}
+
+/// Server-product label from the handshake when available, else from the protocol.
+pub(crate) fn engine_product(
+    protocol: DatabaseProtocol,
+    uses_age: bool,
+    info: Option<&ServerInfo>,
+) -> &'static str {
+    if uses_age {
+        return "age";
+    }
+    if let Some(product) = info.and_then(|info| info.product.as_deref()) {
+        let product = product.to_ascii_lowercase();
+        if product.contains("neo4j") {
+            return "neo4j";
+        }
+        if product.contains("memgraph") {
+            return "memgraph";
+        }
+        if product.contains("falkor") {
+            return "falkordb";
+        }
+        if product.contains("age") {
+            return "age";
+        }
+        if product.contains("postgres") {
+            return "postgresql";
+        }
+        if product.contains("duckdb") {
+            return "duckdb";
+        }
+    }
+    match protocol {
+        DatabaseProtocol::Bolt => "neo4j",
+        DatabaseProtocol::Postgres => "postgresql",
+        DatabaseProtocol::Redis => "falkordb",
+        DatabaseProtocol::DuckDb => "duckdb",
+    }
+}
+
 pub(crate) async fn run_exec(
     args: ExecArgs,
     env_file: Option<PathBuf>,
@@ -295,7 +369,8 @@ pub(crate) async fn run_exec(
     );
     // Validate and create the destination before executing anything so a bad path
     // cannot run (or mutate) the database first.
-    let mut sink = RowSink::new(args.output.output.as_deref()).map_err(io_failure)?;
+    let mut sink = RowSink::new_for("exec", args.output.output.as_deref())
+        .map_err(|error| io_failure("exec", args.output.output.as_deref(), error))?;
 
     let client = NativeClient::new_with_options(
         &resolved.parsed.raw,
@@ -311,7 +386,7 @@ pub(crate) async fn run_exec(
 
     let cancel = CancelHandle::new();
     let _active = ActiveCancelGuard::install(cancel.clone());
-    let mut exec_options = ExecuteOptions::default().with_cancel(cancel);
+    let mut exec_options = ExecuteOptions::default().with_cancel(cancel.clone());
     if let Some(timeout) = timeout {
         exec_options = exec_options.with_timeout(timeout);
     }
@@ -319,21 +394,48 @@ pub(crate) async fn run_exec(
         exec_options = exec_options.with_read_only(true);
     }
 
+    // Resolve the server product before streaming so the JSON document can name
+    // both the wire protocol and the detected engine.
+    let server_info = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(cancellation_failure("exec")),
+        info = client.server_info() => info.ok(),
+    };
+    let meta = ExecutionMeta {
+        engine: engine_product(
+            resolved.parsed.protocol,
+            connection_uses_age(&resolved),
+            server_info.as_ref(),
+        ),
+        protocol: protocol_label(resolved.parsed.protocol),
+    };
+
     let fetch_size = cap
         .and_then(|cap| usize::try_from(cap).ok())
         .filter(|cap| *cap > 0)
         .unwrap_or(voyager_drivers::DEFAULT_STREAM_FETCH_SIZE);
-    let mut stream = client
-        .stream_with_options(
+    let mut stream = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(cancellation_failure("exec")),
+        stream = client.stream_with_options(
             &input.statement,
             &input.params,
             StreamOptions::new(fetch_size),
             &exec_options,
-        )
-        .await
-        .map_err(|error| net_failure_with_statement("exec", error, &input.statement))?;
+        ) => stream
+            .map_err(|error| net_failure_with_statement("exec", error, &input.statement))?,
+    };
 
-    let result = write_rows(&mut stream, format, cap, &input.statement, out, &mut sink).await;
+    let result = write_rows_with_meta(
+        &mut stream,
+        format,
+        cap,
+        &input.statement,
+        out,
+        &mut sink,
+        &meta,
+    )
+    .await;
     let _ = stream.close().await;
     let _ = client.close().await;
     result
@@ -354,10 +456,11 @@ pub(crate) async fn run_explain(
     enforce_analyze_governance(&resolved, "explain", &input, args.analyze)?;
 
     let timeout = args.timeout.as_deref().map(parse_duration).transpose()?;
-    let mut sink = RowSink::new(args.output.as_deref()).map_err(io_failure)?;
+    let mut sink = RowSink::new_for("explain", args.output.as_deref())
+        .map_err(|error| io_failure("explain", args.output.as_deref(), error))?;
     let cancel = CancelHandle::new();
     let _active = ActiveCancelGuard::install(cancel.clone());
-    let mut options = ExecuteOptions::default().with_cancel(cancel);
+    let mut options = ExecuteOptions::default().with_cancel(cancel.clone());
     if let Some(timeout) = timeout {
         options = options.with_timeout(timeout);
     }
@@ -365,11 +468,27 @@ pub(crate) async fn run_explain(
         options = options.with_read_only(true);
     }
 
-    let plan = explain_plan(&resolved, &input, args.analyze, &options).await?;
+    let plan_result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(cancellation_failure("explain")),
+        result = explain_plan(&resolved, &input, args.analyze, &options) => result?,
+    };
+    let plan = plan_result.plan;
     let mut payload = Map::new();
     payload.insert(
         "engine".to_string(),
-        Value::String(engine_label(resolved.parsed.protocol).to_string()),
+        Value::String(
+            engine_product(
+                resolved.parsed.protocol,
+                connection_uses_age(&resolved),
+                Some(&plan_result.server_info),
+            )
+            .to_string(),
+        ),
+    );
+    payload.insert(
+        "protocol".to_string(),
+        Value::String(protocol_label(resolved.parsed.protocol).to_string()),
     );
     payload.insert(
         "mode".to_string(),
@@ -417,15 +536,28 @@ pub(crate) async fn run_explain(
             write_sink(&mut sink, &text)?;
         }
     }
-    sink.commit().map_err(io_failure)?;
+    sink.commit().map_err(|error| sink_error(&sink, error))?;
     Ok(())
 }
 
-pub(crate) fn io_failure(error: io::Error) -> Failure {
-    Failure::new(
-        voyager_ogm::ErrorCode::IoError,
-        format!("cannot write output: {error}"),
-    )
+pub(crate) fn io_failure(command: &str, path: Option<&Path>, error: io::Error) -> Failure {
+    let code = match error.kind() {
+        io::ErrorKind::NotFound
+        | io::ErrorKind::NotADirectory
+        | io::ErrorKind::IsADirectory
+        | io::ErrorKind::PermissionDenied
+        | io::ErrorKind::InvalidInput => voyager_ogm::ErrorCode::InvalidPath,
+        _ => voyager_ogm::ErrorCode::IoError,
+    };
+    let message = match path {
+        Some(path) => format!("cannot write output '{}': {error}", path.display()),
+        None => format!("cannot write output: {error}"),
+    };
+    let failure = Failure::new(code, message).with_command(command);
+    match path {
+        Some(path) => failure.with_context("path", Value::String(path.display().to_string())),
+        None => failure,
+    }
 }
 
 pub(crate) fn resolve_connection(
@@ -833,6 +965,14 @@ pub(crate) fn enforce_analyze_governance(
     Ok(())
 }
 
+/// Detected engine and wire protocol written into `exec` JSON documents.
+#[derive(Clone, Copy, Debug)]
+struct ExecutionMeta<'a> {
+    engine: &'a str,
+    protocol: &'a str,
+}
+
+#[cfg(test)]
 async fn write_rows(
     stream: &mut ResultStream<Box<dyn AsyncConnection>>,
     format: QueryFormat,
@@ -840,6 +980,22 @@ async fn write_rows(
     statement: &str,
     out: &OutputWriter,
     sink: &mut RowSink,
+) -> Result<(), Failure> {
+    let meta = ExecutionMeta {
+        engine: "neo4j",
+        protocol: "bolt",
+    };
+    write_rows_with_meta(stream, format, cap, statement, out, sink, &meta).await
+}
+
+async fn write_rows_with_meta(
+    stream: &mut ResultStream<Box<dyn AsyncConnection>>,
+    format: QueryFormat,
+    cap: Option<u64>,
+    statement: &str,
+    out: &OutputWriter,
+    sink: &mut RowSink,
+    meta: &ExecutionMeta<'_>,
 ) -> Result<(), Failure> {
     let columns = stream.columns().to_vec();
     let (json_columns, renamed_columns) = disambiguate_columns(&columns);
@@ -854,7 +1010,14 @@ async fn write_rows(
     match format {
         QueryFormat::Json => {
             let columns_json = serde_json::to_string(&json_columns).unwrap_or_else(|_| "[]".into());
-            write_sink(sink, &format!("{{\"columns\":{columns_json},\"rows\":["))?;
+            write_sink(
+                sink,
+                &format!(
+                    "{{\"engine\":{},\"protocol\":{},\"columns\":{columns_json},\"rows\":[",
+                    serde_json::to_string(meta.engine).unwrap_or_else(|_| "null".into()),
+                    serde_json::to_string(meta.protocol).unwrap_or_else(|_| "null".into()),
+                ),
+            )?;
         }
         QueryFormat::Csv => {
             let mut header = String::new();
@@ -880,7 +1043,7 @@ async fn write_rows(
             Ok(None) => break,
             Err(error) => {
                 let failure = net_failure_with_statement("exec", error, statement);
-                close_json_after_error(sink, format, row_count, out, &failure);
+                close_json_after_error(sink, format, row_count, out);
                 return Err(failure);
             }
         };
@@ -939,7 +1102,7 @@ async fn write_rows(
                 truncated = true;
             }
         }
-        sink.flush().map_err(sink_error)?;
+        sink.flush().map_err(|error| sink_error(sink, error))?;
     }
 
     // Only report truncation when a row was actually dropped: peek past the cap
@@ -955,7 +1118,7 @@ async fn write_rows(
                 Ok(None) => break,
                 Err(error) => {
                     let failure = net_failure_with_statement("exec", error, statement);
-                    close_json_after_error(sink, format, row_count, out, &failure);
+                    close_json_after_error(sink, format, row_count, out);
                     return Err(failure);
                 }
             }
@@ -1000,8 +1163,8 @@ async fn write_rows(
         }
         _ => {}
     }
-    sink.flush().map_err(sink_error)?;
-    sink.commit().map_err(sink_error)?;
+    sink.flush().map_err(|error| sink_error(sink, error))?;
+    sink.commit().map_err(|error| sink_error(sink, error))?;
     Ok(())
 }
 
@@ -1103,17 +1266,16 @@ fn close_json_after_error(
     format: QueryFormat,
     row_count: usize,
     out: &OutputWriter,
-    failure: &Failure,
 ) {
     if format != QueryFormat::Json || !sink.is_stdout() {
         return;
     }
-    // Standard output cannot be rolled back: close the array and carry the coded
-    // failure in the shared error shape so the document stays valid JSON.
+    // Standard output cannot be rolled back: close the array and mark the
+    // document aborted. The single error object is written to stderr by the
+    // command's failure path, never duplicated on stdout.
     let suffix = format!(
-        "],\"row_count\":{row_count},\"truncated\":false,\"warnings\":{},\"error\":{}}}\n",
+        "],\"row_count\":{row_count},\"truncated\":true,\"aborted\":true,\"warnings\":{}}}\n",
         crate::render_json(&Value::Array(out.warning_values())),
-        crate::render_json(&failure.to_json_value())
     );
     let _ = sink.write_all(suffix.as_bytes());
     let _ = sink.flush();
@@ -1142,11 +1304,8 @@ fn disambiguate_columns(columns: &[String]) -> (Vec<String>, bool) {
     (output, renamed)
 }
 
-fn sink_error(error: io::Error) -> Failure {
-    Failure::new(
-        voyager_ogm::ErrorCode::IoError,
-        format!("cannot write output: {error}"),
-    )
+fn sink_error(sink: &RowSink, error: io::Error) -> Failure {
+    io_failure(sink.command(), sink.path(), error)
 }
 
 fn row_object(columns: &[String], row: &[voyager_drivers::ResultValue]) -> Value {
@@ -1194,7 +1353,8 @@ pub(crate) fn csv_field(value: &str) -> String {
 }
 
 pub(crate) fn write_sink(sink: &mut RowSink, text: &str) -> Result<(), Failure> {
-    sink.write_all(text.as_bytes()).map_err(sink_error)
+    sink.write_all(text.as_bytes())
+        .map_err(|error| sink_error(sink, error))
 }
 
 pub(crate) fn parse_duration(raw: &str) -> Result<Duration, Failure> {
@@ -1261,6 +1421,7 @@ pub(crate) fn connect_database(connection: &ResolvedConnection) -> Option<String
     }
 }
 
+#[cfg(feature = "shell")]
 pub(crate) fn engine_label(protocol: voyager_drivers::DatabaseProtocol) -> &'static str {
     match protocol {
         voyager_drivers::DatabaseProtocol::Bolt => "bolt",
@@ -1270,12 +1431,17 @@ pub(crate) fn engine_label(protocol: voyager_drivers::DatabaseProtocol) -> &'sta
     }
 }
 
+pub(crate) struct ExplainResult {
+    pub(crate) plan: Value,
+    pub(crate) server_info: ServerInfo,
+}
+
 pub(crate) async fn explain_plan(
     connection: &ResolvedConnection,
     input: &ResolvedInput,
     analyze: bool,
     options: &ExecuteOptions,
-) -> Result<Value, Failure> {
+) -> Result<ExplainResult, Failure> {
     match connection.parsed.protocol {
         voyager_drivers::DatabaseProtocol::Redis => {
             explain_falkordb(connection, input, analyze, options).await
@@ -1286,15 +1452,15 @@ pub(crate) async fn explain_plan(
                 if analyze { "PROFILE" } else { "EXPLAIN" },
                 input.statement
             );
-            let (rows, summary_plan) =
+            let (rows, summary_plan, server_info) =
                 execute_plan_rows(connection, &statement, &input.params, options, false, false)
                     .await?;
-            if let Some(plan) = summary_plan {
-                return Ok(serde_json::from_str(&plan).unwrap_or(Value::Null));
-            }
-            Ok(Value::Array(
-                rows.into_iter().flat_map(plan_cells).collect(),
-            ))
+            let plan = if let Some(plan) = summary_plan {
+                serde_json::from_str(&plan).unwrap_or(Value::Null)
+            } else {
+                Value::Array(rows.into_iter().flat_map(plan_cells).collect())
+            };
+            Ok(ExplainResult { plan, server_info })
         }
         voyager_drivers::DatabaseProtocol::Postgres => {
             // Keep the client splitter as an early, friendlier error before sending the
@@ -1322,7 +1488,7 @@ pub(crate) async fn explain_plan(
                 "EXPLAIN (FORMAT JSON)"
             };
             let statement = format!("{format} {}", input.statement);
-            let (rows, _) = execute_plan_rows(
+            let (rows, _, server_info) = execute_plan_rows(
                 connection,
                 &statement,
                 &input.params,
@@ -1352,7 +1518,7 @@ pub(crate) async fn explain_plan(
             {
                 plan = items.pop().unwrap_or(Value::Null);
             }
-            Ok(plan)
+            Ok(ExplainResult { plan, server_info })
         }
         voyager_drivers::DatabaseProtocol::DuckDb => Err(Failure::new(
             voyager_ogm::ErrorCode::UnsupportedFeature,
@@ -1392,7 +1558,14 @@ async fn execute_plan_rows(
     options: &ExecuteOptions,
     rollback_after: bool,
     single_statement_protocol: bool,
-) -> Result<(Vec<Vec<voyager_drivers::ResultValue>>, Option<String>), Failure> {
+) -> Result<
+    (
+        Vec<Vec<voyager_drivers::ResultValue>>,
+        Option<String>,
+        ServerInfo,
+    ),
+    Failure,
+> {
     let mut conn = voyager_drivers::connect_any_with_options(
         &connection.parsed.raw,
         ConnectOptions {
@@ -1404,6 +1577,7 @@ async fn execute_plan_rows(
     )
     .await
     .map_err(|error| net_failure("explain", error))?;
+    let server_info = conn.server_info();
     if rollback_after && let Err(error) = conn.begin_transaction().await {
         let _ = conn.close().await;
         return Err(net_failure("explain", error));
@@ -1423,7 +1597,7 @@ async fn execute_plan_rows(
                 .result_rows
                 .map(|rows| (*rows).clone())
                 .unwrap_or_default();
-            (rows, plan)
+            (rows, plan, server_info)
         });
     if rollback_after {
         let _ = conn.rollback_transaction().await;
@@ -1461,10 +1635,11 @@ async fn explain_falkordb(
     input: &ResolvedInput,
     analyze: bool,
     options: &ExecuteOptions,
-) -> Result<Value, Failure> {
+) -> Result<ExplainResult, Failure> {
     let mut conn = voyager_drivers::RedisConnection::connect(&connection.parsed)
         .await
         .map_err(|error| net_failure("explain", error))?;
+    let server_info = voyager_drivers::AsyncConnection::server_info(&conn);
     // GRAPH.PROFILE executes the statement and has no read-only server-side mode.
     // The CLI governance only lets a read-only profile reach this path for compiled
     // input whose metadata proves it is non-mutating; EXPLAIN itself is read-only.
@@ -1489,7 +1664,10 @@ async fn explain_falkordb(
         .map_err(|error| net_failure_with_statement("explain", error, &input.statement));
     let _ = conn.close().await;
     let response = response?;
-    Ok(resp_plan_value(&response))
+    Ok(ExplainResult {
+        plan: resp_plan_value(&response),
+        server_info,
+    })
 }
 
 #[cfg(not(feature = "redis"))]
@@ -1498,7 +1676,7 @@ async fn explain_falkordb(
     _input: &ResolvedInput,
     _analyze: bool,
     _options: &ExecuteOptions,
-) -> Result<Value, Failure> {
+) -> Result<ExplainResult, Failure> {
     Err(Failure::new(
         voyager_ogm::ErrorCode::UnsupportedFeature,
         "this build has no FalkorDB support (enable the redis Cargo feature)",
@@ -1631,40 +1809,72 @@ fn input_document_error(message: impl Into<String>) -> Failure {
 }
 
 pub(crate) enum RowSink {
-    Stdout(io::Stdout),
-    File(crate::output::AtomicFileWriter),
+    Stdout {
+        command: &'static str,
+        stdout: io::Stdout,
+    },
+    File {
+        command: &'static str,
+        path: PathBuf,
+        writer: crate::output::AtomicFileWriter,
+    },
 }
 
 impl RowSink {
+    #[cfg(test)]
     pub(crate) fn new(output: Option<&Path>) -> io::Result<Self> {
+        Self::new_for("exec", output)
+    }
+
+    pub(crate) fn new_for(command: &'static str, output: Option<&Path>) -> io::Result<Self> {
         match output {
-            None => Ok(Self::Stdout(io::stdout())),
-            Some(path) => Ok(Self::File(crate::output::open_atomic_file(path)?)),
+            None => Ok(Self::Stdout {
+                command,
+                stdout: io::stdout(),
+            }),
+            Some(path) => Ok(Self::File {
+                command,
+                path: path.to_path_buf(),
+                writer: crate::output::open_atomic_file(path)?,
+            }),
         }
     }
 
     fn is_stdout(&self) -> bool {
-        matches!(self, Self::Stdout(_))
+        matches!(self, Self::Stdout { .. })
+    }
+
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Stdout { .. } => None,
+            Self::File { path, .. } => Some(path.as_path()),
+        }
+    }
+
+    fn command(&self) -> &'static str {
+        match self {
+            Self::Stdout { command, .. } | Self::File { command, .. } => command,
+        }
     }
 
     pub(crate) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self {
-            Self::Stdout(stdout) => stdout.write_all(bytes),
-            Self::File(writer) => writer.write_all(bytes),
+            Self::Stdout { stdout, .. } => stdout.write_all(bytes),
+            Self::File { writer, .. } => writer.write_all(bytes),
         }
     }
 
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Stdout(stdout) => stdout.flush(),
-            Self::File(writer) => writer.flush(),
+            Self::Stdout { stdout, .. } => stdout.flush(),
+            Self::File { writer, .. } => writer.flush(),
         }
     }
 
     pub(crate) fn commit(&mut self) -> io::Result<()> {
         match self {
-            Self::Stdout(stdout) => stdout.flush(),
-            Self::File(writer) => writer.commit(),
+            Self::Stdout { stdout, .. } => stdout.flush(),
+            Self::File { writer, .. } => writer.commit(),
         }
     }
 }

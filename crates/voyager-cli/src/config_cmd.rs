@@ -230,6 +230,20 @@ pub(crate) fn run_config(
                     // list and let `out.json` add the converted warnings.
                     if let Some(document) = payload.as_object_mut() {
                         document.remove("warnings");
+                        if let Some(uri) = redacted.effective.uri.as_deref()
+                            && let Ok(parsed) = voyager_drivers::ParsedUri::parse(uri)
+                        {
+                            // `config show` never handshakes, so the server product is
+                            // unknown; report it as null instead of guessing from the
+                            // wire protocol.
+                            document.insert("engine".to_string(), Value::Null);
+                            document.insert(
+                                "protocol".to_string(),
+                                Value::String(
+                                    crate::exec_cmd::protocol_label(parsed.protocol).to_string(),
+                                ),
+                            );
+                        }
                         if let Some(proj) =
                             document.get_mut("project").and_then(|v| v.as_object_mut())
                             && redacted.project.schema_command.is_some()

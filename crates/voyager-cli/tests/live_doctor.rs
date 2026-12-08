@@ -60,7 +60,7 @@ fn live_doctor_checks_neo4j() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let text = stdout(&output);
-    assert!(text.contains("protocol: Bolt v"), "{text}");
+    assert!(text.contains("protocol: bolt (Bolt v"), "{text}");
     assert!(text.contains("server version: Neo4j"), "{text}");
     assert!(text.contains("dialect: cypher"), "{text}");
     assert!(
@@ -84,7 +84,7 @@ fn live_doctor_checks_memgraph_without_credentials() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let text = stdout(&output);
-    assert!(text.contains("protocol: Bolt v"), "{text}");
+    assert!(text.contains("protocol: bolt (Bolt v"), "{text}");
     assert!(text.contains("server version:"), "{text}");
     assert!(text.to_lowercase().contains("memgraph"), "{text}");
     assert!(text.contains("dialect: cypher"), "{text}");
@@ -109,7 +109,7 @@ fn live_doctor_checks_falkordb_without_credentials() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let text = stdout(&output);
-    assert!(text.contains("protocol: Redis/RESP"), "{text}");
+    assert!(text.contains("protocol: redis (Redis/RESP"), "{text}");
     assert!(text.contains("server version:"), "{text}");
     assert!(text.contains("dialect: falkordb"), "{text}");
     assert!(
@@ -140,7 +140,10 @@ fn live_doctor_checks_apache_age() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let text = stdout(&output);
-    assert!(text.contains("protocol: PostgreSQL wire"), "{text}");
+    assert!(
+        text.contains("protocol: postgres (PostgreSQL wire"),
+        "{text}"
+    );
     assert!(text.contains("server version: 18"), "{text}");
     assert!(text.contains("database: voyager_graph"), "{text}");
     assert!(text.contains("dialect: age"), "{text}");
@@ -175,7 +178,10 @@ fn live_doctor_checks_postgresql_19() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let text = stdout(&output);
-    assert!(text.contains("protocol: PostgreSQL wire"), "{text}");
+    assert!(
+        text.contains("protocol: postgres (PostgreSQL wire"),
+        "{text}"
+    );
     assert!(text.contains("server version: 19"), "{text}");
     assert!(text.contains("database: voyager_graph"), "{text}");
     assert!(text.contains("dialect: sql_pgq"), "{text}");
@@ -212,19 +218,19 @@ fn live_doctor_checks_tls_endpoints() {
         (
             7687,
             format!("bolt+s://neo4j:voyagerpass123@{h}:7687?tls_ca_file={ca}"),
-            "protocol: Bolt v",
+            "protocol: bolt (Bolt v",
         ),
         (
             6380,
             format!("rediss://{h}:6380?tls_ca_file={ca}"),
-            "protocol: Redis/RESP",
+            "protocol: redis (Redis/RESP",
         ),
         (
             5456,
             format!(
                 "postgresql://postgres:voyagerpass123@{h}:5456/voyager_graph?sslmode=verify-full&sslrootcert={ca}"
             ),
-            "protocol: PostgreSQL wire",
+            "protocol: postgres (PostgreSQL wire",
         ),
     ];
     for (port, uri, protocol) in checks {
