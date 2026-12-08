@@ -3,7 +3,7 @@
 //! Generates parameterized batch queries leveraging `UNWIND $batch AS row`
 //! for million-row bulk creations and upserts across graph dialects.
 
-use crate::ast::{AstNode, Direction, ExecutionMode, LabelExpression, QueryAstArena};
+use crate::ast::{AstNode, Direction, ExecutionMode, LabelExpression, QueryAstArena, QueryClause};
 use crate::compile::{CompileOptions, Dialect};
 use crate::error::{Error, Result};
 use crate::visitor::CompiledQuery;
@@ -118,13 +118,9 @@ pub fn compile_bulk_create_with_graph(
 
     let root_handle = arena.alloc(AstNode::QueryStatement {
         execution_mode: ExecutionMode::Normal,
-        load_csv: None,
-        unwinds: vec![unwind_handle],
-        matches: Vec::new(),
-        linear_clauses: Vec::new(),
-        with_clauses: Vec::new(),
-        mutations,
-        return_clause: None,
+        clauses: std::iter::once(QueryClause::Unwind(unwind_handle))
+            .chain(mutations.into_iter().map(QueryClause::Mutation))
+            .collect(),
     });
 
     emit_bulk_query(dialect, graph_name, &arena, root_handle)
@@ -297,13 +293,10 @@ pub fn compile_bulk_merge_split(config: &BulkMergeConfig<'_>) -> Result<Compiled
 
     let root_handle = arena.alloc(AstNode::QueryStatement {
         execution_mode: ExecutionMode::Normal,
-        load_csv: None,
-        unwinds: vec![unwind_handle],
-        matches: Vec::new(),
-        linear_clauses: Vec::new(),
-        with_clauses: Vec::new(),
-        mutations: vec![merge_handle],
-        return_clause: None,
+        clauses: vec![
+            QueryClause::Unwind(unwind_handle),
+            QueryClause::Mutation(merge_handle),
+        ],
     });
 
     emit_bulk_query(dialect, graph_name, &arena, root_handle)
@@ -455,13 +448,13 @@ pub fn compile_bulk_create_rel_with_config(config: &BulkRelConfig<'_>) -> Result
 
     let root_handle = arena.alloc(AstNode::QueryStatement {
         execution_mode: ExecutionMode::Normal,
-        load_csv: None,
-        unwinds: vec![unwind_handle],
-        matches: vec![match_handle],
-        linear_clauses: Vec::new(),
-        with_clauses: Vec::new(),
-        mutations,
-        return_clause: None,
+        clauses: [
+            QueryClause::Unwind(unwind_handle),
+            QueryClause::Match(match_handle),
+        ]
+        .into_iter()
+        .chain(mutations.into_iter().map(QueryClause::Mutation))
+        .collect(),
     });
 
     emit_bulk_query(config.dialect, config.graph_name, &arena, root_handle)

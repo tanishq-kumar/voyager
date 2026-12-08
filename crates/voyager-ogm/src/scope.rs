@@ -38,7 +38,9 @@
 
 use std::collections::HashSet;
 
-use crate::ast::{AggregationFunc, AstNode, NodeHandle, ProjectionItem, QueryAstArena};
+use crate::ast::{
+    AggregationFunc, AstNode, NodeHandle, ProjectionItem, QueryAstArena, QueryClause,
+};
 use crate::error::{Error, Result};
 
 /// Expression nesting budget mirrored from the Query Spec consumer.
@@ -462,172 +464,205 @@ impl ScopeValidator<'_> {
             return Ok(());
         }
         let node = self.arena.get(handle)?;
-        let AstNode::QueryStatement {
-            load_csv,
-            unwinds,
-            matches,
-            linear_clauses,
-            with_clauses,
-            mutations,
-            return_clause,
-            ..
-        } = node
-        else {
+        let AstNode::QueryStatement { clauses, .. } = node else {
             return self.validate_subquery_node(handle, parent, depth);
         };
 
         let mut scope = parent.clone();
-
-        if let Some(load_csv) = load_csv
-            && let AstNode::LoadCsvClause { alias, .. } = self.arena.get(*load_csv)?
-        {
-            scope.bind(alias);
-        }
-
-        for &unwind in unwinds {
-            if let AstNode::UnwindClause { expression, alias } = self.arena.get(unwind)? {
-                self.validate_expr(*expression, &scope, Clause::Unwind, None, depth + 1)?;
-                scope.bind(alias);
-            }
-        }
-
-        for &match_clause in matches {
-            self.validate_match_clause(match_clause, &mut scope, depth)?;
-        }
-
-        for &entry in linear_clauses {
-            match self.arena.get(entry)? {
-                AstNode::LetClause {
-                    variable,
-                    expression,
-                } => {
-                    self.validate_expr(*expression, &scope, Clause::LinearLet, None, depth + 1)?;
-                    scope.bind(variable);
-                }
-                AstNode::FilterClause { predicate } => {
-                    self.validate_expr(*predicate, &scope, Clause::LinearFilter, None, depth + 1)?;
-                }
-                _ => {}
-            }
-        }
-
         let mut last_with: Option<usize> = None;
-        for (index, &with_clause) in with_clauses.iter().enumerate() {
-            let AstNode::WithClause {
-                distinct,
-                projections,
-                order_by,
-                where_clause,
-                ..
-            } = self.arena.get(with_clause)?
-            else {
-                continue;
-            };
-            let before = scope.clone();
-            let only_projected =
-                *distinct || projections.iter().any(|item| item.aggregation.is_some());
-            let mut projected = Scope::empty(before.valid_identifiers);
-            for item in projections {
-                self.validate_projection_item(
-                    item,
-                    &before,
-                    Clause::WithProjection { index },
-                    last_with,
-                    depth,
-                )?;
-                if let Some(name) = self.projection_output(item) {
-                    projected.bind(&name);
-                }
-            }
-            if let Some(where_clause) = where_clause {
-                let mut where_scope = projected.clone();
-                if !only_projected {
-                    where_scope.include(&before);
-                }
-                self.validate_where(
-                    *where_clause,
-                    &where_scope,
-                    Clause::WithWhere {
-                        index,
-                        only_projected,
-                    },
-                    last_with,
-                    only_projected.then_some(projections.as_slice()),
-                    depth,
-                )?;
-            }
-            for &(expression, _) in order_by {
-                let mut order_scope = projected.clone();
-                if !only_projected {
-                    order_scope.include(&before);
-                }
-                if only_projected
-                    && self.expression_is_derivable(expression, projections, &order_scope, 0)
-                {
-                    continue;
-                }
-                self.validate_expr(
-                    expression,
-                    &order_scope,
-                    Clause::WithOrderBy {
-                        index,
-                        only_projected,
-                    },
-                    last_with,
-                    depth + 1,
-                )?;
-            }
-            scope = projected;
-            last_with = Some(index);
-        }
+        let mut with_index = 0usize;
+        let mut seen_load_csv = false;
+        let mut seen_return = false;
 
-        for &mutation in mutations {
-            self.validate_mutation(mutation, &mut scope, last_with, depth)?;
-        }
-
-        if let Some(return_clause) = return_clause
-            && let AstNode::ReturnClause {
-                distinct,
-                projections,
-                order_by,
-                ..
-            } = self.arena.get(*return_clause)?
-        {
-            let mut return_names = Vec::new();
-            for item in projections {
-                self.validate_projection_item(item, &scope, Clause::Return, last_with, depth)?;
-                if let Some(name) = self.projection_output(item) {
-                    return_names.push(name);
+        for clause in clauses {
+            match clause {
+                QueryClause::LoadCsv(load_csv) => {
+                    if seen_load_csv {
+                        return Err(Error::AstInvariantViolation(
+                            "QueryStatement contains more than one LOAD CSV clause".to_string(),
+                        ));
+                    }
+                    seen_load_csv = true;
+                    if let AstNode::LoadCsvClause { alias, .. } = self.arena.get(*load_csv)? {
+                        scope.bind(alias);
+                    }
                 }
-            }
-            let only_projected =
-                *distinct || projections.iter().any(|item| item.aggregation.is_some());
-            let mut order_scope = if only_projected {
-                Scope::empty(scope.valid_identifiers)
-            } else {
-                scope.clone()
-            };
-            for name in return_names {
-                order_scope.bind(&name);
-            }
-            for &(expression, _) in order_by {
-                if only_projected
-                    && self.expression_is_derivable(expression, projections, &order_scope, 0)
-                {
-                    // A RETURN DISTINCT/aggregating clause exposes only the
-                    // names it projects, but `ORDER BY p.name` is accepted when
-                    // `p.name` itself is a projected column (Neo4j evaluates
-                    // the repeated expression, not the pre-RETURN variable),
-                    // and so is a larger expression built from it.
-                    continue;
+                QueryClause::Unwind(unwind) => {
+                    if let AstNode::UnwindClause { expression, alias } = self.arena.get(*unwind)? {
+                        self.validate_expr(*expression, &scope, Clause::Unwind, None, depth + 1)?;
+                        scope.bind(alias);
+                    }
                 }
-                self.validate_expr(
-                    expression,
-                    &order_scope,
-                    Clause::RootOrderBy { only_projected },
-                    last_with,
-                    depth + 1,
-                )?;
+                QueryClause::Match(match_clause) => {
+                    self.validate_match_clause(*match_clause, &mut scope, depth)?;
+                }
+                QueryClause::Linear(entry) => match self.arena.get(*entry)? {
+                    AstNode::LetClause {
+                        variable,
+                        expression,
+                    } => {
+                        self.validate_expr(
+                            *expression,
+                            &scope,
+                            Clause::LinearLet,
+                            None,
+                            depth + 1,
+                        )?;
+                        scope.bind(variable);
+                    }
+                    AstNode::FilterClause { predicate } => {
+                        self.validate_expr(
+                            *predicate,
+                            &scope,
+                            Clause::LinearFilter,
+                            None,
+                            depth + 1,
+                        )?;
+                    }
+                    _ => {}
+                },
+                QueryClause::With(with_clause) => {
+                    let index = with_index;
+                    with_index += 1;
+                    let AstNode::WithClause {
+                        distinct,
+                        projections,
+                        order_by,
+                        where_clause,
+                        ..
+                    } = self.arena.get(*with_clause)?
+                    else {
+                        continue;
+                    };
+                    let before = scope.clone();
+                    let only_projected =
+                        *distinct || projections.iter().any(|item| item.aggregation.is_some());
+                    let mut projected = Scope::empty(before.valid_identifiers);
+                    for item in projections {
+                        self.validate_projection_item(
+                            item,
+                            &before,
+                            Clause::WithProjection { index },
+                            last_with,
+                            depth,
+                        )?;
+                        if let Some(name) = self.projection_output(item) {
+                            projected.bind(&name);
+                        }
+                    }
+                    if let Some(where_clause) = where_clause {
+                        let mut where_scope = projected.clone();
+                        if !only_projected {
+                            where_scope.include(&before);
+                        }
+                        self.validate_where(
+                            *where_clause,
+                            &where_scope,
+                            Clause::WithWhere {
+                                index,
+                                only_projected,
+                            },
+                            last_with,
+                            only_projected.then_some(projections.as_slice()),
+                            depth,
+                        )?;
+                    }
+                    for &(expression, _) in order_by {
+                        let mut order_scope = projected.clone();
+                        if !only_projected {
+                            order_scope.include(&before);
+                        }
+                        if only_projected
+                            && self.expression_is_derivable(
+                                expression,
+                                projections,
+                                &order_scope,
+                                0,
+                            )
+                        {
+                            continue;
+                        }
+                        self.validate_expr(
+                            expression,
+                            &order_scope,
+                            Clause::WithOrderBy {
+                                index,
+                                only_projected,
+                            },
+                            last_with,
+                            depth + 1,
+                        )?;
+                    }
+                    scope = projected;
+                    last_with = Some(index);
+                }
+                QueryClause::Mutation(mutation) => {
+                    self.validate_mutation(*mutation, &mut scope, last_with, depth)?;
+                }
+                QueryClause::Return(return_clause) => {
+                    if seen_return {
+                        return Err(Error::AstInvariantViolation(
+                            "QueryStatement contains more than one RETURN clause".to_string(),
+                        ));
+                    }
+                    seen_return = true;
+                    let AstNode::ReturnClause {
+                        distinct,
+                        projections,
+                        order_by,
+                        ..
+                    } = self.arena.get(*return_clause)?
+                    else {
+                        continue;
+                    };
+                    let mut return_names = Vec::new();
+                    for item in projections {
+                        self.validate_projection_item(
+                            item,
+                            &scope,
+                            Clause::Return,
+                            last_with,
+                            depth,
+                        )?;
+                        if let Some(name) = self.projection_output(item) {
+                            return_names.push(name);
+                        }
+                    }
+                    let only_projected =
+                        *distinct || projections.iter().any(|item| item.aggregation.is_some());
+                    let mut order_scope = if only_projected {
+                        Scope::empty(scope.valid_identifiers)
+                    } else {
+                        scope.clone()
+                    };
+                    for name in return_names {
+                        order_scope.bind(&name);
+                    }
+                    for &(expression, _) in order_by {
+                        if only_projected
+                            && self.expression_is_derivable(
+                                expression,
+                                projections,
+                                &order_scope,
+                                0,
+                            )
+                        {
+                            // A RETURN DISTINCT/aggregating clause exposes only the
+                            // names it projects, but `ORDER BY p.name` is accepted when
+                            // `p.name` itself is a projected column (Neo4j evaluates
+                            // the repeated expression, not the pre-RETURN variable),
+                            // and so is a larger expression built from it.
+                            continue;
+                        }
+                        self.validate_expr(
+                            expression,
+                            &order_scope,
+                            Clause::RootOrderBy { only_projected },
+                            last_with,
+                            depth + 1,
+                        )?;
+                    }
+                }
             }
         }
 
@@ -972,9 +1007,11 @@ impl ScopeValidator<'_> {
                     self.collect_path_names(path, names, depth + 1)?;
                 }
             }
-            AstNode::QueryStatement { matches, .. } => {
-                for &match_clause in matches {
-                    self.collect_path_names(match_clause, names, depth + 1)?;
+            AstNode::QueryStatement { clauses, .. } => {
+                for clause in clauses {
+                    if let QueryClause::Match(match_clause) = clause {
+                        self.collect_path_names(*match_clause, names, depth + 1)?;
+                    }
                 }
             }
             _ => {}
@@ -1039,15 +1076,17 @@ impl ScopeValidator<'_> {
                     self.validate_path_predicates(path, scope, clause, last_with, depth + 1)?;
                 }
             }
-            AstNode::QueryStatement { matches, .. } => {
-                for &match_clause in matches {
-                    self.validate_path_predicates(
-                        match_clause,
-                        scope,
-                        clause,
-                        last_with,
-                        depth + 1,
-                    )?;
+            AstNode::QueryStatement { clauses, .. } => {
+                for clause_entry in clauses {
+                    if let QueryClause::Match(match_clause) = clause_entry {
+                        self.validate_path_predicates(
+                            *match_clause,
+                            scope,
+                            clause,
+                            last_with,
+                            depth + 1,
+                        )?;
+                    }
                 }
             }
             _ => {}
@@ -1416,5 +1455,48 @@ mod tests {
         let mut builder = person_match();
         builder.r#return().field("*", "", None::<String>);
         assert_accepted(builder);
+    }
+
+    #[test]
+    fn duplicate_return_clause_is_an_ast_invariant_violation() {
+        let mut builder = person_match();
+        builder.r#return().field("p", "name", None::<String>);
+        let (mut arena, root) = builder.build();
+        let return_handle = arena.get(root).unwrap().query_return_clause().unwrap();
+        if let AstNode::QueryStatement { clauses, .. } = arena.get_mut(root).unwrap() {
+            clauses.push(QueryClause::Return(return_handle));
+        }
+
+        let error = validate_query_scope(&arena, root).unwrap_err();
+        assert!(
+            matches!(error, Error::AstInvariantViolation(_)),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("more than one RETURN"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn duplicate_load_csv_clause_is_an_ast_invariant_violation() {
+        let mut builder = QueryBuilder::new();
+        builder.load_csv("file:///data.csv", true, "row");
+        builder.r#return().field("row", "name", None::<String>);
+        let (mut arena, root) = builder.build();
+        let load_handle = arena.get(root).unwrap().query_load_csv().unwrap();
+        if let AstNode::QueryStatement { clauses, .. } = arena.get_mut(root).unwrap() {
+            clauses.push(QueryClause::LoadCsv(load_handle));
+        }
+
+        let error = validate_query_scope(&arena, root).unwrap_err();
+        assert!(
+            matches!(error, Error::AstInvariantViolation(_)),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("more than one LOAD CSV"),
+            "{error}"
+        );
     }
 }

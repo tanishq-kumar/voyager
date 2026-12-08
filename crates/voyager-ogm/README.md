@@ -139,13 +139,10 @@ let returned = arena.alloc(AstNode::ReturnClause {
 });
 let root = arena.alloc(AstNode::QueryStatement {
     execution_mode: ExecutionMode::Normal,
-    load_csv: None,
-    unwinds: vec![],
-    matches: vec![matched],
-    linear_clauses: vec![],
-    with_clauses: vec![],
-    mutations: vec![],
-    return_clause: Some(returned),
+    clauses: vec![
+        QueryClause::Match(matched),
+        QueryClause::Return(returned),
+    ],
 });
 
 let mut emitter = IsoGqlEmitter::new();

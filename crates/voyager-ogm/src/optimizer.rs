@@ -6,7 +6,9 @@
 //! - **Boolean Simplification**: Flattens conjunction chains (`AND`) and strips redundant boolean constants.
 //! - **Dead Variable Pruning**: In aggressive mode, eliminates unreferenced intermediate internal aliases.
 
-use crate::ast::{AstNode, BinaryOp, LiteralValue, NodeHandle, QueryAstArena, UnaryOp};
+use crate::ast::{
+    AstNode, BinaryOp, LiteralValue, NodeHandle, QueryAstArena, QueryClause, UnaryOp,
+};
 use crate::error::Result;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -135,24 +137,34 @@ impl AstOptimizer {
         root: NodeHandle,
         changes: &mut Vec<String>,
     ) -> Result<()> {
-        let (match_handles, mutation_handles) = {
+        let clauses = {
             let root_node = arena.get(root)?;
-            if let AstNode::QueryStatement {
-                matches, mutations, ..
-            } = root_node
-            {
-                (matches.clone(), mutations.clone())
+            if let AstNode::QueryStatement { clauses, .. } = root_node {
+                clauses.clone()
             } else {
-                (Vec::new(), Vec::new())
+                Vec::new()
             }
         };
 
-        for (idx, &match_handle) in match_handles.iter().enumerate() {
-            self.optimize_match_clause(arena, match_handle, &match_handles[..=idx], changes)?;
+        let mut candidate_matches: Vec<NodeHandle> = Vec::new();
+        for clause in &clauses {
+            match clause {
+                QueryClause::Match(match_handle) => {
+                    candidate_matches.push(*match_handle);
+                    self.optimize_match_clause(arena, *match_handle, &candidate_matches, changes)?;
+                }
+                QueryClause::With(_)
+                | QueryClause::Mutation(_)
+                | QueryClause::Unwind(_)
+                | QueryClause::LoadCsv(_) => candidate_matches.clear(),
+                QueryClause::Linear(_) | QueryClause::Return(_) => {}
+            }
         }
 
-        for mut_handle in mutation_handles {
-            self.optimize_mutation_clause(arena, mut_handle, changes)?;
+        for clause in clauses {
+            if let QueryClause::Mutation(mut_handle) = clause {
+                self.optimize_mutation_clause(arena, mut_handle, changes)?;
+            }
         }
 
         Ok(())
@@ -286,71 +298,78 @@ impl AstOptimizer {
         changes: &mut Vec<String>,
     ) -> Result<()> {
         let root_node = arena.get(root)?.clone();
-        if let AstNode::QueryStatement {
-            load_csv,
-            unwinds,
-            matches,
-            with_clauses,
-            linear_clauses,
-            mutations,
-            return_clause,
-            ..
-        } = root_node
-        {
-            if let Some(load_h) = load_csv {
-                let load_node = arena.get(load_h)?.clone();
-                if let AstNode::LoadCsvClause { url, .. } = load_node {
-                    let folded_url = self.fold_expression_logged(arena, url, changes)?;
-                    if let AstNode::LoadCsvClause { url: u, .. } = arena.get_mut(load_h)? {
-                        *u = folded_url;
+        if let AstNode::QueryStatement { clauses, .. } = root_node {
+            // Preserve the historical visit order (all WITH before all LINEAR,
+            // mutations and RETURN last) so `OptimizationReport.changes` stays
+            // stable for queries that fold in more than one clause kind.
+            for clause in &clauses {
+                match clause {
+                    QueryClause::LoadCsv(load_h) => {
+                        let load_node = arena.get(*load_h)?.clone();
+                        if let AstNode::LoadCsvClause { url, .. } = load_node {
+                            let folded_url = self.fold_expression_logged(arena, url, changes)?;
+                            if let AstNode::LoadCsvClause { url: u, .. } = arena.get_mut(*load_h)? {
+                                *u = folded_url;
+                            }
+                        }
+                    }
+                    QueryClause::Unwind(unwind_h) => {
+                        let unwind_node = arena.get(*unwind_h)?.clone();
+                        if let AstNode::UnwindClause { expression, .. } = unwind_node {
+                            let folded_expr =
+                                self.fold_expression_logged(arena, expression, changes)?;
+                            if let AstNode::UnwindClause { expression: e, .. } =
+                                arena.get_mut(*unwind_h)?
+                            {
+                                *e = folded_expr;
+                            }
+                        }
+                    }
+                    QueryClause::Match(match_h) => {
+                        self.fold_match_clause(arena, *match_h, changes)?;
+                    }
+                    QueryClause::With(with_h) => {
+                        self.fold_with_clause(arena, *with_h, changes)?;
+                    }
+                    QueryClause::Linear(_) | QueryClause::Mutation(_) | QueryClause::Return(_) => {}
+                }
+            }
+
+            for clause in &clauses {
+                if let QueryClause::Linear(lin_h) = clause {
+                    let lin_node = arena.get(*lin_h)?.clone();
+                    match lin_node {
+                        AstNode::LetClause { expression, .. } => {
+                            let folded_expr =
+                                self.fold_expression_logged(arena, expression, changes)?;
+                            if let AstNode::LetClause { expression: e, .. } =
+                                arena.get_mut(*lin_h)?
+                            {
+                                *e = folded_expr;
+                            }
+                        }
+                        AstNode::FilterClause { predicate } => {
+                            let folded_pred =
+                                self.fold_expression_logged(arena, predicate, changes)?;
+                            if let AstNode::FilterClause { predicate: p } = arena.get_mut(*lin_h)? {
+                                *p = folded_pred;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
 
-            for unwind_h in unwinds {
-                let unwind_node = arena.get(unwind_h)?.clone();
-                if let AstNode::UnwindClause { expression, .. } = unwind_node {
-                    let folded_expr = self.fold_expression_logged(arena, expression, changes)?;
-                    if let AstNode::UnwindClause { expression: e, .. } = arena.get_mut(unwind_h)? {
-                        *e = folded_expr;
+            for clause in &clauses {
+                match clause {
+                    QueryClause::Mutation(mut_h) => {
+                        self.optimize_mutation_clause(arena, *mut_h, changes)?;
                     }
-                }
-            }
-
-            for match_h in matches {
-                self.fold_match_clause(arena, match_h, changes)?;
-            }
-
-            for with_h in with_clauses {
-                self.fold_with_clause(arena, with_h, changes)?;
-            }
-
-            for &lin_h in &linear_clauses {
-                let lin_node = arena.get(lin_h)?.clone();
-                match lin_node {
-                    AstNode::LetClause { expression, .. } => {
-                        let folded_expr =
-                            self.fold_expression_logged(arena, expression, changes)?;
-                        if let AstNode::LetClause { expression: e, .. } = arena.get_mut(lin_h)? {
-                            *e = folded_expr;
-                        }
-                    }
-                    AstNode::FilterClause { predicate } => {
-                        let folded_pred = self.fold_expression_logged(arena, predicate, changes)?;
-                        if let AstNode::FilterClause { predicate: p } = arena.get_mut(lin_h)? {
-                            *p = folded_pred;
-                        }
+                    QueryClause::Return(ret_h) => {
+                        self.fold_return_clause(arena, *ret_h, changes)?;
                     }
                     _ => {}
                 }
-            }
-
-            for mut_h in mutations {
-                self.optimize_mutation_clause(arena, mut_h, changes)?;
-            }
-
-            if let Some(ret_h) = return_clause {
-                self.fold_return_clause(arena, ret_h, changes)?;
             }
         }
         Ok(())
@@ -1561,8 +1580,14 @@ impl AstOptimizer {
 
         let match_handles = {
             let root_node = arena.get(root)?;
-            if let AstNode::QueryStatement { matches, .. } = root_node {
-                matches.clone()
+            if let AstNode::QueryStatement { clauses, .. } = root_node {
+                clauses
+                    .iter()
+                    .filter_map(|clause| match clause {
+                        QueryClause::Match(handle) => Some(*handle),
+                        _ => None,
+                    })
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -1593,155 +1618,142 @@ impl AstOptimizer {
         used_vars: &mut HashSet<String>,
     ) -> Result<()> {
         let root_node = arena.get(root)?;
-        if let AstNode::QueryStatement {
-            matches,
-            return_clause,
-            mutations,
-            with_clauses,
-            unwinds,
-            load_csv,
-            ..
-        } = root_node
-        {
-            if let Some(load_h) = load_csv {
-                let load_node = arena.get(*load_h)?;
-                if let AstNode::LoadCsvClause { url, alias, .. } = load_node {
-                    self.collect_expr_vars(arena, *url, used_vars)?;
-                    used_vars.insert(alias.clone());
-                }
-            }
-
-            for &unwind_h in unwinds {
-                let unwind_node = arena.get(unwind_h)?;
-                if let AstNode::UnwindClause { expression, alias } = unwind_node {
-                    self.collect_expr_vars(arena, *expression, used_vars)?;
-                    used_vars.insert(alias.clone());
-                }
-            }
-
-            if let AstNode::QueryStatement { linear_clauses, .. } = &root_node {
-                for &lin_h in linear_clauses {
-                    let lin_node = arena.get(lin_h)?;
-                    match lin_node {
-                        AstNode::LetClause {
-                            variable,
-                            expression,
-                        } => {
-                            used_vars.insert(variable.clone());
+        if let AstNode::QueryStatement { clauses, .. } = root_node {
+            for clause in clauses {
+                match clause {
+                    QueryClause::LoadCsv(load_h) => {
+                        let load_node = arena.get(*load_h)?;
+                        if let AstNode::LoadCsvClause { url, alias, .. } = load_node {
+                            self.collect_expr_vars(arena, *url, used_vars)?;
+                            used_vars.insert(alias.clone());
+                        }
+                    }
+                    QueryClause::Unwind(unwind_h) => {
+                        let unwind_node = arena.get(*unwind_h)?;
+                        if let AstNode::UnwindClause { expression, alias } = unwind_node {
                             self.collect_expr_vars(arena, *expression, used_vars)?;
-                        }
-                        AstNode::FilterClause { predicate } => {
-                            self.collect_expr_vars(arena, *predicate, used_vars)?;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            for &with_h in with_clauses {
-                let with_node = arena.get(with_h)?;
-                if let AstNode::WithClause {
-                    projections,
-                    order_by,
-                    where_clause,
-                    ..
-                } = with_node
-                {
-                    for proj in projections {
-                        self.collect_expr_vars(arena, proj.expression, used_vars)?;
-                    }
-                    for (order_expr, _) in order_by {
-                        self.collect_expr_vars(arena, *order_expr, used_vars)?;
-                    }
-                    if let Some(wh) = where_clause {
-                        self.collect_expr_vars(arena, *wh, used_vars)?;
-                    }
-                }
-            }
-
-            if let Some(ret_h) = return_clause {
-                let ret_node = arena.get(*ret_h)?;
-                if let AstNode::ReturnClause {
-                    projections,
-                    order_by,
-                    ..
-                } = ret_node
-                {
-                    for proj in projections {
-                        self.collect_expr_vars(arena, proj.expression, used_vars)?;
-                    }
-                    for (order_expr, _) in order_by {
-                        self.collect_expr_vars(arena, *order_expr, used_vars)?;
-                    }
-                }
-            }
-
-            for &match_h in matches {
-                let match_node = arena.get(match_h)?;
-                if let AstNode::MatchClause {
-                    paths,
-                    where_clause,
-                    ..
-                } = match_node
-                {
-                    if let Some(wh) = where_clause {
-                        self.collect_expr_vars(arena, *wh, used_vars)?;
-                    }
-                    for &p_h in paths {
-                        self.collect_path_vars(arena, p_h, used_vars, false)?;
-                    }
-                }
-            }
-
-            for &mut_h in mutations {
-                let mut_node = arena.get(mut_h)?;
-                match mut_node {
-                    AstNode::CreateClause { paths } => {
-                        for &p_h in paths {
-                            self.collect_path_vars(arena, p_h, used_vars, true)?;
+                            used_vars.insert(alias.clone());
                         }
                     }
-                    AstNode::MergeClause {
-                        path,
-                        on_create_set,
-                        on_match_set,
-                    } => {
-                        self.collect_path_vars(arena, *path, used_vars, true)?;
-                        for &item in on_create_set {
-                            let item_node = arena.get(item)?;
-                            if let AstNode::SetItem { target, value, .. } = item_node {
-                                self.collect_expr_vars(arena, *target, used_vars)?;
-                                self.collect_expr_vars(arena, *value, used_vars)?;
+                    QueryClause::Linear(lin_h) => {
+                        let lin_node = arena.get(*lin_h)?;
+                        match lin_node {
+                            AstNode::LetClause {
+                                variable,
+                                expression,
+                            } => {
+                                used_vars.insert(variable.clone());
+                                self.collect_expr_vars(arena, *expression, used_vars)?;
                             }
+                            AstNode::FilterClause { predicate } => {
+                                self.collect_expr_vars(arena, *predicate, used_vars)?;
+                            }
+                            _ => {}
                         }
-                        for &item in on_match_set {
-                            let item_node = arena.get(item)?;
-                            if let AstNode::SetItem { target, value, .. } = item_node {
-                                self.collect_expr_vars(arena, *target, used_vars)?;
-                                self.collect_expr_vars(arena, *value, used_vars)?;
+                    }
+                    QueryClause::With(with_h) => {
+                        let with_node = arena.get(*with_h)?;
+                        if let AstNode::WithClause {
+                            projections,
+                            order_by,
+                            where_clause,
+                            ..
+                        } = with_node
+                        {
+                            for proj in projections {
+                                self.collect_expr_vars(arena, proj.expression, used_vars)?;
+                            }
+                            for (order_expr, _) in order_by {
+                                self.collect_expr_vars(arena, *order_expr, used_vars)?;
+                            }
+                            if let Some(wh) = where_clause {
+                                self.collect_expr_vars(arena, *wh, used_vars)?;
                             }
                         }
                     }
-                    AstNode::SetClause { items } => {
-                        for &item in items {
-                            let item_node = arena.get(item)?;
-                            if let AstNode::SetItem { target, value, .. } = item_node {
-                                self.collect_expr_vars(arena, *target, used_vars)?;
-                                self.collect_expr_vars(arena, *value, used_vars)?;
+                    QueryClause::Match(match_h) => {
+                        let match_node = arena.get(*match_h)?;
+                        if let AstNode::MatchClause {
+                            paths,
+                            where_clause,
+                            ..
+                        } = match_node
+                        {
+                            if let Some(wh) = where_clause {
+                                self.collect_expr_vars(arena, *wh, used_vars)?;
+                            }
+                            for &p_h in paths {
+                                self.collect_path_vars(arena, p_h, used_vars, false)?;
                             }
                         }
                     }
-                    AstNode::DeleteClause { targets, .. } => {
-                        for &target in targets {
-                            self.collect_expr_vars(arena, target, used_vars)?;
+                    QueryClause::Mutation(mut_h) => {
+                        let mut_node = arena.get(*mut_h)?;
+                        match mut_node {
+                            AstNode::CreateClause { paths } => {
+                                for &p_h in paths {
+                                    self.collect_path_vars(arena, p_h, used_vars, true)?;
+                                }
+                            }
+                            AstNode::MergeClause {
+                                path,
+                                on_create_set,
+                                on_match_set,
+                            } => {
+                                self.collect_path_vars(arena, *path, used_vars, true)?;
+                                for &item in on_create_set {
+                                    let item_node = arena.get(item)?;
+                                    if let AstNode::SetItem { target, value, .. } = item_node {
+                                        self.collect_expr_vars(arena, *target, used_vars)?;
+                                        self.collect_expr_vars(arena, *value, used_vars)?;
+                                    }
+                                }
+                                for &item in on_match_set {
+                                    let item_node = arena.get(item)?;
+                                    if let AstNode::SetItem { target, value, .. } = item_node {
+                                        self.collect_expr_vars(arena, *target, used_vars)?;
+                                        self.collect_expr_vars(arena, *value, used_vars)?;
+                                    }
+                                }
+                            }
+                            AstNode::SetClause { items } => {
+                                for &item in items {
+                                    let item_node = arena.get(item)?;
+                                    if let AstNode::SetItem { target, value, .. } = item_node {
+                                        self.collect_expr_vars(arena, *target, used_vars)?;
+                                        self.collect_expr_vars(arena, *value, used_vars)?;
+                                    }
+                                }
+                            }
+                            AstNode::DeleteClause { targets, .. } => {
+                                for &target in targets {
+                                    self.collect_expr_vars(arena, target, used_vars)?;
+                                }
+                            }
+                            AstNode::RemoveClause { items } => {
+                                for &item in items {
+                                    self.collect_expr_vars(arena, item, used_vars)?;
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    AstNode::RemoveClause { items } => {
-                        for &item in items {
-                            self.collect_expr_vars(arena, item, used_vars)?;
+                    QueryClause::Return(ret_h) => {
+                        let ret_node = arena.get(*ret_h)?;
+                        if let AstNode::ReturnClause {
+                            projections,
+                            order_by,
+                            ..
+                        } = ret_node
+                        {
+                            for proj in projections {
+                                self.collect_expr_vars(arena, proj.expression, used_vars)?;
+                            }
+                            for (order_expr, _) in order_by {
+                                self.collect_expr_vars(arena, *order_expr, used_vars)?;
+                            }
                         }
                     }
-                    _ => {}
                 }
             }
         }
@@ -2051,6 +2063,43 @@ mod tests {
             res.statement.contains("WHERE p.city = $__v0"),
             "Expected unoptimized WHERE, got: {}",
             res.statement
+        );
+    }
+
+    #[test]
+    fn test_optimizer_reports_with_before_linear_changes() {
+        let mut builder = QueryBuilder::new();
+        builder.match_node(Some("p"), vec!["Person"]);
+
+        let name = builder.prop("p", "name");
+        let one = builder.literal(1i64);
+        let let_expr = builder.binary_expr(name, BinaryOp::Mul, one);
+        builder.let_("scaled", let_expr);
+
+        let age = builder.prop("p", "age");
+        let zero = builder.literal(0i64);
+        let with_expr = builder.binary_expr(age, BinaryOp::Add, zero);
+        builder.r#with().select_expr(with_expr, Some("age"));
+        builder.r#return().field("age", "", None::<String>);
+
+        let (mut arena, root) = builder.build();
+        let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+        let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+        let with_change = report
+            .changes
+            .iter()
+            .position(|change| change.contains("expr + 0"))
+            .expect("WITH expression should fold");
+        let linear_change = report
+            .changes
+            .iter()
+            .position(|change| change.contains("expr * 1"))
+            .expect("LINEAR expression should fold");
+        assert!(
+            with_change < linear_change,
+            "WITH changes must be reported before LINEAR changes: {:?}",
+            report.changes
         );
     }
 
