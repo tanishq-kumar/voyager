@@ -1,7 +1,9 @@
 //! Live `voyager migrate` CLI and driver runner integration tests across supported engines (#120, #266).
 //!
 //! Every test skips cleanly if its remote database port is unreachable, prefixes all labels/graphs/tables
-//! with `ZzMig120` / `zz_mig120_`, and cleans up all test entities and migration bookkeeping rows.
+//! with `ZzMig120` / `zz_mig120_` (or a test-specific prefix such as `zz_migbom_`), and cleans up all test
+//! entities and migration bookkeeping rows. Because these tests share one database and one migration lock
+//! per engine, `.config/nextest.toml` puts this whole test binary in a `max-threads = 1` test group.
 
 use std::collections::HashMap;
 use std::fs;
@@ -1464,6 +1466,142 @@ async fn live_postgres19_cli_raw_sql_dollar_quoted_function() {
     .await;
     let _ = cleanup_conn.close().await;
     cleanup_pg(&uri, None, &[], "").await;
+}
+
+#[tokio::test]
+async fn live_neo4j_and_pg19_bom_prefixed_raw_migration_applies() {
+    const BOM: char = '\u{feff}';
+
+    // Neo4j: raw Cypher files that start with a UTF-8 BOM still load, apply, and roll back.
+    if require_or_skip("Neo4j", 7687) {
+        let _guard = acquire_neo4j_test_guard().await;
+        let uri = format!("bolt://neo4j:voyagerpass123@{}:7687", host());
+        let label = "ZzMigbomUser";
+        cleanup_neo4j(&uri, &[label]).await;
+
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        fs::write(
+            tmp.path().join("0001_zz_bom.up.cypher"),
+            format!(
+                "{BOM}// @voyager id: 0001_zz_bom\n\
+                 // @voyager direction: upgrade\n\
+                 // @voyager dialect: cypher\n\
+                 MERGE (n:{label} {{uid: 'bom'}});\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("0001_zz_bom.down.cypher"),
+            format!(
+                "// @voyager id: 0001_zz_bom\n\
+                 // @voyager direction: downgrade\n\
+                 // @voyager dialect: cypher\n\
+                 // @voyager safety: destructive\n\
+                 MATCH (n:{label} {{uid: 'bom'}}) DELETE n;\n"
+            ),
+        )
+        .unwrap();
+
+        cli_ok_json(&["migrate", "validate", "--dir", dir, "--write-sum"]);
+        let applied = cli_ok_json(&["migrate", "apply", "--uri", &uri, "--dir", dir]);
+        assert_eq!(applied["applied_revisions"], json!(["0001_zz_bom"]));
+
+        let mut conn = connect_any(&uri).await.unwrap();
+        let res = conn
+            .execute_with_mode(
+                &format!("MATCH (n:{label}) RETURN count(n) AS c"),
+                &HashMap::new(),
+                ResultMode::Rows,
+            )
+            .await
+            .expect("count BOM-created node");
+        assert_eq!(
+            res.result_rows.as_ref().unwrap()[0][0],
+            ResultValue::Int(1),
+            "the BOM-prefixed upgrade must create exactly one node"
+        );
+        let _ = conn.close().await;
+
+        let down = cli_ok_json(&[
+            "migrate",
+            "downgrade",
+            "--uri",
+            &uri,
+            "--dir",
+            dir,
+            "--to",
+            "base",
+            "--allow-destructive",
+        ]);
+        assert_eq!(down["current_revision"], Value::Null);
+        cleanup_neo4j(&uri, &[label]).await;
+    }
+
+    // PostgreSQL 19: the same BOM-prefixed SQL file is applied as real DDL.
+    if require_or_skip("PostgreSQL 19", 5456) {
+        let _guard = acquire_pg19_test_guard().await;
+        let uri = format!(
+            "postgresql://postgres:voyagerpass123@{}:5456/voyager_graph",
+            host()
+        );
+        let table = "zz_migbom_t";
+        cleanup_pg(&uri, None, &[table], "public.").await;
+
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        fs::write(
+            tmp.path().join("0001_zz_bom_pg.up.sql"),
+            format!(
+                "{BOM}-- @voyager id: 0001_zz_bom_pg\n\
+                 -- @voyager direction: upgrade\n\
+                 -- @voyager dialect: sql\n\
+                 CREATE TABLE public.{table} (id TEXT PRIMARY KEY);\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join("0001_zz_bom_pg.down.sql"),
+            format!(
+                "-- @voyager id: 0001_zz_bom_pg\n\
+                 -- @voyager direction: downgrade\n\
+                 -- @voyager dialect: sql\n\
+                 -- @voyager safety: destructive\n\
+                 DROP TABLE IF EXISTS public.{table};\n"
+            ),
+        )
+        .unwrap();
+
+        cli_ok_json(&["migrate", "validate", "--dir", dir, "--write-sum"]);
+        let applied = cli_ok_json(&["migrate", "apply", "--uri", &uri, "--dir", dir]);
+        assert_eq!(applied["applied_revisions"], json!(["0001_zz_bom_pg"]));
+
+        let mut conn = connect_any(&uri).await.unwrap();
+        let res = conn
+            .execute_with_mode(
+                &format!("SELECT count(*) FROM public.{table}"),
+                &HashMap::new(),
+                ResultMode::Rows,
+            )
+            .await
+            .expect("query BOM-created table");
+        assert_eq!(res.result_rows.as_ref().unwrap()[0][0], ResultValue::Int(0));
+        let _ = conn.close().await;
+
+        let down = cli_ok_json(&[
+            "migrate",
+            "downgrade",
+            "--uri",
+            &uri,
+            "--dir",
+            dir,
+            "--to",
+            "base",
+            "--allow-destructive",
+        ]);
+        assert_eq!(down["current_revision"], Value::Null);
+        cleanup_pg(&uri, None, &[table], "public.").await;
+    }
 }
 
 #[tokio::test]

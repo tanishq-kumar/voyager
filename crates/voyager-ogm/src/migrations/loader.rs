@@ -17,6 +17,16 @@ use super::model::{
 /// File name of the migration checksum manifest.
 pub const VOYAGER_SUM_FILENAME: &str = "voyager.sum";
 
+/// Byte-order mark that some editors prepend to UTF-8 text files.
+const UTF8_BOM: char = '\u{FEFF}';
+
+/// Strips at most one leading UTF-8 BOM, so a BOM-prefixed file behaves exactly like the
+/// same file without one: the marker is removed before header parsing, statement splitting,
+/// and checksumming, so it never reaches the engine or changes the checksum.
+fn strip_utf8_bom(content: &str) -> &str {
+    content.strip_prefix(UTF8_BOM).unwrap_or(content)
+}
+
 fn validate_revision_id(id: &str) -> Result<()> {
     if id.is_empty() || id.eq_ignore_ascii_case("base") || id.eq_ignore_ascii_case("head") {
         return Err(Error::MigrationError(format!(
@@ -134,6 +144,7 @@ struct RawFileHeader {
 }
 
 fn parse_raw_header(content: &str, path: &Path) -> Result<Option<RawFileHeader>> {
+    let content = strip_utf8_bom(content);
     let mut id: Option<String> = None;
     let mut parent: Option<String> = None;
     let mut direction = "upgrade".to_string();
@@ -141,9 +152,10 @@ fn parse_raw_header(content: &str, path: &Path) -> Result<Option<RawFileHeader>>
     let mut description: Option<String> = None;
     let mut safety: Option<StepSafety> = None;
     let mut found_marker = false;
+    let mut marker_line = None;
     let mut body_lines = Vec::new();
 
-    for line in content.lines() {
+    for (index, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         let comment_rest = trimmed
             .strip_prefix("//")
@@ -153,6 +165,9 @@ fn parse_raw_header(content: &str, path: &Path) -> Result<Option<RawFileHeader>>
             && let Some(tag_rest) = rest.strip_prefix("@voyager")
         {
             found_marker = true;
+            if marker_line.is_none() {
+                marker_line = Some(index + 1);
+            }
             let kv = tag_rest.trim();
             if let Some((k, v)) = kv.split_once(':') {
                 let key = k.trim().to_ascii_lowercase();
@@ -200,9 +215,23 @@ fn parse_raw_header(content: &str, path: &Path) -> Result<Option<RawFileHeader>>
     if !found_marker {
         return Ok(None);
     }
+    let line = marker_line.unwrap_or(1);
     let Some(id) = id else {
-        return Ok(None);
+        return Err(Error::MigrationError(format!(
+            "Malformed @voyager header in '{}' at line {line}: no 'id: <revision-id>' field was parsed; fix the header or remove the marker",
+            path.display()
+        )));
     };
+    if let Err(err) = validate_revision_id(&id) {
+        let detail = match err {
+            Error::MigrationError(message) => message,
+            other => other.to_string(),
+        };
+        return Err(Error::MigrationError(format!(
+            "Malformed @voyager header in '{}' at line {line}: {detail}",
+            path.display()
+        )));
+    }
     Ok(Some(RawFileHeader {
         id,
         parent,
@@ -688,6 +717,7 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
                     rev.id
                 ))
             })?;
+            let body = strip_utf8_bom(&body).to_string();
             claimed_raw_files.insert(canonical);
             raw_files.insert(rel, body);
         }
@@ -716,6 +746,7 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
             continue;
         }
         let content = fs::read_to_string(&canonical)?;
+        let content = strip_utf8_bom(&content).to_string();
         let Some(header) = parse_raw_header(&content, &path)? else {
             continue;
         };
