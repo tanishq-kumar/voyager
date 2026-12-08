@@ -137,6 +137,13 @@ impl AstOptimizer {
         root: NodeHandle,
         changes: &mut Vec<String>,
     ) -> Result<()> {
+        let root_node = arena.get(root)?.clone();
+        if let AstNode::UnionStatement { queries, .. } = root_node {
+            for query in queries {
+                self.optimize_statement(arena, query, changes)?;
+            }
+            return Ok(());
+        }
         let clauses = {
             let root_node = arena.get(root)?;
             if let AstNode::QueryStatement { clauses, .. } = root_node {
@@ -298,6 +305,18 @@ impl AstOptimizer {
         changes: &mut Vec<String>,
     ) -> Result<()> {
         let root_node = arena.get(root)?.clone();
+        if let AstNode::UnionStatement {
+            queries, order_by, ..
+        } = root_node
+        {
+            for query in queries {
+                self.fold_all_expressions(arena, query, changes)?;
+            }
+            for (expression, _) in order_by {
+                self.fold_expression_logged(arena, expression, changes)?;
+            }
+            return Ok(());
+        }
         if let AstNode::QueryStatement { clauses, .. } = root_node {
             // Preserve the historical visit order (all WITH before all LINEAR,
             // mutations and RETURN last) so `OptimizationReport.changes` stays
@@ -1270,6 +1289,9 @@ impl AstOptimizer {
             AstNode::QueryStatement { .. } => {
                 self.fold_all_expressions(arena, subquery_h, changes)?;
             }
+            AstNode::UnionStatement { .. } => {
+                self.fold_all_expressions(arena, subquery_h, changes)?;
+            }
             AstNode::MatchClause { .. } => {
                 self.fold_match_clause(arena, subquery_h, changes)?;
             }
@@ -1578,6 +1600,14 @@ impl AstOptimizer {
         let mut used_vars = HashSet::new();
         self.collect_used_variables(arena, root, &mut used_vars)?;
 
+        let root_node = arena.get(root)?.clone();
+        if let AstNode::UnionStatement { queries, .. } = root_node {
+            for query in queries {
+                self.prune_dead_variables(arena, query, changes)?;
+            }
+            return Ok(());
+        }
+
         let match_handles = {
             let root_node = arena.get(root)?;
             if let AstNode::QueryStatement { clauses, .. } = root_node {
@@ -1618,6 +1648,18 @@ impl AstOptimizer {
         used_vars: &mut HashSet<String>,
     ) -> Result<()> {
         let root_node = arena.get(root)?;
+        if let AstNode::UnionStatement {
+            queries, order_by, ..
+        } = root_node
+        {
+            for &query in queries {
+                self.collect_used_variables(arena, query, used_vars)?;
+            }
+            for (expression, _) in order_by {
+                self.collect_expr_vars(arena, *expression, used_vars)?;
+            }
+            return Ok(());
+        }
         if let AstNode::QueryStatement { clauses, .. } = root_node {
             for clause in clauses {
                 match clause {

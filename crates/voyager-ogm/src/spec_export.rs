@@ -276,6 +276,9 @@ pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResul
             AstNode::ProcedureCall { .. } => {
                 unsupported("a procedure call (CALL ...), including vector and full-text search")
             }
+            AstNode::UnionStatement { .. } => unsupported(
+                "a UNION / UNION ALL query; Query Spec union export is not supported yet",
+            ),
             _ => unsupported("a query root that is not a complete query statement"),
         });
     };

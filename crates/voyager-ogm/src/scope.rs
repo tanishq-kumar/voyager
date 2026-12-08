@@ -45,6 +45,7 @@ use std::collections::HashSet;
 use crate::ast::{
     AggregationFunc, AstNode, NodeHandle, ProjectionItem, QueryAstArena, QueryClause,
 };
+use crate::emitters::{UnionOutputName, union_output_name};
 use crate::error::{Error, Result};
 
 /// Expression nesting budget mirrored from the Query Spec consumer.
@@ -470,6 +471,16 @@ pub(crate) fn collect_expression_identifiers(
             AstNode::QueryStatement { clauses, .. } => {
                 walk_statement_clauses(arena, clauses, names, depth + 1)?;
             }
+            AstNode::UnionStatement {
+                queries, order_by, ..
+            } => {
+                for &query in queries {
+                    walk(arena, query, names, depth + 1)?;
+                }
+                for &(expression, _) in order_by {
+                    walk(arena, expression, names, depth + 1)?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -804,6 +815,10 @@ impl ScopeValidator<'_> {
             return Ok(());
         }
         let node = self.arena.get(handle)?;
+        if matches!(node, AstNode::UnionStatement { .. }) {
+            self.validate_union_statement(handle, parent, depth)?;
+            return Ok(());
+        }
         let AstNode::QueryStatement { clauses, .. } = node else {
             return self.validate_subquery_node(handle, parent, depth);
         };
@@ -1025,6 +1040,166 @@ impl ScopeValidator<'_> {
         Ok(())
     }
 
+    /// Validates a `UNION` / `UNION ALL` set combination and returns its output
+    /// column names.
+    ///
+    /// Every branch must be a complete query with a `RETURN`, return the same
+    /// number of columns, and use the same column names in the same order as
+    /// branch 1. Mixing `UNION` and `UNION ALL` in one chain is rejected because
+    /// the Cypher engines do not accept it. The whole-union `ORDER BY` may only
+    /// read the union's output column names.
+    fn validate_union_statement(
+        &self,
+        handle: NodeHandle,
+        parent: &Scope,
+        depth: usize,
+    ) -> Result<Vec<String>> {
+        if depth > MAX_SCOPE_DEPTH {
+            return Ok(Vec::new());
+        }
+        let node = self.arena.get(handle)?;
+        let AstNode::UnionStatement {
+            queries,
+            all,
+            order_by,
+            ..
+        } = node
+        else {
+            return Err(Error::AstInvariantViolation(
+                "expected a UnionStatement node".to_string(),
+            ));
+        };
+        if queries.len() < 2 {
+            return Err(Error::InvalidClause(format!(
+                "UNION requires at least 2 branches, but only {} branch(es) were provided; add another query with .union() or .union_all()",
+                queries.len()
+            )));
+        }
+
+        let mut expected: Option<Vec<UnionOutputName>> = None;
+        let mut branches: Vec<Vec<UnionOutputName>> = Vec::new();
+        for (index, &branch) in queries.iter().enumerate() {
+            let branch_number = index + 1;
+            let branch_columns = match self.arena.get(branch)? {
+                AstNode::QueryStatement { .. } => {
+                    self.validate_statement(branch, parent, depth + 1)?;
+                    self.union_branch_columns(branch, branch_number)?
+                }
+                AstNode::UnionStatement {
+                    all: nested_all, ..
+                } => {
+                    if *nested_all != *all {
+                        return Err(Error::InvalidClause(
+                            "UNION and UNION ALL cannot be mixed in one UNION chain; use the same operator for every branch".to_string(),
+                        ));
+                    }
+                    self.validate_union_statement(branch, parent, depth + 1)?
+                        .into_iter()
+                        .map(|name| UnionOutputName {
+                            name,
+                            contains_literal: false,
+                        })
+                        .collect()
+                }
+                _ => {
+                    return Err(Error::InvalidClause(format!(
+                        "UNION branch {branch_number} is not a complete query statement; every UNION branch must be a query that ends with a RETURN clause"
+                    )));
+                }
+            };
+            branches.push(branch_columns.clone());
+
+            let Some(expected_columns) = &expected else {
+                expected = Some(branch_columns);
+                continue;
+            };
+            if branch_columns.len() != expected_columns.len() {
+                return Err(Error::InvalidClause(format!(
+                    "UNION branch {branch_number} returns {} column(s), expected {} to match branch 1",
+                    branch_columns.len(),
+                    expected_columns.len()
+                )));
+            }
+            for (column_index, (actual, wanted)) in branch_columns
+                .iter()
+                .zip(expected_columns.iter())
+                .enumerate()
+            {
+                if actual.name != wanted.name {
+                    return Err(Error::InvalidClause(format!(
+                        "UNION branch {branch_number} column {} is '{}', expected '{}' to match branch 1; give every branch projection the same alias in the same order",
+                        column_index + 1,
+                        actual.name,
+                        wanted.name
+                    )));
+                }
+            }
+        }
+
+        let expected_columns = expected.unwrap_or_default();
+        let mut seen_columns = HashSet::new();
+        for column in &expected_columns {
+            if !seen_columns.insert(column.name.as_str()) {
+                return Err(Error::InvalidClause(format!(
+                    "UNION branch 1 returns duplicate output column name '{}'; every union output column must have a unique name. Give the projections distinct aliases",
+                    column.name
+                )));
+            }
+        }
+        for (index, columns) in branches.iter().enumerate() {
+            for (column_index, column) in columns.iter().enumerate() {
+                if column.contains_literal {
+                    return Err(Error::InvalidClause(format!(
+                        "UNION branch {} column {} `{}` needs an alias: a literal in a branch projection is compiled to a generated parameter, so the emitted column names differ between branches even when the expressions match. Add `AS <name>`",
+                        index + 1,
+                        column_index + 1,
+                        column.name
+                    )));
+                }
+            }
+        }
+        for &(expression, _) in order_by {
+            for name in collect_expression_identifiers(self.arena, expression)? {
+                if !expected_columns.iter().any(|column| column.name == name) {
+                    return Err(Error::InvalidClause(format!(
+                        "UNION ORDER BY cannot read '{name}': it is not one of the union output columns ({}); order by an output column name",
+                        expected_columns
+                            .iter()
+                            .map(|column| column.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
+            }
+        }
+        Ok(expected_columns
+            .into_iter()
+            .map(|column| column.name)
+            .collect())
+    }
+
+    /// Returns the output column names of one `UNION` branch.
+    fn union_branch_columns(
+        &self,
+        branch: NodeHandle,
+        branch_number: usize,
+    ) -> Result<Vec<UnionOutputName>> {
+        let Some(return_clause) = self.arena.get(branch)?.query_return_clause() else {
+            return Err(Error::InvalidClause(format!(
+                "UNION branch {branch_number} does not return any columns; every UNION branch must end with a RETURN clause"
+            )));
+        };
+        let AstNode::ReturnClause { projections, .. } = self.arena.get(return_clause)? else {
+            return Err(Error::AstInvariantViolation(
+                "RETURN clause entry does not point at a ReturnClause".to_string(),
+            ));
+        };
+        projections
+            .iter()
+            .map(|projection| union_output_name(self.arena, projection))
+            .collect()
+    }
+
     fn validate_match_clause(
         &self,
         handle: NodeHandle,
@@ -1179,6 +1354,10 @@ impl ScopeValidator<'_> {
     ) -> Result<()> {
         match self.arena.get(handle)? {
             AstNode::QueryStatement { .. } => self.validate_statement(handle, parent, depth + 1),
+            AstNode::UnionStatement { .. } => {
+                self.validate_union_statement(handle, parent, depth + 1)?;
+                Ok(())
+            }
             AstNode::MatchClause { .. } => {
                 let mut scope = parent.clone();
                 self.validate_match_clause(handle, &mut scope, depth + 1)
@@ -1311,6 +1490,10 @@ impl ScopeValidator<'_> {
                 self.validate_expr(*root_predicate, scope, clause, last_with, depth + 1)
             }
             AstNode::QueryStatement { .. } => self.validate_statement(handle, scope, depth + 1),
+            AstNode::UnionStatement { .. } => {
+                self.validate_union_statement(handle, scope, depth + 1)?;
+                Ok(())
+            }
             AstNode::MatchClause { .. } => self.validate_subquery_node(handle, scope, depth + 1),
             // Literals, parameters and structural nodes never need a binding.
             _ => Ok(()),
@@ -1402,6 +1585,11 @@ impl ScopeValidator<'_> {
                     }
                 }
             }
+            AstNode::UnionStatement { queries, .. } => {
+                for &query in queries {
+                    self.validate_path_predicates(query, scope, clause, last_with, depth + 1)?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1461,6 +1649,128 @@ mod tests {
         let mut builder = QueryBuilder::new();
         builder.r#match().node(Some("p"), vec!["Person"]);
         builder
+    }
+
+    fn union_branch(alias: &str) -> QueryBuilder {
+        let mut builder = person_match();
+        builder.field("p", "name", Some(alias));
+        builder
+    }
+
+    fn union_error(mut left: QueryBuilder, right: QueryBuilder) -> Error {
+        left.union(right);
+        match built(left) {
+            Err(error) => error,
+            Ok((arena, root)) => {
+                validate_query_scope(&arena, root).expect_err("union should be rejected")
+            }
+        }
+    }
+
+    #[test]
+    fn union_accepts_matching_column_names() {
+        let mut builder = union_branch("name");
+        builder.union(union_branch("name"));
+        let (arena, root) = built(builder).expect("union should build");
+        validate_query_scope(&arena, root).expect("matching branches should pass");
+    }
+
+    #[test]
+    fn union_rejects_a_branch_without_a_return() {
+        let error = union_error(person_match(), union_branch("name"));
+        assert_eq!(error.code(), ErrorCode::InvalidClause);
+        let message = error.to_string();
+        assert!(
+            message.contains("UNION branch 1 does not return any columns"),
+            "message should name the branch and the missing RETURN: {message}"
+        );
+    }
+
+    #[test]
+    fn union_rejects_arity_mismatch() {
+        let mut right = union_branch("name");
+        right.field("p", "age", Some("name"));
+        let error = union_error(union_branch("name"), right);
+        assert_eq!(error.code(), ErrorCode::InvalidClause);
+        let message = error.to_string();
+        assert!(
+            message.contains("UNION branch 2 returns 2 column(s), expected 1"),
+            "message should name the branch and arity: {message}"
+        );
+    }
+
+    #[test]
+    fn union_rejects_column_name_mismatch() {
+        let error = union_error(union_branch("name"), union_branch("label"));
+        assert_eq!(error.code(), ErrorCode::InvalidClause);
+        let message = error.to_string();
+        assert!(
+            message.contains("UNION branch 2 column 1 is 'label', expected 'name'"),
+            "message should name the branch, column and both names: {message}"
+        );
+    }
+
+    #[test]
+    fn union_rejects_mixed_union_and_union_all() {
+        let mut builder = union_branch("name");
+        builder.union(union_branch("name"));
+        builder.union_all(union_branch("name"));
+        let error = built(builder).expect_err("mixed operators should be rejected");
+        assert_eq!(error.code(), ErrorCode::InvalidClause);
+        let message = error.to_string();
+        assert!(
+            message.contains("UNION and UNION ALL cannot be mixed"),
+            "message should explain the mixed operators: {message}"
+        );
+    }
+
+    #[test]
+    fn union_rejects_fewer_than_two_branches() {
+        let (mut arena, branch) = {
+            let mut single = person_match();
+            single.field("p", "name", None::<String>);
+            single.build()
+        };
+        let root = arena.alloc(AstNode::UnionStatement {
+            execution_mode: crate::ast::ExecutionMode::Normal,
+            queries: vec![branch],
+            all: false,
+            order_by: Vec::new(),
+            skip: None,
+            limit: None,
+        });
+        let error = validate_query_scope(&arena, root).expect_err("one branch should be rejected");
+        assert_eq!(error.code(), ErrorCode::InvalidClause);
+        let message = error.to_string();
+        assert!(
+            message.contains("UNION requires at least 2 branches"),
+            "message should explain the branch minimum: {message}"
+        );
+    }
+
+    #[test]
+    fn union_outer_order_by_must_use_an_output_column() {
+        let mut builder = union_branch("name");
+        builder.union(union_branch("name"));
+        let missing = builder.ident("missing");
+        builder.order_by(missing, true);
+        let error = built(builder).expect_err("unknown order column should be rejected");
+        assert_eq!(error.code(), ErrorCode::InvalidClause);
+        let message = error.to_string();
+        assert!(
+            message.contains("UNION ORDER BY cannot read 'missing'") && message.contains("name"),
+            "message should name the unknown column and the output columns: {message}"
+        );
+    }
+
+    #[test]
+    fn union_accepts_outer_order_by_on_an_output_column() {
+        let mut builder = union_branch("name");
+        builder.union(union_branch("name"));
+        let output = builder.ident("name");
+        builder.order_by(output, true);
+        let (arena, root) = built(builder).expect("union should build");
+        validate_query_scope(&arena, root).expect("order by an output column should pass");
     }
 
     #[test]

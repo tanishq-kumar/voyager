@@ -258,22 +258,34 @@ impl CompileInput for (&QueryAstArena, NodeHandle) {
     }
 }
 
-fn extract_path_mode(arena: &QueryAstArena, root: NodeHandle) -> Option<String> {
-    let Ok(root_node) = arena.get(root) else {
-        return None;
-    };
-    for match_h in root_node.query_matches() {
-        if let Ok(AstNode::MatchClause { paths, .. }) = arena.get(match_h) {
-            for &path_h in paths {
-                if let Ok(AstNode::PathChain { path_mode, .. }) = arena.get(path_h)
-                    && *path_mode != PathMode::None
-                {
-                    return Some(path_mode.as_str().to_string());
+pub(crate) fn extract_path_mode(arena: &QueryAstArena, root: NodeHandle) -> Option<String> {
+    fn walk(arena: &QueryAstArena, root: NodeHandle, depth: usize) -> Option<String> {
+        if depth > 256 {
+            return None;
+        }
+        let root_node = arena.get(root).ok()?;
+        if let AstNode::UnionStatement { queries, .. } = root_node {
+            for &query in queries {
+                if let Some(mode) = walk(arena, query, depth + 1) {
+                    return Some(mode);
+                }
+            }
+            return None;
+        }
+        for match_h in root_node.query_matches() {
+            if let Ok(AstNode::MatchClause { paths, .. }) = arena.get(match_h) {
+                for &path_h in paths {
+                    if let Ok(AstNode::PathChain { path_mode, .. }) = arena.get(path_h)
+                        && *path_mode != PathMode::None
+                    {
+                        return Some(path_mode.as_str().to_string());
+                    }
                 }
             }
         }
+        None
     }
-    None
+    walk(arena, root, 0)
 }
 
 fn paths_have_unbounded_quantifier(arena: &QueryAstArena, paths: &[NodeHandle]) -> bool {
@@ -303,31 +315,44 @@ fn warnings_for_query_path_modes(
         return dialect.warnings_for_path_mode(extract_path_mode(arena, root).as_deref());
     }
 
-    let Ok(root_node) = arena.get(root) else {
-        return Vec::new();
-    };
-    for match_h in root_node.query_matches() {
-        if let Ok(AstNode::MatchClause { paths, .. }) = arena.get(match_h) {
-            let has_unbounded = paths_have_unbounded_quantifier(arena, paths);
-            for &path_h in paths {
-                if let Ok(AstNode::PathChain { path_mode, .. }) = arena.get(path_h) {
-                    match path_mode {
-                        PathMode::Simple => {
-                            return dialect.warnings_for_path_mode(Some(path_mode.as_str()));
+    fn walk(arena: &QueryAstArena, root: NodeHandle) -> Vec<String> {
+        let Ok(root_node) = arena.get(root) else {
+            return Vec::new();
+        };
+        if let AstNode::UnionStatement { queries, .. } = root_node {
+            for &query in queries {
+                let warnings = walk(arena, query);
+                if !warnings.is_empty() {
+                    return warnings;
+                }
+            }
+            return Vec::new();
+        }
+        for match_h in root_node.query_matches() {
+            if let Ok(AstNode::MatchClause { paths, .. }) = arena.get(match_h) {
+                let has_unbounded = paths_have_unbounded_quantifier(arena, paths);
+                for &path_h in paths {
+                    if let Ok(AstNode::PathChain { path_mode, .. }) = arena.get(path_h) {
+                        match path_mode {
+                            PathMode::Simple => {
+                                return Dialect::Cypher25
+                                    .warnings_for_path_mode(Some(path_mode.as_str()));
+                            }
+                            PathMode::Walk if has_unbounded => {
+                                return vec![
+                                    "Dialect 'cypher_25' does not support explicit path search modes ('WALK') on paths with unbounded variable-length quantifiers. Cypher default traversal semantics (trail) will be used and the search mode keyword was omitted."
+                                        .to_string(),
+                                ];
+                            }
+                            _ => {}
                         }
-                        PathMode::Walk if has_unbounded => {
-                            return vec![
-                                "Dialect 'cypher_25' does not support explicit path search modes ('WALK') on paths with unbounded variable-length quantifiers. Cypher default traversal semantics (trail) will be used and the search mode keyword was omitted."
-                                    .to_string(),
-                            ];
-                        }
-                        _ => {}
                     }
                 }
             }
         }
+        Vec::new()
     }
-    Vec::new()
+    walk(arena, root)
 }
 
 /// Compilation failure preserving any dialect warnings collected before the error.

@@ -316,6 +316,10 @@ pub struct CypherEmitter {
     in_scope: Vec<String>,
     mutation_barrier: bool,
     last_filter_fallback: Option<FilterFallback>,
+    preserve_state: bool,
+    suppress_union_pagination: bool,
+    inline_literal_names: bool,
+    saw_literal: bool,
 }
 
 /// How a `FILTER` that immediately follows a `WITH` is lowered.
@@ -355,6 +359,10 @@ impl CypherEmitter {
             in_scope: Vec::new(),
             mutation_barrier: false,
             last_filter_fallback: None,
+            preserve_state: false,
+            suppress_union_pagination: false,
+            inline_literal_names: false,
+            saw_literal: false,
         }
     }
 
@@ -390,6 +398,15 @@ impl CypherEmitter {
     /// Configures the emitter to ignore execution mode prefixes (used by subqueries and outer wrappers like Apache AGE).
     pub fn without_execution_mode(mut self) -> Self {
         self.ignore_execution_mode = true;
+        self
+    }
+
+    /// Leaves a whole-`UNION` `ORDER BY`/`SKIP`/`LIMIT` to the caller.
+    ///
+    /// Apache AGE applies that pagination on the outer PostgreSQL `SELECT`
+    /// that wraps the `cypher()` call, so its inner Cypher text must omit it.
+    pub(crate) fn without_union_pagination(mut self) -> Self {
+        self.suppress_union_pagination = true;
         self
     }
 
@@ -993,6 +1010,12 @@ impl CypherEmitter {
                 Ok(())
             }
             AstNode::Literal(lit) => {
+                if self.inline_literal_names {
+                    self.saw_literal = true;
+                    self.buffer.push_str(&lit.to_string());
+                    return Ok(());
+                }
+                self.saw_literal = true;
                 if let LiteralValue::Float64(value) = lit
                     && !value.is_finite()
                 {
@@ -1228,7 +1251,7 @@ impl CypherEmitter {
             } => {
                 self.emit_match_clause(arena, *optional, paths, *where_clause)?;
             }
-            AstNode::QueryStatement { .. } => {
+            AstNode::QueryStatement { .. } | AstNode::UnionStatement { .. } => {
                 let mut nested_emitter = CypherEmitter::new().without_execution_mode();
                 nested_emitter.age_label_predicates = self.age_label_predicates;
                 nested_emitter.age_aggregates = self.age_aggregates;
@@ -1848,6 +1871,34 @@ impl CypherEmitter {
         }
     }
 
+    /// Emits the whole-union `ORDER BY` that follows `NEXT RETURN`.
+    ///
+    /// Its columns are the output names of the branches, so identifier entries
+    /// use the same escaping as the `NEXT RETURN` column list.
+    fn emit_union_order_by(
+        &mut self,
+        arena: &QueryAstArena,
+        order_by: &[(NodeHandle, bool)],
+    ) -> Result<()> {
+        if order_by.is_empty() {
+            return Ok(());
+        }
+        self.buffer.push_str(" ORDER BY ");
+        for (index, &(expr_handle, is_asc)) in order_by.iter().enumerate() {
+            if index > 0 {
+                self.buffer.push_str(", ");
+            }
+            match arena.get(expr_handle)? {
+                AstNode::Identifier(name) => self
+                    .buffer
+                    .push_str(&crate::emitters::union_output_identifier(name)),
+                _ => self.emit_expression(arena, expr_handle, false)?,
+            }
+            self.buffer.push_str(if is_asc { " ASC" } else { " DESC" });
+        }
+        Ok(())
+    }
+
     fn emit_order_by(
         &mut self,
         arena: &QueryAstArena,
@@ -1881,6 +1932,28 @@ impl CypherEmitter {
     }
 }
 
+/// Returns the output column name a union branch exposes for `projection`.
+///
+/// The name is the explicit alias when present, otherwise the projection text
+/// the Cypher emitters write, with literals rendered inline so the comparison
+/// does not depend on compiler-generated parameter numbering. `contains_literal`
+/// reports that the projection has a literal, whose emitted parameter name
+/// differs between branches even when the expressions match.
+pub(crate) fn union_output_name(
+    arena: &QueryAstArena,
+    projection: &ProjectionItem,
+) -> Result<(String, bool)> {
+    if let Some(alias) = &projection.alias {
+        return Ok((alias.clone(), false));
+    }
+    let mut emitter = CypherEmitter {
+        inline_literal_names: true,
+        ..Default::default()
+    };
+    emitter.emit_projection_item(arena, projection)?;
+    Ok((std::mem::take(&mut emitter.buffer), emitter.saw_literal))
+}
+
 impl Default for CypherEmitter {
     fn default() -> Self {
         Self::new()
@@ -1890,10 +1963,12 @@ impl Default for CypherEmitter {
 impl AstVisitor for CypherEmitter {
     fn visit_query(&mut self, arena: &QueryAstArena, root: NodeHandle) -> Result<CompiledQuery> {
         crate::emitters::validate_query_identifiers(arena, root)?;
-        self.buffer.clear();
-        self.parameters.clear();
-        self.node_params.clear();
-        self.param_counter = 0;
+        if !self.preserve_state {
+            self.buffer.clear();
+            self.parameters.clear();
+            self.node_params.clear();
+            self.param_counter = 0;
+        }
 
         let root_node = arena.get(root)?;
         match root_node {
@@ -2104,6 +2179,123 @@ impl AstVisitor for CypherEmitter {
                 } else {
                     *execution_mode
                 };
+
+                Ok(CompiledQuery::with_columns(
+                    std::mem::take(&mut self.buffer),
+                    std::mem::take(&mut self.parameters),
+                    final_mode,
+                    columns,
+                ))
+            }
+            AstNode::UnionStatement {
+                execution_mode,
+                queries,
+                all,
+                order_by,
+                skip,
+                limit,
+            } => {
+                if queries.len() < 2 {
+                    return Err(Error::InvalidClause(
+                        "UNION requires at least 2 branches".to_string(),
+                    ));
+                }
+                let final_mode = if self.ignore_execution_mode {
+                    ExecutionMode::Normal
+                } else {
+                    *execution_mode
+                };
+                if !self.ignore_execution_mode {
+                    match execution_mode {
+                        ExecutionMode::Normal => {}
+                        ExecutionMode::Explain => {
+                            self.buffer.push_str("EXPLAIN ");
+                        }
+                        ExecutionMode::Profile | ExecutionMode::ExplainAndProfile => {
+                            self.buffer.push_str("PROFILE ");
+                        }
+                    }
+                }
+
+                for &branch in queries {
+                    if let AstNode::UnionStatement {
+                        all: nested_all,
+                        order_by: nested_order_by,
+                        skip: nested_skip,
+                        limit: nested_limit,
+                        ..
+                    } = arena.get(branch)?
+                    {
+                        if nested_all != all {
+                            return Err(Error::InvalidClause(
+                                "UNION and UNION ALL cannot be mixed in one UNION chain; use the same operator for every branch".to_string(),
+                            ));
+                        }
+                        if !nested_order_by.is_empty()
+                            || nested_skip.is_some()
+                            || nested_limit.is_some()
+                        {
+                            return Err(Error::UnsupportedFeature {
+                                dialect: self.dialect_name.to_string(),
+                                feature: "a nested UNION with its own ORDER BY/SKIP/LIMIT; apply the ordering and pagination to the outer UNION instead".to_string(),
+                            });
+                        }
+                    }
+                }
+
+                let mut columns = Vec::new();
+                let mut branch_statements = Vec::with_capacity(queries.len());
+                let saved_ignore_execution_mode = self.ignore_execution_mode;
+                let saved_preserve_state = self.preserve_state;
+                self.ignore_execution_mode = true;
+                self.preserve_state = true;
+                let mut emitted = Ok(());
+                for (index, &branch) in queries.iter().enumerate() {
+                    match self.visit_query(arena, branch) {
+                        Ok(compiled) => {
+                            if index == 0 {
+                                columns = compiled.columns;
+                            }
+                            branch_statements.push(compiled.statement);
+                            self.parameters.extend(compiled.parameters);
+                        }
+                        Err(error) => {
+                            emitted = Err(error);
+                            break;
+                        }
+                    }
+                }
+                self.preserve_state = saved_preserve_state;
+                self.ignore_execution_mode = saved_ignore_execution_mode;
+                emitted?;
+
+                self.buffer = branch_statements.join(if *all { " UNION ALL " } else { " UNION " });
+
+                if !self.suppress_union_pagination
+                    && (!order_by.is_empty() || skip.is_some() || limit.is_some())
+                {
+                    if !self.cypher_25 {
+                        return Err(Error::UnsupportedFeature {
+                            dialect: self.dialect_name.to_string(),
+                            feature: "a whole-UNION ORDER BY/SKIP/LIMIT; openCypher cannot order the combined UNION result without a CALL subquery. Compile with dialect 'cypher_25' (Neo4j 2026.04+) or order and page each branch instead".to_string(),
+                        });
+                    }
+                    crate::emitters::validate_union_next_return_aliases(
+                        arena,
+                        queries,
+                        "cypher_25",
+                    )?;
+                    self.buffer.push_str(" NEXT RETURN ");
+                    for (index, column) in columns.iter().enumerate() {
+                        if index > 0 {
+                            self.buffer.push_str(", ");
+                        }
+                        self.buffer
+                            .push_str(&crate::emitters::union_output_identifier(&column.name));
+                    }
+                    self.emit_union_order_by(arena, order_by)?;
+                    self.emit_skip_limit(skip, limit);
+                }
 
                 Ok(CompiledQuery::with_columns(
                     std::mem::take(&mut self.buffer),

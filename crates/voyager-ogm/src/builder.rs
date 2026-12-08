@@ -208,6 +208,12 @@ pub struct QueryBuilder {
     last_merged_variable: Option<String>,
     ignore_clause_order: bool,
     has_return: bool,
+    union_branches: Vec<NodeHandle>,
+    union_all: bool,
+    union_started: bool,
+    union_order_bys: Vec<(NodeHandle, bool)>,
+    union_skip: Option<PaginationValue>,
+    union_limit: Option<PaginationValue>,
 }
 
 impl QueryBuilder {
@@ -241,10 +247,31 @@ impl QueryBuilder {
     }
 
     fn reject_clause_after_return(&mut self, clause: &str) -> bool {
+        if self.union_started {
+            self.record_build_error(format!(
+                "{clause} after UNION is not supported: a UNION must be the final clause in a query statement. Move {clause} into one of the branches, or call .union()/.union_all() after the last clause."
+            ));
+            return true;
+        }
         if !self.ignore_clause_order && self.has_return {
             self.record_build_error(format!(
                 "{clause} after RETURN is not supported: RETURN must be the final clause in a query statement. Move {clause} before .return_(), or run a separate query."
             ));
+            return true;
+        }
+        false
+    }
+
+    /// Rejects a projection appended after `.union()` / `.union_all()`.
+    ///
+    /// `finish()` builds the union from the branches recorded before the call,
+    /// so later projections would be dropped silently. Only whole-union
+    /// ordering and pagination may follow a union.
+    fn reject_projection_after_union(&mut self) -> bool {
+        if self.union_started {
+            self.record_build_error(
+                "projections after UNION are not supported: add the projection to a query before calling .union()/.union_all(), or apply .order_by()/.skip()/.limit() to the whole union".to_string(),
+            );
             return true;
         }
         false
@@ -1835,6 +1862,11 @@ impl QueryBuilder {
                 }
             }
         }
+        for &branch in &self.union_branches {
+            if let Some(mode) = crate::compile::extract_path_mode(&self.arena, branch) {
+                return Some(mode);
+            }
+        }
         None
     }
 
@@ -2071,6 +2103,9 @@ impl QueryBuilder {
 
     /// Adds expression projections to the RETURN clause.
     pub fn select(&mut self, items: Vec<ProjectionItem>) -> &mut Self {
+        if self.reject_projection_after_union() {
+            return self;
+        }
         self.projections.extend(items);
         self
     }
@@ -2087,6 +2122,9 @@ impl QueryBuilder {
         expression: NodeHandle,
         alias: Option<impl Into<String>>,
     ) -> &mut Self {
+        if self.reject_projection_after_union() {
+            return self;
+        }
         self.projections.push(ProjectionItem {
             expression,
             alias: alias.map(Into::into),
@@ -2134,6 +2172,9 @@ impl QueryBuilder {
         func: AggregationFunc,
         alias: Option<impl Into<String>>,
     ) -> &mut Self {
+        if self.reject_projection_after_union() {
+            return self;
+        }
         self.projections.push(ProjectionItem {
             expression,
             alias: alias.map(Into::into),
@@ -2156,6 +2197,14 @@ impl QueryBuilder {
 
     /// Enables distinct result projection (`RETURN DISTINCT`).
     pub fn distinct(&mut self, is_distinct: bool) -> &mut Self {
+        if self.union_started {
+            if is_distinct {
+                self.record_build_error(
+                    "DISTINCT after UNION is not supported: use .union() for deduplicated rows or .union_all() for all rows; a DISTINCT modifier cannot be applied to the combined UNION result".to_string(),
+                );
+            }
+            return self;
+        }
         self.distinct = is_distinct;
         self
     }
@@ -2165,8 +2214,15 @@ impl QueryBuilder {
     // ========================================================
 
     /// Adds an ORDER BY sort specification.
+    ///
+    /// After `.union()` / `.union_all()` it applies to the whole union instead
+    /// of the last branch.
     pub fn order_by(&mut self, expr: NodeHandle, ascending: bool) -> &mut Self {
-        self.order_bys.push((expr, ascending));
+        if self.union_started {
+            self.union_order_bys.push((expr, ascending));
+        } else {
+            self.order_bys.push((expr, ascending));
+        }
         self
     }
 
@@ -2231,31 +2287,47 @@ impl QueryBuilder {
         self
     }
 
-    /// Sets query result limit.
+    /// Sets query result limit. After `.union()` / `.union_all()` it applies to
+    /// the whole union instead of the last branch.
     pub fn limit(&mut self, limit: u64) -> &mut Self {
-        self.limit = Some(PaginationValue::Count(limit));
+        if self.union_started {
+            self.union_limit = Some(PaginationValue::Count(limit));
+        } else {
+            self.limit = Some(PaginationValue::Count(limit));
+        }
         self
     }
 
     /// Sets a bound query parameter as the result limit: `LIMIT $name`.
     pub fn limit_param(&mut self, name: impl Into<String>) -> &mut Self {
-        self.limit = Some(PaginationValue::Parameter(strip_parameter_marker(
-            name.into(),
-        )));
+        let value = PaginationValue::Parameter(strip_parameter_marker(name.into()));
+        if self.union_started {
+            self.union_limit = Some(value);
+        } else {
+            self.limit = Some(value);
+        }
         self
     }
 
-    /// Sets query pagination offset / skip.
+    /// Sets query pagination offset / skip. After `.union()` / `.union_all()` it
+    /// applies to the whole union instead of the last branch.
     pub fn skip(&mut self, skip: u64) -> &mut Self {
-        self.skip = Some(PaginationValue::Count(skip));
+        if self.union_started {
+            self.union_skip = Some(PaginationValue::Count(skip));
+        } else {
+            self.skip = Some(PaginationValue::Count(skip));
+        }
         self
     }
 
     /// Sets a bound query parameter as the pagination offset: `SKIP $name` / `OFFSET $name`.
     pub fn skip_param(&mut self, name: impl Into<String>) -> &mut Self {
-        self.skip = Some(PaginationValue::Parameter(strip_parameter_marker(
-            name.into(),
-        )));
+        let value = PaginationValue::Parameter(strip_parameter_marker(name.into()));
+        if self.union_started {
+            self.union_skip = Some(value);
+        } else {
+            self.skip = Some(value);
+        }
         self
     }
 
@@ -2528,6 +2600,30 @@ impl QueryBuilder {
             return Ok((self.arena, proc_handle));
         }
 
+        let root_handle = if self.union_started {
+            self.arena.alloc(AstNode::UnionStatement {
+                execution_mode: self.execution_mode,
+                queries: std::mem::take(&mut self.union_branches),
+                all: self.union_all,
+                order_by: std::mem::take(&mut self.union_order_bys),
+                skip: self.union_skip.take(),
+                limit: self.union_limit.take(),
+            })
+        } else {
+            self.finish_current_branch()?
+        };
+
+        if check_scope {
+            crate::scope::validate_query_scope(&self.arena, root_handle)?;
+        }
+
+        Ok((self.arena, root_handle))
+    }
+
+    /// Flushes the open clause and wraps the recorded clauses in a
+    /// `QueryStatement`, returning its handle. Used for a standalone query and
+    /// for each branch of a `UNION`.
+    fn finish_current_branch(&mut self) -> Result<NodeHandle> {
         self.flush_current_path();
 
         if let Some(err_msg) = self.build_error.take() {
@@ -2541,10 +2637,10 @@ impl QueryBuilder {
         } else {
             let ret = self.arena.alloc(AstNode::ReturnClause {
                 distinct: self.distinct,
-                projections: self.projections,
-                order_by: self.order_bys,
-                skip: self.skip,
-                limit: self.limit,
+                projections: std::mem::take(&mut self.projections),
+                order_by: std::mem::take(&mut self.order_bys),
+                skip: self.skip.take(),
+                limit: self.limit.take(),
             });
             Some(ret)
         };
@@ -2565,16 +2661,112 @@ impl QueryBuilder {
             clauses.push(QueryClause::Return(return_clause));
         }
 
-        let root_handle = self.arena.alloc(AstNode::QueryStatement {
+        Ok(self.arena.alloc(AstNode::QueryStatement {
             execution_mode: self.execution_mode,
             clauses,
-        });
+        }))
+    }
 
-        if check_scope {
-            crate::scope::validate_query_scope(&self.arena, root_handle)?;
+    /// Records a deferred error raised while finishing a `UNION` branch. The
+    /// branch builder already turned it into [`Error::InvalidClause`].
+    fn record_finish_error(&mut self, error: Error) {
+        let message = match error {
+            Error::InvalidClause(message) => message,
+            other => other.to_string(),
+        };
+        self.record_build_error(message);
+    }
+
+    fn mixed_union_error() -> String {
+        "UNION and UNION ALL cannot be mixed in one UNION chain; use the same operator for every branch".to_string()
+    }
+
+    /// Combines this query with `other` using `UNION` (deduplicated rows).
+    ///
+    /// Every branch must return the same column names in the same order. Call
+    /// [`Self::order_by`], [`Self::skip`] or [`Self::limit`] after `union` to
+    /// apply them to the whole union. Mixing `union` and `union_all` on one
+    /// chain is rejected because the Cypher engines do not accept it.
+    pub fn union(&mut self, other: QueryBuilder) -> &mut Self {
+        self.union_with(other, false)
+    }
+
+    /// Combines this query with `other` using `UNION ALL` (duplicates kept).
+    ///
+    /// See [`Self::union`] for the column rules and whole-union pagination.
+    pub fn union_all(&mut self, other: QueryBuilder) -> &mut Self {
+        self.union_with(other, true)
+    }
+
+    fn union_with(&mut self, other: QueryBuilder, all: bool) -> &mut Self {
+        if self.build_error.is_some() {
+            return self;
+        }
+        if self.procedure_call.is_some() {
+            self.record_build_error(
+                "a procedure call (CALL ...) cannot be combined with UNION; run the procedure call and the union as separate queries".to_string(),
+            );
+            return self;
+        }
+        if self.union_started {
+            if self.union_all != all {
+                self.record_build_error(Self::mixed_union_error());
+                return self;
+            }
+        } else {
+            self.union_started = true;
+            self.union_all = all;
+            match self.finish_current_branch() {
+                Ok(handle) => self.union_branches.push(handle),
+                Err(error) => {
+                    self.record_finish_error(error);
+                    return self;
+                }
+            }
         }
 
-        Ok((self.arena, root_handle))
+        let (other_arena, other_root) = match other.finish(true) {
+            Ok(result) => result,
+            Err(error) => {
+                self.record_finish_error(error);
+                return self;
+            }
+        };
+        let other_root = self.import_subarena(other_arena, other_root);
+        let other_node = match self.arena.get(other_root) {
+            Ok(node) => node.clone(),
+            Err(error) => {
+                self.record_finish_error(error);
+                return self;
+            }
+        };
+        match other_node {
+            AstNode::UnionStatement {
+                queries,
+                all: other_all,
+                order_by,
+                skip,
+                limit,
+                ..
+            } => {
+                if other_all != all {
+                    self.record_build_error(Self::mixed_union_error());
+                    return self;
+                }
+                if !order_by.is_empty() || skip.is_some() || limit.is_some() {
+                    self.record_build_error(
+                        "cannot combine a UNION that already has its own ORDER BY/SKIP/LIMIT; apply the ordering and pagination after the final .union()/.union_all() instead".to_string(),
+                    );
+                    return self;
+                }
+                self.union_branches.extend(queries);
+            }
+            AstNode::QueryStatement { .. } => self.union_branches.push(other_root),
+            _ => self.record_build_error(
+                "UNION branches must be complete queries that end with a RETURN clause".to_string(),
+            ),
+        }
+        self
     }
 
     /// Finalizes the AST and returns the completed arena alongside the root statement handle.
@@ -3075,6 +3267,16 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
         AstNode::QueryStatement { clauses, .. } => {
             for clause in clauses {
                 *clause = remap_query_clause(*clause, offset);
+            }
+        }
+        AstNode::UnionStatement {
+            queries, order_by, ..
+        } => {
+            for query in queries {
+                *query = remap_handle(*query, offset);
+            }
+            for (expr, _) in order_by {
+                *expr = remap_handle(*expr, offset);
             }
         }
         AstNode::Literal(_) | AstNode::Identifier(_) | AstNode::Parameter(_) => {}

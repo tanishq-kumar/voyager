@@ -56,6 +56,70 @@ fn age_column_definition(name: &str) -> String {
     format!("{} agtype", crate::emitters::quote_sql_ident(name))
 }
 
+/// Returns the `RETURN` clause of the first branch of a `UNION` tree, whose
+/// projection names decide the PostgreSQL `AS (...)` column list.
+fn first_union_branch_return(
+    arena: &QueryAstArena,
+    branch: NodeHandle,
+) -> Result<Option<NodeHandle>> {
+    match arena.get(branch)? {
+        AstNode::QueryStatement { .. } => Ok(arena.get(branch)?.query_return_clause()),
+        AstNode::UnionStatement { queries, .. } => match queries.first() {
+            Some(&first) => first_union_branch_return(arena, first),
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Renders the whole-union `ORDER BY` / `LIMIT` / `OFFSET` on the outer
+/// PostgreSQL `SELECT` that wraps the `cypher()` call.
+fn age_union_pagination(
+    arena: &QueryAstArena,
+    order_by: &[(NodeHandle, bool)],
+    skip: &Option<crate::ast::PaginationValue>,
+    limit: &Option<crate::ast::PaginationValue>,
+) -> Result<String> {
+    if matches!(skip, Some(crate::ast::PaginationValue::Parameter(_)))
+        || matches!(limit, Some(crate::ast::PaginationValue::Parameter(_)))
+    {
+        return Err(Error::UnsupportedFeature {
+            dialect: "age".to_string(),
+            feature: "a parameterised whole-UNION SKIP/LIMIT; the outer PostgreSQL SELECT that wraps the cypher() call cannot bind a Cypher parameter there. Use a literal row count (for example .limit(10)) instead".to_string(),
+        });
+    }
+    let mut sql = String::new();
+    if !order_by.is_empty() {
+        sql.push_str(" ORDER BY ");
+        for (index, &(expression, ascending)) in order_by.iter().enumerate() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            let name = match arena.get(expression)? {
+                AstNode::Identifier(name) => name.as_str(),
+                AstNode::PropertyAccess { property, .. } => property.as_str(),
+                _ => {
+                    return Err(Error::UnsupportedFeature {
+                        dialect: "age".to_string(),
+                        feature:
+                            "a whole-UNION ORDER BY expression other than an output column name"
+                                .to_string(),
+                    });
+                }
+            };
+            sql.push_str(&crate::emitters::quote_sql_ident(name));
+            sql.push_str(if ascending { " ASC" } else { " DESC" });
+        }
+    }
+    if let Some(limit) = limit {
+        sql.push_str(&format!(" LIMIT {limit}"));
+    }
+    if let Some(skip) = skip {
+        sql.push_str(&format!(" OFFSET {skip}"));
+    }
+    Ok(sql)
+}
+
 /// Returns `true` when Cypher text references a `$name` parameter outside
 /// string literals, backtick identifiers, and comments.
 ///
@@ -359,6 +423,16 @@ fn validate_age_node(
                 }
             }
         }
+        AstNode::UnionStatement {
+            queries, order_by, ..
+        } => {
+            for &query in queries {
+                validate_age_node(arena, query, visited)?;
+            }
+            for &(expression, _) in order_by {
+                validate_age_node(arena, expression, visited)?;
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -376,6 +450,7 @@ impl AstVisitor for AgeEmitter {
 
         let mut cypher_emitter = CypherEmitter::new()
             .without_execution_mode()
+            .without_union_pagination()
             .with_dialect_name("age")
             .with_age_label_predicates()
             .with_age_aggregates()
@@ -387,29 +462,53 @@ impl AstVisitor for AgeEmitter {
         let mut column_defs = Vec::new();
         let mut column_names = Vec::new();
         let mut execution_mode = ExecutionMode::Normal;
+        let mut outer_pagination = String::new();
 
-        if let AstNode::QueryStatement {
-            execution_mode: mode,
-            ..
-        } = root_node
-        {
-            execution_mode = *mode;
-            if let Some(ret_handle) = root_node.query_return_clause() {
-                let ret_node = arena.get(ret_handle)?;
-                if let AstNode::ReturnClause { projections, .. } = ret_node {
+        match root_node {
+            AstNode::QueryStatement {
+                execution_mode: mode,
+                ..
+            } => {
+                execution_mode = *mode;
+                if let Some(ret_handle) = root_node.query_return_clause() {
+                    let ret_node = arena.get(ret_handle)?;
+                    if let AstNode::ReturnClause { projections, .. } = ret_node {
+                        let disambiguated = super::disambiguate_projections(arena, projections)?;
+                        for col in disambiguated {
+                            column_names.push(col.name.clone());
+                            column_defs.push(age_column_definition(&col.name));
+                        }
+                    }
+                }
+            }
+            AstNode::UnionStatement {
+                execution_mode: mode,
+                queries,
+                order_by,
+                skip,
+                limit,
+                ..
+            } => {
+                execution_mode = *mode;
+                if let Some(&first_branch) = queries.first()
+                    && let Some(ret_handle) = first_union_branch_return(arena, first_branch)?
+                    && let AstNode::ReturnClause { projections, .. } = arena.get(ret_handle)?
+                {
                     let disambiguated = super::disambiguate_projections(arena, projections)?;
                     for col in disambiguated {
                         column_names.push(col.name.clone());
                         column_defs.push(age_column_definition(&col.name));
                     }
                 }
+                outer_pagination = age_union_pagination(arena, order_by, skip, limit)?;
             }
-        } else if let AstNode::ProcedureCall {
-            execution_mode: mode,
-            ..
-        } = root_node
-        {
-            execution_mode = *mode;
+            AstNode::ProcedureCall {
+                execution_mode: mode,
+                ..
+            } => {
+                execution_mode = *mode;
+            }
+            _ => {}
         }
 
         let as_clause = if column_defs.is_empty() {
@@ -433,8 +532,13 @@ impl AstVisitor for AgeEmitter {
         };
 
         let wrapped_statement = format!(
-            "{}SELECT * FROM cypher('{}', $$ {} $${}) {}",
-            prefix, self.graph_name, cypher_compiled.statement, params_arg, as_clause
+            "{}SELECT * FROM cypher('{}', $$ {} $${}) {}{}",
+            prefix,
+            self.graph_name,
+            cypher_compiled.statement,
+            params_arg,
+            as_clause,
+            outer_pagination
         );
 
         // The SQL column-definition list decides the keys PostgreSQL returns, so

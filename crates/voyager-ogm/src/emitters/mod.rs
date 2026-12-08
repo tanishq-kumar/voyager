@@ -530,6 +530,22 @@ fn validate_node_identifiers(
         AstNode::FilterClause { predicate } => {
             validate_node_identifiers(arena, *predicate, visited)?;
         }
+        AstNode::UnionStatement {
+            queries,
+            order_by,
+            skip,
+            limit,
+            ..
+        } => {
+            validate_pagination_parameter(skip.as_ref())?;
+            validate_pagination_parameter(limit.as_ref())?;
+            for &query in queries {
+                validate_node_identifiers(arena, query, visited)?;
+            }
+            for &(expr, _) in order_by {
+                validate_node_identifiers(arena, expr, visited)?;
+            }
+        }
         AstNode::QueryStatement { clauses, .. } => {
             for clause in clauses {
                 validate_node_identifiers(arena, clause.handle(), visited)?;
@@ -873,6 +889,114 @@ pub(crate) fn disambiguate_projections(
     }
 
     Ok(result)
+}
+
+/// The output column name of one union branch projection and whether that
+/// projection contains a literal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnionOutputName {
+    /// Alias when present, otherwise the rendered projection text.
+    pub name: String,
+    /// True when the projection contains a literal that the emitter binds as a
+    /// generated parameter, so the emitted name differs between branches.
+    pub contains_literal: bool,
+}
+
+/// Returns the output column name a union branch exposes for `projection`.
+///
+/// The name is the explicit alias when present, otherwise the projection text
+/// the Cypher emitters write. `scope` compares these names across branches.
+pub(crate) fn union_output_name(
+    arena: &QueryAstArena,
+    projection: &crate::ast::ProjectionItem,
+) -> Result<UnionOutputName> {
+    let (name, contains_literal) = cypher::union_output_name(arena, projection)?;
+    Ok(UnionOutputName {
+        name,
+        contains_literal,
+    })
+}
+
+/// Escapes a union output column name for a Cypher/GQL column list or `ORDER BY`.
+pub(crate) fn union_output_identifier(name: &str) -> String {
+    ddl::escape_cypher_ident(name)
+}
+
+/// Returns `true` when a projection renders as a bare variable.
+///
+/// `field(var, "")` builds a property access with an empty property, which the
+/// emitters render as the bare variable. Aggregations are always expressions.
+pub(crate) fn projection_is_bare_variable(
+    arena: &QueryAstArena,
+    projection: &crate::ast::ProjectionItem,
+) -> bool {
+    if projection.aggregation.is_some() {
+        return false;
+    }
+    match arena.get(projection.expression) {
+        Ok(AstNode::Identifier(_)) => true,
+        Ok(AstNode::PropertyAccess { target, property }) => {
+            property.is_empty() && matches!(arena.get(*target), Ok(AstNode::Identifier(_)))
+        }
+        _ => false,
+    }
+}
+
+/// Requires an alias on every non-bare-variable branch projection when a
+/// dialect lowers whole-union pagination to `NEXT RETURN`.
+///
+/// `NEXT RETURN` re-reads the branch output columns by name, and the engines
+/// reject an unaliased expression in a `RETURN` that is followed by `NEXT`.
+/// Only bare variables may stay unaliased.
+pub(crate) fn validate_union_next_return_aliases(
+    arena: &QueryAstArena,
+    queries: &[NodeHandle],
+    dialect: &str,
+) -> Result<()> {
+    fn walk(
+        arena: &QueryAstArena,
+        queries: &[NodeHandle],
+        dialect: &str,
+        prefix: &str,
+    ) -> Result<()> {
+        for (index, &branch) in queries.iter().enumerate() {
+            let label = if prefix.is_empty() {
+                (index + 1).to_string()
+            } else {
+                format!("{prefix}.{}", index + 1)
+            };
+            match arena.get(branch)? {
+                AstNode::UnionStatement { queries, .. } => {
+                    walk(arena, queries, dialect, &label)?;
+                }
+                AstNode::QueryStatement { .. } => {
+                    let Some(return_clause) = arena.get(branch)?.query_return_clause() else {
+                        continue;
+                    };
+                    let AstNode::ReturnClause { projections, .. } = arena.get(return_clause)?
+                    else {
+                        continue;
+                    };
+                    for (projection_index, projection) in projections.iter().enumerate() {
+                        if projection.alias.is_some()
+                            || projection_is_bare_variable(arena, projection)
+                        {
+                            continue;
+                        }
+                        let rendered = union_output_name(arena, projection)?;
+                        return Err(Error::InvalidClause(format!(
+                            "UNION branch {label} projection {} `{}` needs an alias: {dialect} lowers whole-union ORDER BY/SKIP/LIMIT to NEXT RETURN, which requires every RETURN expression to be aliased. Add `AS <name>`; only a bare variable may be projected without one",
+                            projection_index + 1,
+                            rendered.name
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    walk(arena, queries, dialect, "")
 }
 
 #[cfg(test)]

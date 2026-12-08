@@ -1104,6 +1104,21 @@ pub enum AstNode {
         /// WITH, mutations, and RETURN).
         clauses: Vec<QueryClause>,
     },
+    /// Set combination of two or more query branches: `q1 UNION [ALL] q2 ...`.
+    UnionStatement {
+        /// Execution mode (Normal, Explain, Profile, ExplainAndProfile)
+        execution_mode: ExecutionMode,
+        /// Two or more branch handles (`QueryStatement` or nested `UnionStatement`).
+        queries: Vec<NodeHandle>,
+        /// `true` for `UNION ALL`, `false` for `UNION` (distinct).
+        all: bool,
+        /// Optional whole-union `ORDER BY` entries: `(expression_handle, is_ascending)`.
+        order_by: Vec<(NodeHandle, bool)>,
+        /// Optional whole-union `SKIP` / `OFFSET`.
+        skip: Option<PaginationValue>,
+        /// Optional whole-union `LIMIT`.
+        limit: Option<PaginationValue>,
+    },
 }
 
 impl AstNode {
