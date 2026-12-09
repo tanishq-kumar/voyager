@@ -1,9 +1,11 @@
 //! Comprehensive integration test suite for `AstOptimizer`.
 
+use voyager_ogm::ast::{AstNode, BinaryOp, ExecutionMode, LiteralValue, QueryAstArena};
 use voyager_ogm::builder::QueryBuilder;
 use voyager_ogm::emitters::cypher::CypherEmitter;
 use voyager_ogm::emitters::iso_gql::IsoGqlEmitter;
 use voyager_ogm::optimizer::{AstOptimizer, OptimizationLevel};
+use voyager_ogm::spec::{SpecCompileOptions, compile_with_report};
 use voyager_ogm::visitor::AstVisitor;
 
 #[test]
@@ -983,4 +985,714 @@ fn optimizer_walks_union_branches() {
         "Expected the union separator to survive optimization, got: {}",
         compiled.statement
     );
+}
+
+#[test]
+fn test_optimizer_aggressive_keeps_variables_used_in_exists_subquery() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("_p_0"), vec!["Person"]);
+    builder.match_node(Some("_dead_0"), vec!["Temporary"]);
+    builder.match_node(Some("x"), vec!["Other"]);
+
+    let subquery = builder.subquery(|q| {
+        q.node_var("_p_0")
+            .to_types(vec!["KNOWS"])
+            .node(Some("b"), vec!["Person"]);
+    });
+    let exists = builder.exists_subquery(subquery);
+    builder.where_expr(exists);
+    builder.field("x", "name", Some("name"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Aggressive);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).unwrap();
+    assert!(
+        compiled.statement.starts_with("MATCH (_p_0:Person)"),
+        "EXISTS body uses _p_0, so the outer alias must survive: {}",
+        compiled.statement
+    );
+    assert!(
+        !report.changes.iter().any(|change| change.contains("_p_0")),
+        "_p_0 is used inside EXISTS and must not be pruned: {:?}",
+        report.changes
+    );
+    assert!(
+        !compiled.statement.contains("_dead_0"),
+        "the unreferenced _dead_0 alias must be pruned: {}",
+        compiled.statement
+    );
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|change| change.contains("pruned unreferenced alias `_dead_0`")),
+        "expected a prune report for the positive-control alias: {:?}",
+        report.changes
+    );
+}
+
+#[test]
+fn test_optimizer_aggressive_keeps_pattern_comprehension_path_variables() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("_u_0"), vec!["Person"]);
+
+    let path = builder.subquery(|q| {
+        q.node_var("_u_0")
+            .to_types(vec!["KNOWS"])
+            .node(Some("f"), vec!["Person"]);
+    });
+    let name = builder.prop("f", "name");
+    let comprehension = builder.pattern_comprehension(path, None, name);
+    builder
+        .r#return()
+        .custom_expr(comprehension, Some("friends"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Aggressive);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).unwrap();
+    assert!(
+        compiled.statement.starts_with("MATCH (_u_0:Person)"),
+        "the pattern comprehension path uses _u_0, so the outer alias must survive: {}",
+        compiled.statement
+    );
+    assert!(
+        !report.changes.iter().any(|change| change.contains("_u_0")),
+        "_u_0 is used inside the comprehension path and must not be pruned: {:?}",
+        report.changes
+    );
+}
+
+#[test]
+fn test_optimizer_folds_pattern_comprehension_path_predicates() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("u"), vec!["Person"]);
+
+    let path = builder.subquery(|q| {
+        let left = q.literal(1i64);
+        let right = q.literal(1i64);
+        let sum = q.binary_expr(left, BinaryOp::Add, right);
+        q.node_var("u")
+            .to_types(vec!["KNOWS"])
+            .node_with_prop_exprs(Some("f"), vec!["Person"], vec![("age", sum)]);
+    });
+    let name = builder.prop("f", "name");
+    let comprehension = builder.pattern_comprehension(path, None, name);
+    builder
+        .r#return()
+        .custom_expr(comprehension, Some("friends"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Aggressive);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|change| change.contains("folded `Add`")),
+        "the comprehension path predicate must fold: {:?}",
+        report.changes
+    );
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).unwrap();
+    assert!(
+        compiled
+            .parameters
+            .values()
+            .any(|value| *value == LiteralValue::Int64(2)),
+        "expected the folded literal 2 in the parameters: {:?}",
+        compiled.parameters
+    );
+}
+
+#[test]
+fn test_optimizer_does_not_allocate_when_expression_does_not_fold() {
+    let mut arena = QueryAstArena::new();
+    let p = arena.alloc(AstNode::Identifier("p".to_string()));
+    let age = arena.alloc(AstNode::PropertyAccess {
+        target: p,
+        property: "age".to_string(),
+    });
+    let one = arena.alloc(AstNode::Literal(LiteralValue::Int64(1)));
+    let expression = arena.alloc(AstNode::BinaryExpression {
+        left: age,
+        op: BinaryOp::Add,
+        right: one,
+    });
+
+    let before = arena.len();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+    let folded = optimizer.fold_expression(&mut arena, expression).unwrap();
+
+    assert_eq!(folded, expression);
+    assert_eq!(
+        arena.len(),
+        before,
+        "a no-op fold must not allocate a new arena node"
+    );
+}
+
+#[test]
+fn test_optimizer_without_report_does_not_record_is_not_null_fold() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("p"), vec!["Person"]);
+    let null = builder.literal(LiteralValue::Null);
+    let predicate = builder.is_not_null_expr(null);
+    builder.where_expr(predicate);
+    builder.field("p", "name", Some("name"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::without_report(OptimizationLevel::Standard);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+    assert!(
+        report.changes.is_empty(),
+        "without_report must not allocate change messages: {:?}",
+        report.changes
+    );
+}
+
+#[test]
+fn test_optimizer_aggressive_keeps_label_predicate_variables() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("_p"), vec!["Person"]);
+    let predicate = builder.label_predicate("_p", vec!["Admin".to_string()]);
+    builder.where_predicate(predicate);
+    let one = builder.literal(1i64);
+    builder.custom_expr(one, Some("ok"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Aggressive);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).unwrap();
+    assert!(
+        compiled
+            .statement
+            .starts_with("MATCH (_p:Person) WHERE _p:Admin"),
+        "the label predicate reads _p, so the outer alias must survive: {}",
+        compiled.statement
+    );
+    assert!(
+        !report.changes.iter().any(|change| change.contains("_p")),
+        "_p is used by the label predicate and must not be pruned: {:?}",
+        report.changes
+    );
+}
+
+#[test]
+fn test_optimizer_aggressive_keeps_variables_used_in_count_subquery() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("_p_0"), vec!["Person"]);
+    builder.match_node(Some("_dead_0"), vec!["Temporary"]);
+    let subquery = builder.subquery(|q| {
+        q.node_var("_p_0")
+            .to_types(vec!["KNOWS"])
+            .node(Some("b"), vec!["Person"]);
+    });
+    let count = builder.count_subquery(subquery);
+    builder.custom_expr(count, Some("friends"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Aggressive);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).unwrap();
+    assert!(
+        compiled.statement.starts_with("MATCH (_p_0:Person)"),
+        "the COUNT body uses _p_0, so the outer alias must survive: {}",
+        compiled.statement
+    );
+    assert!(
+        !report.changes.iter().any(|change| change.contains("_p_0")),
+        "_p_0 is used inside COUNT and must not be pruned: {:?}",
+        report.changes
+    );
+    assert!(
+        !compiled.statement.contains("_dead_0"),
+        "the unreferenced _dead_0 alias must be pruned: {}",
+        compiled.statement
+    );
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|change| change.contains("pruned unreferenced alias `_dead_0`")),
+        "expected a prune report for the positive-control alias: {:?}",
+        report.changes
+    );
+}
+
+#[test]
+fn test_optimizer_aggressive_keeps_variables_used_in_nested_exists_subquery() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("_p_0"), vec!["Person"]);
+    let subquery = builder.subquery(|q| {
+        q.match_node(Some("q"), vec!["Other"]);
+        let inner = q.subquery(|inner| {
+            inner.node_var("_p_0").node(Some("admin"), vec!["Admin"]);
+        });
+        let inner_exists = q.exists_subquery(inner);
+        q.where_expr(inner_exists);
+    });
+    let exists = builder.exists_subquery(subquery);
+    builder.where_expr(exists);
+    let one = builder.literal(1i64);
+    builder.custom_expr(one, Some("ok"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Aggressive);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).unwrap();
+    assert!(
+        compiled.statement.starts_with("MATCH (_p_0:Person)"),
+        "the nested EXISTS body uses _p_0, so the outer alias must survive: {}",
+        compiled.statement
+    );
+    assert!(
+        !report.changes.iter().any(|change| change.contains("_p_0")),
+        "_p_0 is used inside a nested EXISTS and must not be pruned: {:?}",
+        report.changes
+    );
+}
+
+#[test]
+fn test_optimizer_aggressive_keeps_variables_used_in_bare_path_subquery() {
+    let path = serde_json::json!([
+        ["node", "_p_0", ["Person"]],
+        ["edge", "outgoing", ["KNOWS"], null],
+        ["node", "b", ["Person"]],
+    ]);
+    let spec = serde_json::json!({
+        "spec_version": 1,
+        "matches": [{"paths": [[["node", "_p_0", ["Person"]]]]}],
+        "projections": [["expr", ["exists", path], "ok"]],
+    });
+    let options = SpecCompileOptions {
+        graph_name: None,
+        optimize: true,
+        optimization_level: "aggressive".to_string(),
+        use_cache: false,
+    };
+    let (compiled, report) = compile_with_report(&spec, "cypher", &options).unwrap();
+
+    assert!(
+        compiled
+            .compiled
+            .statement
+            .starts_with("MATCH (_p_0:Person)"),
+        "a bare-path EXISTS payload uses _p_0, so the outer alias must survive: {}",
+        compiled.compiled.statement
+    );
+    assert!(
+        !report.changes.iter().any(|change| change.contains("_p_0")),
+        "_p_0 is used by the bare path and must not be pruned: {:?}",
+        report.changes
+    );
+}
+
+#[test]
+fn test_optimizer_aggressive_keeps_variables_used_in_union_subquery() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("_p_0"), vec!["Person"]);
+    let subquery = builder.subquery(|q| {
+        // Rebinding the outer name counts as a use, so the conservative collector
+        // keeps the alias and the statement stays a valid correlated read.
+        q.match_node(Some("_p_0"), vec!["Admin"]);
+        let one = q.literal(1i64);
+        q.custom_expr(one, Some("ok"));
+
+        let mut other = QueryBuilder::new();
+        other.match_node(None::<&str>, vec!["Other"]);
+        let one = other.literal(1i64);
+        other.custom_expr(one, Some("ok"));
+        q.union_all(other);
+    });
+    let exists = builder.exists_subquery(subquery);
+    builder.where_expr(exists);
+    let one = builder.literal(1i64);
+    builder.custom_expr(one, Some("ok"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Aggressive);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).unwrap();
+    assert!(
+        compiled.statement.starts_with("MATCH (_p_0:Person)"),
+        "a UNION branch inside EXISTS uses _p_0, so the outer alias must survive: {}",
+        compiled.statement
+    );
+    assert!(
+        !report.changes.iter().any(|change| change.contains("_p_0")),
+        "_p_0 is used by the UNION branch and must not be pruned: {:?}",
+        report.changes
+    );
+}
+
+#[test]
+fn test_optimizer_aggressive_keeps_variables_read_in_union_subquery() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("_p_0"), vec!["Person"]);
+    builder.match_node(Some("_dead_0"), vec!["Temporary"]);
+    let subquery = builder.subquery(|q| {
+        q.match_node(Some("o"), vec!["Other"]);
+        let outer_name = q.prop("_p_0", "name");
+        let alice = q.literal("Alice");
+        let predicate = q.binary_expr(outer_name, BinaryOp::Eq, alice);
+        q.where_predicate(predicate);
+        let one = q.literal(1i64);
+        q.custom_expr(one, Some("ok"));
+
+        let mut other = QueryBuilder::new();
+        other.match_node(Some("x"), vec!["Other"]);
+        let one = other.literal(1i64);
+        other.custom_expr(one, Some("ok"));
+        q.union_all(other);
+    });
+    let exists = builder.exists_subquery(subquery);
+    builder.where_expr(exists);
+    let one = builder.literal(1i64);
+    builder.custom_expr(one, Some("ok"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Aggressive);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).unwrap();
+    assert!(
+        compiled.statement.starts_with("MATCH (_p_0:Person)"),
+        "the UNION branch reads _p_0, so the outer alias must survive: {}",
+        compiled.statement
+    );
+    assert!(
+        !report.changes.iter().any(|change| change.contains("_p_0")),
+        "_p_0 is read by the UNION branch and must not be pruned: {:?}",
+        report.changes
+    );
+    assert!(
+        !compiled.statement.contains("_dead_0"),
+        "the unreferenced _dead_0 alias must be pruned: {}",
+        compiled.statement
+    );
+    assert!(
+        report
+            .changes
+            .iter()
+            .any(|change| change.contains("pruned unreferenced alias `_dead_0`")),
+        "expected a prune report for the positive-control alias: {:?}",
+        report.changes
+    );
+}
+
+#[test]
+fn test_optimizer_no_op_preserves_handles_for_case_comprehension_and_function() {
+    let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+
+    let mut case_arena = QueryAstArena::new();
+    let case_target = case_arena.alloc(AstNode::Identifier("p".to_string()));
+    let active = case_arena.alloc(AstNode::PropertyAccess {
+        target: case_target,
+        property: "active".to_string(),
+    });
+    let name_target = case_arena.alloc(AstNode::Identifier("p".to_string()));
+    let name = case_arena.alloc(AstNode::PropertyAccess {
+        target: name_target,
+        property: "name".to_string(),
+    });
+    let alias = case_arena.alloc(AstNode::Identifier("p".to_string()));
+    let case = case_arena.alloc(AstNode::CaseExpression {
+        operand: None,
+        when_then_branches: vec![(active, name)],
+        else_branch: Some(alias),
+    });
+    let before = case_arena.len();
+    let folded = optimizer.fold_expression(&mut case_arena, case).unwrap();
+    assert_eq!(folded, case);
+    assert_eq!(
+        case_arena.len(),
+        before,
+        "a no-op CASE fold must not allocate a new arena node"
+    );
+
+    let mut comprehension_arena = QueryAstArena::new();
+    let tags_target = comprehension_arena.alloc(AstNode::Identifier("p".to_string()));
+    let tags = comprehension_arena.alloc(AstNode::PropertyAccess {
+        target: tags_target,
+        property: "tags".to_string(),
+    });
+    let item = comprehension_arena.alloc(AstNode::Identifier("x".to_string()));
+    let comprehension = comprehension_arena.alloc(AstNode::ListComprehension {
+        variable: "x".to_string(),
+        list_expression: tags,
+        where_filter: None,
+        map_expression: Some(item),
+    });
+    let before = comprehension_arena.len();
+    let folded = optimizer
+        .fold_expression(&mut comprehension_arena, comprehension)
+        .unwrap();
+    assert_eq!(folded, comprehension);
+    assert_eq!(
+        comprehension_arena.len(),
+        before,
+        "a no-op list comprehension fold must not allocate a new arena node"
+    );
+
+    let mut function_arena = QueryAstArena::new();
+    let argument_target = function_arena.alloc(AstNode::Identifier("p".to_string()));
+    let argument = function_arena.alloc(AstNode::PropertyAccess {
+        target: argument_target,
+        property: "name".to_string(),
+    });
+    let function = function_arena.alloc(AstNode::FunctionCall {
+        name: "toLower".to_string(),
+        arguments: vec![argument],
+    });
+    let before = function_arena.len();
+    let folded = optimizer
+        .fold_expression(&mut function_arena, function)
+        .unwrap();
+    assert_eq!(folded, function);
+    assert_eq!(
+        function_arena.len(),
+        before,
+        "a no-op function fold must not allocate a new arena node"
+    );
+}
+
+#[test]
+fn test_optimizer_walks_case_property_access_and_procedure_arguments() {
+    let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+    let mut arena = QueryAstArena::new();
+
+    let left = arena.alloc(AstNode::Literal(LiteralValue::Int64(1)));
+    let right = arena.alloc(AstNode::Literal(LiteralValue::Int64(1)));
+    let sum = arena.alloc(AstNode::BinaryExpression {
+        left,
+        op: BinaryOp::Add,
+        right,
+    });
+    let access = arena.alloc(AstNode::PropertyAccess {
+        target: sum,
+        property: "x".to_string(),
+    });
+    let folded = optimizer.fold_expression(&mut arena, access).unwrap();
+    match arena.get(folded).unwrap() {
+        AstNode::PropertyAccess { target, .. } => assert!(matches!(
+            arena.get(*target).unwrap(),
+            AstNode::Literal(LiteralValue::Int64(2))
+        )),
+        other => panic!("expected a PropertyAccess, got {other:?}"),
+    }
+
+    let left = arena.alloc(AstNode::Literal(LiteralValue::Int64(2)));
+    let right = arena.alloc(AstNode::Literal(LiteralValue::Int64(2)));
+    let then_branch = arena.alloc(AstNode::BinaryExpression {
+        left,
+        op: BinaryOp::Add,
+        right,
+    });
+    let left = arena.alloc(AstNode::Literal(LiteralValue::Int64(1)));
+    let right = arena.alloc(AstNode::Literal(LiteralValue::Int64(1)));
+    let when_branch = arena.alloc(AstNode::BinaryExpression {
+        left,
+        op: BinaryOp::Add,
+        right,
+    });
+    let case = arena.alloc(AstNode::CaseExpression {
+        operand: None,
+        when_then_branches: vec![(when_branch, then_branch)],
+        else_branch: None,
+    });
+    let folded = optimizer.fold_expression(&mut arena, case).unwrap();
+    match arena.get(folded).unwrap() {
+        AstNode::CaseExpression {
+            when_then_branches, ..
+        } => {
+            assert_eq!(when_then_branches.len(), 1);
+            let (when_handle, then_handle) = when_then_branches[0];
+            assert!(matches!(
+                arena.get(when_handle).unwrap(),
+                AstNode::Literal(LiteralValue::Int64(2))
+            ));
+            assert!(matches!(
+                arena.get(then_handle).unwrap(),
+                AstNode::Literal(LiteralValue::Int64(4))
+            ));
+        }
+        other => panic!("expected a CaseExpression, got {other:?}"),
+    }
+
+    let left = arena.alloc(AstNode::Literal(LiteralValue::Int64(3)));
+    let right = arena.alloc(AstNode::Literal(LiteralValue::Int64(3)));
+    let argument = arena.alloc(AstNode::BinaryExpression {
+        left,
+        op: BinaryOp::Add,
+        right,
+    });
+    let call = arena.alloc(AstNode::ProcedureCall {
+        execution_mode: ExecutionMode::Normal,
+        namespace: None,
+        procedure: "test.proc".to_string(),
+        arguments: vec![argument],
+        yield_items: Vec::new(),
+    });
+    let folded = optimizer.fold_expression(&mut arena, call).unwrap();
+    match arena.get(folded).unwrap() {
+        AstNode::ProcedureCall { arguments, .. } => {
+            assert_eq!(arguments.len(), 1);
+            assert!(matches!(
+                arena.get(arguments[0]).unwrap(),
+                AstNode::Literal(LiteralValue::Int64(6))
+            ));
+        }
+        other => panic!("expected a ProcedureCall, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_optimizer_constant_true_case_report_matches_historical_order() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("p"), vec!["Person"]);
+    let truth = builder.literal(true);
+    let one = builder.literal(1i64);
+    let left = builder.literal(2i64);
+    let right = builder.literal(3i64);
+    let else_value = builder.binary_expr(left, BinaryOp::Add, right);
+    let case = builder.case_when(None, vec![(truth, one)], Some(else_value));
+    builder.custom_expr(case, Some("v"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+    assert_eq!(
+        report.changes,
+        vec!["constant_folding: folded CASE constant `WHEN true` branch"],
+        "a constant true WHEN discards the else arm, so it must not be folded or reported"
+    );
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).unwrap();
+    assert_eq!(compiled.statement, "MATCH (p:Person) RETURN $__v0 AS v");
+}
+
+#[test]
+fn test_optimizer_constant_false_case_report_matches_historical_order() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("p"), vec!["Person"]);
+    let falsy = builder.literal(false);
+    let left = builder.literal(1i64);
+    let right = builder.literal(1i64);
+    let then_value = builder.binary_expr(left, BinaryOp::Add, right);
+    let left = builder.literal(2i64);
+    let right = builder.literal(3i64);
+    let else_value = builder.binary_expr(left, BinaryOp::Add, right);
+    let case = builder.case_when(None, vec![(falsy, then_value)], Some(else_value));
+    builder.custom_expr(case, Some("v"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+    assert_eq!(
+        report.changes,
+        vec![
+            "constant_folding: folded `Add` literal expression -> `Int64(2)`",
+            "constant_folding: pruned unreachable CASE `WHEN false` branch",
+            "constant_folding: folded `Add` literal expression -> `Int64(5)`",
+            "constant_folding: collapsed empty CASE to ELSE branch",
+        ],
+        "a false branch is folded before it is discarded, then the else arm folds"
+    );
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).unwrap();
+    assert_eq!(compiled.statement, "MATCH (p:Person) RETURN $__v0 AS v");
+}
+
+#[test]
+fn test_optimizer_simple_case_operand_report_matches_historical_order() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("p"), vec!["Person"]);
+    let left = builder.literal(1i64);
+    let right = builder.literal(1i64);
+    let operand = builder.binary_expr(left, BinaryOp::Add, right);
+    let when = builder.literal(2i64);
+    let then = builder.literal(10i64);
+    let left = builder.literal(3i64);
+    let right = builder.literal(4i64);
+    let else_value = builder.binary_expr(left, BinaryOp::Add, right);
+    let case = builder.case_when(Some(operand), vec![(when, then)], Some(else_value));
+    builder.custom_expr(case, Some("v"));
+
+    let (mut arena, root) = builder.build();
+    let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+    let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+    assert_eq!(
+        report.changes,
+        vec![
+            "constant_folding: folded `Add` literal expression -> `Int64(2)`",
+            "constant_folding: folded `Add` literal expression -> `Int64(7)`",
+        ],
+        "a simple CASE folds its constant operand and its else arm"
+    );
+}
+
+#[test]
+fn test_optimizer_simple_case_folds_operand_and_else() {
+    let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+    let mut arena = QueryAstArena::new();
+
+    let left = arena.alloc(AstNode::Literal(LiteralValue::Int64(1)));
+    let right = arena.alloc(AstNode::Literal(LiteralValue::Int64(1)));
+    let operand = arena.alloc(AstNode::BinaryExpression {
+        left,
+        op: BinaryOp::Add,
+        right,
+    });
+    let when = arena.alloc(AstNode::Literal(LiteralValue::Int64(2)));
+    let then = arena.alloc(AstNode::Literal(LiteralValue::Int64(10)));
+    let left = arena.alloc(AstNode::Literal(LiteralValue::Int64(3)));
+    let right = arena.alloc(AstNode::Literal(LiteralValue::Int64(4)));
+    let else_branch = arena.alloc(AstNode::BinaryExpression {
+        left,
+        op: BinaryOp::Add,
+        right,
+    });
+    let case = arena.alloc(AstNode::CaseExpression {
+        operand: Some(operand),
+        when_then_branches: vec![(when, then)],
+        else_branch: Some(else_branch),
+    });
+
+    let folded = optimizer.fold_expression(&mut arena, case).unwrap();
+    match arena.get(folded).unwrap() {
+        AstNode::CaseExpression {
+            operand: Some(operand),
+            else_branch: Some(else_branch),
+            ..
+        } => {
+            assert!(matches!(
+                arena.get(*operand).unwrap(),
+                AstNode::Literal(LiteralValue::Int64(2))
+            ));
+            assert!(matches!(
+                arena.get(*else_branch).unwrap(),
+                AstNode::Literal(LiteralValue::Int64(7))
+            ));
+        }
+        other => panic!("expected a CaseExpression with operand and else, got {other:?}"),
+    }
 }
