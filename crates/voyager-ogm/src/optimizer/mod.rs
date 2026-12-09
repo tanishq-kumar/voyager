@@ -1,0 +1,313 @@
+//! Rule-based AST Query Optimizer for Voyager OGM.
+//!
+//! Provides multi-level rule-based optimizations over [`QueryAstArena`]:
+//! - **Constant Folding**: Pre-evaluates arithmetic expressions (`10 + 20` -> `30`), float operations, relational comparisons (`10 > 5` -> `true`), boolean identities, and nested partial reassociation (`(x + 10) + 20` -> `x + 30`) at compile time.
+//! - **Predicate Pushdown**: Hoists single-node equality filters from `WHERE` clauses into inline node property patterns (`(p:Person {city: $__v0})`) to enable database index seeks before path traversal.
+//! - **Boolean Simplification**: Flattens conjunction chains (`AND`) and strips redundant boolean constants.
+//! - **Dead Variable Pruning**: In aggressive mode, eliminates unreferenced intermediate internal aliases.
+//!
+//! The passes live in [`rules`]; shared traversal and analysis live in `walk` and
+//! `analysis`. The public API is unchanged and re-exported from this module.
+
+mod analysis;
+mod context;
+mod rules;
+mod walk;
+
+use crate::ast::NodeHandle;
+use crate::ast::QueryAstArena;
+use crate::error::Result;
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
+use context::OptimizerContext;
+
+/// Optimization level for the rule-based AST query optimizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum OptimizationLevel {
+    /// No optimization passes applied. The AST is preserved exactly as constructed.
+    None,
+    /// Standard rule-based optimizations (Predicate pushdown, Boolean simplification).
+    #[default]
+    Standard,
+    /// Aggressive optimizations (Standard passes + Dead variable pruning).
+    Aggressive,
+}
+
+impl OptimizationLevel {
+    /// Parses an optimization level from string ("none", "standard", "aggressive").
+    pub fn from_str_opt(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "none" | "0" | "off" | "false" => Self::None,
+            "aggressive" | "2" | "all" | "high" => Self::Aggressive,
+            _ => Self::Standard,
+        }
+    }
+}
+
+/// Summary of rewrite passes applied by [`AstOptimizer`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct OptimizationReport {
+    /// Optimization level applied.
+    pub level: OptimizationLevel,
+    /// Human-readable list of rewrites applied to the AST.
+    pub changes: Vec<String>,
+}
+
+/// Rule-based query optimizer.
+#[derive(Debug, Clone)]
+pub struct AstOptimizer {
+    level: OptimizationLevel,
+    collect_changes: bool,
+}
+
+impl Default for AstOptimizer {
+    fn default() -> Self {
+        Self::new(OptimizationLevel::Standard)
+    }
+}
+
+impl AstOptimizer {
+    /// Creates a new optimizer instance with the specified optimization level.
+    pub const fn new(level: OptimizationLevel) -> Self {
+        Self {
+            level,
+            collect_changes: true,
+        }
+    }
+
+    /// Creates an optimizer that applies the same rewrites without building a report.
+    pub const fn without_report(level: OptimizationLevel) -> Self {
+        Self {
+            level,
+            collect_changes: false,
+        }
+    }
+
+    /// Returns the current optimization level.
+    pub const fn level(&self) -> OptimizationLevel {
+        self.level
+    }
+
+    /// Optimizes an AST rooted at `root` in the given `arena`.
+    ///
+    /// Returns the handle to the optimized root node.
+    pub fn optimize(&self, arena: &mut QueryAstArena, root: NodeHandle) -> Result<NodeHandle> {
+        let optimizer = AstOptimizer {
+            level: self.level,
+            collect_changes: false,
+        };
+        let (handle, _) = optimizer.optimize_with_report(arena, root)?;
+        Ok(handle)
+    }
+
+    /// Optimizes an AST rooted at `root` in `arena` and returns a report of applied rewrites.
+    pub fn optimize_with_report(
+        &self,
+        arena: &mut QueryAstArena,
+        root: NodeHandle,
+    ) -> Result<(NodeHandle, OptimizationReport)> {
+        let mut report = OptimizationReport {
+            level: self.level,
+            changes: Vec::new(),
+        };
+        if self.level == OptimizationLevel::None {
+            return Ok((root, report));
+        }
+
+        let mut ctx = OptimizerContext::new(self.collect_changes, &mut report.changes);
+
+        // Pass 1: Constant Folding & Expression Simplification
+        rules::constant_folding::fold_all_expressions(arena, root, &mut ctx)?;
+
+        // Pass 2: Predicate Pushdown & Conjunction Simplification
+        rules::predicate_pushdown::optimize_statement(arena, root, &mut ctx)?;
+
+        // Pass 3: Dead Variable Pruning (in Aggressive mode)
+        if self.level == OptimizationLevel::Aggressive {
+            rules::dead_var_pruning::prune_dead_variables(arena, root, &mut ctx)?;
+        }
+
+        Ok((root, report))
+    }
+
+    /// Recursively evaluates and folds constant sub-expressions into literal nodes.
+    ///
+    /// Walks into the target of a property access, the arguments of a procedure call,
+    /// and the operand, branches and else arm of a `CASE`, in addition to arithmetic,
+    /// boolean and function expressions.
+    pub fn fold_expression(
+        &self,
+        arena: &mut QueryAstArena,
+        handle: NodeHandle,
+    ) -> Result<NodeHandle> {
+        let mut discarded = Vec::new();
+        let mut ctx = OptimizerContext::new(self.collect_changes, &mut discarded);
+        rules::constant_folding::fold_expression(arena, handle, &mut ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::BinaryOp;
+    use crate::builder::QueryBuilder;
+    use crate::emitters::cypher::CypherEmitter;
+    use crate::visitor::AstVisitor;
+
+    #[test]
+    fn test_optimizer_predicate_pushdown_single_node() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .where_eq("p", "city", "New York")
+            .field("p", "name", Some("name"));
+
+        let (mut arena, root) = builder.build();
+
+        let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+        optimizer.optimize(&mut arena, root).unwrap();
+
+        let mut cypher = CypherEmitter::new();
+        let res = cypher.visit_query(&arena, root).unwrap();
+
+        // The where clause was hoisted into (p:Person {city: $__v0}) and WHERE was removed!
+        assert!(
+            res.statement.contains("(p:Person {city: $__v0})"),
+            "Expected inlined property map, got: {}",
+            res.statement
+        );
+        assert!(
+            !res.statement.contains("WHERE"),
+            "Expected WHERE clause to be completely eliminated, got: {}",
+            res.statement
+        );
+    }
+
+    #[test]
+    fn test_optimizer_mixed_predicates_pushdown() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .where_eq("p", "city", "London")
+            .where_gt("p", "age", 21)
+            .field("p", "name", Some("name"));
+
+        let (mut arena, root) = builder.build();
+
+        let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+        optimizer.optimize(&mut arena, root).unwrap();
+
+        let mut cypher = CypherEmitter::new();
+        let res = cypher.visit_query(&arena, root).unwrap();
+
+        // Equality is pushed down, inequality remains in WHERE clause
+        assert!(
+            res.statement.contains("(p:Person {city: $__v0})"),
+            "Expected inlined city, got: {}",
+            res.statement
+        );
+        assert!(
+            res.statement.contains("WHERE p.age > $__v1"),
+            "Expected WHERE p.age > $__v1, got: {}",
+            res.statement
+        );
+    }
+
+    #[test]
+    fn test_optimizer_level_none() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .where_eq("p", "city", "Paris")
+            .field("p", "name", Some("name"));
+
+        let (mut arena, root) = builder.build();
+
+        let optimizer = AstOptimizer::new(OptimizationLevel::None);
+        optimizer.optimize(&mut arena, root).unwrap();
+
+        let mut cypher = CypherEmitter::new();
+        let res = cypher.visit_query(&arena, root).unwrap();
+
+        // No optimization applied: WHERE p.city = $__v0 is preserved
+        assert!(
+            res.statement.contains("WHERE p.city = $__v0"),
+            "Expected unoptimized WHERE, got: {}",
+            res.statement
+        );
+    }
+
+    #[test]
+    fn test_optimizer_reports_with_before_linear_changes() {
+        let mut builder = QueryBuilder::new();
+        builder.match_node(Some("p"), vec!["Person"]);
+
+        let name = builder.prop("p", "name");
+        let one = builder.literal(1i64);
+        let let_expr = builder.binary_expr(name, BinaryOp::Mul, one);
+        builder.let_("scaled", let_expr);
+
+        let age = builder.prop("p", "age");
+        let zero = builder.literal(0i64);
+        let with_expr = builder.binary_expr(age, BinaryOp::Add, zero);
+        builder.r#with().select_expr(with_expr, Some("age"));
+        builder.r#return().field("age", "", None::<String>);
+
+        let (mut arena, root) = builder.build();
+        let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+        let (_, report) = optimizer.optimize_with_report(&mut arena, root).unwrap();
+
+        let with_change = report
+            .changes
+            .iter()
+            .position(|change| change.contains("expr + 0"))
+            .expect("WITH expression should fold");
+        let linear_change = report
+            .changes
+            .iter()
+            .position(|change| change.contains("expr * 1"))
+            .expect("LINEAR expression should fold");
+        assert!(
+            with_change < linear_change,
+            "WITH changes must be reported before LINEAR changes: {:?}",
+            report.changes
+        );
+    }
+
+    #[test]
+    fn test_optimizer_skips_duplicate_property_key_and_null_pushdown() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("p"), vec!["Person"])
+            .where_eq("p", "city", "Paris")
+            .where_eq("p", "city", "Lyon")
+            .where_eq("p", "nickname", crate::ast::LiteralValue::Null)
+            .field("p", "name", Some("name"));
+
+        let (mut arena, root) = builder.build();
+        let optimizer = AstOptimizer::new(OptimizationLevel::Standard);
+        optimizer.optimize(&mut arena, root).unwrap();
+
+        let mut cypher = CypherEmitter::new();
+        let res = cypher.visit_query(&arena, root).unwrap();
+
+        assert!(
+            res.statement.contains("(p:Person {city: $__v0})"),
+            "{}",
+            res.statement
+        );
+        assert!(
+            res.statement.contains("p.city = $__v1"),
+            "{}",
+            res.statement
+        );
+        assert!(
+            res.statement.contains("p.nickname = $__v2"),
+            "{}",
+            res.statement
+        );
+    }
+}

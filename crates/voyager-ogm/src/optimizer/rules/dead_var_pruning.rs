@@ -1,0 +1,216 @@
+//! Dead-variable pruning for `Aggressive` optimization.
+//!
+//! Only internal `_`-prefixed aliases are removed, and only when
+//! [`super::analysis::collect_used_variables`] did not see them anywhere in the
+//! statement, including subquery bodies and pattern-comprehension paths.
+
+use std::collections::HashSet;
+
+use crate::ast::{AstNode, NodeHandle, QueryAstArena, QueryClause};
+use crate::error::Result;
+
+use crate::optimizer::analysis;
+use crate::optimizer::context::OptimizerContext;
+
+/// Pass 3: prunes unreferenced auto-generated variable aliases from node patterns.
+pub(crate) fn prune_dead_variables(
+    arena: &mut QueryAstArena,
+    root: NodeHandle,
+    ctx: &mut OptimizerContext<'_>,
+) -> Result<()> {
+    let mut used_vars = HashSet::new();
+    analysis::collect_used_variables(arena, root, &mut used_vars)?;
+
+    match arena.get(root)?.clone() {
+        AstNode::UnionStatement { queries, .. } => {
+            for query in queries {
+                prune_dead_variables(arena, query, ctx)?;
+            }
+            return Ok(());
+        }
+        AstNode::QueryStatement { clauses, .. } => {
+            let match_handles: Vec<NodeHandle> = clauses
+                .iter()
+                .filter_map(|clause| match clause {
+                    QueryClause::Match(handle) => Some(*handle),
+                    QueryClause::LoadCsv(_)
+                    | QueryClause::Unwind(_)
+                    | QueryClause::Linear(_)
+                    | QueryClause::With(_)
+                    | QueryClause::Mutation(_)
+                    | QueryClause::Return(_) => None,
+                })
+                .collect();
+
+            for match_h in match_handles {
+                let AstNode::MatchClause { paths, .. } = arena.get(match_h)?.clone() else {
+                    continue;
+                };
+                for path_h in paths {
+                    prune_path_variables(arena, path_h, &used_vars, ctx)?;
+                }
+            }
+        }
+        AstNode::NodePattern { .. }
+        | AstNode::EdgePattern { .. }
+        | AstNode::PathChain { .. }
+        | AstNode::BinaryExpression { .. }
+        | AstNode::UnaryExpression { .. }
+        | AstNode::FunctionCall { .. }
+        | AstNode::CaseExpression { .. }
+        | AstNode::ListComprehension { .. }
+        | AstNode::PatternComprehension { .. }
+        | AstNode::ExistsSubquery { .. }
+        | AstNode::CountSubquery { .. }
+        | AstNode::ListLiteral(_)
+        | AstNode::PropertyAccess { .. }
+        | AstNode::LabelPredicate { .. }
+        | AstNode::Literal(_)
+        | AstNode::Identifier(_)
+        | AstNode::Parameter(_)
+        | AstNode::UnwindClause { .. }
+        | AstNode::WhereClause { .. }
+        | AstNode::MatchClause { .. }
+        | AstNode::ReturnClause { .. }
+        | AstNode::ProcedureCall { .. }
+        | AstNode::CreateClause { .. }
+        | AstNode::MergeClause { .. }
+        | AstNode::SetClause { .. }
+        | AstNode::SetItem { .. }
+        | AstNode::SetLabels { .. }
+        | AstNode::DeleteClause { .. }
+        | AstNode::RemoveClause { .. }
+        | AstNode::LoadCsvClause { .. }
+        | AstNode::WithClause { .. }
+        | AstNode::LetClause { .. }
+        | AstNode::FilterClause { .. } => {}
+    }
+
+    Ok(())
+}
+
+fn prune_path_variables(
+    arena: &mut QueryAstArena,
+    path_handle: NodeHandle,
+    used_vars: &HashSet<String>,
+    ctx: &mut OptimizerContext<'_>,
+) -> Result<()> {
+    let (pruned_name, is_chain, start_h, edge_handles) = match arena.get(path_handle)? {
+        AstNode::NodePattern { variable, .. } => {
+            let pruned = variable
+                .as_ref()
+                .filter(|var| var.starts_with('_') && !used_vars.contains(*var))
+                .cloned();
+            (pruned, false, NodeHandle::NULL, Vec::new())
+        }
+        AstNode::PathChain {
+            path_variable,
+            start_node,
+            edges,
+            ..
+        } => {
+            let pruned = path_variable
+                .as_ref()
+                .filter(|var| var.starts_with('_') && !used_vars.contains(*var))
+                .cloned();
+            (pruned, true, *start_node, edges.clone())
+        }
+        AstNode::EdgePattern { .. }
+        | AstNode::BinaryExpression { .. }
+        | AstNode::UnaryExpression { .. }
+        | AstNode::FunctionCall { .. }
+        | AstNode::CaseExpression { .. }
+        | AstNode::ListComprehension { .. }
+        | AstNode::PatternComprehension { .. }
+        | AstNode::ExistsSubquery { .. }
+        | AstNode::CountSubquery { .. }
+        | AstNode::ListLiteral(_)
+        | AstNode::PropertyAccess { .. }
+        | AstNode::LabelPredicate { .. }
+        | AstNode::Literal(_)
+        | AstNode::Identifier(_)
+        | AstNode::Parameter(_)
+        | AstNode::UnwindClause { .. }
+        | AstNode::WhereClause { .. }
+        | AstNode::MatchClause { .. }
+        | AstNode::ReturnClause { .. }
+        | AstNode::ProcedureCall { .. }
+        | AstNode::CreateClause { .. }
+        | AstNode::MergeClause { .. }
+        | AstNode::SetClause { .. }
+        | AstNode::SetItem { .. }
+        | AstNode::SetLabels { .. }
+        | AstNode::DeleteClause { .. }
+        | AstNode::RemoveClause { .. }
+        | AstNode::LoadCsvClause { .. }
+        | AstNode::WithClause { .. }
+        | AstNode::LetClause { .. }
+        | AstNode::FilterClause { .. }
+        | AstNode::QueryStatement { .. }
+        | AstNode::UnionStatement { .. } => (None, false, NodeHandle::NULL, Vec::new()),
+    };
+
+    if let Some(var) = pruned_name {
+        match arena.get_mut(path_handle)? {
+            AstNode::NodePattern { variable: v, .. } => {
+                *v = None;
+            }
+            AstNode::PathChain {
+                path_variable: pv, ..
+            } => {
+                *pv = None;
+            }
+            AstNode::EdgePattern { .. }
+            | AstNode::BinaryExpression { .. }
+            | AstNode::UnaryExpression { .. }
+            | AstNode::FunctionCall { .. }
+            | AstNode::CaseExpression { .. }
+            | AstNode::ListComprehension { .. }
+            | AstNode::PatternComprehension { .. }
+            | AstNode::ExistsSubquery { .. }
+            | AstNode::CountSubquery { .. }
+            | AstNode::ListLiteral(_)
+            | AstNode::PropertyAccess { .. }
+            | AstNode::LabelPredicate { .. }
+            | AstNode::Literal(_)
+            | AstNode::Identifier(_)
+            | AstNode::Parameter(_)
+            | AstNode::UnwindClause { .. }
+            | AstNode::WhereClause { .. }
+            | AstNode::MatchClause { .. }
+            | AstNode::ReturnClause { .. }
+            | AstNode::ProcedureCall { .. }
+            | AstNode::CreateClause { .. }
+            | AstNode::MergeClause { .. }
+            | AstNode::SetClause { .. }
+            | AstNode::SetItem { .. }
+            | AstNode::SetLabels { .. }
+            | AstNode::DeleteClause { .. }
+            | AstNode::RemoveClause { .. }
+            | AstNode::LoadCsvClause { .. }
+            | AstNode::WithClause { .. }
+            | AstNode::LetClause { .. }
+            | AstNode::FilterClause { .. }
+            | AstNode::QueryStatement { .. }
+            | AstNode::UnionStatement { .. } => {}
+        }
+        ctx.record(|| format!("dead_variable_pruning: pruned unreferenced alias `{var}`"));
+    }
+
+    if is_chain {
+        prune_path_variables(arena, start_h, used_vars, ctx)?;
+
+        for edge_h in edge_handles {
+            let AstNode::EdgePattern { target_node, .. } = arena.get(edge_h)? else {
+                continue;
+            };
+            let target_h = *target_node;
+
+            if !target_h.is_null() {
+                prune_path_variables(arena, target_h, used_vars, ctx)?;
+            }
+        }
+    }
+
+    Ok(())
+}
