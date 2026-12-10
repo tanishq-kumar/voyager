@@ -441,6 +441,26 @@ pub(crate) fn net_err_to_py(err: voyager_drivers::NetError) -> PyErr {
     build_py_err(prepare_net_err_with_message(&err, msg))
 }
 
+/// Converts a lexical refusal raised by a Python bridge helper.
+///
+/// The same code, exception class, and message are used as for a native call,
+/// but the context names the bridge that actually raised it instead of claiming
+/// the native driver did, and carries the session's engine.
+pub(crate) fn bridge_net_err_to_py(err: voyager_drivers::NetError, engine: &str) -> PyErr {
+    let msg = err.to_string();
+    let mut converted = prepare_err(
+        err.code(),
+        msg,
+        None,
+        Some("bridge"),
+        None,
+        Vec::new(),
+        false,
+    );
+    converted.extra_context.push(("engine", engine.to_string()));
+    build_py_err(converted)
+}
+
 pub(crate) fn net_err_to_py_with_message(
     err: &voyager_drivers::NetError,
     msg: impl Into<String>,

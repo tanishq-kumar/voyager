@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Literal
 
 QUERY_SPEC_VERSION: int
@@ -828,6 +828,20 @@ def inspect_native_wire(
     params: dict[str, Any] | None = None,
     bolt_major: int = 5,
 ) -> str: ...
+def rewrite_pg_placeholders(
+    statement: str,
+    param_names: Mapping[str, Any] | Collection[str],
+    standard_conforming_strings: bool = True,
+    engine: str = "postgres",
+) -> tuple[str, str, list[tuple[str, bool]]]: ...
+def ensure_pg_statement_terminated(
+    statement: str,
+    standard_conforming_strings: bool = True,
+    engine: str = "postgres",
+) -> None: ...
+def pg_has_multiple_statements(
+    statement: str, standard_conforming_strings: bool = True
+) -> bool: ...
 def version() -> str: ...
 def pgq_unavailable_guidance(server_version: str | None = None) -> str: ...
 def compile_bulk_create(
