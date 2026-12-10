@@ -1,0 +1,1 @@
+MATCH (n:ZzOracle) DETACH DELETE n;

@@ -19,9 +19,10 @@ pub use compiler::{
 pub use loader::{
     SqlToken, SqlTokenKind, VOYAGER_SUM_FILENAME, lint_migrations, lint_migrations_with_sum,
     load_migrations_dir, load_voyager_sum, load_voyager_sum_at, order_revisions, resolve_sum_path,
-    scan_sql_statements, split_raw_statements, split_raw_statements_for_dialect,
-    verify_voyager_sum_at_if_present, verify_voyager_sum_if_present, write_voyager_sum,
-    write_voyager_sum_at,
+    scan_sql_statements, scan_sql_statements_checked, split_raw_statements,
+    split_raw_statements_checked, split_raw_statements_for_dialect,
+    split_raw_statements_for_dialect_checked, verify_voyager_sum_at_if_present,
+    verify_voyager_sum_if_present, write_voyager_sum, write_voyager_sum_at,
 };
 pub use model::{
     DriftReport, FullTextStepSpec, LintIssue, LintReport, LintSeverity, LoadedRevision,

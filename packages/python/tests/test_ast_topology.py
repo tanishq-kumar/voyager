@@ -324,3 +324,153 @@ class TestTopologyAstStringParityCorpus:
         for query in cases:
             topo = extract_topology_from_query(query)
             assert topo.get("version") == 1
+
+    def test_extract_topology_and_validate_dialect_override(self):
+        """Verifies default SQL/PGQ/GQL `--` comment stripping and explicit dialect overrides."""
+        import pytest
+        from voyager_ogm import VoyagerError, validate_query
+
+        # Default `extract_topology_from_query` strips `--` comments for SQL/PGQ and ISO GQL text.
+        commented = "MATCH (a:Person) -- comment with (c:Dummy)\n-[:KNOWS]->(b:Person) RETURN a, b"
+        topo_default = extract_topology_from_query(commented)
+        assert len(topo_default["nodes"]) == 2
+        assert len(topo_default["edges"]) == 1
+
+        where_commented = (
+            "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.id = 1 -- c\n AND b.x = 2 RETURN a, b"
+        )
+        topo_where = extract_topology_from_query(where_commented)
+        props_by_id = {n["id"]: n["properties"] for n in topo_where["nodes"]}
+        assert props_by_id["a"].get("id") == 1
+        assert props_by_id["b"].get("x") == 2
+
+        # Explicit Cypher dialect preserves `(a)--(b)` undirected syntax.
+        undirected = "MATCH (a:Person)--(b:Person) RETURN a, b"
+        topo_cypher = extract_topology_from_query(undirected, dialect="cypher")
+        assert len(topo_cypher["nodes"]) == 2
+        assert len(topo_cypher["edges"]) == 1
+
+        # Explicit AGE dialect lexes outer SQL with SQL_POSTGRES and cypher() body with CYPHER_AGE_BODY.
+        age_query = (
+            "SELECT * FROM ag_catalog.cypher('g', $$ "
+            "MATCH (a:Person)--(b:Person) // comment\n"
+            "WHERE a.note = 'a\\' AND a.z = 9' AND a.id = 1 RETURN a, b "
+            "$$) AS (a agtype, b agtype) -- outer comment"
+        )
+        topo_age = extract_topology_from_query(age_query, dialect="age")
+        assert len(topo_age["nodes"]) == 2
+        assert len(topo_age["edges"]) == 1
+        age_props = {n["id"]: n["properties"] for n in topo_age["nodes"]}
+        assert age_props["a"].get("id") == 1
+        assert "z" not in age_props["a"]
+
+        # `validate_query` forwards the dialect override and rejects unknown dialects.
+        report = validate_query(undirected, dialect="cypher")
+        assert hasattr(report, "is_valid")
+        with pytest.raises(VoyagerError) as exc_info:
+            extract_topology_from_query(undirected, dialect="not_a_dialect")
+        assert exc_info.value.code == "UNSUPPORTED_DIALECT"
+
+    def test_unicode_keyword_identifiers_and_bulk_governance(self):
+        """Verifies valid Unicode identifiers never consume clauses or trip read-only checks."""
+        import pytest
+        from voyager_ogm import Session, VoyagerError
+        from voyager_ogm._voyager_rs import classify_statement_mutations
+        from voyager_ogm.bridge import MockBridge
+        from voyager_ogm.ingestion import BulkIngestionPlan
+
+        call_set = "MATCH (n:ZzRevlex21 {id: 1}) WITH n AS CALLé SET CALLé.p = null RETURN CALLé.p"
+        mut_set = classify_statement_mutations(call_set)
+        assert mut_set["recognized"] is True
+        assert mut_set["contains_mutation"] is True
+        assert mut_set["contains_destructive_mutation"] is True
+        assert mut_set["destructive_clause"] == "SET"
+
+        call_proc = (
+            "MATCH (n) WITH n AS CALLé "
+            "CALL apoc.periodic.iterate('MATCH (n) RETURN n','CREATE (m) RETURN m',{})"
+        )
+        mut_proc = classify_statement_mutations(call_proc)
+        assert mut_proc["recognized"] is True
+        assert mut_proc["contains_mutation"] is True
+        assert mut_proc["contains_destructive_mutation"] is True
+        assert mut_proc["mutation_clause"] == "CALL"
+
+        for safe_stmt in [
+            "MATCH (n:Setúbal) RETURN n",
+            "SELECT Setúbal FROM t",
+            "MATCH (n:Setu\u0301bal) RETURN n",
+            "SELECT Setu\u0301bal FROM t",
+            "MATCH (n:`DROPé`) RETURN n",
+            "SELECT `DROPé` FROM t",
+        ]:
+            info = classify_statement_mutations(safe_stmt)
+            assert info["recognized"] is True
+            assert info["contains_mutation"] is False
+            assert info["contains_destructive_mutation"] is False
+
+        drop_nfd = classify_statement_mutations("DROP\u0300 TABLE t")
+        assert drop_nfd["recognized"] is True
+        assert drop_nfd["contains_mutation"] is True
+        assert drop_nfd["contains_destructive_mutation"] is True
+        assert drop_nfd["destructive_clause"] == "DROP"
+
+        detach_nfd = classify_statement_mutations("MATCH (n) DETACH\u0301DELETE n")
+        assert detach_nfd["recognized"] is True
+        assert detach_nfd["contains_mutation"] is True
+        assert detach_nfd["contains_destructive_mutation"] is True
+        assert detach_nfd["destructive_clause"] == "DETACH DELETE"
+
+        call_nfd_set = (
+            "MATCH (n:ZzLexNfd {id: 1}) WITH n AS CALLe\u0301 "
+            "SET CALLe\u0301.p = null RETURN CALLe\u0301.p"
+        )
+        mut_nfd_set = classify_statement_mutations(call_nfd_set)
+        assert mut_nfd_set["recognized"] is True
+        assert mut_nfd_set["contains_mutation"] is True
+        assert mut_nfd_set["contains_destructive_mutation"] is True
+        assert mut_nfd_set["destructive_clause"] == "SET"
+
+        nbsp_read = "MATCH\u00a0(n)\u00a0RETURN\u00a0n"
+        nbsp_read_info = classify_statement_mutations(nbsp_read)
+        assert nbsp_read_info["recognized"] is True
+        assert nbsp_read_info["contains_mutation"] is False
+        assert nbsp_read_info["contains_destructive_mutation"] is False
+
+        nbsp_drop_info = classify_statement_mutations("DROP\u00a0TABLE t")
+        assert nbsp_drop_info["contains_mutation"] is True
+        assert nbsp_drop_info["contains_destructive_mutation"] is True
+        assert nbsp_drop_info["destructive_clause"] == "DROP"
+
+        session = Session(bridge=MockBridge(), protected=True)
+        try:
+            session._check_bulk_governance(
+                BulkIngestionPlan(
+                    statement=nbsp_read,
+                    total_records=0,
+                    batch_size=1,
+                    dialect="cypher",
+                    batches_data=[],
+                )
+            )
+            for blocked_stmt in [
+                call_set,
+                call_proc,
+                call_nfd_set,
+                "DROP\u0300 TABLE t",
+                "MATCH (n) DETACH\u0301DELETE n",
+                "DROP\u00a0TABLE t",
+                "MATCH (n) RETURN n\u200b",
+            ]:
+                plan = BulkIngestionPlan(
+                    statement=blocked_stmt,
+                    total_records=0,
+                    batch_size=1,
+                    dialect="cypher",
+                    batches_data=[],
+                )
+                with pytest.raises(VoyagerError) as exc_info:
+                    session._check_bulk_governance(plan)
+                assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+        finally:
+            session.close()

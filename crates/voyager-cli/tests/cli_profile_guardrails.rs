@@ -261,6 +261,52 @@ fn protected_profile_allows_raw_reads_to_reach_the_connection() {
 }
 
 #[test]
+fn protected_profile_refuses_call_alias_before_set_erasure() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n\n[profiles.ro]\nuri = \"bolt://127.0.0.1:1\"\nread_only = true\n",
+    );
+    let output = run(
+        dir,
+        &[
+            "exec",
+            "--profile",
+            "prot",
+            "MATCH (n:ZzRevlex21 {id: 1}) WITH n AS CALLé SET CALLé.p = null RETURN CALLé.p",
+        ],
+        &[],
+    );
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let message = stderr(&output);
+    assert!(
+        message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+        "CALLé alias before destructive SET must be blocked on protected profile: {message}"
+    );
+    assert!(
+        !message.contains("CONNECTION_FAILED"),
+        "the guardrail must run before connecting: {message}"
+    );
+
+    let ro_output = run(
+        dir,
+        &["exec", "--profile", "ro", "MATCH (n:Setúbal) RETURN n"],
+        &[],
+    );
+    assert!(!ro_output.status.success(), "{}", stdout(&ro_output));
+    let ro_message = stderr(&ro_output);
+    assert!(
+        !ro_message.contains("READ_ONLY_VIOLATION"),
+        "Setúbal label read must not trigger READ_ONLY_VIOLATION: {ro_message}"
+    );
+    assert!(
+        ro_message.contains("CONNECTION_FAILED"),
+        "Setúbal label read should reach the connection: {ro_message}"
+    );
+}
+
+#[test]
 fn protected_profile_refuses_unknown_statement_kinds_before_connecting() {
     let temp = TempDir::new();
     let dir = temp.path();

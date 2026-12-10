@@ -15,6 +15,9 @@ readme = "README.md"
 workspace = true
 
 [dependencies]
+voyager-lex = { workspace = true }
+# Exact pin: `DEFAULT_IGNORABLE_RANGES` in `src/ast.rs` matches Unicode 17.0.0 (`unicode-ident` 1.0.24).
+unicode-ident = "=1.0.24"
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
@@ -45,4 +48,8 @@ harness = false
 
 [[bench]]
 name = "migrations_bench"
+harness = false
+
+[[bench]]
+name = "governance_bench"
 harness = false

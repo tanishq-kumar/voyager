@@ -32,8 +32,9 @@ use crate::schema_ir::{
 };
 
 use super::checksum::sha256_prefixed;
-use super::loader::split_raw_statements_for_dialect;
+use super::loader::{dialect_config_for_raw, split_raw_statements_for_dialect_checked};
 use super::model::{LoadedRevision, MigrationChain, MigrationDirection, MigrationStep, StepSafety};
+use voyager_lex::{DialectConfig, Lexer, Span, Token, TokenKind};
 
 /// Options controlling DDL compilation and guardrails for a migration plan.
 #[derive(Debug, Clone, Default)]
@@ -1076,104 +1077,209 @@ fn classify_step_safety(
     }
 }
 
-fn normalize_raw_for_safety(stmt: &str) -> String {
-    let chars: Vec<char> = stmt.chars().collect();
-    let len = chars.len();
-    let mut out = String::with_capacity(stmt.len());
-    let mut i = 0;
-    let mut quote: Option<char> = None;
+const MAX_SAFETY_DEPTH: usize = 8;
 
-    while i < len {
-        let ch = chars[i];
-        if let Some(q) = quote {
-            out.push(ch);
-            if ch == '\\' && i + 1 < len {
-                out.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            if ch == q {
-                if (q == '\'' || q == '"') && i + 1 < len && chars[i + 1] == q {
-                    out.push(q);
-                    i += 2;
-                    continue;
-                }
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-
-        if (ch == '/' && i + 1 < len && chars[i + 1] == '/')
-            || (ch == '-' && i + 1 < len && chars[i + 1] == '-')
-        {
-            while i < len && chars[i] != '\n' && chars[i] != '\r' {
-                i += 1;
-            }
-            out.push(' ');
-            continue;
-        }
-
-        if ch == '/' && i + 1 < len && chars[i + 1] == '*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < len && depth > 0 {
-                if chars[i] == '/' && i + 1 < len && chars[i + 1] == '*' {
-                    depth += 1;
-                    i += 2;
-                } else if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push(' ');
-            continue;
-        }
-
-        if ch == '\'' || ch == '"' || ch == '`' {
-            quote = Some(ch);
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-
-        if ch.is_whitespace() {
-            if !out.ends_with(' ') {
-                out.push(' ');
-            }
-            i += 1;
-            continue;
-        }
-
-        out.push(ch.to_ascii_uppercase());
-        i += 1;
-    }
-
-    out.trim().to_string()
+fn is_destructive_keyword(word: &str) -> bool {
+    word.eq_ignore_ascii_case("DROP")
+        || word.eq_ignore_ascii_case("DELETE")
+        || word.eq_ignore_ascii_case("TRUNCATE")
+        || word.eq_ignore_ascii_case("REMOVE")
 }
 
-fn raw_statements_look_destructive(statements: &[String]) -> bool {
-    statements.iter().any(|stmt| {
-        let norm = normalize_raw_for_safety(stmt);
-        let tokens: Vec<&str> = norm
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .filter(|t| !t.is_empty())
-            .collect();
-        if tokens
-            .iter()
-            .any(|t| matches!(*t, "DROP" | "DELETE" | "TRUNCATE" | "REMOVE"))
-        {
-            return true;
+fn age_cypher_body_spans_for_safety(tokens: &[Token], src: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    for (index, tok) in tokens.iter().enumerate() {
+        if tok.kind != TokenKind::Ident || !tok.text(src).eq_ignore_ascii_case("cypher") {
+            continue;
         }
-        if let Some(alter_pos) = tokens.iter().position(|t| *t == "ALTER")
-            && tokens[alter_pos + 1..].contains(&"DROP")
-        {
-            return true;
+        let open = index + 1;
+        if tokens.get(open).map(|t| t.kind) != Some(TokenKind::LParen) {
+            continue;
         }
-        false
-    })
+        let mut cur = open + 1;
+        let mut depth = 1usize;
+        let mut argument = 0usize;
+        let mut arg_start = cur;
+        let mut second_range = None;
+        while cur < tokens.len() {
+            match tokens[cur].kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if argument == 1 && arg_start < cur {
+                            second_range = Some((arg_start, cur));
+                        }
+                        break;
+                    }
+                }
+                TokenKind::Comma if depth == 1 => {
+                    if argument == 1 {
+                        if arg_start < cur {
+                            second_range = Some((arg_start, cur));
+                        }
+                        break;
+                    }
+                    argument += 1;
+                    arg_start = cur + 1;
+                }
+                _ => {}
+            }
+            cur += 1;
+        }
+        if let Some((start_idx, end_idx)) = second_range {
+            for arg_tok in &tokens[start_idx..end_idx] {
+                if matches!(arg_tok.kind, TokenKind::DollarStringLit { .. }) {
+                    spans.push(arg_tok.span);
+                }
+            }
+        }
+    }
+    spans
+}
+
+fn escape_string_unescaped_has_destructive_keyword(raw: &str) -> bool {
+    let inner = raw
+        .strip_prefix("E'")
+        .or_else(|| raw.strip_prefix("e'"))
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(raw);
+    if !inner.contains('\\') {
+        return false;
+    }
+    let mut unescaped = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            unescaped.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'r' | 't' | 'b' | 'f') => unescaped.push(' '),
+            Some('x') => {
+                let mut val = 0u8;
+                let mut count = 0;
+                while count < 2 {
+                    if let Some(&d) = chars.peek()
+                        && let Some(digit) = d.to_digit(16)
+                    {
+                        val = (val << 4) | (digit as u8);
+                        chars.next();
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if count > 0 && val.is_ascii() {
+                    unescaped.push(val as char);
+                } else {
+                    unescaped.push(' ');
+                }
+            }
+            Some('u') | Some('U') => {
+                unescaped.push(' ');
+            }
+            Some(c @ '0'..='7') => {
+                let mut val = c.to_digit(8).unwrap_or(0);
+                for _ in 0..2 {
+                    if let Some(&d) = chars.peek()
+                        && matches!(d, '0'..='7')
+                    {
+                        val = (val << 3) | d.to_digit(8).unwrap_or(0);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(ch) = char::from_u32(val) {
+                    unescaped.push(ch);
+                }
+            }
+            Some(other) => unescaped.push(other),
+            None => break,
+        }
+    }
+    crate::ast::ascii_ident_subwords(&unescaped).any(is_destructive_keyword)
+}
+
+fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool, bool) {
+    let tokens: Vec<Token> = Lexer::new(stmt, cfg).non_trivia().collect();
+    let age_spans = if cfg.dollar_quotes {
+        age_cypher_body_spans_for_safety(&tokens, stmt)
+    } else {
+        Vec::new()
+    };
+    let mut saw_error = false;
+    for tok in &tokens {
+        match tok.kind {
+            TokenKind::Error(_) => {
+                saw_error = true;
+                return (true, saw_error);
+            }
+            TokenKind::Ident => {
+                let word = tok.text(stmt);
+                if is_destructive_keyword(word)
+                    || ((!word.is_ascii() || word.contains('$'))
+                        && crate::ast::ascii_ident_subwords(word).any(is_destructive_keyword))
+                {
+                    return (true, saw_error);
+                }
+            }
+            TokenKind::NamedParam
+                if crate::ast::ascii_ident_subwords(tok.text(stmt)).any(is_destructive_keyword) =>
+            {
+                return (true, saw_error);
+            }
+            TokenKind::QuotedIdent
+            | TokenKind::StringLit
+            | TokenKind::UnicodeStringLit
+            | TokenKind::BitStringLit
+            | TokenKind::HexStringLit
+            | TokenKind::NationalStringLit => {
+                if crate::ast::ascii_ident_subwords(tok.text(stmt)).any(is_destructive_keyword) {
+                    return (true, saw_error);
+                }
+            }
+            TokenKind::EscapeStringLit => {
+                let raw = tok.text(stmt);
+                if crate::ast::ascii_ident_subwords(raw).any(is_destructive_keyword)
+                    || escape_string_unescaped_has_destructive_keyword(raw)
+                {
+                    return (true, saw_error);
+                }
+            }
+            TokenKind::DollarStringLit { tag_len } if cfg.dollar_quotes => {
+                if depth >= MAX_SAFETY_DEPTH {
+                    return (true, saw_error);
+                }
+                let raw = tok.text(stmt);
+                let tag_bytes = tag_len as usize;
+                let body = &raw[tag_bytes..raw.len() - tag_bytes];
+                if age_spans.contains(&tok.span) {
+                    let (cypher_destructive, cypher_err) =
+                        scan_statement_safety(body, DialectConfig::CYPHER_AGE_BODY, depth + 1);
+                    if cypher_destructive || cypher_err {
+                        return (true, saw_error || cypher_err);
+                    }
+                } else {
+                    let (sql_destructive, sql_err) =
+                        scan_statement_safety(body, DialectConfig::SQL_POSTGRES, depth + 1);
+                    if sql_destructive || sql_err {
+                        return (true, saw_error || sql_err);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (false, saw_error)
+}
+
+fn raw_statements_look_destructive(statements: &[String], dialect: Option<&str>) -> bool {
+    let cfg = dialect_config_for_raw(dialect);
+    statements
+        .iter()
+        .any(|stmt| scan_statement_safety(stmt, cfg, 0).0)
 }
 
 fn step_description(step: &MigrationStep) -> String {
@@ -1855,7 +1961,10 @@ fn compile_raw_statements(
     let mut out = Vec::new();
     let split_dialect = dialect_filter.or(Some(target.as_str()));
     if let Some(single) = statement {
-        out.extend(split_raw_statements_for_dialect(single, split_dialect));
+        out.extend(split_raw_statements_for_dialect_checked(
+            single,
+            split_dialect,
+        )?);
     }
     for s in statements {
         let trimmed = s.trim();
@@ -2390,7 +2499,8 @@ fn compile_single_step(
                 statements_by_dialect,
                 target,
             )?;
-            if raw_statements_look_destructive(&compiled)
+            let safety_dialect = dialect.as_deref().or(Some(target.as_str()));
+            if raw_statements_look_destructive(&compiled, safety_dialect)
                 || *explicit_safety == Some(StepSafety::Destructive)
             {
                 safety = StepSafety::Destructive;
@@ -2408,13 +2518,18 @@ fn compile_single_step(
             let body = raw_files.get(path).ok_or_else(|| {
                 Error::MigrationError(format!("Raw migration file '{path}' was not loaded"))
             })?;
-            let split = split_raw_statements_for_dialect(
+            let safety_dialect = dialect.as_deref().or(Some(target.as_str()));
+            let split = super::loader::split_raw_statements_for_dialect_raw_file_checked(
                 body,
-                dialect.as_deref().or(Some(target.as_str())),
-            );
+                safety_dialect,
+            )
+            .map_err(|err| match err {
+                Error::MigrationError(msg) => Error::MigrationError(format!("In '{path}': {msg}")),
+                other => other,
+            })?;
             let compiled =
                 compile_raw_statements(dialect.as_deref(), None, &split, &BTreeMap::new(), target)?;
-            if raw_statements_look_destructive(&compiled)
+            if raw_statements_look_destructive(&compiled, safety_dialect)
                 || *explicit_safety == Some(StepSafety::Destructive)
             {
                 safety = StepSafety::Destructive;

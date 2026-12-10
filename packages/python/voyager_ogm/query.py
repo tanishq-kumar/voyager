@@ -2334,12 +2334,19 @@ def profile(target: Query) -> Query:
     return target.clone().profile()
 
 
-def validate_query(query: str, registry: Any = None) -> ConformanceReport:
+def validate_query(
+    query: str, registry: Any = None, dialect: str | None = None
+) -> ConformanceReport:
     """Validates a raw graph query string against the SchemaRegistry.
 
     Args:
         query: Query string in openCypher, ISO GQL, or SQL:2023 PGQ.
         registry: Optional SchemaRegistry instance. Defaults to the global registry.
+        dialect: Optional dialect override (e.g. ``"cypher"``, ``"iso_gql"``,
+            ``"sql_pgq"``, ``"age"``). When omitted, SQL/PGQ and AGE forms are
+            inferred from the text and other queries use dialect-neutral rules
+            that treat ``--`` as a line comment, so Cypher undirected patterns
+            such as ``(a)--(b)`` require ``dialect="cypher"``.
 
     Returns:
         ConformanceReport containing is_valid, diagnostics, errors, and warnings.
@@ -2347,7 +2354,7 @@ def validate_query(query: str, registry: Any = None) -> ConformanceReport:
     from voyager_ogm._voyager_rs import validate_query_against_schema
 
     native_reg = getattr(registry, "_native", registry)
-    raw = validate_query_against_schema(query, native_reg)
+    raw = validate_query_against_schema(query, native_reg, dialect)
     diags = [
         ConformanceDiagnostic(
             severity=d["severity"],

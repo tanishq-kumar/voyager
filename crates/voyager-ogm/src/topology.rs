@@ -21,8 +21,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::ast::{
     AstNode, BinaryOp, Direction, LabelExpression, LiteralValue, NodeHandle, QueryAstArena,
 };
+use crate::compile::Dialect;
 #[cfg(feature = "serde")]
 use crate::error::Result;
+use voyager_lex::{DialectConfig, LexErrorKind, Lexer, TokenKind};
 
 /// A graph node extracted from query path patterns.
 #[derive(Debug, Clone, PartialEq)]
@@ -384,39 +386,89 @@ impl GraphTopology {
 
     /// Parses raw query string statements (openCypher, ISO GQL, SQL:2023 PGQ)
     /// and extracts graph path topology without requiring external parser dependencies.
+    ///
+    /// Detects SQL/PGQ (`SELECT`, `CREATE PROPERTY GRAPH`, or `GRAPH_TABLE`) and Apache AGE
+    /// (`cypher(..., $$...$$)`) forms from the query text and otherwise uses dialect-neutral
+    /// [`DialectConfig::ISO_GQL`] rules (stripping both `--` and `//` line comments while
+    /// honouring quotes, escapes, and backticks). Call [`Self::from_query_str_for_dialect`] when
+    /// targeting a specific dialect such as [`Dialect::Cypher`] (where `--` is an undirected edge,
+    /// not a comment).
     pub fn from_query_str(query: &str) -> Self {
-        let clean = strip_query_comments(query);
-        let pattern_sections = extract_pattern_sections(&clean);
-
-        let mut nodes_map: HashMap<String, TopologyNode> = HashMap::new();
-        let mut nodes_order: Vec<String> = Vec::new();
-        let mut edges: Vec<TopologyEdge> = Vec::new();
-        let mut node_counter: usize = 0;
-        let mut edge_counter: usize = 0;
-
-        for section in pattern_sections {
-            parse_path_sequence(
-                &section,
-                &mut nodes_map,
-                &mut nodes_order,
-                &mut edges,
-                &mut node_counter,
-                &mut edge_counter,
+        if has_age_cypher_dollar_body(query) {
+            return Self::from_query_str_for_dialect(
+                query,
+                Dialect::Age {
+                    graph_name: String::new(),
+                },
             );
         }
-
-        extract_and_apply_where_predicates(&clean, &mut nodes_map);
-
-        let nodes = nodes_order
-            .into_iter()
-            .filter_map(|id| nodes_map.remove(&id))
-            .collect();
-
-        Self {
-            version: 1,
-            nodes,
-            edges,
+        if looks_like_sql_pgq(query) {
+            return Self::from_query_str_for_dialect(query, Dialect::SqlPgq);
         }
+        Self::from_query_str_for_config(query, DialectConfig::ISO_GQL)
+    }
+
+    /// Parses a raw query string under `dialect`'s lexical rules and extracts
+    /// graph path topology without requiring external parser dependencies.
+    pub fn from_query_str_for_dialect(query: &str, dialect: Dialect) -> Self {
+        if matches!(dialect, Dialect::Age { .. }) {
+            return Self::from_age_query_str(query);
+        }
+        let cfg = dialect_config_for_topology(dialect);
+        Self::from_query_str_for_config(query, cfg)
+    }
+
+    fn from_query_str_for_config(query: &str, cfg: DialectConfig) -> Self {
+        let mut acc = RawTopologyAccumulator::default();
+        acc.extract_fragment(query, cfg, true);
+        acc.into_topology()
+    }
+
+    /// Parses an Apache AGE query string by lexing outer SQL with `SQL_POSTGRES`
+    /// and `cypher(..., $$...$$)` query arguments with `CYPHER_AGE_BODY`.
+    fn from_age_query_str(query: &str) -> Self {
+        let outer_tokens: Vec<_> = Lexer::new(query, DialectConfig::SQL_POSTGRES)
+            .non_trivia()
+            .collect();
+        let age_spans = age_cypher_body_spans_for_topology(&outer_tokens, query);
+        if age_spans.is_empty() {
+            return Self::from_query_str_for_config(query, DialectConfig::SQL_POSTGRES);
+        }
+
+        let mut acc = RawTopologyAccumulator::default();
+
+        // Parse each `cypher(..., $$...$$)` body with AGE Cypher rules.
+        for &(span_start, span_end, tag_len) in &age_spans {
+            let body_start = span_start + tag_len;
+            let body_end = span_end - tag_len;
+            if let Some(body) = query.get(body_start..body_end) {
+                acc.extract_fragment(body, DialectConfig::CYPHER_AGE_BODY, true);
+            }
+        }
+
+        // Parse any outer SQL outside the `cypher()` bodies with PostgreSQL rules,
+        // masking the already-parsed Cypher bodies with `$$ $$`. Disable the
+        // un-prefixed `(...)` fallback so `cypher(...) AS (...)` parens are not
+        // misread as graph nodes.
+        let mut outer_masked = String::with_capacity(query.len());
+        let mut cursor = 0usize;
+        for &(span_start, span_end, _) in &age_spans {
+            if span_start > cursor
+                && let Some(chunk) = query.get(cursor..span_start)
+            {
+                outer_masked.push_str(chunk);
+            }
+            outer_masked.push_str("$$ $$");
+            cursor = span_end;
+        }
+        if cursor < query.len()
+            && let Some(tail) = query.get(cursor..)
+        {
+            outer_masked.push_str(tail);
+        }
+        acc.extract_fragment(&outer_masked, DialectConfig::SQL_POSTGRES, false);
+
+        acc.into_topology()
     }
 
     /// Serializes the graph topology into a JSON string.
@@ -759,66 +811,185 @@ fn extract_predicates_to_props(
 // Raw Query String Parser Helpers
 // ---------------------------------------------------------------------------
 
-/// Removes line comments (`//`, `--`) and block comments (`/* ... */`) from query text.
-fn strip_query_comments(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let chars: Vec<char> = raw.chars().collect();
-    let len = chars.len();
-    let mut i = 0;
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-    let mut in_backtick = false;
+#[derive(Default)]
+struct RawTopologyAccumulator {
+    nodes_map: HashMap<String, TopologyNode>,
+    nodes_order: Vec<String>,
+    edges: Vec<TopologyEdge>,
+    node_counter: usize,
+    edge_counter: usize,
+}
 
-    while i < len {
-        let ch = chars[i];
+impl RawTopologyAccumulator {
+    fn extract_fragment(
+        &mut self,
+        query: &str,
+        cfg: DialectConfig,
+        allow_unprefixed_fallback: bool,
+    ) {
+        let clean = strip_query_comments_for_dialect(query, cfg);
+        let pattern_sections =
+            extract_pattern_sections_with_fallback(&clean, allow_unprefixed_fallback);
 
-        if ch == '`' && !in_single_quote && !in_double_quote {
-            in_backtick = !in_backtick;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '\'' && !in_double_quote && !in_backtick {
-            in_single_quote = !in_single_quote;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '"' && !in_single_quote && !in_backtick {
-            in_double_quote = !in_double_quote;
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-
-        if !in_single_quote && !in_double_quote && !in_backtick {
-            // Line comment // or --
-            if (ch == '/' && i + 1 < len && chars[i + 1] == '/')
-                || (ch == '-' && i + 1 < len && chars[i + 1] == '-')
-            {
-                i += 2;
-                while i < len && chars[i] != '\n' && chars[i] != '\r' {
-                    i += 1;
-                }
-                continue;
-            }
-
-            // Block comment /* ... */
-            if ch == '/' && i + 1 < len && chars[i + 1] == '*' {
-                i += 2;
-                while i + 1 < len && !(chars[i] == '*' && chars[i + 1] == '/') {
-                    i += 1;
-                }
-                i += 2;
-                continue;
-            }
+        for section in pattern_sections {
+            parse_path_sequence(
+                &section,
+                &mut self.nodes_map,
+                &mut self.nodes_order,
+                &mut self.edges,
+                &mut self.node_counter,
+                &mut self.edge_counter,
+            );
         }
 
-        out.push(ch);
-        i += 1;
+        extract_and_apply_where_predicates_for_dialect(&clean, &mut self.nodes_map, cfg);
     }
 
+    fn into_topology(mut self) -> GraphTopology {
+        let nodes = self
+            .nodes_order
+            .into_iter()
+            .filter_map(|id| self.nodes_map.remove(&id))
+            .collect();
+
+        GraphTopology {
+            version: 1,
+            nodes,
+            edges: self.edges,
+        }
+    }
+}
+
+fn age_cypher_body_spans_for_topology(
+    tokens: &[voyager_lex::Token],
+    src: &str,
+) -> Vec<(usize, usize, usize)> {
+    let mut spans = Vec::new();
+    for (index, tok) in tokens.iter().enumerate() {
+        if tok.kind != TokenKind::Ident || !tok.text(src).eq_ignore_ascii_case("cypher") {
+            continue;
+        }
+        let open = index + 1;
+        if tokens.get(open).map(|t| t.kind) != Some(TokenKind::LParen) {
+            continue;
+        }
+        let mut cur = open + 1;
+        let mut depth = 1usize;
+        let mut argument = 0usize;
+        let mut arg_start = cur;
+        let mut second_range = None;
+        while cur < tokens.len() {
+            match tokens[cur].kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if argument == 1 && arg_start < cur {
+                            second_range = Some((arg_start, cur));
+                        }
+                        break;
+                    }
+                }
+                TokenKind::Comma if depth == 1 => {
+                    if argument == 1 {
+                        if arg_start < cur {
+                            second_range = Some((arg_start, cur));
+                        }
+                        break;
+                    }
+                    argument += 1;
+                    arg_start = cur + 1;
+                }
+                _ => {}
+            }
+            cur += 1;
+        }
+        if let Some((start_idx, end_idx)) = second_range {
+            for arg_tok in &tokens[start_idx..end_idx] {
+                if let TokenKind::DollarStringLit { tag_len } = arg_tok.kind {
+                    let s = arg_tok.span.start as usize;
+                    let e = arg_tok.span.end as usize;
+                    let tl = tag_len as usize;
+                    if s + tl <= e.saturating_sub(tl) {
+                        spans.push((s, e, tl));
+                    }
+                }
+            }
+        }
+    }
+    spans
+}
+
+fn has_age_cypher_dollar_body(query: &str) -> bool {
+    if !query.contains("$$") && !query.contains('$') {
+        return false;
+    }
+    let tokens: Vec<_> = Lexer::new(query, DialectConfig::SQL_POSTGRES)
+        .non_trivia()
+        .collect();
+    !age_cypher_body_spans_for_topology(&tokens, query).is_empty()
+}
+
+fn looks_like_sql_pgq(query: &str) -> bool {
+    let mut iter = Lexer::new(query, DialectConfig::SQL_POSTGRES).non_trivia();
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    if first.kind == TokenKind::Ident {
+        let word = first.text(query);
+        if word.eq_ignore_ascii_case("SELECT") {
+            return true;
+        }
+        if word.eq_ignore_ascii_case("CREATE")
+            && iter.next().is_some_and(|t| {
+                t.kind == TokenKind::Ident && t.text(query).eq_ignore_ascii_case("PROPERTY")
+            })
+        {
+            return true;
+        }
+        if word.eq_ignore_ascii_case("GRAPH_TABLE") {
+            return true;
+        }
+    }
+    for tok in iter {
+        if tok.kind == TokenKind::Ident && tok.text(query).eq_ignore_ascii_case("GRAPH_TABLE") {
+            return true;
+        }
+    }
+    false
+}
+
+fn dialect_config_for_topology(dialect: Dialect) -> DialectConfig {
+    match dialect {
+        Dialect::Cypher | Dialect::Cypher25 => DialectConfig::CYPHER_NEO4J,
+        Dialect::FalkorDb => DialectConfig::CYPHER_FALKORDB,
+        Dialect::IsoGql => DialectConfig::ISO_GQL,
+        Dialect::SqlPgq | Dialect::Age { .. } => DialectConfig::SQL_POSTGRES,
+        Dialect::DuckPgq => DialectConfig::SQL_DUCKDB,
+    }
+}
+
+/// Removes line and block comments from query text according to `dialect`.
+fn strip_query_comments_for_dialect(raw: &str, dialect: DialectConfig) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for tok in Lexer::new(raw, dialect) {
+        match tok.kind {
+            TokenKind::LineComment | TokenKind::Error(LexErrorKind::UnterminatedBlockComment) => {}
+            TokenKind::BlockComment { .. } => {
+                if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+            }
+            _ => out.push_str(tok.text(raw)),
+        }
+    }
     out
+}
+
+/// Removes line comments (`//`) and block comments (`/* ... */`) from Cypher query text.
+#[cfg(test)]
+fn strip_query_comments(raw: &str) -> String {
+    strip_query_comments_for_dialect(raw, DialectConfig::CYPHER_NEO4J)
 }
 
 /// Parses simple literal values from query strings.
@@ -881,7 +1052,11 @@ fn starts_with_ascii_ci(haystack: &str, needle: &str, at: usize) -> bool {
 }
 
 /// Extracts WHERE predicates and attaches equality filters to node properties.
-fn extract_and_apply_where_predicates(query: &str, nodes_map: &mut HashMap<String, TopologyNode>) {
+fn extract_and_apply_where_predicates_for_dialect(
+    query: &str,
+    nodes_map: &mut HashMap<String, TopologyNode>,
+    dialect: DialectConfig,
+) {
     let mut search_pos = 0;
 
     let stop_keywords = [
@@ -921,62 +1096,38 @@ fn extract_and_apply_where_predicates(query: &str, nodes_map: &mut HashMap<Strin
         // defensive boundary check so an out-of-range window degrades to empty output
         // instead of panicking (this function is reachable from `from_query_str -> Self`).
         let where_body = query.get(content_start..stop_pos).unwrap_or_default();
-        parse_where_predicates_body(where_body, nodes_map);
+        parse_where_predicates_body_for_dialect(where_body, nodes_map, dialect);
 
         search_pos = stop_pos;
     }
 }
 
-fn split_eq_outside_quotes(s: &str) -> Option<(&str, &str)> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        let b = bytes[i];
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if b == b'"' && !in_single {
-            in_double = !in_double;
-        } else if !in_single && !in_double && b == b'=' {
-            if i + 1 < len && bytes[i + 1] == b'=' {
-                return Some((s[..i].trim(), s[i + 2..].trim()));
-            } else {
-                return Some((s[..i].trim(), s[i + 1..].trim()));
-            }
+fn split_eq_outside_quotes_for_dialect(s: &str, dialect: DialectConfig) -> Option<(&str, &str)> {
+    let mut iter = Lexer::new(s, dialect).peekable();
+    while let Some(tok) = iter.next() {
+        if tok.kind == TokenKind::Eq {
+            let right_start = match iter.peek() {
+                Some(next) if next.kind == TokenKind::Eq && next.span.start == tok.span.end => {
+                    next.span.end as usize
+                }
+                _ => tok.span.end as usize,
+            };
+            return Some((s[..tok.span.start as usize].trim(), s[right_start..].trim()));
         }
-        i += 1;
     }
     None
 }
 
-fn split_and_outside_quotes(s: &str) -> Vec<&str> {
+fn split_and_outside_quotes_for_dialect(s: &str, dialect: DialectConfig) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut last = 0;
-    let mut i = 0;
-    while i < len {
-        let b = bytes[i];
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if b == b'"' && !in_single {
-            in_double = !in_double;
-        } else if !in_single && !in_double && i + 5 <= len {
-            // Byte-space comparison: byte slices need no char boundary, so a multi-byte
-            // character outside quotes can never panic the `i` walk.
-            if bytes[i..i + 5].eq_ignore_ascii_case(b" AND ") {
-                if let Some(chunk) = s.get(last..i) {
-                    out.push(chunk);
-                }
-                last = i + 5;
-                i += 4;
+    let mut last = 0usize;
+    for tok in Lexer::new(s, dialect) {
+        if tok.kind == TokenKind::Ident && tok.text(s).eq_ignore_ascii_case("AND") {
+            if let Some(chunk) = s.get(last..tok.span.start as usize) {
+                out.push(chunk);
             }
+            last = tok.span.end as usize;
         }
-        i += 1;
     }
     if let Some(tail) = s.get(last..) {
         out.push(tail);
@@ -984,11 +1135,15 @@ fn split_and_outside_quotes(s: &str) -> Vec<&str> {
     out
 }
 
-fn parse_where_predicates_body(body: &str, nodes_map: &mut HashMap<String, TopologyNode>) {
+fn parse_where_predicates_body_for_dialect(
+    body: &str,
+    nodes_map: &mut HashMap<String, TopologyNode>,
+    dialect: DialectConfig,
+) {
     for part in body.split(['\n', '\r']) {
-        for expr in split_and_outside_quotes(part) {
+        for expr in split_and_outside_quotes_for_dialect(part, dialect) {
             let expr = expr.trim();
-            let (left, right) = match split_eq_outside_quotes(expr) {
+            let (left, right) = match split_eq_outside_quotes_for_dialect(expr, dialect) {
                 Some(pair) => pair,
                 None => continue,
             };
@@ -1013,7 +1168,10 @@ fn parse_where_predicates_body(body: &str, nodes_map: &mut HashMap<String, Topol
 }
 
 /// Extracts pattern clauses (between MATCH / CREATE / MERGE / INSERT / UPSERT and subsequent query clauses).
-fn extract_pattern_sections(query: &str) -> Vec<String> {
+fn extract_pattern_sections_with_fallback(
+    query: &str,
+    allow_unprefixed_fallback: bool,
+) -> Vec<String> {
     let keywords = [
         "OPTIONAL MATCH",
         "MATCH",
@@ -1124,7 +1282,11 @@ fn extract_pattern_sections(query: &str) -> Vec<String> {
         search_pos = stop_pos;
     }
 
-    if sections.is_empty() && query.contains('(') && query.contains(')') {
+    if allow_unprefixed_fallback
+        && sections.is_empty()
+        && query.contains('(')
+        && query.contains(')')
+    {
         // Fallback: entire query string may be an un-prefixed path pattern
         sections.push(query.to_string());
     }
@@ -2246,5 +2408,111 @@ mod tests {
                 assert_eq!(topo.version, 1);
             }
         }
+    }
+
+    #[test]
+    fn test_topology_cypher_undirected_dash_dash_and_escapes_and_backticks() {
+        // `--` in Cypher is an undirected relationship pattern when targeting Cypher.
+        let undirected = "MATCH (a:Person)--(b:Company) RETURN a, b";
+        let cleaned = strip_query_comments(undirected);
+        assert_eq!(cleaned, undirected);
+        let topo = GraphTopology::from_query_str_for_dialect(undirected, Dialect::Cypher);
+        assert_eq!(topo.nodes.len(), 2);
+        assert_eq!(topo.edges.len(), 1);
+
+        // `from_query_str` does not apply Cypher `--` rules to SQL/PGQ or ISO GQL text:
+        // `--` comments are stripped in default `from_query_str`, `SqlPgq`, and `IsoGql`.
+        let sql_or_gql_with_comment =
+            "MATCH (a:Person) -- comment with (c:Dummy)\n-[:KNOWS]->(b:Person) RETURN a, b";
+        let topo_default = GraphTopology::from_query_str(sql_or_gql_with_comment);
+        assert_eq!(topo_default.nodes.len(), 2);
+        assert_eq!(topo_default.edges.len(), 1);
+        let topo_pgq_match =
+            GraphTopology::from_query_str_for_dialect(sql_or_gql_with_comment, Dialect::SqlPgq);
+        assert_eq!(topo_pgq_match.nodes.len(), 2);
+        assert_eq!(topo_pgq_match.edges.len(), 1);
+        let topo_gql_match =
+            GraphTopology::from_query_str_for_dialect(sql_or_gql_with_comment, Dialect::IsoGql);
+        assert_eq!(topo_gql_match.nodes.len(), 2);
+        assert_eq!(topo_gql_match.edges.len(), 1);
+
+        let where_with_comment =
+            "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.id = 1 -- c\n AND b.x = 2 RETURN a, b";
+        let topo_where = GraphTopology::from_query_str(where_with_comment);
+        assert_eq!(
+            topo_where.nodes[0].properties.get("id"),
+            Some(&LiteralValue::Int64(1))
+        );
+        assert_eq!(
+            topo_where.nodes[1].properties.get("x"),
+            Some(&LiteralValue::Int64(2))
+        );
+
+        let pgq_nested = "SELECT * FROM GRAPH_TABLE (my_graph MATCH (a:Person) /* outer /* inner */ */ -- c\n -[e:KNOWS]->(b:Person) COLUMNS (a.id, b.id))";
+        let topo_pgq = GraphTopology::from_query_str(pgq_nested);
+        assert_eq!(topo_pgq.nodes.len(), 2);
+        assert_eq!(topo_pgq.edges.len(), 1);
+
+        // `--` IS a line comment in SQL/PGQ and ISO GQL.
+        let sql_comment = "MATCH (a:Person) -- trailing comment\nRETURN a";
+        assert_eq!(
+            strip_query_comments_for_dialect(sql_comment, DialectConfig::SQL_POSTGRES),
+            "MATCH (a:Person) \nRETURN a"
+        );
+        assert_eq!(
+            strip_query_comments_for_dialect(sql_comment, DialectConfig::ISO_GQL),
+            "MATCH (a:Person) \nRETURN a"
+        );
+
+        // AGE lexes outer SQL with SQL_POSTGRES and `cypher()` bodies with CYPHER_AGE_BODY.
+        let age_query = "SELECT * FROM ag_catalog.cypher('g', /* outer /* nested */ */ $$ \
+            MATCH (a:Person)--(b:Person) // cypher comment\n \
+            WHERE a.note = 'a\\' AND a.z = 9' AND a.id = 1 AND b.tag = 'c''d' AND b.x = 2 \
+            RETURN a, b $$) AS (a agtype, b agtype) -- outer comment";
+        let topo_age = GraphTopology::from_query_str_for_dialect(age_query, Dialect::age("g"));
+        assert_eq!(topo_age.nodes.len(), 2);
+        assert_eq!(topo_age.edges.len(), 1);
+        assert_eq!(
+            topo_age.nodes[0].properties.get("id"),
+            Some(&LiteralValue::Int64(1))
+        );
+        assert!(!topo_age.nodes[0].properties.contains_key("z"));
+        assert_eq!(
+            topo_age.nodes[1].properties.get("x"),
+            Some(&LiteralValue::Int64(2))
+        );
+        let topo_age_auto = GraphTopology::from_query_str(age_query);
+        assert_eq!(topo_age_auto.nodes.len(), 2);
+        assert_eq!(topo_age_auto.edges.len(), 1);
+
+        // Backslash escapes inside `'...'` and `\"...\"` and backtick identifiers are honoured
+        // by `strip_query_comments` and the quote-aware WHERE splitters.
+        let escaped_where = "MATCH (n:Person) WHERE n.note = 'a\\' AND n.x = 1' AND n.tag = \"b\\\"=c\" AND n.y = 2 RETURN n";
+        let topo_escaped = GraphTopology::from_query_str(escaped_where);
+        assert_eq!(
+            topo_escaped.nodes[0].properties.get("y"),
+            Some(&LiteralValue::Int64(2))
+        );
+        assert!(!topo_escaped.nodes[0].properties.contains_key("x"));
+
+        // `=` and `AND` inside backticks must not split predicates.
+        let backtick_split = split_and_outside_quotes_for_dialect(
+            "`a AND b`.flag = 'ok' AND n.count = 3",
+            DialectConfig::CYPHER_NEO4J,
+        );
+        assert_eq!(backtick_split.len(), 2, "{backtick_split:?}");
+        let (lhs, rhs) =
+            split_eq_outside_quotes_for_dialect("`a=b`.flag = 'ok'", DialectConfig::CYPHER_NEO4J)
+                .expect("split outside backtick");
+        assert_eq!(lhs, "`a=b`.flag");
+        assert_eq!(rhs, "'ok'");
+
+        // FalkorDB `from_query_str_for_dialect` preserves `--` and ignores bare `\r` as comment end.
+        let falkor = GraphTopology::from_query_str_for_dialect(
+            "MATCH (a:User)--(b:User) WHERE a.id = 1 RETURN a, b",
+            Dialect::FalkorDb,
+        );
+        assert_eq!(falkor.nodes.len(), 2);
+        assert_eq!(falkor.edges.len(), 1);
     }
 }

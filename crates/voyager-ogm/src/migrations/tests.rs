@@ -681,6 +681,21 @@ fn raw_file_with_bom_loads_like_the_same_file_without_bom() {
     let bom_ref = load_migrations_dir(json_bom.path()).expect("BOM-referenced raw file must load");
     let plain_ref =
         load_migrations_dir(json_plain.path()).expect("plain referenced file must load");
+    assert_eq!(
+        bom_ref.revisions[0]
+            .raw_files
+            .get("raw_step.sql")
+            .map(String::as_str),
+        Some("\u{FEFF}CREATE TABLE public.zz_migbom_j (id TEXT PRIMARY KEY);\n"),
+        "LoadedRevision::raw_files must retain the leading UTF-8 BOM"
+    );
+    assert_eq!(
+        plain_ref.revisions[0]
+            .raw_files
+            .get("raw_step.sql")
+            .map(String::as_str),
+        Some("CREATE TABLE public.zz_migbom_j (id TEXT PRIMARY KEY);\n")
+    );
     let target = EngineTarget::parse("age", None).expect("age target");
     let bom_plan = compile_plan(
         &bom_ref,
@@ -700,6 +715,46 @@ fn raw_file_with_bom_loads_like_the_same_file_without_bom() {
     assert_eq!(
         bom_ref.revisions[0].checksum, plain_ref.revisions[0].checksum,
         "a BOM must not change a JSON revision checksum"
+    );
+
+    // A BOM-prefixed RawFile with an unterminated literal must report the file-relative
+    // byte offset (including the 3-byte UTF-8 BOM).
+    let json_bom_err = tempdir().expect("tempdir");
+    write_json(
+        json_bom_err.path(),
+        "0001_json.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_json".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::RawFile {
+                dialect: Some("cypher".to_string()),
+                path: "raw_step.cypher".to_string(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+    fs::write(
+        json_bom_err.path().join("raw_step.cypher"),
+        format!("{bom}MATCH (n) RETURN 'x\n"),
+    )
+    .expect("write bom unterminated raw file");
+    let bom_err_chain = load_migrations_dir(json_bom_err.path()).expect("load BOM error chain");
+    let err = compile_plan(
+        &bom_err_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Neo4jCommunity,
+        &CompileMigrationOptions::default(),
+    )
+    .expect_err("BOM-prefixed unterminated RawFile must fail closed");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("byte offset 20") && msg.contains("line 1"),
+        "expected file-relative byte offset 20 (3-byte BOM + 17), got: {msg}"
     );
 }
 
@@ -2690,6 +2745,17 @@ fn scan_sql_statements_matches_postgres_scan_l_tricky_inputs() {
             "SELECT SE'a;b'; SELECT 2",
             &[&["SELECT", "SE", "'a;b'"], &["SELECT", "2"]],
         ),
+        (
+            "MATCH (a)-[r]->(b) WHERE a.x >= 0.95 AND a.k = $param AND a.n = $1; SELECT 0x1f",
+            &[
+                &[
+                    "MATCH", "(", "a", ")", "-", "[", "r", "]", "-", ">", "(", "b", ")", "WHERE",
+                    "a", ".", "x", ">", "=", "0", ".", "95", "AND", "a", ".", "k", "=", "$",
+                    "param", "AND", "a", ".", "n", "=", "$", "1",
+                ],
+                &["SELECT", "0", "x1f"],
+            ],
+        ),
     ];
 
     for (sql, expected) in cases {
@@ -2783,4 +2849,625 @@ fn age_create_node_skips_constraint_ddl_with_allow_unsupported() {
     )
     .expect_err("AGE constraint DDL must fail when unsupported DDL is not allowed");
     assert_eq!(strict.code(), ErrorCode::UnsupportedDialect);
+}
+
+#[test]
+fn cypher_loader_treats_dash_dash_dollar_and_nested_comments_per_engine() {
+    use super::loader::{
+        scan_sql_statements_checked, split_raw_statements_checked,
+        split_raw_statements_for_dialect_checked,
+    };
+
+    // 1. `--` is an undirected relationship in Cypher, NOT a line comment.
+    let cypher_undirected = "MATCH (a)--(b) RETURN count(a);\nMATCH (c)--(d) RETURN count(c);";
+    let stmts = split_raw_statements_for_dialect_checked(cypher_undirected, Some("cypher"))
+        .expect("cypher undirected");
+    assert_eq!(
+        stmts,
+        vec![
+            "MATCH (a)--(b) RETURN count(a)",
+            "MATCH (c)--(d) RETURN count(c)"
+        ]
+    );
+
+    // 2. `/* ... */` does NOT nest in Cypher: the first `*/` closes the block comment.
+    let cypher_non_nested = "MATCH (a) /* outer /* inner */ RETURN a;\nRETURN 2;";
+    let non_nested_stmts =
+        split_raw_statements_for_dialect_checked(cypher_non_nested, Some("cypher"))
+            .expect("cypher non-nested block comment");
+    assert_eq!(non_nested_stmts, vec!["MATCH (a)  RETURN a", "RETURN 2"]);
+
+    // 3. `$tag$` is NOT a dollar-quoted string in Cypher (`$tag` is a parameter + `$` symbol).
+    let cypher_dollar = "MATCH (n) WHERE n.x = $tag$ RETURN n;\nRETURN 2;";
+    let dollar_stmts = split_raw_statements_for_dialect_checked(cypher_dollar, Some("cypher"))
+        .expect("cypher dollar param");
+    assert_eq!(
+        dollar_stmts,
+        vec!["MATCH (n) WHERE n.x = $tag$ RETURN n", "RETURN 2"]
+    );
+
+    // 4. `''` and `""` are NOT doubled-quote escapes in Cypher: an unclosed trailing quote fails.
+    let cypher_doubled_single = "RETURN 'a'' ; RETURN 2";
+    let err_single =
+        split_raw_statements_for_dialect_checked(cypher_doubled_single, Some("cypher"))
+            .expect_err("doubled single quote must not escape closing quote in Cypher");
+    assert_eq!(err_single.code(), ErrorCode::MigrationError);
+
+    let cypher_doubled_double = "RETURN \"a\"\" ; RETURN 2";
+    let err_double =
+        split_raw_statements_for_dialect_checked(cypher_doubled_double, Some("cypher"))
+            .expect_err("doubled double quote must not escape closing quote in Cypher");
+    assert_eq!(err_double.code(), ErrorCode::MigrationError);
+
+    // 5. FalkorDB backticks do not double-escape (`NoEscape`), while Neo4j backticks do (`DoubledEscape`).
+    let neo4j_backtick = "RETURN `a``;b`; RETURN 2;";
+    assert_eq!(
+        split_raw_statements_for_dialect_checked(neo4j_backtick, Some("neo4j")).unwrap(),
+        vec!["RETURN `a``;b`", "RETURN 2"]
+    );
+    let falkor_backtick = "RETURN `a;b`; RETURN 2;";
+    assert_eq!(
+        split_raw_statements_for_dialect_checked(falkor_backtick, Some("falkordb")).unwrap(),
+        vec!["RETURN `a;b`", "RETURN 2"]
+    );
+
+    // 6. Unterminated strings, quoted identifiers, block comments, and dollar quotes fail closed.
+    for bad_sql in [
+        "SELECT 'unterminated",
+        "SELECT \"unterminated",
+        "SELECT /* unterminated",
+        "SELECT /* outer /* inner */",
+        "SELECT $$unterminated",
+        "SELECT $tag$unterminated",
+    ] {
+        let err = split_raw_statements_checked(bad_sql).expect_err(bad_sql);
+        assert_eq!(err.code(), ErrorCode::MigrationError, "{bad_sql}: {err}");
+        let scan_err = scan_sql_statements_checked(bad_sql).expect_err(bad_sql);
+        assert_eq!(
+            scan_err.code(),
+            ErrorCode::MigrationError,
+            "{bad_sql}: {scan_err}"
+        );
+    }
+
+    // 7. Standalone raw migration files fail closed on unterminated text at load time,
+    // reporting byte offset, line, and column relative to the file (not the stripped body).
+    let tmp = tempdir().expect("tempdir");
+    fs::write(
+        tmp.path().join("0001_bad.cypher"),
+        "// @voyager id: 0001_bad\n// @voyager dialect: cypher\nMATCH (n) RETURN 'unterminated;\n",
+    )
+    .unwrap();
+    let load_err = load_migrations_dir(tmp.path()).expect_err("unterminated raw file must fail");
+    assert_eq!(load_err.code(), ErrorCode::MigrationError);
+    let err_msg = load_err.to_string();
+    assert!(
+        err_msg.contains("byte offset 70 (line 3, column 18)"),
+        "expected file-relative offset/line/col in error: {err_msg}"
+    );
+
+    // 8. Standalone Cypher migration file with `(a)--(b)` and `/* /* */` loads cleanly.
+    let ok_tmp = tempdir().expect("tempdir");
+    fs::write(
+        ok_tmp.path().join("0001_cy.cypher"),
+        "// @voyager id: 0001_cy\n// @voyager dialect: cypher\n/* outer /* inner */ MATCH (a:Person)--(b:Person) RETURN count(a);\nRETURN 1;\n",
+    )
+    .unwrap();
+    let chain = load_migrations_dir(ok_tmp.path()).expect("valid cypher file loads");
+    let MigrationStep::Raw { statements, .. } = &chain.revisions[0].revision.upgrade[0] else {
+        panic!("expected raw step");
+    };
+    assert_eq!(
+        statements,
+        &vec![
+            "MATCH (a:Person)--(b:Person) RETURN count(a)".to_string(),
+            "RETURN 1".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn compiler_destructive_check_follows_dialect_and_fails_closed() {
+    let compile_raw = |dialect: &str, stmts: Vec<String>, target: EngineTarget| {
+        let chain = MigrationChain {
+            revisions: vec![pgq_test_loaded(
+                "0001_raw",
+                None,
+                vec![MigrationStep::Raw {
+                    dialect: Some(dialect.to_string()),
+                    statement: None,
+                    statements: stmts,
+                    statements_by_dialect: BTreeMap::new(),
+                    safety: None,
+                }],
+                Vec::new(),
+            )],
+        };
+        compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            target,
+            &CompileMigrationOptions::default(),
+        )
+        .expect("compile")
+        .revisions[0]
+            .steps[0]
+            .safety
+    };
+
+    // Cypher `--` is not a comment, so `DETACH DELETE` after `--` is destructive.
+    assert_eq!(
+        compile_raw(
+            "cypher",
+            vec!["MATCH (a)--(b) DETACH DELETE a".to_string()],
+            EngineTarget::Neo4jCommunity,
+        ),
+        StepSafety::Destructive
+    );
+    // Cypher `/* /* */` does not nest, so `DETACH DELETE` after the first `*/` is destructive.
+    assert_eq!(
+        compile_raw(
+            "cypher",
+            vec!["MATCH (a) /* outer /* inner */ DETACH DELETE a".to_string()],
+            EngineTarget::Neo4jCommunity,
+        ),
+        StepSafety::Destructive
+    );
+    // Base compatibility: keywords inside string literals and quoted/backticked identifiers
+    // remain flagged as Destructive (flag-only) so no migration verdict is looser than base.
+    for (dialect, stmt, target) in [
+        (
+            "cypher",
+            "MATCH (n) WHERE n.name = 'DROP' RETURN n",
+            EngineTarget::Neo4jCommunity,
+        ),
+        ("cypher", "RETURN 'DROP'", EngineTarget::Neo4jCommunity),
+        ("sql", "SELECT \"DROP\"", EngineTarget::Postgres19),
+        (
+            "cypher",
+            "MATCH (n:`DROP`) RETURN n",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            "MATCH (n:`DROPé`) RETURN n",
+            EngineTarget::Neo4jCommunity,
+        ),
+        ("sql", "SELECT $$ 'DROP' $$", EngineTarget::Postgres19),
+    ] {
+        assert_eq!(
+            compile_raw(dialect, vec![stmt.to_string()], target),
+            StepSafety::Destructive,
+            "{stmt:?} must stay Destructive matching branch base"
+        );
+    }
+    // SQL `scs=on`: `\'` does NOT escape `'`, so `; DROP TABLE` is exposed and destructive.
+    assert_eq!(
+        compile_raw(
+            "sql",
+            vec!["SELECT 'a\\' ; DROP TABLE zz_lex2_t".to_string()],
+            EngineTarget::Postgres19,
+        ),
+        StepSafety::Destructive
+    );
+    assert_eq!(
+        compile_raw(
+            "sql",
+            vec!["DO $$ DROP TABLE zz_lex2_t $$".to_string()],
+            EngineTarget::Postgres19,
+        ),
+        StepSafety::Destructive
+    );
+    // Executable string-quoted bodies (`DO '...'`, `DO E'...'`, `apoc.cypher.runWrite('...')`)
+    // must classify Destructive and fail protected plans for inline statements and RawFile steps.
+    for (dialect, stmt, target) in [
+        (
+            "sql",
+            "DO 'BEGIN DROP TABLE zz_lex2_do; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            "DO E'BEGIN DROP TABLE zz_lex2_do; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            "DO E'BEGIN\\nDROP TABLE zz_lex2_do; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "cypher",
+            "CALL apoc.cypher.runWrite('MATCH (n) DETACH DELETE n')",
+            EngineTarget::Neo4jCommunity,
+        ),
+    ] {
+        let chain = MigrationChain {
+            revisions: vec![pgq_test_loaded(
+                "0001_raw_str",
+                None,
+                vec![MigrationStep::Raw {
+                    dialect: Some(dialect.to_string()),
+                    statement: None,
+                    statements: vec![stmt.to_string()],
+                    statements_by_dialect: BTreeMap::new(),
+                    safety: None,
+                }],
+                Vec::new(),
+            )],
+        };
+        let opts = CompileMigrationOptions {
+            protected: true,
+            ..CompileMigrationOptions::default()
+        };
+        let plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            target,
+            &opts,
+        )
+        .expect("compile");
+        assert_eq!(
+            plan.revisions[0].steps[0].safety,
+            StepSafety::Destructive,
+            "{stmt}"
+        );
+        let err = check_plan_guardrails(&plan, &opts)
+            .expect_err("protected mode must block destructive string body");
+        assert_eq!(err.code(), ErrorCode::MigrationGuardrailBlocked, "{stmt}");
+    }
+    for (idx, sql_body) in [
+        "DO 'BEGIN DROP TABLE zz_lex2_rawfile; END';\n",
+        "DO E'BEGIN DROP TABLE zz_lex2_rawfile; END';\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rawfile_dir = tempdir().expect("tempdir");
+        let file_name = format!("do_{idx}.sql");
+        fs::write(rawfile_dir.path().join(&file_name), sql_body).unwrap();
+        write_json(
+            rawfile_dir.path(),
+            "0001_do_rawfile.json",
+            &MigrationRevision {
+                schema_version: MIGRATION_SCHEMA_VERSION,
+                id: "0001_do_rawfile".to_string(),
+                parent: None,
+                description: None,
+                upgrade: vec![MigrationStep::RawFile {
+                    dialect: Some("sql".to_string()),
+                    path: file_name,
+                    safety: None,
+                }],
+                downgrade: Vec::new(),
+            },
+        );
+        let chain = load_migrations_dir(rawfile_dir.path()).expect("load rawfile chain");
+        let opts = CompileMigrationOptions {
+            protected: true,
+            ..CompileMigrationOptions::default()
+        };
+        let plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::Postgres19,
+            &opts,
+        )
+        .expect("compile rawfile");
+        assert_eq!(
+            plan.revisions[0].steps[0].safety,
+            StepSafety::Destructive,
+            "{sql_body}"
+        );
+        let err = check_plan_guardrails(&plan, &opts)
+            .expect_err("protected mode must block RawFile DO string body");
+        assert_eq!(
+            err.code(),
+            ErrorCode::MigrationGuardrailBlocked,
+            "{sql_body}"
+        );
+    }
+    // Dollar-quoted SQL body that errors under SQL_POSTGRES must fail closed even if valid as Cypher.
+    assert_eq!(
+        compile_raw(
+            "sql",
+            vec!["DO $$ 'x DETACH DELETE n $$".to_string()],
+            EngineTarget::Postgres19,
+        ),
+        StepSafety::Destructive
+    );
+    // AGE `cypher()` dollar-quoted bodies use CYPHER_AGE_BODY (allowing both `''` and `\'`).
+    assert_eq!(
+        compile_raw(
+            "age",
+            vec![
+                "SELECT * FROM ag_catalog.cypher('g', $$ CREATE (a {s1: 'a''b', s2: 'a\\'b'}) $$)"
+                    .to_string()
+            ],
+            EngineTarget::Age,
+        ),
+        StepSafety::Caution
+    );
+    assert_eq!(
+        compile_raw(
+            "age",
+            vec![
+                "SELECT * FROM ag_catalog.cypher('g', $$ MATCH (a)--(b) DETACH DELETE a $$)"
+                    .to_string()
+            ],
+            EngineTarget::Age,
+        ),
+        StepSafety::Destructive
+    );
+    // Any lexer error (unterminated literal/comment/dollar quote) fails closed as Destructive.
+    assert_eq!(
+        compile_raw(
+            "sql",
+            vec!["SELECT 'unterminated".to_string()],
+            EngineTarget::Postgres19,
+        ),
+        StepSafety::Destructive
+    );
+    assert_eq!(
+        compile_raw(
+            "cypher",
+            vec!["RETURN \"unterminated".to_string()],
+            EngineTarget::Neo4jCommunity,
+        ),
+        StepSafety::Destructive
+    );
+
+    // RawFile with unterminated text fails closed with MigrationError during compile_plan.
+    let tmp = tempdir().expect("tempdir");
+    fs::write(tmp.path().join("bad.sql"), "SELECT $$unterminated").unwrap();
+    write_json(
+        tmp.path(),
+        "0001_bad_rawfile.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_bad_rawfile".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::RawFile {
+                dialect: Some("sql".to_string()),
+                path: "bad.sql".to_string(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+    let chain = load_migrations_dir(tmp.path()).expect("json loads");
+    let err = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Postgres19,
+        &CompileMigrationOptions::default(),
+    )
+    .expect_err("unterminated raw file must fail closed on compile");
+    assert_eq!(err.code(), ErrorCode::MigrationError);
+}
+
+#[test]
+fn compiler_destructive_check_catches_invisible_and_space_like_glued_keywords() {
+    let plan_for = |dialect: Option<&str>, stmt: &str, target: EngineTarget, protected: bool| {
+        let chain = MigrationChain {
+            revisions: vec![pgq_test_loaded(
+                "0001_raw",
+                None,
+                vec![MigrationStep::Raw {
+                    dialect: dialect.map(str::to_string),
+                    statement: Some(stmt.to_string()),
+                    statements: Vec::new(),
+                    statements_by_dialect: BTreeMap::new(),
+                    safety: None,
+                }],
+                Vec::new(),
+            )],
+        };
+        let opts = CompileMigrationOptions {
+            protected,
+            ..CompileMigrationOptions::default()
+        };
+        let plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            target,
+            &opts,
+        )
+        .expect("compile");
+        let guardrail = check_plan_guardrails(&plan, &opts);
+        (plan.revisions[0].steps[0].safety, guardrail)
+    };
+
+    // 40 SQL forms: 10 invisible/format/space-like chars x 4 positions (lead, join, tail, DO $$...$$).
+    let invis_chars = [
+        ("bom", '\u{FEFF}'),
+        ("zwsp", '\u{200B}'),
+        ("wj", '\u{2060}'),
+        ("zwnj", '\u{200C}'),
+        ("zwj", '\u{200D}'),
+        ("shy", '\u{00AD}'),
+        ("nbsp", '\u{00A0}'),
+        ("emspace", '\u{2003}'),
+        ("ideo", '\u{3000}'),
+        ("nel", '\u{0085}'),
+    ];
+    for (name, ch) in invis_chars {
+        let sql_forms = [
+            (format!("lead-{name}"), format!("{ch}DROP TABLE t")),
+            (format!("join-{name}"), format!("DROP{ch}TABLE t")),
+            (format!("tail-{name}"), format!("DROP TABLE t{ch}")),
+            (format!("do-{name}"), format!("DO $${ch}DROP TABLE t$$")),
+        ];
+        for (case_name, stmt) in sql_forms {
+            let (safety, _) = plan_for(None, &stmt, EngineTarget::Postgres19, false);
+            assert_eq!(
+                safety,
+                StepSafety::Destructive,
+                "SQL {case_name} ({stmt:?}) must classify Destructive"
+            );
+            let (_, guardrail) = plan_for(None, &stmt, EngineTarget::Postgres19, true);
+            assert_eq!(
+                guardrail.expect_err("protected must block").code(),
+                ErrorCode::MigrationGuardrailBlocked,
+                "SQL protected {case_name} ({stmt:?}) must block"
+            );
+        }
+    }
+
+    // Extra SQL/AGE dollar-body and parameter-glued destructive forms.
+    for (target, dialect, stmt) in [
+        (
+            EngineTarget::Postgres19,
+            Some("sql"),
+            "DO $t$\u{200B}DELETE FROM t$t$",
+        ),
+        (
+            EngineTarget::Postgres19,
+            Some("sql"),
+            "DO $$\u{FEFF}TRUNCATE t$$",
+        ),
+        (
+            EngineTarget::Age,
+            Some("age"),
+            "SELECT * FROM ag_catalog.cypher('g', $$ MATCH (n) DETACH\u{200B}DELETE n $$) AS (v agtype)",
+        ),
+        (
+            EngineTarget::Postgres19,
+            Some("sql"),
+            "SELECT $\u{200B}DROP",
+        ),
+    ] {
+        let (safety, guardrail) = plan_for(dialect, stmt, target, true);
+        assert_eq!(safety, StepSafety::Destructive, "{stmt:?}");
+        assert_eq!(
+            guardrail.expect_err("protected must block").code(),
+            ErrorCode::MigrationGuardrailBlocked,
+            "{stmt:?}"
+        );
+    }
+
+    // 7+ Cypher forms: DETACH/DELETE and REMOVE glued to or split by invisible/space-like chars.
+    for cypher_stmt in [
+        "MATCH (n) DETACH\u{FEFF}DELETE n",
+        "\u{200B}DETACH DELETE n",
+        "MATCH (n) DETACH\u{00A0}DELETE n",
+        "MATCH (n) REMOVE\u{00A0} n.p",
+        "MATCH (n) REMOVE\u{200B} n.p",
+        "MATCH (n) DETACH\u{2060}DELETE n",
+        "MATCH (n) DETACH\u{2060} DELETE n",
+        "MATCH (n) DETACH\u{200B}DELETE n",
+        "MATCH (n) DETACH\u{034F}DELETE n",
+        "MATCH (n) DETACH\u{FE0F}DELETE n",
+        "MATCH (n) DETACH\u{180B}DELETE n",
+        "MATCH (n) DETACH\u{180F}DELETE n",
+        "MATCH (n) DETACH\u{E0100}DELETE n",
+        "MATCH (n) DETACH\u{FE00}DELETE n",
+        "MATCH (n) DETACH\u{17B4}DELETE n",
+        "MATCH (n) REMOVE\u{034F} n.p",
+    ] {
+        let (safety, _) = plan_for(
+            Some("cypher"),
+            cypher_stmt,
+            EngineTarget::Neo4jCommunity,
+            false,
+        );
+        assert_eq!(
+            safety,
+            StepSafety::Destructive,
+            "Cypher {cypher_stmt:?} must classify Destructive"
+        );
+        let (_, guardrail) = plan_for(
+            Some("cypher"),
+            cypher_stmt,
+            EngineTarget::Neo4jCommunity,
+            true,
+        );
+        assert_eq!(
+            guardrail.expect_err("protected must block").code(),
+            ErrorCode::MigrationGuardrailBlocked,
+            "Cypher protected {cypher_stmt:?} must block"
+        );
+    }
+
+    // Default_Ignorable SQL/AGE regression probes at StepSafety::Destructive + protected=true.
+    for (dialect, target, stmt) in [
+        (
+            Some("sql"),
+            EngineTarget::Postgres19,
+            "DROP\u{034F} TABLE t",
+        ),
+        (
+            Some("sql"),
+            EngineTarget::Postgres19,
+            "DELETE\u{034F} FROM t",
+        ),
+        (Some("sql"), EngineTarget::Postgres19, "TRUNCATE\u{180B} t"),
+        (
+            Some("sql"),
+            EngineTarget::Postgres19,
+            "DO $$\u{034F}DROP TABLE t$$",
+        ),
+        (
+            Some("sql"),
+            EngineTarget::Postgres19,
+            "WITH x AS (SELECT 1) DELETE\u{034F} FROM t",
+        ),
+        (
+            Some("sql"),
+            EngineTarget::Postgres19,
+            "DROP\u{FE0F} TABLE t",
+        ),
+        (
+            Some("sql"),
+            EngineTarget::Postgres19,
+            "DROP\u{E0100} TABLE t",
+        ),
+        (
+            Some("age"),
+            EngineTarget::Age,
+            "SELECT * FROM cypher('g', $$ MATCH (n) DETACH\u{034F}DELETE n $$) AS (v agtype)",
+        ),
+    ] {
+        let (safety, guardrail) = plan_for(dialect, stmt, target, true);
+        assert_eq!(safety, StepSafety::Destructive, "{stmt:?}");
+        assert_eq!(
+            guardrail.expect_err("protected must block").code(),
+            ErrorCode::MigrationGuardrailBlocked,
+            "{stmt:?}"
+        );
+    }
+
+    // Legitimate Unicode identifiers without destructive subwords stay Caution.
+    for safe_unicode in [
+        (
+            Some("sql"),
+            EngineTarget::Postgres19,
+            "SELECT prénom FROM t",
+        ),
+        (
+            Some("cypher"),
+            EngineTarget::Neo4jCommunity,
+            "MATCH (n:Personne) RETURN n.prénom",
+        ),
+        (
+            Some("sql"),
+            EngineTarget::Postgres19,
+            "SELECT café_delete FROM t",
+        ),
+    ] {
+        let (safety, guardrail) = plan_for(safe_unicode.0, safe_unicode.2, safe_unicode.1, true);
+        assert_eq!(safety, StepSafety::Caution, "{:?}", safe_unicode.2);
+        assert!(guardrail.is_ok(), "{:?}", safe_unicode.2);
+    }
 }
