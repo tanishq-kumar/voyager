@@ -491,6 +491,242 @@ fn migrate_plan_offline_checks_guardrails_and_plan_hash() {
 }
 
 #[test]
+fn migrate_plan_protected_blocks_decoded_and_quoted_bodies() {
+    let tmp = tempdir().unwrap();
+
+    let sql_dir = tmp.path().join("sql_escapes");
+    fs::create_dir(&sql_dir).unwrap();
+    let sql_rev = json!({
+        "schema_version": 1,
+        "id": "0001_init",
+        "parent": null,
+        "upgrade": [{
+            "kind": "raw",
+            "dialect": "sql",
+            "statements": [
+                r"DO E'BEGIN \u0044ROP TABLE zz_mig1_t; END'",
+                r"DO E'BEGIN \U00000044ROP TABLE zz_mig1_t; END'",
+                r"DO U&'BEGIN \0044ROP TABLE zz_mig1_t; END'",
+                r"DO U&'BEGIN \+000044ROP TABLE zz_mig1_t; END'",
+                r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE '!'"
+            ]
+        }],
+        "downgrade": []
+    });
+    fs::write(
+        sql_dir.join("0001_init.json"),
+        serde_json::to_string_pretty(&sql_rev).unwrap() + "\n",
+    )
+    .unwrap();
+    let sql_out = run(&[
+        "migrate",
+        "plan",
+        "--dir",
+        sql_dir.to_str().unwrap(),
+        "--dialect",
+        "postgres19",
+        "--protected",
+        "--format",
+        "json",
+    ]);
+    assert!(!sql_out.status.success(), "{}", stdout(&sql_out));
+    let sql_err: Value = serde_json::from_str(&stderr(&sql_out)).expect("sql blocked error json");
+    assert_eq!(sql_err["code"], "MIGRATION_GUARDRAIL_BLOCKED", "{sql_err}");
+
+    let age_dir = tmp.path().join("age_quoted_cypher");
+    fs::create_dir(&age_dir).unwrap();
+    let age_rev = json!({
+        "schema_version": 1,
+        "id": "0001_init",
+        "parent": null,
+        "upgrade": [{
+            "kind": "raw",
+            "dialect": "age",
+            "statements": [
+                "SELECT * FROM ag_catalog.\"cypher\"('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)",
+                "SELECT * FROM \"cypher\"('g', $$ MATCH (a)--(b) REMOVE a.x $$) AS (v agtype)"
+            ]
+        }],
+        "downgrade": []
+    });
+    fs::write(
+        age_dir.join("0001_init.json"),
+        serde_json::to_string_pretty(&age_rev).unwrap() + "\n",
+    )
+    .unwrap();
+    let age_out = run(&[
+        "migrate",
+        "plan",
+        "--dir",
+        age_dir.to_str().unwrap(),
+        "--dialect",
+        "age",
+        "--protected",
+        "--format",
+        "json",
+    ]);
+    assert!(!age_out.status.success(), "{}", stdout(&age_out));
+    let age_err: Value = serde_json::from_str(&stderr(&age_out)).expect("age blocked error json");
+    assert_eq!(age_err["code"], "MIGRATION_GUARDRAIL_BLOCKED", "{age_err}");
+}
+
+#[test]
+fn migrate_plan_protected_blocks_unicode_identifier_and_uescape_forms() {
+    let tmp = tempdir().unwrap();
+    let cases: [(&str, &str, &str, &str); 7] = [
+        (
+            "age_unicode_fn",
+            "age",
+            "age",
+            r#"SELECT * FROM ag_catalog.U&"cypher"('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)"#,
+        ),
+        (
+            "age_unicode_fn_escaped",
+            "age",
+            "age",
+            r#"SELECT * FROM u&"\0063ypher"('g', $$ MATCH (a)--(b) REMOVE a.x $$) AS (v agtype)"#,
+        ),
+        (
+            "age_unicode_schema",
+            "age",
+            "age",
+            r#"SELECT * FROM U&"ag_catalog".cypher('g', $$ MATCH (a)--(b) DELETE a $$) AS (v agtype)"#,
+        ),
+        (
+            "uescape_hex",
+            "sql",
+            "postgres19",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig2_cli; END' UESCAPE E'\x21'",
+        ),
+        (
+            "uescape_dollar",
+            "sql",
+            "postgres19",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig2_cli; END' UESCAPE $q$!$q$",
+        ),
+        (
+            "plain_literal_age",
+            "age",
+            "age",
+            r"DO 'BEGIN \u0044ROP TABLE zz_mig2_cli; END'",
+        ),
+        (
+            "plain_literal_pg",
+            "sql",
+            "postgres19",
+            r"DO 'BEGIN \u0044ROP TABLE zz_mig2_cli; END'",
+        ),
+    ];
+    for (name, step_dialect, cli_dialect, stmt) in cases {
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let revision = json!({
+            "schema_version": 1,
+            "id": "0001_init",
+            "parent": null,
+            "upgrade": [{
+                "kind": "raw",
+                "dialect": step_dialect,
+                "statements": [stmt]
+            }],
+            "downgrade": []
+        });
+        fs::write(
+            dir.join("0001_init.json"),
+            serde_json::to_string_pretty(&revision).unwrap() + "\n",
+        )
+        .unwrap();
+        let output = run(&[
+            "migrate",
+            "plan",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--dialect",
+            cli_dialect,
+            "--protected",
+            "--format",
+            "json",
+        ]);
+        assert!(!output.status.success(), "{name}: {}", stdout(&output));
+        let err: Value =
+            serde_json::from_str(&stderr(&output)).expect("guardrail error json must parse");
+        assert_eq!(err["code"], "MIGRATION_GUARDRAIL_BLOCKED", "{name}: {err}");
+    }
+}
+
+#[test]
+fn migrate_plan_protected_blocks_escaped_cypher_string_bodies() {
+    let tmp = tempdir().unwrap();
+    let cases: [(&str, &str, &str, &str); 5] = [
+        (
+            "neo4j_apoc_doit",
+            "cypher",
+            "neo4j_community",
+            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \u0044ELETE n', {})",
+        ),
+        (
+            "neo4j_apoc_doit_doubly_escaped",
+            "cypher",
+            "neo4j_community",
+            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \\u0044ELETE n', {})",
+        ),
+        (
+            "neo4j_apoc_doit_escaped_backslash",
+            "cypher",
+            "neo4j_community",
+            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \u005cu0044ELETE n', {})",
+        ),
+        (
+            "memgraph_apoc_doit",
+            "memgraph",
+            "memgraph",
+            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \U00000044ELETE n', {})",
+        ),
+        (
+            "falkordb_apoc_doit",
+            "falkordb",
+            "falkordb",
+            r#"CALL apoc.cypher.runMany("MATCH (n:L) \u0044ELETE n", {})"#,
+        ),
+    ];
+    for (name, step_dialect, cli_dialect, stmt) in cases {
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let revision = json!({
+            "schema_version": 1,
+            "id": "0001_init",
+            "parent": null,
+            "upgrade": [{
+                "kind": "raw",
+                "dialect": step_dialect,
+                "statements": [stmt]
+            }],
+            "downgrade": []
+        });
+        fs::write(
+            dir.join("0001_init.json"),
+            serde_json::to_string_pretty(&revision).unwrap() + "\n",
+        )
+        .unwrap();
+        let output = run(&[
+            "migrate",
+            "plan",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--dialect",
+            cli_dialect,
+            "--protected",
+            "--format",
+            "json",
+        ]);
+        assert!(!output.status.success(), "{name}: {}", stdout(&output));
+        let err: Value =
+            serde_json::from_str(&stderr(&output)).expect("guardrail error json must parse");
+        assert_eq!(err["code"], "MIGRATION_GUARDRAIL_BLOCKED", "{name}: {err}");
+    }
+}
+
+#[test]
 fn migrate_rejects_duckdb_with_coded_unsupported_feature() {
     let tmp = tempdir().unwrap();
     write_sample_revisions(tmp.path());

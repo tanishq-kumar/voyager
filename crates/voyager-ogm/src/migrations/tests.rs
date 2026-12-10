@@ -3256,6 +3256,474 @@ fn compiler_destructive_check_follows_dialect_and_fails_closed() {
 }
 
 #[test]
+fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
+    let plan_for = |dialect: &str, stmt: &str, target: EngineTarget| {
+        let chain = MigrationChain {
+            revisions: vec![pgq_test_loaded(
+                "0001_raw",
+                None,
+                vec![MigrationStep::Raw {
+                    dialect: Some(dialect.to_string()),
+                    statement: None,
+                    statements: vec![stmt.to_string()],
+                    statements_by_dialect: BTreeMap::new(),
+                    safety: None,
+                }],
+                Vec::new(),
+            )],
+        };
+        let opts = CompileMigrationOptions {
+            protected: true,
+            ..CompileMigrationOptions::default()
+        };
+        let plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            target,
+            &opts,
+        )
+        .expect("compile");
+        (plan, opts)
+    };
+
+    let destructive = [
+        (
+            "sql",
+            r"DO E'BEGIN \u0044ROP TABLE zz_mig1_t; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO E'BEGIN \U00000044ROP TABLE zz_mig1_t; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO E'BEGIN \u0044\u0052\u004f\u0050 TABLE zz_mig1_t; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO E'BEGIN \u0054RUNCATE TABLE zz_mig1_t; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO E'BEGIN \u0044ELETE FROM zz_mig1_t; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO E'BEGIN ALTER TABLE zz_mig1_t \u0044ROP COLUMN c; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"EXECUTE E'\u0044ROP TABLE zz_mig1_t'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO E'BEGIN EXECUTE ''\u0044ROP TABLE zz_mig1_t''; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN \0044ROP TABLE zz_mig1_t; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN \0044\0052\004f\0050 TABLE zz_mig1_t; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN \+000044ROP TABLE zz_mig1_t; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE '!'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN #0054RUNCATE TABLE zz_mig1_t; END' UESCAPE '#'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN !+000044ROP TABLE zz_mig1_t; END' UESCAPE '!'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'!'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "age",
+            "SELECT * FROM ag_catalog.\"cypher\"('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            "SELECT * FROM \"cypher\"('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            "SELECT * FROM \"ag_catalog\".\"cypher\"('g', $$ MATCH (a)--(b) REMOVE a.x $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            "SELECT * FROM AG_CATALOG.\"CYPHER\"('g', $$ MATCH (a)--(b) DELETE a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            "SELECT * FROM \"cypher\"('g', $body$ MATCH (a)--(b) DETACH DELETE a $body$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        // A quoted `cypher()` body also keeps the previous outer-SQL scan, so a
+        // `//` comment cannot hide a keyword the SQL scan used to see.
+        (
+            "age",
+            "SELECT * FROM \"cypher\"('g', $$ MATCH (a) RETURN 1 // DROP TABLE zz_mig1_t $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        // Unicode-escaped spellings of the quoted AGE function name.
+        (
+            "age",
+            "SELECT * FROM ag_catalog.U&\"cypher\"('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            "SELECT * FROM u&\"cypher\"('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            r#"SELECT * FROM U&"\0063ypher"('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)"#,
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            "SELECT * FROM U&\"ag_catalog\".cypher('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            "SELECT * FROM U&\"ag_catalog\".U&\"cypher\"('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            "SELECT * FROM U&\"cypher\" UESCAPE '!'('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            r#"SELECT * FROM U&"!0063ypher" UESCAPE E'\x21'('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)"#,
+            EngineTarget::Age,
+        ),
+        // A decoded `UESCAPE` value selects the escape character.
+        (
+            "sql",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'\x21'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'\041'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'\!'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE $q$!$q$",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE $$!$$",
+            EngineTarget::Postgres19,
+        ),
+        // An ordinary literal is read with backslash escapes decoded, as a
+        // PostgreSQL or AGE server with `standard_conforming_strings = off` does.
+        (
+            "sql",
+            r"DO 'BEGIN \u0044ROP TABLE zz_mig1_t; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "age",
+            r"DO 'BEGIN \u0044ROP TABLE zz_mig1_t; END'",
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            r"DO 'BEGIN \U00000044ROP TABLE zz_mig1_t; END'",
+            EngineTarget::Age,
+        ),
+        // A Cypher string literal is decoded with Cypher escapes, so a body passed
+        // to a dynamic-execution procedure is classified by what the engine runs.
+        (
+            "cypher",
+            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \u0044ELETE n', {})",
+            EngineTarget::Neo4jCommunity,
+        ),
+        // A dynamic-execution body is decoded repeatedly, because the procedure
+        // hands the decoded text back to the engine for a second parse.
+        (
+            "cypher",
+            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \\u0044ELETE n', {})",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \u005cu0044ELETE n', {})",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r#"CALL apoc.cypher.runMany("MATCH (n:L) DETACH \\u0044ELETE n", {})"#,
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r"CALL apoc.cypher.runWrite('MATCH (n:L) \\u0044\\u0045\\u004C\\u0045\\u0054\\u0045 n', {})",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r"CALL apoc.cypher.runSchema('\\u0044\\u0052\\u004F\\u0050 CONSTRAINT c IF EXISTS', {})",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \\\\u0044ELETE n', {})",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \u005c\u005cu0044ELETE n', {})",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r#"CALL apoc.cypher.runMany("MATCH (n:L) \U00000044ELETE n", {})"#,
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r"CALL apoc.cypher.runWrite('MATCH (n:L) \u0052\u0045\u004D\u004F\u0056\u0045 n.x', {})",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r"CALL apoc.cypher.runSchema('\u0044\u0052\u004F\u0050 CONSTRAINT c IF EXISTS', {})",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "memgraph",
+            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \u0044ELETE n', {})",
+            EngineTarget::Memgraph,
+        ),
+        (
+            "falkordb",
+            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \u0044ELETE n', {})",
+            EngineTarget::FalkorDb,
+        ),
+        // A `UESCAPE` value written as a dollar-quoted or octal `E'...'` constant.
+        (
+            "age",
+            r#"SELECT * FROM U&"!0063ypher" UESCAPE $$!$$('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)"#,
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            r#"SELECT * FROM U&"!0063ypher" UESCAPE $q$!$q$('g', $$ MATCH (a)--(b) DELETE a $$) AS (v agtype)"#,
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            r#"SELECT * FROM U&"!0063ypher" UESCAPE E'\041'('g', $$ MATCH (a)--(b) REMOVE a.x $$) AS (v agtype)"#,
+            EngineTarget::Age,
+        ),
+    ];
+    for (dialect, stmt, target) in destructive {
+        let (plan, opts) = plan_for(dialect, stmt, target);
+        assert_eq!(
+            plan.revisions[0].steps[0].safety,
+            StepSafety::Destructive,
+            "{stmt}"
+        );
+        let err = check_plan_guardrails(&plan, &opts)
+            .expect_err("protected mode must block the decoded or quoted body");
+        assert_eq!(err.code(), ErrorCode::MigrationGuardrailBlocked, "{stmt}");
+    }
+
+    let caution = [
+        (
+            "sql",
+            r"DO E'BEGIN RAISE NOTICE ''café''; END'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN \\0044ROP TABLE zz_mig1_t; END'",
+            EngineTarget::Postgres19,
+        ),
+        ("sql", r"SELECT U&'d\0061ta'", EngineTarget::Postgres19),
+        ("sql", r"SELECT U&'\ZZZZ'", EngineTarget::Postgres19),
+        ("sql", r"SELECT U&'\004'", EngineTarget::Postgres19),
+        (
+            "age",
+            "SELECT * FROM \"cypher\"('g', $$ MATCH (a)--(b) SET a.x = null $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        (
+            "age",
+            "SELECT * FROM \"cypher\"('g', $$ MATCH (a)--(b) /* DROP */ RETURN a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        ("age", "SELECT \"cypher\" FROM t", EngineTarget::Age),
+        (
+            "age",
+            "SELECT * FROM U&\"cypher\"('g', $$ MATCH (a)--(b) RETURN a $$) AS (v agtype)",
+            EngineTarget::Age,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN RAISE NOTICE !0063af!00e9; END' UESCAPE E'\x21'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "age",
+            r"DO 'BEGIN RAISE NOTICE ''caf\u00e9''; END'",
+            EngineTarget::Age,
+        ),
+        // A `UESCAPE` value that does not decode to exactly one character keeps
+        // the previous default, so the body is not decoded with `!`.
+        (
+            "sql",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'##'",
+            EngineTarget::Postgres19,
+        ),
+        (
+            "sql",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE $q$$q$",
+            EngineTarget::Postgres19,
+        ),
+        // Benign Cypher text keeps its previous verdict after the decoded scan.
+        (
+            "cypher",
+            "CALL apoc.cypher.doIt('MATCH (n:L) RETURN n', {})",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            "CREATE (:A {name: 'café'})",
+            EngineTarget::Neo4jCommunity,
+        ),
+        ("cypher", "RETURN 'A'", EngineTarget::Neo4jCommunity),
+        ("cypher", r"RETURN '\u0044'", EngineTarget::Neo4jCommunity),
+        (
+            "cypher",
+            r"SET n.text = 'line1\nline2'",
+            EngineTarget::Neo4jCommunity,
+        ),
+        // Nested escapes that decode to harmless text (a Windows path and a
+        // non-ASCII letter) stay caution at every decoded stage.
+        (
+            "cypher",
+            r"RETURN 'C:\\users' AS p",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r"RETURN '\\\\u00e9' AS s",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r#"CALL apoc.cypher.doIt('RETURN "C:\\users" AS p', {})"#,
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r#"CALL apoc.cypher.doIt('RETURN "\\\\u00e9" AS s', {})"#,
+            EngineTarget::Neo4jCommunity,
+        ),
+    ];
+    for (dialect, stmt, target) in caution {
+        let (plan, opts) = plan_for(dialect, stmt, target);
+        assert_eq!(
+            plan.revisions[0].steps[0].safety,
+            StepSafety::Caution,
+            "{stmt}"
+        );
+        check_plan_guardrails(&plan, &opts).expect("caution is permitted in protected mode");
+    }
+
+    // A raw Cypher migration file is classified by the same decoded scan.
+    let rawfile_dir = tempdir().expect("tempdir");
+    fs::write(
+        rawfile_dir.path().join("step.cypher"),
+        "CALL apoc.cypher.doIt('MATCH (n:L) DETACH \\u0044ELETE n', {});\n",
+    )
+    .unwrap();
+    write_json(
+        rawfile_dir.path(),
+        "0001_do_rawfile.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_do_rawfile".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::RawFile {
+                dialect: Some("cypher".to_string()),
+                path: "step.cypher".to_string(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+    let chain = load_migrations_dir(rawfile_dir.path()).expect("load rawfile chain");
+    let opts = CompileMigrationOptions {
+        protected: true,
+        ..CompileMigrationOptions::default()
+    };
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Neo4jCommunity,
+        &opts,
+    )
+    .expect("compile rawfile");
+    assert_eq!(
+        plan.revisions[0].steps[0].safety,
+        StepSafety::Destructive,
+        "raw Cypher file with an escaped procedure body"
+    );
+    let err = check_plan_guardrails(&plan, &opts)
+        .expect_err("protected mode must block the raw Cypher file");
+    assert_eq!(err.code(), ErrorCode::MigrationGuardrailBlocked);
+}
+
+#[test]
 fn compiler_destructive_check_catches_invisible_and_space_like_glued_keywords() {
     let plan_for = |dialect: Option<&str>, stmt: &str, target: EngineTarget, protected: bool| {
         let chain = MigrationChain {

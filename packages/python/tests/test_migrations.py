@@ -469,6 +469,61 @@ def test_protected_plan_blocks_destructive_string_and_escape_bodies(tmp_path: Pa
     sql_cases = [
         ("inline_do_str", "raw", "DO 'BEGIN DROP TABLE zz_lexfix8_t; END'"),
         ("inline_do_esc", "raw", "DO E'BEGIN DROP TABLE zz_lexfix8_t; END'"),
+        (
+            "inline_do_e_unicode",
+            "raw",
+            r"DO E'BEGIN \u0044ROP TABLE zz_mig1_t; END'",
+        ),
+        (
+            "inline_do_e_unicode_long",
+            "raw",
+            r"DO E'BEGIN \U00000044ROP TABLE zz_mig1_t; END'",
+        ),
+        (
+            "inline_do_u_amp",
+            "raw",
+            r"DO U&'BEGIN \0044ROP TABLE zz_mig1_t; END'",
+        ),
+        (
+            "inline_do_u_amp_plus",
+            "raw",
+            r"DO U&'BEGIN \+000044ROP TABLE zz_mig1_t; END'",
+        ),
+        (
+            "inline_do_u_amp_uescape",
+            "raw",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE '!'",
+        ),
+        (
+            "inline_do_uescape_e_hex",
+            "raw",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'\x21'",
+        ),
+        (
+            "inline_do_uescape_e_octal",
+            "raw",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'\041'",
+        ),
+        (
+            "inline_do_uescape_e_bang",
+            "raw",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE E'\!'",
+        ),
+        (
+            "inline_do_uescape_dollar_tag",
+            "raw",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE $q$!$q$",
+        ),
+        (
+            "inline_do_uescape_dollar",
+            "raw",
+            r"DO U&'BEGIN !0044ROP TABLE zz_mig1_t; END' UESCAPE $$!$$",
+        ),
+        (
+            "inline_do_plain_backslash",
+            "raw",
+            r"DO 'BEGIN \u0044ROP TABLE zz_mig1_t; END'",
+        ),
         ("rawfile_do_str", "raw_file", "DO 'BEGIN DROP TABLE zz_lexfix8_t; END';\n"),
         ("rawfile_do_esc", "raw_file", "DO E'BEGIN DROP TABLE zz_lexfix8_t; END';\n"),
     ]
@@ -519,3 +574,104 @@ def test_protected_plan_blocks_destructive_string_and_escape_bodies(tmp_path: Pa
     with pytest.raises(VoyagerError) as exc_cypher:
         plan_migrations_offline(cypher_dir, "neo4j_community", protected=True)
     assert exc_cypher.value.code == "MIGRATION_GUARDRAIL_BLOCKED"
+
+    # A Cypher string literal is decoded with Cypher escapes before the scan.
+    cypher_escaped_dir = tmp_path / "cypher_apoc_doit_escaped"
+    cypher_escaped_dir.mkdir()
+    (cypher_escaped_dir / "0001_init.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "0001_init",
+                "parent": None,
+                "upgrade": [
+                    {
+                        "kind": "raw",
+                        "dialect": "cypher",
+                        "statements": [
+                            r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \u0044ELETE n', {})"
+                        ],
+                    }
+                ],
+                "downgrade": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(VoyagerError) as exc_cypher_escaped:
+        plan_migrations_offline(cypher_escaped_dir, "neo4j_community", protected=True)
+    assert exc_cypher_escaped.value.code == "MIGRATION_GUARDRAIL_BLOCKED"
+
+    age_dir = tmp_path / "age_quoted_cypher"
+    age_dir.mkdir()
+    (age_dir / "0001_init.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "0001_init",
+                "parent": None,
+                "upgrade": [
+                    {
+                        "kind": "raw",
+                        "dialect": "age",
+                        "statements": [
+                            "SELECT * FROM ag_catalog.\"cypher\"('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)"
+                        ],
+                    }
+                ],
+                "downgrade": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(VoyagerError) as exc_age:
+        plan_migrations_offline(age_dir, "age", protected=True)
+    assert exc_age.value.code == "MIGRATION_GUARDRAIL_BLOCKED"
+
+    age_forms = [
+        (
+            "age_unicode_fn",
+            r"""SELECT * FROM ag_catalog.U&"cypher"('g', $$ MATCH (a)--(b) DETACH DELETE a $$) AS (v agtype)""",
+        ),
+        (
+            "age_unicode_fn_escaped",
+            r"""SELECT * FROM u&"\0063ypher"('g', $$ MATCH (a)--(b) REMOVE a.x $$) AS (v agtype)""",
+        ),
+        (
+            "age_unicode_schema",
+            r"""SELECT * FROM U&"ag_catalog".cypher('g', $$ MATCH (a)--(b) DELETE a $$) AS (v agtype)""",
+        ),
+        ("age_plain_backslash", r"""DO 'BEGIN \u0044ROP TABLE zz_mig1_t; END'"""),
+        (
+            "age_unicode_fn_dollar_uescape",
+            r"""SELECT * FROM U&"!0063ypher" UESCAPE $$!$$('g', $$ MATCH (a)--(b) DELETE a $$) AS (v agtype)""",
+        ),
+        (
+            "age_plain_name_dollar_uescape",
+            r"""SELECT * FROM U&"cypher" UESCAPE $$!$$('g', $$ MATCH (a)--(b) REMOVE a.x $$) AS (v agtype)""",
+        ),
+    ]
+    for name, statement in age_forms:
+        form_dir = tmp_path / name
+        form_dir.mkdir()
+        (form_dir / "0001_init.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "0001_init",
+                    "parent": None,
+                    "upgrade": [
+                        {
+                            "kind": "raw",
+                            "dialect": "age",
+                            "statements": [statement],
+                        }
+                    ],
+                    "downgrade": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(VoyagerError) as exc_form:
+            plan_migrations_offline(form_dir, "age", protected=True)
+        assert exc_form.value.code == "MIGRATION_GUARDRAIL_BLOCKED", name
