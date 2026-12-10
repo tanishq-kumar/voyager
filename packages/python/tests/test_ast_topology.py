@@ -474,3 +474,43 @@ class TestTopologyAstStringParityCorpus:
                 assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
         finally:
             session.close()
+
+    def test_dollar_suffixed_identifiers_named_like_clause_keywords(self) -> None:
+        """Identifiers such as `call$` are one word, not a clause boundary."""
+        from voyager_ogm._voyager_rs import classify_statement_mutations
+
+        for statement in [
+            "MATCH (call$:ZzLedLm1) SET call$ = {id: 1}",
+            "MATCH (call$foo:ZzLedLm1) SET call$foo = {id: 1}",
+            "MATCH (n:ZzLedLm1) SET call$.p = null",
+            "MATCH (n:ZzLedLm1) SET call$ += {p: null}",
+            "MATCH (n:ZzLedLm1) SET match$ = {id: 1}",
+            "MATCH (n:ZzLedLm1) SET merge$ = {id: 1}",
+            "MATCH (n:ZzLedLm1) SET delete$x = 1",
+            "MATCH (n:ZzLedLm1) SET x$delete = 1",
+        ]:
+            info = classify_statement_mutations(statement)
+            assert info["contains_mutation"] is True, statement
+            assert info["contains_destructive_mutation"] is True, statement
+            assert info["mutation_clause"] == "SET", statement
+
+        for statement in [
+            "RETURN $p",
+            "MATCH (n) WHERE n.x=$p RETURN n",
+            "RETURN {id:$id}",
+        ]:
+            info = classify_statement_mutations(statement)
+            assert info["recognized"] is True, statement
+            assert info["contains_mutation"] is False, statement
+            assert info["contains_destructive_mutation"] is False, statement
+
+        for statement in [
+            "CALL apoc.periodic.commit''('x')",
+            "CALL apoc.periodic.commit\"\"('x')",
+            "CALL apoc.periodic.commit``('x')",
+            "CALL apoc.periodic.commit.$('x')",
+        ]:
+            info = classify_statement_mutations(statement)
+            assert info["contains_mutation"] is True, statement
+            assert info["contains_destructive_mutation"] is True, statement
+            assert info["mutation_clause"] == "CALL", statement

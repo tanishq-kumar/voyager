@@ -161,6 +161,36 @@ def test_duckdb_bridge_format_pgq_statement():
     assert plain_formatted == plain_stmt
     assert plain_params == {"name": "Alice"}
 
+    # A literal GRAPH_TABLE does not put plain SQL on the interpolation path
+    literal_stmt = "SELECT 'GRAPH_TABLE $name' AS s, $name AS v"
+    literal_formatted, literal_params = bridge._format_pgq_statement(
+        literal_stmt, {"name": "Alice"}
+    )
+    assert literal_formatted == literal_stmt
+    assert literal_params == {"name": "Alice"}
+
+    # Literal text inside a real GRAPH_TABLE statement is not rewritten
+    mixed_stmt = (
+        "SELECT 'GRAPH_TABLE $name' AS s, p.id FROM GRAPH_TABLE "
+        "(g MATCH (p) WHERE p.name = '$name' AND p.id = $name COLUMNS (p.id))"
+    )
+    mixed_formatted, mixed_params = bridge._format_pgq_statement(mixed_stmt, {"name": "Alice"})
+    assert mixed_formatted == (
+        "SELECT 'GRAPH_TABLE $name' AS s, p.id FROM GRAPH_TABLE "
+        "(g MATCH (p) WHERE p.name = '$name' AND p.id = 'Alice' COLUMNS (p.id))"
+    )
+    assert mixed_params == {}
+
+    # DuckPGQ accepts the keyword in any case; lowercase still interpolates
+    lowercase_stmt = "SELECT * FROM graph_table (g MATCH (p) WHERE p.name = $name COLUMNS (p.id))"
+    lowercase_formatted, lowercase_params = bridge._format_pgq_statement(
+        lowercase_stmt, {"name": "Alice"}
+    )
+    assert lowercase_formatted == (
+        "SELECT * FROM graph_table (g MATCH (p) WHERE p.name = 'Alice' COLUMNS (p.id))"
+    )
+    assert lowercase_params == {}
+
 
 # ===========================================================================
 # 2. Unit Tests (Offline / Not Live): PostgresBridge Parameter Binding

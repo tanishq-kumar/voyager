@@ -6,7 +6,6 @@ import asyncio
 import datetime
 import importlib
 import itertools
-import re
 import threading
 import time
 from collections.abc import Generator, Mapping, Sequence
@@ -15,7 +14,12 @@ from typing import Any
 
 import polars as pl
 
-from voyager_ogm._voyager_rs import pgq_unavailable_guidance
+from voyager_ogm._voyager_rs import (
+    ensure_pg_statement_terminated,
+    pg_has_multiple_statements,
+    pgq_unavailable_guidance,
+    rewrite_pg_placeholders,
+)
 from voyager_ogm.agtype import decode_agtype
 from voyager_ogm.bridges.base import (
     BridgeResult,
@@ -209,111 +213,68 @@ def _pg_standard_conforming_strings(conn: Any) -> bool:
     """Returns the connection's ``standard_conforming_strings`` setting.
 
     PostgreSQL reports the GUC in its parameter status, so this needs no query.
-    Drivers without the accessor default to the modern ``on`` setting.
+    Drivers without the accessor default to the modern ``on`` setting. The
+    accessor found on first use is cached on the connection, so a hot statement
+    does not rebuild the ``getattr`` chain, but the value is still read on every
+    call because a later ``SET standard_conforming_strings`` changes it.
     """
-    getters: list[Any] = []
+    getter = getattr(conn, "_voyager_scs_getter", None)
+    if getter is None:
+        getter = _pg_standard_conforming_strings_getter(conn)
+        if getter is not None:
+            try:
+                conn._voyager_scs_getter = getter
+            except Exception:
+                pass
+    value = _pg_read_parameter_status(getter, "standard_conforming_strings")
+    if value is None:
+        # A cached accessor can start failing on a broken or closing connection.
+        # Try the other parameter-status accessor once before assuming `on`.
+        fallback = _pg_parameter_status_fallback(conn)
+        if fallback is not None and fallback is not getter:
+            value = _pg_read_parameter_status(fallback, "standard_conforming_strings")
+    if value is not None:
+        return str(value).strip().lower() != "off"
+    return True
+
+
+def _pg_read_parameter_status(getter: Any, name: str) -> Any:
+    """Reads one parameter status, returning ``None`` when the accessor fails."""
+    if getter is None:
+        return None
+    try:
+        return getter(name)
+    except Exception:
+        return None
+
+
+def _pg_parameter_status_fallback(conn: Any) -> Any:
+    """Returns the connection's ``info.parameter_status`` accessor, if any."""
+    info = getattr(conn, "info", None)
+    fallback = getattr(info, "parameter_status", None)
+    return fallback if callable(fallback) else None
+
+
+def _pg_standard_conforming_strings_getter(conn: Any) -> Any:
+    """Returns the cheapest accessor for the connection's parameter status."""
     legacy_getter = getattr(conn, "get_parameter_status", None)
     if callable(legacy_getter):
-        getters.append(legacy_getter)
+        return legacy_getter
     info = getattr(conn, "info", None)
     info_getter = getattr(info, "parameter_status", None)
     if callable(info_getter):
-        getters.append(info_getter)
-    for getter in getters:
-        try:
-            value = getter("standard_conforming_strings")
-        except Exception:
-            continue
-        if value is not None:
-            return str(value).strip().lower() != "off"
-    return True
-
-
-def _pg_is_escape_string_prefix(statement: str, quote_index: int) -> bool:
-    """Returns whether the quote at ``quote_index`` opens an ``E'...'`` literal.
-
-    The ``E``/``e`` prefix only counts when it is adjacent to the quote and is not
-    the tail of a longer identifier, so ``somee'...'`` stays an ordinary string.
-    """
-    if quote_index == 0 or statement[quote_index - 1] not in "Ee":
-        return False
-    if quote_index >= 2:
-        before_prefix = statement[quote_index - 2]
-        if before_prefix.isalnum() or before_prefix in "_$":
-            return False
-    return True
+        return info_getter
+    return None
 
 
 def _pg_has_multiple_statements(statement: str, standard_conforming_strings: bool = True) -> bool:
-    """Returns whether ``statement`` holds more than one top-level SQL command.
-
-    Quotes, dollar-quoted bodies and comments are skipped, so a semicolon
-    inside them does not count as a statement separator. Backslash escapes a
-    quote only inside ``E'...'`` literals, or in every single-quoted literal when
-    the connection runs with ``standard_conforming_strings`` disabled.
-    """
-    i = 0
-    n = len(statement)
-    seen_terminator = False
-    while i < n:
-        ch = statement[i]
-        if ch in ("'", '"'):
-            quote = ch
-            escapes = quote == "'" and (
-                not standard_conforming_strings or _pg_is_escape_string_prefix(statement, i)
-            )
-            i += 1
-            while i < n:
-                if escapes and statement[i] == "\\":
-                    i += 2
-                    continue
-                if statement[i] == quote:
-                    if i + 1 < n and statement[i + 1] == quote:
-                        i += 2
-                        continue
-                    i += 1
-                    break
-                i += 1
-            continue
-        if ch == "-" and statement.startswith("--", i):
-            end = re.search(r"[\r\n]", statement[i + 2 :])
-            if end is None:
-                return False
-            i = i + 2 + end.start() + 1
-            continue
-        if ch == "/" and statement.startswith("/*", i):
-            depth = 1
-            i += 2
-            while i < n and depth:
-                if statement.startswith("/*", i):
-                    depth += 1
-                    i += 2
-                elif statement.startswith("*/", i):
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            continue
-        if ch == "$":
-            match = _DOLLAR_QUOTE_RE.match(statement, i)
-            if match is not None:
-                tag = match.group(0)
-                body_end = statement.find(tag, match.end())
-                if body_end == -1:
-                    return False
-                i = body_end + len(tag)
-                continue
-        if ch == ";":
-            seen_terminator = True
-            i += 1
-            continue
-        if seen_terminator and not ch.isspace():
-            return True
-        i += 1
-    return False
+    """Returns whether ``statement`` holds more than one top-level SQL command."""
+    return pg_has_multiple_statements(statement, standard_conforming_strings)
 
 
-def _execute_read_only_statement(conn: Any, cursor: Any, stmt: str, params: Any) -> None:
+def _execute_read_only_statement(
+    conn: Any, cursor: Any, stmt: str, params: Any, *, engine: str = "postgres"
+) -> None:
     """Executes one read-only statement without allowing a multi-statement escape.
 
     psycopg 3 uses the simple query protocol for ``execute(query)`` without
@@ -333,8 +294,12 @@ def _execute_read_only_statement(conn: Any, cursor: Any, stmt: str, params: Any)
             cursor.execute(stmt, params or None, prepare=True)
         return
     # psycopg2 only speaks the simple protocol, so a top-level semicolon is the
-    # only way to run several statements in one call.
-    if _pg_has_multiple_statements(stmt, _pg_standard_conforming_strings(conn)):
+    # only way to run several statements in one call. An unterminated statement
+    # cannot be classified at all; report the native lexical error instead of a
+    # misleading multi-statement violation.
+    standard_conforming_strings = _pg_standard_conforming_strings(conn)
+    ensure_pg_statement_terminated(stmt, standard_conforming_strings, engine=engine)
+    if _pg_has_multiple_statements(stmt, standard_conforming_strings):
         raise ReadOnlyViolation(
             "multiple statements are not allowed in read-only mode",
             code="READ_ONLY_VIOLATION",
@@ -434,16 +399,6 @@ def _format_pg_duration_text(dur: Duration) -> str:
     return f"{dur.months} mons {dur.days} days {sign}{secs}.{us:06d} seconds"
 
 
-_JSON_CAST_RE = re.compile(
-    r"\s*::\s*(?:[A-Za-z_][A-Za-z0-9_$]*\s*\.\s*)?(?:jsonb|json)\b", re.IGNORECASE
-)
-
-
-def _placeholder_forces_json(statement: str, position: int) -> bool:
-    """Returns whether the placeholder ending at ``position`` is cast to json/jsonb."""
-    return _JSON_CAST_RE.match(statement, position) is not None
-
-
 def _pg_json_adapter(value: Any) -> Any:
     """Wraps a value for psycopg so PostgreSQL binds it as ``jsonb``."""
     try:
@@ -475,6 +430,25 @@ def _encode_pg_array_element(value: Any) -> Any:
     if isinstance(value, list):
         return [_encode_pg_array_element(item) for item in value]
     return value
+
+
+_PG_PLAIN_PARAMETER_TYPES = (
+    int,
+    float,
+    str,
+    bool,
+    bytes,
+    type(None),
+    datetime.date,
+    datetime.datetime,
+    datetime.time,
+    datetime.timedelta,
+    Duration,
+)
+
+# Upper bound on cached statement rewrites per bridge; compiled queries repeat,
+# while ad-hoc SQL does not, so a small cache covers the hot path.
+_PG_FORMAT_CACHE_LIMIT = 256
 
 
 def _encode_pg_parameter(value: Any, *, force_json: bool) -> Any:
@@ -543,81 +517,6 @@ def _normalize_pg_fallback_value(val: Any) -> Any:
     if isinstance(val, dict):
         return {k: _normalize_pg_fallback_value(v) for k, v in val.items()}
     return val
-
-
-_DOLLAR_QUOTE_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
-
-
-def _escape_age_cypher_percent(statement: str) -> str:
-    """Escapes ``%`` inside AGE Cypher dollar-quoted bodies and literals for psycopg.
-
-    psycopg treats any unescaped ``%`` in a parameterized statement as a format
-    placeholder, so a Cypher modulo operator (``p.age % $__v0``) or ``%`` inside a
-    Cypher string literal would crash unless doubled to ``%%``, while the outer
-    ``cypher(..., %s)`` parameter placeholder outside ``$$ ... $$`` must stay
-    ``%s``.
-    """
-    out: list[str] = []
-    i = 0
-    n = len(statement)
-    while i < n:
-        ch = statement[i]
-        if ch in ("'", '"'):
-            quote = ch
-            start = i
-            i += 1
-            while i < n:
-                if statement[i] == quote:
-                    if i + 1 < n and statement[i + 1] == quote:
-                        i += 2
-                        continue
-                    i += 1
-                    break
-                i += 1
-            out.append(statement[start:i].replace("%", "%%"))
-        elif ch == "-" and statement.startswith("--", i):
-            comment_end = re.search(r"[\r\n]", statement[i + 2 :])
-            if comment_end is None:
-                out.append(statement[i:].replace("%", "%%"))
-                break
-            end_index = i + 2 + comment_end.start()
-            out.append(statement[i : end_index + 1].replace("%", "%%"))
-            i = end_index + 1
-        elif ch == "/" and statement.startswith("/*", i):
-            end = statement.find("*/", i + 2)
-            if end == -1:
-                out.append(statement[i:].replace("%", "%%"))
-                break
-            out.append(statement[i : end + 2].replace("%", "%%"))
-            i = end + 2
-        elif ch == "$":
-            m = _DOLLAR_QUOTE_RE.match(statement, i)
-            if m is not None:
-                tag = m.group(0)
-                body_start = m.end()
-                body_end = statement.find(tag, body_start)
-                if body_end == -1:
-                    out.append(tag)
-                    out.append(statement[body_start:].replace("%", "%%"))
-                    break
-                out.append(tag)
-                out.append(statement[body_start:body_end].replace("%", "%%"))
-                out.append(tag)
-                i = body_end + len(tag)
-            else:
-                out.append(ch)
-                i += 1
-        elif ch == "%":
-            if statement.startswith("%s", i):
-                out.append("%s")
-                i += 2
-            else:
-                out.append("%%")
-                i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
 
 
 def _pg_server_version_string(conn: Any) -> str | None:
@@ -767,6 +666,11 @@ class PostgresBridge:
             self._agtype_oid = _postgres_agtype_oid(self.conn) if is_age_initialized else None
         self._cancel_lock = threading.Lock()
         self._active_cancel_events: list[threading.Event] = []
+        # Compiled statement text repeats across executions; the rewrite result
+        # depends only on the text and the GUC. The referenced names are cached
+        # with it so a hit can still refuse a map that lost one of them, and the
+        # check costs one lookup per placeholder rather than one per key.
+        self._pg_format_cache: dict[tuple[str, bool], tuple[str, str, list[tuple[str, bool]]]] = {}
 
     def ensure_pgq_support(self) -> None:
         """Ensures the PostgreSQL server supports SQL/PGQ, probing the physical connection."""
@@ -916,37 +820,44 @@ class PostgresBridge:
         self, statement: str, parameters: dict[str, Any]
     ) -> tuple[str, list[Any] | tuple[Any, ...]]:
         """Formats statement and parameters for PostgreSQL execution."""
-        validate_pagination_parameters(statement, parameters)
-        if not parameters:
-            return statement, ()
-
-        if "cypher(" in statement:
+        validate_pagination_parameters(statement, parameters, dialect=self.dialect)
+        standard_conforming_strings = _pg_standard_conforming_strings(self.conn)
+        cache_key = (statement, standard_conforming_strings)
+        cached = self._pg_format_cache.get(cache_key)
+        if cached is not None and any(name not in parameters for name, _force_json in cached[2]):
+            cached = None
+        if cached is None:
+            cached = rewrite_pg_placeholders(
+                statement,
+                parameters,
+                standard_conforming_strings,
+                engine=self._pg_engine_name(),
+            )
+            cache = self._pg_format_cache
+            if len(cache) >= _PG_FORMAT_CACHE_LIMIT:
+                cache.clear()
+            cache[cache_key] = cached
+        mode, stmt, bound = cached
+        if mode == "age":
             if not getattr(self.conn, "_voyager_age_initialized", False):
                 setup_postgres_age(self.conn, force=True, read_only=self.read_only)
             import json
 
-            escaped_stmt = _escape_age_cypher_percent(statement)
-            return escaped_stmt, (json.dumps(strip_json_markers(parameters)),)
-
-        ordered_params: list[Any] = []
-        regex = re.compile(r"\$([a-zA-Z0-9_]+)\b")
-
-        def repl(m: re.Match[str]) -> str:
-            key = m.group(1)
-            if key in parameters:
-                ordered_params.append(
-                    _encode_pg_parameter(
-                        parameters[key],
-                        force_json=_placeholder_forces_json(statement, m.end()),
-                    )
-                )
-                return "%s"
-            return m.group(0)
-
-        escaped_stmt = statement.replace("%", "%%")
-        stmt = regex.sub(repl, escaped_stmt)
-        if not ordered_params:
+            return stmt, (json.dumps(strip_json_markers(parameters)),)
+        if mode == "none":
             return statement, ()
+        if not bound:
+            return stmt, ()
+        ordered_params: list[Any] = []
+        for name, force_json in bound:
+            value = parameters[name]
+            # Scalar values bind unchanged; skip the wrapper and its Mapping
+            # probe on the common case. ``Json`` markers, mappings, and
+            # sequences still take the full encoder.
+            if not force_json and type(value) in _PG_PLAIN_PARAMETER_TYPES:
+                ordered_params.append(value)
+            else:
+                ordered_params.append(_encode_pg_parameter(value, force_json=force_json))
         return stmt, ordered_params
 
     def _pg_notice_to_notification(self, diag: Any) -> QueryNotification:
@@ -1001,7 +912,9 @@ class PostgresBridge:
         try:
             with self._collect_notices(self.conn, notices), self._track_cancel(timeout):
                 if self.read_only:
-                    _execute_read_only_statement(self.conn, cursor, stmt, params)
+                    _execute_read_only_statement(
+                        self.conn, cursor, stmt, params, engine=self._pg_engine_name()
+                    )
                 else:
                     cursor.execute(stmt, params or None)
                 summary = QuerySummary(notifications=tuple(notices)) if notices else None
@@ -1200,7 +1113,7 @@ class PostgresBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> Any:
         """Opens a pull-based PostgreSQL/AGE result stream."""
-        validate_pagination_parameters(statement, parameters)
+        validate_pagination_parameters(statement, parameters, dialect=self.dialect)
         to = self._validate_pg_options(
             database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
         )

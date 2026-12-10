@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Literal
 
 QUERY_SPEC_VERSION: int
@@ -372,6 +372,28 @@ class CancelHandle:
     def cancel(self) -> bool: ...
     @property
     def is_cancelled(self) -> bool: ...
+
+class DuckDbStatementInfo:
+    """DuckDB statement routing, JSON-cast, and placeholder metadata.
+
+    ``param_spans`` holds ``(start, end, param_start, param_end, name, kind)``
+    character offsets. ``kind`` is ``"plain"``, ``"any"``, or ``"all"``.
+    """
+
+    @property
+    def has_multiple_statements(self) -> bool: ...
+    @property
+    def needs_duckpgq(self) -> bool: ...
+    @property
+    def has_graph_table(self) -> bool: ...
+    @property
+    def needs_relation(self) -> bool: ...
+    @property
+    def is_replayable_read(self) -> bool: ...
+    @property
+    def json_param_names(self) -> list[str]: ...
+    @property
+    def param_spans(self) -> list[tuple[int, int, int, int, str, str]]: ...
 
 class ServerInfo:
     """Server product, version, and negotiated wire protocol metadata."""
@@ -828,6 +850,23 @@ def inspect_native_wire(
     params: dict[str, Any] | None = None,
     bolt_major: int = 5,
 ) -> str: ...
+def rewrite_pg_placeholders(
+    statement: str,
+    param_names: Mapping[str, Any] | Collection[str],
+    standard_conforming_strings: bool = True,
+    engine: str = "postgres",
+) -> tuple[str, str, list[tuple[str, bool]]]: ...
+def ensure_pg_statement_terminated(
+    statement: str,
+    standard_conforming_strings: bool = True,
+    engine: str = "postgres",
+) -> None: ...
+def pg_has_multiple_statements(
+    statement: str, standard_conforming_strings: bool = True
+) -> bool: ...
+def duckdb_analyze_statement(statement: str) -> DuckDbStatementInfo: ...
+def duckdb_has_multiple_statements(statement: str) -> bool: ...
+def find_pagination_parameters(statement: str, dialect: str = "sql_postgres") -> list[str]: ...
 def version() -> str: ...
 def pgq_unavailable_guidance(server_version: str | None = None) -> str: ...
 def compile_bulk_create(

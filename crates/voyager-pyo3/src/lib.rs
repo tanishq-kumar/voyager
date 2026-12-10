@@ -1,6 +1,7 @@
 //! Python PyO3 bindings and Apache Arrow bridge for Voyager OGM.
 
 mod errors;
+mod lex;
 mod stream_schema;
 mod values;
 
@@ -10002,6 +10003,7 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(resolve_project_connection_json, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_native_params, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_native_wire, m)?)?;
+    lex::register(m)?;
     m.add_function(wrap_pyfunction!(errors::redact_uri_credentials, m)?)?;
     m.add_function(wrap_pyfunction!(errors::redact_libpq_dsn, m)?)?;
     m.add_function(wrap_pyfunction!(errors::redact_connection_credentials, m)?)?;

@@ -1327,9 +1327,12 @@ pub(crate) fn procedure_is_destructive(namespace: Option<&str>, procedure: &str)
 /// Lexical mutation classification for a raw statement string.
 ///
 /// This is the classifier used for bulk plans, whose statements are plain text
-/// rather than a built AST. It skips string literals, identifiers and comments
-/// before looking for mutating clauses and procedure calls, so text such as a
-/// property value containing `DELETE` does not count.
+/// rather than a built AST. It skips string literals, quoted identifiers and
+/// comments before looking for mutating clauses and procedure calls, so text
+/// such as a property value containing `DELETE` does not count. Unquoted
+/// identifiers are scanned word by word and fail closed: a name such as
+/// `delete$` can be reported as a `DELETE` clause, while a `$` that continues
+/// an identifier never hides a clause that follows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatementMutationInfo {
     /// Whether the statement contains a known mutating clause or procedure.
@@ -1429,7 +1432,19 @@ fn unquote_backtick_ident(raw: &str) -> Option<String> {
     }
 }
 
+/// Clause keywords that can never name a procedure after `CALL`.
+const PROCEDURE_CLAUSE_KEYWORDS: &[&str] = &[
+    "ALTER", "AS", "CALL", "CREATE", "DELETE", "DETACH", "DROP", "FINISH", "FOREACH", "INSERT",
+    "LIMIT", "LOAD", "MATCH", "MERGE", "OPTIONAL", "ORDER", "REMOVE", "RETURN", "SET", "SHOW",
+    "SKIP", "TRUNCATE", "UNION", "UNWIND", "UPDATE", "UPSERT", "USE", "WHERE", "WITH", "YIELD",
+];
+
+fn is_procedure_clause_keyword(word: &str) -> bool {
+    PROCEDURE_CLAUSE_KEYWORDS.contains(&word.to_ascii_uppercase().as_str())
+}
+
 fn parse_statement_procedure(tokens: &[Token], mut index: usize, src: &str) -> (String, usize) {
+    let clause_index = index;
     let mut name = String::new();
     while let Some(tok) = tokens.get(index) {
         let segment = match tok.kind {
@@ -1445,6 +1460,10 @@ fn parse_statement_procedure(tokens: &[Token], mut index: usize, src: &str) -> (
             }
             _ => break,
         };
+        if name.is_empty() && tok.kind == TokenKind::Ident && is_procedure_clause_keyword(&segment)
+        {
+            return (String::new(), clause_index);
+        }
         if !name.is_empty() {
             name.push('.');
         }
@@ -1493,6 +1512,42 @@ fn is_set_clause_terminator(word: &str) -> bool {
         "RETURNING",
     ];
     TERMINATORS.iter().any(|kw| word.eq_ignore_ascii_case(kw))
+}
+
+/// Returns `true` when the `Ident` at `index` is glued to a `$` parameter or a
+/// bare `$` token on either side.
+///
+/// The Cypher lexer splits `$` out of an unquoted identifier (`match$` is
+/// `Ident(match)` followed by `Dollar`), while the statement scanner this
+/// classifier replaced read `$` as an identifier character. Such an identifier
+/// stays one word for clause-boundary detection, so it is not read as a clause
+/// keyword.
+fn ident_is_dollar_continuation(tokens: &[Token], index: usize) -> bool {
+    let Some(tok) = tokens.get(index).filter(|t| t.kind == TokenKind::Ident) else {
+        return false;
+    };
+    let glued = |other: &Token| {
+        matches!(
+            other.kind,
+            TokenKind::Dollar | TokenKind::NamedParam | TokenKind::PositionalParam
+        )
+    };
+    index
+        .checked_sub(1)
+        .and_then(|prev| tokens.get(prev))
+        .is_some_and(|prev| glued(prev) && prev.span.end == tok.span.start)
+        || tokens
+            .get(index + 1)
+            .is_some_and(|next| glued(next) && tok.span.end == next.span.start)
+}
+
+/// Returns `true` for a clause word that the flag-only sub-word scan reports as
+/// destructive on its own.
+fn is_destructive_clause_word(word: &str) -> bool {
+    word.eq_ignore_ascii_case("DELETE")
+        || word.eq_ignore_ascii_case("REMOVE")
+        || word.eq_ignore_ascii_case("DROP")
+        || word.eq_ignore_ascii_case("TRUNCATE")
 }
 
 fn strip_outer_parens(mut tokens: &[Token]) -> &[Token] {
@@ -1779,11 +1834,29 @@ fn scan_set_clause_destructive(
                 index += 1;
                 item_start = index;
             }
+            // A clause word glued to `$` is part of one identifier and does not
+            // end the SET clause. Keep its flag-only destructive verdict at item
+            // level so the spelling is never weaker than the token scanner it
+            // replaced, without scanning unrelated words inside the item.
             TokenKind::Ident
                 if paren == 0
                     && bracket == 0
                     && brace == 0
-                    && is_set_clause_terminator(tokens[index].text(src)) =>
+                    && is_set_clause_terminator(tokens[index].text(src))
+                    && ident_is_dollar_continuation(tokens, index) =>
+            {
+                if ascii_ident_subwords(tokens[index].text(src)).any(is_destructive_clause_word) {
+                    destructive = true;
+                }
+                index += 1;
+            }
+            TokenKind::Ident
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && is_set_clause_terminator(tokens[index].text(src))
+                    && !(tokens[index].text(src).eq_ignore_ascii_case("CALL")
+                        && set_word_is_assignment_target(tokens, index + 1)) =>
             {
                 if set_item_is_destructive(&tokens[item_start..index], src, allow_entity_replace) {
                     destructive = true;
@@ -1800,6 +1873,15 @@ fn scan_set_clause_destructive(
         destructive = true;
     }
     (destructive, tokens.len())
+}
+
+/// Returns `true` when the `CALL` word before `index` is an assignment target
+/// rather than the start of the next clause: it is followed by `.`, `=`, or `+=`.
+fn set_word_is_assignment_target(tokens: &[Token], index: usize) -> bool {
+    matches!(
+        tokens.get(index).map(|t| t.kind),
+        Some(TokenKind::Dot | TokenKind::Eq | TokenKind::PlusEq)
+    )
 }
 
 /// Returns the leading clause of the first data-modifying SQL CTE body.
@@ -1896,6 +1978,33 @@ impl MutationScanState {
         if word.eq_ignore_ascii_case("CALL") {
             if mark_recognized {
                 self.recognized = true;
+            }
+            if let Some((procedure, next)) = parse_statement_detach_procedure(tokens, index, src) {
+                // `DETACH` is a clause keyword, but the earlier classifier read
+                // a `call` followed by `DETACH` as a call to a procedure named
+                // `DETACH` and reported it as destructive. Keep that verdict for
+                // this spelling.
+                if procedure_is_mutating(None, &procedure) && self.mutation_clause.is_none() {
+                    self.mutation_clause = Some("CALL");
+                }
+                if procedure_is_destructive(None, &procedure) && self.destructive_clause.is_none() {
+                    self.destructive_clause = Some("CALL");
+                }
+                // A dotted `DETACH.<name>` was two tokens to the earlier
+                // classifier: it read the leading `DETACH` as a mutating
+                // clause and reported the statement as mutating even when the
+                // rest of the name is not a mutating procedure. Keep that
+                // verdict for this spelling so the dotted form is never
+                // weaker than it was.
+                if procedure.contains('.') && self.mutation_clause.is_none() {
+                    self.mutation_clause = Some("DETACH DELETE");
+                }
+                return next;
+            }
+            if !statement_call_starts_clause(tokens, index, src) {
+                // `call` used as a name: an ordinary word, so the word that
+                // follows is classified as the clause it spells.
+                return index;
             }
             let (procedure, next) = parse_statement_procedure(tokens, index, src);
             index = next;
@@ -2603,6 +2712,88 @@ fn statement_procedure_call_follows(tokens: &[Token], index: usize, src: &str) -
     };
     matches!(tok.kind, TokenKind::LParen | TokenKind::Semicolon)
         || (tok.kind == TokenKind::Ident && tok.text(src).eq_ignore_ascii_case("YIELD"))
+}
+
+/// Parses a procedure name after `CALL` when its first segment is `DETACH`.
+///
+/// `DETACH` is a clause keyword, so `parse_statement_procedure` refuses it as a
+/// procedure name. The earlier classifier accepted it and reported a destructive
+/// call, so this keeps that verdict without changing the shared parser.
+///
+/// A dotted `DETACH.<name>` is returned as the whole name, so a real procedure
+/// call keeps the verdict of the name. When that name is not itself a mutating
+/// procedure, the caller also keeps the earlier classifier's `DETACH` mutation
+/// verdict for the leading word, so the dotted spelling is never weaker than it
+/// was.
+fn parse_statement_detach_procedure(
+    tokens: &[Token],
+    index: usize,
+    src: &str,
+) -> Option<(String, usize)> {
+    let tok = tokens.get(index)?;
+    if tok.kind != TokenKind::Ident || !tok.text(src).eq_ignore_ascii_case("DETACH") {
+        return None;
+    }
+    if tokens.get(index + 1).map(|t| t.kind) == Some(TokenKind::Dot) {
+        let (rest, end) = parse_statement_procedure(tokens, index + 2, src);
+        if !rest.is_empty() {
+            return Some((format!("DETACH.{rest}"), end));
+        }
+    }
+    Some(("DETACH".to_string(), index + 1))
+}
+
+/// Returns `true` when the `call` word before `index` starts a procedure
+/// clause rather than being an identifier or alias that happens to be spelled
+/// `call`.
+///
+/// A procedure clause is either a subquery (`CALL { ... }` or `CALL (vars) { ... }`)
+/// or a procedure name followed by an argument list or by the end of a standalone
+/// call (`;`, end of statement, `YIELD`, or a following clause keyword).
+fn statement_call_starts_clause(tokens: &[Token], index: usize, src: &str) -> bool {
+    let Some(tok) = tokens.get(index) else {
+        return false;
+    };
+    if tok.kind == TokenKind::LBrace {
+        return true;
+    }
+    if tok.kind == TokenKind::LParen {
+        let Some(after_paren) =
+            skip_balanced_token_delimiters(tokens, index, TokenKind::LParen, TokenKind::RParen)
+        else {
+            return false;
+        };
+        return tokens.get(after_paren).map(|t| t.kind) == Some(TokenKind::LBrace);
+    }
+    let (procedure, after) = parse_statement_procedure(tokens, index, src);
+    if procedure.is_empty() {
+        return false;
+    }
+    statement_standalone_call_ends(tokens, after, src)
+}
+
+/// Returns `true` when the name parsed after `CALL` is followed by an argument
+/// list, `;`, end of statement, `YIELD`, or the next clause keyword.
+fn statement_standalone_call_ends(tokens: &[Token], mut index: usize, src: &str) -> bool {
+    while let Some(tok) = tokens.get(index) {
+        if tok.kind == TokenKind::QuotedIdent
+            || tok.kind == TokenKind::Dollar
+            || is_string_literal_kind(tok.kind)
+        {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(tok) = tokens.get(index) else {
+        return true;
+    };
+    if matches!(tok.kind, TokenKind::LParen | TokenKind::Semicolon) {
+        return true;
+    }
+    tok.kind == TokenKind::Ident
+        && (tok.text(src).eq_ignore_ascii_case("YIELD")
+            || is_procedure_clause_keyword(tok.text(src)))
 }
 
 /// Returns the token index range `(start, end)` of the second argument, which is where

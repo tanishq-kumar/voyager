@@ -16,6 +16,10 @@ from typing import Any
 
 import polars as pl
 
+from voyager_ogm._voyager_rs import (
+    DuckDbStatementInfo,
+    duckdb_analyze_statement,
+)
 from voyager_ogm.bridges._duckdb_arrow import (
     _DUCKDB_JSON_TYPE_IDS,
     _DUCKDB_TIMETZ_TYPE_IDS,
@@ -74,9 +78,6 @@ def _bulk_read_only_error() -> ReadOnlyViolation:
     )
 
 
-#: Statements that need the DuckPGQ extension loaded on the DuckDB connection.
-_DUCKPGQ_STATEMENT_PATTERN = re.compile(r"\bGRAPH_TABLE\b|\bPROPERTY\s+GRAPH\b", re.IGNORECASE)
-
 #: Cypher bulk plans that DuckDB cannot parse; ingest them as relational rows instead.
 _CYPHER_BULK_STATEMENT_PATTERN = re.compile(r"^\s*UNWIND\b", re.IGNORECASE)
 
@@ -92,79 +93,35 @@ _BULK_TO_PATTERN = re.compile(r"row\.to_([A-Za-z0-9_]+)", re.IGNORECASE)
 #: Bound parameters: a mapping of names, or a sequence for DB-API positional ``?``.
 DuckDbParameters = Mapping[str, Any] | Sequence[Any]
 
-#: Statement shapes whose DuckDB relation API is required rather than the eager DB-API path.
-#: ``DML ... RETURNING`` must run through ``con.sql()`` so the returned rows get the same
-#: TIMETZ/INTERVAL projection as reads; multi-statement input and DuckPGQ own the relation
-#: API too. Statements that name a projected type use the relation path so a ``TIMETZ``
-#: column can be cast to ISO text without losing the offset next to a calendar ``INTERVAL``.
-_RELATION_STATEMENT_PATTERN = re.compile(
-    r"\b(GRAPH_TABLE|PROPERTY\s+GRAPH|INTERVAL|TIMETZ|UNION|JSON)\b", re.IGNORECASE
-)
-_DML_STATEMENT_PATTERN = re.compile(r"^\s*(INSERT|UPDATE|DELETE|MERGE)\b", re.IGNORECASE)
-_DML_ANYWHERE_PATTERN = re.compile(r"\b(INSERT|UPDATE|DELETE|MERGE)\b", re.IGNORECASE)
-_RETURNING_PATTERN = re.compile(r"\bRETURNING\b", re.IGNORECASE)
-_READ_STATEMENT_PATTERN = re.compile(
-    r"^\s*(SELECT|WITH|VALUES|SHOW|DESCRIBE|SUMMARIZE|PRAGMA|EXPLAIN)\b", re.IGNORECASE
-)
+#: Cached DuckDB analyses. Statement text fully determines every field, so the
+#: cache is keyed by text and bounded like the PostgreSQL bridge rewrite cache.
+_ANALYSIS_CACHE: dict[str, DuckDbStatementInfo] = {}
+_ANALYSIS_CACHE_LIMIT = 256
 
 
-def _has_multiple_statements(statement: str) -> bool:
-    """Returns whether ``statement`` holds more than one SQL statement.
+def _analyze_statement(statement: str) -> DuckDbStatementInfo:
+    """Returns the cached lexical analysis of ``statement``.
 
-    Semicolons inside quoted strings, quoted identifiers, and dollar-quoted bodies
-    are ignored. Being conservative here only routes a statement to the relation
-    path, so a missed edge cannot double-execute anything.
+    Raises:
+        VoyagerError: With ``UNTERMINATED_QUERY_TEXT`` when the statement ends
+            inside a string, dollar quote, quoted identifier, or block comment.
     """
-    quote: str | None = None
-    index = 0
-    length = len(statement)
-    seen_terminator = False
-    while index < length:
-        char = statement[index]
-        if quote is not None:
-            if char == quote:
-                if index + 1 < length and statement[index + 1] == quote:
-                    index += 2
-                    continue
-                quote = None
-            elif char == "\\" and quote == "'" and index + 1 < length:
-                index += 2
-                continue
-            index += 1
-            continue
-        if char in ("'", '"'):
-            quote = char
-        elif char == ";":
-            if seen_terminator:
-                return True
-            seen_terminator = True
-        elif not char.isspace() and seen_terminator:
-            return True
-        index += 1
-    return False
+    analysis = _ANALYSIS_CACHE.get(statement)
+    if analysis is not None:
+        return analysis
+    analysis = duckdb_analyze_statement(statement)
+    if len(_ANALYSIS_CACHE) >= _ANALYSIS_CACHE_LIMIT:
+        _ANALYSIS_CACHE.clear()
+    _ANALYSIS_CACHE[statement] = analysis
+    return analysis
 
 
-def _statement_needs_relation(statement: str) -> bool:
+def _statement_needs_relation(statement: str, analysis: DuckDbStatementInfo | None = None) -> bool:
     """Returns whether ``statement`` must use ``con.sql()`` instead of ``con.execute()``."""
-    if _has_multiple_statements(statement):
-        return True
-    if _RELATION_STATEMENT_PATTERN.search(statement):
-        return True
-    if _DML_STATEMENT_PATTERN.match(statement) and _RETURNING_PATTERN.search(statement):
-        return True
-    if _DML_ANYWHERE_PATTERN.search(statement) and _RETURNING_PATTERN.search(statement):
-        return True
-    return not _READ_STATEMENT_PATTERN.match(statement) and not _DML_STATEMENT_PATTERN.match(
-        statement
-    )
+    return (analysis or _analyze_statement(statement)).needs_relation
 
 
-_VOLATILE_READ_PATTERN = re.compile(
-    r"\b(nextval|currval|lastval|random|gen_random_uuid|uuid)\s*\(", re.IGNORECASE
-)
-
-
-def _is_replayable_read(statement: str) -> bool:
+def _is_replayable_read(statement: str, analysis: DuckDbStatementInfo | None = None) -> bool:
     """Returns whether a read is free of row/sequence side effects.
 
     Only used for the rare read whose result contains both ``TIMETZ`` and
@@ -172,12 +129,7 @@ def _is_replayable_read(statement: str) -> bool:
     through ``con.sql()`` keeps the TIMETZ offset *and* calendar INTERVAL months,
     which a single DB-API cursor cannot expose together. DML is never replayed.
     """
-    return (
-        bool(_READ_STATEMENT_PATTERN.match(statement))
-        and not _DML_ANYWHERE_PATTERN.search(statement)
-        and not _RETURNING_PATTERN.search(statement)
-        and not _VOLATILE_READ_PATTERN.search(statement)
-    )
+    return (analysis or _analyze_statement(statement)).is_replayable_read
 
 
 def _duckpgq_error_message(cause: BaseException) -> str:
@@ -242,15 +194,6 @@ def _encode_duckdb_literal(v: Any) -> str:
     )
 
 
-def _literal_substitution(sql: str) -> Callable[[re.Match[str]], str]:
-    """Returns a ``re.sub`` replacement that emits ``sql`` literally."""
-
-    def replace(_match: re.Match[str]) -> str:
-        return sql
-
-    return replace
-
-
 def _encode_duckdb_in_tuple(values: Sequence[Any]) -> str:
     """Encodes a non-empty Python sequence as a SQL scalar tuple for ``IN``.
 
@@ -261,20 +204,9 @@ def _encode_duckdb_in_tuple(values: Sequence[Any]) -> str:
     return "(" + ", ".join(_encode_duckdb_literal(v) for v in values) + ")"
 
 
-#: Parameters cast to DuckDB ``JSON`` in the statement, e.g. ``$v::JSON``.
-_DUCKDB_JSON_PARAMETER_PATTERN = re.compile(
-    r"\$([A-Za-z_][A-Za-z0-9_]*)\s*::\s*JSON\b"
-    r"|\bCAST\s*\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s+AS\s+JSON\s*\)",
-    re.IGNORECASE,
-)
-
-
 def _duckdb_json_parameter_keys(statement: str) -> set[str]:
     """Returns parameter names that the statement explicitly casts to ``JSON``."""
-    keys: set[str] = set()
-    for match in _DUCKDB_JSON_PARAMETER_PATTERN.finditer(statement):
-        keys.add(match.group(1) or match.group(2))
-    return keys
+    return set(_analyze_statement(statement).json_param_names)
 
 
 def _duckdb_interval_value(val: Duration) -> Any:
@@ -589,12 +521,19 @@ class DuckDbBridge:
         self._enable_duckpgq_grammar()
         self._duckpgq_loaded = True
 
-    def _ensure_duckpgq_for_statement(self, statement: str) -> None:
+    def _ensure_duckpgq_for_statement(
+        self, statement: str, analysis: DuckDbStatementInfo | None = None
+    ) -> None:
         """Loads DuckPGQ before a statement that needs it."""
-        if not self._duckpgq_loaded and _DUCKPGQ_STATEMENT_PATTERN.search(statement):
+        if not self._duckpgq_loaded and (analysis or _analyze_statement(statement)).needs_duckpgq:
             self.ensure_duckpgq()
 
-    def _ensure_duckpgq_on_connection(self, connection: Any, statement: str) -> None:
+    def _ensure_duckpgq_on_connection(
+        self,
+        connection: Any,
+        statement: str,
+        analysis: DuckDbStatementInfo | None = None,
+    ) -> None:
         """Enables DuckPGQ grammar on a child cursor that will run ``statement``.
 
         DuckDB loads an extension database-wide but keeps
@@ -602,7 +541,7 @@ class DuckDbBridge:
         for streaming needs its own ``LOAD duckpgq`` and ``SET`` before it can
         parse a ``GRAPH_TABLE`` statement.
         """
-        if not _DUCKPGQ_STATEMENT_PATTERN.search(statement):
+        if not (analysis or _analyze_statement(statement)).needs_duckpgq:
             return
         self.ensure_duckpgq()
         if connection is self.con:
@@ -611,53 +550,55 @@ class DuckDbBridge:
         self._enable_duckpgq_grammar(connection)
 
     def _format_pgq_statement(
-        self, statement: str, parameters: DuckDbParameters
+        self,
+        statement: str,
+        parameters: DuckDbParameters,
+        *,
+        analysis: DuckDbStatementInfo | None = None,
     ) -> tuple[str, DuckDbParameters]:
         """Interpolates parameters for DuckPGQ GRAPH_TABLE queries where native parameter binding is unsupported."""
+        analysis = analysis or _analyze_statement(statement)
+        if isinstance(parameters, Mapping):
+            validate_pagination_parameters(statement, parameters, dialect=self.dialect)
         if not isinstance(parameters, Mapping):
             # Positional DB-API parameters have no named placeholder to rewrite.
             return statement, parameters
-        validate_pagination_parameters(statement, parameters)
-        if "GRAPH_TABLE" in statement and parameters:
-            # DuckPGQ's GRAPH_TABLE grammar has no ANY/ALL keyword, so the
-            # SQL/PGQ `x = ANY($n)` / `x <> ALL($n)` forms for a list parameter
-            # are rewritten to a scalar `IN (...)` tuple. The list is known
-            # here, so an empty list becomes FALSE/TRUE like the emitter emits
-            # for an empty literal list.
-            stmt = statement
-            for key, value in parameters.items():
-                if not isinstance(value, (list, tuple)):
-                    continue
+        if not analysis.has_graph_table or not parameters:
+            return statement, parameters
+
+        # DuckPGQ's GRAPH_TABLE grammar has no ANY/ALL keyword, so the
+        # SQL/PGQ `x = ANY($n)` / `x <> ALL($n)` forms for a list parameter
+        # are rewritten to a scalar `IN (...)` tuple. The list is known
+        # here, so an empty list becomes FALSE/TRUE like the emitter emits
+        # for an empty literal list.
+        pieces: list[str] = []
+        copied = 0
+        for start, end, param_start, param_end, name, kind in analysis.param_spans:
+            if name not in parameters:
+                continue
+            value = parameters[name]
+            if kind in ("any", "all") and isinstance(value, (list, tuple)):
                 if value:
-                    positive = f" IN {_encode_duckdb_in_tuple(value)}"
-                    negative = f" NOT IN {_encode_duckdb_in_tuple(value)}"
+                    replacement = (
+                        f" IN {_encode_duckdb_in_tuple(value)}"
+                        if kind == "any"
+                        else f" NOT IN {_encode_duckdb_in_tuple(value)}"
+                    )
                 else:
                     # `IN ()` is invalid; FALSE/TRUE is the emitter's empty-list
                     # rendering, kept as a valid comparison of the left operand.
-                    positive = " IN (NULL) AND FALSE"
-                    negative = " IN (NULL) OR TRUE"
-                stmt = re.sub(
-                    rf"(?<![<>=!])\s*=\s+ANY\(\s*\${re.escape(key)}\s*\)",
-                    _literal_substitution(positive),
-                    stmt,
-                )
-                stmt = re.sub(
-                    rf"(?<![<>=!])\s*<>\s+ALL\(\s*\${re.escape(key)}\s*\)",
-                    _literal_substitution(negative),
-                    stmt,
-                )
-
-            regex = re.compile(r"\$([a-zA-Z0-9_]+)\b")
-
-            def repl(m: re.Match[str]) -> str:
-                key = m.group(1)
-                if key in parameters:
-                    return _encode_duckdb_literal(parameters[key])
-                return m.group(0)
-
-            stmt = regex.sub(repl, stmt)
-            return stmt, {}
-        return statement, parameters
+                    replacement = " IN (NULL) AND FALSE" if kind == "any" else " IN (NULL) OR TRUE"
+                replace_start = start
+                replace_end = end
+            else:
+                replacement = _encode_duckdb_literal(value)
+                replace_start = param_start
+                replace_end = param_end
+            pieces.append(statement[copied:replace_start])
+            pieces.append(replacement)
+            copied = replace_end
+        pieces.append(statement[copied:])
+        return "".join(pieces), {}
 
     def _execute_sql_relation(
         self, stmt: str, params: dict[str, Any] | list[Any]
@@ -706,10 +647,11 @@ class DuckDbBridge:
         Returns:
             List of record dictionaries.
         """
-        self._ensure_duckpgq_for_statement(statement)
-        stmt, params = self._format_pgq_statement(statement, parameters or {})
+        analysis = _analyze_statement(statement)
+        self._ensure_duckpgq_for_statement(statement, analysis)
+        stmt, params = self._format_pgq_statement(statement, parameters or {}, analysis=analysis)
         params = _adapt_duckdb_parameters(stmt, params)
-        if _statement_needs_relation(stmt):
+        if _statement_needs_relation(stmt, analysis):
             sql_res = self._execute_sql_relation(stmt, params)
             if sql_res is not None:
                 relation, description = sql_res
@@ -738,7 +680,7 @@ class DuckDbBridge:
             arrow_table = self._arrow_table(rel)
             if arrow_table is not None:
                 return _records_from_duckdb_arrow(description, arrow_table)
-        if has_interval and has_timetz and _is_replayable_read(stmt):
+        if has_interval and has_timetz and _is_replayable_read(stmt, analysis):
             # The DB-API cursor folds calendar months into 30-day timedeltas and
             # Arrow drops TIMETZ offsets, so only the projecting relation can keep
             # both. This is a side-effect-free read; no DML is ever replayed.
@@ -799,13 +741,14 @@ class DuckDbBridge:
         Returns:
             A DuckDB Arrow batch stream or an empty buffered stream.
         """
-        self._ensure_duckpgq_for_statement(statement)
-        stmt, params = self._format_pgq_statement(statement, parameters or {})
+        analysis = _analyze_statement(statement)
+        self._ensure_duckpgq_for_statement(statement, analysis)
+        stmt, params = self._format_pgq_statement(statement, parameters or {}, analysis=analysis)
         params = _adapt_duckdb_parameters(stmt, params)
         fetch_size = max(1, int(fetch_size))
         stream_con = self.con.cursor()
         try:
-            self._ensure_duckpgq_on_connection(stream_con, stmt)
+            self._ensure_duckpgq_on_connection(stream_con, stmt, analysis)
             return self._open_arrow_stream(stream_con, stmt, params, fetch_size, cursor=stream_con)
         except BaseException:
             stream_con.close()
@@ -829,8 +772,9 @@ class DuckDbBridge:
         """
         import pyarrow as pa
 
-        self._ensure_duckpgq_for_statement(statement)
-        stmt, params = self._format_pgq_statement(statement, parameters or {})
+        analysis = _analyze_statement(statement)
+        self._ensure_duckpgq_for_statement(statement, analysis)
+        stmt, params = self._format_pgq_statement(statement, parameters or {}, analysis=analysis)
         params = _adapt_duckdb_parameters(stmt, params)
         sql_res = self._execute_sql_relation(stmt, params)
         if sql_res is not None:
@@ -883,8 +827,9 @@ class DuckDbBridge:
         Returns:
             Polars DataFrame.
         """
-        self._ensure_duckpgq_for_statement(statement)
-        stmt, params = self._format_pgq_statement(statement, parameters or {})
+        analysis = _analyze_statement(statement)
+        self._ensure_duckpgq_for_statement(statement, analysis)
+        stmt, params = self._format_pgq_statement(statement, parameters or {}, analysis=analysis)
         params = _adapt_duckdb_parameters(stmt, params)
         sql_res = self._execute_sql_relation(stmt, params)
         if sql_res is not None:
@@ -1200,8 +1145,11 @@ class DuckDbBridgeTransaction:
         self._ensure_no_open_stream()
         bridge = self._bridge
         try:
-            bridge._ensure_duckpgq_for_statement(statement)
-            stmt, params = bridge._format_pgq_statement(statement, parameters or {})
+            analysis = _analyze_statement(statement)
+            bridge._ensure_duckpgq_for_statement(statement, analysis)
+            stmt, params = bridge._format_pgq_statement(
+                statement, parameters or {}, analysis=analysis
+            )
             params = _adapt_duckdb_parameters(stmt, params)
             fetch_size = max(1, int(fetch_size))
             stream = bridge._open_arrow_stream(
