@@ -253,6 +253,8 @@ pub struct SqlPgqEmitter {
     dialect_name: String,
     preserve_state: bool,
     ignore_execution_mode: bool,
+    /// Counter for fresh variables bound to anonymous patterns with an inline map.
+    pgq_pattern_variable_counter: usize,
 }
 
 impl Default for SqlPgqEmitter {
@@ -273,6 +275,7 @@ impl SqlPgqEmitter {
             dialect_name: "sql_pgq".to_string(),
             preserve_state: false,
             ignore_execution_mode: false,
+            pgq_pattern_variable_counter: 0,
         }
     }
 
@@ -325,6 +328,135 @@ impl SqlPgqEmitter {
         }
     }
 
+    /// Returns a fresh variable for an anonymous pattern whose inline property map
+    /// must be qualified.
+    ///
+    /// SQL/PGQ evaluates `WHERE "since" = $__v0` inside an element pattern against
+    /// no bound variable, so PostgreSQL cannot resolve the bare column. Binding the
+    /// pattern to a generated name makes the property a real element property. The
+    /// name is scanned against every name-bearing AST field so it can never capture
+    /// or collide with a user variable, and it is never stored in the AST, so it
+    /// cannot appear in `RETURN` / `COLUMNS` output. DuckPGQ uses the same
+    /// generated variable because a bare column is ambiguous when any element in
+    /// scope exposes a property with the same name. DuckPGQ rejects a property
+    /// reference to an element variable declared inside a quantified edge above
+    /// one hop, so a quantified edge with an inline map is refused at compile
+    /// time for that flavor (see [`Self::validate_duckpgq_quantified_edge_map`]).
+    fn pgq_fresh_pattern_variable(&mut self, arena: &QueryAstArena, kind: &str) -> String {
+        loop {
+            let candidate = format!("__pgq_{kind}{}", self.pgq_pattern_variable_counter);
+            self.pgq_pattern_variable_counter += 1;
+            if !Self::pgq_pattern_variable_in_use(arena, &candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Returns whether any name-bearing AST field already uses `candidate`.
+    fn pgq_pattern_variable_in_use(arena: &QueryAstArena, candidate: &str) -> bool {
+        arena.nodes().iter().any(|node| match node {
+            AstNode::Identifier(name) => name == candidate,
+            AstNode::NodePattern { variable, .. }
+            | AstNode::EdgePattern { variable, .. }
+            | AstNode::PathChain {
+                path_variable: variable,
+                ..
+            } => variable.as_deref() == Some(candidate),
+            AstNode::UnwindClause { alias, .. } | AstNode::LoadCsvClause { alias, .. } => {
+                alias == candidate
+            }
+            AstNode::LetClause { variable, .. }
+            | AstNode::ListComprehension { variable, .. }
+            | AstNode::LabelPredicate { variable, .. }
+            | AstNode::SetLabels { variable, .. } => variable == candidate,
+            AstNode::ReturnClause { projections, .. } | AstNode::WithClause { projections, .. } => {
+                projections
+                    .iter()
+                    .any(|projection| projection.alias.as_deref() == Some(candidate))
+            }
+            AstNode::ProcedureCall { yield_items, .. } => {
+                yield_items.iter().any(|item| item == candidate)
+            }
+            _ => false,
+        })
+    }
+
+    /// Returns the property name and value expression of a pattern property
+    /// equality that belongs to `pattern_variable`.
+    fn pgq_pattern_predicate_parts(
+        arena: &QueryAstArena,
+        pred_handle: NodeHandle,
+        pattern_variable: Option<&str>,
+    ) -> Result<Option<(String, NodeHandle)>> {
+        let AstNode::BinaryExpression {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = arena.get(pred_handle)?
+        else {
+            return Ok(None);
+        };
+        if let Some((property, target_variable)) = Self::pgq_pattern_property_side(arena, *left)?
+            && Self::pgq_pattern_target_matches(pattern_variable, target_variable.as_deref())
+        {
+            return Ok(Some((property, *right)));
+        }
+        if let Some((property, target_variable)) = Self::pgq_pattern_property_side(arena, *right)?
+            && Self::pgq_pattern_target_matches(pattern_variable, target_variable.as_deref())
+        {
+            return Ok(Some((property, *left)));
+        }
+        Ok(None)
+    }
+
+    fn pgq_pattern_property_side(
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+    ) -> Result<Option<(String, Option<String>)>> {
+        match arena.get(handle)? {
+            AstNode::PropertyAccess { target, property } => {
+                let target_variable = match arena.get(*target)? {
+                    AstNode::Identifier(variable) => Some(variable.clone()),
+                    AstNode::NodePattern { variable, .. } => variable.clone(),
+                    _ => None,
+                };
+                Ok(Some((property.clone(), target_variable)))
+            }
+            AstNode::Identifier(property) => Ok(Some((property.clone(), None))),
+            _ => Ok(None),
+        }
+    }
+
+    fn pgq_pattern_target_matches(
+        pattern_variable: Option<&str>,
+        target_variable: Option<&str>,
+    ) -> bool {
+        match (pattern_variable, target_variable) {
+            (Some(pattern), Some(target)) => pattern == target,
+            (Some(_), None) | (None, None) => true,
+            (None, Some(_)) => false,
+        }
+    }
+
+    /// Emits one inline-map predicate qualified with the generated pattern variable.
+    fn emit_pgq_pattern_predicate(
+        &mut self,
+        arena: &QueryAstArena,
+        pred_handle: NodeHandle,
+        pattern_variable: &str,
+    ) -> Result<()> {
+        let Some((property, value)) =
+            Self::pgq_pattern_predicate_parts(arena, pred_handle, Some(pattern_variable))?
+        else {
+            return self.emit_expression(arena, pred_handle, false);
+        };
+        self.emit_pgq_identifier(pattern_variable);
+        self.buffer.push('.');
+        push_pgq_quoted_ident(&mut self.buffer, &property);
+        self.buffer.push_str(" = ");
+        self.emit_expression(arena, value, true)
+    }
+
     fn emit_node_pattern(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
         let node = arena.get(handle)?;
         if let AstNode::NodePattern {
@@ -337,8 +469,14 @@ impl SqlPgqEmitter {
                 self.validate_node_label_expression(expr)?;
             }
             self.buffer.push('(');
+            let generated_variable = variable.is_none() && !predicates.is_empty();
+            let pattern_variable = if generated_variable {
+                Some(self.pgq_fresh_pattern_variable(arena, "n"))
+            } else {
+                variable.clone()
+            };
             let mut has_prefix = false;
-            if let Some(var) = variable {
+            if let Some(var) = pattern_variable.as_deref() {
                 self.emit_pgq_identifier(var);
                 has_prefix = true;
             }
@@ -355,7 +493,16 @@ impl SqlPgqEmitter {
                     if i > 0 {
                         self.buffer.push_str(" AND ");
                     }
-                    self.emit_expression(arena, pred_handle, false)?;
+                    if generated_variable {
+                        let pattern_variable = pattern_variable.as_deref().ok_or_else(|| {
+                            Error::AstInvariantViolation(
+                                "Generated SQL/PGQ node variable is missing".to_string(),
+                            )
+                        })?;
+                        self.emit_pgq_pattern_predicate(arena, pred_handle, pattern_variable)?;
+                    } else {
+                        self.emit_expression(arena, pred_handle, false)?;
+                    }
                 }
             }
             self.buffer.push(')');
@@ -389,8 +536,17 @@ impl SqlPgqEmitter {
                 self.validate_edge_label_expression(expr)?;
             }
             self.validate_edge_quantifier(*min_hops, *max_hops)?;
+            if !predicates.is_empty() {
+                self.validate_duckpgq_quantified_edge_map(*min_hops, *max_hops)?;
+            }
 
-            if let Some(var) = variable {
+            let generated_variable = variable.is_none() && !predicates.is_empty();
+            let pattern_variable = if generated_variable {
+                Some(self.pgq_fresh_pattern_variable(arena, "e"))
+            } else {
+                variable.clone()
+            };
+            if let Some(var) = pattern_variable.as_deref() {
                 self.emit_pgq_identifier(var);
             }
 
@@ -402,7 +558,16 @@ impl SqlPgqEmitter {
                     if i > 0 {
                         self.buffer.push_str(" AND ");
                     }
-                    self.emit_expression(arena, pred_handle, false)?;
+                    if generated_variable {
+                        let pattern_variable = pattern_variable.as_deref().ok_or_else(|| {
+                            Error::AstInvariantViolation(
+                                "Generated SQL/PGQ edge variable is missing".to_string(),
+                            )
+                        })?;
+                        self.emit_pgq_pattern_predicate(arena, pred_handle, pattern_variable)?;
+                    } else {
+                        self.emit_expression(arena, pred_handle, false)?;
+                    }
                 }
             }
 
@@ -1408,6 +1573,44 @@ impl SqlPgqEmitter {
         Ok(())
     }
 
+    /// Rejects an inline property map on a DuckPGQ quantified edge whose bounds
+    /// allow more than one hop.
+    ///
+    /// DuckPGQ accepts the element declaration itself, but it rejects a property
+    /// reference to an element variable declared inside a quantified edge above
+    /// one hop with `Referenced table "..." not found`. Refusing the shape here
+    /// reports a coded compile error instead of an engine `BinderException`.
+    /// Map-less quantified edges and a `{1,1}` bound stay allowed.
+    fn validate_duckpgq_quantified_edge_map(
+        &self,
+        min_hops: Option<u32>,
+        max_hops: Option<u32>,
+    ) -> Result<()> {
+        if !self.is_duckpgq() {
+            return Ok(());
+        }
+        let allows_multiple_hops = match max_hops {
+            Some(max) => max > 1,
+            None => min_hops.is_some(),
+        };
+        if !allows_multiple_hops {
+            return Ok(());
+        }
+        let quantifier = format!(
+            "{{{},{}}}",
+            min_hops
+                .map(|min| min.to_string())
+                .unwrap_or_else(|| "1".to_string()),
+            max_hops.map(|max| max.to_string()).unwrap_or_default()
+        );
+        Err(Error::UnsupportedFeature {
+            dialect: self.dialect_name.clone(),
+            feature: format!(
+                "Quantified edge with an inline property map ('{quantifier}') - DuckPGQ rejects a property reference to an element variable declared inside a quantified edge above one hop; filter the edge with a separate MATCH ... WHERE, or use a single hop"
+            ),
+        })
+    }
+
     fn validate_edge_pattern(&self, arena: &QueryAstArena, edge_handle: NodeHandle) -> Result<()> {
         if let AstNode::EdgePattern {
             label_expression,
@@ -1603,6 +1806,7 @@ impl AstVisitor for SqlPgqEmitter {
             self.buffer.clear();
             self.parameters.clear();
             self.param_counter = 0;
+            self.pgq_pattern_variable_counter = 0;
         }
 
         let root_node = arena.get(root)?;
@@ -3666,5 +3870,389 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sql_pgq_anonymous_edge_inline_map_gets_a_qualified_variable() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("a"), vec!["Person"])
+            .to_with_props(vec!["KNOWS"], None::<String>, vec![("since", 2020i64)])
+            .node(Some("b"), vec!["Person"])
+            .field("a", "name", Some("a_name"))
+            .field("b", "name", Some("b_name"));
+        let (arena, root) = builder.build();
+
+        let compiled = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
+        assert_eq!(
+            compiled.statement,
+            "SELECT * FROM GRAPH_TABLE (g MATCH (\"a\" IS \"Person\") -[\"__pgq_e0\" IS \"KNOWS\" WHERE \"__pgq_e0\".\"since\" = $__v0]-> (\"b\" IS \"Person\") COLUMNS (\"a\".\"name\" AS \"a_name\", \"b\".\"name\" AS \"b_name\"))"
+        );
+        assert!(
+            !compiled
+                .columns
+                .iter()
+                .any(|column| column.name.contains("__pgq_")),
+            "the generated variable must not leak into the result columns: {:?}",
+            compiled.columns
+        );
+    }
+
+    #[test]
+    fn sql_pgq_anonymous_node_inline_map_gets_a_qualified_variable() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .node_with_props(None::<String>, vec!["Person"], vec![("since", 2020i64)])
+            .to(vec!["KNOWS"], None::<String>)
+            .node(Some("b"), vec!["Person"])
+            .field("b", "name", Some("b_name"));
+        let (arena, root) = builder.build();
+
+        let compiled = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
+        assert_eq!(
+            compiled.statement,
+            "SELECT * FROM GRAPH_TABLE (g MATCH (\"__pgq_n0\" IS \"Person\" WHERE \"__pgq_n0\".\"since\" = $__v0) -[ IS \"KNOWS\"]-> (\"b\" IS \"Person\") COLUMNS (\"b\".\"name\" AS \"b_name\"))"
+        );
+        assert!(
+            !compiled
+                .columns
+                .iter()
+                .any(|column| column.name.contains("__pgq_")),
+            "the generated variable must not leak into the result columns: {:?}",
+            compiled.columns
+        );
+    }
+
+    #[test]
+    fn sql_pgq_anonymous_inline_map_variable_avoids_user_names() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("__pgq_e0"), vec!["Person"])
+            .to_with_props(vec!["KNOWS"], None::<String>, vec![("since", 2020i64)])
+            .node(Some("b"), vec!["Person"])
+            .field("__pgq_e0", "name", Some("a_name"))
+            .field("b", "name", Some("b_name"));
+        let (arena, root) = builder.build();
+
+        let compiled = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
+        assert!(
+            compiled
+                .statement
+                .contains("-[\"__pgq_e1\" IS \"KNOWS\" WHERE \"__pgq_e1\".\"since\" = $__v0]->"),
+            "the generated variable must not collide with a user variable: {}",
+            compiled.statement
+        );
+    }
+
+    #[test]
+    fn duck_pgq_anonymous_inline_map_gets_a_qualified_variable() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("a"), vec!["Person"])
+            .to_with_props(vec!["KNOWS"], None::<String>, vec![("since", 2020i64)])
+            .node(Some("b"), vec!["Person"])
+            .field("b", "name", Some("b_name"));
+        let (arena, root) = builder.build();
+
+        let compiled = SqlPgqEmitter::new("g")
+            .for_duckpgq()
+            .visit_query(&arena, root)
+            .unwrap();
+        assert_eq!(
+            compiled.statement,
+            "SELECT * FROM GRAPH_TABLE (g MATCH (\"a\" IS \"Person\") -[\"__pgq_e0\" IS \"KNOWS\" WHERE \"__pgq_e0\".\"since\" = $__v0]-> (\"b\" IS \"Person\") COLUMNS (\"b\".\"name\" AS \"b_name\"))"
+        );
+    }
+
+    #[test]
+    fn duck_pgq_anonymous_node_inline_map_gets_a_qualified_variable() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .node_with_props(None::<String>, vec!["Person"], vec![("since", 2020i64)])
+            .to(vec!["KNOWS"], None::<String>)
+            .node(Some("b"), vec!["Person"])
+            .field("b", "name", Some("b_name"));
+        let (arena, root) = builder.build();
+
+        let compiled = SqlPgqEmitter::new("g")
+            .for_duckpgq()
+            .visit_query(&arena, root)
+            .unwrap();
+        assert_eq!(
+            compiled.statement,
+            "SELECT * FROM GRAPH_TABLE (g MATCH (\"__pgq_n0\" IS \"Person\" WHERE \"__pgq_n0\".\"since\" = $__v0) -[ IS \"KNOWS\"]-> (\"b\" IS \"Person\") COLUMNS (\"b\".\"name\" AS \"b_name\"))"
+        );
+    }
+
+    fn duckpgq_edge_map(
+        variable: Option<&str>,
+        min_hops: u32,
+        max_hops: u32,
+    ) -> std::result::Result<CompiledQuery, Error> {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("a"), vec!["Person"])
+            .to_with_props(
+                vec!["KNOWS"],
+                variable.map(str::to_string),
+                vec![("since", 2020i64)],
+            )
+            .hops(min_hops, max_hops)
+            .node(Some("b"), vec!["Person"])
+            .field("a", "name", Some("a_name"));
+        let (arena, root) = builder.build();
+        SqlPgqEmitter::new("g")
+            .for_duckpgq()
+            .visit_query(&arena, root)
+    }
+
+    #[test]
+    fn duck_pgq_rejects_quantified_edge_maps_above_one_hop() {
+        for variable in [None, Some("e0")] {
+            for (min_hops, max_hops) in [(1, 2), (2, 2)] {
+                let error = duckpgq_edge_map(variable, min_hops, max_hops).unwrap_err();
+                assert!(matches!(
+                    error.code(),
+                    crate::error::ErrorCode::UnsupportedFeature
+                ));
+                match error {
+                    Error::UnsupportedFeature { dialect, feature } => {
+                        assert_eq!(dialect, "duck_pgq");
+                        assert!(
+                            feature.contains("Quantified edge with an inline property map"),
+                            "feature must name the shape: {feature}"
+                        );
+                        assert!(
+                            feature.contains("DuckPGQ"),
+                            "feature must name the engine: {feature}"
+                        );
+                        assert!(
+                            feature.contains("MATCH ... WHERE") && feature.contains("single hop"),
+                            "feature must name a workaround: {feature}"
+                        );
+                    }
+                    other => panic!("Expected UnsupportedFeature, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duck_pgq_allows_map_less_and_single_hop_quantified_edges() {
+        // A map-less quantified edge stays allowed, anonymous or user-named.
+        for variable in [None, Some("e0")] {
+            let mut builder = QueryBuilder::new();
+            builder
+                .match_node(Some("a"), vec!["Person"])
+                .to(vec!["KNOWS"], variable.map(str::to_string))
+                .hops(1, 2)
+                .node(Some("b"), vec!["Person"])
+                .field("a", "name", Some("a_name"));
+            let (arena, root) = builder.build();
+            let compiled = SqlPgqEmitter::new("g")
+                .for_duckpgq()
+                .visit_query(&arena, root)
+                .unwrap();
+            assert!(
+                compiled.statement.contains("]->{1,2} "),
+                "map-less quantified edge must stay allowed: {}",
+                compiled.statement
+            );
+            assert!(
+                !compiled.statement.contains(" WHERE "),
+                "map-less quantified edge must not gain a predicate: {}",
+                compiled.statement
+            );
+        }
+
+        // A `{1,1}` bound with an inline map stays allowed, anonymous or user-named.
+        for variable in [None, Some("e0")] {
+            let compiled = duckpgq_edge_map(variable, 1, 1).unwrap();
+            assert!(
+                compiled.statement.contains("]->{1,1} "),
+                "single-hop quantified edge must stay allowed: {}",
+                compiled.statement
+            );
+            assert!(
+                compiled.statement.contains("\"since\" = $__v0"),
+                "single-hop inline map must stay qualified: {}",
+                compiled.statement
+            );
+        }
+    }
+
+    #[test]
+    fn sql_pgq_quantified_edge_map_keeps_its_quantifier_error() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("a"), vec!["Person"])
+            .to_with_props(vec!["KNOWS"], None::<String>, vec![("since", 2020i64)])
+            .hops(1, 2)
+            .node(Some("b"), vec!["Person"])
+            .field("a", "name", Some("a_name"));
+        let (arena, root) = builder.build();
+
+        let error = SqlPgqEmitter::new("g")
+            .visit_query(&arena, root)
+            .unwrap_err();
+        match error {
+            Error::UnsupportedFeature { dialect, feature } => {
+                assert_eq!(dialect, "sql_pgq");
+                assert!(
+                    feature.contains("PostgreSQL 19 SQL/PGQ rejects element pattern quantifiers"),
+                    "SQL/PGQ must keep its existing quantifier rejection: {feature}"
+                );
+                assert!(
+                    !feature.contains("inline property map"),
+                    "SQL/PGQ must not report the DuckPGQ inline-map limitation: {feature}"
+                );
+            }
+            other => panic!("Expected UnsupportedFeature, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duck_pgq_anonymous_inline_map_variable_avoids_user_names() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("__pgq_e0"), vec!["Person"])
+            .to_with_props(vec!["KNOWS"], None::<String>, vec![("since", 2020i64)])
+            .node(Some("b"), vec!["Person"])
+            .field("__pgq_e0", "name", Some("a_name"))
+            .field("b", "name", Some("b_name"));
+        let (arena, root) = builder.build();
+        let compiled = SqlPgqEmitter::new("g")
+            .for_duckpgq()
+            .visit_query(&arena, root)
+            .unwrap();
+        assert!(
+            compiled
+                .statement
+                .contains("-[\"__pgq_e1\" IS \"KNOWS\" WHERE \"__pgq_e1\".\"since\" = $__v0]->"),
+            "the generated edge variable must not collide with a user variable: {}",
+            compiled.statement
+        );
+
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("__pgq_n0"), vec!["Person"])
+            .to(vec!["KNOWS"], None::<String>)
+            .node_with_props(None::<String>, vec!["Person"], vec![("since", 2020i64)])
+            .field("__pgq_n0", "name", Some("a_name"));
+        let (arena, root) = builder.build();
+        let compiled = SqlPgqEmitter::new("g")
+            .for_duckpgq()
+            .visit_query(&arena, root)
+            .unwrap();
+        assert!(
+            compiled
+                .statement
+                .contains("(\"__pgq_n1\" IS \"Person\" WHERE \"__pgq_n1\".\"since\" = $__v0)"),
+            "the generated node variable must not collide with a user variable: {}",
+            compiled.statement
+        );
+    }
+
+    #[test]
+    fn pgq_emitter_reuse_resets_generated_variable_names() {
+        let mut builder = QueryBuilder::new();
+        builder
+            .match_node(Some("a"), vec!["Person"])
+            .to_with_props(vec!["KNOWS"], None::<String>, vec![("since", 2020i64)])
+            .node(Some("b"), vec!["Person"])
+            .field("b", "name", Some("b_name"));
+        let (arena, root) = builder.build();
+
+        for mut emitter in [
+            SqlPgqEmitter::new("g"),
+            SqlPgqEmitter::new("g").for_duckpgq(),
+        ] {
+            let first = emitter.visit_query(&arena, root).unwrap();
+            let second = emitter.visit_query(&arena, root).unwrap();
+            assert_eq!(
+                first.statement, second.statement,
+                "reusing one emitter must not change the generated variable names"
+            );
+            assert_eq!(first.parameters, second.parameters);
+        }
+    }
+
+    fn union_with_anonymous_edge_maps() -> (QueryAstArena, NodeHandle) {
+        let mut left = QueryBuilder::new();
+        left.match_node(Some("a"), vec!["Person"])
+            .to_with_props(vec!["KNOWS"], None::<String>, vec![("since", 2020i64)])
+            .node(Some("b"), vec!["Person"])
+            .field("b", "name", Some("name"));
+
+        let mut right = QueryBuilder::new();
+        right
+            .match_node(Some("a"), vec!["Person"])
+            .to_with_props(vec!["KNOWS"], None::<String>, vec![("since", 2021i64)])
+            .node(Some("b"), vec!["Person"])
+            .field("b", "name", Some("name"));
+
+        left.union(right);
+        left.build()
+    }
+
+    #[test]
+    fn sql_pgq_union_branches_each_qualify_anonymous_inline_maps() {
+        let (arena, root) = union_with_anonymous_edge_maps();
+        let compiled = SqlPgqEmitter::new("g").visit_query(&arena, root).unwrap();
+        assert!(
+            compiled.statement.contains("UNION"),
+            "expected a UNION statement: {}",
+            compiled.statement
+        );
+        assert!(
+            compiled
+                .statement
+                .contains("-[\"__pgq_e0\" IS \"KNOWS\" WHERE \"__pgq_e0\".\"since\" = $__v0]->"),
+            "first branch must qualify its map: {}",
+            compiled.statement
+        );
+        assert!(
+            compiled
+                .statement
+                .contains("-[\"__pgq_e1\" IS \"KNOWS\" WHERE \"__pgq_e1\".\"since\" = $__v1]->"),
+            "second branch must use a distinct qualified variable: {}",
+            compiled.statement
+        );
+        assert!(
+            !compiled
+                .columns
+                .iter()
+                .any(|column| column.name.contains("__pgq_")),
+            "the generated variables must not leak into the result columns: {:?}",
+            compiled.columns
+        );
+    }
+
+    #[test]
+    fn duck_pgq_union_branches_each_qualify_anonymous_inline_maps() {
+        let (arena, root) = union_with_anonymous_edge_maps();
+        let compiled = SqlPgqEmitter::new("g")
+            .for_duckpgq()
+            .visit_query(&arena, root)
+            .unwrap();
+        assert!(
+            compiled.statement.contains("UNION"),
+            "expected a UNION statement: {}",
+            compiled.statement
+        );
+        assert!(
+            compiled
+                .statement
+                .contains("-[\"__pgq_e0\" IS \"KNOWS\" WHERE \"__pgq_e0\".\"since\" = $__v0]->"),
+            "first branch must qualify its map: {}",
+            compiled.statement
+        );
+        assert!(
+            compiled
+                .statement
+                .contains("-[\"__pgq_e1\" IS \"KNOWS\" WHERE \"__pgq_e1\".\"since\" = $__v1]->"),
+            "second branch must use a distinct qualified variable: {}",
+            compiled.statement
+        );
     }
 }

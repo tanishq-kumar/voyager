@@ -384,8 +384,9 @@ print(stats)
 
 Before queries are emitted to the database, Voyager runs optimization passes over the AST:
 
-- **Predicate Pushdown**: Automatically inlines filter conditions directly into the pattern match, allowing database engines to leverage node/relationship indexes instead of scanning full tables.
 - **Constant Folding**: Pre-computes arithmetic and static sub-expressions at compile time in Rust, even when combined with dynamic variables. The database engine never re-evaluates static formulas across millions of graph records.
+- **Anonymous Single-Hop Unrolling**: Emits an anonymous `*1..1` relationship pattern as a plain single hop, which matches the same relationships and lets engines that reject or slow down bounded quantifiers plan a normal traversal. On Memgraph this can remove duplicate self-loop or repeated-edge rows, matching Neo4j's plain-hop rows; see the CHANGELOG.
+- **Predicate Pushdown**: Automatically inlines filter conditions directly into the pattern match, allowing database engines to leverage node/relationship indexes instead of scanning full tables.
 - **Dead Clause Elimination**: Prunes unused query fragments and redundant traversals.
 
 **Example:** [Compile-time constant folding & query optimizer](https://github.com/tanishq-kumar/voyager/blob/main/examples/python/10_query_optimizer_constant_folding.py).

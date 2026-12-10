@@ -2,6 +2,7 @@
 //!
 //! Provides multi-level rule-based optimizations over [`QueryAstArena`]:
 //! - **Constant Folding**: Pre-evaluates arithmetic expressions (`10 + 20` -> `30`), float operations, relational comparisons (`10 > 5` -> `true`), boolean identities, and nested partial reassociation (`(x + 10) + 20` -> `x + 30`) at compile time.
+//! - **Anonymous Single-Hop Unrolling**: Clears `*1..1` bounds on anonymous edges that have no path variable, so they emit as plain hops instead of variable-length expansions.
 //! - **Predicate Pushdown**: Hoists single-node equality filters from `WHERE` clauses into inline node property patterns (`(p:Person {city: $__v0})`) to enable database index seeks before path traversal.
 //! - **Boolean Simplification**: Flattens conjunction chains (`AND`) and strips redundant boolean constants.
 //! - **Dead Variable Pruning**: In aggressive mode, eliminates unreferenced intermediate internal aliases.
@@ -31,7 +32,8 @@ use context::OptimizerContext;
 pub enum OptimizationLevel {
     /// No optimization passes applied. The AST is preserved exactly as constructed.
     None,
-    /// Standard rule-based optimizations (Predicate pushdown, Boolean simplification).
+    /// Standard rule-based optimizations (constant folding, anonymous `*1..1`
+    /// unrolling, predicate pushdown, boolean simplification).
     #[default]
     Standard,
     /// Aggressive optimizations (Standard passes + Dead variable pruning).
@@ -60,6 +62,8 @@ impl OptimizationLevel {
 pub enum OptimizerRule {
     /// Folds constant expressions and simplifies boolean and arithmetic identities.
     ConstantFolding,
+    /// Clears `*1..1` bounds on anonymous edges in paths without a path variable.
+    QuantifierUnrollSingleHop,
     /// Hoists single-node equality predicates into inline node properties.
     PredicatePushdown,
     /// Removes unreferenced internal aliases at [`OptimizationLevel::Aggressive`].
@@ -153,8 +157,9 @@ impl AstOptimizer {
         let disabled: HashSet<OptimizerRule> = self.disabled_rules.iter().copied().collect();
         let mut ctx = OptimizerContext::new(self.collect_changes, &disabled, &mut report.changes);
 
-        // The registry keeps the historical order and level gating of the three
-        // passes: folding, then pushdown, then aggressive-only pruning.
+        // The registry keeps the historical order and level gating of the passes:
+        // folding, then anonymous single-hop unrolling, then pushdown, then
+        // aggressive-only pruning.
         for rule in rules::default_rules() {
             if !ctx.is_enabled(rule.id()) || !rules::level_satisfies(self.level, rule.min_level()) {
                 continue;
