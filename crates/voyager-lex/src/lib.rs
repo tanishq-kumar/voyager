@@ -10,6 +10,8 @@ mod dialect;
 pub mod keywords;
 mod lexer;
 mod line_col;
+#[cfg(feature = "alloc")]
+pub mod pg_params;
 mod split;
 mod token;
 

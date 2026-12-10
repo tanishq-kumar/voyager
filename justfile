@@ -625,7 +625,7 @@ down:
 
 # Run live database integration tests against real running databases
 test-live:
-    uv run pytest -m live packages/python/tests/test_live_database_bridge.py packages/python/tests/test_real_world_scenarios.py -v
+    uv run pytest -m live packages/python/tests/test_live_database_bridge.py packages/python/tests/test_real_world_scenarios.py packages/python/tests/test_live_placeholder_lexical_parity.py -v
 
 # Run live schema migration test suites (Rust + Python) with VOYAGER_LIVE_REQUIRED=1
 [unix]

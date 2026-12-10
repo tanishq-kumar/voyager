@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
-use voyager_lex::{DialectConfig, LexErrorKind, Lexer, Token, TokenKind};
+use voyager_lex::{DialectConfig, LexErrorKind, Lexer, Token, TokenKind, pg_params};
 
 use crate::error::{NetError, Result};
 use crate::params::{ParamValue, format_datetime_iso, format_iso_date, format_iso_time};
@@ -94,34 +94,43 @@ pub fn prepare_postgres_statement(
 /// [`NetError::InvalidParameterName`] (code `INVALID_INPUT`) when a placeholder
 /// in the statement cannot be bound from a named map: a positional `$1`, a
 /// referenced `$name` with no entry in `params`, or a referenced name that is not
-/// a letter or underscore followed by letters, digits, or underscores.
+/// a letter or underscore followed by letters, digits, or underscores. An empty
+/// map is still lexed and validated exactly like a non-empty one. The first
+/// unterminated token is refused with [`NetError::UnterminatedQueryText`] before
+/// any placeholder or Apache AGE validation.
 #[inline]
 pub fn prepare_postgres_statement_with_scs(
     query: &str,
     params: &HashMap<String, ParamValue>,
     standard_conforming_strings: bool,
 ) -> Result<PreparedPostgresStatement> {
-    if params.is_empty() {
-        return Ok(unparameterized(query));
+    let dialect = DialectConfig::sql_postgres_age(standard_conforming_strings);
+    let tokens: Vec<Token> = Lexer::new(query, dialect).non_trivia().collect();
+    if let Some((kind, offset)) = pg_params::first_lexical_error(&tokens) {
+        return Err(NetError::UnterminatedQueryText(
+            pg_params::unterminated_message(kind, offset),
+        ));
+    }
+    let shape = pg_params::age_call_shape(&tokens, query);
+    if shape.age_call && shape.placeholders > 0 {
+        validate_age_placeholders(&tokens, query, params)?;
+        let rewritten = rewrite_age_parameter_placeholders(query, &tokens);
+        return Ok(PreparedPostgresStatement {
+            statement: rewritten,
+            // OID 0 lets PostgreSQL resolve the third `cypher()` argument to
+            // agtype, exactly as the psycopg bridge's unknown text value does.
+            parameter_oids: vec![0],
+            parameter_values: vec![Some(age_parameter_map(params)?)],
+            placeholder_style: ParameterPlaceholderStyle::AgeParameterMap,
+        });
+    }
+    if shape.unsupported_call && shape.placeholders > 0 {
+        return Err(NetError::InvalidParameterName(
+            pg_params::unsupported_age_call_message(),
+        ));
     }
 
-    if looks_like_age_statement(query) {
-        let dialect = DialectConfig::sql_postgres_age(standard_conforming_strings);
-        let (rewritten, age_placeholders) = rewrite_age_parameter_placeholders(query, dialect);
-        if age_placeholders > 0 {
-            return Ok(PreparedPostgresStatement {
-                statement: rewritten,
-                // OID 0 lets PostgreSQL resolve the third `cypher()` argument to
-                // agtype, exactly as the psycopg bridge's unknown text value does.
-                parameter_oids: vec![0],
-                parameter_values: vec![Some(age_parameter_map(params)?)],
-                placeholder_style: ParameterPlaceholderStyle::AgeParameterMap,
-            });
-        }
-    }
-
-    let dialect = DialectConfig::sql_postgres(standard_conforming_strings);
-    let (statement, bound) = rewrite_named_placeholders(query, params, dialect)?;
+    let (statement, bound) = rewrite_named_placeholders(query, params, &tokens)?;
     if bound.is_empty() {
         return Ok(unparameterized(query));
     }
@@ -133,6 +142,26 @@ pub fn prepare_postgres_statement_with_scs(
         parameter_values,
         placeholder_style: ParameterPlaceholderStyle::Named,
     })
+}
+
+/// Refuses a `$name` or `$1` placeholder that an Apache AGE statement binds
+/// outside its dollar-quoted Cypher body.
+fn validate_age_placeholders(
+    tokens: &[Token],
+    query: &str,
+    params: &HashMap<String, ParamValue>,
+) -> Result<()> {
+    let problem = pg_params::first_age_placeholder_problem(tokens, query, |name| {
+        Ok::<bool, core::convert::Infallible>(params.contains_key(name))
+    });
+    let problem = match problem {
+        Ok(problem) => problem,
+        Err(never) => match never {},
+    };
+    match problem {
+        Some(problem) => Err(NetError::InvalidParameterName(problem.message())),
+        None => Ok(()),
+    }
 }
 
 /// PostgreSQL type OID constants needed to type parameter values.
@@ -371,35 +400,6 @@ fn scalar_json_oid(value: &Value) -> Option<i32> {
     }
 }
 
-/// Returns `true` for statements emitted by [`voyager_ogm::emitters::AgeEmitter`].
-fn looks_like_age_statement(query: &str) -> bool {
-    let lower = query.to_ascii_lowercase();
-    lower.contains("cypher(") || lower.contains("ag_catalog.cypher")
-}
-
-/// Returns `true` when `name` is a placeholder-shaped parameter name.
-///
-/// The compiler only generates `[A-Za-z_][A-Za-z0-9_]*` names so every emitter
-/// can bind them. The driver also accepts the Unicode letters and digits that
-/// PostgreSQL and Apache AGE accept in unquoted identifiers, because raw
-/// `prepare_postgres_statement` callers can use those names directly on those
-/// servers. Digit-first or punctuated names are rejected when the statement
-/// references them instead of being silently left unbound in SQL the server
-/// then rejects.
-fn is_parameter_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first == '_' || first.is_alphabetic()) && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
-}
-
-fn invalid_parameter_name(name: &str) -> NetError {
-    NetError::InvalidParameterName(format!(
-        "invalid parameter name {name:?}: parameter names must start with a letter or underscore and contain only letters, digits, and underscores; use ASCII [A-Za-z_][A-Za-z0-9_]* for portability across PostgreSQL, Apache AGE, FalkorDB, and DuckDB"
-    ))
-}
-
 /// Serializes the full AGE parameter map into a deterministic JSON object.
 fn age_parameter_map(params: &HashMap<String, ParamValue>) -> Result<Vec<u8>> {
     let sorted: BTreeMap<&str, &ParamValue> = params
@@ -422,22 +422,18 @@ fn age_parameter_map(params: &HashMap<String, ParamValue>) -> Result<Vec<u8>> {
 
 /// Rewrites the AGE `%s` driver placeholder (outside string literals,
 /// quoted identifiers, dollar-quoted bodies, and comments) to `$1`.
-///
-/// Returns the statement and the number of placeholders rewritten.
-fn rewrite_age_parameter_placeholders(query: &str, dialect: DialectConfig) -> (String, usize) {
+fn rewrite_age_parameter_placeholders(query: &str, tokens: &[Token]) -> String {
     let mut out = String::with_capacity(query.len());
-    let mut count = 0usize;
     let mut copied = 0usize;
-    for token in Lexer::new(query, dialect).non_trivia() {
+    for token in tokens {
         if token.kind == TokenKind::AgeParamPlaceholder {
             out.push_str(&query[copied..token.span.start as usize]);
             out.push_str("$1");
             copied = token.span.end as usize;
-            count += 1;
         }
     }
     out.push_str(&query[copied..]);
-    (out, count)
+    out
 }
 
 /// A bound value and its chosen PostgreSQL type OID (`0` means untyped).
@@ -445,25 +441,25 @@ type BoundParameter = (Option<Vec<u8>>, i32);
 
 /// Rewrites named `$name` placeholders to positional `$1`, `$2`, ... values.
 ///
-/// The shared PostgreSQL lexer skips string literals, quoted identifiers,
-/// dollar-quoted bodies, comments, and `$` inside unquoted identifiers, so
-/// only real placeholders are rewritten.
+/// `tokens` must be the non-trivia tokens of `query` from the shared lexer, which
+/// skips string literals, quoted identifiers, dollar-quoted bodies, comments, and
+/// `$` inside unquoted identifiers, so only real placeholders are rewritten.
 fn rewrite_named_placeholders(
     query: &str,
     params: &HashMap<String, ParamValue>,
-    dialect: DialectConfig,
+    tokens: &[Token],
 ) -> Result<(String, Vec<BoundParameter>)> {
     let mut out = String::with_capacity(query.len());
     let mut bound: Vec<BoundParameter> = Vec::new();
     let mut indices: HashMap<&str, usize> = HashMap::new();
     let mut copied = 0usize;
 
-    for token in Lexer::new(query, dialect).non_trivia() {
+    for (position, token) in tokens.iter().enumerate() {
+        let token = *token;
         if token.kind == TokenKind::PositionalParam {
-            return Err(NetError::InvalidParameterName(format!(
-                "the statement references the positional placeholder {} but parameters were supplied as a named map; use $name placeholders with this map, or bind values positionally",
-                token.text(query)
-            )));
+            return Err(NetError::InvalidParameterName(
+                pg_params::positional_placeholder_message(token.text(query)),
+            ));
         }
         if token.kind != TokenKind::NamedParam {
             continue;
@@ -472,13 +468,15 @@ fn rewrite_named_placeholders(
         // `NamedParam` always starts with `$`; the name is the remainder.
         let name_start = token.span.start as usize + 1;
         let name = &query[name_start..token.span.end as usize];
-        if !is_parameter_name(name) {
-            return Err(invalid_parameter_name(name));
+        if !pg_params::is_parameter_name(name) {
+            return Err(NetError::InvalidParameterName(
+                pg_params::invalid_parameter_name_message(name),
+            ));
         }
         let Some(value) = params.get(name) else {
-            return Err(NetError::InvalidParameterName(format!(
-                "the statement references ${name}, which is not present in the parameter map; supply a value for every referenced $name placeholder"
-            )));
+            return Err(NetError::InvalidParameterName(
+                pg_params::missing_placeholder_message(name),
+            ));
         };
 
         let index = match indices.get(name) {
@@ -486,7 +484,7 @@ fn rewrite_named_placeholders(
             None => {
                 let index = bound.len() + 1;
                 indices.insert(name, index);
-                let force_json = placeholder_forces_json(query.as_bytes(), token.span.end as usize);
+                let force_json = pg_params::placeholder_forces_json(tokens, position, query);
                 bound.push(bind_value(value, force_json)?);
                 index
             }
@@ -499,34 +497,6 @@ fn rewrite_named_placeholders(
     out.push_str(&query[copied..]);
 
     Ok((out, bound))
-}
-
-/// Returns `true` when the placeholder ending at `pos` is explicitly cast to
-/// `json` or `jsonb` (`$v::jsonb`, `$v :: json`, `$v::pg_catalog.jsonb`).
-fn placeholder_forces_json(bytes: &[u8], pos: usize) -> bool {
-    let mut i = pos;
-    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b':') || bytes.get(i + 1) != Some(&b':') {
-        return false;
-    }
-    i += 2;
-    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
-    }
-    let start = i;
-    while bytes
-        .get(i)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
-    {
-        i += 1;
-    }
-    let name = std::str::from_utf8(&bytes[start..i])
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let last = name.rsplit('.').next().unwrap_or("");
-    last == "json" || last == "jsonb"
 }
 
 /// Formats an `f64` for PostgreSQL text-format `Bind` bytes (preserving `NaN`/`Infinity`/`-Infinity`).
@@ -986,23 +956,6 @@ fn unwrap_explain_tokens<'a>(tokens: &'a [Token], source: &str) -> &'a [Token] {
     &tokens[i..]
 }
 
-fn unterminated_construct(kind: LexErrorKind) -> &'static str {
-    match kind {
-        LexErrorKind::UnterminatedString => "string literal",
-        LexErrorKind::UnterminatedQuotedIdent => "quoted identifier",
-        LexErrorKind::UnterminatedBlockComment => "block comment",
-        LexErrorKind::UnterminatedDollarQuote => "dollar-quoted string",
-        _ => "string, quoted identifier, comment, or dollar-quoted string",
-    }
-}
-
-fn unterminated_message(kind: LexErrorKind, offset: u32) -> String {
-    format!(
-        "unterminated {} in query text at byte offset {offset} (syntax error); the statement is refused before it is sent because it cannot be classified safely",
-        unterminated_construct(kind)
-    )
-}
-
 /// Returns the shipped unterminated-query-text message for `query`, if it ends inside a token.
 ///
 /// Used before the multi-statement split so a query such as `SELECT 1; SELECT 'x`
@@ -1017,14 +970,14 @@ pub(crate) fn unterminated_query_text_message(
     );
     scanned
         .first_error
-        .map(|(kind, offset)| unterminated_message(kind, offset))
+        .map(|(kind, offset)| pg_params::unterminated_message(kind, offset))
 }
 
 #[cfg(test)]
 fn unterminated_guard_reason(guard: &str, kind: LexErrorKind, offset: u32) -> String {
     format!(
         "unterminated {} in query text at byte offset {offset} (syntax error); refusing the {guard} check because the statement cannot be classified safely",
-        unterminated_construct(kind)
+        pg_params::unterminated_construct(kind)
     )
 }
 
@@ -1145,7 +1098,7 @@ pub(crate) fn sql_guard_violation(
     let scanned = scan_guard_statements(query, dialect);
     if let Some((kind, offset)) = scanned.first_error {
         return Some(SqlGuardViolation::UnterminatedQueryText(
-            unterminated_message(kind, offset),
+            pg_params::unterminated_message(kind, offset),
         ));
     }
     if let Some(reason) = copy_streaming_reason(&scanned, query) {
@@ -1508,6 +1461,37 @@ mod tests {
     }
 
     #[test]
+    fn json_cast_detection_ignores_comments_and_whitespace() {
+        let query = "SELECT $v /* c */ :: jsonb, $w -- c\n :: pg_catalog.json, $x::int";
+        let prepared = prepare_postgres_statement(
+            query,
+            &params(&[("v", json!([])), ("w", json!([])), ("x", json!(1))]),
+        )
+        .expect("prepare should succeed");
+
+        assert_eq!(
+            prepared.statement,
+            "SELECT $1 /* c */ :: jsonb, $2 -- c\n :: pg_catalog.json, $3::int"
+        );
+        assert_eq!(
+            prepared.parameter_oids,
+            vec![
+                parameter_oids::JSONB,
+                parameter_oids::JSONB,
+                parameter_oids::INT8
+            ]
+        );
+        assert_eq!(
+            prepared.parameter_values,
+            vec![
+                Some(b"[]".to_vec()),
+                Some(b"[]".to_vec()),
+                Some(b"1".to_vec())
+            ]
+        );
+    }
+
+    #[test]
     fn explicit_json_wrapper_binds_json_null_and_non_finite_floats() {
         let query = "SELECT $null::jsonb, $inf, $map";
         let mut p = HashMap::new();
@@ -1619,6 +1603,129 @@ mod tests {
         assert_eq!(prepared.statement, query);
         assert!(!prepared.is_parameterized());
         assert_eq!(prepared.placeholder_style, ParameterPlaceholderStyle::None);
+    }
+
+    #[test]
+    fn empty_parameter_map_is_still_validated_and_binds_age_map() {
+        // A positional or named placeholder with an empty map now fails like a
+        // non-empty map instead of reaching the server unbound.
+        let error = prepare_postgres_statement("SELECT $1::int AS v", &HashMap::new())
+            .expect_err("a positional placeholder must be rejected with an empty map");
+        assert!(matches!(error, NetError::InvalidParameterName(_)));
+        assert_eq!(error.code(), voyager_ogm::ErrorCode::InvalidInput);
+
+        let error = prepare_postgres_statement("SELECT $missing::int AS v", &HashMap::new())
+            .expect_err("a missing named placeholder must be rejected with an empty map");
+        match &error {
+            NetError::InvalidParameterName(message) => {
+                assert!(message.contains("$missing"), "{message}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        // Apache AGE still binds its single outer `%s` as the (empty) map.
+        let query = "SELECT * FROM cypher('g', $$ RETURN 1 $$, %s) AS (v agtype)";
+        let prepared =
+            prepare_postgres_statement(query, &HashMap::new()).expect("prepare should succeed");
+        assert_eq!(
+            prepared.placeholder_style,
+            ParameterPlaceholderStyle::AgeParameterMap
+        );
+        assert_eq!(prepared.statement, query.replace("%s", "$1"));
+        assert_eq!(prepared.parameter_values, vec![Some(b"{}".to_vec())]);
+    }
+
+    #[test]
+    fn unterminated_text_is_refused_before_placeholder_and_age_validation() {
+        let query = "SELECT $missing::int AS v, 'x";
+        let error = prepare_postgres_statement(query, &HashMap::new())
+            .expect_err("unterminated text must win over the missing placeholder");
+        assert_eq!(error.code(), voyager_ogm::ErrorCode::UnterminatedQueryText);
+        match &error {
+            NetError::UnterminatedQueryText(message) => {
+                let offset = query.rfind('\'').expect("quote") as u32;
+                assert_eq!(
+                    message,
+                    &pg_params::unterminated_message(LexErrorKind::UnterminatedString, offset)
+                );
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        let query = "SELECT * FROM cypher('g', $$ RETURN 1 $$, %s) AS (v agtype) \
+                     WHERE $missing = 1 AND 'x";
+        let error = prepare_postgres_statement(query, &HashMap::new())
+            .expect_err("an unterminated AGE statement must refuse the lexical error first");
+        assert_eq!(error.code(), voyager_ogm::ErrorCode::UnterminatedQueryText);
+        match &error {
+            NetError::UnterminatedQueryText(message) => {
+                let offset = query.rfind('\'').expect("quote") as u32;
+                assert_eq!(
+                    message,
+                    &pg_params::unterminated_message(LexErrorKind::UnterminatedString, offset)
+                );
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn age_statements_refuse_placeholders_outside_the_cypher_body() {
+        let query =
+            "SELECT * FROM cypher('g', $$ RETURN 1 $$, %s) AS (v agtype) WHERE $missing = 1";
+        let error = prepare_postgres_statement(query, &HashMap::new())
+            .expect_err("a missing name outside the AGE body must be rejected");
+        match &error {
+            NetError::InvalidParameterName(message) => {
+                assert!(message.contains("$missing"), "{message}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        let query = "SELECT * FROM cypher('g', $$ RETURN 1 $$, %s) AS (v agtype) WHERE $x = 1";
+        let error = prepare_postgres_statement(query, &params(&[("x", json!(1))]))
+            .expect_err("a provided name outside the AGE body cannot be bound");
+        match &error {
+            NetError::InvalidParameterName(message) => {
+                assert!(message.contains("$x"), "{message}");
+                assert!(
+                    message.contains("dollar-quoted cypher(...) body"),
+                    "{message}"
+                );
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        let query = "SELECT * FROM cypher('g', $$ RETURN 1 $$, %s) AS (v agtype) WHERE $1 = 1";
+        let error = prepare_postgres_statement(query, &params(&[("1", json!(1))]))
+            .expect_err("a positional placeholder outside the AGE body must be rejected");
+        match &error {
+            NetError::InvalidParameterName(message) => assert!(message.contains("$1"), "{message}"),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn age_detection_is_token_based_and_rejects_other_schemas() {
+        // A literal `'cypher('` on plain PostgreSQL must not enter AGE mode.
+        let prepared = prepare_postgres_statement(
+            "SELECT 'cypher(' AS s, $x::int AS v",
+            &params(&[("x", json!(1))]),
+        )
+        .expect("prepare should succeed");
+        assert_eq!(prepared.statement, "SELECT 'cypher(' AS s, $1::int AS v");
+        assert_eq!(prepared.placeholder_style, ParameterPlaceholderStyle::Named);
+
+        // A `cypher(...)` call through another schema cannot bind the outer `%s`.
+        let query = "SELECT * FROM other_schema.cypher('g', $$ RETURN 1 $$, %s) AS (v agtype)";
+        let error = prepare_postgres_statement(query, &HashMap::new())
+            .expect_err("another schema must be refused before the server sees `%s`");
+        match &error {
+            NetError::InvalidParameterName(message) => {
+                assert!(message.contains("ag_catalog"), "{message}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]
@@ -1979,9 +2086,17 @@ mod tests {
         let query = "SELECT 'a\\'b', $p";
 
         // With scs=on the second quote closes the string, so the trailing quote
-        // opens an unterminated string and the final `$p` is not rewritten.
-        let on = prepare_postgres_statement_with_scs(query, &p, true).unwrap();
-        assert_eq!(on.statement, query);
+        // opens an unterminated string and the statement is refused before any
+        // placeholder is rewritten.
+        let on = prepare_postgres_statement_with_scs(query, &p, true)
+            .expect_err("unterminated text must be refused with scs on");
+        assert_eq!(on.code(), voyager_ogm::ErrorCode::UnterminatedQueryText);
+        match &on {
+            NetError::UnterminatedQueryText(message) => {
+                assert!(message.contains("byte offset 11"), "{message}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
 
         // With scs=off the backslash escapes the quote, the string is valid, and
         // the final placeholder is rewritten.
@@ -2003,14 +2118,18 @@ mod tests {
             "SELECT E'a\\'b', $1"
         );
 
-        // N'...' follows the same rule as a plain '...' literal.
+        // N'...' follows the same rule as a plain '...' literal, so scs=on
+        // leaves an unterminated string that prepare refuses.
         let n_query = "SELECT N'a\\'b', $p";
-        assert_eq!(
-            prepare_postgres_statement_with_scs(n_query, &p, true)
-                .unwrap()
-                .statement,
-            n_query
-        );
+        let n_on = prepare_postgres_statement_with_scs(n_query, &p, true)
+            .expect_err("unterminated text must be refused with scs on");
+        assert_eq!(n_on.code(), voyager_ogm::ErrorCode::UnterminatedQueryText);
+        match &n_on {
+            NetError::UnterminatedQueryText(message) => {
+                assert!(message.contains("byte offset 12"), "{message}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
         assert_eq!(
             prepare_postgres_statement_with_scs(n_query, &p, false)
                 .unwrap()

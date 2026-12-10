@@ -2959,6 +2959,7 @@ dependencies = [
  "tokio",
  "tracing",
  "voyager-drivers",
+ "voyager-lex",
  "voyager-ogm",
 ]
 

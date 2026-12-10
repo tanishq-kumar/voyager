@@ -19,6 +19,18 @@ async fn main() {
     println!("     VOYAGER-NET: SECURITY HARDENING PERFORMANCE OVERHEAD BENCHMARK      ");
     println!("=========================================================================");
 
+    // 0. Cold parameterless preparation: the first call in the process.
+    {
+        let empty = HashMap::new();
+        let start = Instant::now();
+        let _ = prepare_postgres_statement("SELECT 1", &empty);
+        let cold_us = start.elapsed().as_secs_f64() * 1_000_000.0;
+        println!(
+            "PostgreSQL Parameterless Preparation (first call, cold):         {:>6.2} µs/op",
+            cold_us
+        );
+    }
+
     // 1. PackStream List Deserialization Benchmark (100,000 elements)
     {
         let items: Vec<BoltValue> = (0..100_000).map(|i| BoltValue::Integer(i as i64)).collect();
@@ -109,6 +121,47 @@ async fn main() {
             per_op_us,
             qps,
             runs.len()
+        );
+    }
+
+    // 3b. Parameterless preparation (an empty map still lexes and validates).
+    {
+        let empty = HashMap::new();
+        let query = "SELECT 1";
+        let iters = 100_000;
+        for _ in 0..iters {
+            let _ = prepare_postgres_statement(query, &empty);
+        }
+        let mut runs = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..iters {
+                let _ = prepare_postgres_statement(query, &empty);
+            }
+            runs.push(start.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64);
+        }
+        runs.sort_by(f64::total_cmp);
+        let per_op_us = runs[runs.len() / 2];
+        println!(
+            "PostgreSQL Parameterless Preparation (empty map, warm):         {:>6.2} µs/op (median of {} runs)",
+            per_op_us,
+            runs.len()
+        );
+
+        // The removed empty-map shortcut only copied the statement text. This
+        // measures that allocation alone as a lower bound for comparison.
+        let mut baseline = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..iters {
+                let _ = std::hint::black_box(query.to_string());
+            }
+            baseline.push(start.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64);
+        }
+        baseline.sort_by(f64::total_cmp);
+        println!(
+            "PostgreSQL Parameterless Baseline (statement copy only, warm):   {:>6.2} µs/op",
+            baseline[baseline.len() / 2]
         );
     }
 
