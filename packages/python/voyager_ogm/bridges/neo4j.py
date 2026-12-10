@@ -491,7 +491,7 @@ def _bolt_execute(
     engine: str = "neo4j",
 ) -> BridgeResult:
     """Runs one Bolt statement through ``runner`` and normalizes its records once."""
-    validate_pagination_parameters(statement, parameters)
+    validate_pagination_parameters(statement, parameters, dialect=engine)
     query_arg = _build_neo4j_query(statement, tx_metadata=tx_metadata, timeout=timeout)
     try:
         result = runner(query_arg, _adapt_bolt_parameters(parameters or {}))
@@ -520,7 +520,7 @@ async def _bolt_execute_async(
     engine: str = "neo4j",
 ) -> BridgeResult:
     """Runs one async Bolt statement and normalizes its records once."""
-    validate_pagination_parameters(statement, parameters)
+    validate_pagination_parameters(statement, parameters, dialect=engine)
     query_arg = _build_neo4j_query(statement, tx_metadata=tx_metadata, timeout=timeout)
     try:
         result = await runner(query_arg, _adapt_bolt_parameters(parameters or {}))
@@ -687,7 +687,7 @@ class Neo4jBoltBridge:
         ``stream.summary`` once the stream is exhausted or closed. On Neo4j,
         ``timeout`` bounds the server-side transaction lifetime of the stream.
         """
-        validate_pagination_parameters(statement, parameters)
+        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
             timeout=timeout,
@@ -1109,7 +1109,7 @@ class Neo4jBoltTransaction:
                 "Cannot execute query on inactive transaction", engine=self._engine_name()
             )
         self._ensure_no_open_stream()
-        validate_pagination_parameters(statement, parameters)
+        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
         self._reject_statement_options(
             database=database,
             timeout=timeout,
@@ -1182,7 +1182,7 @@ class Neo4jBoltTransaction:
                 "Cannot execute query on inactive transaction", engine=self._engine_name()
             )
         self._ensure_no_open_stream()
-        validate_pagination_parameters(statement, parameters)
+        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
         self._reject_statement_options(
             database=database,
             timeout=timeout,
@@ -1480,7 +1480,7 @@ class AsyncNeo4jBoltBridge:
         Trailing ``ResultSummary`` metrics and notifications are attached to
         ``stream.summary`` once exhausted or closed.
         """
-        validate_pagination_parameters(statement, parameters)
+        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
             timeout=timeout,
@@ -1943,7 +1943,7 @@ class AsyncNeo4jBoltTransaction:
                 "Cannot execute query on inactive transaction", engine=self._engine_name()
             )
         self._ensure_no_open_stream()
-        validate_pagination_parameters(statement, parameters)
+        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
         self._reject_statement_options(
             database=database,
             timeout=timeout,
@@ -2028,7 +2028,7 @@ class AsyncNeo4jBoltTransaction:
                 "Cannot execute query on inactive transaction", engine=self._engine_name()
             )
         self._ensure_no_open_stream()
-        validate_pagination_parameters(statement, parameters)
+        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
         self._reject_statement_options(
             database=database,
             timeout=timeout,

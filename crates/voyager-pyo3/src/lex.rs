@@ -6,6 +6,8 @@
 //! lexical rules in a regular expression. The core below is plain Rust; only the
 //! `#[pyfunction]` wrappers convert failures into Python exceptions.
 
+use std::collections::BTreeSet;
+
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use voyager_drivers::NetError;
@@ -296,10 +298,524 @@ fn pg_has_multiple_statements(statement: &str, standard_conforming_strings: bool
     false
 }
 
+/// Statement properties the DuckDB bridge routes on, from one lexical pass.
+///
+/// ``param_spans`` holds ``(start, end, param_start, param_end, name, kind)``
+/// character offsets. ``kind`` is ``"plain"`` for an ordinary ``$name`` or
+/// ``$1`` token, or ``"any"``/``"all"`` for a whole ``= ANY($name)`` or
+/// ``<> ALL($name)`` membership expression. For a plain span all four offsets
+/// delimit the placeholder; a membership span starts at the whitespace before
+/// the operator so the bridge can splice the replacement like the old regular
+/// expression did, while ``param_start``/``param_end`` still delimit the
+/// placeholder itself.
+#[pyclass(name = "DuckDbStatementInfo", frozen, from_py_object)]
+#[derive(Clone, Debug)]
+pub struct PyDuckDbStatementInfo {
+    #[pyo3(get)]
+    has_multiple_statements: bool,
+    #[pyo3(get)]
+    needs_duckpgq: bool,
+    #[pyo3(get)]
+    has_graph_table: bool,
+    #[pyo3(get)]
+    needs_relation: bool,
+    #[pyo3(get)]
+    is_replayable_read: bool,
+    #[pyo3(get)]
+    json_param_names: Vec<String>,
+    #[pyo3(get)]
+    param_spans: Vec<(usize, usize, usize, usize, String, String)>,
+}
+
+/// A placeholder span found in a DuckDB statement, in byte offsets.
+#[derive(Clone, Debug)]
+struct DuckDbParamSpan {
+    start: usize,
+    end: usize,
+    param_start: usize,
+    param_end: usize,
+    name: String,
+    kind: &'static str,
+}
+
+fn ident_is(token: Token, statement: &str, keyword: &str) -> bool {
+    token.kind == TokenKind::Ident && token.text(statement).eq_ignore_ascii_case(keyword)
+}
+
+fn is_read_start(token: Token, statement: &str) -> bool {
+    [
+        "SELECT",
+        "WITH",
+        "VALUES",
+        "SHOW",
+        "DESCRIBE",
+        "SUMMARIZE",
+        "PRAGMA",
+        "EXPLAIN",
+    ]
+    .iter()
+    .any(|keyword| ident_is(token, statement, keyword))
+}
+
+fn is_dml_start(token: Token, statement: &str) -> bool {
+    ["INSERT", "UPDATE", "DELETE", "MERGE"]
+        .iter()
+        .any(|keyword| ident_is(token, statement, keyword))
+}
+
+fn is_cypher_function(token: Token, statement: &str) -> bool {
+    match token.kind {
+        TokenKind::Ident => token.text(statement).eq_ignore_ascii_case("cypher"),
+        TokenKind::QuotedIdent => {
+            let body = token
+                .text(statement)
+                .strip_prefix("U&")
+                .or_else(|| token.text(statement).strip_prefix("u&"))
+                .unwrap_or_else(|| token.text(statement));
+            body == "\"cypher\""
+        }
+        _ => false,
+    }
+}
+
+/// Returns the parameter name carried by ``token`` without the leading ``$``.
+fn parameter_name(token: Token, statement: &str) -> &str {
+    let text = token.text(statement);
+    let name = text.strip_prefix('$').unwrap_or(text);
+    match name
+        .strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+    {
+        Some(unquoted) => unquoted,
+        None => name,
+    }
+}
+
+/// Returns whether the token immediately before ``index`` ends in a comparison byte.
+///
+/// The removed membership rewrite used ``(?<![<>=!])`` before the operator, so
+/// ``>= ANY($ids)`` and friends must keep their binding semantics.
+fn preceded_by_comparison(tokens: &[Token], index: usize, statement: &str) -> bool {
+    let Some(previous) = index.checked_sub(1).and_then(|i| tokens.get(i)) else {
+        return false;
+    };
+    previous
+        .text(statement)
+        .as_bytes()
+        .last()
+        .is_some_and(|byte| matches!(byte, b'<' | b'>' | b'=' | b'!'))
+}
+
+/// Returns the byte span of the dollar-quoted Cypher body of each ``cypher(...)`` call.
+fn age_cypher_bodies<'a>(statement: &'a str, tokens: &[Token]) -> Vec<&'a str> {
+    if !pg_params::age_call_shape(tokens, statement).age_call {
+        return Vec::new();
+    }
+    let mut bodies = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if !is_cypher_function(*token, statement) {
+            continue;
+        }
+        if tokens.get(index + 1).map(|next| next.kind) != Some(TokenKind::LParen) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut after_first_comma = false;
+        for argument in &tokens[index + 2..] {
+            match argument.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Comma if depth == 0 => {
+                    if after_first_comma {
+                        break;
+                    }
+                    after_first_comma = true;
+                }
+                TokenKind::DollarStringLit { tag_len } if depth == 0 && after_first_comma => {
+                    let text = argument.text(statement);
+                    let tag = tag_len as usize;
+                    if tag * 2 <= text.len() {
+                        bodies.push(&text[tag..text.len() - tag]);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    bodies
+}
+
+/// Collects ``SKIP``/``OFFSET``/``LIMIT $name`` bindings from non-trivia tokens.
+fn collect_pagination_names(tokens: &[Token], statement: &str, names: &mut BTreeSet<String>) {
+    for (index, token) in tokens.iter().enumerate() {
+        if token.kind != TokenKind::Ident {
+            continue;
+        }
+        let text = token.text(statement);
+        if !["SKIP", "OFFSET", "LIMIT"]
+            .iter()
+            .any(|keyword| text.eq_ignore_ascii_case(keyword))
+        {
+            continue;
+        }
+        let Some(next) = tokens.get(index + 1) else {
+            continue;
+        };
+        if next.kind == TokenKind::NamedParam {
+            names.insert(parameter_name(*next, statement).to_string());
+        }
+    }
+}
+
+/// Maps a Python dialect name onto the lexical preset used for pagination scanning.
+///
+/// Unknown names fall back to the openCypher preset so a caller cannot silently
+/// skip validation.
+fn pagination_dialect(name: &str) -> DialectConfig {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return DialectConfig::CYPHER_NEO4J;
+    }
+    match lower.as_str() {
+        "age" | "apache_age" | "postgres_age" | "postgres-age" => {
+            return DialectConfig::SQL_POSTGRES;
+        }
+        "duckdb" | "duck_pgq" | "duckpgq" => return DialectConfig::SQL_DUCKDB,
+        "falkordb" => return DialectConfig::CYPHER_FALKORDB,
+        "memgraph" => return DialectConfig::CYPHER_MEMGRAPH,
+        "gql" | "iso_gql" => return DialectConfig::ISO_GQL,
+        "cypher" | "neo4j" | "relate" => return DialectConfig::CYPHER_NEO4J,
+        "postgres" | "postgresql" | "sql" | "pgq" | "sql_pgq" | "sql-postgres" => {
+            return DialectConfig::SQL_POSTGRES;
+        }
+        _ => {}
+    }
+    if lower.contains("age") {
+        DialectConfig::SQL_POSTGRES
+    } else if lower.contains("duck") {
+        DialectConfig::SQL_DUCKDB
+    } else if lower.contains("falkor") {
+        DialectConfig::CYPHER_FALKORDB
+    } else if lower.contains("memgraph") {
+        DialectConfig::CYPHER_MEMGRAPH
+    } else if lower.contains("gql") {
+        DialectConfig::ISO_GQL
+    } else if lower.contains("sql") || lower.contains("pgq") || lower.contains("postgres") {
+        DialectConfig::SQL_POSTGRES
+    } else {
+        DialectConfig::CYPHER_NEO4J
+    }
+}
+
+/// Converts sorted byte offsets to Python string (code point) offsets in one pass.
+struct CharCursor<'a> {
+    source: &'a str,
+    byte: usize,
+    character: usize,
+}
+
+impl<'a> CharCursor<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            byte: 0,
+            character: 0,
+        }
+    }
+
+    fn at(&mut self, byte: usize) -> usize {
+        while self.byte < byte {
+            let Some(ch) = self.source[self.byte..].chars().next() else {
+                break;
+            };
+            self.byte += ch.len_utf8();
+            self.character += 1;
+        }
+        self.character
+    }
+}
+
+/// Analyses a DuckDB statement in one lexical pass.
+fn analyze_duckdb_statement(statement: &str) -> Result<PyDuckDbStatementInfo, PlaceholderIssue> {
+    let tokens: Vec<Token> = Lexer::new(statement, DialectConfig::SQL_DUCKDB)
+        .non_trivia()
+        .collect();
+    if let Some((kind, offset)) = pg_params::first_lexical_error(&tokens) {
+        return Err(PlaceholderIssue::Unterminated(kind, offset));
+    }
+
+    let first = tokens.first().copied();
+    let read_start = first.is_some_and(|token| is_read_start(token, statement));
+    let dml_start = first.is_some_and(|token| is_dml_start(token, statement));
+
+    let mut has_graph_table = false;
+    let mut property_graph = false;
+    let mut relation_keyword = false;
+    let mut dml_anywhere = false;
+    let mut returning = false;
+    let mut volatile_read = false;
+    let mut json_names = BTreeSet::new();
+    let mut spans: Vec<DuckDbParamSpan> = Vec::new();
+    let mut statement_count = 0usize;
+    let mut current_has_code = false;
+
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::Semicolon => {
+                if current_has_code {
+                    statement_count += 1;
+                    current_has_code = false;
+                }
+                continue;
+            }
+            _ => current_has_code = true,
+        }
+
+        if ident_is(*token, statement, "GRAPH_TABLE") {
+            has_graph_table = true;
+            relation_keyword = true;
+        } else if ident_is(*token, statement, "PROPERTY")
+            && tokens
+                .get(index + 1)
+                .is_some_and(|next| ident_is(*next, statement, "GRAPH"))
+        {
+            property_graph = true;
+            relation_keyword = true;
+        } else if ["INTERVAL", "TIMETZ", "UNION", "JSON"]
+            .iter()
+            .any(|keyword| ident_is(*token, statement, keyword))
+        {
+            relation_keyword = true;
+        } else if ["INSERT", "UPDATE", "DELETE", "MERGE"]
+            .iter()
+            .any(|keyword| ident_is(*token, statement, keyword))
+        {
+            dml_anywhere = true;
+        } else if ident_is(*token, statement, "RETURNING") {
+            returning = true;
+        } else if [
+            "nextval",
+            "currval",
+            "lastval",
+            "random",
+            "gen_random_uuid",
+            "uuid",
+        ]
+        .iter()
+        .any(|keyword| ident_is(*token, statement, keyword))
+            && tokens
+                .get(index + 1)
+                .is_some_and(|next| next.kind == TokenKind::LParen)
+        {
+            volatile_read = true;
+        }
+
+        if token.kind == TokenKind::NamedParam {
+            let name = parameter_name(*token, statement);
+            if tokens.get(index + 1).map(|next| next.kind) == Some(TokenKind::ColonColon)
+                && tokens
+                    .get(index + 2)
+                    .is_some_and(|next| ident_is(*next, statement, "JSON"))
+            {
+                json_names.insert(name.to_string());
+            }
+            if index >= 2
+                && tokens[index - 1].kind == TokenKind::LParen
+                && ident_is(tokens[index - 2], statement, "CAST")
+                && tokens
+                    .get(index + 1)
+                    .is_some_and(|next| ident_is(*next, statement, "AS"))
+                && tokens
+                    .get(index + 2)
+                    .is_some_and(|next| ident_is(*next, statement, "JSON"))
+                && tokens.get(index + 3).map(|next| next.kind) == Some(TokenKind::RParen)
+            {
+                json_names.insert(name.to_string());
+            }
+        }
+
+        let membership = if index >= 3
+            && tokens[index - 1].kind == TokenKind::LParen
+            && tokens.get(index + 1).map(|next| next.kind) == Some(TokenKind::RParen)
+        {
+            let function = tokens[index - 2];
+            let operator = tokens[index - 3];
+            if ident_is(function, statement, "ANY")
+                && operator.kind == TokenKind::Eq
+                && !preceded_by_comparison(&tokens, index - 3, statement)
+            {
+                Some("any")
+            } else if ident_is(function, statement, "ALL")
+                && operator.kind == TokenKind::LtGt
+                && !preceded_by_comparison(&tokens, index - 3, statement)
+            {
+                Some("all")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        match token.kind {
+            TokenKind::NamedParam | TokenKind::PositionalParam => {
+                let param_start = token.span.start as usize;
+                let param_end = token.span.end as usize;
+                let name = parameter_name(*token, statement).to_string();
+                if let Some(kind) = membership {
+                    let start = index
+                        .checked_sub(4)
+                        .and_then(|i| tokens.get(i))
+                        .map_or(param_start, |previous| previous.span.end as usize);
+                    spans.push(DuckDbParamSpan {
+                        start,
+                        end: tokens[index + 1].span.end as usize,
+                        param_start,
+                        param_end,
+                        name,
+                        kind,
+                    });
+                } else {
+                    spans.push(DuckDbParamSpan {
+                        start: param_start,
+                        end: param_end,
+                        param_start,
+                        param_end,
+                        name,
+                        kind: "plain",
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if current_has_code {
+        statement_count += 1;
+    }
+    let has_multiple_statements = statement_count > 1;
+
+    let mut cursor = CharCursor::new(statement);
+    let param_spans = spans
+        .into_iter()
+        .map(|span| {
+            let start = cursor.at(span.start);
+            let param_start = cursor.at(span.param_start);
+            let param_end = cursor.at(span.param_end);
+            let end = cursor.at(span.end);
+            (
+                start,
+                end,
+                param_start,
+                param_end,
+                span.name,
+                span.kind.to_string(),
+            )
+        })
+        .collect();
+
+    let needs_relation = has_multiple_statements
+        || relation_keyword
+        || (dml_anywhere && returning)
+        || (!read_start && !dml_start);
+
+    Ok(PyDuckDbStatementInfo {
+        has_multiple_statements,
+        needs_duckpgq: has_graph_table || property_graph,
+        has_graph_table,
+        needs_relation,
+        is_replayable_read: read_start && !dml_anywhere && !returning && !volatile_read,
+        json_param_names: json_names.into_iter().collect(),
+        param_spans,
+    })
+}
+
+/// Analyses a DuckDB statement for routing, JSON casts, and placeholder spans.
+///
+/// One non-trivia lexical pass over ``SQL_DUCKDB`` supplies every field. Text
+/// inside single-quoted and dollar-quoted strings, quoted identifiers, and
+/// comments is never classified as a keyword or placeholder. An unterminated
+/// token raises ``VoyagerError`` with ``UNTERMINATED_QUERY_TEXT`` before the
+/// statement is sent.
+#[pyfunction]
+fn duckdb_analyze_statement(statement: &str) -> PyResult<PyDuckDbStatementInfo> {
+    analyze_duckdb_statement(statement).map_err(|issue| issue_to_py_err(issue, "duckdb"))
+}
+
+/// Returns whether a DuckDB statement contains more than one command.
+///
+/// Semicolons inside strings, quoted identifiers, dollar quotes, and comments do
+/// not count. Unterminated input fails closed with ``true``.
+#[pyfunction]
+fn duckdb_has_multiple_statements(statement: &str) -> bool {
+    let mut code_statements = 0usize;
+    for segment in split_statements(statement, DialectConfig::SQL_DUCKDB) {
+        if segment.has_error {
+            return true;
+        }
+        if segment.has_code {
+            code_statements += 1;
+            if code_statements > 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns parameter names bound to ``SKIP``, ``OFFSET``, or ``LIMIT``.
+///
+/// The scan is dialect-aware, so a keyword inside a string literal, quoted
+/// identifier, or comment is ignored. A supported (bare, ``"cypher"``, or
+/// ``ag_catalog.``-qualified) ``cypher(...)`` call is an Apache AGE statement
+/// whenever its shape appears, whatever dialect name the caller passed, so its
+/// dollar-quoted body is scanned with the Apache AGE Cypher preset. A call
+/// qualified by another schema is not treated as Apache AGE (the placeholder
+/// rewrite refuses it when it carries placeholders). Names are deduplicated
+/// and sorted.
+#[pyfunction]
+#[pyo3(signature = (statement, dialect = "sql_postgres"))]
+fn find_pagination_parameters(statement: &str, dialect: &str) -> Vec<String> {
+    let config = pagination_dialect(dialect);
+    let tokens: Vec<Token> = Lexer::new(statement, config).non_trivia().collect();
+    let mut names = BTreeSet::new();
+    collect_pagination_names(&tokens, statement, &mut names);
+
+    let mut bodies = age_cypher_bodies(statement, &tokens);
+    if bodies.is_empty()
+        && !config.dollar_quotes
+        && pg_params::age_call_shape(&tokens, statement).age_call
+    {
+        // The chosen preset does not treat `$$...$$` as a string (for example
+        // openCypher), so re-scan with the SQL preset before deciding the body
+        // has nothing to validate. A wrong dialect name must not hide it.
+        let sql_tokens: Vec<Token> = Lexer::new(statement, DialectConfig::SQL_POSTGRES)
+            .non_trivia()
+            .collect();
+        bodies = age_cypher_bodies(statement, &sql_tokens);
+    }
+    for body in bodies {
+        let body_tokens: Vec<Token> = Lexer::new(body, DialectConfig::CYPHER_AGE_BODY)
+            .non_trivia()
+            .collect();
+        collect_pagination_names(&body_tokens, body, &mut names);
+    }
+    names.into_iter().collect()
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<PyDuckDbStatementInfo>()?;
     module.add_function(wrap_pyfunction!(rewrite_pg_placeholders, module)?)?;
     module.add_function(wrap_pyfunction!(ensure_pg_statement_terminated, module)?)?;
     module.add_function(wrap_pyfunction!(pg_has_multiple_statements, module)?)?;
+    module.add_function(wrap_pyfunction!(duckdb_analyze_statement, module)?)?;
+    module.add_function(wrap_pyfunction!(duckdb_has_multiple_statements, module)?)?;
+    module.add_function(wrap_pyfunction!(find_pagination_parameters, module)?)?;
     Ok(())
 }
 
@@ -655,5 +1171,190 @@ mod tests {
             r"SELECT '\'; INSERT INTO t VALUES (1); --'",
             false
         ));
+    }
+
+    #[test]
+    fn duckdb_analysis_ignores_literals_comments_and_identifiers() {
+        let literal_graph_table =
+            analyze_duckdb_statement("SELECT 'GRAPH_TABLE $x' AS s, $x AS v").expect("analysis");
+        assert!(!literal_graph_table.has_graph_table);
+        assert!(!literal_graph_table.needs_duckpgq);
+        assert!(!literal_graph_table.needs_relation);
+        assert!(literal_graph_table.is_replayable_read);
+
+        let graph_table = analyze_duckdb_statement(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (n:p) WHERE n.id = $x COLUMNS (n.id))",
+        )
+        .expect("analysis");
+        assert!(graph_table.has_graph_table);
+        assert!(graph_table.needs_duckpgq);
+        assert!(graph_table.needs_relation);
+
+        for statement in [
+            "SELECT 'INTERVAL' AS s",
+            "SELECT 1 AS \"UNION\"",
+            "SELECT 1 -- GRAPH_TABLE",
+            "SELECT 1 /* PROPERTY GRAPH */",
+            "SELECT $$ GRAPH_TABLE $$ AS s",
+        ] {
+            let info = analyze_duckdb_statement(statement).expect("analysis");
+            assert!(!info.needs_duckpgq, "{statement}");
+            assert!(!info.needs_relation, "{statement}");
+        }
+    }
+
+    #[test]
+    fn duckdb_analysis_detects_json_casts_membership_and_routing() {
+        let json = analyze_duckdb_statement(
+            "SELECT '$x::JSON' AS s, $x::JSON AS v, CAST($y AS JSON) AS w",
+        )
+        .expect("analysis");
+        assert_eq!(json.json_param_names, vec!["x", "y"]);
+
+        let any = analyze_duckdb_statement(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (n:p) WHERE n.id = ANY($ids) COLUMNS (n.id))",
+        )
+        .expect("analysis");
+        assert_eq!(any.param_spans.len(), 1);
+        assert_eq!(any.param_spans[0].4, "ids");
+        assert_eq!(any.param_spans[0].5, "any");
+
+        let all = analyze_duckdb_statement(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (n:p) WHERE n.id <> ALL($ids) COLUMNS (n.id))",
+        )
+        .expect("analysis");
+        assert_eq!(all.param_spans[0].5, "all");
+
+        let comparison = analyze_duckdb_statement(
+            "SELECT * FROM GRAPH_TABLE (g MATCH (n:p) WHERE n.id >= ANY($ids) COLUMNS (n.id))",
+        )
+        .expect("analysis");
+        assert_eq!(comparison.param_spans[0].5, "plain");
+
+        assert!(
+            analyze_duckdb_statement("INSERT INTO t VALUES (1) RETURNING id")
+                .expect("analysis")
+                .needs_relation
+        );
+        assert!(
+            !analyze_duckdb_statement("WITH x AS (SELECT 1) UPDATE t SET a = 1")
+                .expect("analysis")
+                .needs_relation
+        );
+        assert!(
+            analyze_duckdb_statement("WITH x AS (SELECT 1) UPDATE t SET a = 1 RETURNING a")
+                .expect("analysis")
+                .needs_relation
+        );
+        assert!(
+            !analyze_duckdb_statement("SELECT random() AS r")
+                .expect("analysis")
+                .is_replayable_read
+        );
+    }
+
+    #[test]
+    fn duckdb_param_spans_use_character_offsets() {
+        let info = analyze_duckdb_statement("SELECT '$x' AS s, $x AS v").expect("analysis");
+        assert_eq!(
+            info.param_spans,
+            vec![(18, 20, 18, 20, "x".to_string(), "plain".to_string())]
+        );
+
+        let unicode = analyze_duckdb_statement("SELECT 'é' AS s, $x AS v").expect("analysis");
+        assert_eq!(unicode.param_spans[0].0, 17);
+        assert_eq!(unicode.param_spans[0].1, 19);
+    }
+
+    #[test]
+    fn duckdb_multiple_statement_detection_matches_lexical_rules() {
+        for statement in [
+            "SELECT 1",
+            "SELECT ';' AS s",
+            "SELECT $$a; b$$ AS s",
+            "SELECT 1 -- a;b",
+            "SELECT 1 /* ; */",
+            "SELECT 1;",
+            "SELECT 1; -- trailing comment",
+            "SELECT 1 -- x\rSELECT 2",
+        ] {
+            assert!(!duckdb_has_multiple_statements(statement), "{statement}");
+        }
+        for statement in [
+            "SELECT 1; SELECT 2",
+            "COMMIT; INSERT INTO t VALUES (1)",
+            "SELECT 'a\\' ; SELECT 2",
+            "SELECT $tag$a; b$tag$; SELECT 2",
+            "SELECT 1; -- x\rCOMMIT; INSERT INTO t VALUES (1)",
+        ] {
+            assert!(duckdb_has_multiple_statements(statement), "{statement}");
+        }
+        assert!(duckdb_has_multiple_statements("SELECT 'x"));
+    }
+
+    #[test]
+    fn pagination_scanning_is_dialect_aware() {
+        let cypher = |statement: &str| find_pagination_parameters(statement, "cypher");
+        assert_eq!(
+            cypher("MATCH (p) RETURN p.name SKIP $s LIMIT $l"),
+            vec!["l".to_string(), "s".to_string()]
+        );
+        for statement in [
+            "RETURN 'LIMIT $x' AS s, $x AS v",
+            "RETURN $x AS `LIMIT $x`",
+            "RETURN $x AS v // LIMIT $x",
+            "RETURN $x AS v /* LIMIT $x */",
+        ] {
+            assert!(cypher(statement).is_empty(), "{statement}");
+        }
+
+        let sql = |statement: &str| find_pagination_parameters(statement, "sql_pgq");
+        for statement in [
+            "SELECT 'LIMIT $x' AS s, $x::text AS v",
+            "SELECT $x AS \"LIMIT $x\"",
+            "SELECT $x AS v -- LIMIT $x",
+            "SELECT $x AS v /* LIMIT $x */",
+            "SELECT $$ LIMIT $x $$ AS s",
+        ] {
+            assert!(sql(statement).is_empty(), "{statement}");
+        }
+        assert_eq!(
+            sql("SELECT 1 LIMIT $l OFFSET $o"),
+            vec!["l".to_string(), "o".to_string()]
+        );
+
+        let age = |statement: &str| find_pagination_parameters(statement, "age");
+        assert_eq!(
+            age(
+                "SELECT * FROM cypher('g', $$ MATCH (p) RETURN p.name SKIP $s LIMIT $l $$, %s) AS (n agtype)"
+            ),
+            vec!["l".to_string(), "s".to_string()]
+        );
+        assert!(age("SELECT $$ LIMIT $x $$ AS s").is_empty());
+
+        // An AGE `cypher(...)` body is code under every dialect name. A wrong
+        // or generic name must not turn the dollar-quoted body into data.
+        let age_statement = "SELECT * FROM cypher('g', $$ MATCH (p) RETURN p.name SKIP $s LIMIT $l $$, %s) AS (n agtype)";
+        for dialect in ["sql_pgq", "duckdb", "duckpgq"] {
+            assert_eq!(
+                find_pagination_parameters(age_statement, dialect),
+                vec!["l".to_string(), "s".to_string()],
+                "{dialect}"
+            );
+        }
+
+        assert!(find_pagination_parameters("SELECT 'LIMIT $x' AS s, $x AS v", "duckdb").is_empty());
+        assert_eq!(
+            find_pagination_parameters("SELECT 1 LIMIT $l", "duckpgq"),
+            vec!["l".to_string()]
+        );
+    }
+
+    #[test]
+    fn duckdb_unterminated_text_is_refused_with_the_native_message() {
+        let issue = analyze_duckdb_statement("SELECT 'x").expect_err("unterminated");
+        let message = message(&issue);
+        assert!(message.contains("unterminated string literal"), "{message}");
+        assert!(message.contains("byte offset 7"), "{message}");
     }
 }

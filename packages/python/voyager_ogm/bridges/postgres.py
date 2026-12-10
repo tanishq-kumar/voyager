@@ -820,7 +820,7 @@ class PostgresBridge:
         self, statement: str, parameters: dict[str, Any]
     ) -> tuple[str, list[Any] | tuple[Any, ...]]:
         """Formats statement and parameters for PostgreSQL execution."""
-        validate_pagination_parameters(statement, parameters)
+        validate_pagination_parameters(statement, parameters, dialect=self.dialect)
         standard_conforming_strings = _pg_standard_conforming_strings(self.conn)
         cache_key = (statement, standard_conforming_strings)
         cached = self._pg_format_cache.get(cache_key)
@@ -1113,7 +1113,7 @@ class PostgresBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> Any:
         """Opens a pull-based PostgreSQL/AGE result stream."""
-        validate_pagination_parameters(statement, parameters)
+        validate_pagination_parameters(statement, parameters, dialect=self.dialect)
         to = self._validate_pg_options(
             database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
         )

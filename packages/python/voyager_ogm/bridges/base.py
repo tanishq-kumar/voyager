@@ -24,6 +24,9 @@ from voyager_ogm._voyager_rs import (
     ServerInfo as ServerInfo,
 )
 from voyager_ogm._voyager_rs import (
+    find_pagination_parameters as find_pagination_parameters,
+)
+from voyager_ogm._voyager_rs import (
     mask_uri_password as mask_uri_password,
 )
 from voyager_ogm.errors import (
@@ -33,12 +36,13 @@ from voyager_ogm.errors import (
 )
 from voyager_ogm.ingestion import BulkIngestionPlan
 
-_PAGINATION_PARAMETER_PATTERN = re.compile(
-    r"\b(?:SKIP|OFFSET|LIMIT)\s+\$([A-Za-z_][A-Za-z0-9_]*)\b", re.IGNORECASE
-)
 
-
-def validate_pagination_parameters(statement: str, parameters: Mapping[str, Any] | None) -> None:
+def validate_pagination_parameters(
+    statement: str,
+    parameters: Mapping[str, Any] | None,
+    *,
+    dialect: str = "sql_postgres",
+) -> None:
     """Rejects negative or non-integer values bound to pagination parameters.
 
     Engines disagree on a bad ``SKIP``/``OFFSET``/``LIMIT`` binding: Neo4j and
@@ -46,9 +50,14 @@ def validate_pagination_parameters(statement: str, parameters: Mapping[str, Any]
     fractional value. Validating before dispatch gives every dialect the same
     clear failure and keeps the error independent of the target database.
 
+    The statement is scanned with the target dialect's lexical rules, so a
+    keyword inside a string literal, quoted identifier, or comment is ignored.
+
     Args:
         statement: Compiled statement, before dialect-specific parameter rewriting.
         parameters: Bound parameter values.
+        dialect: Target dialect used for lexical scanning. A supported Apache AGE
+            ``cypher(...)`` body is scanned whatever the dialect name.
 
     Raises:
         ValueError: If a parameter bound to ``SKIP``, ``OFFSET`` or ``LIMIT`` is
@@ -57,11 +66,11 @@ def validate_pagination_parameters(statement: str, parameters: Mapping[str, Any]
     if not parameters:
         return
     # Most OLTP statements bind no pagination at all. A case-insensitive
-    # substring check avoids the regular-expression scan on that hot path.
+    # substring check avoids the lexical scan on that hot path.
     upper = statement.upper()
     if "LIMIT" not in upper and "SKIP" not in upper and "OFFSET" not in upper:
         return
-    for name in sorted(set(_PAGINATION_PARAMETER_PATTERN.findall(statement))):
+    for name in find_pagination_parameters(statement, dialect):
         if name not in parameters:
             continue
         value = parameters[name]

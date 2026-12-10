@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 from conftest import get_test_host, is_port_open
 from voyager_ogm import Field, Mapped, Node, Query, Session
+from voyager_ogm.bridge import DuckDbBridge
 from voyager_ogm.errors import VoyagerError
 
 pytestmark = pytest.mark.live
@@ -37,6 +38,29 @@ def _require_port(port: int) -> None:
     if os.environ.get("VOYAGER_LIVE_REQUIRED") == "1":
         pytest.fail(message)
     pytest.skip(message)
+
+
+def _require_duckdb() -> Any:
+    """Imports the ``duckdb`` package, failing under ``VOYAGER_LIVE_REQUIRED=1``."""
+    try:
+        import duckdb
+    except ImportError as exc:
+        message = f"duckdb package could not be imported: {exc}"
+        if os.environ.get("VOYAGER_LIVE_REQUIRED") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
+    return duckdb
+
+
+def _require_duckpgq(connection: Any) -> None:
+    """Loads DuckPGQ, failing under ``VOYAGER_LIVE_REQUIRED=1`` and skipping otherwise."""
+    try:
+        connection.execute("LOAD 'duckpgq'")
+    except Exception as exc:
+        message = f"DuckPGQ extension could not be loaded: {exc}"
+        if os.environ.get("VOYAGER_LIVE_REQUIRED") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
 
 
 def _pg_uri(port: int) -> str:
@@ -459,3 +483,219 @@ def test_live_compiled_query_uses_the_same_parameter_path(
     for key in ("bridge", "native"):
         rows = engine_sessions[key].execute(compiled).records
         assert rows == [{"name": "n3"}], (key, rows)
+
+
+def _duckdb_lexical_cases() -> list[Case]:
+    return [
+        (
+            "single-quoted",
+            "SELECT '$x' AS s, $x::int AS v",
+            {"x": 3},
+            [{"s": "$x", "v": 3}],
+            ["s", "v"],
+        ),
+        (
+            "doubled-single-quote",
+            "SELECT 'it''s $x' AS s, $x::int AS v",
+            {"x": 3},
+            [{"s": "it's $x", "v": 3}],
+            ["s", "v"],
+        ),
+        (
+            "escape-string",
+            r"SELECT E'it\'s $x' AS s, $x::int AS v",
+            {"x": 3},
+            [{"s": "it's $x", "v": 3}],
+            ["s", "v"],
+        ),
+        (
+            "dollar-quote",
+            "SELECT $$ $x $$ AS s, $x::int AS v",
+            {"x": 3},
+            [{"s": " $x ", "v": 3}],
+            ["s", "v"],
+        ),
+        (
+            "tagged-dollar-quote",
+            "SELECT $t$ $x $t$ AS s, $x::int AS v",
+            {"x": 3},
+            [{"s": " $x ", "v": 3}],
+            ["s", "v"],
+        ),
+        (
+            "nested-dollar-quote",
+            "SELECT $a$ $b$ $x $b$ $a$ AS s, $x::int AS v",
+            {"x": 3},
+            [{"s": " $b$ $x $b$ ", "v": 3}],
+            ["s", "v"],
+        ),
+        (
+            "utf8-dollar-quote",
+            "SELECT $é$ $x $é$ AS s, $x::int AS v",
+            {"x": 3},
+            [{"s": " $x ", "v": 3}],
+            ["s", "v"],
+        ),
+        (
+            "quoted-identifier",
+            'SELECT $x::int AS "$x"',
+            {"x": 3},
+            [{"$x": 3}],
+            ["$x"],
+        ),
+        (
+            "dollar-in-identifier",
+            "SELECT 1 AS x$y, $x::int AS v",
+            {"x": 3},
+            [{"x$y": 1, "v": 3}],
+            ["x$y", "v"],
+        ),
+        (
+            "line-comment",
+            "SELECT $x::int AS v -- $x",
+            {"x": 3},
+            [{"v": 3}],
+            ["v"],
+        ),
+        (
+            "nested-block-comment",
+            "SELECT /* a /* $x */ $x */ $x::int AS v",
+            {"x": 3},
+            [{"v": 3}],
+            ["v"],
+        ),
+        (
+            "percent-before-json",
+            "SELECT 5 % 2 AS m, $x::JSON AS j",
+            {"x": []},
+            [{"m": 1, "j": []}],
+            ["m", "j"],
+        ),
+        (
+            "literal-json-cast",
+            "SELECT '$x::JSON' AS s, $x AS v",
+            {"x": [1, 2]},
+            [{"s": "$x::JSON", "v": [1, 2]}],
+            ["s", "v"],
+        ),
+        (
+            "literal-graph-table",
+            "SELECT 'GRAPH_TABLE $x' AS s, $x AS v",
+            {"x": 3},
+            [{"s": "GRAPH_TABLE $x", "v": 3}],
+            ["s", "v"],
+        ),
+        (
+            "literal-limit",
+            "SELECT 'LIMIT $x' AS s, $x::text AS v",
+            {"x": "hi"},
+            [{"s": "LIMIT $x", "v": "hi"}],
+            ["s", "v"],
+        ),
+    ]
+
+
+def test_live_duckdb_lexical_cases() -> None:
+    """The DuckDB bridge leaves literal and identifier text untouched."""
+    duckdb = _require_duckdb()
+    con = duckdb.connect(":memory:")
+    session = Session(bridge=DuckDbBridge(con), dialect="duckdb")
+    try:
+        for name, statement, params, expected_rows, expected_columns in _duckdb_lexical_cases():
+            rows, columns = _run(session, statement, dict(params))
+            assert columns == expected_columns, name
+            assert rows == expected_rows, name
+    finally:
+        session.close()
+        con.close()
+
+
+def test_live_duckdb_pagination_ignores_literal_keywords() -> None:
+    """Pagination validation uses DuckDB lexical rules and still rejects real binds."""
+    duckdb = _require_duckdb()
+    con = duckdb.connect(":memory:")
+    session = Session(bridge=DuckDbBridge(con), dialect="duckdb")
+    try:
+        rows, columns = _run(
+            session,
+            "SELECT 'LIMIT $x' AS s, $x::text AS v /* OFFSET $x */",
+            {"x": "hi"},
+        )
+        assert rows == [{"s": "LIMIT $x", "v": "hi"}]
+        assert columns == ["s", "v"]
+        with pytest.raises(ValueError, match=r"Pagination parameter '\$x'"):
+            session.execute("SELECT 1 AS v LIMIT $x", {"x": -1})
+    finally:
+        session.close()
+        con.close()
+
+
+def test_live_duckpgq_graph_table_and_compiled_query() -> None:
+    """DuckPGQ interpolates real placeholders but keeps literals, then runs a compiled query."""
+    duckdb = _require_duckdb()
+    con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+    session: Session | None = None
+    graph = ""
+    table = ""
+    try:
+        _require_duckpgq(con)
+        con.execute("SET active_grammar_extensions = ['duckpgq']")
+        suffix = uuid.uuid4().hex[:8]
+        table = f"zz_lex3_duck_person_{suffix}"
+        graph = f"zz_lex3_duck_graph_{suffix}"
+        con.execute(
+            f"CREATE TABLE {table} (id BIGINT PRIMARY KEY, name VARCHAR);"
+            f"INSERT INTO {table} VALUES (3, 'n3');"
+            f'CREATE PROPERTY GRAPH {graph} VERTEX TABLES ({table} LABEL "ZzLex3Person")'
+        )
+        bridge = DuckDbBridge(con, graph_name=graph)
+        rows = bridge.execute(
+            "SELECT 'GRAPH_TABLE $x' AS s, id FROM GRAPH_TABLE "
+            f"({graph} MATCH (p:ZzLex3Person) WHERE p.id = $x COLUMNS (p.id AS id))",
+            {"x": 3},
+        )
+        assert rows == [{"s": "GRAPH_TABLE $x", "id": 3}], rows
+        rows = bridge.execute(
+            f"SELECT * FROM GRAPH_TABLE ({graph} MATCH (p:ZzLex3Person) "
+            "WHERE p.id = ANY($ids) COLUMNS (p.id AS id))",
+            {"ids": [3]},
+        )
+        assert rows == [{"id": 3}], rows
+        person = ZzLex3Person.alias("p")
+        session = Session(bridge=con, dialect="duckpgq", graph_name=graph)
+        compiled = (
+            Query.match(person)
+            .where(person.id == 3)
+            .return_(person.name)
+            .compile("duckpgq", graph_name=graph)
+        )
+        assert session.execute(compiled).records == [{"name": "n3"}]
+    finally:
+        if session is None:
+            if graph:
+                try:
+                    con.execute(f"DROP PROPERTY GRAPH {graph}")
+                    con.execute(f"DROP TABLE {table}")
+                except Exception:
+                    pass
+            con.close()
+        else:
+            session.close()
+
+
+def test_live_pg19_pagination_ignores_literal_keywords(
+    engine_sessions: dict[str, Any],
+) -> None:
+    """PG19 ignores pagination keywords in literals on bridge and native."""
+    if engine_sessions["engine"] != "pg19":
+        pytest.skip("PostgreSQL 19 only")
+    for key in ("bridge", "native"):
+        rows, columns = _run(
+            engine_sessions[key],
+            "SELECT 'LIMIT $x' AS s, $x::text AS v -- OFFSET $x",
+            {"x": "hi"},
+        )
+        assert rows == [{"s": "LIMIT $x", "v": "hi"}], (key, rows)
+        assert columns == ["s", "v"], (key, columns)
+        with pytest.raises(ValueError, match=r"Pagination parameter '\$l'"):
+            engine_sessions[key].execute("SELECT 1 AS v LIMIT $l", {"l": -1})

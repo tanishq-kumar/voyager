@@ -201,6 +201,103 @@ def test_bound_pagination_value_validation_through_session() -> None:
     assert bridge.executed_queries == []
 
 
+@pytest.mark.parametrize(
+    ("dialect", "statement"),
+    [
+        ("cypher", "MATCH (p) RETURN 'LIMIT $x' AS s, $x AS v"),
+        ("cypher", "MATCH (p) RETURN $x AS `LIMIT $x`"),
+        ("cypher", "MATCH (p) RETURN $x AS v // LIMIT $x"),
+        ("cypher", "MATCH (p) RETURN $x AS v /* SKIP $x */"),
+        (
+            "age",
+            "SELECT * FROM cypher('g', $$ RETURN 'LIMIT $x', $x $$, %s) AS (s agtype, v agtype)",
+        ),
+        ("age", "SELECT $$ LIMIT $x $$ AS s"),
+        ("sql_pgq", "SELECT 'LIMIT $x' AS s, $x::text AS v"),
+        ("sql_pgq", 'SELECT $x AS "LIMIT $x"'),
+        ("sql_pgq", "SELECT $x AS v -- LIMIT $x"),
+        ("sql_pgq", "SELECT $x AS v /* OFFSET $x */"),
+        ("duckdb", "SELECT 'LIMIT $x' AS s, $x::text AS v /* LIMIT $x */"),
+        ("falkordb", "RETURN 'LIMIT $x' AS s, $x AS v"),
+        ("gql", "RETURN $x AS v // LIMIT $x"),
+    ],
+)
+def test_pagination_keywords_inside_literals_identifiers_and_comments_are_ignored(
+    dialect: str, statement: str
+) -> None:
+    """A non-integer value is accepted when the keyword is not real pagination."""
+    validate_pagination_parameters(statement, {"x": "hi"}, dialect=dialect)
+
+
+@pytest.mark.parametrize(
+    ("dialect", "statement", "name"),
+    [
+        ("cypher", "MATCH (p) RETURN p.name SKIP $s LIMIT $l", "s"),
+        ("falkordb", "RETURN 1 SKIP $s LIMIT $l", "l"),
+        ("gql", "RETURN 1 OFFSET $s LIMIT $l", "s"),
+        ("sql_pgq", "SELECT 1 LIMIT $l OFFSET $s", "l"),
+        ("duckdb", "SELECT 1 LIMIT $l OFFSET $s", "s"),
+        (
+            "age",
+            "SELECT * FROM cypher('g', $$ MATCH (p) RETURN p.name SKIP $s LIMIT $l $$, %s) "
+            "AS (n agtype)",
+            "s",
+        ),
+    ],
+)
+def test_real_pagination_parameters_are_still_validated(
+    dialect: str, statement: str, name: str
+) -> None:
+    """The lexical scan does not weaken the negative/non-integer check."""
+    with pytest.raises(ValueError, match=f"Pagination parameter '\\${name}'"):
+        validate_pagination_parameters(statement, {name: -1}, dialect=dialect)
+
+
+def test_session_passes_its_dialect_to_pagination_validation() -> None:
+    """A SQL line comment is ignored when the session dialect is SQL/PGQ."""
+    bridge = MockBridge()
+    session = Session(bridge=bridge, dialect="sql_pgq")
+    session.execute("SELECT 1 AS v -- LIMIT $x", {"x": "hi"})
+    assert bridge.executed_queries == [("SELECT 1 AS v -- LIMIT $x", {"x": "hi"})]
+
+
+AGE_BODY_STATEMENT = (
+    "SELECT * FROM cypher('g', $$ MATCH (p) RETURN p.name SKIP $s LIMIT $l $$, %s) AS (n agtype)"
+)
+
+
+@pytest.mark.parametrize("dialect", ["age", "sql_pgq", "duckdb", "cypher", "nonsense"])
+def test_age_cypher_body_is_scanned_under_every_dialect_name(dialect: str) -> None:
+    """A wrong or generic dialect name cannot hide a real SKIP/LIMIT in the AGE body."""
+    with pytest.raises(ValueError, match=r"Pagination parameter '\$s'"):
+        validate_pagination_parameters(AGE_BODY_STATEMENT, {"s": -1, "l": 1}, dialect=dialect)
+
+
+def test_session_prefers_the_compiled_query_dialect_for_pagination() -> None:
+    """A CompiledQuery carries the dialect its statement was compiled for."""
+    compiled_sql = CompiledQuery(
+        statement="SELECT 1 AS v -- LIMIT $x", parameters={}, dialect="sql_pgq"
+    )
+    session = Session(bridge=MockBridge(), dialect="cypher")
+    session.execute(compiled_sql, {"x": -1})
+
+    compiled_cypher = CompiledQuery(
+        statement="RETURN 1 AS v -- LIMIT $x", parameters={}, dialect="cypher"
+    )
+    session = Session(bridge=MockBridge(), dialect="sql_pgq")
+    with pytest.raises(ValueError, match=r"Pagination parameter '\$x'"):
+        session.execute(compiled_cypher, {"x": -1})
+
+
+def test_mock_bridge_does_not_revalidate_with_a_generic_dialect() -> None:
+    """A statement valid for the session dialect is not re-scanned as ISO GQL."""
+    bridge = MockBridge()
+    session = Session(bridge=bridge, dialect="duckpgq")
+    statement = "SELECT $$ LIMIT $x $$ AS s, $x::text AS v"
+    session.execute(statement, {"x": "hi"})
+    assert bridge.executed_queries == [(statement, {"x": "hi"})]
+
+
 # ---------------------------------------------------------------------------
 # Live execution
 # ---------------------------------------------------------------------------
