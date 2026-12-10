@@ -132,7 +132,7 @@ class RelateBridge:
         Returns:
             List of normalized record dictionaries.
         """
-        validate_pagination_parameters(statement, parameters)
+        validate_pagination_parameters(statement, parameters, dialect="cypher")
         params = _adapt_relate_parameters(parameters or {})
         res = self.con.execute(statement, params)
         cols = _relate_result_columns(res)

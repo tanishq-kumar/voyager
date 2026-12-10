@@ -2763,7 +2763,10 @@ class _SessionBase:
         else:
             stmt = str(query_or_statement)
 
-        validate_pagination_parameters(stmt, params)
+        validation_dialect = self._dialect or "cypher"
+        if isinstance(q_obj, CompiledQuery) and q_obj.dialect:
+            validation_dialect = q_obj.dialect
+        validate_pagination_parameters(stmt, params, dialect=validation_dialect)
         if params:
             params = {k: serialize_param_value(v) for k, v in params.items()}
         return stmt, params, q_obj, compiled_cols
@@ -2777,7 +2780,11 @@ class _SessionBase:
         for batch_item in plan:
             total_batches += 1
             self._run_before_hooks_sync(batch_item.statement, dict(batch_item.parameters))
-            validate_pagination_parameters(batch_item.statement, batch_item.parameters)
+            validate_pagination_parameters(
+                batch_item.statement,
+                batch_item.parameters,
+                dialect=self._dialect or "cypher",
+            )
             if batch_item.parameters:
                 for val in batch_item.parameters.values():
                     serialize_param_value(val)
@@ -2809,7 +2816,11 @@ class _SessionBase:
         for batch_item in plan:
             total_batches += 1
             await self._run_before_hooks_async(batch_item.statement, dict(batch_item.parameters))
-            validate_pagination_parameters(batch_item.statement, batch_item.parameters)
+            validate_pagination_parameters(
+                batch_item.statement,
+                batch_item.parameters,
+                dialect=self._dialect or "cypher",
+            )
             if batch_item.parameters:
                 for val in batch_item.parameters.values():
                     serialize_param_value(val)

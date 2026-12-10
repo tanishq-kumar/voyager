@@ -627,6 +627,16 @@ down:
 test-live:
     uv run pytest -m live packages/python/tests/test_live_database_bridge.py packages/python/tests/test_real_world_scenarios.py packages/python/tests/test_live_placeholder_lexical_parity.py -v
 
+# Run the embedded DuckDB/DuckPGQ lexical parity tests (no database server needed)
+# Pass `uv_args` to select an interpreter, e.g. `just test-live-duckdb "--python 3.12"`.
+[unix]
+test-live-duckdb uv_args="--no-sync":
+    VOYAGER_LIVE_REQUIRED=1 uv run {{uv_args}} pytest -m live packages/python/tests/test_live_placeholder_lexical_parity.py -k "duckdb or duckpgq" -v
+
+[windows]
+test-live-duckdb uv_args="--no-sync":
+    $env:VOYAGER_LIVE_REQUIRED='1'; uv run {{uv_args}} pytest -m live packages/python/tests/test_live_placeholder_lexical_parity.py -k "duckdb or duckpgq" -v
+
 # Run live schema migration test suites (Rust + Python) with VOYAGER_LIVE_REQUIRED=1
 [unix]
 live-migrations:

@@ -17,7 +17,6 @@ from voyager_ogm.bridges.base import (
     _infer_record_columns,
     _validate_savepoint_name,
     validate_graph_name,
-    validate_pagination_parameters,
 )
 from voyager_ogm.codecs import records_to_arrow, records_to_polars
 from voyager_ogm.errors import _transaction_error
@@ -176,7 +175,9 @@ class MockBridge:
     Note:
         This bridge simulates results in-memory and has no out-of-band query
         cancellation hook; ``Session.cancel()`` emits a warning unless an
-        open stream is cancelled.
+        open stream is cancelled. Pagination parameter validation stays in
+        ``Session``, which scans the statement with the session dialect before
+        dispatch; the mock does not re-scan it with a dialect of its own.
     """
 
     def __init__(self, graph_name: str | None = None) -> None:
@@ -224,7 +225,6 @@ class MockBridge:
         Returns:
             List of record dictionaries.
         """
-        validate_pagination_parameters(statement, parameters)
         params = unwrap_spatial_param(parameters or {})
         self.executed_queries.append((statement, params))
         if self._canned_results:
@@ -258,7 +258,6 @@ class MockBridge:
 
     def execute_to_arrow(self, statement: str, parameters: dict[str, Any] | None = None) -> Any:
         """Records the query and returns the next canned result as an Apache Arrow Table."""
-        validate_pagination_parameters(statement, parameters)
         params = unwrap_spatial_param(parameters or {})
         self.executed_queries.append((statement, params))
         if self._canned_results:
@@ -280,7 +279,6 @@ class MockBridge:
         Returns:
             Polars DataFrame.
         """
-        validate_pagination_parameters(statement, parameters)
         params = unwrap_spatial_param(parameters or {})
         self.executed_queries.append((statement, params))
         if self._canned_results:

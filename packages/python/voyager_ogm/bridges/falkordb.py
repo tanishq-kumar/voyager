@@ -352,7 +352,7 @@ class FalkorDBBridge:
         FalkorDB has no out-of-band query cancel packet; when ``timeout`` is provided it
         is forwarded as ``TIMEOUT <ms>`` on ``GRAPH.QUERY``.
         """
-        validate_pagination_parameters(statement, parameters)
+        validate_pagination_parameters(statement, parameters, dialect=self.dialect)
         db, to, _, _ = apply_bridge_options(
             "falkordb",
             supported=frozenset({"database", "timeout"}),
