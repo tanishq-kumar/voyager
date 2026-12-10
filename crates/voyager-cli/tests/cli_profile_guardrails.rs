@@ -171,6 +171,81 @@ fn protected_profile_refuses_raw_destructive_exec_before_connecting() {
 }
 
 #[test]
+fn protected_profile_refuses_clause_after_identifier_named_call() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n\n[profiles.ro]\nuri = \"bolt://127.0.0.1:1\"\nread_only = true\n",
+    );
+    // `call` used as an alias must not consume the clause that follows it.
+    for statement in [
+        "MATCH (n:ZzClsOffline) WITH n AS call SET call.p = null RETURN call",
+        "MATCH (n:ZzClsOffline) WITH n AS call SET call = {id: 1} RETURN call",
+        "MATCH (n:ZzClsOffline) WITH n AS call SET call += {p: null} RETURN call",
+        "MATCH (n:ZzClsOffline) WITH n AS call SET `call`.p = null RETURN call",
+        "MATCH (n:ZzClsOffline) WITH n AS call SET `call` = {id: 1} RETURN call",
+        "MATCH (n:ZzClsOffline) WITH n AS call DELETE call",
+        "MATCH (n:ZzClsOffline) WITH n AS Call DETACH DELETE `call`",
+        "MATCH (n:ZzClsOffline) WITH n AS CALL REMOVE call.p",
+        "MATCH (n:ZzClsOffline) WITH n AS call CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'DELETE n', {})",
+    ] {
+        let output = run(dir, &["exec", "--profile", "prot", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "{statement} must be blocked on a protected profile: {message}"
+        );
+        assert!(
+            !message.contains("CONNECTION_FAILED"),
+            "the guardrail must run before connecting: {statement}: {message}"
+        );
+    }
+
+    // The clause after the alias is mutating even when the `SET` target is spelled
+    // `call`, so a read-only profile refuses it before connecting.
+    for statement in [
+        "MATCH (n:ZzClsOffline) WITH n AS call SET call.p = null RETURN call",
+        "MATCH (n:ZzClsOffline) WITH n AS call SET call = {id: 1} RETURN call",
+        "MATCH (n:ZzClsOffline) WITH n AS call DELETE call",
+    ] {
+        let output = run(dir, &["exec", "--profile", "ro", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("READ_ONLY_VIOLATION"),
+            "{statement} must be refused on a read-only profile: {message}"
+        );
+    }
+
+    // A read that only uses `call` as a name is still allowed.
+    for statement in [
+        "MATCH (n:ZzClsOffline) RETURN n.call AS call",
+        "MATCH (n:ZzClsOffline) WITH n AS call RETURN n.call AS x",
+    ] {
+        for profile in ["prot", "ro"] {
+            let output = run(dir, &["exec", "--profile", profile, statement], &[]);
+            let message = stderr(&output);
+            assert!(
+                message.contains("CONNECTION_FAILED"),
+                "{statement} on {profile} must reach the connection step: {message}"
+            );
+        }
+    }
+
+    // A real read-only procedure call is still allowed on both profiles.
+    for (profile, statement) in [("prot", "CALL db.labels()"), ("ro", "CALL db.labels()")] {
+        let output = run(dir, &["exec", "--profile", profile, statement], &[]);
+        let message = stderr(&output);
+        assert!(
+            message.contains("CONNECTION_FAILED"),
+            "{statement} on {profile} must reach the connection step: {message}"
+        );
+    }
+}
+
+#[test]
 fn protected_profile_refuses_set_merge_and_cte_erasure_for_exec_and_explain() {
     let temp = TempDir::new();
     let dir = temp.path();

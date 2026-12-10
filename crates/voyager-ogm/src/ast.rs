@@ -1635,7 +1635,19 @@ fn sanitize_statement_for_dialect(statement: &str, dialect: LexDialect) -> Optio
     Some(out)
 }
 
+/// Clause keywords that can never name a procedure after `CALL`.
+const PROCEDURE_CLAUSE_KEYWORDS: &[&str] = &[
+    "ALTER", "AS", "CALL", "CREATE", "DELETE", "DETACH", "DROP", "FINISH", "FOREACH", "INSERT",
+    "LIMIT", "LOAD", "MATCH", "MERGE", "OPTIONAL", "ORDER", "REMOVE", "RETURN", "SET", "SHOW",
+    "SKIP", "TRUNCATE", "UNION", "UNWIND", "UPDATE", "UPSERT", "USE", "WHERE", "WITH", "YIELD",
+];
+
+fn is_procedure_clause_keyword(word: &str) -> bool {
+    PROCEDURE_CLAUSE_KEYWORDS.contains(&word.to_ascii_uppercase().as_str())
+}
+
 fn parse_statement_procedure(chars: &[char], mut index: usize) -> (String, usize) {
+    let clause_index = index;
     let mut name = String::new();
     loop {
         while index < chars.len() && chars[index].is_whitespace() {
@@ -1648,10 +1660,14 @@ fn parse_statement_procedure(chars: &[char], mut index: usize) -> (String, usize
         if start == index {
             return (name, index);
         }
+        let segment: String = chars[start..index].iter().collect();
+        if name.is_empty() && is_procedure_clause_keyword(&segment) {
+            return (String::new(), clause_index);
+        }
         if !name.is_empty() {
             name.push('.');
         }
-        name.extend(chars[start..index].iter());
+        name.push_str(&segment);
         let mut next = index;
         while next < chars.len() && chars[next].is_whitespace() {
             next += 1;
@@ -2045,7 +2061,9 @@ fn scan_set_clause_destructive(
                     .iter()
                     .collect::<String>()
                     .to_ascii_uppercase();
-                if is_set_clause_terminator(&word) {
+                let call_is_assignment_target =
+                    word == "CALL" && set_word_is_assignment_target(chars, word_end);
+                if is_set_clause_terminator(&word) && !call_is_assignment_target {
                     if set_item_is_destructive(&chars[item_start..word_start], allow_entity_replace)
                     {
                         destructive = true;
@@ -2064,6 +2082,20 @@ fn scan_set_clause_destructive(
         destructive = true;
     }
     (destructive, chars.len())
+}
+
+/// Returns `true` when the `SET` word that ends at `index` is an assignment
+/// target rather than the start of the next clause: it is followed by `.`, `=`,
+/// or `+=`.
+fn set_word_is_assignment_target(chars: &[char], mut index: usize) -> bool {
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    match chars.get(index) {
+        Some('.') | Some('=') => true,
+        Some('+') => chars.get(index + 1) == Some(&'='),
+        _ => false,
+    }
 }
 
 /// Returns the leading clause of the first data-modifying SQL CTE body.
@@ -2185,6 +2217,34 @@ fn classify_sanitized_mutations(
         match word.as_str() {
             "CALL" => {
                 recognized = true;
+                if let Some((procedure, next)) = parse_statement_detach_procedure(&chars, index) {
+                    // `DETACH` is a clause keyword, but the earlier classifier read
+                    // a `call` followed by `DETACH` as a call to a procedure named
+                    // `DETACH` and reported it as destructive. Keep that verdict for
+                    // this spelling.
+                    if procedure_is_mutating(None, &procedure) && mutation_clause.is_none() {
+                        mutation_clause = Some("CALL");
+                    }
+                    if procedure_is_destructive(None, &procedure) && destructive_clause.is_none() {
+                        destructive_clause = Some("CALL");
+                    }
+                    // A dotted `DETACH.<name>` was two tokens to the earlier
+                    // classifier: it read the leading `DETACH` as a mutating
+                    // clause and reported the statement as mutating even when the
+                    // rest of the name is not a mutating procedure. Keep that
+                    // verdict for this spelling so the dotted form is never
+                    // weaker than it was.
+                    if procedure.contains('.') && mutation_clause.is_none() {
+                        mutation_clause = Some("DETACH DELETE");
+                    }
+                    index = next;
+                    continue;
+                }
+                if !statement_call_starts_clause(&chars, index) {
+                    // `call` used as a name: an ordinary word, so the word that
+                    // follows is classified as the clause it spells.
+                    continue;
+                }
                 let (procedure, next) = parse_statement_procedure(&chars, index);
                 index = next;
                 if !procedure.is_empty() {
@@ -2561,6 +2621,83 @@ fn statement_procedure_call_follows(chars: &[char], mut index: usize) -> bool {
     }
     let (word, _) = next_statement_word(chars, index);
     word == "YIELD"
+}
+
+/// Parses a procedure name after `CALL` when its first segment is `DETACH`.
+///
+/// `DETACH` is a clause keyword, so `parse_statement_procedure` refuses it as a
+/// procedure name. The earlier classifier accepted it and reported a destructive
+/// call, so this keeps that verdict without changing the shared parser.
+///
+/// A dotted `DETACH.<name>` is returned as the whole name, so a real procedure
+/// call keeps the verdict of the name. When that name is not itself a mutating
+/// procedure, the caller also keeps the earlier classifier's `DETACH` mutation
+/// verdict for the leading word, so the dotted spelling is never weaker than it
+/// was.
+fn parse_statement_detach_procedure(chars: &[char], index: usize) -> Option<(String, usize)> {
+    let (first, after) = next_statement_word(chars, index);
+    if first != "DETACH" {
+        return None;
+    }
+    let mut next = after;
+    while next < chars.len() && chars[next].is_whitespace() {
+        next += 1;
+    }
+    if next < chars.len() && chars[next] == '.' {
+        let (rest, end) = parse_statement_procedure(chars, next + 1);
+        if !rest.is_empty() {
+            return Some((format!("{first}.{rest}"), end));
+        }
+    }
+    Some((first, after))
+}
+
+/// Returns `true` when the `call` word that ends at `index` starts a procedure
+/// clause rather than being an identifier or alias that happens to be spelled
+/// `call`.
+///
+/// A procedure clause is either a subquery (`CALL { ... }` or `CALL (vars) { ... }`)
+/// or a procedure name followed by an argument list or by the end of a standalone
+/// call (`;`, end of statement, `YIELD`, or a following clause keyword).
+fn statement_call_starts_clause(chars: &[char], index: usize) -> bool {
+    let mut next = index;
+    while next < chars.len() && chars[next].is_whitespace() {
+        next += 1;
+    }
+    if next >= chars.len() {
+        return false;
+    }
+    if chars[next] == '{' {
+        return true;
+    }
+    if chars[next] == '(' {
+        let Some(after_paren) = skip_balanced_delimiters(chars, next, '(', ')') else {
+            return false;
+        };
+        let mut brace = after_paren;
+        while brace < chars.len() && chars[brace].is_whitespace() {
+            brace += 1;
+        }
+        return brace < chars.len() && chars[brace] == '{';
+    }
+    let (procedure, after) = parse_statement_procedure(chars, next);
+    if procedure.is_empty() {
+        return false;
+    }
+    statement_standalone_call_ends(chars, after)
+}
+
+/// Returns `true` when the name parsed after `CALL` is followed by an argument
+/// list, `;`, end of statement, `YIELD`, or the next clause keyword.
+fn statement_standalone_call_ends(chars: &[char], mut index: usize) -> bool {
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    if index >= chars.len() || chars[index] == '(' || chars[index] == ';' {
+        return true;
+    }
+    let (word, _) = next_statement_word(chars, index);
+    word == "YIELD" || is_procedure_clause_keyword(&word)
 }
 
 /// Skips a comment, quoted token, or dollar-quoted string in SQL outer syntax.

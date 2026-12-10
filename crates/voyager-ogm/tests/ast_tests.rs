@@ -1481,3 +1481,306 @@ fn test_governance_allows_new_read_forms_and_blocks_destructive_inside_each() {
         );
     }
 }
+
+/// A variable or alias named `call` is an ordinary word: the clause that follows
+/// it is classified instead of being consumed as a procedure name.
+#[test]
+fn test_classify_identifier_named_call_before_destructive_clause() {
+    for (statement, clause) in [
+        (
+            "MATCH (n:L {id: 1}) WITH n AS call SET n.p = null RETURN call",
+            "SET",
+        ),
+        (
+            "MATCH (n:L {id: 1}) WITH n AS Call SET n.p = null RETURN call",
+            "SET",
+        ),
+        (
+            "MATCH (n:L {id: 1}) WITH n AS CALL SET n.p = null RETURN call",
+            "SET",
+        ),
+        (
+            "MATCH (n:L {id: 1}) WITH n AS `call` SET `call`.p = null",
+            "SET",
+        ),
+        (
+            "MATCH (n:L {id: 1}) WITH n AS `call`\nSET `call`.p = null",
+            "SET",
+        ),
+        (
+            "MATCH (n:L {id: 1}) WITH n AS `call` // note\nSET `call`.p = null",
+            "SET",
+        ),
+        (
+            "MATCH (n:L {id: 1}) WITH n AS `call` /* note */ SET `call`.p = null",
+            "SET",
+        ),
+        (
+            "MATCH (n:L {id: 1}) WITH n AS `call` SET `call` = {id: 1}",
+            "SET",
+        ),
+        (
+            "MATCH (n) UNWIND [1] AS call SET n.p = null RETURN n",
+            "SET",
+        ),
+        ("MATCH (n:L {id: 1}) WITH n AS call DELETE call", "DELETE"),
+        (
+            "MATCH (n:L {id: 1}) WITH n AS Call DETACH DELETE call",
+            "CALL",
+        ),
+        ("MATCH (n:L {id: 1}) WITH n AS CALL REMOVE call.p", "REMOVE"),
+        (
+            "MATCH (n) WITH n AS call CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'DELETE n', {})",
+            "CALL",
+        ),
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            info.contains_mutation,
+            "{statement} must be classified as mutating: {info:?}"
+        );
+        assert!(
+            info.contains_destructive_mutation,
+            "{statement} must be classified as destructive: {info:?}"
+        );
+        assert_eq!(
+            info.mutation_clause,
+            Some(clause),
+            "{statement} must be attributed to {clause}: {info:?}"
+        );
+        assert_eq!(
+            info.destructive_clause,
+            Some(clause),
+            "{statement} must attribute destruction to {clause}: {info:?}"
+        );
+        assert!(
+            info.recognized,
+            "{statement} must stay recognized: {info:?}"
+        );
+    }
+}
+
+/// The `SET` example from the task: the target is itself spelled `call`. The
+/// `SET` scanner must treat that word as an assignment target, not a clause
+/// boundary.
+#[test]
+fn test_classify_identifier_named_call_set_target_is_destructive() {
+    for statement in [
+        "MATCH (n:L {id: 1}) WITH n AS call SET call.p = null RETURN call",
+        "MATCH (n:L {id: 1}) WITH n AS call SET call = {id: 1} RETURN call",
+        "MATCH (n:L {id: 1}) WITH n AS call SET call += {p: null} RETURN call",
+        "MATCH (n:L {id: 1}) WITH n AS Call SET Call.p = null RETURN Call",
+        "MATCH (n:L {id: 1}) WITH n AS CALL SET CALL = {id: 1} RETURN CALL",
+        "MATCH (n) SET call.p = null",
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            info.contains_mutation,
+            "{statement} must be classified as mutating: {info:?}"
+        );
+        assert!(
+            info.contains_destructive_mutation,
+            "{statement} must be classified as destructive: {info:?}"
+        );
+        assert_eq!(
+            info.mutation_clause,
+            Some("SET"),
+            "{statement} must be attributed to SET: {info:?}"
+        );
+        assert_eq!(
+            info.destructive_clause,
+            Some("SET"),
+            "{statement} must attribute destruction to SET: {info:?}"
+        );
+        assert!(
+            info.recognized,
+            "{statement} must stay recognized: {info:?}"
+        );
+    }
+
+    // A real procedure clause after a non-destructive `SET` item is unchanged.
+    for statement in [
+        "MATCH (n) SET n.p = 1 CALL db.labels()",
+        "MATCH (n) SET n.p = 1 CALL { MATCH (m) RETURN m }",
+        "MATCH (n) SET n.p = 1 RETURN n",
+        "MATCH (n) WITH n AS call SET call += {id: 1} RETURN call",
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            info.contains_mutation,
+            "{statement} must stay mutating: {info:?}"
+        );
+        assert!(
+            !info.contains_destructive_mutation,
+            "{statement} must stay non-destructive: {info:?}"
+        );
+        assert_eq!(
+            info.mutation_clause,
+            Some("SET"),
+            "{statement} must stay attributed to SET: {info:?}"
+        );
+    }
+}
+
+/// `DETACH` without `DELETE` after a name spelled `call` keeps the destructive
+/// verdict the classifier gave it before clause keywords were excluded from
+/// procedure names.
+#[test]
+fn test_classify_detach_after_identifier_named_call_keeps_previous_verdict() {
+    for statement in [
+        "MATCH (n) WITH n AS call DETACH foo",
+        "MATCH (n:Zz) WITH n AS call DETACH(1)",
+        "MATCH (n:Zz) WITH n AS call DETACH;",
+        "MATCH (n:Zz) WITH n AS CALL DETACH",
+        "UNWIND [1] AS call DETACH YIELD x",
+        "CALL db.labels() YIELD call DETACH",
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            info.contains_mutation,
+            "{statement} must stay mutating: {info:?}"
+        );
+        assert!(
+            info.contains_destructive_mutation,
+            "{statement} must stay destructive: {info:?}"
+        );
+        assert_eq!(
+            info.mutation_clause,
+            Some("CALL"),
+            "{statement} must keep the CALL attribution: {info:?}"
+        );
+        assert_eq!(
+            info.destructive_clause,
+            Some("CALL"),
+            "{statement} must keep the CALL attribution: {info:?}"
+        );
+        assert!(
+            info.recognized,
+            "{statement} must stay recognized: {info:?}"
+        );
+    }
+}
+
+/// A dotted `DETACH.<name>` after a name spelled `call` keeps the previous
+/// verdict: the statement is mutating because of the `DETACH` word, and the
+/// dotted name itself is not a known mutating procedure.
+#[test]
+fn test_classify_dotted_detach_after_identifier_named_call_keeps_previous_verdict() {
+    for statement in [
+        "MATCH (n) WITH n AS call CALL detach.p",
+        "MATCH (n) WITH n AS Call CALL DETACH.p()",
+        "MATCH (n:Zz) WITH n AS CALL CALL detach . foo",
+        "MATCH (n:Zz) WITH n AS call\nCALL detach.labels YIELD x",
+        "UNWIND [1] AS call CALL detach.p",
+        "CALL db.labels() YIELD call CALL detach.p RETURN n",
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            info.contains_mutation,
+            "{statement} must stay mutating: {info:?}"
+        );
+        assert!(
+            !info.contains_destructive_mutation,
+            "{statement} must stay non-destructive: {info:?}"
+        );
+        assert_eq!(
+            info.mutation_clause,
+            Some("DETACH DELETE"),
+            "{statement} must keep the previous attribution: {info:?}"
+        );
+        assert!(
+            info.recognized,
+            "{statement} must stay recognized: {info:?}"
+        );
+    }
+}
+
+/// A dotted `DETACH.<name>` in a real procedure call keeps the verdict of the
+/// whole name, and a plain non-mutating dotted name is mutating like the
+/// `DETACH` clause word it starts with.
+#[test]
+fn test_classify_dotted_detach_procedure_keeps_whole_name_verdict() {
+    let info = classify_statement_mutations("CALL detach.deleteAll");
+    assert!(info.contains_mutation, "{info:?}");
+    assert!(info.contains_destructive_mutation, "{info:?}");
+    assert_eq!(info.mutation_clause, Some("CALL"), "{info:?}");
+    assert_eq!(info.destructive_clause, Some("CALL"), "{info:?}");
+
+    let info = classify_statement_mutations("CALL detach.p");
+    assert!(info.contains_mutation, "{info:?}");
+    assert!(!info.contains_destructive_mutation, "{info:?}");
+    assert_eq!(info.mutation_clause, Some("DETACH DELETE"), "{info:?}");
+}
+
+/// Identifier positions named `call` never start a procedure clause.
+#[test]
+fn test_classify_identifier_positions_named_call_are_not_procedure_clauses() {
+    for statement in [
+        "MATCH (n) RETURN n.call AS call",
+        "MATCH (n) WHERE n.call = 1 RETURN n",
+        "MATCH (n) RETURN (call)",
+        "MATCH (n) RETURN {call: 1} AS m",
+        "MATCH (n) RETURN coalesce(call, 1) AS v",
+        "MATCH (n) WITH n AS call RETURN n",
+        "CALL db.labels() YIELD call RETURN call",
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            !info.contains_mutation,
+            "{statement} must not be mutating: {info:?}"
+        );
+        assert!(
+            !info.contains_destructive_mutation,
+            "{statement} must not be destructive: {info:?}"
+        );
+        assert!(
+            info.recognized,
+            "{statement} must stay recognized: {info:?}"
+        );
+    }
+}
+
+/// Procedure clauses keep their verdicts, including after a real alias.
+#[test]
+fn test_governance_procedure_clauses_unchanged_by_identifier_named_call() {
+    for statement in [
+        "CALL db.labels()",
+        "call db.labels()",
+        "CALL db.labels YIELD label RETURN label",
+        "CALL db.labels() YIELD label RETURN label",
+        "CALL { MATCH (n) RETURN n } RETURN n",
+        "MATCH (n) CALL (n) { MATCH (n) RETURN n } RETURN n",
+    ] {
+        let info = classify_statement_governance(statement);
+        assert!(
+            info.recognized,
+            "{statement} must stay recognized as a read: {info:?}"
+        );
+        assert!(
+            !info.contains_destructive_mutation,
+            "{statement} must not be destructive: {info:?}"
+        );
+    }
+
+    for statement in [
+        "CALL { MATCH (n) DELETE n }",
+        "MATCH (n) CALL (n) { DETACH DELETE n }",
+        "CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'DELETE n', {})",
+        "CALL apoc.cypher.runWrite('CREATE (n:Zz)')",
+        "MATCH (n) WITH n AS call CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'DELETE n', {})",
+    ] {
+        let info = classify_statement_governance(statement);
+        assert!(
+            info.contains_mutation,
+            "{statement} must stay mutating: {info:?}"
+        );
+        assert!(
+            info.contains_destructive_mutation,
+            "{statement} must stay destructive: {info:?}"
+        );
+    }
+
+    let alias_set = classify_statement_governance("MATCH (n) WITH n AS call SET n.p = null");
+    assert!(alias_set.contains_destructive_mutation, "{alias_set:?}");
+    assert_eq!(alias_set.destructive_clause, Some("SET"), "{alias_set:?}");
+}

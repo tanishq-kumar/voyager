@@ -733,6 +733,41 @@ class TestBulkGovernance:
         finally:
             session.close()
 
+    @pytest.mark.parametrize(
+        "statement",
+        [
+            "MATCH (n:ZzClsOffline) WITH n AS call SET call.p = null RETURN call",
+            "MATCH (n:ZzClsOffline) WITH n AS call SET call = {id: 1} RETURN call",
+            "MATCH (n:ZzClsOffline) WITH n AS call SET call += {p: null} RETURN call",
+            "MATCH (n:ZzClsOffline) WITH n AS call SET `call`.p = null RETURN call",
+            "MATCH (n:ZzClsOffline) WITH n AS call SET `call` = {id: 1} RETURN call",
+            "MATCH (n:ZzClsOffline) WITH n AS call DELETE call",
+            "MATCH (n:ZzClsOffline) WITH n AS Call DETACH DELETE `call`",
+            "MATCH (n:ZzClsOffline) WITH n AS CALL REMOVE call.p",
+            "MATCH (n:ZzClsOffline) WITH n AS call CALL apoc.periodic.iterate('MATCH (n) RETURN n', 'DELETE n', {})",
+        ],
+    )
+    def test_protected_blocks_destructive_clause_after_identifier_named_call(
+        self, statement: str
+    ) -> None:
+        session = Session(_ExplodingBridge(), protected=True)
+        try:
+            with pytest.raises(VoyagerError) as exc_info:
+                session.run_bulk(_destructive_bulk_plan(statement))
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+        finally:
+            session.close()
+
+    def test_protected_allows_read_with_identifier_named_call(self) -> None:
+        session = Session(MockBridge(), protected=True)
+        try:
+            metrics = session.run_bulk(
+                _destructive_bulk_plan("MATCH (n:ZzClsOffline) RETURN n.call AS call")
+            )
+            assert metrics.total_records == 1
+        finally:
+            session.close()
+
     def test_protected_allows_non_destructive_bulk_plan(self) -> None:
         session = Session(MockBridge(), protected=True)
         try:
