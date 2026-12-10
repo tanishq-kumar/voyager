@@ -223,7 +223,9 @@ fn corpus_and_seed_queries_match_branch_base_snapshot() {
             ));
             continue;
         };
-        let text = fs::read_to_string(path).unwrap();
+        // The snapshot was taken from LF checkouts; Windows checkouts may
+        // convert the corpus files to CRLF, which would change every digest.
+        let text = fs::read_to_string(path).unwrap().replace("\r\n", "\n");
         let syntax = if expected.is_cypher {
             GovernanceSyntax::Cypher
         } else {
