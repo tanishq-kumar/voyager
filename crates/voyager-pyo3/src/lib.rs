@@ -16,10 +16,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 pub(crate) use errors::{
-    VoyagerError, ddl_err_to_py as to_py_schema_err, emit_driver_warnings, emit_user_warning,
-    make_input_value_err, make_native_transaction_err, make_unexpected_option_err,
-    make_voyager_err, net_err_to_py, spec_err_to_py as spec_error_to_py,
-    spec_export_err_to_py as map_spec_export_error,
+    VoyagerError, core_err_to_py, ddl_err_to_py as to_py_schema_err, emit_driver_warnings,
+    emit_user_warning, make_input_value_err, make_native_transaction_err,
+    make_unexpected_option_err, make_voyager_err, net_err_to_py,
+    spec_err_to_py as spec_error_to_py, spec_export_err_to_py as map_spec_export_error,
 };
 use values::{py_dict_to_params, record_batch_to_py_dicts, result_rows_to_py_dicts};
 
@@ -2065,10 +2065,34 @@ fn topology_to_py_dict<'py>(
     Ok(result)
 }
 
+fn topology_from_query_and_optional_dialect(
+    query: &str,
+    dialect: Option<&str>,
+) -> PyResult<GraphTopology> {
+    match dialect {
+        Some(raw) => {
+            let parsed = raw
+                .parse::<voyager_ogm::Dialect>()
+                .map_err(core_err_to_py)?;
+            Ok(GraphTopology::from_query_str_for_dialect(query, parsed))
+        }
+        None => Ok(GraphTopology::from_query_str(query)),
+    }
+}
+
 /// Extracts graph node and edge topology from a raw query string without external parsers.
+///
+/// When `dialect` is omitted, SQL/PGQ and AGE forms are inferred and other queries use
+/// dialect-neutral rules that treat `--` as a line comment; pass `dialect="cypher"` for
+/// undirected Cypher patterns such as `(a)--(b)`.
 #[pyfunction]
-fn extract_topology_from_query<'py>(query: &str, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-    let topology = GraphTopology::from_query_str(query);
+#[pyo3(signature = (query, dialect=None))]
+fn extract_topology_from_query<'py>(
+    query: &str,
+    dialect: Option<&str>,
+    py: Python<'py>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let topology = topology_from_query_and_optional_dialect(query, dialect)?;
     topology_to_py_dict(&topology, py)
 }
 
@@ -2126,14 +2150,17 @@ fn conformance_report_to_py_dict<'py>(
 }
 
 /// Validates a raw query string against the schema registry.
+///
+/// Pass `dialect="cypher"` for undirected Cypher patterns such as `(a)--(b)`.
 #[pyfunction]
-#[pyo3(signature = (query, registry=None))]
+#[pyo3(signature = (query, registry=None, dialect=None))]
 fn validate_query_against_schema<'py>(
     query: &str,
     registry: Option<&PyNativeSchemaRegistry>,
+    dialect: Option<&str>,
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let topology = GraphTopology::from_query_str(query);
+    let topology = topology_from_query_and_optional_dialect(query, dialect)?;
     let reg = match registry {
         Some(r) => r.registry(),
         None => global_schema_registry(),
@@ -8612,9 +8639,16 @@ impl PyNativeSchemaRegistry {
     }
 
     /// Validates a query string against this schema registry instance.
-    #[pyo3(signature = (query))]
-    fn validate_query<'py>(&self, query: &str, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let topology = GraphTopology::from_query_str(query);
+    ///
+    /// Pass `dialect="cypher"` for undirected Cypher patterns such as `(a)--(b)`.
+    #[pyo3(signature = (query, dialect=None))]
+    fn validate_query<'py>(
+        &self,
+        query: &str,
+        dialect: Option<&str>,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let topology = topology_from_query_and_optional_dialect(query, dialect)?;
         let report = self.registry().validate_topology(&topology);
         conformance_report_to_py_dict(&report, py)
     }

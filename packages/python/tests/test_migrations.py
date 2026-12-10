@@ -422,9 +422,30 @@ def test_raw_cypher_targets_without_dialect_and_default_database_hash(tmp_path: 
         plan_migrations_offline(raw_dir, "neo4j_community")["plan_hash"]
         == plan_migrations_offline(raw_dir, "neo4j_community", database="neo4j")["plan_hash"]
     )
+
+    # PostgreSQL 19 uses standard_conforming_strings = on, so a Cypher `\'` escape is an
+    # unterminated SQL string literal and fails closed instead of consuming to EOF.
+    with pytest.raises(VoyagerError) as exc_pg:
+        plan_migrations_offline(raw_dir, "postgres19")
+    assert exc_pg.value.code == "MIGRATION_ERROR"
+
+    sql_dir = tmp_path / "raw_sql"
+    sql_dir.mkdir()
+    (sql_dir / "0001_raw.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "0001_raw",
+                "parent": None,
+                "upgrade": [{"kind": "raw", "statement": "SELECT 1 AS x;"}],
+                "downgrade": [],
+            }
+        ),
+        encoding="utf-8",
+    )
     assert (
-        plan_migrations_offline(raw_dir, "postgres19")["plan_hash"]
-        == plan_migrations_offline(raw_dir, "postgres19", database="postgres")["plan_hash"]
+        plan_migrations_offline(sql_dir, "postgres19")["plan_hash"]
+        == plan_migrations_offline(sql_dir, "postgres19", database="postgres")["plan_hash"]
     )
 
 
@@ -442,3 +463,59 @@ def test_live_required_helper_fails_instead_of_skipping() -> None:
 
     with pytest.raises(pytest.fail.Exception, match="VOYAGER_LIVE_REQUIRED"):
         test_live_migrations._require_reachable("ClosedTestEngine", closed_port, required=True)
+
+
+def test_protected_plan_blocks_destructive_string_and_escape_bodies(tmp_path: Path) -> None:
+    sql_cases = [
+        ("inline_do_str", "raw", "DO 'BEGIN DROP TABLE zz_lexfix8_t; END'"),
+        ("inline_do_esc", "raw", "DO E'BEGIN DROP TABLE zz_lexfix8_t; END'"),
+        ("rawfile_do_str", "raw_file", "DO 'BEGIN DROP TABLE zz_lexfix8_t; END';\n"),
+        ("rawfile_do_esc", "raw_file", "DO E'BEGIN DROP TABLE zz_lexfix8_t; END';\n"),
+    ]
+    for name, kind, body in sql_cases:
+        mig_dir = tmp_path / name
+        mig_dir.mkdir()
+        if kind == "raw":
+            step = {"kind": "raw", "dialect": "sql", "statements": [body]}
+        else:
+            (mig_dir / "step.sql").write_text(body, encoding="utf-8")
+            step = {"kind": "raw_file", "dialect": "sql", "path": "step.sql"}
+        (mig_dir / "0001_init.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "0001_init",
+                    "parent": None,
+                    "upgrade": [step],
+                    "downgrade": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(VoyagerError) as exc_info:
+            plan_migrations_offline(mig_dir, "postgres19", protected=True)
+        assert exc_info.value.code == "MIGRATION_GUARDRAIL_BLOCKED", name
+
+    cypher_dir = tmp_path / "cypher_apoc_runwrite"
+    cypher_dir.mkdir()
+    (cypher_dir / "0001_init.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "0001_init",
+                "parent": None,
+                "upgrade": [
+                    {
+                        "kind": "raw",
+                        "dialect": "cypher",
+                        "statements": ["CALL apoc.cypher.runWrite('MATCH (n) DETACH DELETE n')"],
+                    }
+                ],
+                "downgrade": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(VoyagerError) as exc_cypher:
+        plan_migrations_offline(cypher_dir, "neo4j_community", protected=True)
+    assert exc_cypher.value.code == "MIGRATION_GUARDRAIL_BLOCKED"

@@ -1482,6 +1482,737 @@ fn test_governance_allows_new_read_forms_and_blocks_destructive_inside_each() {
     }
 }
 
+#[test]
+fn test_governance_dollar_after_digit_nbsp_and_age_body_escapes() {
+    use voyager_ogm::ast::{
+        GovernanceSyntax, classify_statement_governance, classify_statement_governance_for_syntax,
+        classify_statement_mutations,
+    };
+
+    // 1. PostgreSQL lexes `1$$a$$` as `1` followed by dollar-quoted string `$$a$$`.
+    let digit_dollar_read =
+        classify_statement_governance_for_syntax("SELECT 1$$a$$", GovernanceSyntax::Sql);
+    assert!(digit_dollar_read.recognized, "{digit_dollar_read:?}");
+    assert!(!digit_dollar_read.contains_destructive_mutation);
+
+    let digit_dollar_destructive = classify_statement_governance_for_syntax(
+        "SELECT 1$$DELETE FROM zz_t$$",
+        GovernanceSyntax::Sql,
+    );
+    assert!(
+        digit_dollar_destructive.contains_destructive_mutation,
+        "1$$DELETE FROM zz_t$$ must catch DELETE: {digit_dollar_destructive:?}"
+    );
+    assert!(
+        classify_statement_governance("SELECT 1$$DELETE FROM zz_t$$").contains_destructive_mutation
+    );
+
+    // 2. NBSP (U+00A0) is NOT whitespace in PostgreSQL (`SELECT\u{00A0}1` fails closed in Sql),
+    // while it IS Unicode whitespace in Cypher and must not by itself make dual-dialect
+    // statements (`Unknown` / `classify_statement_mutations`) unrecognized.
+    let nbsp_sql =
+        classify_statement_governance_for_syntax("SELECT\u{00A0}1", GovernanceSyntax::Sql);
+    assert!(
+        !nbsp_sql.recognized,
+        "NBSP must fail closed in SQL: {nbsp_sql:?}"
+    );
+
+    let nbsp_unknown = classify_statement_governance("SELECT\u{00A0}1");
+    assert!(
+        nbsp_unknown.recognized && !nbsp_unknown.contains_mutation,
+        "Cypher whitespace alone must not fail Unknown governance: {nbsp_unknown:?}"
+    );
+
+    let nbsp_cypher =
+        classify_statement_governance_for_syntax("RETURN\u{00A0}1", GovernanceSyntax::Cypher);
+    assert!(
+        nbsp_cypher.recognized,
+        "NBSP is Unicode whitespace in Cypher: {nbsp_cypher:?}"
+    );
+
+    // 3. Unknown syntax fails closed on nested block comments (`/* /* */ */`) and errors.
+    let unknown_nested = classify_statement_governance("RETURN 1 /* /* */ */");
+    assert!(
+        !unknown_nested.recognized,
+        "Unknown must reject nested block comment: {unknown_nested:?}"
+    );
+
+    // 4. AGE `cypher()` bodies use CYPHER_AGE_BODY: both `''`/`""` and `\'`/`\"` work,
+    // and NBSP inside the AGE body is NOT whitespace (fails closed).
+    for age_ok in [
+        "SELECT * FROM cypher('g', $$MATCH (n) WHERE n.s = 'a''b' RETURN n$$) AS (a agtype)",
+        "SELECT * FROM cypher('g', $$MATCH (n) WHERE n.s = 'a\\'b' RETURN n$$) AS (a agtype)",
+        "SELECT * FROM cypher('g', $$MATCH (n) WHERE n.s = \"a\"\"b\" RETURN n$$) AS (a agtype)",
+        "SELECT * FROM cypher('g', $$MATCH (n) WHERE n.s = \"a\\\"b\" RETURN n$$) AS (a agtype)",
+    ] {
+        let info = classify_statement_governance_for_syntax(age_ok, GovernanceSyntax::Sql);
+        assert!(
+            info.recognized,
+            "AGE body must be recognized: {age_ok}: {info:?}"
+        );
+        assert!(!info.contains_destructive_mutation);
+    }
+
+    for age_bad in [
+        "SELECT * FROM cypher('g', $$MATCH (n) WHERE n.s = 'a''b' DETACH DELETE n$$) AS (a agtype)",
+        "SELECT * FROM cypher('g', $$RETURN\u{00A0}1$$) AS (a agtype)",
+        "SELECT * FROM cypher('g', $$MATCH (n) WHERE n.s = 'unterminated$$) AS (a agtype)",
+    ] {
+        let info = classify_statement_governance_for_syntax(age_bad, GovernanceSyntax::Sql);
+        assert!(
+            info.contains_destructive_mutation || !info.recognized,
+            "AGE body must be blocked: {age_bad}: {info:?}"
+        );
+    }
+
+    // 5. Quoted procedure names, BOM/NBSP-prefixed statements, and trailing-comma SET lists.
+    for cypher_quoted_ok in [
+        "CALL `db.labels`()",
+        "CALL `db`.`labels`()",
+        "CALL `mg.procedures`() YIELD name RETURN name",
+    ] {
+        let info =
+            classify_statement_governance_for_syntax(cypher_quoted_ok, GovernanceSyntax::Cypher);
+        assert!(
+            info.recognized && !info.contains_mutation && !info.contains_destructive_mutation,
+            "backticked read-only Cypher procedure must be allowed: {cypher_quoted_ok}: {info:?}"
+        );
+    }
+    let cypher_quoted_destructive = classify_statement_governance_for_syntax(
+        "MATCH (n) CALL `apoc.nodes.delete`(1)",
+        GovernanceSyntax::Cypher,
+    );
+    assert!(
+        !cypher_quoted_destructive.recognized
+            && cypher_quoted_destructive.contains_destructive_mutation,
+        "backticked destructive procedure must be blocked: {cypher_quoted_destructive:?}"
+    );
+    assert!(
+        !classify_statement_governance_for_syntax("CALL \"db.labels\"()", GovernanceSyntax::Sql,)
+            .recognized
+    );
+    assert!(
+        classify_statement_mutations("CALL \"db.labels\"()").recognized,
+        "mutation classifier keeps double-quoted CALL recognized as on origin/main"
+    );
+    let nbsp_cypher_read_gov =
+        classify_statement_governance("MATCH\u{00A0}(n)\u{00A0}RETURN\u{00A0}n");
+    assert!(
+        nbsp_cypher_read_gov.recognized
+            && !nbsp_cypher_read_gov.contains_mutation
+            && !nbsp_cypher_read_gov.contains_destructive_mutation,
+        "NBSP-separated Cypher read must stay recognized in Unknown: {nbsp_cypher_read_gov:?}"
+    );
+    assert!(!classify_statement_governance("\u{FEFF}SELECT 1").recognized);
+    let nbsp_cypher_read_mut =
+        classify_statement_mutations("MATCH\u{00A0}(n)\u{00A0}RETURN\u{00A0}n");
+    assert!(
+        nbsp_cypher_read_mut.recognized
+            && !nbsp_cypher_read_mut.contains_mutation
+            && !nbsp_cypher_read_mut.contains_destructive_mutation,
+        "NBSP-separated Cypher read must stay recognized in mutations: {nbsp_cypher_read_mut:?}"
+    );
+    assert!(!classify_statement_mutations("\u{FEFF}SELECT 1").recognized);
+    assert!(classify_statement_mutations("SELECT\u{00A0}1").recognized);
+    assert!(
+        classify_statement_mutations("MATCH (n) SET n.p = [1, ]").contains_destructive_mutation
+    );
+
+    // 6. Fail-closed regression cases: leading/embedded invisible/format/space-like chars
+    // glued to keywords and `1$$...$$` dollar-quote shapes must never become safer than origin/main.
+    for nbsp_drop in ["\u{00A0}DROP TABLE t", "DROP\u{00A0}TABLE t"] {
+        let mut_info = classify_statement_mutations(nbsp_drop);
+        assert!(
+            mut_info.contains_destructive_mutation && mut_info.destructive_clause == Some("DROP"),
+            "classify_statement_mutations must keep {nbsp_drop:?} destructive: {mut_info:?}"
+        );
+        let gov_unknown = classify_statement_governance(nbsp_drop);
+        assert!(
+            gov_unknown.contains_destructive_mutation && !gov_unknown.recognized,
+            "classify_statement_governance must block {nbsp_drop:?}: {gov_unknown:?}"
+        );
+        let gov_sql = classify_statement_governance_for_syntax(nbsp_drop, GovernanceSyntax::Sql);
+        assert!(
+            gov_sql.contains_destructive_mutation && !gov_sql.recognized,
+            "Sql governance must block {nbsp_drop:?}: {gov_sql:?}"
+        );
+    }
+    for destructive_prefix in [
+        "\u{FEFF}DROP TABLE t",
+        "\u{200B}DROP TABLE t",
+        "\u{200C}DROP TABLE t",
+        "\u{200D}DROP TABLE t",
+        "\u{2060}DROP TABLE t",
+        "MATCH (n) \u{FEFF}DELETE n",
+        "MATCH (n) WHERE n.x = $\u{200B}DROP RETURN n",
+        "CALL \u{200B}DROP()",
+    ] {
+        let mut_info = classify_statement_mutations(destructive_prefix);
+        assert!(
+            mut_info.contains_destructive_mutation && !mut_info.recognized,
+            "classify_statement_mutations must flag and fail closed on {destructive_prefix:?}: {mut_info:?}"
+        );
+        let gov_unknown = classify_statement_governance(destructive_prefix);
+        assert!(
+            gov_unknown.contains_destructive_mutation && !gov_unknown.recognized,
+            "classify_statement_governance must flag and fail closed on {destructive_prefix:?}: {gov_unknown:?}"
+        );
+        let gov_sql =
+            classify_statement_governance_for_syntax(destructive_prefix, GovernanceSyntax::Sql);
+        assert!(
+            gov_sql.contains_destructive_mutation && !gov_sql.recognized,
+            "Sql governance must flag and fail closed on {destructive_prefix:?}: {gov_sql:?}"
+        );
+    }
+
+    for invisible_read in [
+        "MATCH (n) RETURN n.\u{200B}x",
+        "MATCH (n) RETURN n.\u{2060}x",
+        "MATCH (n) WHERE n.x = $\u{200C}x RETURN n",
+        "MATCH (n) SET n.\u{200B}p = 1",
+        "CALL db.\u{200B}labels()",
+    ] {
+        assert!(
+            !classify_statement_mutations(invisible_read).recognized,
+            "mutations must fail closed on {invisible_read:?}"
+        );
+        assert!(
+            !classify_statement_governance(invisible_read).recognized,
+            "governance must fail closed on {invisible_read:?}"
+        );
+    }
+
+    let age_invisible = classify_statement_governance_for_syntax(
+        "SELECT * FROM cypher('g', $$ MATCH (n) RETURN n.\u{200B}x $$) AS (v agtype)",
+        GovernanceSyntax::Sql,
+    );
+    assert!(!age_invisible.recognized, "{age_invisible:?}");
+    let age_invisible_drop = classify_statement_governance_for_syntax(
+        "SELECT * FROM cypher('g', $$ \u{2060}DROP TABLE t $$) AS (v agtype)",
+        GovernanceSyntax::Sql,
+    );
+    assert!(
+        age_invisible_drop.contains_destructive_mutation && !age_invisible_drop.recognized,
+        "{age_invisible_drop:?}"
+    );
+
+    // 7. Legitimate Unicode letters/digits/marks and quoted/backticked/string forms stay recognized
+    // with the same mutation verdict as origin/main.
+    for unicode_read in [
+        "MATCH (n:Personne) RETURN n.prénom",
+        "MATCH (n:`Ünï`) RETURN n",
+        "SELECT prénom FROM t",
+        "MATCH (n) WHERE n.名前 = $名前 RETURN n",
+        "MATCH (n:Personne) WHERE n.pre\u{0301}nom = $pre\u{0301}nom RETURN n",
+        "MATCH (n:`Ünï ©`) RETURN n",
+        "SELECT \"a\u{00A0}b\" FROM t",
+        "SELECT 'a\u{FEFF}b' FROM t",
+        "MATCH (n) WHERE n.x = $`prénom` RETURN n",
+        "SELECT v$prénom FROM t",
+        "SELECT $$a©b$$",
+        "SELECT $$RETURN 1$$",
+        "SELECT * FROM cypher('g', $$MATCH (n) RETURN 1$$) AS (v agtype)",
+    ] {
+        let mut_info = classify_statement_mutations(unicode_read);
+        assert!(
+            mut_info.recognized
+                && !mut_info.contains_mutation
+                && !mut_info.contains_destructive_mutation,
+            "classify_statement_mutations must recognize {unicode_read:?}: {mut_info:?}"
+        );
+        let gov_info = classify_statement_governance(unicode_read);
+        assert!(
+            gov_info.recognized
+                && !gov_info.contains_mutation
+                && !gov_info.contains_destructive_mutation,
+            "classify_statement_governance must recognize {unicode_read:?}: {gov_info:?}"
+        );
+    }
+
+    let unicode_create = classify_statement_mutations("CREATE (n:Café {nom:'é'})");
+    assert!(
+        unicode_create.recognized
+            && unicode_create.contains_mutation
+            && unicode_create.mutation_clause == Some("CREATE")
+            && !unicode_create.contains_destructive_mutation,
+        "CREATE with Unicode label/string must stay recognized: {unicode_create:?}"
+    );
+    let unicode_create_gov = classify_statement_governance("CREATE (n:Café {nom:'é'})");
+    assert!(
+        !unicode_create_gov.recognized
+            && unicode_create_gov.contains_mutation
+            && unicode_create_gov.mutation_clause == Some("CREATE")
+            && !unicode_create_gov.contains_destructive_mutation,
+        "CREATE governance must block non-read mutation: {unicode_create_gov:?}"
+    );
+    let age_unicode = classify_statement_governance_for_syntax(
+        "SELECT * FROM cypher('g', $$ MATCH (n:Personne) RETURN n.prénom $$) AS (v agtype)",
+        GovernanceSyntax::Sql,
+    );
+    assert!(
+        age_unicode.recognized && !age_unicode.contains_mutation,
+        "AGE body with Unicode letters must stay recognized: {age_unicode:?}"
+    );
+
+    for glued_dollar in [
+        "SELECT 1$$INSERT INTO t VALUES (1)$$",
+        "SELECT 1$$CREATE (n)$$",
+        "SELECT 1$$MERGE (n:Label {id: 1})$$",
+    ] {
+        let mut_info = classify_statement_mutations(glued_dollar);
+        assert!(
+            !mut_info.recognized,
+            "classify_statement_mutations must fail closed on {glued_dollar:?}: {mut_info:?}"
+        );
+        let gov_unknown = classify_statement_governance(glued_dollar);
+        assert!(
+            !gov_unknown.recognized,
+            "classify_statement_governance must fail closed on {glued_dollar:?}: {gov_unknown:?}"
+        );
+        let gov_cypher =
+            classify_statement_governance_for_syntax(glued_dollar, GovernanceSyntax::Cypher);
+        assert!(
+            !gov_cypher.recognized,
+            "Cypher governance must fail closed on {glued_dollar:?}: {gov_cypher:?}"
+        );
+    }
+
+    // 8. Cross-dialect comments (`--` in SQL, `//` in Cypher) with non-letter symbols stay
+    // recognized under Unknown / classify_statement_mutations, while mutation keywords that are
+    // code in the other dialect still count.
+    for comment_read in [
+        "SELECT 1 -- \u{1F600}",
+        "SELECT 'x' -- \u{00A9}",
+        "MATCH (n) RETURN n // \u{1F600}",
+    ] {
+        let mut_info = classify_statement_mutations(comment_read);
+        assert!(
+            mut_info.recognized
+                && !mut_info.contains_mutation
+                && !mut_info.contains_destructive_mutation,
+            "mutations must recognize comment symbol in {comment_read:?}: {mut_info:?}"
+        );
+        let gov_info = classify_statement_governance(comment_read);
+        assert!(
+            gov_info.recognized
+                && !gov_info.contains_mutation
+                && !gov_info.contains_destructive_mutation,
+            "governance(Unknown) must recognize comment symbol in {comment_read:?}: {gov_info:?}"
+        );
+    }
+
+    for (code_in_other_dialect, expected_clause) in [
+        ("MATCH (n) -- DETACH DELETE n", "DETACH DELETE"),
+        ("MATCH (n) -- \u{200B}DELETE n", "DELETE"),
+        ("SELECT 1 // DROP TABLE t", "DROP"),
+        ("SELECT 1 // \u{200B}DROP TABLE t", "DROP"),
+    ] {
+        let mut_info = classify_statement_mutations(code_in_other_dialect);
+        assert!(
+            mut_info.contains_destructive_mutation
+                && mut_info.destructive_clause == Some(expected_clause),
+            "mutations must catch code in other dialect {code_in_other_dialect:?}: {mut_info:?}"
+        );
+        let gov_info = classify_statement_governance(code_in_other_dialect);
+        assert!(
+            gov_info.contains_destructive_mutation
+                && gov_info.destructive_clause == Some(expected_clause),
+            "governance(Unknown) must catch code in other dialect {code_in_other_dialect:?}: {gov_info:?}"
+        );
+    }
+
+    // An unterminated string inside the other dialect's comment still fails closed.
+    assert!(!classify_statement_mutations("SELECT 1 -- 'unterminated").recognized);
+    assert!(!classify_statement_governance("SELECT 1 -- 'unterminated").recognized);
+
+    // 9. XID_Continue identifier classification: middle dot (U+00B7, Other_ID_Continue) is
+    // accepted, while non-XID_Continue symbols (emoji, ©, superscript ²) fail closed.
+    let xid_middot = classify_statement_mutations("SELECT a\u{00B7}b FROM t");
+    assert!(xid_middot.recognized && !xid_middot.contains_mutation);
+    for non_xid_read in [
+        "MATCH (n:\u{1F600}) RETURN n",
+        "MATCH (n:\u{00B2}) RETURN n",
+        "SELECT a\u{00A9}b FROM t",
+    ] {
+        assert!(
+            !classify_statement_mutations(non_xid_read).recognized,
+            "non-XID_Continue must fail closed: {non_xid_read:?}"
+        );
+        assert!(
+            !classify_statement_governance(non_xid_read).recognized,
+            "governance must fail closed: {non_xid_read:?}"
+        );
+    }
+
+    // 10. Default_Ignorable_Code_Point characters accepted by XID_Continue (e.g. U+034F, U+115F,
+    // U+17B4, U+180B, U+180F, U+3164, U+FE00, U+FE0F, U+FFA0, U+E0100) must fail closed and
+    // flag glued keywords across mutations and all governance syntaxes.
+    for ignorable_destructive in [
+        "MATCH (n) DETACH\u{034F}DELETE n",
+        "DROP\u{034F} TABLE t",
+        "DELETE\u{034F} FROM t",
+        "TRUNCATE\u{180B} t",
+        "DO $$\u{034F}DROP TABLE t$$",
+        "WITH x AS (SELECT 1) DELETE\u{034F} FROM t",
+        "MATCH (n) DETACH\u{FE0F}DELETE n",
+        "MATCH (n) DETACH\u{180B}DELETE n",
+        "MATCH (n) DETACH\u{180F}DELETE n",
+        "MATCH (n) DETACH\u{E0100}DELETE n",
+        "MATCH (n) DETACH\u{FE00}DELETE n",
+        "MATCH (n) DETACH\u{17B4}DELETE n",
+        "MATCH (n) DETACH\u{115F}DELETE n",
+        "MATCH (n) DETACH\u{3164}DELETE n",
+        "MATCH (n) DETACH\u{FFA0}DELETE n",
+        "MATCH (n) REMOVE\u{034F} n.p",
+    ] {
+        let mut_info = classify_statement_mutations(ignorable_destructive);
+        assert!(
+            mut_info.contains_destructive_mutation && !mut_info.recognized,
+            "mutations must block and fail closed on {ignorable_destructive:?}: {mut_info:?}"
+        );
+        let gov_unknown = classify_statement_governance(ignorable_destructive);
+        assert!(
+            gov_unknown.contains_destructive_mutation && !gov_unknown.recognized,
+            "governance(Unknown) must block and fail closed on {ignorable_destructive:?}: {gov_unknown:?}"
+        );
+        let gov_sql =
+            classify_statement_governance_for_syntax(ignorable_destructive, GovernanceSyntax::Sql);
+        assert!(
+            gov_sql.contains_destructive_mutation && !gov_sql.recognized,
+            "governance(Sql) must block and fail closed on {ignorable_destructive:?}: {gov_sql:?}"
+        );
+        let gov_cypher = classify_statement_governance_for_syntax(
+            ignorable_destructive,
+            GovernanceSyntax::Cypher,
+        );
+        assert!(
+            gov_cypher.contains_destructive_mutation && !gov_cypher.recognized,
+            "governance(Cypher) must block and fail closed on {ignorable_destructive:?}: {gov_cypher:?}"
+        );
+    }
+
+    let age_ignorable =
+        "SELECT * FROM cypher('g', $$ MATCH (n) DETACH\u{034F}DELETE n $$) AS (v agtype)";
+    let age_mut = classify_statement_mutations(age_ignorable);
+    assert!(
+        age_mut.contains_destructive_mutation,
+        "mutations must flag AGE Default_Ignorable glue: {age_mut:?}"
+    );
+    let age_gov_unknown = classify_statement_governance(age_ignorable);
+    assert!(
+        age_gov_unknown.contains_destructive_mutation && !age_gov_unknown.recognized,
+        "governance(Unknown) must block AGE Default_Ignorable glue: {age_gov_unknown:?}"
+    );
+    let age_gov_sql =
+        classify_statement_governance_for_syntax(age_ignorable, GovernanceSyntax::Sql);
+    assert!(
+        age_gov_sql.contains_destructive_mutation && !age_gov_sql.recognized,
+        "governance(Sql) must block AGE Default_Ignorable glue: {age_gov_sql:?}"
+    );
+
+    for ignorable_read in [
+        "SELECT a\u{034F}b FROM t",
+        "SELECT a\u{FE0F}b FROM t",
+        "SELECT a\u{180B}b FROM t",
+        "SELECT a\u{180F}b FROM t",
+        "SELECT a\u{E0100}b FROM t",
+        "SELECT a\u{17B4}b FROM t",
+        "SELECT a\u{3164}b FROM t",
+        "MATCH (n) RETURN n.x\u{034F}",
+        "MATCH (n) WHERE n.x = $p\u{FE0F} RETURN n",
+    ] {
+        assert!(
+            !classify_statement_mutations(ignorable_read).recognized,
+            "mutations must fail closed on Default_Ignorable read {ignorable_read:?}"
+        );
+        assert!(
+            !classify_statement_governance(ignorable_read).recognized,
+            "governance must fail closed on Default_Ignorable read {ignorable_read:?}"
+        );
+    }
+
+    // 11. Sub-word scanning applies to anomalous unquoted identifiers/parameters failing the
+    // identifier rule AND to valid non-ASCII unquoted identifiers/parameters containing
+    // non-alphanumeric code points (such as combining marks, split with the branch-base rule
+    // without altering `recognized`, consuming following tokens, or entering `CALL` parsing),
+    // while purely alphanumeric Unicode identifiers (e.g. CALLé, Setúbal, DROPé) and
+    // quoted/backticked forms stay ordinary identifiers matching branch-base verdicts.
+    let drop_combining_grave = classify_statement_mutations("DROP\u{0300} TABLE t");
+    assert!(
+        drop_combining_grave.recognized
+            && drop_combining_grave.contains_mutation
+            && drop_combining_grave.contains_destructive_mutation
+            && drop_combining_grave.mutation_clause == Some("DROP")
+            && drop_combining_grave.destructive_clause == Some("DROP"),
+        "combining mark after DROP must still flag DROP without losing recognized: {drop_combining_grave:?}"
+    );
+    for gov_syntax in [GovernanceSyntax::Unknown, GovernanceSyntax::Sql] {
+        let drop_gov = classify_statement_governance_for_syntax("DROP\u{0300} TABLE t", gov_syntax);
+        assert!(
+            !drop_gov.recognized
+                && drop_gov.contains_mutation
+                && drop_gov.contains_destructive_mutation
+                && drop_gov.destructive_clause == Some("DROP"),
+            "governance({gov_syntax:?}) must flag DROP\\u{{0300}} TABLE t as destructive: {drop_gov:?}"
+        );
+    }
+
+    let detach_combining_acute = classify_statement_mutations("MATCH (n) DETACH\u{0301}DELETE n");
+    assert!(
+        detach_combining_acute.recognized
+            && detach_combining_acute.contains_mutation
+            && detach_combining_acute.contains_destructive_mutation
+            && detach_combining_acute.mutation_clause == Some("DETACH DELETE")
+            && detach_combining_acute.destructive_clause == Some("DETACH DELETE"),
+        "combining mark between DETACH and DELETE must flag DETACH DELETE: {detach_combining_acute:?}"
+    );
+    for gov_syntax in [GovernanceSyntax::Unknown, GovernanceSyntax::Cypher] {
+        let detach_gov = classify_statement_governance_for_syntax(
+            "MATCH (n) DETACH\u{0301}DELETE n",
+            gov_syntax,
+        );
+        assert!(
+            detach_gov.recognized
+                && detach_gov.contains_mutation
+                && detach_gov.contains_destructive_mutation
+                && detach_gov.destructive_clause == Some("DETACH DELETE"),
+            "governance({gov_syntax:?}) must flag DETACH\\u{{0301}}DELETE: {detach_gov:?}"
+        );
+    }
+
+    let set_skipped_combining =
+        classify_statement_mutations("MATCH (n) SET n.p = 1 + DETACH\u{0301}DELETE n");
+    assert!(
+        set_skipped_combining.recognized
+            && set_skipped_combining.contains_destructive_mutation
+            && set_skipped_combining.destructive_clause == Some("SET"),
+        "skipped tokens inside SET must still scan combining-mark subwords: {set_skipped_combining:?}"
+    );
+
+    let leading_mark_dollar = classify_statement_mutations("DO $$\u{0300}DROP TABLE t$$");
+    assert!(
+        leading_mark_dollar.contains_destructive_mutation && !leading_mark_dollar.recognized,
+        "leading combining mark after $$ must fail closed and flag DROP: {leading_mark_dollar:?}"
+    );
+    for safe_non_ascii in [
+        "SELECT prénom FROM t",
+        "SELECT café_delete FROM t",
+        "MATCH (n:Setúbal) RETURN n",
+        "SELECT Setúbal FROM t",
+        "MATCH (n:Setu\u{0301}bal) RETURN n",
+        "SELECT Setu\u{0301}bal FROM t",
+        "MATCH (n) RETURN n.Setu\u{0301}bal",
+        "MATCH (n:`DROPé`) RETURN n",
+        "SELECT `DROPé` FROM t",
+        "SELECT \"DROP\u{0300}\" FROM t",
+        "MATCH (n:\"DROP\u{0300}\") RETURN n",
+        "MATCH (n:DROPé) RETURN n",
+        "MATCH (n:DROPé\u{0300}) RETURN n",
+        "MATCH (n:DROP_x\u{0300}) RETURN n",
+        "MATCH (n) WHERE n.x = $DROP\u{0300} RETURN n",
+        "MATCH (n:SETé) RETURN n",
+        "MATCH (n:DELETEé) RETURN n",
+        "MATCH (n:REMOVEé) RETURN n",
+        "MATCH (n:MERGEé) RETURN n",
+        "MATCH (n:CREATEé) RETURN n",
+        "MATCH (n) WITH n AS CALLé RETURN n",
+        "MATCH (n) WITH n AS CALLe\u{0301} RETURN n",
+        "MATCH (n) WITH n AS SETé RETURN n",
+        "SELECT DELETEé FROM t",
+    ] {
+        let mut_info = classify_statement_mutations(safe_non_ascii);
+        assert!(
+            mut_info.recognized
+                && !mut_info.contains_mutation
+                && !mut_info.contains_destructive_mutation,
+            "valid Unicode/backticked ident must stay non-mutating for {safe_non_ascii:?}: {mut_info:?}"
+        );
+        let gov_info = classify_statement_governance(safe_non_ascii);
+        assert!(
+            gov_info.recognized
+                && !gov_info.contains_mutation
+                && !gov_info.contains_destructive_mutation,
+            "governance must keep valid Unicode/backticked ident recognized for {safe_non_ascii:?}: {gov_info:?}"
+        );
+    }
+
+    for cypher_backtick_stmt in [
+        "MATCH (n:`DROP\u{0300}`) RETURN n",
+        "MATCH (n) WHERE n.x = $`DROP\u{0300}` RETURN n",
+    ] {
+        let cypher_backtick_nfd = classify_statement_governance_for_syntax(
+            cypher_backtick_stmt,
+            GovernanceSyntax::Cypher,
+        );
+        assert!(
+            cypher_backtick_nfd.recognized
+                && !cypher_backtick_nfd.contains_mutation
+                && !cypher_backtick_nfd.contains_destructive_mutation,
+            "Cypher governance must treat backticked {cypher_backtick_stmt:?} as QuotedIdent: {cypher_backtick_nfd:?}"
+        );
+    }
+
+    let param_subword_drop =
+        classify_statement_mutations("MATCH (n) WHERE n.x = $x\u{0300}DROP RETURN n");
+    assert!(
+        param_subword_drop.recognized
+            && param_subword_drop.contains_destructive_mutation
+            && param_subword_drop.destructive_clause == Some("DROP"),
+        "non-initial combining-mark subword inside NamedParam must flag DROP: {param_subword_drop:?}"
+    );
+
+    let call_nfd_alias_set = "MATCH (n:ZzLexNfd {id: 1}) WITH n AS CALLe\u{0301} SET CALLe\u{0301}.p = null RETURN CALLe\u{0301}.p";
+    for info in [
+        classify_statement_mutations(call_nfd_alias_set),
+        classify_statement_governance(call_nfd_alias_set),
+        classify_statement_governance_for_syntax(call_nfd_alias_set, GovernanceSyntax::Cypher),
+    ] {
+        assert!(
+            info.recognized
+                && info.contains_mutation
+                && info.contains_destructive_mutation
+                && info.mutation_clause == Some("SET")
+                && info.destructive_clause == Some("SET"),
+            "NFD CALLe\\u{{0301}} alias before SET erasure must preserve destructive SET: {info:?}"
+        );
+    }
+
+    let call_mark_alias_set = "MATCH (n) WITH n AS CALL\u{0301} SET n.p = null RETURN n";
+    for info in [
+        classify_statement_mutations(call_mark_alias_set),
+        classify_statement_governance(call_mark_alias_set),
+    ] {
+        assert!(
+            info.recognized
+                && info.contains_mutation
+                && info.contains_destructive_mutation
+                && info.destructive_clause == Some("SET"),
+            "CALL\\u{{0301}} alias must never enter CALL handling or swallow SET: {info:?}"
+        );
+    }
+
+    // M2: CALL + accent alias must never swallow following SET/CALL clauses.
+    let call_alias_set =
+        "MATCH (n:ZzRevlex21 {id: 1}) WITH n AS CALLé SET CALLé.p = null RETURN CALLé.p";
+    for info in [
+        classify_statement_mutations(call_alias_set),
+        classify_statement_governance(call_alias_set),
+        classify_statement_governance_for_syntax(call_alias_set, GovernanceSyntax::Cypher),
+    ] {
+        assert!(
+            info.recognized
+                && info.contains_mutation
+                && info.contains_destructive_mutation
+                && info.mutation_clause == Some("SET")
+                && info.destructive_clause == Some("SET"),
+            "CALLé alias before SET erasure must preserve destructive SET: {info:?}"
+        );
+    }
+
+    let call_alias_replace =
+        "MATCH (n:ZzRevlex21 {id: 2}) WITH n AS CALLé SET CALLé = {id: 2} RETURN CALLé.p";
+    let call_replace_mut = classify_statement_mutations(call_alias_replace);
+    assert!(
+        call_replace_mut.recognized
+            && call_replace_mut.contains_destructive_mutation
+            && call_replace_mut.destructive_clause == Some("SET"),
+        "CALLé alias before entity replace must stay destructive SET: {call_replace_mut:?}"
+    );
+
+    let call_alias_iterate = "MATCH (n) WITH n AS CALLé CALL apoc.periodic.iterate('MATCH (n) RETURN n','CREATE (m) RETURN m',{})";
+    let iterate_mut = classify_statement_mutations(call_alias_iterate);
+    assert!(
+        iterate_mut.recognized
+            && iterate_mut.contains_mutation
+            && iterate_mut.contains_destructive_mutation
+            && iterate_mut.mutation_clause == Some("CALL")
+            && iterate_mut.destructive_clause == Some("CALL"),
+        "CALLé alias before apoc.periodic.iterate must flag destructive CALL: {iterate_mut:?}"
+    );
+    for gov_syntax in [GovernanceSyntax::Unknown, GovernanceSyntax::Cypher] {
+        let iterate_gov = classify_statement_governance_for_syntax(call_alias_iterate, gov_syntax);
+        assert!(
+            !iterate_gov.recognized
+                && iterate_gov.contains_mutation
+                && iterate_gov.contains_destructive_mutation
+                && iterate_gov.mutation_clause == Some("CALL")
+                && iterate_gov.destructive_clause == Some("CALL"),
+            "governance must block CALLé + apoc.periodic.iterate ({gov_syntax:?}): {iterate_gov:?}"
+        );
+    }
+
+    let call_alias_create_label = "MATCH (n) WITH n AS CALLé CALL db.createLabel('X')";
+    let create_label_mut = classify_statement_mutations(call_alias_create_label);
+    assert!(
+        create_label_mut.recognized
+            && create_label_mut.contains_mutation
+            && !create_label_mut.contains_destructive_mutation
+            && create_label_mut.mutation_clause == Some("CALL")
+            && create_label_mut.destructive_clause.is_none(),
+        "CALLé alias before db.createLabel must flag mutating CALL: {create_label_mut:?}"
+    );
+    for gov_syntax in [GovernanceSyntax::Unknown, GovernanceSyntax::Cypher] {
+        let gov = classify_statement_governance_for_syntax(call_alias_create_label, gov_syntax);
+        assert!(
+            !gov.recognized
+                && gov.contains_mutation
+                && !gov.contains_destructive_mutation
+                && gov.mutation_clause == Some("CALL"),
+            "governance must refuse non-read procedure after CALLé ({gov_syntax:?}): {gov:?}"
+        );
+    }
+
+    for (stmt, expected_clause, expected_destructive) in [
+        ("MATCH (n) WITH n AS CALLé DELETE n", "DELETE", true),
+        ("MATCH (n) WITH n AS CALLé REMOVE n.p", "REMOVE", true),
+        (
+            "MATCH (n) WITH n AS CALLé MERGE (m:L {id: 1})",
+            "MERGE",
+            false,
+        ),
+        ("MATCH (n) WITH n AS CALLé CREATE (m:L)", "CREATE", false),
+        (
+            "MATCH (n) WITH n AS SETé SET n.p = null RETURN n",
+            "SET",
+            true,
+        ),
+        (
+            "MATCH (n) WITH n AS DELETEé SET n.p = null RETURN n",
+            "SET",
+            true,
+        ),
+    ] {
+        let mut_info = classify_statement_mutations(stmt);
+        assert!(
+            mut_info.recognized
+                && mut_info.contains_mutation
+                && mut_info.contains_destructive_mutation == expected_destructive
+                && mut_info.mutation_clause == Some(expected_clause),
+            "alias before {expected_clause} mismatch for {stmt:?}: {mut_info:?}"
+        );
+    }
+
+    // Anomalous CALL\u{034F} must fail closed (recognized: false) and NEVER consume the next clause.
+    let anomalous_call_set =
+        classify_statement_mutations("MATCH (n) WITH n AS CALL\u{034F} SET n.p = null RETURN n");
+    assert!(
+        !anomalous_call_set.recognized
+            && anomalous_call_set.contains_destructive_mutation
+            && anomalous_call_set.destructive_clause == Some("SET"),
+        "anomalous CALL must not swallow SET: {anomalous_call_set:?}"
+    );
+    let anomalous_call_proc = classify_statement_mutations(
+        "MATCH (n) WITH n AS CALL\u{034F} CALL apoc.periodic.iterate('MATCH (n) RETURN n','CREATE (m) RETURN m',{})",
+    );
+    assert!(
+        !anomalous_call_proc.recognized
+            && anomalous_call_proc.contains_mutation
+            && anomalous_call_proc.contains_destructive_mutation
+            && anomalous_call_proc.destructive_clause == Some("CALL"),
+        "anomalous CALL must not swallow real CALL: {anomalous_call_proc:?}"
+    );
+}
+
 /// A variable or alias named `call` is an ordinary word: the clause that follows
 /// it is classified instead of being consumed as a procedure name.
 #[test]
@@ -1783,4 +2514,128 @@ fn test_governance_procedure_clauses_unchanged_by_identifier_named_call() {
     let alias_set = classify_statement_governance("MATCH (n) WITH n AS call SET n.p = null");
     assert!(alias_set.contains_destructive_mutation, "{alias_set:?}");
     assert_eq!(alias_set.destructive_clause, Some("SET"), "{alias_set:?}");
+}
+
+/// An unquoted identifier named like a clause keyword and containing `$` is one
+/// word: it is an assignment target, not the start of the next clause.
+#[test]
+fn test_classify_dollar_suffixed_identifiers_named_like_clause_keywords() {
+    for statement in [
+        "MATCH (n) SET match$ = {id: 1}",
+        "MATCH (n) SET merge$ = {id: 1}",
+        "MATCH (call$:L) SET call$ = {id: 1}",
+        "MATCH (call$foo:L) SET call$foo = {id: 1}",
+        "MATCH (n) SET match$.p = null",
+        "MATCH (n) SET merge$.p = null",
+        "MATCH (n) SET call$.p = null",
+        "MATCH (n) SET match$ += {p: null}",
+        "MATCH (n) SET call$ += {p: null}",
+        "MATCH (n) SET delete$ = 1",
+        "MATCH (n) SET delete$x = 1",
+        "MATCH (n) SET x$delete = 1",
+        "MATCH (n) SET x$match = 1",
+        "MATCH (n) SET $match = 1",
+        "MATCH (n) SET match$$ = 1",
+        "MATCH (n) SET `call$`.p = null",
+        "MATCH (n) SET match\u{0301}$ = 1",
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            info.contains_mutation && info.contains_destructive_mutation,
+            "{statement} must stay a destructive SET: {info:?}"
+        );
+        assert_eq!(
+            info.mutation_clause,
+            Some("SET"),
+            "{statement} must stay attributed to SET: {info:?}"
+        );
+    }
+
+    // A destructive clause word glued to `$` inside a skipped SET item keeps the
+    // verdict of the token scanner it replaced.
+    for statement in [
+        "MATCH (n) SET delete$DELETE (m)",
+        "MATCH (n) SET remove$REMOVE (m)",
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            info.contains_mutation && info.contains_destructive_mutation,
+            "{statement} must keep the destructive sub-word verdict: {info:?}"
+        );
+    }
+}
+
+/// Legitimate `$` parameters, maps, lists, SQL placeholders and dollar quotes
+/// keep the verdicts of the byte scanner.
+#[test]
+fn test_classify_dollar_parameters_keep_verdicts() {
+    for statement in [
+        "RETURN $p",
+        "MATCH (n) WHERE n.x=$p RETURN n",
+        "MATCH (n) WHERE n.x = $p RETURN n",
+        "RETURN {id:$id}",
+        "RETURN {id: $id}",
+        "RETURN [$a, {k: $b}, $c]",
+        "MATCH (n) WITH n, $p AS p RETURN p",
+        "MATCH (n) UNWIND $xs AS x RETURN x",
+        "SELECT * FROM t WHERE a = $1",
+        "SELECT $1, $2 FROM t",
+        "SELECT $tag$DROP TABLE t$tag$",
+        "SELECT * FROM cypher('g', $$ MATCH (n) RETURN n $$) AS (x agtype)",
+        "CALL db.labels() YIELD label RETURN label",
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            info.recognized && !info.contains_mutation && !info.contains_destructive_mutation,
+            "{statement} must stay a recognized read: {info:?}"
+        );
+    }
+
+    for statement in [
+        "MATCH (n) SET n.p = $v",
+        "MATCH (n) SET n.p = null, m.q = $v",
+        "MATCH (n) SET n += $props",
+        "MATCH (n) SET n.p = $v, m.q = $w",
+        "MATCH (n) SET n.p = $v RETURN $p",
+        "SELECT * FROM cypher('g', $$ MATCH (n) DELETE n $$) AS (x agtype)",
+        "SELECT * FROM cypher('g', $$ MATCH (n) SET n.p = null $$) AS (x agtype)",
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            info.contains_mutation && info.contains_destructive_mutation,
+            "{statement} must stay a destructive mutation: {info:?}"
+        );
+    }
+
+    let labels = classify_statement_mutations("MATCH (n) SET n:Label RETURN $p");
+    assert!(
+        labels.contains_mutation && !labels.contains_destructive_mutation,
+        "SET labels must stay non-destructive: {labels:?}"
+    );
+}
+
+/// A literal, quoted or bare `$` token between a mutating procedure name and its
+/// argument list does not hide the call.
+#[test]
+fn test_classify_call_procedure_name_before_literal_and_dollar() {
+    for statement in [
+        "CALL apoc.periodic.commit''('x')",
+        "CALL apoc.periodic.commit\"\"('x')",
+        "CALL apoc.periodic.commit``('x')",
+        "CALL apoc.periodic.commit.$('x')",
+        "CALL apoc.periodic.commit $('x')",
+        "MATCH (n) CALL apoc.periodic.commit''('x')",
+        "MATCH (n) CALL apoc.periodic.commit\"\"('x')",
+        "MATCH (n) CALL apoc.periodic.commit``('x')",
+        "MATCH (n) CALL apoc.periodic.commit.$('x')",
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            info.contains_mutation
+                && info.contains_destructive_mutation
+                && info.mutation_clause == Some("CALL")
+                && info.destructive_clause == Some("CALL"),
+            "{statement} must keep the destructive CALL verdict: {info:?}"
+        );
+    }
 }

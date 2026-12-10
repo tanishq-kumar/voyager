@@ -246,6 +246,65 @@ fn protected_profile_refuses_clause_after_identifier_named_call() {
 }
 
 #[test]
+fn protected_profile_refuses_dollar_suffixed_identifiers_named_like_clause_keywords() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n\n[profiles.ro]\nuri = \"bolt://127.0.0.1:1\"\nread_only = true\n",
+    );
+    for statement in [
+        "MATCH (call$:ZzLedLm1) SET call$ = {id: 1}",
+        "MATCH (call$foo:ZzLedLm1) SET call$foo = {id: 1}",
+        "MATCH (n:ZzLedLm1) SET call$.p = null",
+        "MATCH (n:ZzLedLm1) SET call$ += {p: null}",
+        "MATCH (n:ZzLedLm1) SET match$ = {id: 1}",
+        "MATCH (n:ZzLedLm1) SET merge$ = {id: 1}",
+        "MATCH (n:ZzLedLm1) SET delete$x = 1",
+        "MATCH (n:ZzLedLm1) SET x$delete = 1",
+        "CALL apoc.periodic.commit''('x')",
+        "CALL apoc.periodic.commit.$('x')",
+    ] {
+        let output = run(dir, &["exec", "--profile", "prot", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "{statement} must be blocked on a protected profile: {message}"
+        );
+        assert!(
+            !message.contains("CONNECTION_FAILED"),
+            "the guardrail must run before connecting: {statement}: {message}"
+        );
+    }
+
+    for statement in [
+        "MATCH (call$:ZzLedLm1) SET call$ = {id: 1}",
+        "MATCH (n:ZzLedLm1) SET call$.p = null",
+    ] {
+        let output = run(dir, &["exec", "--profile", "ro", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("READ_ONLY_VIOLATION"),
+            "{statement} must be refused on a read-only profile: {message}"
+        );
+    }
+
+    // Legitimate `$` parameters stay reads and reach the connection step.
+    for statement in ["MATCH (n:ZzLedLm1) WHERE n.x = $p RETURN n", "RETURN $p"] {
+        for profile in ["prot", "ro"] {
+            let output = run(dir, &["exec", "--profile", profile, statement], &[]);
+            let message = stderr(&output);
+            assert!(
+                message.contains("CONNECTION_FAILED"),
+                "{statement} on {profile} must reach the connection step: {message}"
+            );
+        }
+    }
+}
+
+#[test]
 fn protected_profile_refuses_set_merge_and_cte_erasure_for_exec_and_explain() {
     let temp = TempDir::new();
     let dir = temp.path();
@@ -332,6 +391,52 @@ fn protected_profile_allows_raw_reads_to_reach_the_connection() {
     assert!(
         message.contains("CONNECTION_FAILED"),
         "a raw read should reach the connection: {message}"
+    );
+}
+
+#[test]
+fn protected_profile_refuses_call_alias_before_set_erasure() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n\n[profiles.ro]\nuri = \"bolt://127.0.0.1:1\"\nread_only = true\n",
+    );
+    let output = run(
+        dir,
+        &[
+            "exec",
+            "--profile",
+            "prot",
+            "MATCH (n:ZzRevlex21 {id: 1}) WITH n AS CALLé SET CALLé.p = null RETURN CALLé.p",
+        ],
+        &[],
+    );
+    assert!(!output.status.success(), "{}", stdout(&output));
+    let message = stderr(&output);
+    assert!(
+        message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+        "CALLé alias before destructive SET must be blocked on protected profile: {message}"
+    );
+    assert!(
+        !message.contains("CONNECTION_FAILED"),
+        "the guardrail must run before connecting: {message}"
+    );
+
+    let ro_output = run(
+        dir,
+        &["exec", "--profile", "ro", "MATCH (n:Setúbal) RETURN n"],
+        &[],
+    );
+    assert!(!ro_output.status.success(), "{}", stdout(&ro_output));
+    let ro_message = stderr(&ro_output);
+    assert!(
+        !ro_message.contains("READ_ONLY_VIOLATION"),
+        "Setúbal label read must not trigger READ_ONLY_VIOLATION: {ro_message}"
+    );
+    assert!(
+        ro_message.contains("CONNECTION_FAILED"),
+        "Setúbal label read should reach the connection: {ro_message}"
     );
 }
 

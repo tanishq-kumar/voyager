@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::schema_diff::EngineTarget;
+use voyager_lex::{DialectConfig, LexErrorKind, Lexer, TokenKind, byte_offset_to_line_col};
 
 use super::checksum::{ChecksumManifest, normalize_lf, sha256_prefixed};
 use super::compiler::{CompileMigrationOptions, compile_plan};
@@ -127,7 +128,7 @@ fn compute_revision_checksum(
         material.push_str("\n---raw:");
         material.push_str(rel_path);
         material.push('\n');
-        material.push_str(&normalize_lf(body));
+        material.push_str(&normalize_lf(strip_utf8_bom(body)));
     }
     sha256_prefixed(material.as_bytes())
 }
@@ -141,9 +142,25 @@ struct RawFileHeader {
     description: Option<String>,
     safety: Option<StepSafety>,
     body: String,
+    /// Maps `(body_line_start_byte, file_line_start_byte)` so errors in `body`
+    /// can be reported at their exact offset, line, and column in the source file.
+    line_map: Vec<(usize, usize)>,
 }
 
-fn parse_raw_header(content: &str, path: &Path) -> Result<Option<RawFileHeader>> {
+impl RawFileHeader {
+    fn body_to_file_offset(&self, body_offset: usize) -> usize {
+        match self
+            .line_map
+            .iter()
+            .rfind(|(body_start, _)| *body_start <= body_offset)
+        {
+            Some(&(body_start, file_start)) => file_start + (body_offset - body_start),
+            None => body_offset,
+        }
+    }
+}
+
+fn parse_raw_header(content: &str, bom_bytes: usize, path: &Path) -> Result<Option<RawFileHeader>> {
     let content = strip_utf8_bom(content);
     let mut id: Option<String> = None;
     let mut parent: Option<String> = None;
@@ -153,9 +170,26 @@ fn parse_raw_header(content: &str, path: &Path) -> Result<Option<RawFileHeader>>
     let mut safety: Option<StepSafety> = None;
     let mut found_marker = false;
     let mut marker_line = None;
-    let mut body_lines = Vec::new();
+    let mut body = String::new();
+    let mut line_map: Vec<(usize, usize)> = Vec::new();
 
-    for (index, line) in content.lines().enumerate() {
+    let bytes = content.as_bytes();
+    let mut cursor = 0usize;
+    let mut index = 0usize;
+    while cursor < bytes.len() {
+        let line_end = bytes[cursor..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |rel| cursor + rel);
+        let raw_line = &content[cursor..line_end];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let file_line_start = bom_bytes + cursor;
+        cursor = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            line_end
+        };
+
         let trimmed = line.trim();
         let comment_rest = trimmed
             .strip_prefix("//")
@@ -207,9 +241,15 @@ fn parse_raw_header(content: &str, path: &Path) -> Result<Option<RawFileHeader>>
                     _ => {}
                 }
             }
+            index += 1;
             continue;
         }
-        body_lines.push(line);
+        if !line_map.is_empty() {
+            body.push('\n');
+        }
+        line_map.push((body.len(), file_line_start));
+        body.push_str(line);
+        index += 1;
     }
 
     if !found_marker {
@@ -239,7 +279,8 @@ fn parse_raw_header(content: &str, path: &Path) -> Result<Option<RawFileHeader>>
         dialect,
         description,
         safety,
-        body: body_lines.join("\n"),
+        body,
+        line_map,
     }))
 }
 
@@ -269,370 +310,316 @@ pub struct SqlToken<'a> {
     pub text: &'a str,
 }
 
-#[inline]
-fn is_pg_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
-}
-
-#[inline]
-fn is_pg_ident_cont(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
-}
-
-#[inline]
-fn is_dollar_tag_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
-}
-
-#[inline]
-fn is_dollar_tag_cont(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
-}
-
-fn parse_dollar_quote_tag_bytes(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'$') {
-        return None;
+fn unterminated_construct_label(kind: LexErrorKind) -> &'static str {
+    match kind {
+        LexErrorKind::UnterminatedString => "string literal",
+        LexErrorKind::UnterminatedQuotedIdent => "quoted identifier",
+        LexErrorKind::UnterminatedDollarQuote => "dollar-quoted string",
+        LexErrorKind::UnterminatedBlockComment => "block comment",
+        LexErrorKind::InputTooLarge => "oversized input",
+        _ => "query construct",
     }
-    let len = bytes.len();
-    if start + 1 < len && bytes[start + 1] == b'$' {
-        return Some(start + 2);
+}
+
+fn unterminated_migration_error(src: &str, kind: LexErrorKind, offset: u32) -> Error {
+    let (line, col) = byte_offset_to_line_col(src, offset as usize);
+    if kind == LexErrorKind::InputTooLarge {
+        return Error::MigrationError(format!(
+            "Raw migration text exceeds maximum supported size ({}) at byte offset {offset} (line {line}, column {col})",
+            unterminated_construct_label(kind)
+        ));
     }
-    let first = *bytes.get(start + 1)?;
-    if !is_dollar_tag_start(first) {
-        return None;
-    }
-    let mut i = start + 2;
-    while i < len {
-        let byte = bytes[i];
-        if byte == b'$' {
-            return Some(i + 1);
+    Error::MigrationError(format!(
+        "Unterminated {} in raw migration text at byte offset {offset} (line {line}, column {col})",
+        unterminated_construct_label(kind)
+    ))
+}
+
+pub(super) fn dialect_config_for_raw(dialect: Option<&str>) -> DialectConfig {
+    match dialect.and_then(|raw| EngineTarget::parse(raw, None).ok()) {
+        Some(EngineTarget::FalkorDb) => DialectConfig::CYPHER_FALKORDB,
+        Some(EngineTarget::Memgraph) => DialectConfig::CYPHER_MEMGRAPH,
+        Some(EngineTarget::Neo4jCommunity | EngineTarget::Neo4jEnterprise) => {
+            DialectConfig::CYPHER_NEO4J
         }
-        if !is_dollar_tag_cont(byte) {
-            return None;
-        }
-        i += 1;
+        Some(EngineTarget::DuckPgq) => DialectConfig::SQL_DUCKDB,
+        Some(EngineTarget::Postgres19 | EngineTarget::Age) | None => DialectConfig::SQL_POSTGRES,
     }
-    None
 }
 
-fn scan_quoted_literal(
-    bytes: &[u8],
-    content_start: usize,
-    quote: u8,
-    allow_backslash: bool,
-) -> usize {
-    let mut i = content_start;
-    let len = bytes.len();
-    while i < len {
-        let byte = bytes[i];
-        if allow_backslash && byte == b'\\' {
-            if i + 1 < len {
-                // Skip the backslash and the full UTF-8 character it escapes.
-                i += 2;
-                while i < len && (bytes[i] & 0xC0) == 0x80 {
-                    i += 1;
+fn push_legacy_sql_tokens<'a>(text: &'a str, tok: voyager_lex::Token, out: &mut Vec<SqlToken<'a>>) {
+    let slice = tok.text(text);
+    match tok.kind {
+        TokenKind::Ident => out.push(SqlToken {
+            kind: SqlTokenKind::Ident,
+            text: slice,
+        }),
+        TokenKind::QuotedIdent => out.push(SqlToken {
+            kind: SqlTokenKind::QuotedIdent,
+            text: slice,
+        }),
+        TokenKind::StringLit
+        | TokenKind::EscapeStringLit
+        | TokenKind::UnicodeStringLit
+        | TokenKind::BitStringLit
+        | TokenKind::HexStringLit
+        | TokenKind::NationalStringLit
+        | TokenKind::DollarStringLit { .. } => out.push(SqlToken {
+            kind: SqlTokenKind::StringLiteral,
+            text: slice,
+        }),
+        TokenKind::LParen => out.push(SqlToken {
+            kind: SqlTokenKind::LParen,
+            text: slice,
+        }),
+        TokenKind::RParen => out.push(SqlToken {
+            kind: SqlTokenKind::RParen,
+            text: slice,
+        }),
+        // Keep the historical `SqlToken` stream boundaries exact: `$` outside a
+        // dollar-quoted literal is its own `Other` token, followed by an `Ident`
+        // (`$__v0` -> `"$"` + `"__v0"`) or `Other` digit run (`$1` -> `"$"` + `"1"`).
+        TokenKind::NamedParam => {
+            out.push(SqlToken {
+                kind: SqlTokenKind::Other,
+                text: &slice[..1],
+            });
+            if slice.len() > 1 {
+                out.push(SqlToken {
+                    kind: SqlTokenKind::Ident,
+                    text: &slice[1..],
+                });
+            }
+        }
+        TokenKind::PositionalParam => {
+            out.push(SqlToken {
+                kind: SqlTokenKind::Other,
+                text: &slice[..1],
+            });
+            if slice.len() > 1 {
+                out.push(SqlToken {
+                    kind: SqlTokenKind::Other,
+                    text: &slice[1..],
+                });
+            }
+        }
+        // Historical SQL token stream coalesced ASCII digit runs into `Other`,
+        // emitted `.` / `+` / `-` as 1-byte `Other`, and emitted alphabetic tails
+        // (`0x1f`, `1e5`) as `Ident`.
+        TokenKind::IntLit | TokenKind::FloatLit => {
+            let mut chars = slice.char_indices().peekable();
+            while let Some(&(start, ch)) = chars.peek() {
+                if ch.is_ascii_digit() {
+                    let mut end = start + ch.len_utf8();
+                    chars.next();
+                    while let Some(&(idx, next_ch)) = chars.peek() {
+                        if !next_ch.is_ascii_digit() {
+                            break;
+                        }
+                        end = idx + next_ch.len_utf8();
+                        chars.next();
+                    }
+                    out.push(SqlToken {
+                        kind: SqlTokenKind::Other,
+                        text: &slice[start..end],
+                    });
+                } else if ch.is_ascii_alphabetic() {
+                    let mut end = start + ch.len_utf8();
+                    chars.next();
+                    while let Some(&(idx, next_ch)) = chars.peek() {
+                        if !next_ch.is_ascii_alphanumeric() {
+                            break;
+                        }
+                        end = idx + next_ch.len_utf8();
+                        chars.next();
+                    }
+                    out.push(SqlToken {
+                        kind: SqlTokenKind::Ident,
+                        text: &slice[start..end],
+                    });
+                } else {
+                    let end = start + ch.len_utf8();
+                    chars.next();
+                    out.push(SqlToken {
+                        kind: SqlTokenKind::Other,
+                        text: &slice[start..end],
+                    });
                 }
-                continue;
             }
-            return len;
         }
-        if byte == quote {
-            if (quote == b'\'' || quote == b'"' || quote == b'`')
-                && bytes.get(i + 1) == Some(&quote)
-            {
-                i += 2;
-                continue;
+        // Multi-character operators/punctuation (`->`, `<-`, `>=`, `..`, etc.)
+        // are emitted as 1-character `Other` tokens so callers observe no new coalescing.
+        _ => {
+            for (idx, ch) in slice.char_indices() {
+                out.push(SqlToken {
+                    kind: SqlTokenKind::Other,
+                    text: &slice[idx..idx + ch.len_utf8()],
+                });
             }
-            return i + 1;
         }
-        i += 1;
     }
-    len
 }
 
-#[inline]
-fn is_pg_whitespace(byte: u8) -> bool {
-    byte.is_ascii_whitespace() || byte == 0x0B
-}
-
-fn scan_statements_core<'a>(
+fn scan_sql_statements_inner<'a>(
     text: &'a str,
-    cypher_escapes: bool,
-    collect_text: bool,
-) -> (Vec<String>, Vec<Vec<SqlToken<'a>>>) {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    let mut stmts_text = Vec::new();
-    let mut current_text = String::new();
+    fail_on_error: bool,
+) -> Result<Vec<Vec<SqlToken<'a>>>> {
     let mut stmts_tokens: Vec<Vec<SqlToken<'a>>> = Vec::new();
     let mut current_tokens: Vec<SqlToken<'a>> = Vec::new();
 
-    while i < len {
-        let byte = bytes[i];
-
-        if is_pg_whitespace(byte) {
-            if collect_text && !current_text.is_empty() {
-                current_text.push(byte as char);
-            }
-            i += 1;
-            continue;
-        }
-
-        // Line comments: `-- ...` (and `// ...` in Cypher-family dialects).
-        // PostgreSQL `scan.l` terminates `--` comments at either `\n` or `\r`.
-        if (byte == b'-' && bytes.get(i + 1) == Some(&b'-'))
-            || (cypher_escapes && byte == b'/' && bytes.get(i + 1) == Some(&b'/'))
-        {
-            i += 2;
-            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                i += 1;
-            }
-            if collect_text
-                && !current_text.ends_with(char::is_whitespace)
-                && !current_text.is_empty()
-            {
-                current_text.push(' ');
-            }
-            continue;
-        }
-
-        // Nested block comments: `/* ... */`
-        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let mut depth = 1usize;
-            i += 2;
-            while i < len && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
+    for tok in Lexer::new(text, DialectConfig::SQL_POSTGRES) {
+        match tok.kind {
+            TokenKind::Whitespace
+            | TokenKind::Newline
+            | TokenKind::LineComment
+            | TokenKind::BlockComment { .. } => {}
+            TokenKind::Error(kind) => {
+                if fail_on_error {
+                    return Err(unterminated_migration_error(text, kind, tok.span.start));
                 }
             }
-            if collect_text
-                && !current_text.ends_with(char::is_whitespace)
-                && !current_text.is_empty()
-            {
-                current_text.push(' ');
+            TokenKind::Semicolon => {
+                if !current_tokens.is_empty() {
+                    stmts_tokens.push(std::mem::take(&mut current_tokens));
+                }
             }
-            continue;
+            _ => push_legacy_sql_tokens(text, tok, &mut current_tokens),
         }
+    }
 
-        // Statement delimiter
-        if byte == b';' {
-            if collect_text {
+    if !current_tokens.is_empty() {
+        stmts_tokens.push(current_tokens);
+    }
+
+    Ok(stmts_tokens)
+}
+
+/// Scans SQL text into per-statement token vectors using PostgreSQL lexical rules
+/// (`standard_conforming_strings = on`), failing closed on unterminated strings,
+/// quoted identifiers, dollar quotes, or comments.
+pub fn scan_sql_statements_checked(text: &str) -> Result<Vec<Vec<SqlToken<'_>>>> {
+    scan_sql_statements_inner(text, true)
+}
+
+/// Best-effort SQL tokenizer using PostgreSQL lexical rules (`standard_conforming_strings = on`).
+///
+/// Fails open by dropping any unterminated tail on lexical error and returning a
+/// truncated statement list. Callers that must refuse malformed or unterminated
+/// SQL should use [`scan_sql_statements_checked`] instead.
+pub fn scan_sql_statements(text: &str) -> Vec<Vec<SqlToken<'_>>> {
+    scan_sql_statements_inner(text, false).unwrap_or_default()
+}
+
+enum FileOffsetOrigin<'a> {
+    Header(&'a str, &'a RawFileHeader),
+    Bom(&'a str, usize),
+}
+
+fn split_raw_statements_for_dialect_with_offset(
+    text: &str,
+    dialect: Option<&str>,
+    offset_map: Option<FileOffsetOrigin<'_>>,
+) -> Result<Vec<String>> {
+    let cfg = dialect_config_for_raw(dialect);
+    let mut stmts_text = Vec::new();
+    let mut current_text = String::new();
+
+    for tok in Lexer::new(text, cfg) {
+        match tok.kind {
+            TokenKind::Error(kind) => {
+                return Err(match offset_map {
+                    Some(FileOffsetOrigin::Header(file_src, header)) => {
+                        let file_offset = header.body_to_file_offset(tok.span.start as usize);
+                        unterminated_migration_error(file_src, kind, file_offset as u32)
+                    }
+                    Some(FileOffsetOrigin::Bom(file_src, bom_bytes)) => {
+                        let file_offset = bom_bytes + tok.span.start as usize;
+                        unterminated_migration_error(file_src, kind, file_offset as u32)
+                    }
+                    None => unterminated_migration_error(text, kind, tok.span.start),
+                });
+            }
+            TokenKind::Semicolon => {
                 let trimmed = current_text.trim();
                 if !trimmed.is_empty() {
                     stmts_text.push(trimmed.to_string());
                 }
                 current_text.clear();
-            } else if !current_tokens.is_empty() {
-                stmts_tokens.push(std::mem::take(&mut current_tokens));
             }
-            i += 1;
-            continue;
-        }
-
-        // Prefixed string/identifier literals and unquoted identifiers (`$` continues identifiers).
-        if is_pg_ident_start(byte) {
-            if !cypher_escapes {
-                // `E'...'` / `e'...'`: escape string literal (honours backslash escapes).
-                if matches!(byte, b'E' | b'e') && bytes.get(i + 1) == Some(&b'\'') {
-                    let end = scan_quoted_literal(bytes, i + 2, b'\'', true);
-                    if collect_text {
-                        current_text.push_str(&text[i..end]);
-                    } else {
-                        current_tokens.push(SqlToken {
-                            kind: SqlTokenKind::StringLiteral,
-                            text: &text[i..end],
-                        });
-                    }
-                    i = end;
-                    continue;
-                }
-                // `U&'...'` / `u&'...'` and `U&"..."` / `u&"..."`: Unicode escape literals/idents.
-                if matches!(byte, b'U' | b'u')
-                    && bytes.get(i + 1) == Some(&b'&')
-                    && matches!(bytes.get(i + 2), Some(&b'\'' | &b'"'))
-                {
-                    let quote = bytes[i + 2];
-                    let end = scan_quoted_literal(bytes, i + 3, quote, false);
-                    let kind = if quote == b'\'' {
-                        SqlTokenKind::StringLiteral
-                    } else {
-                        SqlTokenKind::QuotedIdent
-                    };
-                    if collect_text {
-                        current_text.push_str(&text[i..end]);
-                    } else {
-                        current_tokens.push(SqlToken {
-                            kind,
-                            text: &text[i..end],
-                        });
-                    }
-                    i = end;
-                    continue;
-                }
-                // `B'...'`, `X'...'`, `N'...'`
-                if matches!(byte, b'B' | b'b' | b'X' | b'x' | b'N' | b'n')
-                    && bytes.get(i + 1) == Some(&b'\'')
-                {
-                    let end = scan_quoted_literal(bytes, i + 2, b'\'', false);
-                    if collect_text {
-                        current_text.push_str(&text[i..end]);
-                    } else {
-                        current_tokens.push(SqlToken {
-                            kind: SqlTokenKind::StringLiteral,
-                            text: &text[i..end],
-                        });
-                    }
-                    i = end;
-                    continue;
+            TokenKind::Whitespace | TokenKind::Newline => {
+                if !current_text.is_empty() {
+                    current_text.push_str(tok.text(text));
                 }
             }
-
-            let start = i;
-            i += 1;
-            while i < len && is_pg_ident_cont(bytes[i]) {
-                i += 1;
-            }
-            if collect_text {
-                current_text.push_str(&text[start..i]);
-            } else {
-                current_tokens.push(SqlToken {
-                    kind: SqlTokenKind::Ident,
-                    text: &text[start..i],
-                });
-            }
-            continue;
-        }
-
-        // Dollar-quoted strings (`$$...$$` or `$tag$...$tag$`), only when `$` is not
-        // part of a preceding identifier (already consumed above).
-        if byte == b'$'
-            && let Some(tag_end) = parse_dollar_quote_tag_bytes(bytes, i)
-        {
-            let tag = &bytes[i..tag_end];
-            let tag_len = tag.len();
-            let mut scan = tag_end;
-            let mut end = len;
-            while scan + tag_len <= len {
-                if &bytes[scan..scan + tag_len] == tag {
-                    end = scan + tag_len;
-                    break;
+            TokenKind::LineComment | TokenKind::BlockComment { .. } => {
+                if !current_text.is_empty() && !current_text.ends_with(char::is_whitespace) {
+                    current_text.push(' ');
                 }
-                scan += 1;
             }
-            if collect_text {
-                current_text.push_str(&text[i..end]);
-            } else {
-                current_tokens.push(SqlToken {
-                    kind: SqlTokenKind::StringLiteral,
-                    text: &text[i..end],
-                });
+            _ => {
+                current_text.push_str(tok.text(text));
             }
-            i = end;
-            continue;
-        }
-
-        // Standard single-quoted string, double-quoted identifier, or Cypher backtick identifier.
-        if byte == b'\'' || byte == b'"' || (cypher_escapes && byte == b'`') {
-            let allow_backslash = cypher_escapes && (byte == b'\'' || byte == b'"');
-            let end = scan_quoted_literal(bytes, i + 1, byte, allow_backslash);
-            let kind = if byte == b'\'' {
-                SqlTokenKind::StringLiteral
-            } else {
-                SqlTokenKind::QuotedIdent
-            };
-            if collect_text {
-                current_text.push_str(&text[i..end]);
-            } else {
-                current_tokens.push(SqlToken {
-                    kind,
-                    text: &text[i..end],
-                });
-            }
-            i = end;
-            continue;
-        }
-
-        if byte == b'(' || byte == b')' {
-            let kind = if byte == b'(' {
-                SqlTokenKind::LParen
-            } else {
-                SqlTokenKind::RParen
-            };
-            if collect_text {
-                current_text.push(byte as char);
-            } else {
-                current_tokens.push(SqlToken {
-                    kind,
-                    text: &text[i..i + 1],
-                });
-            }
-            i += 1;
-            continue;
-        }
-
-        // Numbers and remaining punctuation/operators (only ASCII reaches here because
-        // bytes >= 0x80 are handled by `is_pg_ident_start`).
-        let start = i;
-        if byte.is_ascii_digit() {
-            while i < len && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-        if collect_text {
-            current_text.push_str(&text[start..i]);
-        } else {
-            current_tokens.push(SqlToken {
-                kind: SqlTokenKind::Other,
-                text: &text[start..i],
-            });
         }
     }
 
-    if collect_text {
-        let tail = current_text.trim();
-        if !tail.is_empty() {
-            stmts_text.push(tail.to_string());
-        }
-    } else if !current_tokens.is_empty() {
-        stmts_tokens.push(current_tokens);
+    let tail = current_text.trim();
+    if !tail.is_empty() {
+        stmts_text.push(tail.to_string());
     }
 
-    (stmts_text, stmts_tokens)
+    Ok(stmts_text)
 }
 
-/// Scans SQL text into per-statement token vectors using PostgreSQL lexical rules.
-pub fn scan_sql_statements(text: &str) -> Vec<Vec<SqlToken<'_>>> {
-    scan_statements_core(text, false, false).1
+/// Checked variant for a `RawFile` body that may start with a UTF-8 BOM, preserving
+/// file-relative byte offsets in lexical errors while stripping the BOM before lexing.
+pub(super) fn split_raw_statements_for_dialect_raw_file_checked(
+    file_src: &str,
+    dialect: Option<&str>,
+) -> Result<Vec<String>> {
+    let stripped = strip_utf8_bom(file_src);
+    let bom_bytes = file_src.len() - stripped.len();
+    let origin = (bom_bytes > 0).then_some(FileOffsetOrigin::Bom(file_src, bom_bytes));
+    split_raw_statements_for_dialect_with_offset(stripped, dialect, origin)
 }
 
-fn is_cypher_family_dialect(dialect: Option<&str>) -> bool {
-    dialect
-        .and_then(|raw| EngineTarget::parse(raw, None).ok())
-        .is_some_and(EngineTarget::is_cypher_family)
+/// Splits raw SQL or Cypher text on `;` outside quotes, dollar-quoted strings, line comments,
+/// and block comments using the target dialect's lexical rules, failing closed on unterminated
+/// strings, quoted identifiers, dollar quotes, or block comments.
+///
+/// Limitation: PostgreSQL and Apache AGE SQL splitting assumes
+/// `standard_conforming_strings = on` (the default on both PostgreSQL 19 and
+/// Apache AGE); migration files must not rely on `standard_conforming_strings = off`
+/// backslash escapes outside `E'...'` literals.
+pub fn split_raw_statements_for_dialect_checked(
+    text: &str,
+    dialect: Option<&str>,
+) -> Result<Vec<String>> {
+    split_raw_statements_for_dialect_with_offset(text, dialect, None)
+}
+
+/// Checked version of [`split_raw_statements`] using PostgreSQL SQL lexical rules
+/// (`standard_conforming_strings = on`).
+pub fn split_raw_statements_checked(text: &str) -> Result<Vec<String>> {
+    split_raw_statements_for_dialect_checked(text, None)
 }
 
 /// Splits raw SQL or Cypher text on `;` outside quotes, dollar-quoted strings, line comments, and block comments.
 ///
-/// Uses standard-conforming SQL string rules by default (`\'` is only an escape inside `E'...'`
-/// literals), while allowing backslash escapes in Cypher-family dialects.
+/// Uses standard-conforming SQL string rules (`standard_conforming_strings = on`, where `\'`
+/// is only an escape inside `E'...'` literals), while allowing backslash escapes in
+/// Cypher-family dialects. Returns an empty vector if an unterminated construct is
+/// encountered; use [`split_raw_statements_checked`] to surface the error.
 pub fn split_raw_statements(text: &str) -> Vec<String> {
     split_raw_statements_for_dialect(text, None)
 }
 
 /// Dialect-aware version of [`split_raw_statements`].
+///
+/// PostgreSQL and Apache AGE splitting assumes `standard_conforming_strings = on`.
+/// Returns an empty vector if an unterminated construct is encountered; use
+/// [`split_raw_statements_for_dialect_checked`] to surface the error.
 pub fn split_raw_statements_for_dialect(text: &str, dialect: Option<&str>) -> Vec<String> {
-    let cypher_escapes = is_cypher_family_dialect(dialect);
-    scan_statements_core(text, cypher_escapes, true).0
+    split_raw_statements_for_dialect_checked(text, dialect).unwrap_or_default()
 }
 
 /// Loads and validates a linear revision chain from `dir`.
@@ -717,7 +704,6 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
                     rev.id
                 ))
             })?;
-            let body = strip_utf8_bom(&body).to_string();
             claimed_raw_files.insert(canonical);
             raw_files.insert(rel, body);
         }
@@ -734,6 +720,7 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
     // Standalone opt-in raw `.cypher` / `.sql` revisions (not already claimed by a JSON revision).
     struct PendingRaw {
         header: RawFileHeader,
+        file_content: String,
         raw_content: String,
         path: PathBuf,
         default_dialect: String,
@@ -745,9 +732,10 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
         if claimed_raw_files.contains(&canonical) {
             continue;
         }
-        let content = fs::read_to_string(&canonical)?;
-        let content = strip_utf8_bom(&content).to_string();
-        let Some(header) = parse_raw_header(&content, &path)? else {
+        let file_content = fs::read_to_string(&canonical)?;
+        let raw_content = strip_utf8_bom(&file_content).to_string();
+        let bom_bytes = file_content.len() - raw_content.len();
+        let Some(header) = parse_raw_header(&raw_content, bom_bytes, &path)? else {
             continue;
         };
         validate_revision_id(&header.id)?;
@@ -762,7 +750,8 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
             .or_default()
             .push(PendingRaw {
                 header,
-                raw_content: content,
+                file_content,
+                raw_content,
                 path,
                 default_dialect,
             });
@@ -796,10 +785,17 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
                 .dialect
                 .clone()
                 .unwrap_or_else(|| part.default_dialect.clone());
-            let stmts = split_raw_statements_for_dialect(
+            let stmts = split_raw_statements_for_dialect_with_offset(
                 &part.header.body,
                 Some(resolved_dialect.as_str()),
-            );
+                Some(FileOffsetOrigin::Header(&part.file_content, &part.header)),
+            )
+            .map_err(|err| match err {
+                Error::MigrationError(msg) => {
+                    Error::MigrationError(format!("In '{}': {msg}", part.path.display()))
+                }
+                other => other,
+            })?;
             let step = MigrationStep::Raw {
                 dialect: Some(resolved_dialect),
                 statement: None,
