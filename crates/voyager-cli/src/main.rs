@@ -113,7 +113,7 @@ enum CompletionShell {
 enum OptimizationLevelArg {
     /// No optimization passes
     None,
-    /// Predicate pushdown and boolean simplification (default)
+    /// Constant folding, anonymous `*1..1` unrolling, predicate pushdown and boolean simplification (default)
     Standard,
     /// Standard passes plus dead-variable pruning
     Aggressive,
