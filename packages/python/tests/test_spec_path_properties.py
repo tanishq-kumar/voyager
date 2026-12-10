@@ -234,8 +234,8 @@ EDGE_PROPS_HOPS_SPEC = _match_spec(
         (
             MATCH_NODE_PROPS_SPEC,
             "age",
-            "SELECT * FROM cypher('age_graph', $$ MATCH (b:Person {name: $__v0}) "
-            'RETURN b.name AS n $$, %s) AS ("n" agtype)',
+            "SELECT * FROM cypher('age_graph', $$ MATCH (b:Person) "
+            'WHERE b.name = $__v0 RETURN b.name AS n $$, %s) AS ("n" agtype)',
         ),
         (
             MATCH_NODE_PROPS_SPEC,

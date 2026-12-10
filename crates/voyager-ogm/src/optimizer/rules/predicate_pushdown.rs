@@ -8,8 +8,33 @@
 use crate::ast::{AstNode, BinaryOp, LiteralValue, NodeHandle, QueryAstArena, QueryClause};
 use crate::error::Result;
 
+use crate::optimizer::OptimizationLevel;
+use crate::optimizer::OptimizerRule;
 use crate::optimizer::analysis;
 use crate::optimizer::context::OptimizerContext;
+use crate::optimizer::rules::RewriteRule;
+
+/// Registered predicate-pushdown pass.
+pub(crate) struct PredicatePushdownRule;
+
+impl RewriteRule for PredicatePushdownRule {
+    fn id(&self) -> OptimizerRule {
+        OptimizerRule::PredicatePushdown
+    }
+
+    fn min_level(&self) -> OptimizationLevel {
+        OptimizationLevel::Standard
+    }
+
+    fn apply(
+        &self,
+        arena: &mut QueryAstArena,
+        root: NodeHandle,
+        ctx: &mut OptimizerContext<'_>,
+    ) -> Result<()> {
+        optimize_statement(arena, root, ctx)
+    }
+}
 
 /// Pass 2: pushes single-node equality predicates and simplifies conjunctions.
 pub(crate) fn optimize_statement(
@@ -314,7 +339,7 @@ fn hoist_predicate_to_path(
             }
         };
         if pushed {
-            arena.mark_pushed_node_predicate(path_handle, pred_handle);
+            arena.mark_pushed_pattern_predicate(path_handle, pred_handle);
             return Ok(true);
         }
     }
@@ -415,7 +440,8 @@ mod tests {
         });
 
         let mut changes = Vec::new();
-        let mut ctx = OptimizerContext::new(true, &mut changes);
+        let disabled = std::collections::HashSet::new();
+        let mut ctx = OptimizerContext::new(true, &disabled, &mut changes);
         optimize_statement(&mut arena, root, &mut ctx).unwrap();
 
         assert!(

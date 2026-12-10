@@ -2,9 +2,12 @@
 
 use voyager_ogm::ast::{AstNode, BinaryOp, ExecutionMode, LiteralValue, QueryAstArena};
 use voyager_ogm::builder::QueryBuilder;
+use voyager_ogm::compile::{
+    CompileOptions, Dialect, compile_with_report as compile_query_with_report,
+};
 use voyager_ogm::emitters::cypher::CypherEmitter;
 use voyager_ogm::emitters::iso_gql::IsoGqlEmitter;
-use voyager_ogm::optimizer::{AstOptimizer, OptimizationLevel};
+use voyager_ogm::optimizer::{AstOptimizer, OptimizationLevel, OptimizerRule};
 use voyager_ogm::spec::{SpecCompileOptions, compile_with_report};
 use voyager_ogm::visitor::AstVisitor;
 
@@ -1695,4 +1698,258 @@ fn test_optimizer_simple_case_folds_operand_and_else() {
         }
         other => panic!("expected a CaseExpression with operand and else, got {other:?}"),
     }
+}
+
+fn report_options(disabled_rules: Vec<OptimizerRule>) -> CompileOptions {
+    CompileOptions::default()
+        .with_optimization_report(true)
+        .with_disabled_rules(disabled_rules)
+}
+
+#[test]
+fn test_disabled_constant_folding_rule_is_skipped() {
+    let mut builder = QueryBuilder::new();
+    builder.match_node(Some("p"), vec!["Person"]);
+    let one = builder.literal(1i64);
+    let two = builder.literal(2i64);
+    let sum = builder.binary_expr(one, BinaryOp::Add, two);
+    builder.r#return().select_expr(sum, Some("v"));
+
+    let options = report_options(vec![OptimizerRule::ConstantFolding]);
+    let (compiled, report) =
+        compile_query_with_report(builder, Dialect::Cypher, &options).expect("compile");
+
+    assert!(
+        !report
+            .changes
+            .iter()
+            .any(|change| change.starts_with("constant_folding")),
+        "a disabled rule must not record a report entry: {:?}",
+        report.changes
+    );
+    assert!(
+        compiled.statement.contains("$__v0 + $__v1"),
+        "the literal sum must stay unfolded: {}",
+        compiled.statement
+    );
+}
+
+#[test]
+fn test_disabled_predicate_pushdown_rule_is_skipped() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .match_node(Some("p"), vec!["Person"])
+        .where_eq("p", "city", "Paris")
+        .field("p", "name", Some("name"));
+
+    let options = report_options(vec![OptimizerRule::PredicatePushdown]);
+    let (compiled, report) =
+        compile_query_with_report(builder, Dialect::Cypher, &options).expect("compile");
+
+    assert!(
+        !report
+            .changes
+            .iter()
+            .any(|change| change.starts_with("predicate_pushdown")),
+        "a disabled rule must not record a report entry: {:?}",
+        report.changes
+    );
+    assert!(
+        compiled.statement.contains("WHERE p.city = $__v0")
+            && !compiled.statement.contains("{city:"),
+        "the equality must stay in WHERE: {}",
+        compiled.statement
+    );
+}
+
+#[test]
+fn test_disabled_dead_variable_pruning_rule_is_skipped() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .match_node(Some("_dummy_0"), vec!["Temporary"])
+        .to(vec!["CONNECTED_TO"], None::<&str>)
+        .node(Some("p"), vec!["Person"])
+        .field("p", "name", Some("person_name"));
+
+    let options = CompileOptions::default()
+        .with_optimization_level(OptimizationLevel::Aggressive)
+        .with_disabled_rules(vec![OptimizerRule::DeadVariablePruning])
+        .with_optimization_report(true);
+    let (compiled, report) =
+        compile_query_with_report(builder, Dialect::Cypher, &options).expect("compile");
+
+    assert!(
+        !report
+            .changes
+            .iter()
+            .any(|change| change.starts_with("dead_variable_pruning")),
+        "a disabled rule must not record a report entry: {:?}",
+        report.changes
+    );
+    assert!(
+        compiled.statement.contains("_dummy_0"),
+        "the unused alias must survive when pruning is disabled: {}",
+        compiled.statement
+    );
+}
+
+#[test]
+fn test_disabled_constant_folding_rule_is_skipped_by_fold_expression() {
+    let mut arena = QueryAstArena::new();
+    let one = arena.alloc(AstNode::Literal(LiteralValue::Int64(1)));
+    let two = arena.alloc(AstNode::Literal(LiteralValue::Int64(2)));
+    let sum = arena.alloc(AstNode::BinaryExpression {
+        left: one,
+        op: BinaryOp::Add,
+        right: two,
+    });
+
+    let optimizer = AstOptimizer::new(OptimizationLevel::Standard)
+        .with_disabled_rules([OptimizerRule::ConstantFolding]);
+    let folded = optimizer.fold_expression(&mut arena, sum).unwrap();
+
+    assert_eq!(
+        folded, sum,
+        "a disabled ConstantFolding rule must leave fold_expression unchanged"
+    );
+    assert!(matches!(
+        arena.get(folded).unwrap(),
+        AstNode::BinaryExpression {
+            op: BinaryOp::Add,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn test_nondeterministic_namespaced_clock_equality_is_not_hoisted() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .match_node(Some("a"), vec!["Person"])
+        .to(vec!["KNOWS"], None::<&str>)
+        .node(Some("b"), vec!["Person"]);
+    let born = builder.prop("b", "born");
+    let realtime = builder.function("datetime.realtime", Vec::new());
+    let equality = builder.binary_expr(born, BinaryOp::Eq, realtime);
+    builder.where_expr(equality);
+    builder.field("a", "name", Some("name"));
+
+    let (mut arena, root) = builder.build();
+    AstOptimizer::new(OptimizationLevel::Standard)
+        .optimize(&mut arena, root)
+        .expect("optimize");
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).expect("emit");
+
+    assert!(
+        compiled
+            .statement
+            .contains("WHERE b.born = datetime.realtime()"),
+        "a namespaced clock predicate must stay in its own MATCH: {}",
+        compiled.statement
+    );
+    assert!(
+        !compiled.statement.contains("(b:Person {born:"),
+        "a namespaced clock predicate must never be hoisted: {}",
+        compiled.statement
+    );
+}
+
+#[test]
+fn test_nondeterministic_namespaced_now_equality_is_not_hoisted() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .match_node(Some("a"), vec!["Person"])
+        .to(vec!["KNOWS"], None::<&str>)
+        .node(Some("b"), vec!["Person"]);
+    let score = builder.prop("b", "score");
+    let now = builder.function("pg_catalog.now", Vec::new());
+    let equality = builder.binary_expr(score, BinaryOp::Eq, now);
+    builder.where_expr(equality);
+    builder.field("a", "name", Some("name"));
+
+    let (mut arena, root) = builder.build();
+    AstOptimizer::new(OptimizationLevel::Standard)
+        .optimize(&mut arena, root)
+        .expect("optimize");
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).expect("emit");
+
+    assert!(
+        compiled
+            .statement
+            .contains("WHERE b.score = pg_catalog.now()"),
+        "a namespaced clock predicate must stay in its own MATCH: {}",
+        compiled.statement
+    );
+    assert!(
+        !compiled.statement.contains("(b:Person {score:"),
+        "a namespaced clock predicate must never be hoisted: {}",
+        compiled.statement
+    );
+}
+
+#[test]
+fn test_nondeterministic_equality_is_not_hoisted_into_earlier_match() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .match_node(Some("a"), vec!["Person"])
+        .to(vec!["KNOWS"], None::<&str>)
+        .node(Some("b"), vec!["Person"]);
+    let score = builder.prop("b", "score");
+    let random = builder.function("rand", Vec::new());
+    let equality = builder.binary_expr(score, BinaryOp::Eq, random);
+    builder.where_expr(equality);
+    builder.field("a", "name", Some("name"));
+
+    let (mut arena, root) = builder.build();
+    AstOptimizer::new(OptimizationLevel::Standard)
+        .optimize(&mut arena, root)
+        .expect("optimize");
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).expect("emit");
+
+    assert!(
+        compiled.statement.contains("WHERE b.score = rand()"),
+        "the random predicate must stay in its own MATCH: {}",
+        compiled.statement
+    );
+    assert!(
+        !compiled.statement.contains("(b:Person {score:"),
+        "a non-deterministic predicate must never be hoisted into a pattern: {}",
+        compiled.statement
+    );
+}
+
+#[test]
+fn test_deterministic_temporal_equality_is_hoisted() {
+    let mut builder = QueryBuilder::new();
+    builder
+        .match_node(Some("a"), vec!["Person"])
+        .to(vec!["KNOWS"], None::<&str>)
+        .node(Some("b"), vec!["Person"]);
+    let since = builder.prop("b", "since");
+    let date_arg = builder.literal("2020-01-01");
+    let date = builder.function("date", vec![date_arg]);
+    let equality = builder.binary_expr(since, BinaryOp::Eq, date);
+    builder.where_expr(equality);
+    builder.field("a", "name", Some("name"));
+
+    let (mut arena, root) = builder.build();
+    AstOptimizer::new(OptimizationLevel::Standard)
+        .optimize(&mut arena, root)
+        .expect("optimize");
+    let mut cypher = CypherEmitter::new();
+    let compiled = cypher.visit_query(&arena, root).expect("emit");
+
+    assert!(
+        compiled.statement.contains("(b:Person {since: date("),
+        "a deterministic temporal call with an argument must stay hoistable: {}",
+        compiled.statement
+    );
+    assert!(
+        !compiled.statement.contains("WHERE b.since ="),
+        "the deterministic predicate should have been pushed into the pattern: {}",
+        compiled.statement
+    );
 }

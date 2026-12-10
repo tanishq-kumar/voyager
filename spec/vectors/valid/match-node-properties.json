@@ -44,7 +44,7 @@
       }
     },
     "age": {
-      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person {name: $__v0, age: $age}) RETURN p.name $$, %s) AS (\"name\" agtype)",
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WHERE (p.name = $__v0) AND (p.age = $age) RETURN p.name $$, %s) AS (\"name\" agtype)",
       "parameters": {
         "__v0": "Alice"
       }

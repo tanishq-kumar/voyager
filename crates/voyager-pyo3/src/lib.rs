@@ -2926,11 +2926,10 @@ impl PyQueryBuilder {
         } else {
             OptimizationLevel::None
         };
-        let options = CompileOptions {
-            graph_name,
-            optimization_level: opt_level,
-            ..CompileOptions::default()
-        };
+        let mut options = CompileOptions::default().with_optimization_level(opt_level);
+        if let Some(graph_name) = graph_name {
+            options = options.with_graph_name(graph_name);
+        }
 
         let compiled = match voyager_ogm::compile(&self.inner, parsed_dialect.clone(), &options) {
             Ok(compiled) => compiled,

@@ -31,18 +31,22 @@ pub(crate) fn is_pushdown_barrier(clause: &QueryClause) -> bool {
     }
 }
 
-/// Returns true if the expression is structurally constant: literals, parameters,
-/// and function or operator nodes whose arguments are all structurally constant,
-/// with no graph variable references.
+/// Returns true if the expression is structurally constant and deterministic:
+/// literals, parameters, and function or operator nodes whose arguments are all
+/// structurally constant, with no graph variable references and no non-deterministic
+/// function call.
 ///
-/// This is a shape check only. It does not reject non-deterministic functions such
-/// as `rand()` or `timestamp()`; the purity check is a separate rule that is not
-/// part of this pass yet.
+/// Zero-argument clock and random calls such as `rand()` or `timestamp()` are never
+/// constant. A deterministic call with constant arguments, such as
+/// `date('2020-01-01')`, still is.
 pub(crate) fn is_constant_expression(arena: &QueryAstArena, handle: NodeHandle) -> Result<bool> {
     let node = arena.get(handle)?;
     match node {
         AstNode::Literal(_) | AstNode::Parameter(_) => Ok(true),
-        AstNode::FunctionCall { arguments, .. } => {
+        AstNode::FunctionCall { name, arguments } => {
+            if is_nondeterministic_function(name, arguments.len()) {
+                return Ok(false);
+            }
             for &arg in arguments {
                 if !is_constant_expression(arena, arg)? {
                     return Ok(false);
@@ -90,6 +94,64 @@ pub(crate) fn is_constant_expression(arena: &QueryAstArena, handle: NodeHandle) 
         | AstNode::QueryStatement { .. }
         | AstNode::UnionStatement { .. } => Ok(false),
     }
+}
+
+/// Returns whether a function call is non-deterministic and must never be treated
+/// as a hoistable constant.
+///
+/// Names are matched case-insensitively on the full name and on the last namespace
+/// segment. Random, sequence and clock functions are rejected for every argument
+/// count, while the temporal constructors are rejected only for a zero-argument call:
+/// `date('2020-01-01')` is deterministic, `date()` reads the wall clock. Every name in
+/// both sets is matched by its last segment, so namespaced spellings such as
+/// `datetime.realtime()`, `pg_catalog.now()` and `system.rand()` are rejected too.
+pub(crate) fn is_nondeterministic_function(name: &str, argument_count: usize) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let namespace_suffix = lower.rsplit('.').next().unwrap_or(lower.as_str());
+    if matches!(
+        namespace_suffix,
+        "realtime"
+            | "statement"
+            | "transaction"
+            | "rand"
+            | "random"
+            | "randomuuid"
+            | "uuid"
+            | "uuidv4"
+            | "uuidv7"
+            | "gen_random_uuid"
+            | "uuid_generate_v1"
+            | "uuid_generate_v4"
+            | "timestamp"
+            | "clock_timestamp"
+            | "statement_timestamp"
+            | "transaction_timestamp"
+            | "timeofday"
+            | "today"
+            | "nextval"
+            | "current_date"
+            | "current_time"
+            | "current_localtime"
+            | "current_localtimestamp"
+            | "current_timestamp"
+            | "now"
+            | "counter"
+    ) {
+        return true;
+    }
+    argument_count == 0
+        && matches!(
+            namespace_suffix,
+            "date"
+                | "time"
+                | "localtime"
+                | "local_time"
+                | "datetime"
+                | "localdatetime"
+                | "local_datetime"
+                | "zoned_time"
+                | "zoned_datetime"
+        )
 }
 
 /// Collects every variable name read anywhere under `root`.
@@ -644,4 +706,149 @@ fn collect_path_vars(
         | AstNode::UnionStatement { .. } => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::LiteralValue;
+
+    fn function_call(
+        arena: &mut QueryAstArena,
+        name: &str,
+        arguments: Vec<NodeHandle>,
+    ) -> NodeHandle {
+        arena.alloc(AstNode::FunctionCall {
+            name: name.to_string(),
+            arguments,
+        })
+    }
+
+    #[test]
+    fn clock_and_random_calls_are_never_constant() {
+        let names = [
+            "rand",
+            "RAND",
+            "random",
+            "randomUUID",
+            "uuid",
+            "gen_random_uuid",
+            "uuid_generate_v1",
+            "uuid_generate_v4",
+            "timestamp",
+            "clock_timestamp",
+            "timeofday",
+            "current_date",
+            "current_time",
+            "current_timestamp",
+            "now",
+            "date",
+            "Date",
+            "time",
+            "localtime",
+            "local_time",
+            "datetime",
+            "localdatetime",
+            "local_datetime",
+            "zoned_time",
+            "zoned_datetime",
+        ];
+        for name in names {
+            assert!(
+                is_nondeterministic_function(name, 0),
+                "{name}() must be non-deterministic"
+            );
+            let mut arena = QueryAstArena::new();
+            let call = function_call(&mut arena, name, Vec::new());
+            assert!(
+                !is_constant_expression(&arena, call).unwrap(),
+                "{name}() must not be treated as a constant"
+            );
+        }
+    }
+
+    #[test]
+    fn namespaced_clock_calls_are_never_constant() {
+        for namespace in ["datetime", "date", "time", "localtime", "localdatetime"] {
+            for suffix in ["realtime", "statement", "transaction"] {
+                let name = format!("{namespace}.{suffix}");
+                assert!(
+                    is_nondeterministic_function(&name, 0),
+                    "{name}() must be non-deterministic"
+                );
+                let upper = name.to_ascii_uppercase();
+                assert!(
+                    is_nondeterministic_function(&upper, 0),
+                    "{upper}() must be non-deterministic"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn namespaced_random_and_clock_calls_use_the_last_segment() {
+        for name in [
+            "pg_catalog.now",
+            "pg_catalog.random",
+            "pg_catalog.clock_timestamp",
+            "pg_catalog.nextval",
+            "system.rand",
+            "system.counter",
+            "PG_CATALOG.NOW",
+        ] {
+            assert!(
+                is_nondeterministic_function(name, 0),
+                "{name}() must be non-deterministic"
+            );
+        }
+        assert!(is_nondeterministic_function("pg_catalog.date", 0));
+        assert!(!is_nondeterministic_function("pg_catalog.date", 1));
+    }
+
+    #[test]
+    fn sql_and_duckdb_clock_and_sequence_calls_are_never_constant() {
+        for name in [
+            "today",
+            "nextval",
+            "statement_timestamp",
+            "transaction_timestamp",
+            "current_localtime",
+            "current_localtimestamp",
+            "uuidv4",
+            "uuidv7",
+            "gen_random_uuid",
+        ] {
+            assert!(
+                is_nondeterministic_function(name, 0),
+                "{name}() must be non-deterministic"
+            );
+        }
+        assert!(
+            is_nondeterministic_function("nextval", 1),
+            "nextval(sequence) advances the sequence"
+        );
+        assert!(
+            is_nondeterministic_function("counter", 2),
+            "Memgraph counter() changes per evaluation"
+        );
+    }
+
+    #[test]
+    fn deterministic_temporal_call_with_argument_stays_constant() {
+        assert!(!is_nondeterministic_function("date", 1));
+        let mut arena = QueryAstArena::new();
+        let argument = arena.alloc(AstNode::Literal(LiteralValue::String(
+            "2020-01-01".to_string(),
+        )));
+        let call = function_call(&mut arena, "date", vec![argument]);
+        assert!(is_constant_expression(&arena, call).unwrap());
+    }
+
+    #[test]
+    fn random_call_stays_non_deterministic_with_arguments() {
+        let mut arena = QueryAstArena::new();
+        let argument = arena.alloc(AstNode::Literal(LiteralValue::Int64(1)));
+        let call = function_call(&mut arena, "rand", vec![argument]);
+        assert!(!is_constant_expression(&arena, call).unwrap());
+    }
 }

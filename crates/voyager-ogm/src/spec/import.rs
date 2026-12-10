@@ -4729,6 +4729,7 @@ pub fn compile_with_report(
         graph_name: options.graph_name.clone(),
         optimization_level,
         collect_optimization_report: true,
+        ..CompileOptions::default()
     };
 
     let (compiled, report) = crate::compile::compile_with_warnings_and_report(

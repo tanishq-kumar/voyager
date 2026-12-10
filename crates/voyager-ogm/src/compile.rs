@@ -14,7 +14,7 @@ use crate::emitters::{
     unsupported_query_dialect_message,
 };
 use crate::error::{Error, Result};
-use crate::optimizer::{AstOptimizer, OptimizationLevel, OptimizationReport};
+use crate::optimizer::{AstOptimizer, OptimizationLevel, OptimizationReport, OptimizerRule};
 use crate::visitor::{AstVisitor, CompiledQuery};
 
 /// Default property graph name used by SQL:2023 PGQ and DuckPGQ when none is configured.
@@ -143,6 +143,7 @@ impl FromStr for Dialect {
 /// Options controlling query compilation in [`compile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct CompileOptions {
     /// Optional graph name overriding the default for Apache AGE, SQL/PGQ, and DuckPGQ.
     ///
@@ -159,6 +160,12 @@ pub struct CompileOptions {
     /// Defaults to `false` so the normal compilation path does not pay the report
     /// formatting cost; callers that need `--explain-optimizations` set it to `true`.
     pub collect_optimization_report: bool,
+    /// Optimizer rules to switch off for this compilation.
+    ///
+    /// Defaults to an empty list. A disabled rule leaves the AST untouched and adds
+    /// no [`OptimizationReport`] entry.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub disabled_rules: Vec<OptimizerRule>,
 }
 
 impl Default for CompileOptions {
@@ -167,6 +174,7 @@ impl Default for CompileOptions {
             graph_name: None,
             optimization_level: OptimizationLevel::Standard,
             collect_optimization_report: false,
+            disabled_rules: Vec::new(),
         }
     }
 }
@@ -192,6 +200,26 @@ impl CompileOptions {
     /// Disables AST optimization (`OptimizationLevel::None`).
     pub fn without_optimization(mut self) -> Self {
         self.optimization_level = OptimizationLevel::None;
+        self
+    }
+
+    /// Sets whether to build a human-readable [`OptimizationReport`] of applied rewrites.
+    pub fn with_optimization_report(mut self, enabled: bool) -> Self {
+        self.collect_optimization_report = enabled;
+        self
+    }
+
+    /// Replaces the list of disabled optimizer rules.
+    pub fn with_disabled_rules(mut self, rules: impl IntoIterator<Item = OptimizerRule>) -> Self {
+        self.disabled_rules = rules.into_iter().collect();
+        self
+    }
+
+    /// Disables one optimizer rule while keeping the others enabled.
+    pub fn without_rule(mut self, rule: OptimizerRule) -> Self {
+        if !self.disabled_rules.contains(&rule) {
+            self.disabled_rules.push(rule);
+        }
         self
     }
 }
@@ -394,7 +422,8 @@ pub(crate) fn compile_with_warnings_and_report(
             AstOptimizer::new(options.optimization_level)
         } else {
             AstOptimizer::without_report(options.optimization_level)
-        };
+        }
+        .with_disabled_rules(options.disabled_rules.iter().copied());
         let (_, report) = optimizer
             .optimize_with_report(&mut arena, root)
             .map_err(|error| CompileFailure::new(error, &warnings))?;

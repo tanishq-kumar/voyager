@@ -9,8 +9,33 @@ use std::collections::HashSet;
 use crate::ast::{AstNode, NodeHandle, QueryAstArena, QueryClause};
 use crate::error::Result;
 
+use crate::optimizer::OptimizationLevel;
+use crate::optimizer::OptimizerRule;
 use crate::optimizer::analysis;
 use crate::optimizer::context::OptimizerContext;
+use crate::optimizer::rules::RewriteRule;
+
+/// Registered dead-variable pruning pass.
+pub(crate) struct DeadVariablePruningRule;
+
+impl RewriteRule for DeadVariablePruningRule {
+    fn id(&self) -> OptimizerRule {
+        OptimizerRule::DeadVariablePruning
+    }
+
+    fn min_level(&self) -> OptimizationLevel {
+        OptimizationLevel::Aggressive
+    }
+
+    fn apply(
+        &self,
+        arena: &mut QueryAstArena,
+        root: NodeHandle,
+        ctx: &mut OptimizerContext<'_>,
+    ) -> Result<()> {
+        prune_dead_variables(arena, root, ctx)
+    }
+}
 
 /// Pass 3: prunes unreferenced auto-generated variable aliases from node patterns.
 pub(crate) fn prune_dead_variables(

@@ -6,13 +6,16 @@
 //! - **Boolean Simplification**: Flattens conjunction chains (`AND`) and strips redundant boolean constants.
 //! - **Dead Variable Pruning**: In aggressive mode, eliminates unreferenced intermediate internal aliases.
 //!
-//! The passes live in [`rules`]; shared traversal and analysis live in `walk` and
-//! `analysis`. The public API is unchanged and re-exported from this module.
+//! The passes live in [`rules`] behind the [`rules::RewriteRule`] registry; shared
+//! traversal and analysis live in `walk` and `analysis`. The public API is re-exported
+//! from this module.
 
 mod analysis;
 mod context;
 mod rules;
 mod walk;
+
+use std::collections::HashSet;
 
 use crate::ast::NodeHandle;
 use crate::ast::QueryAstArena;
@@ -46,6 +49,23 @@ impl OptimizationLevel {
     }
 }
 
+/// Identifier for one independently switchable optimizer rewrite rule.
+///
+/// Pass [`Self`] values through [`CompileOptions::disabled_rules`](crate::compile::CompileOptions::disabled_rules)
+/// or [`AstOptimizer::with_disabled_rules`] to switch a rule off. A disabled rule
+/// leaves the AST untouched and records no [`OptimizationReport`] entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum OptimizerRule {
+    /// Folds constant expressions and simplifies boolean and arithmetic identities.
+    ConstantFolding,
+    /// Hoists single-node equality predicates into inline node properties.
+    PredicatePushdown,
+    /// Removes unreferenced internal aliases at [`OptimizationLevel::Aggressive`].
+    DeadVariablePruning,
+}
+
 /// Summary of rewrite passes applied by [`AstOptimizer`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -61,6 +81,7 @@ pub struct OptimizationReport {
 pub struct AstOptimizer {
     level: OptimizationLevel,
     collect_changes: bool,
+    disabled_rules: Vec<OptimizerRule>,
 }
 
 impl Default for AstOptimizer {
@@ -75,6 +96,7 @@ impl AstOptimizer {
         Self {
             level,
             collect_changes: true,
+            disabled_rules: Vec::new(),
         }
     }
 
@@ -83,7 +105,17 @@ impl AstOptimizer {
         Self {
             level,
             collect_changes: false,
+            disabled_rules: Vec::new(),
         }
+    }
+
+    /// Disables the given rewrite rules for this optimizer.
+    ///
+    /// A disabled rule does not run and records no report entry. Rules that are not
+    /// applicable at the current [`OptimizationLevel`] are unaffected.
+    pub fn with_disabled_rules(mut self, rules: impl IntoIterator<Item = OptimizerRule>) -> Self {
+        self.disabled_rules = rules.into_iter().collect();
+        self
     }
 
     /// Returns the current optimization level.
@@ -98,6 +130,7 @@ impl AstOptimizer {
         let optimizer = AstOptimizer {
             level: self.level,
             collect_changes: false,
+            disabled_rules: self.disabled_rules.clone(),
         };
         let (handle, _) = optimizer.optimize_with_report(arena, root)?;
         Ok(handle)
@@ -117,17 +150,16 @@ impl AstOptimizer {
             return Ok((root, report));
         }
 
-        let mut ctx = OptimizerContext::new(self.collect_changes, &mut report.changes);
+        let disabled: HashSet<OptimizerRule> = self.disabled_rules.iter().copied().collect();
+        let mut ctx = OptimizerContext::new(self.collect_changes, &disabled, &mut report.changes);
 
-        // Pass 1: Constant Folding & Expression Simplification
-        rules::constant_folding::fold_all_expressions(arena, root, &mut ctx)?;
-
-        // Pass 2: Predicate Pushdown & Conjunction Simplification
-        rules::predicate_pushdown::optimize_statement(arena, root, &mut ctx)?;
-
-        // Pass 3: Dead Variable Pruning (in Aggressive mode)
-        if self.level == OptimizationLevel::Aggressive {
-            rules::dead_var_pruning::prune_dead_variables(arena, root, &mut ctx)?;
+        // The registry keeps the historical order and level gating of the three
+        // passes: folding, then pushdown, then aggressive-only pruning.
+        for rule in rules::default_rules() {
+            if !ctx.is_enabled(rule.id()) || !rules::level_satisfies(self.level, rule.min_level()) {
+                continue;
+            }
+            rule.apply(arena, root, &mut ctx)?;
         }
 
         Ok((root, report))
@@ -143,8 +175,15 @@ impl AstOptimizer {
         arena: &mut QueryAstArena,
         handle: NodeHandle,
     ) -> Result<NodeHandle> {
+        if self
+            .disabled_rules
+            .contains(&OptimizerRule::ConstantFolding)
+        {
+            return Ok(handle);
+        }
         let mut discarded = Vec::new();
-        let mut ctx = OptimizerContext::new(self.collect_changes, &mut discarded);
+        let disabled: HashSet<OptimizerRule> = self.disabled_rules.iter().copied().collect();
+        let mut ctx = OptimizerContext::new(self.collect_changes, &disabled, &mut discarded);
         rules::constant_folding::fold_expression(arena, handle, &mut ctx)
     }
 }
