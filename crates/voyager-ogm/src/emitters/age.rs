@@ -23,6 +23,19 @@ pub fn is_valid_age_graph_name(name: &str) -> bool {
 
 /// Emits PostgreSQL Apache AGE wrapped Cypher queries:
 /// `SELECT * FROM cypher('graph_name', $$ MATCH ... RETURN ... $$) AS (col1 agtype, col2 agtype)`
+///
+/// On `MATCH` and `OPTIONAL MATCH`, inline node and relationship property maps are
+/// emitted as `WHERE var.key = value` equality conjuncts on that clause because AGE
+/// evaluates an inline map as agtype containment (`@>`), which differs from `=` for
+/// list and map values. A pattern without a variable gets a fresh variable, and a
+/// non-atom value is parenthesised. A quantified (variable-length) edge filters every
+/// relationship in the path, so its map becomes one
+/// `size([x IN r WHERE x.k = v AND ...]) = size(r)` conjunct for that edge, with a
+/// fresh comprehension variable. `CREATE` and `MERGE` keep their inline maps.
+///
+/// AGE does not enforce relationship uniqueness across comma-separated patterns in one
+/// clause, so such queries can return more rows than other engines, independent of
+/// these property maps.
 #[derive(Debug)]
 pub struct AgeEmitter {
     graph_name: String,
@@ -935,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn age_emitter_keeps_pushed_predicates_in_where_and_preserves_inline_maps() {
+    fn age_emitter_keeps_pushed_predicates_in_where_and_moves_inline_maps() {
         use crate::{CompileOptions, Dialect, LiteralValue, compile};
 
         // 1. Pushed equality on list/map/scalar stays in WHERE, keeping = semantics.
@@ -987,7 +1000,7 @@ mod tests {
             "SELECT * FROM cypher('age_graph', $$ MATCH (a:Person) OPTIONAL MATCH (b:Item) WHERE b.tags = $__v0 RETURN a.name, b.name AS item_name $$, %s) AS (\"name\" agtype, \"item_name\" agtype)"
         );
 
-        // 3. User-written inline property maps keep inline {prop: ...} syntax while pushed WHERE stays in WHERE.
+        // 3. User-written inline property maps move to WHERE alongside a pushed predicate.
         let mut inline_builder = QueryBuilder::new();
         inline_builder
             .r#match()
@@ -1008,7 +1021,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             inline_compiled.statement,
-            "SELECT * FROM cypher('age_graph', $$ MATCH (p:Item {kind: $__v0}) WHERE p.tags = $__v1 RETURN p.name $$, %s) AS (\"name\" agtype)"
+            "SELECT * FROM cypher('age_graph', $$ MATCH (p:Item) WHERE (p.kind = $__v0) AND (p.tags = $__v1) RETURN p.name $$, %s) AS (\"name\" agtype)"
         );
     }
 

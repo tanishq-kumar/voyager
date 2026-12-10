@@ -670,10 +670,7 @@ async fn live_union_postgres_19_sql_pgq() {
             .unwrap_or_else(|error| panic!("setup failed for {statement}: {error:?}"));
     }
 
-    let options = CompileOptions {
-        graph_name: Some(GRAPH.to_string()),
-        ..Default::default()
-    };
+    let options = CompileOptions::default().with_graph_name(GRAPH);
     assert_eq!(
         sorted(postgres_rows(&mut conn, &union_builder(false), Dialect::SqlPgq, &options,).await),
         vec!["Alice", "Bob", "Carol"]
@@ -737,10 +734,7 @@ fn live_union_duckpgq_embedded() {
         return;
     }
 
-    let options = CompileOptions {
-        graph_name: Some(GRAPH.to_string()),
-        ..Default::default()
-    };
+    let options = CompileOptions::default().with_graph_name(GRAPH);
     let distinct = compile(union_builder(false), Dialect::DuckPgq, &options).unwrap();
     let all = compile(union_builder(true), Dialect::DuckPgq, &options).unwrap();
     let ordered = compile(ordered_union(), Dialect::DuckPgq, &options).unwrap();

@@ -309,6 +309,10 @@ pub struct CypherEmitter {
     age_label_predicates: bool,
     age_aggregates: bool,
     age_where_pushed_predicates: bool,
+    age_pattern_variables: HashMap<NodeHandle, String>,
+    age_moved_pattern_predicates: HashSet<(NodeHandle, NodeHandle)>,
+    age_pattern_variable_counter: usize,
+    age_comprehension_variable_counter: usize,
     age_quote_reserved: bool,
     falkordb: bool,
     cypher_25: bool,
@@ -352,6 +356,10 @@ impl CypherEmitter {
             age_label_predicates: false,
             age_aggregates: false,
             age_where_pushed_predicates: false,
+            age_pattern_variables: HashMap::new(),
+            age_moved_pattern_predicates: HashSet::new(),
+            age_pattern_variable_counter: 0,
+            age_comprehension_variable_counter: 0,
             age_quote_reserved: false,
             falkordb: false,
             cypher_25: false,
@@ -613,11 +621,19 @@ impl CypherEmitter {
         self
     }
 
-    /// Emits optimizer-pushed node-pattern predicates as `WHERE` equality conjuncts
-    /// on their enclosing `MATCH` clause instead of inline `{prop: val}` maps.
+    /// Emits every inline `{prop: val}` map on a `MATCH` or `OPTIONAL MATCH` node or
+    /// edge pattern as `WHERE var.prop = val` equality conjuncts on that same clause.
     ///
     /// Apache AGE evaluates pattern property maps as agtype containment (`@>`),
-    /// which differs from `=` for list and map values.
+    /// which differs from `=` for list and map values. A pattern without a variable
+    /// gets a fresh variable so the equality can name it. A value that is not a
+    /// literal, parameter, variable or property access is parenthesised so operator
+    /// precedence cannot change the equality.
+    ///
+    /// `CREATE` and `MERGE` keep their inline maps. On a quantified (variable-length)
+    /// edge the map filters every relationship in the path, so it becomes one
+    /// `size([x IN r WHERE x.k = v AND ...]) = size(r)` conjunct for that edge instead
+    /// of a scalar `r.k = v`, with a fresh comprehension variable.
     pub fn with_age_where_pushed_predicates(mut self) -> Self {
         self.age_where_pushed_predicates = true;
         self
@@ -683,7 +699,10 @@ impl CypherEmitter {
         } = node
         {
             self.buffer.push('(');
-            if let Some(var) = variable {
+            let variable = variable
+                .clone()
+                .or_else(|| self.age_pattern_variables.get(&handle).cloned());
+            if let Some(var) = variable.as_deref() {
                 self.emit_ident(var);
             }
             if self.falkordb
@@ -700,7 +719,9 @@ impl CypherEmitter {
             let mut emitted_inline = 0usize;
             for &pred_handle in predicates {
                 if self.age_where_pushed_predicates
-                    && arena.is_pushed_node_predicate(handle, pred_handle)
+                    && self
+                        .age_moved_pattern_predicates
+                        .contains(&(handle, pred_handle))
                 {
                     continue;
                 }
@@ -746,7 +767,10 @@ impl CypherEmitter {
                 Direction::Outgoing | Direction::Undirected => self.buffer.push_str("-["),
             }
 
-            if let Some(var) = variable {
+            let variable = variable
+                .clone()
+                .or_else(|| self.age_pattern_variables.get(&handle).cloned());
+            if let Some(var) = variable.as_deref() {
                 self.emit_ident(var);
             }
 
@@ -766,14 +790,24 @@ impl CypherEmitter {
                 }
             }
 
-            if !predicates.is_empty() {
-                self.buffer.push_str(" {");
-                for (i, &pred_handle) in predicates.iter().enumerate() {
-                    if i > 0 {
-                        self.buffer.push_str(", ");
-                    }
-                    self.emit_pattern_predicate(arena, pred_handle)?;
+            let mut emitted_inline = 0usize;
+            for &pred_handle in predicates {
+                if self.age_where_pushed_predicates
+                    && self
+                        .age_moved_pattern_predicates
+                        .contains(&(handle, pred_handle))
+                {
+                    continue;
                 }
+                if emitted_inline == 0 {
+                    self.buffer.push_str(" {");
+                } else {
+                    self.buffer.push_str(", ");
+                }
+                self.emit_pattern_predicate(arena, pred_handle)?;
+                emitted_inline += 1;
+            }
+            if emitted_inline > 0 {
                 self.buffer.push('}');
             }
 
@@ -1233,16 +1267,8 @@ impl CypherEmitter {
     fn emit_subquery_body(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
         let node = arena.get(handle)?;
         match node {
-            AstNode::NodePattern { .. } => {
-                self.buffer.push_str("MATCH ");
-                self.emit_path(arena, handle)?;
-            }
-            AstNode::PathChain { .. } => {
-                self.buffer.push_str("MATCH ");
-                if let Some(prefix) = self.match_mode_prefix_cypher_25(arena, &[handle])? {
-                    self.buffer.push_str(prefix);
-                }
-                self.emit_path(arena, handle)?;
+            AstNode::NodePattern { .. } | AstNode::PathChain { .. } => {
+                self.emit_match_clause(arena, false, &[handle], None)?;
             }
             AstNode::MatchClause {
                 optional,
@@ -1256,6 +1282,9 @@ impl CypherEmitter {
                 nested_emitter.age_label_predicates = self.age_label_predicates;
                 nested_emitter.age_aggregates = self.age_aggregates;
                 nested_emitter.age_where_pushed_predicates = self.age_where_pushed_predicates;
+                nested_emitter.age_pattern_variable_counter = self.age_pattern_variable_counter;
+                nested_emitter.age_comprehension_variable_counter =
+                    self.age_comprehension_variable_counter;
                 nested_emitter.falkordb = self.falkordb;
                 nested_emitter.cypher_25 = self.cypher_25;
                 nested_emitter.dialect_name = self.dialect_name;
@@ -1263,6 +1292,9 @@ impl CypherEmitter {
                 let compiled = nested_emitter.visit_query(arena, handle)?;
                 self.buffer.push_str(&compiled.statement);
                 self.param_counter = nested_emitter.param_counter;
+                self.age_pattern_variable_counter = nested_emitter.age_pattern_variable_counter;
+                self.age_comprehension_variable_counter =
+                    nested_emitter.age_comprehension_variable_counter;
                 self.parameters.extend(compiled.parameters);
             }
             AstNode::WhereClause { .. } => {
@@ -1288,46 +1320,364 @@ impl CypherEmitter {
         }
     }
 
-    fn collect_pushed_node_predicates_in_path(
-        &self,
+    /// Returns the property name and value expression when `pred_handle` is a property
+    /// equality owned by the pattern variable.
+    fn age_pattern_predicate_parts(
+        arena: &QueryAstArena,
+        pred_handle: NodeHandle,
+        pattern_var: Option<&str>,
+    ) -> Result<Option<(String, NodeHandle)>> {
+        let AstNode::BinaryExpression {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = arena.get(pred_handle)?
+        else {
+            return Ok(None);
+        };
+        if let Some((property, target_var)) = Self::age_pattern_property_side(arena, *left)?
+            && Self::age_pattern_target_matches(pattern_var, target_var.as_deref())
+        {
+            return Ok(Some((property, *right)));
+        }
+        if let Some((property, target_var)) = Self::age_pattern_property_side(arena, *right)?
+            && Self::age_pattern_target_matches(pattern_var, target_var.as_deref())
+        {
+            return Ok(Some((property, *left)));
+        }
+        Ok(None)
+    }
+
+    fn age_pattern_property_side(
         arena: &QueryAstArena,
         handle: NodeHandle,
-        visited_nodes: &mut Vec<NodeHandle>,
-        out: &mut Vec<NodeHandle>,
+    ) -> Result<Option<(String, Option<String>)>> {
+        match arena.get(handle)? {
+            AstNode::PropertyAccess { target, property } => {
+                let target_var = match arena.get(*target)? {
+                    AstNode::Identifier(variable) => Some(variable.clone()),
+                    AstNode::NodePattern { variable, .. } => variable.clone(),
+                    _ => None,
+                };
+                Ok(Some((property.clone(), target_var)))
+            }
+            AstNode::Identifier(property) => Ok(Some((property.clone(), None))),
+            _ => Ok(None),
+        }
+    }
+
+    fn age_pattern_target_matches(pattern_var: Option<&str>, target_var: Option<&str>) -> bool {
+        match (pattern_var, target_var) {
+            (Some(pattern), Some(target)) => pattern == target,
+            (Some(_), None) | (None, None) => true,
+            (None, Some(_)) => false,
+        }
+    }
+
+    fn collect_age_moved_predicates_in_path(
+        &mut self,
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+        visited_patterns: &mut Vec<NodeHandle>,
+        out: &mut Vec<(NodeHandle, NodeHandle)>,
     ) -> Result<()> {
         match arena.get(handle)? {
-            AstNode::NodePattern { predicates, .. } => {
-                if !visited_nodes.contains(&handle) {
-                    visited_nodes.push(handle);
-                    for &pred_h in predicates {
-                        if arena.is_pushed_node_predicate(handle, pred_h) && !out.contains(&pred_h)
-                        {
-                            out.push(pred_h);
-                        }
-                    }
+            AstNode::NodePattern {
+                variable,
+                predicates,
+                ..
+            } => {
+                if !visited_patterns.contains(&handle) {
+                    visited_patterns.push(handle);
+                    self.collect_age_moved_predicates_for_pattern(
+                        arena,
+                        handle,
+                        variable.as_deref(),
+                        predicates,
+                        out,
+                    )?;
+                }
+            }
+            AstNode::EdgePattern {
+                variable,
+                predicates,
+                target_node,
+                ..
+            } => {
+                if !visited_patterns.contains(&handle) {
+                    visited_patterns.push(handle);
+                    self.collect_age_moved_predicates_for_pattern(
+                        arena,
+                        handle,
+                        variable.as_deref(),
+                        predicates,
+                        out,
+                    )?;
+                }
+                if !target_node.is_null() {
+                    self.collect_age_moved_predicates_in_path(
+                        arena,
+                        *target_node,
+                        visited_patterns,
+                        out,
+                    )?;
                 }
             }
             AstNode::PathChain {
                 start_node, edges, ..
             } => {
-                self.collect_pushed_node_predicates_in_path(
+                self.collect_age_moved_predicates_in_path(
                     arena,
                     *start_node,
-                    visited_nodes,
+                    visited_patterns,
                     out,
                 )?;
                 for &edge_h in edges {
-                    if let AstNode::EdgePattern { target_node, .. } = arena.get(edge_h)? {
-                        self.collect_pushed_node_predicates_in_path(
-                            arena,
-                            *target_node,
-                            visited_nodes,
-                            out,
-                        )?;
-                    }
+                    self.collect_age_moved_predicates_in_path(
+                        arena,
+                        edge_h,
+                        visited_patterns,
+                        out,
+                    )?;
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn collect_age_moved_predicates_for_pattern(
+        &mut self,
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+        variable: Option<&str>,
+        predicates: &[NodeHandle],
+        out: &mut Vec<(NodeHandle, NodeHandle)>,
+    ) -> Result<()> {
+        let mut moved = Vec::new();
+        for &pred_h in predicates {
+            if Self::age_pattern_predicate_parts(arena, pred_h, variable)?.is_some() {
+                moved.push(pred_h);
+            }
+        }
+        if moved.is_empty() {
+            return Ok(());
+        }
+        if !self.age_pattern_variables.contains_key(&handle) {
+            let binding = match variable {
+                Some(variable) => variable.to_string(),
+                None => self.age_fresh_pattern_variable(arena),
+            };
+            self.age_pattern_variables.insert(handle, binding);
+        }
+        for pred_h in moved {
+            self.age_moved_pattern_predicates.insert((handle, pred_h));
+            out.push((handle, pred_h));
+        }
+        Ok(())
+    }
+
+    /// Returns a pattern variable name that no AST identifier or bound name uses.
+    fn age_fresh_pattern_variable(&mut self, arena: &QueryAstArena) -> String {
+        loop {
+            let candidate = format!("__age_p{}", self.age_pattern_variable_counter);
+            self.age_pattern_variable_counter += 1;
+            if !self.age_pattern_variable_in_use(arena, &candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    fn age_pattern_variable_in_use(&self, arena: &QueryAstArena, candidate: &str) -> bool {
+        if self.in_scope.iter().any(|name| name == candidate) {
+            return true;
+        }
+        arena.nodes().iter().any(|node| match node {
+            AstNode::Identifier(name) => name == candidate,
+            AstNode::NodePattern { variable, .. }
+            | AstNode::EdgePattern { variable, .. }
+            | AstNode::PathChain {
+                path_variable: variable,
+                ..
+            } => variable.as_deref() == Some(candidate),
+            AstNode::UnwindClause { alias, .. } | AstNode::LoadCsvClause { alias, .. } => {
+                alias == candidate
+            }
+            AstNode::LetClause { variable, .. }
+            | AstNode::ListComprehension { variable, .. }
+            | AstNode::LabelPredicate { variable, .. }
+            | AstNode::SetLabels { variable, .. } => variable == candidate,
+            AstNode::ReturnClause { projections, .. } | AstNode::WithClause { projections, .. } => {
+                projections
+                    .iter()
+                    .any(|projection| projection.alias.as_deref() == Some(candidate))
+            }
+            AstNode::ProcedureCall { yield_items, .. } => {
+                yield_items.iter().any(|item| item == candidate)
+            }
+            _ => false,
+        })
+    }
+
+    /// Returns a comprehension variable name that no AST identifier or bound name uses.
+    fn age_fresh_comprehension_variable(&mut self, arena: &QueryAstArena) -> String {
+        loop {
+            let candidate = format!("__age_c{}", self.age_comprehension_variable_counter);
+            self.age_comprehension_variable_counter += 1;
+            if !self.age_pattern_variable_in_use(arena, &candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Returns `true` when `handle` is a variable-length edge pattern.
+    fn age_pattern_is_quantified_edge(arena: &QueryAstArena, handle: NodeHandle) -> Result<bool> {
+        Ok(matches!(
+            arena.get(handle)?,
+            AstNode::EdgePattern {
+                min_hops,
+                max_hops,
+                ..
+            } if min_hops.is_some() || max_hops.is_some()
+        ))
+    }
+
+    /// Emits every moved map property of one quantified edge as a single
+    /// `size([x IN r WHERE x.k1 = v1 AND ...]) = size(r)` conjunct.
+    ///
+    /// A quantified edge binds a list of relationships and its inline map filters
+    /// every relationship in the path, so the comprehension keeps the exact equality
+    /// semantics of a scalar map instead of the agtype containment AGE applies to an
+    /// inline map.
+    fn emit_age_quantified_edge_predicate(
+        &mut self,
+        arena: &QueryAstArena,
+        pattern: NodeHandle,
+        predicates: &[NodeHandle],
+        bindings: &HashMap<NodeHandle, String>,
+        nested: bool,
+    ) -> Result<()> {
+        let variable = bindings.get(&pattern).cloned().ok_or_else(|| {
+            Error::AstInvariantViolation(format!(
+                "Missing AGE pattern variable for moved predicate on {pattern:?}"
+            ))
+        })?;
+        let comprehension = self.age_fresh_comprehension_variable(arena);
+        if nested {
+            self.buffer.push('(');
+        }
+        self.buffer.push_str("size([");
+        self.emit_ident(&comprehension);
+        self.buffer.push_str(" IN ");
+        self.emit_ident(&variable);
+        self.buffer.push_str(" WHERE ");
+        for (index, &pred_handle) in predicates.iter().enumerate() {
+            if index > 0 {
+                self.buffer.push_str(" AND ");
+            }
+            let (property, value) =
+                Self::age_pattern_predicate_parts(arena, pred_handle, Some(&variable))?
+                    .ok_or_else(|| {
+                        Error::AstInvariantViolation(format!(
+                            "Expected a pattern property equality, got {pred_handle:?}"
+                        ))
+                    })?;
+            self.emit_ident(&comprehension);
+            self.buffer.push('.');
+            self.emit_ident(&property);
+            self.buffer.push_str(" = ");
+            // Same rule as a scalar moved equality: keep a non-atom value grouped.
+            self.emit_age_predicate_value(arena, value)?;
+        }
+        self.buffer.push_str("]) = size(");
+        self.emit_ident(&variable);
+        self.buffer.push(')');
+        if nested {
+            self.buffer.push(')');
+        }
+        Ok(())
+    }
+
+    fn emit_age_moved_predicate(
+        &mut self,
+        arena: &QueryAstArena,
+        pattern: NodeHandle,
+        pred_handle: NodeHandle,
+        bindings: &HashMap<NodeHandle, String>,
+        nested: bool,
+    ) -> Result<()> {
+        let variable = bindings.get(&pattern).cloned().ok_or_else(|| {
+            Error::AstInvariantViolation(format!(
+                "Missing AGE pattern variable for moved predicate on {pattern:?}"
+            ))
+        })?;
+        let (property, value) =
+            Self::age_pattern_predicate_parts(arena, pred_handle, Some(&variable))?.ok_or_else(
+                || {
+                    Error::AstInvariantViolation(format!(
+                        "Expected a pattern property equality, got {pred_handle:?}"
+                    ))
+                },
+            )?;
+        if nested {
+            self.buffer.push('(');
+        }
+        self.emit_ident(&variable);
+        self.buffer.push('.');
+        self.emit_ident(&property);
+        self.buffer.push_str(" = ");
+        // The value must stay parenthesised whenever it is not an atom, or an
+        // expression such as `n.a OR n.b` would bind differently as `n.p = n.a OR n.b`.
+        self.emit_age_predicate_value(arena, value)?;
+        if nested {
+            self.buffer.push(')');
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when a moved AGE predicate value needs no parentheses.
+    fn age_predicate_value_is_atom(arena: &QueryAstArena, handle: NodeHandle) -> Result<bool> {
+        Ok(match arena.get(handle)? {
+            AstNode::Literal(_) | AstNode::Parameter(_) | AstNode::Identifier(_) => true,
+            AstNode::PropertyAccess { target, .. } => {
+                Self::age_predicate_value_is_atom(arena, *target)?
+            }
+            AstNode::NodePattern {
+                variable: Some(_), ..
+            }
+            | AstNode::EdgePattern {
+                variable: Some(_), ..
+            } => true,
+            _ => false,
+        })
+    }
+
+    /// Emits one value of a moved AGE pattern property equality.
+    ///
+    /// A value that is not an atom is wrapped in parentheses so operator precedence
+    /// cannot change the equality, and a `PropertyAccess` whose own target is not an
+    /// atom groups that target too, so `(a OR b).c` does not become `a OR b.c`.
+    fn emit_age_predicate_value(&mut self, arena: &QueryAstArena, value: NodeHandle) -> Result<()> {
+        let parenthesise_value = !Self::age_predicate_value_is_atom(arena, value)?;
+        if parenthesise_value {
+            self.buffer.push('(');
+        }
+        match arena.get(value)? {
+            AstNode::PropertyAccess { target, property }
+                if !Self::age_predicate_value_is_atom(arena, *target)? =>
+            {
+                self.buffer.push('(');
+                self.emit_expression(arena, *target, false)?;
+                self.buffer.push(')');
+                if !property.is_empty() {
+                    self.buffer.push('.');
+                    self.emit_ident(property);
+                }
+            }
+            _ => self.emit_expression(arena, value, false)?,
+        }
+        if parenthesise_value {
+            self.buffer.push(')');
         }
         Ok(())
     }
@@ -1349,27 +1699,35 @@ impl CypherEmitter {
             self.buffer.push_str(prefix);
         }
 
-        let mut pushed_preds = Vec::new();
+        let previous_variables = std::mem::take(&mut self.age_pattern_variables);
+        let previous_moved = std::mem::take(&mut self.age_moved_pattern_predicates);
+        let mut moved_preds = Vec::new();
         if self.age_where_pushed_predicates {
-            let mut visited_nodes = Vec::new();
+            let mut visited_patterns = Vec::new();
             for &path_handle in paths {
-                self.collect_pushed_node_predicates_in_path(
+                self.collect_age_moved_predicates_in_path(
                     arena,
                     path_handle,
-                    &mut visited_nodes,
-                    &mut pushed_preds,
+                    &mut visited_patterns,
+                    &mut moved_preds,
                 )?;
             }
         }
+        let bindings = std::mem::take(&mut self.age_pattern_variables);
+        let moved_set = std::mem::take(&mut self.age_moved_pattern_predicates);
 
+        self.age_pattern_variables = bindings.clone();
+        self.age_moved_pattern_predicates = moved_set;
         for (p_idx, &path_handle) in paths.iter().enumerate() {
             if p_idx > 0 {
                 self.buffer.push_str(", ");
             }
             self.emit_path(arena, path_handle)?;
         }
+        self.age_pattern_variables = previous_variables;
+        self.age_moved_pattern_predicates = previous_moved;
 
-        if pushed_preds.is_empty() {
+        if moved_preds.is_empty() {
             if let Some(wh) = where_clause {
                 self.emit_where(arena, wh)?;
                 return Ok(true);
@@ -1377,30 +1735,66 @@ impl CypherEmitter {
             return Ok(false);
         }
 
-        let mut conjuncts =
-            Vec::with_capacity(usize::from(where_clause.is_some()) + pushed_preds.len());
-        if let Some(wh) = where_clause {
+        let existing_where = if let Some(wh) = where_clause {
             let node = arena.get(wh)?;
             if let AstNode::WhereClause { root_predicate } = node {
-                conjuncts.push(*root_predicate);
+                Some(*root_predicate)
             } else {
                 return Err(Error::AstInvariantViolation(format!(
                     "Expected WhereClause, got {node:?}"
                 )));
             }
+        } else {
+            None
+        };
+        // A quantified edge binds a list of relationships, so its whole map becomes
+        // one size-comprehension conjunct; every other moved predicate stays one
+        // equality. Group same-edge entries that the path walk appended consecutively.
+        enum AgeMovedGroup {
+            Single(NodeHandle, NodeHandle),
+            Quantified(NodeHandle, Vec<NodeHandle>),
         }
-        conjuncts.extend(pushed_preds);
+        let mut groups: Vec<AgeMovedGroup> = Vec::new();
+        for &(pattern, pred_handle) in &moved_preds {
+            if Self::age_pattern_is_quantified_edge(arena, pattern)? {
+                match groups.last_mut() {
+                    Some(AgeMovedGroup::Quantified(edge, predicates)) if *edge == pattern => {
+                        predicates.push(pred_handle);
+                    }
+                    _ => groups.push(AgeMovedGroup::Quantified(pattern, vec![pred_handle])),
+                }
+            } else {
+                groups.push(AgeMovedGroup::Single(pattern, pred_handle));
+            }
+        }
+        let total = usize::from(existing_where.is_some()) + groups.len();
+        let nested = total > 1;
 
         self.buffer.push_str(" WHERE ");
-        if conjuncts.len() == 1 {
-            self.emit_expression(arena, conjuncts[0], false)?;
-        } else {
-            for (idx, &item) in conjuncts.iter().enumerate() {
-                if idx > 0 {
-                    self.buffer.push_str(" AND ");
-                }
-                self.emit_expression(arena, item, true)?;
+        let mut emitted = 0usize;
+        if let Some(predicate) = existing_where {
+            self.emit_expression(arena, predicate, nested)?;
+            emitted += 1;
+        }
+        for group in groups {
+            if emitted > 0 {
+                self.buffer.push_str(" AND ");
             }
+            match group {
+                AgeMovedGroup::Single(pattern, pred_handle) => {
+                    self.emit_age_moved_predicate(arena, pattern, pred_handle, &bindings, nested)?;
+                }
+                AgeMovedGroup::Quantified(pattern, predicates) => {
+                    self.emit_age_quantified_edge_predicate(
+                        arena,
+                        pattern,
+                        &predicates,
+                        &bindings,
+                        nested,
+                    )?;
+                }
+            }
+            emitted += 1;
         }
         Ok(true)
     }

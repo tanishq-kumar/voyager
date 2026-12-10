@@ -3032,8 +3032,11 @@ impl AstNode {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct QueryAstArena {
     nodes: Vec<AstNode>,
-    #[cfg_attr(feature = "serde", serde(default))]
-    pushed_node_predicates: std::collections::HashSet<(NodeHandle, NodeHandle)>,
+    // Kept for the later edge-pushdown rule, which will reuse this marker for edge
+    // patterns. The serialized key stays `pushed_node_predicates` so arenas written
+    // before the field was generalised still deserialize.
+    #[cfg_attr(feature = "serde", serde(default, rename = "pushed_node_predicates"))]
+    pushed_pattern_predicates: std::collections::HashSet<(NodeHandle, NodeHandle)>,
 }
 
 impl QueryAstArena {
@@ -3042,7 +3045,7 @@ impl QueryAstArena {
     pub fn new() -> Self {
         Self {
             nodes: Vec::with_capacity(32),
-            pushed_node_predicates: std::collections::HashSet::new(),
+            pushed_pattern_predicates: std::collections::HashSet::new(),
         }
     }
 
@@ -3051,7 +3054,7 @@ impl QueryAstArena {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             nodes: Vec::with_capacity(capacity),
-            pushed_node_predicates: std::collections::HashSet::new(),
+            pushed_pattern_predicates: std::collections::HashSet::new(),
         }
     }
 
@@ -3095,7 +3098,7 @@ impl QueryAstArena {
     #[inline(always)]
     pub fn clear(&mut self) {
         self.nodes.clear();
-        self.pushed_node_predicates.clear();
+        self.pushed_pattern_predicates.clear();
     }
 
     /// Captures the current allocation checkpoint position of the arena.
@@ -3109,31 +3112,33 @@ impl QueryAstArena {
     pub fn rollback_to(&mut self, checkpoint: usize) {
         if checkpoint < self.nodes.len() {
             self.nodes.truncate(checkpoint);
-            self.pushed_node_predicates
+            self.pushed_pattern_predicates
                 .retain(|(node, pred)| node.index() < checkpoint && pred.index() < checkpoint);
         }
     }
 
-    /// Records that `pred_handle` was moved onto `node_handle` by predicate pushdown.
+    /// Records that `pred_handle` was moved onto a node or edge pattern by predicate
+    /// pushdown.
     #[inline]
-    pub(crate) fn mark_pushed_node_predicate(
+    pub(crate) fn mark_pushed_pattern_predicate(
         &mut self,
-        node_handle: NodeHandle,
+        pattern_handle: NodeHandle,
         pred_handle: NodeHandle,
     ) {
-        self.pushed_node_predicates
-            .insert((node_handle, pred_handle));
+        self.pushed_pattern_predicates
+            .insert((pattern_handle, pred_handle));
     }
 
-    /// Returns `true` when `pred_handle` on `node_handle` came from predicate pushdown.
+    /// Returns `true` when `pred_handle` on `pattern_handle` came from predicate
+    /// pushdown.
     #[inline]
-    pub(crate) fn is_pushed_node_predicate(
+    pub(crate) fn is_pushed_pattern_predicate(
         &self,
-        node_handle: NodeHandle,
+        pattern_handle: NodeHandle,
         pred_handle: NodeHandle,
     ) -> bool {
-        self.pushed_node_predicates
-            .contains(&(node_handle, pred_handle))
+        self.pushed_pattern_predicates
+            .contains(&(pattern_handle, pred_handle))
     }
 
     /// Returns an immutable slice of all nodes currently stored in the arena.

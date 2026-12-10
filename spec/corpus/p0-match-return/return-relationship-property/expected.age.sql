@@ -1,1 +1,1 @@
-SELECT * FROM cypher('age_graph', $$ MATCH (a)-[r:REL {name: $__v0}]-(b) RETURN r.name $$, %s) AS ("name" agtype)
+SELECT * FROM cypher('age_graph', $$ MATCH (a)-[r:REL]-(b) WHERE r.name = $__v0 RETURN r.name $$, %s) AS ("name" agtype)

@@ -10,8 +10,33 @@ use crate::ast::{
 };
 use crate::error::Result;
 
+use crate::optimizer::OptimizationLevel;
+use crate::optimizer::OptimizerRule;
 use crate::optimizer::context::OptimizerContext;
+use crate::optimizer::rules::RewriteRule;
 use crate::optimizer::walk::{self, ExpressionRewriter};
+
+/// Registered constant-folding pass.
+pub(crate) struct ConstantFoldingRule;
+
+impl RewriteRule for ConstantFoldingRule {
+    fn id(&self) -> OptimizerRule {
+        OptimizerRule::ConstantFolding
+    }
+
+    fn min_level(&self) -> OptimizationLevel {
+        OptimizationLevel::Standard
+    }
+
+    fn apply(
+        &self,
+        arena: &mut QueryAstArena,
+        root: NodeHandle,
+        ctx: &mut OptimizerContext<'_>,
+    ) -> Result<()> {
+        fold_all_expressions(arena, root, ctx)
+    }
+}
 
 impl ExpressionRewriter for OptimizerContext<'_> {
     fn rewrite_node(
@@ -452,8 +477,8 @@ fn fold_path_predicates(
             let mut folded_preds = Vec::with_capacity(predicates.len());
             for pred_h in predicates {
                 let folded_h = fold_expression(arena, pred_h, ctx)?;
-                if folded_h != pred_h && arena.is_pushed_node_predicate(path_h, pred_h) {
-                    arena.mark_pushed_node_predicate(path_h, folded_h);
+                if folded_h != pred_h && arena.is_pushed_pattern_predicate(path_h, pred_h) {
+                    arena.mark_pushed_pattern_predicate(path_h, folded_h);
                 }
                 folded_preds.push(folded_h);
             }
@@ -477,7 +502,11 @@ fn fold_path_predicates(
                 };
                 let mut folded_preds = Vec::with_capacity(predicates.len());
                 for pred_h in predicates {
-                    folded_preds.push(fold_expression(arena, pred_h, ctx)?);
+                    let folded_h = fold_expression(arena, pred_h, ctx)?;
+                    if folded_h != pred_h && arena.is_pushed_pattern_predicate(edge_h, pred_h) {
+                        arena.mark_pushed_pattern_predicate(edge_h, folded_h);
+                    }
+                    folded_preds.push(folded_h);
                 }
                 let AstNode::EdgePattern { predicates: p, .. } = arena.get_mut(edge_h)? else {
                     continue;

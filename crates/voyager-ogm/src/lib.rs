@@ -76,7 +76,7 @@ pub use emitters::{
     pgq_edge_sequence_name, resolve_edge_surrogate_key_name, unsupported_query_dialect_message,
 };
 pub use error::{Error, ErrorCode, Result};
-pub use optimizer::{AstOptimizer, OptimizationLevel, OptimizationReport};
+pub use optimizer::{AstOptimizer, OptimizationLevel, OptimizationReport, OptimizerRule};
 pub use schema::{
     ConformanceDiagnostic, ConformanceReport, DEFAULT_MEMGRAPH_VECTOR_CAPACITY,
     DEFAULT_VECTOR_DIMENSIONS, DdlDialect, DiagnosticSeverity, FieldDescriptor, FieldType,
