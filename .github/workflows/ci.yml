@@ -428,15 +428,11 @@ jobs:
       - name: Run Pytest Suite (Unit & Functional Tests)
         run: uv run --all-extras --no-extra cli --python ${{ matrix.python-version }} pytest -m "not live"
 
-      - name: Install just
-        if: steps.duckpgq.outputs.installed == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: just
-
+      # just comes from PyPI via uvx: taiki-e/install-action fails to start
+      # bash on some Windows runner images.
       - name: Run Embedded DuckDB/DuckPGQ Lexical Parity Tests
         if: steps.duckpgq.outputs.installed == 'true'
-        run: just test-live-duckdb "--all-extras --no-extra cli --python ${{ matrix.python-version }}"
+        run: uvx --from rust-just==1.59.0 just test-live-duckdb "--all-extras --no-extra cli --python ${{ matrix.python-version }}"
 
       - name: Run Live DuckPGQ Tests
         if: steps.duckpgq.outputs.installed == 'true'
