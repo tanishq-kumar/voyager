@@ -1045,6 +1045,39 @@ def _classify_fallback_bridge_error(exc: Exception) -> str:
     return NativeCircuitRouter.classify_exception(mro_names, raw_msg, native_code, exc_code_str)
 
 
+def _merge_runtime_parameters(
+    compiled_params: dict[str, Any],
+    runtime_params: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Merges runtime parameters over compiled ones, warning on key collisions.
+
+    Shared by session execution and :meth:`voyager_ogm.query.CompiledQuery.for_psycopg`,
+    so a direct psycopg caller gets the same values and the same override rule as
+    ``Session.execute(compiled, parameters)``.
+    """
+    if not runtime_params:
+        # The compiled parameter dict is never mutated by execution, so reuse
+        # it instead of copying on every query of a CompiledQuery.
+        return compiled_params
+    collisions = set(runtime_params.keys()) & set(compiled_params.keys())
+    if collisions:
+        collision_keys = sorted(collisions)
+        emit_warning(
+            "RUNTIME_PARAM_KEY_COLLISION",
+            f"Runtime parameter key collision detected: {collision_keys}; "
+            "runtime values will override compiled parameters",
+            category=VoyagerQueryWarning,
+            cause="Both the compiled query and runtime params defined the same key",
+            fix="Use distinct parameter names in runtime params",
+            stacklevel=None,
+        )
+        logger.warning(
+            "Runtime parameter key collision detected: %s. Runtime values will override compiled parameters.",
+            collision_keys,
+        )
+    return {**compiled_params, **runtime_params}
+
+
 class _SessionBase:
     """Shared query preparation, identity mapping, and plan compilation base class.
 
@@ -2667,30 +2700,10 @@ class _SessionBase:
     def _merge_parameters(
         self,
         compiled_params: dict[str, Any],
-        runtime_params: dict[str, Any] | None,
+        runtime_params: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
         """Merges runtime parameters with compiled parameters, warning on key collisions."""
-        if not runtime_params:
-            # The compiled parameter dict is never mutated by execution, so reuse
-            # it instead of copying on every query of a CompiledQuery.
-            return compiled_params
-        collisions = set(runtime_params.keys()) & set(compiled_params.keys())
-        if collisions:
-            collision_keys = sorted(collisions)
-            emit_warning(
-                "RUNTIME_PARAM_KEY_COLLISION",
-                f"Runtime parameter key collision detected: {collision_keys}; "
-                "runtime values will override compiled parameters",
-                category=VoyagerQueryWarning,
-                cause="Both the compiled query and runtime params defined the same key",
-                fix="Use distinct parameter names in runtime params",
-                stacklevel=5,
-            )
-            logger.warning(
-                "Runtime parameter key collision detected: %s. Runtime values will override compiled parameters.",
-                collision_keys,
-            )
-        return {**compiled_params, **runtime_params}
+        return _merge_runtime_parameters(compiled_params, runtime_params)
 
     def _prepare_statement(
         self,
@@ -2767,6 +2780,15 @@ class _SessionBase:
         if isinstance(q_obj, CompiledQuery) and q_obj.dialect:
             validation_dialect = q_obj.dialect
         validate_pagination_parameters(stmt, params, dialect=validation_dialect)
+        if (
+            q_obj is not None
+            and isinstance(validation_dialect, str)
+            and validation_dialect.strip().lower() in ("age", "apache_age", "postgres_age")
+            and "$" in stmt
+        ):
+            from voyager_ogm._voyager_rs import ensure_age_parameters_bound
+
+            ensure_age_parameters_bound(stmt, params or {}, engine="age")
         if params:
             params = {k: serialize_param_value(v) for k, v in params.items()}
         return stmt, params, q_obj, compiled_cols

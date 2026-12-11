@@ -249,12 +249,12 @@ def test_postgres_bridge_format_pgq_statement_hostile_value():
 
 
 def test_postgres_bridge_format_pgq_statement_empty_params():
-    """Verifies empty parameters returns the statement unchanged with empty tuple."""
+    """Verifies empty parameters returns the statement unchanged with ``None`` parameters."""
     bridge = PostgresBridge(MagicMock())
     stmt = "SELECT * FROM GRAPH_TABLE (g MATCH (p) COLUMNS (p.id))"
     formatted, ordered = bridge._format_pgq_statement(stmt, {})
     assert formatted == stmt
-    assert ordered == ()
+    assert ordered is None
 
 
 def test_postgres_bridge_format_pgq_statement_starts_with_contains_ends_with():
@@ -337,12 +337,12 @@ def test_postgres_bridge_format_pgq_statement_percent_without_parameters():
     stmt = "SELECT * FROM GRAPH_TABLE (g MATCH (p) WHERE p.name LIKE 'Al%' COLUMNS (p.id))"
     fmt, ordered = bridge._format_pgq_statement(stmt, {})
     assert fmt == stmt
-    assert ordered == ()
+    assert ordered is None
 
     # Statement with parameters dict that has no matching keys in the statement
     fmt_unmatched, ord_unmatched = bridge._format_pgq_statement(stmt, {"unrelated": 123})
     assert fmt_unmatched == stmt
-    assert ord_unmatched == ()
+    assert ord_unmatched is None
 
 
 # ===========================================================================

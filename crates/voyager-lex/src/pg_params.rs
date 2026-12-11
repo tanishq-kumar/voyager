@@ -7,8 +7,9 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
-use crate::{LexErrorKind, Token, TokenKind};
+use crate::{DialectConfig, LexErrorKind, Lexer, Token, TokenKind};
 
 /// Returns whether `name` is a placeholder-shaped parameter name.
 ///
@@ -269,6 +270,106 @@ where
     Ok(None)
 }
 
+/// Returns the dollar-quoted Cypher body of each supported `cypher(...)` call.
+///
+/// A supported call is a bare `cypher(`, an `ag_catalog.cypher(` call, or a
+/// quoted `"cypher"(` call; a call qualified by another schema is not Apache
+/// AGE and yields no body. Only the second argument is returned, and only when
+/// it is a `$$ ... $$` or `$tag$ ... $tag$` dollar-quoted string, so a body
+/// written as a single-quoted string is not included.
+#[must_use]
+pub fn age_cypher_bodies<'a>(statement: &'a str, tokens: &[Token]) -> Vec<&'a str> {
+    if !age_call_shape(tokens, statement).age_call {
+        return Vec::new();
+    }
+    let mut bodies = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if !is_cypher_function(*token, statement) {
+            continue;
+        }
+        if tokens.get(index + 1).map(|next| next.kind) != Some(TokenKind::LParen) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut after_first_comma = false;
+        for argument in &tokens[index + 2..] {
+            match argument.kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Comma if depth == 0 => {
+                    if after_first_comma {
+                        break;
+                    }
+                    after_first_comma = true;
+                }
+                TokenKind::DollarStringLit { tag_len } if depth == 0 && after_first_comma => {
+                    let text = argument.text(statement);
+                    let tag = tag_len as usize;
+                    if tag * 2 <= text.len() {
+                        bodies.push(&text[tag..text.len() - tag]);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    bodies
+}
+
+/// Returns the body parameter name without its `$` or backtick delimiters.
+fn body_parameter_name(token: Token, body: &str) -> &str {
+    let text = token.text(body);
+    let name = text.strip_prefix('$').unwrap_or(text);
+    match name
+        .strip_prefix('`')
+        .and_then(|rest| rest.strip_suffix('`'))
+    {
+        Some(unquoted) => unquoted,
+        None => name,
+    }
+}
+
+/// Returns the first placeholder problem inside the AGE `cypher(...)` bodies.
+///
+/// AGE binds the agtype parameter map through the outer `%s`, so a `$name`
+/// referenced inside the dollar-quoted body that is absent from the map is sent
+/// as an incomplete map instead of being refused. Names inside string literals,
+/// quoted identifiers, and comments are not parameters. Only `$$` and
+/// `$tag$` bodies are checked; a single-quoted body is not.
+pub fn first_age_body_placeholder_problem<F, E>(
+    tokens: &[Token],
+    statement: &str,
+    is_bound: F,
+) -> Result<Option<PlaceholderProblem>, E>
+where
+    F: Fn(&str) -> Result<bool, E>,
+{
+    for body in age_cypher_bodies(statement, tokens) {
+        let body_tokens: Vec<Token> = Lexer::new(body, DialectConfig::CYPHER_AGE_BODY)
+            .non_trivia()
+            .collect();
+        for token in body_tokens {
+            if token.kind != TokenKind::NamedParam {
+                continue;
+            }
+            let name = body_parameter_name(token, body);
+            if !is_parameter_name(name) {
+                return Ok(Some(PlaceholderProblem::InvalidName(name.to_string())));
+            }
+            if !is_bound(name)? {
+                return Ok(Some(PlaceholderProblem::Missing(name.to_string())));
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{DialectConfig, Lexer};
@@ -404,6 +505,93 @@ mod tests {
         let age_body_only = "SELECT * FROM cypher('g', $$ RETURN $p $$, %s) AS (v agtype)";
         assert_eq!(
             age_problem(&age_tokens(age_body_only), age_body_only, &[]),
+            None
+        );
+    }
+
+    fn age_body_problem(source: &str, bound: &[&str]) -> Option<PlaceholderProblem> {
+        first_age_body_placeholder_problem(&age_tokens(source), source, |name| {
+            Ok::<bool, core::convert::Infallible>(bound.contains(&name))
+        })
+        .expect("infallible lookup")
+    }
+
+    #[test]
+    fn age_body_accepts_bound_names_in_lists_and_backticks() {
+        let source = "SELECT * FROM cypher('g', $$ MATCH (n) WHERE n.a IN [$a, $b] RETURN $`p` $$, %s) AS (v agtype)";
+        assert_eq!(age_body_problem(source, &["a", "b", "p"]), None);
+        assert_eq!(
+            age_body_problem(source, &["a", "p"]),
+            Some(PlaceholderProblem::Missing("b".to_string()))
+        );
+    }
+
+    #[test]
+    fn age_body_ignores_names_in_strings_comments_and_quoted_identifiers() {
+        let source = "SELECT * FROM cypher('g', $$ MATCH (n) \
+            WHERE n.a = '$missing' AND n.b = \"$missing\" AND n.`$missing` = 1 \
+            RETURN n /* $missing */ // $missing\n $$, %s) AS (v agtype)";
+        assert_eq!(age_body_problem(source, &[]), None);
+    }
+
+    #[test]
+    fn age_body_checks_every_tagged_and_repeated_body() {
+        let tagged = "SELECT * FROM cypher('g', $tag$ RETURN $a $tag$, %s) AS (v agtype)";
+        assert_eq!(age_body_problem(tagged, &["a"]), None);
+
+        let two = "SELECT * FROM cypher('g', $$ RETURN $a $$, %s) AS (v agtype), \
+                   cypher('g', $$ RETURN $b $$, %s) AS (w agtype)";
+        assert_eq!(
+            age_body_problem(two, &["a"]),
+            Some(PlaceholderProblem::Missing("b".to_string()))
+        );
+    }
+
+    #[test]
+    fn age_body_reports_missing_pagination_names() {
+        let source = "SELECT * FROM cypher('g', $$ MATCH (n) RETURN n SKIP $off LIMIT $lim $$, %s) AS (v agtype)";
+        assert_eq!(age_body_problem(source, &["off", "lim"]), None);
+        assert_eq!(
+            age_body_problem(source, &["lim"]),
+            Some(PlaceholderProblem::Missing("off".to_string()))
+        );
+    }
+
+    #[test]
+    fn age_body_rejects_names_that_are_not_identifiers() {
+        for (source, name) in [
+            (
+                "SELECT * FROM cypher('g', $$ RETURN $1 $$, %s) AS (v agtype)",
+                "1",
+            ),
+            (
+                "SELECT * FROM cypher('g', $$ RETURN $€ $$, %s) AS (v agtype)",
+                "€",
+            ),
+        ] {
+            assert_eq!(
+                age_body_problem(source, &[]),
+                Some(PlaceholderProblem::InvalidName(name.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn age_body_check_ignores_unrelated_and_single_quoted_statements() {
+        assert_eq!(age_body_problem("SELECT 1", &[]), None);
+        assert_eq!(
+            age_body_problem(
+                "SELECT * FROM cypher('g', $$ RETURN 1 $$, %s) AS (v agtype)",
+                &[]
+            ),
+            None
+        );
+        // Only dollar-quoted bodies are checked; a single-quoted body is not.
+        assert_eq!(
+            age_body_problem(
+                "SELECT * FROM cypher('g', 'RETURN $missing', %s) AS (v agtype)",
+                &[]
+            ),
             None
         );
     }
