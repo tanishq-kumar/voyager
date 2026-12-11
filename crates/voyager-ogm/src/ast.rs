@@ -2454,18 +2454,148 @@ fn merge_dual_dialect_info(
     }
 }
 
+/// Decodes the `\uXXXX` escapes that Cypher engines process before tokenizing.
+///
+/// Neo4j applies the escapes to the whole query text, so a keyword or an
+/// identifier boundary can be spelled with them. A backslash is only an escape
+/// before `u`; every other backslash and the character after it are copied
+/// unchanged, which keeps `\\u0044` from decoding. Malformed escapes are kept
+/// as written because they cannot spell a clause keyword the way Cypher engines
+/// read them. Returns `None` when the text contains no complete escape or the
+/// decoded text does not tokenize as Cypher, so such a decoding is not
+/// classified.
+pub(crate) fn decode_cypher_unicode_escapes(statement: &str) -> Option<String> {
+    if !statement.contains("\\u") {
+        return None;
+    }
+    let chars: Vec<char> = statement.chars().collect();
+    let mut decoded = String::with_capacity(statement.len());
+    let mut changed = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            if chars.get(index + 1) == Some(&'u') {
+                if let Some(decoded_ch) = decode_cypher_unicode_escape_at(&chars, index) {
+                    decoded.push(decoded_ch);
+                    index += decoded_ch.len_utf16() * 6;
+                    changed = true;
+                    continue;
+                }
+            }
+            decoded.push(ch);
+            index += 1;
+            if let Some(next) = chars.get(index) {
+                decoded.push(*next);
+                index += 1;
+            }
+            continue;
+        }
+        decoded.push(ch);
+        index += 1;
+    }
+    if !changed || lex_statement_tokens(&decoded, DialectConfig::CYPHER_NEO4J, true).saw_error {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Decodes one `\uXXXX` or surrogate-pair escape starting at `index`.
+fn decode_cypher_unicode_escape_at(chars: &[char], index: usize) -> Option<char> {
+    let code_unit = |start: usize| -> Option<u32> {
+        let hex: String = chars.get(start..start + 4)?.iter().collect();
+        if !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(&hex, 16).ok()
+    };
+    let high = code_unit(index + 2)?;
+    if (0xD800..=0xDBFF).contains(&high) {
+        if chars.get(index + 6) != Some(&'\\') || chars.get(index + 7) != Some(&'u') {
+            return None;
+        }
+        let low = code_unit(index + 8)?;
+        if (0xDC00..=0xDFFF).contains(&low) {
+            let combined = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+            return char::from_u32(combined);
+        }
+        return None;
+    }
+    char::from_u32(high)
+}
+
+/// Merges the Cypher reading of the written text with the reading of its
+/// decoded form.
+///
+/// Invariant: the decoded reading can only add mutation and destructive flags.
+/// It never removes a flag and never lowers `recognized`; `recognized` is taken
+/// from the written reading. No property of the decoded reading (`recognized`,
+/// a lexical anomaly, a SQL dollar-quoted span, or a parse failure) may discard
+/// the flags it detected. A decoded reading that is odd can therefore contribute
+/// no `recognized` change, but it still contributes every flag it found.
+fn merge_cypher_readings(
+    original: StatementMutationInfo,
+    decoded: StatementMutationInfo,
+) -> StatementMutationInfo {
+    StatementMutationInfo {
+        contains_mutation: original.contains_mutation || decoded.contains_mutation,
+        contains_destructive_mutation: original.contains_destructive_mutation
+            || decoded.contains_destructive_mutation,
+        mutation_clause: original.mutation_clause.or(decoded.mutation_clause),
+        destructive_clause: original.destructive_clause.or(decoded.destructive_clause),
+        recognized: original.recognized,
+    }
+}
+
+/// Classifies the Cypher reading of `statement` without decoding escapes.
+fn classify_cypher_reading(statement: &str) -> StatementMutationInfo {
+    let cypher = lex_statement_tokens(statement, DialectConfig::CYPHER_NEO4J, true);
+    if cypher.saw_error {
+        return unrecognized_statement_info();
+    }
+    let sql = lex_statement_tokens(statement, DialectConfig::SQL_POSTGRES, true);
+    let sql_ignored_spans = if sql.saw_error {
+        Vec::new()
+    } else {
+        collect_sql_ignored_anomaly_spans(&sql)
+    };
+    classify_tokens_mutations(
+        &cypher.tokens,
+        statement,
+        DialectConfig::CYPHER_NEO4J,
+        true,
+        &sql_ignored_spans,
+    )
+    .0
+}
+
 /// Classifies a raw statement's mutation footprint without executing it.
 ///
 /// Statements with no recognized SQL/Cypher keyword return `recognized: false`;
 /// callers that need a fail-closed policy can reject those. Block comments that
-/// nest or never terminate are also unrecognized, because Cypher ends a block
-/// comment at the first `*/` while PostgreSQL nests comments, so the remaining
-/// text cannot be classified safely for both engines.
+/// nest or never terminate are also unrecognized in this function, because
+/// Cypher ends a block comment at the first `*/` while PostgreSQL nests comments,
+/// so the remaining text cannot be classified safely for both engines; every
+/// flag either reading found is still reported, including when the text has no
+/// escape. Cypher text is also read with its `\uXXXX` escapes decoded.
+/// Invariant: the decoded Cypher reading can only add mutation and destructive
+/// flags; it never removes a flag and never lowers `recognized`, and none of its
+/// properties (`recognized`, a lexical anomaly, a SQL dollar-quoted span, or a
+/// parse failure) discards a detected flag. The governance entry points apply
+/// their own rule: [`classify_statement_governance_for_syntax`] with
+/// [`GovernanceSyntax::Cypher`] keeps `recognized` from the written Cypher
+/// reading.
 pub fn classify_statement_mutations(statement: &str) -> StatementMutationInfo {
+    classify_statement_mutations_impl(statement, true)
+}
+
+fn classify_statement_mutations_impl(
+    statement: &str,
+    decode_cypher_escapes: bool,
+) -> StatementMutationInfo {
     let sql = lex_statement_tokens(statement, DialectConfig::SQL_POSTGRES, true);
-    if sql.saw_nested_block_comment || sql.saw_unterminated_block_comment {
-        return unrecognized_statement_info();
-    }
+    let sql_block_comment_ambiguous =
+        sql.saw_nested_block_comment || sql.saw_unterminated_block_comment;
     let cypher = lex_statement_tokens(statement, DialectConfig::CYPHER_NEO4J, true);
 
     let cypher_ignored_spans = if cypher.saw_error {
@@ -2492,7 +2622,7 @@ pub fn classify_statement_mutations(statement: &str) -> StatementMutationInfo {
         .0
     };
 
-    let cypher_info = if cypher.saw_error {
+    let mut cypher_info = if cypher.saw_error {
         unrecognized_statement_info()
     } else {
         classify_tokens_mutations(
@@ -2504,6 +2634,19 @@ pub fn classify_statement_mutations(statement: &str) -> StatementMutationInfo {
         )
         .0
     };
+    if decode_cypher_escapes && let Some(decoded) = decode_cypher_unicode_escapes(statement) {
+        cypher_info = merge_cypher_readings(cypher_info, classify_cypher_reading(&decoded));
+    }
+
+    if sql_block_comment_ambiguous {
+        // Cypher ends a block comment at the first `*/` while PostgreSQL nests
+        // them, so the two readings can disagree about the text that remains.
+        // Keep every flag either reading (written or decoded) found, but never
+        // report text whose comment boundaries are ambiguous as recognized.
+        let mut merged = merge_dual_dialect_info(sql_info, cypher_info);
+        merged.recognized = false;
+        return merged;
+    }
 
     if !sql_info.recognized
         && !sql.saw_error
@@ -3001,6 +3144,11 @@ pub fn classify_statement_governance(statement: &str) -> StatementMutationInfo {
 
 /// Classifies a raw statement for fail-closed protected-profile governance under
 /// the target engine's lexical rules (`Sql`, `Cypher`, or `Unknown` to require both).
+///
+/// `Cypher` merges the written and decoded Cypher readings and keeps `recognized`
+/// from the written Cypher reading, unlike [`classify_statement_mutations`],
+/// which reports an ambiguous block comment as unrecognized. The decoded reading
+/// still only adds mutation and destructive flags.
 pub fn classify_statement_governance_for_syntax(
     statement: &str,
     syntax: GovernanceSyntax,
@@ -3012,12 +3160,26 @@ pub fn classify_statement_governance_for_syntax(
             false,
             0,
         ),
-        GovernanceSyntax::Cypher => classify_statement_governance_for_dialect(
-            statement,
-            DialectConfig::CYPHER_NEO4J,
-            false,
-            0,
-        ),
+        GovernanceSyntax::Cypher => {
+            let info = classify_statement_governance_for_dialect(
+                statement,
+                DialectConfig::CYPHER_NEO4J,
+                false,
+                0,
+            );
+            let Some(decoded) = decode_cypher_unicode_escapes(statement) else {
+                return info;
+            };
+            merge_cypher_readings(
+                info,
+                classify_statement_governance_for_dialect(
+                    &decoded,
+                    DialectConfig::CYPHER_NEO4J,
+                    false,
+                    0,
+                ),
+            )
+        }
         GovernanceSyntax::Unknown => {
             let sql_lex = lex_statement_tokens(statement, DialectConfig::SQL_POSTGRES, true);
             let cypher_lex = lex_statement_tokens(statement, DialectConfig::CYPHER_NEO4J, true);
@@ -3046,7 +3208,7 @@ pub fn classify_statement_governance_for_syntax(
                     &cypher_ignored_spans,
                 )
             };
-            let cypher = if cypher_lex.saw_error {
+            let mut cypher = if cypher_lex.saw_error {
                 unrecognized_statement_info()
             } else {
                 classify_tokens_governance_for_dialect(
@@ -3059,6 +3221,17 @@ pub fn classify_statement_governance_for_syntax(
                     &sql_ignored_spans,
                 )
             };
+            if let Some(decoded) = decode_cypher_unicode_escapes(statement) {
+                cypher = merge_cypher_readings(
+                    cypher,
+                    classify_statement_governance_for_dialect(
+                        &decoded,
+                        DialectConfig::CYPHER_NEO4J,
+                        true,
+                        0,
+                    ),
+                );
+            }
             if !sql.recognized
                 && !sql_lex.saw_error
                 && !sql_lex.saw_nested_block_comment
@@ -3083,6 +3256,17 @@ pub fn classify_statement_governance_for_syntax(
             merge_dual_dialect_info(sql, cypher)
         }
     }
+}
+
+/// Classifies the Cypher governance reading of text whose `\uXXXX` escapes were
+/// already decoded.
+///
+/// Unlike [`classify_statement_governance_for_syntax`] with
+/// [`GovernanceSyntax::Cypher`], this does not decode the text again, so a caller
+/// that decoded once sees the same single-pass reading the engine applies.
+#[cfg(feature = "serde")]
+pub(crate) fn classify_cypher_governance_reading(statement: &str) -> StatementMutationInfo {
+    classify_statement_governance_for_dialect(statement, DialectConfig::CYPHER_NEO4J, false, 0)
 }
 
 fn unrecognized_statement_info() -> StatementMutationInfo {
@@ -3178,8 +3362,9 @@ fn classify_tokens_governance_for_dialect(
                 }
             } else {
                 // Any other dollar-quoted body is opaque, but a destructive
-                // clause inside it must fail closed rather than hide.
-                let body_info = classify_statement_mutations(body);
+                // clause inside it must fail closed rather than hide. The body is
+                // SQL text, so Cypher unicode escapes are not decoded here.
+                let body_info = classify_statement_mutations_impl(body, false);
                 if body_info.contains_destructive_mutation {
                     mutations.contains_destructive_mutation = true;
                     if mutations.destructive_clause.is_none() {
@@ -3446,6 +3631,252 @@ impl QueryAstArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cypher_unicode_escape_decoder_matches_engine_forms() {
+        assert_eq!(
+            decode_cypher_unicode_escapes(r"RETURN 1 AS a\u0062").as_deref(),
+            Some("RETURN 1 AS ab")
+        );
+        assert_eq!(
+            decode_cypher_unicode_escapes(r"RETURN 1 AS a\u0062\u0063").as_deref(),
+            Some("RETURN 1 AS abc")
+        );
+        // A doubled backslash does not start an escape.
+        assert_eq!(decode_cypher_unicode_escapes(r"a\\u0044"), None);
+        // `\U` and malformed hex are kept as written.
+        assert_eq!(decode_cypher_unicode_escapes(r"a\U00000062"), None);
+        assert_eq!(decode_cypher_unicode_escapes(r"a\u00ZZ"), None);
+        assert_eq!(decode_cypher_unicode_escapes("plain text"), None);
+        // A surrogate pair is only paired when the second escape starts with `\u`.
+        assert_eq!(
+            decode_cypher_unicode_escapes(r"RETURN 'a\uD83D\uDE00'").as_deref(),
+            Some("RETURN 'a\u{1f600}'")
+        );
+        assert_eq!(
+            decode_cypher_unicode_escapes(r"\uD800\uDC00").as_deref(),
+            Some("\u{10000}")
+        );
+        assert_eq!(decode_cypher_unicode_escapes(r"\uD800xxDC00"), None);
+        // A decoding that does not tokenize contributes nothing.
+        assert_eq!(decode_cypher_unicode_escapes(r"RETURN '\u0027'"), None);
+        assert_eq!(decode_cypher_unicode_escapes(r"RETURN '\u005c'"), None);
+    }
+
+    #[test]
+    fn escaped_clause_keywords_are_classified_as_their_decoded_clause() {
+        for (statement, clause) in [
+            (r"MATCH (n:ZzUescOffline) \u0044ELETE n", "DELETE"),
+            (
+                r"MATCH (n:ZzUescOffline) DETACH \u0044ELETE n",
+                "DETACH DELETE",
+            ),
+            (
+                r"MATCH (n:ZzUescOffline) \u0044ETACH \u0044ELETE n",
+                "DETACH DELETE",
+            ),
+            (r"MATCH (n:ZzUescOffline) DELETE \u006E", "DELETE"),
+            (r"MATCH (n:zz_uesc_\u004c) DELETE n", "DELETE"),
+            (r"MATCH (n:ZzUescOffline) \u0053ET n.p = null", "SET"),
+            (r"MATCH (n:ZzUescOffline) SET \u006E.p = null", "SET"),
+        ] {
+            let info = classify_statement_mutations(statement);
+            assert!(info.recognized, "{statement}");
+            assert!(info.contains_mutation, "{statement}");
+            assert!(info.contains_destructive_mutation, "{statement}");
+            assert_eq!(info.destructive_clause, Some(clause), "{statement}");
+        }
+    }
+
+    #[test]
+    fn escaped_read_statements_and_controls_stay_reads() {
+        for statement in [
+            r"RETURN 1 AS a\u0062",
+            r"RETURN 1 AS `a\u0062`",
+            r"MATCH (n:ZzUescOffline) RETURN n \u0041S x",
+            r"MATCH (n:ZzUescOffline) RETURN \u0027DELETE\u0027 AS x",
+            r"MATCH\u0020(n:ZzUescOffline) RETURN n",
+            r"MATCH (n:ZzUescCaf\u00e9) RETURN n",
+            r"MATCH (n:ZzUescOffline) WHERE n.p = $p RETURN n",
+            // Engines reject these spellings, so they are not decoded.
+            r"MATCH (n:ZzUescOffline) \U00000044ELETE n",
+            r"MATCH (n:ZzUescOffline) \\u0044ELETE n",
+            r"MATCH (n:ZzUescOffline) \u00ZZDELETE n",
+        ] {
+            let info = classify_statement_mutations(statement);
+            assert!(info.recognized, "{statement}");
+            assert!(!info.contains_mutation, "{statement}");
+            assert!(!info.contains_destructive_mutation, "{statement}");
+        }
+    }
+
+    #[test]
+    fn escaped_literal_that_breaks_the_decoded_text_keeps_written_verdict() {
+        for statement in [
+            r"SELECT '\u0027'",
+            r"SELECT '\u005c'",
+            r"RETURN '\u0027'",
+            r"RETURN '\u005c'",
+            r#"MATCH (n:ZzUescOffline) WHERE n.p = '{"q":"\u0027"}' RETURN n"#,
+            r#"MATCH (n:ZzUescOffline) WHERE n.p = '{"q":"\u005c"}' RETURN n"#,
+        ] {
+            let info = classify_statement_mutations(statement);
+            assert!(info.recognized, "{statement}");
+            assert!(!info.contains_mutation, "{statement}");
+            assert!(!info.contains_destructive_mutation, "{statement}");
+            assert!(!classify_statement_governance(statement).contains_destructive_mutation);
+        }
+        for statement in [r"RETURN '\u0027'", r"RETURN '\u005c'"] {
+            let cypher =
+                classify_statement_governance_for_syntax(statement, GovernanceSyntax::Cypher);
+            assert!(cypher.recognized, "{statement}");
+            assert!(!cypher.contains_mutation, "{statement}");
+        }
+    }
+
+    #[test]
+    fn decoded_literal_boundary_forms_keep_their_written_verdict() {
+        for statement in [
+            "SELECT '''",
+            r"SELECT '\'",
+            "RETURN '''",
+            r"RETURN '\'",
+            r#"MATCH (n:ZzUescOffline) WHERE n.p = '{"q":"'"}' RETURN n"#,
+        ] {
+            let info = classify_statement_mutations(statement);
+            assert!(!info.recognized, "{statement}");
+            assert!(!info.contains_mutation, "{statement}");
+            assert!(!info.contains_destructive_mutation, "{statement}");
+        }
+    }
+
+    #[test]
+    fn escaped_readings_that_form_mutating_text_stay_strict() {
+        for (statement, clause) in [
+            (r"RETURN 'a' DETACH DELETE n RETURN 'b'", "DETACH DELETE"),
+            (r"SELECT 1 -- \u0044ROP TABLE t", "DROP"),
+        ] {
+            let info = classify_statement_mutations(statement);
+            assert!(info.recognized, "{statement}");
+            assert!(info.contains_destructive_mutation, "{statement}");
+            assert_eq!(info.destructive_clause, Some(clause), "{statement}");
+        }
+    }
+
+    #[test]
+    fn escaped_clause_keywords_are_destructive_in_cypher_governance() {
+        for statement in [
+            r"MATCH (n:ZzUescOffline) \u0044ELETE n",
+            r"MATCH (n:ZzUescOffline) DETACH \u0044ELETE n",
+            r"MATCH (n:ZzUescOffline) \u0053ET n.p = null",
+        ] {
+            let info =
+                classify_statement_governance_for_syntax(statement, GovernanceSyntax::Cypher);
+            assert!(info.recognized, "{statement}");
+            assert!(info.contains_mutation, "{statement}");
+            assert!(info.contains_destructive_mutation, "{statement}");
+            let unknown = classify_statement_governance(statement);
+            assert!(unknown.contains_destructive_mutation, "{statement}");
+        }
+        let read = classify_statement_governance_for_syntax(
+            r"MATCH (n:ZzUescOffline) RETURN n \u0041S x",
+            GovernanceSyntax::Cypher,
+        );
+        assert!(read.recognized);
+        assert!(!read.contains_mutation);
+    }
+
+    #[test]
+    fn sql_governance_does_not_decode_cypher_unicode_escapes() {
+        let literal = classify_statement_governance_for_syntax(
+            r"SELECT '\u0044ELETE'",
+            GovernanceSyntax::Sql,
+        );
+        assert!(literal.recognized);
+        assert!(!literal.contains_destructive_mutation);
+        let opaque_body = classify_statement_governance_for_syntax(
+            r"DO $$ \u0044ELETE zz_uesc_t $$",
+            GovernanceSyntax::Sql,
+        );
+        assert!(!opaque_body.contains_destructive_mutation);
+    }
+
+    #[test]
+    fn dialect_agnostic_reading_decodes_sql_text_with_an_escaped_clause_keyword() {
+        // A SQL engine does not decode these escapes, so this is a stricter
+        // verdict on text that reads as a SELECT. It is accepted because the
+        // text spells a clause keyword with an escape.
+        for statement in [
+            r"SELECT $$ \u0044ELETE $$",
+            r"DO $$ \u0044ELETE zz_uesc_t $$",
+            r"SELECT * FROM ag_catalog.cypher('g', $$ MATCH (n) \u0044ELETE n $$) AS (v agtype)",
+        ] {
+            let info = classify_statement_mutations(statement);
+            assert!(
+                info.contains_destructive_mutation,
+                "{statement} must be destructive after the decoded Cypher reading"
+            );
+        }
+    }
+
+    #[test]
+    fn decoded_reading_adds_flags_through_every_odd_decoded_form() {
+        // A decoded form that is not recognized, or that keeps a SQL
+        // dollar-quoted span, still contributes the flags it detected. Each
+        // statement is destructive on the decoded reading and the written
+        // reading stays recognized.
+        let comment_pair = "MATCH (n:ZzUescOffline) // $q$ note $q$\n\\u0044ELETE n";
+        let backtick_pair = "MATCH (n:ZzUescOffline) WHERE n.`$q$ $q$` = 1 \\u0044ELETE n";
+        for statement in [
+            r"MATCH (n:ZzUescOffline) WITH n, 1 AS a\u200bb \u0044ELETE n",
+            r"MATCH (n:ZzUescOffline) WITH n, 1 AS a\u034fb \u0044ELETE n",
+            r"MATCH (n:ZzUescOffline) WITH n, 1 AS a\ufe0fb \u0044ELETE n",
+            r"MATCH (n:ZzUescOffline) WITH n, 1 AS a\uDB40\uDD00b \u0044ELETE n",
+            comment_pair,
+            backtick_pair,
+        ] {
+            let info = classify_statement_mutations(statement);
+            assert!(info.recognized, "{statement}");
+            assert!(info.contains_mutation, "{statement}");
+            assert!(info.contains_destructive_mutation, "{statement}");
+            assert_eq!(info.destructive_clause, Some("DELETE"), "{statement}");
+            let governance = classify_statement_governance(statement);
+            assert!(
+                governance.contains_destructive_mutation,
+                "{statement} must be destructive in governance"
+            );
+        }
+    }
+
+    #[test]
+    fn r1_controls_keep_their_written_verdict_after_unconditional_merge() {
+        // Literal escapes that decode to `'` or `\` do not tokenize, so no
+        // decoded reading exists and the written verdict is unchanged.
+        for statement in [
+            r"SELECT '\u0027'",
+            r"SELECT '\u005c'",
+            r"RETURN '\u0027'",
+            r"RETURN '\u005c'",
+            r#"MATCH (n:ZzUescOffline) WHERE n.p = '{"q":"\u0027"}' RETURN n"#,
+            r#"MATCH (n:ZzUescOffline) WHERE n.p = '{"q":"\u005c"}' RETURN n"#,
+        ] {
+            let info = classify_statement_mutations(statement);
+            assert!(info.recognized, "{statement}");
+            assert!(!info.contains_mutation, "{statement}");
+            assert!(!info.contains_destructive_mutation, "{statement}");
+            let governance = classify_statement_governance(statement);
+            assert!(governance.recognized, "{statement}");
+            assert!(!governance.contains_mutation, "{statement}");
+            assert!(!governance.contains_destructive_mutation, "{statement}");
+        }
+        // The written forms stay unrecognized exactly as before.
+        for statement in ["SELECT '''", r"SELECT '\'", "RETURN '''", r"RETURN '\'"] {
+            let info = classify_statement_mutations(statement);
+            assert!(!info.recognized, "{statement}");
+            assert!(!info.contains_mutation, "{statement}");
+            assert!(!info.contains_destructive_mutation, "{statement}");
+        }
+    }
 
     #[test]
     fn governance_recursion_depth_limit_fails_closed() {

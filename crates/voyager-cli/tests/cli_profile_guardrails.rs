@@ -365,6 +365,205 @@ fn protected_profile_refuses_set_merge_and_cte_erasure_for_exec_and_explain() {
 }
 
 #[test]
+fn protected_profile_refuses_escaped_clause_keywords_for_exec_and_explain() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n\n[profiles.ro]\nuri = \"bolt://127.0.0.1:1\"\nread_only = true\n",
+    );
+    let statements = [
+        r"MATCH (n:ZzUescOffline) \u0044ELETE n",
+        r"MATCH (n:ZzUescOffline) DETACH \u0044ELETE n",
+        r"MATCH (n:ZzUescOffline) \u0053ET n.p = null",
+    ];
+    for statement in statements {
+        // A protected plain `explain` and `explain --analyze` refuse every raw
+        // statement before classifying it, so only `exec` discriminates here.
+        let args = vec!["exec", "--profile", "prot", statement];
+        let output = run(dir, &args, &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "{statement} must be blocked on a protected profile: {message}"
+        );
+        assert!(
+            !message.contains("CONNECTION_FAILED"),
+            "the guardrail must run before connecting: {statement}: {message}"
+        );
+        for args in [
+            vec!["exec", "--profile", "ro", statement],
+            vec!["explain", "--profile", "ro", "--analyze", statement],
+        ] {
+            let output = run(dir, &args, &[]);
+            assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+            let message = stderr(&output);
+            assert!(
+                message.contains("READ_ONLY_VIOLATION"),
+                "{statement} must be refused on a read-only profile: {message}"
+            );
+            assert!(
+                !message.contains("CONNECTION_FAILED"),
+                "the guardrail must run before connecting: {statement}: {message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn protected_profile_refuses_decoded_readings_with_odd_characters() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n\n[profiles.ro]\nuri = \"bolt://127.0.0.1:1\"\nread_only = true\n",
+    );
+    let statements = [
+        r"MATCH (n:ZzUescOffline) WITH n, 1 AS a\u200bb \u0044ELETE n",
+        r"MATCH (n:ZzUescOffline) WITH n, 1 AS a\u034fb \u0044ELETE n",
+        "MATCH (n:ZzUescOffline) // $q$ note $q$\n\\u0044ELETE n",
+        "MATCH (n:ZzUescOffline) WHERE n.`$q$ $q$` = 1 \\u0044ELETE n",
+    ];
+    for statement in statements {
+        let output = run(dir, &["exec", "--profile", "prot", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "{statement} must be blocked on a protected profile: {message}"
+        );
+        assert!(
+            !message.contains("CONNECTION_FAILED"),
+            "the guardrail must run before connecting: {statement}: {message}"
+        );
+        let output = run(dir, &["exec", "--profile", "ro", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("READ_ONLY_VIOLATION"),
+            "{statement} must be refused on a read-only profile: {message}"
+        );
+        assert!(
+            !message.contains("CONNECTION_FAILED"),
+            "the guardrail must run before connecting: {statement}: {message}"
+        );
+    }
+}
+
+#[test]
+fn protected_profile_refuses_comment_boundary_escapes() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n\n[profiles.ro]\nuri = \"bolt://127.0.0.1:1\"\nread_only = true\n",
+    );
+    let statements = [
+        r"MATCH (n:ZzUescOffline) /* x \u002a\u002f DELETE n",
+        r"MATCH (n:ZzUescOffline) /* x \u002a\u002f \u0044ELETE n",
+        "MATCH (n:ZzUescOffline) /* /* */ DETACH DELETE n",
+        "MATCH (n:ZzUescOffline) // note \\u000aDELETE n",
+        "MATCH (n:ZzUescOffline) // note \\u000dDELETE n",
+        "MATCH (n:ZzUescOffline) // note \\u000a\\u0044ELETE n",
+        "MATCH (n:ZzUescOffline) // note \\u000d\\u0044ELETE n",
+    ];
+    for statement in statements {
+        let output = run(dir, &["exec", "--profile", "prot", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+            "{statement} must be blocked on a protected profile: {message}"
+        );
+        assert!(
+            !message.contains("CONNECTION_FAILED"),
+            "the guardrail must run before connecting: {statement}: {message}"
+        );
+        let output = run(dir, &["exec", "--profile", "ro", statement], &[]);
+        assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+        let message = stderr(&output);
+        assert!(
+            message.contains("READ_ONLY_VIOLATION"),
+            "{statement} must be refused on a read-only profile: {message}"
+        );
+        assert!(
+            !message.contains("CONNECTION_FAILED"),
+            "the guardrail must run before connecting: {statement}: {message}"
+        );
+    }
+}
+
+#[test]
+fn memgraph_and_falkordb_profiles_refuse_comment_boundary_escapes_before_connecting() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.mg]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n\n[profiles.fk]\nuri = \"falkordb://127.0.0.1:1/zz_uesc5_guard\"\nprotected = true\n",
+    );
+    for profile in ["mg", "fk"] {
+        for statement in [
+            "MATCH (n:ZzUescOffline) // note \\u000dDELETE n",
+            r"MATCH (n:ZzUescOffline) /* x \u002a\u002f DELETE n",
+        ] {
+            let output = run(dir, &["exec", "--profile", profile, statement], &[]);
+            assert!(
+                !output.status.success(),
+                "{profile}: {statement}: {}",
+                stdout(&output)
+            );
+            let message = stderr(&output);
+            assert!(
+                message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+                "{profile}: {statement} must be blocked on a protected profile: {message}"
+            );
+            assert!(
+                !message.contains("CONNECTION_FAILED"),
+                "{profile}: the guardrail must run before connecting: {statement}: {message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn protected_profile_allows_r1_literal_escape_controls() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_config(
+        dir,
+        "[profiles.prot]\nuri = \"bolt://127.0.0.1:1\"\nprotected = true\n\n[profiles.ro]\nuri = \"bolt://127.0.0.1:1\"\nread_only = true\n",
+    );
+    let statements = [
+        r"SELECT '\u0027'",
+        r"SELECT '\u005c'",
+        r"RETURN '\u0027'",
+        r"RETURN '\u005c'",
+        r#"MATCH (n:ZzUescOffline) WHERE n.p = '{"q":"\u0027"}' RETURN n"#,
+        r#"MATCH (n:ZzUescOffline) WHERE n.p = '{"q":"\u005c"}' RETURN n"#,
+    ];
+    for statement in statements {
+        for profile in ["prot", "ro"] {
+            let output = run(dir, &["exec", "--profile", profile, statement], &[]);
+            assert!(!output.status.success(), "{statement}: {}", stdout(&output));
+            let message = stderr(&output);
+            assert!(
+                !message.contains("DESTRUCTIVE_OPERATION_BLOCKED"),
+                "{statement} must keep its read verdict: {message}"
+            );
+            assert!(
+                !message.contains("READ_ONLY_VIOLATION"),
+                "{statement} must keep its read verdict: {message}"
+            );
+            assert!(
+                message.contains("CONNECTION_FAILED"),
+                "{statement} should reach the connection: {message}"
+            );
+        }
+    }
+}
+
+#[test]
 fn protected_profile_allows_raw_reads_to_reach_the_connection() {
     let temp = TempDir::new();
     let dir = temp.path();

@@ -32,7 +32,10 @@ use crate::schema_ir::{
 };
 
 use super::checksum::sha256_prefixed;
-use super::loader::{dialect_config_for_raw, split_raw_statements_for_dialect_checked};
+use super::loader::{
+    dialect_config_for_raw, split_raw_statements_for_dialect_checked,
+    split_raw_statements_for_dialect_raw_file_checked, written_statement_segments,
+};
 use super::model::{LoadedRevision, MigrationChain, MigrationDirection, MigrationStep, StepSafety};
 use voyager_lex::{DialectConfig, Lexer, Span, Token, TokenKind};
 
@@ -1558,11 +1561,80 @@ fn scan_statement_safety(stmt: &str, cfg: DialectConfig, depth: usize) -> (bool,
     (false, saw_error)
 }
 
+/// Returns true when a raw Cypher step or file should be treated as destructive
+/// after reading both its written text and its `\uXXXX`-decoded form.
+///
+/// Cypher engines can spell a clause keyword with escapes, so the whole original
+/// text is read as written and decoded. When the whole text does not decode, each
+/// written `;`-separated piece is read on its own; every reading can only add the
+/// destructive flag. Non-Cypher dialects are unchanged and return false.
+pub(super) fn raw_cypher_text_looks_destructive(text: &str, dialect: Option<&str>) -> bool {
+    let cfg = dialect_config_for_raw(dialect);
+    if !cypher_decoding_applies(cfg) {
+        return false;
+    }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if written_reading_looks_destructive(text, cfg) {
+        return true;
+    }
+    if let Some(decoded) = crate::ast::decode_cypher_unicode_escapes(text) {
+        return decoded_reading_looks_destructive(&decoded, cfg);
+    }
+    written_statement_segments(text, dialect)
+        .iter()
+        .any(|piece| {
+            written_reading_looks_destructive(piece, cfg)
+                || crate::ast::decode_cypher_unicode_escapes(piece)
+                    .is_some_and(|decoded| decoded_reading_looks_destructive(&decoded, cfg))
+        })
+}
+
+fn written_reading_looks_destructive(text: &str, cfg: DialectConfig) -> bool {
+    // A written lexical error already fails the base split; only a decoded
+    // reading can turn that error into a destructive verdict.
+    let (destructive, saw_error) = scan_statement_safety(text, cfg, 0);
+    destructive && !saw_error
+}
+
+fn cypher_decoding_applies(cfg: DialectConfig) -> bool {
+    !cfg.dollar_quotes && cfg != DialectConfig::CYPHER_AGE_BODY
+}
+
+fn decoded_reading_looks_destructive(decoded: &str, cfg: DialectConfig) -> bool {
+    scan_statement_safety(decoded, cfg, 0).0
+        || crate::ast::classify_cypher_governance_reading(decoded).contains_destructive_mutation
+}
+
 fn raw_statements_look_destructive(statements: &[String], dialect: Option<&str>) -> bool {
     let cfg = dialect_config_for_raw(dialect);
-    statements
-        .iter()
-        .any(|stmt| scan_statement_safety(stmt, cfg, 0).0)
+    // Every stored statement is classified both as written and with the
+    // `\uXXXX` escapes decoded, because Cypher engines can spell a clause
+    // keyword with them. AGE `cypher()` bodies keep their own dialect and do
+    // not decode these escapes, and SQL dialects are unchanged. Reading the
+    // whole step text as well can only add the destructive flag; it never
+    // replaces this per-statement reading, because the written split strips
+    // comments whose escapes can hide the clause from the whole-text reading.
+    let decode_escapes = cypher_decoding_applies(cfg);
+    statements.iter().any(|stmt| {
+        if scan_statement_safety(stmt, cfg, 0).0 {
+            return true;
+        }
+        if !decode_escapes {
+            return false;
+        }
+        if let Some(decoded) = crate::ast::decode_cypher_unicode_escapes(stmt) {
+            return decoded_reading_looks_destructive(&decoded, cfg);
+        }
+        // A statement that does not decode as a whole can still contain a
+        // decodable piece. Classify each written piece on its own, keeping its
+        // comments; this can only add a destructive flag.
+        written_statement_segments(stmt, dialect)
+            .iter()
+            .any(|piece| {
+                crate::ast::decode_cypher_unicode_escapes(piece)
+                    .is_some_and(|decoded| decoded_reading_looks_destructive(&decoded, cfg))
+            })
+    })
 }
 
 fn step_description(step: &MigrationStep) -> String {
@@ -2775,15 +2847,34 @@ fn compile_single_step(
             statements_by_dialect,
             safety: explicit_safety,
         } => {
-            let compiled = compile_raw_statements(
+            let safety_dialect = dialect.as_deref().or(Some(target.as_str()));
+            let whole_destructive = statement
+                .as_deref()
+                .is_some_and(|text| raw_cypher_text_looks_destructive(text, safety_dialect));
+            let compiled = match compile_raw_statements(
                 dialect.as_deref(),
                 statement.as_deref(),
                 stmts,
                 statements_by_dialect,
                 target,
-            )?;
-            let safety_dialect = dialect.as_deref().or(Some(target.as_str()));
-            if raw_statements_look_destructive(&compiled, safety_dialect)
+            ) {
+                Ok(compiled) => compiled,
+                // The whole written step is destructive even though the base
+                // split rejects it (for example an escape supplies a comment
+                // terminator). A protected plan without the destructive override
+                // keeps the destructive empty step so the guardrail reports the
+                // destructive class and refuses it; every other plan keeps the
+                // base `MIGRATION_ERROR`, because an applyable plan must never
+                // contain a step that stores no statements.
+                Err(Error::MigrationError(_))
+                    if whole_destructive && opts.protected && !opts.allow_destructive =>
+                {
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            };
+            if whole_destructive
+                || raw_statements_look_destructive(&compiled, safety_dialect)
                 || *explicit_safety == Some(StepSafety::Destructive)
             {
                 safety = StepSafety::Destructive;
@@ -2802,17 +2893,32 @@ fn compile_single_step(
                 Error::MigrationError(format!("Raw migration file '{path}' was not loaded"))
             })?;
             let safety_dialect = dialect.as_deref().or(Some(target.as_str()));
-            let split = super::loader::split_raw_statements_for_dialect_raw_file_checked(
-                body,
-                safety_dialect,
-            )
-            .map_err(|err| match err {
-                Error::MigrationError(msg) => Error::MigrationError(format!("In '{path}': {msg}")),
-                other => other,
-            })?;
+            let whole_destructive = raw_cypher_text_looks_destructive(body, safety_dialect);
+            let split_result =
+                split_raw_statements_for_dialect_raw_file_checked(body, safety_dialect);
+            let split = match split_result {
+                Ok(split) => split,
+                // Same fallback as an inline step: only a protected plan without
+                // the destructive override keeps the empty destructive step, and
+                // its guardrail refuses the plan.
+                Err(Error::MigrationError(_))
+                    if whole_destructive && opts.protected && !opts.allow_destructive =>
+                {
+                    Vec::new()
+                }
+                Err(err) => {
+                    return Err(match err {
+                        Error::MigrationError(msg) => {
+                            Error::MigrationError(format!("In '{path}': {msg}"))
+                        }
+                        other => other,
+                    });
+                }
+            };
             let compiled =
                 compile_raw_statements(dialect.as_deref(), None, &split, &BTreeMap::new(), target)?;
-            if raw_statements_look_destructive(&compiled, safety_dialect)
+            if whole_destructive
+                || raw_statements_look_destructive(&compiled, safety_dialect)
                 || *explicit_safety == Some(StepSafety::Destructive)
             {
                 safety = StepSafety::Destructive;

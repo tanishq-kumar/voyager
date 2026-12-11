@@ -675,3 +675,301 @@ def test_protected_plan_blocks_destructive_string_and_escape_bodies(tmp_path: Pa
         with pytest.raises(VoyagerError) as exc_form:
             plan_migrations_offline(form_dir, "age", protected=True)
         assert exc_form.value.code == "MIGRATION_GUARDRAIL_BLOCKED", name
+
+
+def test_plan_protected_blocks_comment_boundary_escapes(tmp_path: Path) -> None:
+    statements = [
+        r"MATCH (n:ZzMigBoundary) /* x \u002a\u002f DELETE n",
+        r"MATCH (n:ZzMigBoundary) /* x \u002a\u002f \u0044ELETE n",
+        "MATCH (n:ZzMigBoundary) /* /* */ DETACH DELETE n",
+        "MATCH (n:ZzMigBoundary) // note \\u000aDELETE n",
+        "MATCH (n:ZzMigBoundary) // note \\u000dDELETE n",
+        "MATCH (n:ZzMigBoundary) // note \\u000a\\u0044ELETE n",
+        "MATCH (n:ZzMigBoundary) // note \\u000d\\u0044ELETE n",
+    ]
+    for index, statement in enumerate(statements):
+        mig_dir = tmp_path / f"boundary_{index}"
+        mig_dir.mkdir()
+        (mig_dir / "0001_init.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "0001_init",
+                    "parent": None,
+                    "upgrade": [
+                        {
+                            "kind": "raw",
+                            "dialect": "cypher",
+                            "statement": statement,
+                        }
+                    ],
+                    "downgrade": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(VoyagerError) as exc_boundary:
+            plan_migrations_offline(mig_dir, "neo4j_community", protected=True)
+        assert exc_boundary.value.code == "MIGRATION_GUARDRAIL_BLOCKED", statement
+
+
+def test_plan_keeps_single_decode_for_comment_boundary_text(tmp_path: Path) -> None:
+    mig_dir = tmp_path / "single_decode"
+    mig_dir.mkdir()
+    (mig_dir / "0001_init.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "0001_init",
+                "parent": None,
+                "upgrade": [
+                    {
+                        "kind": "raw",
+                        "dialect": "cypher",
+                        "statement": r"MATCH (n:ZzMigBoundary) \u005cu0044ELETE n",
+                    }
+                ],
+                "downgrade": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    plan = plan_migrations_offline(mig_dir, "neo4j_community", protected=True)
+    step = plan["revisions"][0]["steps"][0]
+    safety = step["safety"]
+    assert (safety["classification"] if isinstance(safety, dict) else safety) == "caution"
+
+
+def test_plan_keeps_multi_statement_edge_escapes(tmp_path: Path) -> None:
+    cases = [
+        (
+            "trailing_space",
+            "MATCH (n:ZzMigBoundary) RETURN n\\u0020; MATCH (m:ZzMigBoundary) RETURN m",
+            [
+                "MATCH (n:ZzMigBoundary) RETURN n\\u0020",
+                "MATCH (m:ZzMigBoundary) RETURN m",
+            ],
+        ),
+        (
+            "leading_lf",
+            "MATCH (n:ZzMigBoundary) RETURN n; \\u000aMATCH (m:ZzMigBoundary) RETURN m",
+            [
+                "MATCH (n:ZzMigBoundary) RETURN n",
+                "\\u000aMATCH (m:ZzMigBoundary) RETURN m",
+            ],
+        ),
+    ]
+    for name, statement, expected in cases:
+        mig_dir = tmp_path / name
+        mig_dir.mkdir()
+        (mig_dir / "0001_init.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "0001_init",
+                    "parent": None,
+                    "upgrade": [{"kind": "raw", "dialect": "cypher", "statement": statement}],
+                    "downgrade": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        plan = plan_migrations_offline(mig_dir, "neo4j_community")
+        step = plan["revisions"][0]["steps"][0]
+        assert step["statements"] == expected, name
+        safety = step["safety"]
+        assert (safety["classification"] if isinstance(safety, dict) else safety) == "caution", name
+
+
+def test_plan_keeps_string_literal_statements_that_do_not_decode(tmp_path: Path) -> None:
+    cases = [
+        ("memgraph_sq", "memgraph", "memgraph", "RETURN 1 AS x, 'a\\u0027b' AS y; RETURN 2 AS z"),
+        ("falkordb_sq", "falkordb", "falkordb", "RETURN 1 AS x, 'a\\u0027b' AS y; RETURN 2 AS z"),
+        ("memgraph_unset", "memgraph", None, "RETURN 1 AS x, 'a\\u0027b' AS y; RETURN 2 AS z"),
+        (
+            "falkordb_dq",
+            "falkordb",
+            "falkordb",
+            'RETURN 1 AS x, "a\\u0022b" AS y; RETURN 2 AS z',
+        ),
+    ]
+    for name, engine, dialect, statement in cases:
+        mig_dir = tmp_path / name
+        mig_dir.mkdir()
+        raw_step = {"kind": "raw", "statement": statement}
+        if dialect is not None:
+            raw_step["dialect"] = dialect
+        (mig_dir / "0001_init.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "0001_init",
+                    "parent": None,
+                    "upgrade": [raw_step],
+                    "downgrade": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        plan = plan_migrations_offline(mig_dir, engine)
+        step = plan["revisions"][0]["steps"][0]
+        assert step["statements"] == [statement.split("; ")[0], "RETURN 2 AS z"], name
+        safety = step["safety"]
+        assert (safety["classification"] if isinstance(safety, dict) else safety) == "caution", name
+
+
+def test_plan_classifies_whole_step_when_one_statement_does_not_decode(tmp_path: Path) -> None:
+    statement = "RETURN 1 AS 'a\\u0027b'; MATCH (m:ZzMigBoundary) // note \\u000aDELETE m"
+    mig_dir = tmp_path / "mixed_decode"
+    mig_dir.mkdir()
+    (mig_dir / "0001_init.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "0001_init",
+                "parent": None,
+                "upgrade": [{"kind": "raw", "dialect": "cypher", "statement": statement}],
+                "downgrade": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    plan = plan_migrations_offline(
+        mig_dir, "neo4j_community", protected=True, allow_destructive=True
+    )
+    step = plan["revisions"][0]["steps"][0]
+    assert step["statements"] == [
+        "RETURN 1 AS 'a\\u0027b'",
+        "MATCH (m:ZzMigBoundary)",
+    ]
+    safety = step["safety"]
+    assert (safety["classification"] if isinstance(safety, dict) else safety) == "destructive"
+    with pytest.raises(VoyagerError) as exc_mixed:
+        plan_migrations_offline(mig_dir, "neo4j_community", protected=True)
+    assert exc_mixed.value.code == "MIGRATION_GUARDRAIL_BLOCKED"
+
+
+def _write_raw_migration(root: Path, kind: str, body: str) -> None:
+    if kind == "inline":
+        (root / "0001_init.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "0001_init",
+                    "parent": None,
+                    "upgrade": [{"kind": "raw", "dialect": "cypher", "statement": body}],
+                    "downgrade": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif kind == "raw_file":
+        (root / "step.cypher").write_text(body + "\n", encoding="utf-8", newline="")
+        (root / "0001_init.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": "0001_init",
+                    "parent": None,
+                    "upgrade": [{"kind": "raw_file", "dialect": "cypher", "path": "step.cypher"}],
+                    "downgrade": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif kind == "standalone":
+        (root / "0001_init.cypher").write_text(
+            "// @voyager id: 0001_init\n// @voyager dialect: cypher\n" + body + "\n",
+            encoding="utf-8",
+            newline="",
+        )
+    else:
+        raise AssertionError(kind)
+
+
+def test_plan_reads_stored_statements_outside_comments(tmp_path: Path) -> None:
+    patterns = [
+        (
+            "comment_breaks_whole_decode",
+            r"MATCH (n:ZzMigStored) \u0044ELETE n // note \u000a'",
+            r"MATCH (n:ZzMigStored) \u0044ELETE n",
+        ),
+        (
+            "comment_hides_whole_decode",
+            r"MATCH (n:ZzMigStored) /* \u002a\u002f\u002f\u002f */ \u0044ELETE n",
+            r"MATCH (n:ZzMigStored)  \u0044ELETE n",
+        ),
+    ]
+    for name, body, stored in patterns:
+        for kind in ("inline", "raw_file", "standalone"):
+            root = tmp_path / f"{name}_{kind}"
+            root.mkdir()
+            _write_raw_migration(root, kind, body)
+            plan = plan_migrations_offline(root, "neo4j_community")
+            step = plan["revisions"][0]["steps"][0]
+            assert step["statements"] == [stored], (name, kind, step["statements"])
+            safety = step["safety"]
+            assert (safety["classification"] if isinstance(safety, dict) else safety) == (
+                "destructive"
+            ), (name, kind)
+            with pytest.raises(VoyagerError) as exc_protected:
+                plan_migrations_offline(root, "neo4j_community", protected=True)
+            assert exc_protected.value.code == "MIGRATION_GUARDRAIL_BLOCKED", (name, kind)
+
+
+def test_plan_keeps_migration_error_for_a_rejected_written_step(tmp_path: Path) -> None:
+    body = r"MATCH (n:ZzMigStored) /* x \u002a\u002f DELETE n"
+    for kind in ("inline", "raw_file", "standalone"):
+        root = tmp_path / f"rejected_written_{kind}"
+        root.mkdir()
+        _write_raw_migration(root, kind, body)
+        for options in (
+            {},
+            {"allow_destructive": True},
+            {"protected": True, "allow_destructive": True},
+        ):
+            with pytest.raises(VoyagerError) as exc_open:
+                plan_migrations_offline(root, "neo4j_community", **options)
+            assert exc_open.value.code == "MIGRATION_ERROR", (kind, options)
+
+        with pytest.raises(VoyagerError) as exc_protected:
+            plan_migrations_offline(root, "neo4j_community", protected=True)
+        assert exc_protected.value.code == "MIGRATION_GUARDRAIL_BLOCKED", kind
+
+
+def test_plan_never_stores_a_step_without_statements(tmp_path: Path) -> None:
+    bodies = [
+        r"MATCH (n:ZzMigStored) /* x \u002a\u002f DELETE n",
+        r"MATCH (n:ZzMigStored) \u0044ELETE n // note \u000a'",
+        r"MATCH (n:ZzMigStored) /* \u002a\u002f\u002f\u002f */ \u0044ELETE n",
+        r"MATCH (n:ZzMigStored) RETURN n",
+    ]
+    options_sets = (
+        {},
+        {"allow_destructive": True},
+        {"protected": True},
+        {"protected": True, "allow_destructive": True},
+    )
+    for index, body in enumerate(bodies):
+        for kind in ("inline", "raw_file", "standalone"):
+            root = tmp_path / f"no_empty_step_{index}_{kind}"
+            root.mkdir()
+            _write_raw_migration(root, kind, body)
+            for options in options_sets:
+                try:
+                    plan = plan_migrations_offline(root, "neo4j_community", **options)
+                except VoyagerError as err:
+                    assert err.code in {
+                        "MIGRATION_ERROR",
+                        "MIGRATION_GUARDRAIL_BLOCKED",
+                    }, (body, kind, options, err.code)
+                    if err.code == "MIGRATION_GUARDRAIL_BLOCKED":
+                        assert options.get("protected") and not options.get("allow_destructive"), (
+                            body,
+                            kind,
+                            options,
+                        )
+                    continue
+                for revision in plan["revisions"]:
+                    for step in revision["steps"]:
+                        assert step["statements"], (body, kind, options, step)

@@ -571,6 +571,193 @@ fn migrate_plan_protected_blocks_decoded_and_quoted_bodies() {
 }
 
 #[test]
+fn migrate_plan_protected_blocks_comment_boundary_escapes() {
+    let tmp = tempdir().unwrap();
+    for (name, statement) in [
+        (
+            "terminator",
+            r"MATCH (n:ZzMigBoundary) /* x \u002a\u002f DELETE n",
+        ),
+        ("nested", "MATCH (n:ZzMigBoundary) /* /* */ DETACH DELETE n"),
+        (
+            "newline_lf",
+            "MATCH (n:ZzMigBoundary) // note \\u000aDELETE n",
+        ),
+        (
+            "newline_cr",
+            "MATCH (n:ZzMigBoundary) // note \\u000dDELETE n",
+        ),
+    ] {
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let rev = json!({
+            "schema_version": 1,
+            "id": "0001_init",
+            "parent": null,
+            "upgrade": [{"kind": "raw", "dialect": "cypher", "statement": statement}],
+            "downgrade": []
+        });
+        fs::write(
+            dir.join("0001_init.json"),
+            serde_json::to_string_pretty(&rev).unwrap() + "\n",
+        )
+        .unwrap();
+        let out = run(&[
+            "migrate",
+            "plan",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--dialect",
+            "neo4j",
+            "--protected",
+            "--format",
+            "json",
+        ]);
+        assert!(!out.status.success(), "{name}: {}", stdout(&out));
+        let err: Value = serde_json::from_str(&stderr(&out)).expect("blocked error json");
+        assert_eq!(err["code"], "MIGRATION_GUARDRAIL_BLOCKED", "{name}: {err}");
+    }
+}
+
+#[test]
+fn migrate_plan_keeps_multi_statement_edge_escape_boundaries() {
+    let tmp = tempdir().unwrap();
+    let statement = "MATCH (n:ZzMigBoundary) RETURN n\\u0020; MATCH (m:ZzMigBoundary) RETURN m";
+    let rev = json!({
+        "schema_version": 1,
+        "id": "0001_init",
+        "parent": null,
+        "upgrade": [{"kind": "raw", "dialect": "cypher", "statement": statement}],
+        "downgrade": []
+    });
+    fs::write(
+        tmp.path().join("0001_init.json"),
+        serde_json::to_string_pretty(&rev).unwrap() + "\n",
+    )
+    .unwrap();
+    let out = run(&[
+        "migrate",
+        "plan",
+        "--dir",
+        tmp.path().to_str().unwrap(),
+        "--dialect",
+        "neo4j",
+        "--format",
+        "json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let plan: Value = serde_json::from_str(&stdout(&out)).expect("plan json");
+    assert_eq!(
+        plan["revisions"][0]["steps"][0]["statements"],
+        json!([
+            "MATCH (n:ZzMigBoundary) RETURN n\\u0020",
+            "MATCH (m:ZzMigBoundary) RETURN m"
+        ]),
+        "edge whitespace escapes must not merge written statements"
+    );
+}
+
+#[test]
+fn migrate_plan_keeps_string_literal_statements_that_do_not_decode() {
+    let tmp = tempdir().unwrap();
+    for (name, engine, dialect) in [
+        ("memgraph", "memgraph", "memgraph"),
+        ("falkordb", "falkordb", "falkordb"),
+    ] {
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let statement = "RETURN 1 AS x, 'a\\u0027b' AS y; RETURN 2 AS z";
+        let rev = json!({
+            "schema_version": 1,
+            "id": "0001_init",
+            "parent": null,
+            "upgrade": [{"kind": "raw", "dialect": dialect, "statement": statement}],
+            "downgrade": []
+        });
+        fs::write(
+            dir.join("0001_init.json"),
+            serde_json::to_string_pretty(&rev).unwrap() + "\n",
+        )
+        .unwrap();
+        let out = run(&[
+            "migrate",
+            "plan",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--dialect",
+            engine,
+            "--format",
+            "json",
+        ]);
+        assert!(out.status.success(), "{name}: {}", stderr(&out));
+        let plan: Value = serde_json::from_str(&stdout(&out)).expect("plan json");
+        let step = &plan["revisions"][0]["steps"][0];
+        assert_eq!(
+            step["statements"],
+            json!(["RETURN 1 AS x, 'a\\u0027b' AS y", "RETURN 2 AS z"]),
+            "{name}: written statements must stay split"
+        );
+        assert_eq!(step["safety"], "caution", "{name}: {step}");
+    }
+}
+
+#[test]
+fn migrate_plan_classifies_whole_step_when_one_statement_does_not_decode() {
+    let tmp = tempdir().unwrap();
+    let statement = "RETURN 1 AS 'a\\u0027b'; MATCH (m:ZzMigBoundary) // note \\u000aDELETE m";
+    let rev = json!({
+        "schema_version": 1,
+        "id": "0001_init",
+        "parent": null,
+        "upgrade": [{"kind": "raw", "dialect": "cypher", "statement": statement}],
+        "downgrade": []
+    });
+    fs::write(
+        tmp.path().join("0001_init.json"),
+        serde_json::to_string_pretty(&rev).unwrap() + "\n",
+    )
+    .unwrap();
+    let out = run(&[
+        "migrate",
+        "plan",
+        "--dir",
+        tmp.path().to_str().unwrap(),
+        "--dialect",
+        "neo4j",
+        "--format",
+        "json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let plan: Value = serde_json::from_str(&stdout(&out)).expect("plan json");
+    let step = &plan["revisions"][0]["steps"][0];
+    assert_eq!(
+        step["statements"],
+        json!(["RETURN 1 AS 'a\\u0027b'", "MATCH (m:ZzMigBoundary)"]),
+        "the plan stores the written split"
+    );
+    let classification = step["safety"]
+        .as_str()
+        .or_else(|| step["safety"]["classification"].as_str())
+        .unwrap_or_default();
+    assert_eq!(classification, "destructive", "{step}");
+
+    let blocked = run(&[
+        "migrate",
+        "plan",
+        "--dir",
+        tmp.path().to_str().unwrap(),
+        "--dialect",
+        "neo4j",
+        "--protected",
+        "--format",
+        "json",
+    ]);
+    assert!(!blocked.status.success(), "{}", stdout(&blocked));
+    let err: Value = serde_json::from_str(&stderr(&blocked)).expect("blocked error json");
+    assert_eq!(err["code"], "MIGRATION_GUARDRAIL_BLOCKED", "{err}");
+}
+
+#[test]
 fn migrate_plan_protected_blocks_unicode_identifier_and_uescape_forms() {
     let tmp = tempdir().unwrap();
     let cases: [(&str, &str, &str, &str); 7] = [

@@ -1039,13 +1039,13 @@ fn test_write_procedures_are_classified_precisely() {
 }
 
 #[test]
-fn test_classify_nested_block_comment_is_unrecognized() {
+fn test_classify_nested_block_comment_is_unrecognized_but_keeps_flags() {
     let info = classify_statement_mutations("MATCH (n) /* /* */ DETACH DELETE n");
     assert!(!info.recognized);
-    assert!(!info.contains_mutation);
-    assert!(!info.contains_destructive_mutation);
-    assert_eq!(info.mutation_clause, None);
-    assert_eq!(info.destructive_clause, None);
+    assert!(info.contains_mutation);
+    assert!(info.contains_destructive_mutation);
+    assert_eq!(info.mutation_clause, Some("DETACH DELETE"));
+    assert_eq!(info.destructive_clause, Some("DETACH DELETE"));
 }
 
 #[test]
@@ -1528,6 +1528,18 @@ fn test_governance_dollar_after_digit_nbsp_and_age_body_escapes() {
     assert!(
         nbsp_cypher.recognized,
         "NBSP is Unicode whitespace in Cypher: {nbsp_cypher:?}"
+    );
+
+    // Cypher governance keeps `recognized` from the written Cypher reading even
+    // when a block comment nests; only `classify_statement_mutations` forces it
+    // false for the ambiguous comment boundary.
+    let nested_cypher = classify_statement_governance_for_syntax(
+        "MATCH (n) /* /* */ DETACH DELETE n",
+        GovernanceSyntax::Cypher,
+    );
+    assert!(
+        nested_cypher.recognized && nested_cypher.contains_destructive_mutation,
+        "Cypher governance must keep the written reading: {nested_cypher:?}"
     );
 
     // 3. Unknown syntax fails closed on nested block comments (`/* /* */ */`) and errors.
@@ -2636,6 +2648,42 @@ fn test_classify_call_procedure_name_before_literal_and_dollar() {
                 && info.mutation_clause == Some("CALL")
                 && info.destructive_clause == Some("CALL"),
             "{statement} must keep the destructive CALL verdict: {info:?}"
+        );
+    }
+}
+
+/// Escapes that move a Cypher comment or statement boundary cannot hide the
+/// clause the engine reads after decoding it.
+#[test]
+fn test_classify_comment_boundary_escapes_stay_destructive() {
+    for (statement, clause) in [
+        (r"MATCH (n) /* x \u002a\u002f DELETE n", "DELETE"),
+        (
+            r"MATCH (n) /* x \u002a\u002f DETACH DELETE n",
+            "DETACH DELETE",
+        ),
+        (r"MATCH (n) /* x \u002a\u002f \u0044ELETE n", "DELETE"),
+        (r"MATCH (n) /* /* */ \u0044ELETE n", "DELETE"),
+        (r"MATCH (n) // note \u000aDELETE n", "DELETE"),
+        (r"MATCH (n) // note \u000dDELETE n", "DELETE"),
+        (r"MATCH (n) // note \u000a\u0044ELETE n", "DELETE"),
+        (r"MATCH (n) // note \u000d\u0044ELETE n", "DELETE"),
+    ] {
+        let info = classify_statement_mutations(statement);
+        assert!(
+            info.contains_mutation && info.contains_destructive_mutation,
+            "{statement} must stay destructive: {info:?}"
+        );
+        assert_eq!(
+            info.destructive_clause,
+            Some(clause),
+            "{statement} must name the destructive clause: {info:?}"
+        );
+        let governance =
+            classify_statement_governance_for_syntax(statement, GovernanceSyntax::Cypher);
+        assert!(
+            governance.contains_destructive_mutation,
+            "{statement} must stay destructive for Cypher governance: {governance:?}"
         );
     }
 }
