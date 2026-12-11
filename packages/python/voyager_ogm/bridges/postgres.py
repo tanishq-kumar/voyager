@@ -6,6 +6,7 @@ import asyncio
 import datetime
 import importlib
 import itertools
+import json
 import threading
 import time
 from collections.abc import Generator, Mapping, Sequence
@@ -472,6 +473,62 @@ def _encode_pg_parameter(value: Any, *, force_json: bool) -> Any:
     return unwrapped
 
 
+def format_pg_statement_for_psycopg(
+    statement: str,
+    parameters: Mapping[str, Any],
+    *,
+    dialect: str,
+    engine: str,
+    standard_conforming_strings: bool = True,
+    cache: dict[tuple[str, bool], tuple[str, str, list[tuple[str, bool]]]] | None = None,
+) -> tuple[str, str, tuple[str] | list[object] | None]:
+    """Formats a PostgreSQL statement and its parameters for a psycopg cursor.
+
+    Returns ``(mode, query_text, params)``, where ``mode`` is ``"age"`` for an
+    Apache AGE ``cypher(...)`` call whose agtype parameter map is bound through
+    one outer ``%s``, ``"named"`` for ``$name`` placeholders rewritten to
+    ``%s``, or ``"none"`` when nothing binds. ``params`` is ``None`` when nothing
+    binds, which is the value psycopg needs for text that contains a literal
+    ``%``. This is the single implementation shared by :class:`PostgresBridge`
+    and :meth:`voyager_ogm.query.CompiledQuery.for_psycopg`, so both hand
+    psycopg the same text and parameters. ``standard_conforming_strings`` must
+    match the connection that will execute the text; callers without a
+    connection use the PostgreSQL default ``on``.
+    """
+    validate_pagination_parameters(statement, parameters, dialect=dialect)
+    cache_key = (statement, standard_conforming_strings)
+    cached = cache.get(cache_key) if cache is not None else None
+    if cached is not None and any(name not in parameters for name, _force_json in cached[2]):
+        cached = None
+    if cached is None:
+        cached = rewrite_pg_placeholders(
+            statement,
+            parameters,
+            standard_conforming_strings,
+            engine=engine,
+        )
+        if cache is not None:
+            if len(cache) >= _PG_FORMAT_CACHE_LIMIT:
+                cache.clear()
+            cache[cache_key] = cached
+    mode, stmt, bound = cached
+    if mode == "age":
+        return mode, stmt, (json.dumps(strip_json_markers(parameters)),)
+    if mode == "none":
+        return mode, statement, None
+    ordered_params: list[Any] = []
+    for name, force_json in bound:
+        value = parameters[name]
+        # Scalar values bind unchanged; skip the wrapper and its Mapping
+        # probe on the common case. ``Json`` markers, mappings, and
+        # sequences still take the full encoder.
+        if not force_json and type(value) in _PG_PLAIN_PARAMETER_TYPES:
+            ordered_params.append(value)
+        else:
+            ordered_params.append(_encode_pg_parameter(value, force_json=force_json))
+    return mode, stmt, ordered_params
+
+
 def _configure_pg_adapters(cursor: Any) -> bool:
     """Registers per-cursor ``interval`` loader and ``Duration`` dumper on psycopg 3 cursors."""
     adapters = getattr(cursor, "adapters", None)
@@ -818,47 +875,20 @@ class PostgresBridge:
 
     def _format_pgq_statement(
         self, statement: str, parameters: dict[str, Any]
-    ) -> tuple[str, list[Any] | tuple[Any, ...]]:
+    ) -> tuple[str, tuple[str] | list[object] | None]:
         """Formats statement and parameters for PostgreSQL execution."""
-        validate_pagination_parameters(statement, parameters, dialect=self.dialect)
-        standard_conforming_strings = _pg_standard_conforming_strings(self.conn)
-        cache_key = (statement, standard_conforming_strings)
-        cached = self._pg_format_cache.get(cache_key)
-        if cached is not None and any(name not in parameters for name, _force_json in cached[2]):
-            cached = None
-        if cached is None:
-            cached = rewrite_pg_placeholders(
-                statement,
-                parameters,
-                standard_conforming_strings,
-                engine=self._pg_engine_name(),
-            )
-            cache = self._pg_format_cache
-            if len(cache) >= _PG_FORMAT_CACHE_LIMIT:
-                cache.clear()
-            cache[cache_key] = cached
-        mode, stmt, bound = cached
+        mode, stmt, params = format_pg_statement_for_psycopg(
+            statement,
+            parameters,
+            dialect=self.dialect,
+            engine=self._pg_engine_name(),
+            standard_conforming_strings=_pg_standard_conforming_strings(self.conn),
+            cache=self._pg_format_cache,
+        )
         if mode == "age":
             if not getattr(self.conn, "_voyager_age_initialized", False):
                 setup_postgres_age(self.conn, force=True, read_only=self.read_only)
-            import json
-
-            return stmt, (json.dumps(strip_json_markers(parameters)),)
-        if mode == "none":
-            return statement, ()
-        if not bound:
-            return stmt, ()
-        ordered_params: list[Any] = []
-        for name, force_json in bound:
-            value = parameters[name]
-            # Scalar values bind unchanged; skip the wrapper and its Mapping
-            # probe on the common case. ``Json`` markers, mappings, and
-            # sequences still take the full encoder.
-            if not force_json and type(value) in _PG_PLAIN_PARAMETER_TYPES:
-                ordered_params.append(value)
-            else:
-                ordered_params.append(_encode_pg_parameter(value, force_json=force_json))
-        return stmt, ordered_params
+        return stmt, params
 
     def _pg_notice_to_notification(self, diag: Any) -> QueryNotification:
         """Maps a psycopg Diagnostic (or psycopg2 notice string) to QueryNotification."""

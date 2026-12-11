@@ -363,21 +363,6 @@ fn is_dml_start(token: Token, statement: &str) -> bool {
         .any(|keyword| ident_is(token, statement, keyword))
 }
 
-fn is_cypher_function(token: Token, statement: &str) -> bool {
-    match token.kind {
-        TokenKind::Ident => token.text(statement).eq_ignore_ascii_case("cypher"),
-        TokenKind::QuotedIdent => {
-            let body = token
-                .text(statement)
-                .strip_prefix("U&")
-                .or_else(|| token.text(statement).strip_prefix("u&"))
-                .unwrap_or_else(|| token.text(statement));
-            body == "\"cypher\""
-        }
-        _ => false,
-    }
-}
-
 /// Returns the parameter name carried by ``token`` without the leading ``$``.
 fn parameter_name(token: Token, statement: &str) -> &str {
     let text = token.text(statement);
@@ -404,51 +389,6 @@ fn preceded_by_comparison(tokens: &[Token], index: usize, statement: &str) -> bo
         .as_bytes()
         .last()
         .is_some_and(|byte| matches!(byte, b'<' | b'>' | b'=' | b'!'))
-}
-
-/// Returns the byte span of the dollar-quoted Cypher body of each ``cypher(...)`` call.
-fn age_cypher_bodies<'a>(statement: &'a str, tokens: &[Token]) -> Vec<&'a str> {
-    if !pg_params::age_call_shape(tokens, statement).age_call {
-        return Vec::new();
-    }
-    let mut bodies = Vec::new();
-    for (index, token) in tokens.iter().enumerate() {
-        if !is_cypher_function(*token, statement) {
-            continue;
-        }
-        if tokens.get(index + 1).map(|next| next.kind) != Some(TokenKind::LParen) {
-            continue;
-        }
-        let mut depth = 0usize;
-        let mut after_first_comma = false;
-        for argument in &tokens[index + 2..] {
-            match argument.kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => {
-                    if depth == 0 {
-                        break;
-                    }
-                    depth -= 1;
-                }
-                TokenKind::Comma if depth == 0 => {
-                    if after_first_comma {
-                        break;
-                    }
-                    after_first_comma = true;
-                }
-                TokenKind::DollarStringLit { tag_len } if depth == 0 && after_first_comma => {
-                    let text = argument.text(statement);
-                    let tag = tag_len as usize;
-                    if tag * 2 <= text.len() {
-                        bodies.push(&text[tag..text.len() - tag]);
-                    }
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-    bodies
 }
 
 /// Collects ``SKIP``/``OFFSET``/``LIMIT $name`` bindings from non-trivia tokens.
@@ -786,7 +726,7 @@ fn find_pagination_parameters(statement: &str, dialect: &str) -> Vec<String> {
     let mut names = BTreeSet::new();
     collect_pagination_names(&tokens, statement, &mut names);
 
-    let mut bodies = age_cypher_bodies(statement, &tokens);
+    let mut bodies = pg_params::age_cypher_bodies(statement, &tokens);
     if bodies.is_empty()
         && !config.dollar_quotes
         && pg_params::age_call_shape(&tokens, statement).age_call
@@ -797,7 +737,7 @@ fn find_pagination_parameters(statement: &str, dialect: &str) -> Vec<String> {
         let sql_tokens: Vec<Token> = Lexer::new(statement, DialectConfig::SQL_POSTGRES)
             .non_trivia()
             .collect();
-        bodies = age_cypher_bodies(statement, &sql_tokens);
+        bodies = pg_params::age_cypher_bodies(statement, &sql_tokens);
     }
     for body in bodies {
         let body_tokens: Vec<Token> = Lexer::new(body, DialectConfig::CYPHER_AGE_BODY)
@@ -808,6 +748,44 @@ fn find_pagination_parameters(statement: &str, dialect: &str) -> Vec<String> {
     names.into_iter().collect()
 }
 
+/// Raises the native missing-parameter error for a `$name` referenced inside an
+/// Apache AGE `cypher(...)` body.
+///
+/// The bridge's placeholder rewrite leaves the agtype map to AGE, so a name that
+/// is absent from the map would be sent as an incomplete map instead of being
+/// refused. Direct psycopg callers need the same coded `INVALID_INPUT` refusal
+/// the bridge raises for a missing SQL/PGQ placeholder. Only `$$` and `$tag$`
+/// dollar-quoted bodies are checked; a single-quoted body is not. Names inside
+/// string literals, quoted identifiers, and comments are not parameters.
+#[pyfunction]
+#[pyo3(signature = (statement, param_names, standard_conforming_strings = true, engine = "age"))]
+fn ensure_age_parameters_bound(
+    statement: &str,
+    param_names: &Bound<'_, PyAny>,
+    standard_conforming_strings: bool,
+    engine: &str,
+) -> PyResult<()> {
+    // A body cannot reference a name without a `$`; skip both lexer passes on
+    // the common no-parameter path.
+    if !statement.contains('$') {
+        return Ok(());
+    }
+    let tokens: Vec<Token> = Lexer::new(
+        statement,
+        DialectConfig::sql_postgres_age(standard_conforming_strings),
+    )
+    .non_trivia()
+    .collect();
+    let problem = pg_params::first_age_body_placeholder_problem(&tokens, statement, |name| {
+        param_names.contains(name)
+    });
+    match problem {
+        Ok(Some(problem)) => Err(issue_to_py_err(problem.into(), engine)),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyDuckDbStatementInfo>()?;
     module.add_function(wrap_pyfunction!(rewrite_pg_placeholders, module)?)?;
@@ -816,6 +794,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(duckdb_analyze_statement, module)?)?;
     module.add_function(wrap_pyfunction!(duckdb_has_multiple_statements, module)?)?;
     module.add_function(wrap_pyfunction!(find_pagination_parameters, module)?)?;
+    module.add_function(wrap_pyfunction!(ensure_age_parameters_bound, module)?)?;
     Ok(())
 }
 

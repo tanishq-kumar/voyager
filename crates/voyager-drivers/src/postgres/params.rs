@@ -145,18 +145,29 @@ pub fn prepare_postgres_statement_with_scs(
 }
 
 /// Refuses a `$name` or `$1` placeholder that an Apache AGE statement binds
-/// outside its dollar-quoted Cypher body.
+/// outside its dollar-quoted Cypher body, and a `$name` inside the body that the
+/// parameter map cannot bind.
 fn validate_age_placeholders(
     tokens: &[Token],
     query: &str,
     params: &HashMap<String, ParamValue>,
 ) -> Result<()> {
-    let problem = pg_params::first_age_placeholder_problem(tokens, query, |name| {
-        Ok::<bool, core::convert::Infallible>(params.contains_key(name))
-    });
-    let problem = match problem {
+    let is_bound = |name: &str| Ok::<bool, core::convert::Infallible>(params.contains_key(name));
+    let problem = match pg_params::first_age_placeholder_problem(tokens, query, is_bound) {
         Ok(problem) => problem,
         Err(never) => match never {},
+    };
+    let problem = match problem {
+        Some(problem) => Some(problem),
+        // A body cannot reference a name without a `$`; skip the body pass on
+        // the common no-parameter path.
+        None if query.contains('$') => {
+            match pg_params::first_age_body_placeholder_problem(tokens, query, is_bound) {
+                Ok(problem) => problem,
+                Err(never) => match never {},
+            }
+        }
+        None => None,
     };
     match problem {
         Some(problem) => Err(NetError::InvalidParameterName(problem.message())),
@@ -1703,6 +1714,56 @@ mod tests {
             NetError::InvalidParameterName(message) => assert!(message.contains("$1"), "{message}"),
             other => panic!("unexpected error: {other}"),
         }
+    }
+
+    #[test]
+    fn age_body_names_must_be_bound_in_the_parameter_map() {
+        let query = "SELECT * FROM cypher('g', $$ MATCH (p) WHERE p.age > $min RETURN p $$, %s) AS (v agtype)";
+        let error = prepare_postgres_statement(query, &HashMap::new())
+            .expect_err("an unbound body name must be rejected");
+        assert_eq!(error.code(), voyager_ogm::ErrorCode::InvalidInput);
+        match &error {
+            NetError::InvalidParameterName(message) => {
+                assert!(message.contains("$min"), "{message}");
+                assert!(
+                    message.contains("not present in the parameter map"),
+                    "{message}"
+                );
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        let prepared = prepare_postgres_statement(query, &params(&[("min", json!(22))]))
+            .expect("a bound body name must prepare");
+        assert_eq!(
+            prepared.placeholder_style,
+            ParameterPlaceholderStyle::AgeParameterMap
+        );
+        assert_eq!(prepared.parameter_values.len(), 1);
+
+        // Names inside a string, an identifier, and a comment are not parameters.
+        let literal = "SELECT * FROM cypher('g', $$ MATCH (n) WHERE n.a = '$min' AND n.`$min` = 1 RETURN n /* $min */ $$, %s) AS (v agtype)";
+        let prepared = prepare_postgres_statement(literal, &HashMap::new())
+            .expect("literal body text must not require a binding");
+        assert_eq!(
+            prepared.placeholder_style,
+            ParameterPlaceholderStyle::AgeParameterMap
+        );
+
+        // Every cypher body is checked, and so are SKIP/LIMIT-only names.
+        let second = "SELECT * FROM cypher('g', $$ RETURN $a $$, %s) AS (v agtype), cypher('g', $$ MATCH (n) RETURN n SKIP $off $$, %s) AS (w agtype)";
+        let error = prepare_postgres_statement(second, &params(&[("a", json!(1))]))
+            .expect_err("the second body's SKIP name must be rejected");
+        match &error {
+            NetError::InvalidParameterName(message) => {
+                assert!(message.contains("$off"), "{message}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+
+        let tagged = "SELECT * FROM cypher('g', $tag$ RETURN $p $tag$, %s) AS (v agtype)";
+        prepare_postgres_statement(tagged, &params(&[("p", json!(1))]))
+            .expect("a tagged body must bind its map");
     }
 
     #[test]

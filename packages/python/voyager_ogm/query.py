@@ -7,6 +7,7 @@ graph queries (openCypher, SQL:2023 PGQ, ISO GQL) backed by a native Rust AST en
 from __future__ import annotations
 
 import functools
+from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from dataclasses import field as dc_field
@@ -80,12 +81,35 @@ class ColumnMeta:
     alias: str | None = None
 
 
+# Dialects whose compiled text psycopg can execute, mapped to the driver
+# layer used for placeholder rewriting and parameter encoding.
+_PSYCOPG_DIALECT_ENGINES = {
+    "age": "age",
+    "apache_age": "age",
+    "postgres_age": "age",
+    "sql_pgq": "postgres",
+    "pgq": "postgres",
+    "sql": "postgres",
+}
+
+
 @dataclass(frozen=True)
 class CompiledQuery:
     """Compiled parameterized graph query statement and parameters.
 
     Attributes:
         statement: The parameterized query string formatted for the target dialect.
+            Apache AGE text carries one outer ``%s`` for the agtype parameter map
+            when parameters are bound and leaves a literal ``%`` (modulo and
+            similar) as a single ``%``; Voyager sessions execute it as is. When
+            parameters are bound, :meth:`for_psycopg` doubles that ``%`` for
+            psycopg; with no parameters it returns the text unchanged and
+            ``None`` for the parameters. SQL/PGQ text keeps ``$name``
+            placeholders, which :meth:`for_psycopg` rewrites for psycopg. A
+            driver with no ``%`` interpolation (``psql``, the extended protocol)
+            must replace the AGE ``%s`` with its own placeholder (and supply the
+            agtype JSON map) or use the SQL/PGQ ``$name`` placeholders directly;
+            a single ``%`` stays as it is.
         parameters: Deterministic dictionary mapping parameter names (e.g. '__v0') to values.
         execution_mode: Query execution mode ('normal', 'explain', 'profile', 'explain_and_profile').
         columns: List of projected column metadata items.
@@ -108,6 +132,88 @@ class CompiledQuery:
     mutation_clause: str | None = None
     destructive_clause: str | None = None
     dialect: str | None = None
+
+    def for_psycopg(
+        self,
+        parameters: Mapping[str, object] | None = None,
+        *,
+        standard_conforming_strings: bool = True,
+    ) -> tuple[str, tuple[str] | list[object] | None]:
+        """Returns this query's ``(statement, parameters)`` for a psycopg cursor.
+
+        ``cursor.execute(*compiled.for_psycopg({"min": 15}))`` sends the same
+        text and parameters :class:`~voyager_ogm.bridge.PostgresBridge` sends
+        for the statement with the same values. Caller values in ``parameters``
+        are merged over ``self.parameters`` exactly as
+        ``Session.execute(compiled, parameters)`` merges them: a runtime value
+        wins on a name collision and a ``RUNTIME_PARAM_KEY_COLLISION`` warning
+        names the key.
+
+        When the merged parameter map is non-empty, a literal ``%`` is doubled,
+        SQL/PGQ ``$name`` placeholders become ``%s``, and an Apache AGE
+        parameter map is sent as one JSON value. With no parameters the text is
+        returned unchanged and the parameters are ``None``, which psycopg
+        executes without interpreting ``%``. Only Apache AGE (``age``,
+        ``apache_age``, ``postgres_age``) and PostgreSQL SQL/PGQ (``sql_pgq``,
+        ``pgq``, ``sql``) compiled queries are supported; a hand-built
+        ``CompiledQuery`` must set ``dialect`` to one of those names.
+
+        The statement must be compiler output: do not pre-double ``%`` by hand,
+        because hand-built text is formatted the way the bridge would format it.
+        ``standard_conforming_strings`` must match the connection that executes
+        the text; it defaults to the PostgreSQL setting ``on``. Only a
+        dollar-quoted (``$$...$$`` or ``$tag$...$tag$``) Apache AGE ``cypher(...)``
+        body is validated; a hand-built statement whose body is a single-quoted
+        string is not checked.
+
+        Raises:
+            VoyagerError: With code ``UNSUPPORTED_DIALECT`` when ``dialect`` is
+                missing or is not a PostgreSQL dialect this helper can format.
+            VoyagerError: With code ``INVALID_INPUT`` when a ``$name``
+                referenced by the statement has no value in the merged map
+                (including a ``param()`` inside an Apache AGE ``cypher(...)``
+                body), when it uses a positional ``$1`` placeholder (SQL/PGQ),
+                or when a placeholder name is invalid (for example a digit-first
+                name in an Apache AGE body).
+            VoyagerError: With code ``UNTERMINATED_QUERY_TEXT`` when the
+                statement ends inside a string, quoted identifier, comment, or
+                dollar-quoted string.
+            ValueError: When a merged value bound to ``SKIP``, ``OFFSET``, or
+                ``LIMIT`` is not a non-negative integer.
+        """
+        dialect = self.dialect.strip().lower() if isinstance(self.dialect, str) else None
+        if dialect not in _PSYCOPG_DIALECT_ENGINES:
+            missing_dialect = not isinstance(self.dialect, str) or not self.dialect.strip()
+            raise VoyagerError(
+                "for_psycopg() supports only the 'age' and 'sql_pgq' dialects; "
+                f"this query was compiled for {self.dialect!r}",
+                code="UNSUPPORTED_DIALECT",
+                context={
+                    "dialect": self.dialect,
+                    "reason": "unknown_dialect" if missing_dialect else "unsupported_feature",
+                },
+            )
+        engine = _PSYCOPG_DIALECT_ENGINES[dialect]
+        from voyager_ogm._voyager_rs import ensure_age_parameters_bound
+        from voyager_ogm.bridges.postgres import format_pg_statement_for_psycopg
+        from voyager_ogm.session import _merge_runtime_parameters
+
+        merged = _merge_runtime_parameters(self.parameters or {}, parameters)
+        if engine == "age" and "$" in self.statement:
+            ensure_age_parameters_bound(
+                self.statement,
+                merged,
+                standard_conforming_strings=standard_conforming_strings,
+                engine=engine,
+            )
+        _, statement, formatted = format_pg_statement_for_psycopg(
+            self.statement,
+            merged,
+            dialect=dialect,
+            engine=engine,
+            standard_conforming_strings=standard_conforming_strings,
+        )
+        return statement, formatted
 
 
 @dataclass(frozen=True)

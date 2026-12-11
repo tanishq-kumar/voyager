@@ -174,7 +174,19 @@ class NativeQueryBuilder:
         graph_name: str | None = None,
         optimize: bool = True,
         optimization_level: str = "standard",
-    ) -> dict[str, Any]: ...
+    ) -> dict[str, Any]:
+        """Compiles this builder and returns ``statement`` and ``parameters``.
+
+        The ``statement`` text keeps the target dialect's own placeholder style:
+        Apache AGE text carries one outer ``%s`` for the agtype parameter map and
+        leaves a literal ``%`` as a single ``%``, while SQL/PGQ text keeps
+        ``$name`` placeholders. Wrap the returned values in ``CompiledQuery`` (or
+        compile a ``Query``) to call ``CompiledQuery.for_psycopg()``, which, when
+        parameters are bound, doubles the literal ``%`` and rewrites the
+        placeholders for a raw psycopg cursor; with no parameters it returns the
+        text unchanged and ``None``.
+        """
+        ...
     def extract_topology(self) -> dict[str, Any]: ...
     def validate(self, registry: NativeSchemaRegistry | None = None) -> dict[str, Any]: ...
 
@@ -856,6 +868,23 @@ def rewrite_pg_placeholders(
     standard_conforming_strings: bool = True,
     engine: str = "postgres",
 ) -> tuple[str, str, list[tuple[str, bool]]]: ...
+def ensure_age_parameters_bound(
+    statement: str,
+    param_names: Mapping[str, Any] | Collection[str],
+    standard_conforming_strings: bool = True,
+    engine: str = "age",
+) -> None:
+    """Raises the native missing-parameter error for a name inside an AGE body.
+
+    The statement must be compiled Apache AGE text (a ``cypher(...)`` call); names
+    inside its dollar-quoted body are checked against ``param_names`` exactly as
+    the bridge checks ``$name`` placeholders outside it, so an incomplete agtype
+    parameter map is refused with the same coded ``INVALID_INPUT`` error. Only a
+    ``$$`` or ``$tag$`` dollar-quoted body is checked; a single-quoted body is
+    not.
+    """
+    ...
+
 def ensure_pg_statement_terminated(
     statement: str,
     standard_conforming_strings: bool = True,
@@ -926,6 +955,15 @@ def compile_query_from_spec(
     use_cache: bool = True,
 ) -> dict[str, Any]:
     """Compile a Query Spec v1 document to a dialect statement.
+
+    The returned mapping has the same ``statement`` / ``parameters`` contract as
+    :meth:`NativeQueryBuilder.compile`: Apache AGE text carries one outer ``%s``
+    for the agtype parameter map and leaves a literal ``%`` as a single ``%``,
+    while SQL/PGQ text keeps ``$name`` placeholders. For a raw psycopg cursor,
+    wrap the returned mapping in ``CompiledQuery`` with the same dialect (or
+    compile a ``Query``) and call ``CompiledQuery.for_psycopg()``; when
+    parameters are bound it doubles the literal ``%``, and with none it returns
+    the text unchanged with ``None`` parameters.
 
     Any structural failure raises :class:`VoyagerError` with
     ``code == "INVALID_SPEC"``. The JSON Pointer to the offending element is
