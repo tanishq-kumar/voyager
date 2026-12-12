@@ -1,0 +1,66 @@
+{
+  "description": "execution_mode belongs on the union root, not on a branch.",
+  "spec": {
+    "spec_version": 1,
+    "union": [
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "p",
+                  [
+                    "Person"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "field",
+            "p",
+            "name",
+            "name"
+          ]
+        ]
+      },
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "q",
+                  [
+                    "Employee"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "field",
+            "q",
+            "name",
+            "name"
+          ]
+        ],
+        "execution_mode": "explain"
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/union/1/execution_mode"
+  }
+}

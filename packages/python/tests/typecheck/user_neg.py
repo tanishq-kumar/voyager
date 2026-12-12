@@ -34,7 +34,9 @@ class_missing = Person.nonexistent  # expect-error
 p = Person.alias("p")
 assert p[Person.age] > "x"  # expect-error
 p_age_wrong: str = p[Person.age]  # expect-error
-q_ok = Query.match(p).where(p[Person.age] > 1)
+q_ok: Query = Query.match(p).where(p[Person.age] > 1)
 q_bad = Query.match(p).where(Person.age > "x")  # expect-error
 
 class_field_metadata = Person.age.primary_key  # expect-error
+bad_union = q_ok.union("not a query")  # expect-error
+bad_union_all = q_ok.union_all(1)  # expect-error

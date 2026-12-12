@@ -1,0 +1,33 @@
+{
+  "description": "A pipeline RETURN needs at least one projection.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "return": {
+          "projections": []
+        }
+      }
+    ]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/1/return/projections"
+  }
+}

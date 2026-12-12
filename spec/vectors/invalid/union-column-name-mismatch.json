@@ -1,0 +1,65 @@
+{
+  "description": "Union branches must use the same output column names in the same order.",
+  "spec": {
+    "spec_version": 1,
+    "union": [
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "p",
+                  [
+                    "Person"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "field",
+            "p",
+            "name",
+            "name"
+          ]
+        ]
+      },
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "q",
+                  [
+                    "Employee"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "field",
+            "q",
+            "name",
+            "other"
+          ]
+        ]
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/union/1"
+  }
+}

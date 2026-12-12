@@ -1,0 +1,42 @@
+{
+  "description": "A pipeline whose last item is a WITH without a mutation or RETURN after it cannot conclude the query.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "with": {
+          "projections": [
+            [
+              "expr",
+              [
+                "ident",
+                "p"
+              ],
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/1"
+  }
+}

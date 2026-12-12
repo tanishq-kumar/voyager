@@ -1,0 +1,95 @@
+{
+  "description": "A whole-union ORDER BY and LIMIT stay on the union root; openCypher rejects them without a subquery.",
+  "spec": {
+    "spec_version": 1,
+    "union": [
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "p",
+                  [
+                    "Person"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "field",
+            "p",
+            "name",
+            "name"
+          ]
+        ]
+      },
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "q",
+                  [
+                    "Employee"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "field",
+            "q",
+            "name",
+            "name"
+          ]
+        ]
+      }
+    ],
+    "order_by": [
+      [
+        [
+          "ident",
+          "name"
+        ],
+        true
+      ]
+    ],
+    "limit": 2
+  },
+  "expected": {
+    "cypher": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "cypher_25": {
+      "statement": "MATCH (p:Person) RETURN p.name AS name UNION MATCH (q:Employee) RETURN q.name AS name NEXT RETURN name ORDER BY name ASC LIMIT 2",
+      "parameters": {}
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN p.name AS name UNION MATCH (q:Employee) RETURN q.name AS name $$) AS (\"name\" agtype) ORDER BY \"name\" ASC LIMIT 2",
+      "parameters": {}
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) RETURN p.name AS name UNION MATCH (q:Employee) RETURN q.name AS name NEXT RETURN name ORDER BY name ASC LIMIT 2",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\" AS \"name\")) UNION SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"q\" IS \"Employee\") COLUMNS (\"q\".\"name\" AS \"name\")) ORDER BY \"name\" ASC NULLS LAST LIMIT 2",
+      "parameters": {}
+    },
+    "duck_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\" AS \"name\")) UNION SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"q\" IS \"Employee\") COLUMNS (\"q\".\"name\" AS \"name\")) ORDER BY \"name\" ASC NULLS LAST LIMIT 2",
+      "parameters": {}
+    }
+  }
+}

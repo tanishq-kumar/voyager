@@ -1,0 +1,12 @@
+{
+  "description": "An empty pipeline has no clause to emit.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": []
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline"
+  }
+}

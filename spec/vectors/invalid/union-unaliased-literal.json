@@ -1,0 +1,69 @@
+{
+  "description": "A branch projection that is an unaliased literal needs an alias.",
+  "spec": {
+    "spec_version": 1,
+    "union": [
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "p",
+                  [
+                    "Person"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "expr",
+            [
+              "lit",
+              1
+            ],
+            null
+          ]
+        ]
+      },
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "q",
+                  [
+                    "Employee"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "expr",
+            [
+              "lit",
+              1
+            ],
+            null
+          ]
+        ]
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/union/0"
+  }
+}

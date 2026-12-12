@@ -1,0 +1,72 @@
+{
+  "description": "A whole-union ORDER BY cannot use the [variable, property, direction] form.",
+  "spec": {
+    "spec_version": 1,
+    "union": [
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "p",
+                  [
+                    "Person"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "field",
+            "p",
+            "name",
+            "name"
+          ]
+        ]
+      },
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "q",
+                  [
+                    "Employee"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "field",
+            "q",
+            "name",
+            "name"
+          ]
+        ]
+      }
+    ],
+    "order_by": [
+      [
+        "name",
+        "length",
+        true
+      ]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/order_by/0"
+  }
+}

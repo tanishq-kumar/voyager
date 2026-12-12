@@ -36,8 +36,8 @@ use std::fmt;
 use serde_json::{Map, Value};
 
 use crate::ast::{
-    AggregationFunc, BinaryOp, Direction, LiteralValue, NodeHandle, PaginationValue, PathMode,
-    UnaryOp,
+    AggregationFunc, AstNode, BinaryOp, Direction, LiteralValue, NodeHandle, PaginationValue,
+    PathMode, QueryAstArena, UnaryOp,
 };
 use crate::builder::QueryBuilder;
 use crate::cache::global_query_cache;
@@ -1639,6 +1639,8 @@ enum ScopeClause {
 struct ScopeHints {
     with_names: Vec<(usize, String)>,
     let_names: HashSet<String>,
+    /// Pipeline item index when the caller validates one pipeline item.
+    pipeline_item: Option<usize>,
 }
 
 impl ScopeHints {
@@ -1647,6 +1649,14 @@ impl ScopeHints {
             .iter()
             .find(|(_, projected)| projected == name)
             .map(|(index, _)| *index)
+    }
+
+    /// How to name a WITH clause in a diagnostic.
+    fn with_ref(&self, index: usize) -> String {
+        match self.pipeline_item {
+            Some(_) => format!("pipeline[{index}].with"),
+            None => format!("with_clauses[{index}]"),
+        }
     }
 }
 
@@ -1662,8 +1672,9 @@ fn missing_scope_var(
     match clause {
         ScopeClause::LinearLet | ScopeClause::LinearFilter => {
             if let Some(index) = hints.with_index_of(name) {
+                let with_ref = hints.with_ref(index);
                 message.push_str(&format!(
-                    ": linear clauses are emitted before WITH clauses; move the reference into with_clauses[{index}].where or with_clauses[{index}].projections"
+                    ": linear clauses are emitted before WITH clauses; move the reference into {with_ref}.where or {with_ref}.projections"
                 ));
             } else if hints.let_names.contains(name) {
                 message.push_str(": a linear 'let' binds its variable only from that entry onward");
@@ -1684,21 +1695,23 @@ fn missing_scope_var(
             }
         }
         ScopeClause::WithProjection { index } => {
+            let with_ref = hints.with_ref(index);
             message.push_str(&format!(
-                ": with_clauses[{index}] projections can only read names bound by the preceding clauses; add it to an earlier WITH projection or a match path"
+                ": {with_ref} projections can only read names bound by the preceding clauses; add it to an earlier WITH projection or a match path"
             ));
         }
         ScopeClause::WithWhere {
             index,
             only_projected,
         } => {
+            let with_ref = hints.with_ref(index);
             if only_projected {
                 message.push_str(&format!(
-                    ": a WITH with DISTINCT or an aggregation only exposes the names it projects; add '{name}' to with_clauses[{index}].projections or reference a projected alias"
+                    ": a WITH with DISTINCT or an aggregation only exposes the names it projects; add '{name}' to {with_ref}.projections or reference a projected alias"
                 ));
             } else {
                 message.push_str(&format!(
-                    ": with_clauses[{index}].where sees the names that clause projects and the names in scope before it; add '{name}' to with_clauses[{index}].projections or reference a projected alias"
+                    ": {with_ref}.where sees the names that clause projects and the names in scope before it; add '{name}' to {with_ref}.projections or reference a projected alias"
                 ));
             }
         }
@@ -1706,20 +1719,22 @@ fn missing_scope_var(
             index,
             only_projected,
         } => {
+            let with_ref = hints.with_ref(index);
             if only_projected {
                 message.push_str(&format!(
-                    ": a WITH with DISTINCT or an aggregation only exposes the names it projects; add '{name}' to with_clauses[{index}].projections"
+                    ": a WITH with DISTINCT or an aggregation only exposes the names it projects; add '{name}' to {with_ref}.projections"
                 ));
             } else {
                 message.push_str(&format!(
-                    ": with_clauses[{index}].order_by cannot see '{name}' because the WITH neither projects it nor keeps it from before the WITH; add it to with_clauses[{index}].projections"
+                    ": {with_ref}.order_by cannot see '{name}' because the WITH neither projects it nor keeps it from before the WITH; add it to {with_ref}.projections"
                 ));
             }
         }
         ScopeClause::Mutation => {
             if let Some(index) = last_with {
+                let with_ref = hints.with_ref(index);
                 message.push_str(&format!(
-                    ": the last WITH clause (with_clauses[{index}]) does not project '{name}'; add it to that clause's projections"
+                    ": the last WITH clause ({with_ref}) does not project '{name}'; add it to that clause's projections"
                 ));
             } else {
                 message.push_str(": it is not bound by any preceding clause");
@@ -1727,8 +1742,9 @@ fn missing_scope_var(
         }
         ScopeClause::Return => {
             if let Some(index) = last_with {
+                let with_ref = hints.with_ref(index);
                 message.push_str(&format!(
-                    ": the last WITH clause (with_clauses[{index}]) does not project '{name}'; add it to that clause's projections"
+                    ": the last WITH clause ({with_ref}) does not project '{name}'; add it to that clause's projections"
                 ));
             } else {
                 message.push_str(": it is not bound by any preceding clause");
@@ -1740,8 +1756,9 @@ fn missing_scope_var(
                     ": a RETURN with DISTINCT or an aggregation only exposes the names it projects; reference a projected name",
                 );
             } else if let Some(index) = last_with {
+                let with_ref = hints.with_ref(index);
                 message.push_str(&format!(
-                    ": the last WITH clause (with_clauses[{index}]) does not project '{name}'; add it to that clause's projections"
+                    ": the last WITH clause ({with_ref}) does not project '{name}'; add it to that clause's projections"
                 ));
             } else {
                 message.push_str(": it is not bound by any preceding clause");
@@ -1786,7 +1803,11 @@ fn expression_projection_name(expression: &Value) -> Option<String> {
     match tag {
         "alias" => array_string(sequence, 2),
         "ident" => array_string(sequence, 1),
-        "prop" => array_string(sequence, 2),
+        // `["prop", variable, ""]` is an older export of a bare variable.
+        "prop" => match array_string(sequence, 2) {
+            Some(property) if property.is_empty() => array_string(sequence, 1),
+            other => other,
+        },
         _ => None,
     }
 }
@@ -1832,10 +1853,18 @@ fn projection_scope_outputs(item: &Value) -> ProjectionScope {
 }
 
 /// True when a projection expression spec is exactly a bare variable.
+///
+/// `["prop", variable, ""]` is the export form of a property access with an
+/// empty property, which the emitters render as the bare variable.
 fn expression_spec_is_bare_identifier(expression: &Value) -> bool {
-    seq_tag(expression)
-        .map(|(_, tag)| tag == "ident")
-        .unwrap_or(false)
+    let Some((sequence, tag)) = seq_tag(expression) else {
+        return false;
+    };
+    match tag {
+        "ident" => true,
+        "prop" => array_string(sequence, 2).is_some_and(|property| property.is_empty()),
+        _ => false,
+    }
 }
 
 /// True when a projection item projects a bare variable rather than an expression.
@@ -2282,9 +2311,12 @@ fn order_entry_is_derivable(
 }
 
 #[inline(never)]
-fn collect_scope_hints(spec: &Map<String, Value>) -> ScopeHints {
-    let mut hints = ScopeHints::default();
-    if let Some(with_item) = spec.get("with_clauses")
+fn collect_scope_hints(spec: &Map<String, Value>, keys: &ScopeKeys) -> ScopeHints {
+    let mut hints = ScopeHints {
+        pipeline_item: keys.pipeline_item,
+        ..ScopeHints::default()
+    };
+    if let Some(with_item) = spec.get(keys.with_clauses)
         && let Some(with_sequence) = with_item.as_array()
     {
         for (index, item) in with_sequence.iter().enumerate() {
@@ -2304,7 +2336,7 @@ fn collect_scope_hints(spec: &Map<String, Value>) -> ScopeHints {
             }
         }
     }
-    if let Some(linear_item) = spec.get("linear_clauses")
+    if let Some(linear_item) = spec.get(keys.linear_clauses)
         && let Some(linear_sequence) = linear_item.as_array()
     {
         for item in linear_sequence {
@@ -2564,7 +2596,14 @@ fn validate_subquery_scope(
     depth: usize,
 ) -> Result<(), SpecError> {
     let mut child = parent_scope.clone();
-    validate_spec_scope_inner(spec, path, &mut child, depth + 1)
+    validate_spec_scope_inner(
+        spec,
+        path,
+        &mut child,
+        depth + 1,
+        &ScopeKeys::default(),
+        None,
+    )
 }
 
 #[inline(never)]
@@ -2934,6 +2973,50 @@ fn validate_expr_scope_alias(
     Ok(())
 }
 
+/// Clause key names used while walking a spec's variable scope.
+///
+/// The legacy flat document stores each clause kind under its own top-level key.
+/// A pipeline item is a single-key object, so the consumer validates one item at
+/// a time and needs the item's own key for the diagnostic path while the
+/// synthetic clause map may still use the legacy key.
+#[derive(Clone, Copy)]
+struct ScopeKeys {
+    matches: &'static str,
+    with_clauses: &'static str,
+    linear_clauses: &'static str,
+    mutations: &'static str,
+    /// Pipeline items hold one match/with/mutation rather than a list, so the
+    /// path must not add the synthetic list index.
+    single_items: bool,
+    pipeline_item: Option<usize>,
+}
+
+impl Default for ScopeKeys {
+    fn default() -> Self {
+        Self {
+            matches: "matches",
+            with_clauses: "with_clauses",
+            linear_clauses: "linear_clauses",
+            mutations: "mutations",
+            single_items: false,
+            pipeline_item: None,
+        }
+    }
+}
+
+impl ScopeKeys {
+    fn pipeline(index: usize) -> Self {
+        Self {
+            matches: "match",
+            with_clauses: "with",
+            linear_clauses: "linear",
+            mutations: "mutation",
+            single_items: true,
+            pipeline_item: Some(index),
+        }
+    }
+}
+
 /// Checks that every variable reference resolves at the point the consumer
 /// emits it.
 #[inline(never)]
@@ -2942,12 +3025,14 @@ fn validate_spec_scope_inner(
     path: &SpecPath,
     scope: &mut SpecScope,
     depth: usize,
+    keys: &ScopeKeys,
+    inherited_last_with: Option<usize>,
 ) -> Result<(), SpecError> {
     if depth > MAX_AST_DEPTH {
         return Ok(());
     }
-    let hints = collect_scope_hints(spec);
-    let mut last_with: Option<usize> = None;
+    let hints = collect_scope_hints(spec, keys);
+    let mut last_with: Option<usize> = inherited_last_with;
 
     if let Some(load_item) = spec.get("load_csv")
         && !load_item.is_null()
@@ -2969,15 +3054,19 @@ fn validate_spec_scope_inner(
         }
     }
 
-    if let Some(matches_item) = spec.get("matches")
+    if let Some(matches_item) = spec.get(keys.matches)
         && let Some(matches) = matches_item.as_array()
     {
-        let matches_path = path.key("matches");
+        let matches_path = path.key(keys.matches);
         for (index, entry) in matches.iter().enumerate() {
             let Some(match_dict) = entry.as_object() else {
                 continue;
             };
-            let match_path = matches_path.index(index);
+            let match_path = if keys.single_items {
+                matches_path.clone()
+            } else {
+                matches_path.index(index)
+            };
             if let Some(paths_item) = match_dict.get("paths")
                 && let Some(paths) = paths_item.as_array()
             {
@@ -3022,15 +3111,19 @@ fn validate_spec_scope_inner(
         }
     }
 
-    if let Some(linear_item) = spec.get("linear_clauses")
+    if let Some(linear_item) = spec.get(keys.linear_clauses)
         && let Some(linear) = linear_item.as_array()
     {
-        let linear_path = path.key("linear_clauses");
+        let linear_path = path.key(keys.linear_clauses);
         for (index, entry) in linear.iter().enumerate() {
             let Some((sequence, tag)) = seq_tag(entry) else {
                 continue;
             };
-            let entry_path = linear_path.index(index);
+            let entry_path = if keys.single_items {
+                linear_path.clone()
+            } else {
+                linear_path.index(index)
+            };
             match tag {
                 "let" => {
                     if let Some(expression) = sequence.get(2) {
@@ -3066,15 +3159,26 @@ fn validate_spec_scope_inner(
         }
     }
 
-    if let Some(with_item) = spec.get("with_clauses")
+    if let Some(with_item) = spec.get(keys.with_clauses)
         && let Some(with_clauses) = with_item.as_array()
     {
-        let with_path = path.key("with_clauses");
+        let with_path = path.key(keys.with_clauses);
         for (index, entry) in with_clauses.iter().enumerate() {
             let Some(with_dict) = entry.as_object() else {
                 continue;
             };
-            let entry_path = with_path.index(index);
+            let entry_path = if keys.single_items {
+                with_path.clone()
+            } else {
+                with_path.index(index)
+            };
+            // A pipeline validates one WITH item at a time, so diagnostics must
+            // name the item's absolute /pipeline/<i> index rather than 0.
+            let display_index = if keys.single_items {
+                keys.pipeline_item.unwrap_or(index)
+            } else {
+                index
+            };
             let before = scope.clone();
             let projections_item = with_dict.get("projections");
             let only_projected = dict_flag_is_true(with_dict, "distinct")
@@ -3094,7 +3198,9 @@ fn validate_spec_scope_inner(
                         projection,
                         &projection_path,
                         &before,
-                        ScopeClause::WithProjection { index },
+                        ScopeClause::WithProjection {
+                            index: display_index,
+                        },
                         last_with,
                         &hints,
                         depth,
@@ -3117,7 +3223,7 @@ fn validate_spec_scope_inner(
                     &entry_path.key("where"),
                     &where_scope,
                     ScopeClause::WithWhere {
-                        index,
+                        index: display_index,
                         only_projected,
                     },
                     &hints,
@@ -3147,7 +3253,7 @@ fn validate_spec_scope_inner(
                         &order_path.index(order_index),
                         &order_scope,
                         ScopeClause::WithOrderBy {
-                            index,
+                            index: display_index,
                             only_projected,
                         },
                         &hints,
@@ -3166,19 +3272,23 @@ fn validate_spec_scope_inner(
                 }
             }
             *scope = projected;
-            last_with = Some(index);
+            last_with = Some(display_index);
         }
     }
 
-    if let Some(mutations_item) = spec.get("mutations")
+    if let Some(mutations_item) = spec.get(keys.mutations)
         && let Some(mutations) = mutations_item.as_array()
     {
-        let mutations_path = path.key("mutations");
+        let mutations_path = path.key(keys.mutations);
         for (index, entry) in mutations.iter().enumerate() {
             let Some((sequence, tag)) = seq_tag(entry) else {
                 continue;
             };
-            let entry_path = mutations_path.index(index);
+            let entry_path = if keys.single_items {
+                mutations_path.clone()
+            } else {
+                mutations_path.index(index)
+            };
             let clause = ScopeClause::Mutation;
             match tag {
                 "create" => {
@@ -3393,7 +3503,7 @@ fn validate_spec_scope(
     depth: usize,
 ) -> Result<(), SpecError> {
     let mut scope = SpecScope::default();
-    validate_spec_scope_inner(spec, path, &mut scope, depth)
+    validate_spec_scope_inner(spec, path, &mut scope, depth, &ScopeKeys::default(), None)
 }
 
 fn build_path(
@@ -3461,6 +3571,9 @@ const ROOT_SPEC_KEYS: &[&str] = &[
     "skip",
     "limit",
     "execution_mode",
+    "pipeline",
+    "union",
+    "union_all",
     // Supported by the consumer and exercised by the round-trip suite, but not
     // yet listed in the v1 schema (schema completeness is tracked separately).
     "linear_clauses",
@@ -3699,6 +3812,13 @@ fn build_projection_item(
     Ok(())
 }
 
+// Ordered pipeline and union clause builders. They live in a submodule so
+// rustfmt and clippy cover them, and share the private spec helpers above
+// through `use super::*` with only the entry points exposed to this module.
+mod pipeline_helpers;
+
+use pipeline_helpers::{build_pipeline_or_union, present_value, validate_complete_spec_scope};
+
 fn build_query_internal(
     builder: &mut QueryBuilder,
     spec: &Map<String, Value>,
@@ -3743,6 +3863,17 @@ fn build_query_internal(
     }
 
     reject_unknown_keys(spec, path, ROOT_SPEC_KEYS, "top-level query spec")?;
+
+    if present_value(spec, "pipeline").is_some()
+        || present_value(spec, "union").is_some()
+        || present_value(spec, "union_all").is_some()
+    {
+        build_pipeline_or_union(builder, spec, depth, path)?;
+        if depth == 0 {
+            validate_complete_spec_scope(spec, path, depth)?;
+        }
+        return Ok(());
+    }
 
     // Query Spec documents are unordered JSON maps whose keys represent fixed
     // AST slots; let the spec consumer populate builder slots in key order.
@@ -4937,7 +5068,7 @@ mod tests {
     }
 
     #[test]
-    fn spec_export_rejects_a_non_canonical_pipeline_order() {
+    fn spec_export_round_trips_a_non_canonical_pipeline_order() {
         let mut builder = crate::builder::QueryBuilder::new();
         builder
             .r#match()
@@ -4949,8 +5080,21 @@ mod tests {
             .r#return()
             .field("q", "name", None::<&str>);
         let (arena, root) = builder.try_build().expect("valid multi-stage pipeline");
-        let error = crate::spec_export::spec_from_ast(&arena, root).unwrap_err();
-        assert!(error.to_string().contains("Query Spec v1 order"), "{error}");
+        let exported = crate::spec_export::spec_from_ast(&arena, root).unwrap();
+        let document = exported.to_json_value();
+        assert!(document["pipeline"].is_array(), "{document}");
+        let rebuilt = build_query(&document).expect("exported pipeline builds");
+        let (rebuilt_arena, rebuilt_root) = rebuilt.try_build().expect("pipeline builds an AST");
+        let re_exported = crate::spec_export::spec_from_ast(&rebuilt_arena, rebuilt_root).unwrap();
+        let left =
+            crate::spec::compile(&document, "cypher", &SpecCompileOptions::default()).unwrap();
+        let right = crate::spec::compile(
+            &re_exported.to_json_value(),
+            "cypher",
+            &SpecCompileOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(left.compiled.statement, right.compiled.statement);
     }
 
     #[test]
@@ -4969,6 +5113,408 @@ mod tests {
         let exported_json = exported.to_json_value();
         assert!(exported_json["with_clauses"].is_array());
         assert!(exported_json["mutations"].is_array());
+        // A bare-variable WITH exports the canonical ident form and the
+        // re-import still sees `p` after the WITH.
+        assert_eq!(
+            exported_json["with_clauses"][0]["projections"][0],
+            json!(["expr", ["ident", "p"], null])
+        );
+        let direct = crate::spec::compile(&exported_json, "cypher", &SpecCompileOptions::default())
+            .expect("exported WITH p re-imports");
+        assert_eq!(
+            direct.compiled.statement,
+            "MATCH (p:Person) WITH p SET p.age = $__v0 RETURN p.name"
+        );
+    }
+
+    #[test]
+    fn spec_export_round_trips_a_bare_variable_pipeline() {
+        let mut builder = crate::builder::QueryBuilder::new();
+        builder
+            .r#match()
+            .node(Some("p"), vec!["Person"])
+            .r#with()
+            .field("p", "", None::<&str>)
+            .r#match()
+            .node(Some("q"), vec!["Person"])
+            .r#return()
+            .field("p", "name", None::<&str>)
+            .field("q", "name", None::<&str>);
+        let (arena, root) = builder.try_build().expect("valid WITH p pipeline");
+        let exported = crate::spec_export::spec_from_ast(&arena, root).unwrap();
+        let document = exported.to_json_value();
+        assert!(document["pipeline"].is_array(), "{document}");
+        assert_eq!(
+            document["pipeline"][1]["with"]["projections"][0],
+            json!(["expr", ["ident", "p"], null])
+        );
+        let rebuilt = crate::spec::compile(&document, "cypher", &SpecCompileOptions::default())
+            .expect("exported pipeline re-imports");
+        assert_eq!(
+            rebuilt.compiled.statement,
+            "MATCH (p:Person) WITH p MATCH (q:Person) RETURN p.name, q.name"
+        );
+    }
+
+    #[test]
+    fn spec_import_accepts_a_legacy_empty_property_bare_variable() {
+        let spec = json!({
+            "spec_version": 1,
+            "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+            "with_clauses": [{"projections": [["expr", ["prop", "p", ""], null]]}],
+            "mutations": [["set", "p", "age", ["lit", 30]]],
+            "projections": [["field", "p", "name", null]]
+        });
+        let compiled = compile_cypher(&spec).expect("older export still imports");
+        assert_eq!(
+            compiled.compiled.statement,
+            "MATCH (p:Person) WITH p SET p.age = $__v0 RETURN p.name"
+        );
+    }
+
+    #[test]
+    fn pipeline_scope_errors_use_the_item_keys() {
+        let match_spec = json!({
+            "spec_version": 1,
+            "pipeline": [
+                {"match": {
+                    "paths": [[["node", "p", ["Person"]]]],
+                    "where": ["label", "mystery", ["X"]]
+                }},
+                {"return": {"projections": [["field", "p", "name", null]]}}
+            ]
+        });
+        let error = compile_cypher(&match_spec).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidSpec);
+        assert_eq!(error.path(), Some("/pipeline/0/match/where/1"));
+
+        let with_spec = json!({
+            "spec_version": 1,
+            "pipeline": [
+                {"match": {"paths": [[["node", "p", ["Person"]]]]}},
+                {"with": {"projections": [["expr", ["ident", "mystery"], null]]}},
+                {"return": {"projections": [["field", "p", "name", null]]}}
+            ]
+        });
+        let error = compile_cypher(&with_spec).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidSpec);
+        assert_eq!(error.path(), Some("/pipeline/1/with/projections/0/1/1"));
+        assert!(
+            error.message().contains("pipeline[1].with"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            !error.message().contains("with_clauses"),
+            "{}",
+            error.message()
+        );
+
+        let linear_spec = json!({
+            "spec_version": 1,
+            "pipeline": [
+                {"match": {"paths": [[["node", "p", ["Person"]]]]}},
+                {"linear": ["let", "x", ["prop", "p", "age"]]},
+                {"linear": ["filter", ["bin", "gt", ["ident", "mystery"], ["lit", 5]]]},
+                {"return": {"projections": [["expr", ["ident", "x"], "x"]]}}
+            ]
+        });
+        let error = compile_cypher(&linear_spec).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidSpec);
+        assert_eq!(error.path(), Some("/pipeline/2/linear/1/2/1"));
+    }
+
+    #[test]
+    fn union_rejects_a_nested_ordered_branch_at_its_pointer() {
+        let flat = |variable: &str, label: &str| {
+            json!({
+                "spec_version": 1,
+                "matches": [{"paths": [[["node", variable, [label]]]]}],
+                "projections": [["field", variable, "name", "name"]]
+            })
+        };
+        let ordered = json!({
+            "spec_version": 1,
+            "union": [flat("p", "A"), flat("q", "B")],
+            "order_by": [[["ident", "name"], true]],
+            "limit": 1
+        });
+        for (index, branches) in [
+            (0, vec![ordered.clone(), flat("r", "C")]),
+            (1, vec![flat("r", "C"), ordered.clone()]),
+        ] {
+            let spec = json!({"spec_version": 1, "union": branches});
+            let error = compile_cypher(&spec).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidSpec);
+            let expected = format!("/union/{index}");
+            assert_eq!(error.path(), Some(expected.as_str()));
+        }
+    }
+
+    #[test]
+    fn union_rejects_branch_execution_mode() {
+        let flat = |variable: &str, label: &str| {
+            json!({
+                "spec_version": 1,
+                "matches": [{"paths": [[["node", variable, [label]]]]}],
+                "projections": [["field", variable, "name", "name"]]
+            })
+        };
+        for index in [0, 1] {
+            let mut branches = vec![flat("p", "A"), flat("q", "B")];
+            branches[index]["execution_mode"] = json!("explain");
+            let spec = json!({"spec_version": 1, "union": branches});
+            let error = compile_cypher(&spec).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidSpec);
+            let expected = format!("/union/{index}/execution_mode");
+            assert_eq!(error.path(), Some(expected.as_str()));
+        }
+    }
+
+    #[test]
+    fn union_root_order_by_rejects_the_property_form() {
+        let flat = |variable: &str, label: &str| {
+            json!({
+                "spec_version": 1,
+                "matches": [{"paths": [[["node", variable, [label]]]]}],
+                "projections": [["field", variable, "name", "name"]]
+            })
+        };
+        let spec = json!({
+            "spec_version": 1,
+            "union": [flat("p", "A"), flat("q", "B")],
+            "order_by": [["name", "length", true]]
+        });
+        let error = compile_cypher(&spec).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidSpec);
+        assert_eq!(error.path(), Some("/order_by/0"));
+    }
+
+    #[test]
+    fn union_root_order_by_rejects_the_property_expression() {
+        let flat = |variable: &str, label: &str| {
+            json!({
+                "spec_version": 1,
+                "matches": [{"paths": [[["node", variable, [label]]]]}],
+                "projections": [["field", variable, "name", "name"]]
+            })
+        };
+        let spec = json!({
+            "spec_version": 1,
+            "union": [flat("p", "A"), flat("q", "B")],
+            "order_by": [[["prop", "name", "length"], true]]
+        });
+        let error = compile_cypher(&spec).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidSpec);
+        assert_eq!(error.path(), Some("/order_by/0"));
+    }
+
+    #[test]
+    fn nested_union_empty_order_by_is_a_no_op() {
+        let flat = |variable: &str, label: &str| {
+            json!({
+                "spec_version": 1,
+                "matches": [{"paths": [[["node", variable, [label]]]]}],
+                "projections": [["field", variable, "name", "name"]]
+            })
+        };
+        let nested = json!({
+            "spec_version": 1,
+            "union": [flat("p", "A"), flat("q", "B")],
+            "order_by": []
+        });
+        let spec = json!({
+            "spec_version": 1,
+            "union": [nested, flat("r", "C")]
+        });
+        let compiled = compile_cypher(&spec).expect("an empty nested ORDER BY is a no-op");
+        assert!(!compiled.compiled.statement.contains("ORDER BY"));
+    }
+
+    #[test]
+    fn pipeline_ending_in_with_is_rejected() {
+        let spec = json!({
+            "spec_version": 1,
+            "pipeline": [
+                {"match": {"paths": [[["node", "p", ["Person"]]]]}},
+                {"with": {"projections": [["expr", ["ident", "p"], null]]}}
+            ]
+        });
+        let error = compile_cypher(&spec).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidSpec);
+        assert_eq!(error.path(), Some("/pipeline/1"));
+        assert!(
+            error
+                .message()
+                .contains("ending in WITH needs root projections"),
+            "{}",
+            error.message()
+        );
+
+        let terminated = json!({
+            "spec_version": 1,
+            "pipeline": [
+                {"match": {"paths": [[["node", "p", ["Person"]]]]}},
+                {"with": {"projections": [["expr", ["ident", "p"], null]]}},
+                {"mutation": ["set", "p", "age", ["lit", 1]]}
+            ]
+        });
+        assert_eq!(
+            compile_cypher(&terminated).unwrap().compiled.statement,
+            "MATCH (p:Person) WITH p SET p.age = $__v0"
+        );
+    }
+
+    #[test]
+    fn pipeline_scope_after_dropping_with_names_the_with_item() {
+        for tail in [
+            json!([{"mutation": ["set", "p", "age", ["lit", 1]]}]),
+            json!([{"return": {"projections": [["field", "p", "name", "name"]]}}]),
+        ] {
+            let mut pipeline = vec![
+                json!({"match": {"paths": [[["node", "p", ["Person"]]]]}}),
+                json!({"with": {"projections": [["expr", ["ident", "p"], "x"]]}}),
+            ];
+            pipeline.extend(tail.as_array().expect("tail list").iter().cloned());
+            let spec = json!({"spec_version": 1, "pipeline": pipeline});
+            let error = compile_cypher(&spec).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::InvalidSpec);
+            assert!(
+                error.message().contains("pipeline[1].with"),
+                "{}",
+                error.message()
+            );
+            assert!(
+                !error.message().contains("with_clauses"),
+                "{}",
+                error.message()
+            );
+        }
+    }
+
+    #[test]
+    fn pipeline_linear_load_csv_and_return_members_compile() {
+        let linear = json!({
+            "spec_version": 1,
+            "pipeline": [
+                {"match": {"paths": [[["node", "p", ["Person"]]]]}},
+                {"linear": ["let", "x", ["bin", "+", ["prop", "p", "age"], ["lit", 1]]]},
+                {"linear": ["filter", ["bin", "gt", ["ident", "x"], ["lit", 5]]]},
+                {"return": {"projections": [["expr", ["ident", "x"], "x"]]}}
+            ]
+        });
+        assert_eq!(
+            compile_cypher(&linear).unwrap().compiled.statement,
+            "MATCH (p:Person) WITH *, p.age + $__v0 AS x WHERE x > $__v1 RETURN x AS x"
+        );
+
+        let load_csv = json!({
+            "spec_version": 1,
+            "pipeline": [
+                {"load_csv": ["file:///people.csv", true, "row"]},
+                {"return": {"projections": [["field", "row", "name", "name"]]}}
+            ]
+        });
+        assert_eq!(
+            compile_cypher(&load_csv).unwrap().compiled.statement,
+            "LOAD CSV WITH HEADERS FROM $__v0 AS row RETURN row.name AS name"
+        );
+
+        let return_members = json!({
+            "spec_version": 1,
+            "pipeline": [
+                {"match": {"paths": [[["node", "p", ["Person"]]]]}},
+                {"return": {
+                    "projections": [["field", "p", "name", "name"]],
+                    "distinct": true,
+                    "order_by": [[["ident", "name"], false]],
+                    "skip": 2,
+                    "limit": 3
+                }}
+            ]
+        });
+        assert_eq!(
+            compile_cypher(&return_members).unwrap().compiled.statement,
+            "MATCH (p:Person) RETURN DISTINCT p.name AS name ORDER BY name DESC SKIP 2 LIMIT 3"
+        );
+    }
+
+    #[test]
+    fn pipeline_branch_inside_a_union_compiles() {
+        let pipeline_branch = json!({
+            "spec_version": 1,
+            "pipeline": [
+                {"match": {"paths": [[["node", "p", ["Person"]]]]}},
+                {"with": {"projections": [["expr", ["ident", "p"], null]]}},
+                {"match": {"paths": [[["node", "q", ["Person"]]]]}},
+                {"return": {"projections": [["field", "p", "name", "name"]]}}
+            ]
+        });
+        let flat_branch = json!({
+            "spec_version": 1,
+            "matches": [{"paths": [[["node", "r", ["Employee"]]]]}],
+            "projections": [["field", "r", "name", "name"]]
+        });
+        for branches in [
+            json!([pipeline_branch.clone(), flat_branch.clone()]),
+            json!([flat_branch.clone(), pipeline_branch.clone()]),
+        ] {
+            let spec = json!({"spec_version": 1, "union": branches});
+            let compiled = compile_cypher(&spec).expect("pipeline branch compiles");
+            assert!(
+                compiled
+                    .compiled
+                    .statement
+                    .contains("WITH p MATCH (q:Person)"),
+                "{}",
+                compiled.compiled.statement
+            );
+        }
+    }
+
+    #[test]
+    fn pipeline_spec_builds_and_compiles() {
+        let spec = json!({
+            "spec_version": 1,
+            "pipeline": [
+                {"match": {"paths": [[["node", "p", ["Person"]]]]}},
+                {"with": {"projections": [["expr", ["ident", "p"], null]]}},
+                {"match": {"paths": [[["node", "q", ["Person"]]]]}},
+                {"return": {"projections": [
+                    ["field", "p", "name", null],
+                    ["field", "q", "name", null]
+                ]}}
+            ]
+        });
+        let compiled =
+            crate::spec::compile(&spec, "cypher", &SpecCompileOptions::default()).unwrap();
+        assert_eq!(
+            compiled.compiled.statement,
+            "MATCH (p:Person) WITH p MATCH (q:Person) RETURN p.name, q.name"
+        );
+    }
+
+    #[test]
+    fn union_spec_reports_a_column_mismatch_at_its_branch() {
+        let spec = json!({
+            "spec_version": 1,
+            "union": [
+                {
+                    "spec_version": 1,
+                    "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+                    "projections": [["field", "p", "name", "name"]]
+                },
+                {
+                    "spec_version": 1,
+                    "matches": [{"paths": [[["node", "q", ["Employee"]]]]}],
+                    "projections": [["field", "q", "name", "other"]]
+                }
+            ]
+        });
+        let error = build_query(&spec).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidSpec);
+        assert_eq!(error.path(), Some("/union/1"));
+        assert!(error.to_string().contains("UNION branch 2"), "{error}");
     }
 
     #[test]

@@ -1,0 +1,77 @@
+{
+  "description": "A pipeline UNWIND accepts a property expression, not only a parameter name.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "unwind": [
+          [
+            "prop",
+            "p",
+            "tags"
+          ],
+          "tag"
+        ]
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "field",
+              "p",
+              "name",
+              null
+            ],
+            [
+              "expr",
+              [
+                "ident",
+                "tag"
+              ],
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) UNWIND p.tags AS tag RETURN p.name, tag",
+      "parameters": {}
+    },
+    "cypher_25": {
+      "statement": "MATCH (p:Person) UNWIND p.tags AS tag RETURN p.name, tag",
+      "parameters": {}
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) UNWIND p.tags AS tag RETURN p.name, tag $$) AS (\"name\" agtype, \"tag\" agtype)",
+      "parameters": {}
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) UNWIND p.tags AS tag RETURN p.name, tag",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

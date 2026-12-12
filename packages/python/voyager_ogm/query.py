@@ -2225,6 +2225,50 @@ class Query:
             raise ValueError(f"offset count must be non-negative, got {count}")
         return self.skip(count)
 
+    def union(self, other: Query) -> Query:
+        """Combines this query with ``other`` using ``UNION`` (deduplicated rows).
+
+        Every branch must return the same output column names in the same order.
+        Call :meth:`order_by`, :meth:`skip` or :meth:`limit` after the final
+        ``union()`` to apply them to the combined result; a later ``union()`` or
+        :meth:`union_all` call raises ``INVALID_CLAUSE``. A whole-union
+        :meth:`order_by` names an output column only, for example
+        ``order_by("name")``. Mixing ``union()`` and :meth:`union_all` in one
+        chain raises ``INVALID_CLAUSE``.
+
+        Args:
+            other: A complete :class:`Query` whose final clause is ``RETURN``.
+
+        Returns:
+            This ``Query`` instance for fluent chaining.
+
+        Raises:
+            TypeError: If ``other`` is not a :class:`Query`.
+        """
+        if not isinstance(other, Query):
+            raise TypeError(f"union() expects a Query, got {type(other).__name__}")
+        self._native.union(other._native)
+        return self
+
+    def union_all(self, other: Query) -> Query:
+        """Combines this query with ``other`` using ``UNION ALL`` (duplicates kept).
+
+        See :meth:`union` for the column-name rules and whole-union ordering.
+
+        Args:
+            other: A complete :class:`Query` whose final clause is ``RETURN``.
+
+        Returns:
+            This ``Query`` instance for fluent chaining.
+
+        Raises:
+            TypeError: If ``other`` is not a :class:`Query`.
+        """
+        if not isinstance(other, Query):
+            raise TypeError(f"union_all() expects a Query, got {type(other).__name__}")
+        self._native.union_all(other._native)
+        return self
+
     def optimize(self, level: str = "standard") -> Query:
         """Enables rule-based AST query optimization.
 

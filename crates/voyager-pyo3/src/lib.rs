@@ -2264,6 +2264,20 @@ impl PyQueryBuilder {
         self.clone()
     }
 
+    /// Combines this query with `other` using UNION (deduplicated rows).
+    fn union(&mut self, other: &Bound<'_, PyQueryBuilder>) -> PyResult<()> {
+        let other = other.borrow().inner.clone();
+        self.inner.union(other);
+        self.take_builder_error()
+    }
+
+    /// Combines this query with `other` using UNION ALL (duplicates kept).
+    fn union_all(&mut self, other: &Bound<'_, PyQueryBuilder>) -> PyResult<()> {
+        let other = other.borrow().inner.clone();
+        self.inner.union_all(other);
+        self.take_builder_error()
+    }
+
     #[pyo3(signature = (other, seen_vars=None))]
     fn import_match_patterns(
         &mut self,

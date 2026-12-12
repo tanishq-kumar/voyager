@@ -128,14 +128,17 @@ Examples:
 
 At every optional key and optional array position, JSON `null` means the same as
 omitting the key. This covers root `spec_revision`, `load_csv`, `projections`,
-`distinct`, `order_by`, `skip`, `limit` and `execution_mode`; match
+`distinct`, `order_by`, `skip`, `limit`, `pipeline`, `union`, `union_all` and
+`execution_mode`; match
 `spec_revision`, `optional`, `path_mode`, `path_variable` and `where`;
 with-clause `spec_revision`, `distinct`, `where`, `order_by`, `skip` and
-`limit`; the optional node and edge path-step items; and
+`limit`; a pipeline `return` clause's `distinct`, `order_by`, `skip` and `limit`;
+the optional node and edge path-step items; and
 the nullable expression positions (`case` operand and else branch, `list_comp`
 where and map expressions, and `pattern_comp` where). Required keys do not accept
 `null`: root `spec_version`, `matches[i].paths`, `with_clauses[i].projections`,
-and the `expr` key of an object-wrapped expression.
+a pipeline `return` clause's `projections`, and the `expr` key of an
+object-wrapped expression.
 
 ### Pagination values
 
@@ -183,8 +186,9 @@ The following are rejected:
 - Unknown or wrongly spelled enum values. `path_mode` (`trail`, `simple`,
   `acyclic`, `walk`, `none`), `execution_mode` (`normal`, `explain`, `profile`,
   `explain_and_profile`), edge `direction` (`outgoing`, `incoming`,
-  `undirected`) and aggregation function names (`count`, `count_distinct`,
-  `sum`, `avg`, `min`, `max`, `collect`) are exact and case-sensitive. The
+  `undirected`), pipeline item keys, and aggregation function names (`count`,
+  `count_distinct`, `sum`, `avg`, `min`, `max`, `collect`) are exact and
+  case-sensitive. The
   former direction aliases `out`/`->` (for `outgoing`), `in`/`<-` (for
   `incoming`) and `both`/`-`/`--` (for `undirected`) are rejected; the error
   names the canonical spelling. So are the mutation, path-step, projection and
@@ -224,7 +228,9 @@ The following are rejected:
   root `projections` list. These belong to the final `RETURN`: without one they
   would be dropped, or (when `with_clauses` are present) fold into the last
   `WITH`, silently changing the query. The error is at the first offending key,
-  for example `/limit`, and names `projections` in the message.
+  for example `/limit`, and names `projections` in the message. A `union` or
+  `union_all` root is the exception: its `order_by`/`skip`/`limit` apply to the
+  combined result, so they are valid without root `projections`.
 - A spec whose emitted statement would end in `WITH`: `with_clauses` without
   root `projections` and without mutations. Error at `/projections` ("a query
   ending in WITH needs root projections"). Mutations emit after `WITH`, so a
@@ -597,6 +603,104 @@ The scope rules follow that order:
   `where` and map expressions.
 - Parameters (`param`) and literals (`lit`) never need a binding.
 
+### Ordered pipelines (`pipeline`)
+
+The legacy flat keys describe unordered clause buckets that the consumer emits in
+the fixed order above. When the order is significant and cannot be expressed by
+that fixed order, use the top-level `pipeline` array instead. Each item is a
+single-key tagged object, and clauses emit in list order:
+
+```json
+{
+  "spec_version": 1,
+  "pipeline": [
+    {"match": {"paths": [[["node", "p", ["Person"]]]]}},
+    {"with": {"projections": [["expr", ["ident", "p"], null]]}},
+    {"match": {"paths": [[["node", "q", ["Person"]]]]}},
+    {"return": {"projections": [["field", "p", "name", null], ["field", "q", "name", null]]}}
+  ]
+}
+```
+
+That document compiles to `MATCH (p:Person) WITH p MATCH (q:Person) RETURN
+p.name, q.name`. The tagged items are `load_csv`, `unwind`, `match`, `linear`,
+`with`, `mutation`, and `return`. `unwind` accepts either a parameter-name
+string or a full expression, so `{"unwind": [["prop", "p", "tags"], "tag"]}`
+compiles to `UNWIND p.tags AS tag`. The `return` item carries `projections` and
+the optional `distinct`, `order_by`, `skip`, and `limit`, and it must be the
+last item.
+
+`pipeline` is mutually exclusive with every legacy clause key (`load_csv`,
+`unwinds`, `matches`, `mutations`, `with_clauses`, `linear_clauses`,
+`projections`, `distinct`, `order_by`, `skip`, and `limit`) and with `union` /
+`union_all`; a document that combines them is rejected with `INVALID_SPEC`.
+`execution_mode` stays on the document root. A pipeline with no items is
+rejected at `/pipeline`, an unknown or multi-key pipeline item is rejected
+at the item's own pointer, and a pipeline that ends in `with` without a
+mutation or `return` item after it is rejected at `/pipeline/<i>` with the same
+"a query ending in WITH needs root projections" message as the flat rule.
+Scope errors inside a pipeline carry a JSON Pointer below the offending item's
+`/pipeline/<i>` prefix.
+
+`Query.to_spec_dict()` exports the legacy flat keys whenever they can
+represent the query and uses `pipeline` otherwise (a non-canonical clause
+order or a non-parameter `UNWIND`), so existing single-stage documents keep the
+legacy flat key names and shape. A bare-variable projection exports as
+`["expr", ["ident", variable], alias]` instead of the older
+`["expr", ["prop", variable, ""], alias]`; the consumer still accepts the
+older form. A second `LOAD CSV` is refused by the builder before export.
+
+### Set combinations (`union` / `union_all`)
+
+Use top-level `union` or `union_all` with two or more nested Query Spec objects
+(the branches):
+
+```json
+{
+  "spec_version": 1,
+  "union_all": [
+    {"matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+     "projections": [["field", "p", "name", "name"]]},
+    {"matches": [{"paths": [[["node", "p", ["Employee"]]]]}],
+     "projections": [["field", "p", "name", "name"]]}
+  ],
+  "order_by": [[["ident", "name"], true]],
+  "limit": 5
+}
+```
+
+Whole-union `order_by`, `skip`, `limit`, and `execution_mode` stay on the union
+root; a flat branch carries its own `order_by`/`skip`/`limit` at the branch
+root, while a pipeline branch carries them on its `return` item. Every branch
+must end with a `RETURN`, return the same number of columns, and use the same
+output column names in the same order. A mismatch is rejected with
+`INVALID_SPEC` at the offending branch pointer (`/union/<i>` or
+`/union_all/<i>`). An unaliased literal projection in a branch is rejected at
+that branch pointer too: it compiles to a generated parameter whose name
+differs between branches, so add `AS <name>`. The two keys cannot both be
+present, and neither can be combined with `pipeline` or with a legacy clause
+key; the error names the offending key (for example `/union_all`, `/union`,
+`/pipeline`, or the legacy key). Fewer than two branches is rejected at the
+union key.
+
+A whole-union `order_by` may only name an output column: write
+`[["ident", name], direction]`. Any other expression, including the
+`[variable, property, direction]` form and a property expression such as
+`[["prop", name, "length"], direction]`, is rejected at `/order_by/<i>`,
+because the combined result exposes only the output column names. A nested union branch
+cannot carry its own `order_by`, `skip`, or `limit`; the outer union flattens
+its branches, so the error points at `/union/<i>` (or `/union_all/<i>`) and
+whole-union ordering and pagination belong on the root. A union branch also
+cannot carry `execution_mode`; it applies to the whole statement, so it belongs
+on the union root and is rejected at `/union/<i>/execution_mode`.
+
+Whole-union `order_by`, `skip`, or `limit` is `UNSUPPORTED_FEATURE` on
+openCypher and FalkorDB (order and page each branch instead); Cypher 25 and ISO
+GQL lower it to `NEXT RETURN`, and Apache AGE, SQL:PGQ, and DuckPGQ lower it to
+an outer SQL clause. On Apache AGE a parameterised whole-union `skip`/`limit`
+is `UNSUPPORTED_FEATURE`; use a literal row count. Multi-stage `pipeline`
+clauses remain `UNSUPPORTED_FEATURE` on SQL:PGQ and DuckPGQ.
+
 ### Filter after `WITH`
 
 `linear_clauses` is emitted before `with_clauses`, so a filter cannot read an
@@ -691,6 +795,12 @@ SQL:PGQ):
 - `load_csv` renders only in openCypher; Apache AGE raises `UNSUPPORTED_FEATURE`
   because its `cypher()` parser cannot parse `LOAD CSV`, and SQL:PGQ and ISO GQL
   raise `UNSUPPORTED_FEATURE` for it as well.
+- A multi-stage `pipeline` (for example `MATCH ... WITH ... MATCH`) raises
+  `UNSUPPORTED_FEATURE` on SQL:PGQ and DuckPGQ. `UNION` / `UNION ALL` is lowered
+  to SQL `UNION` / `UNION ALL` over `GRAPH_TABLE` on those dialects.
+- A whole-union `order_by`/`skip`/`limit` raises `UNSUPPORTED_FEATURE` on
+  openCypher and FalkorDB; Cypher 25 and ISO GQL use `NEXT RETURN`, and Apache
+  AGE, SQL:PGQ, and DuckPGQ use an outer SQL clause.
 - SQL:PGQ raises `UNSUPPORTED_FEATURE` for `optional: true` on a match,
   `exists`/`count` subqueries, `list_comp`, `pattern_comp`, the label predicate
   expression (`label`), and the `=~` regex operator. Root `distinct: true`

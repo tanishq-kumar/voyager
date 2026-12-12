@@ -229,14 +229,110 @@ fn distinct_after_union_is_rejected() {
 }
 
 #[test]
-fn spec_export_rejects_a_union() {
-    let (arena, root) = combined(false).build();
-    let error = voyager_ogm::spec_export::spec_from_ast(&arena, root)
-        .expect_err("Query Spec union export is not supported yet");
-    let message = error.to_string();
+fn spec_export_round_trips_a_union() {
+    for all in [false, true] {
+        let (arena, root) = combined(all).build();
+        let exported = voyager_ogm::spec_export::spec_from_ast(&arena, root)
+            .expect("union spec export should succeed");
+        let document = exported.to_json_value();
+        let key = if all { "union_all" } else { "union" };
+        assert!(document[key].is_array(), "{document}");
+        assert_eq!(
+            document[key].as_array().map(Vec::len),
+            Some(2),
+            "{document}"
+        );
+        let builder = voyager_ogm::spec::build_query(&document).expect("exported union builds");
+        let re_exported = {
+            let (arena, root) = builder.try_build().expect("exported union builds an AST");
+            voyager_ogm::spec_export::spec_from_ast(&arena, root).expect("re-export")
+        };
+        let compiled = voyager_ogm::spec::compile(
+            &re_exported.to_json_value(),
+            "cypher",
+            &voyager_ogm::spec::SpecCompileOptions::default(),
+        )
+        .expect("re-exported union compiles");
+        let expected = compile(combined(all), Dialect::Cypher, &CompileOptions::default())
+            .expect("fluent union compiles");
+        assert_eq!(compiled.compiled.statement, expected.statement);
+    }
+}
+
+#[test]
+fn spec_export_round_trips_an_ordered_union_with_root_execution_mode() {
+    let mut query = ordered_union();
+    query.explain();
+    let expected = compile(query.clone(), Dialect::Cypher25, &CompileOptions::default())
+        .expect("ordered union should compile");
+    let (arena, root) = query.build();
+    let exported = voyager_ogm::spec_export::spec_from_ast(&arena, root)
+        .expect("ordered union export should succeed");
+    let document = exported.to_json_value();
+    assert_eq!(
+        document["order_by"],
+        serde_json::json!([[["ident", "name"], true]])
+    );
+    assert_eq!(document["limit"], serde_json::json!(2));
+    assert_eq!(document["execution_mode"], serde_json::json!("explain"));
+    let compiled = voyager_ogm::spec::compile(
+        &document,
+        "cypher_25",
+        &voyager_ogm::spec::SpecCompileOptions::default(),
+    )
+    .expect("re-exported ordered union compiles");
+    assert_eq!(compiled.compiled.statement, expected.statement);
+}
+
+#[test]
+fn union_order_by_rejects_a_property_expression() {
+    let mut query = combined(false);
+    let expression = query.prop("name", "length");
+    query.order_by(expression, true);
+    let error = query
+        .try_build()
+        .expect_err("a whole-union property expression must be rejected");
+    assert!(matches!(error, Error::InvalidClause(_)), "{error:?}");
+    assert!(error.to_string().contains("output column"), "{error}");
+}
+
+#[test]
+fn order_by_property_with_empty_property_builds_an_identifier() {
+    let mut query = combined(false);
+    query.order_by_property("name", "", true).limit(2);
+    let compiled = compile(query.clone(), Dialect::Cypher25, &CompileOptions::default())
+        .expect("a bare output column should order the whole union");
     assert!(
-        message.contains("UNION / UNION ALL query"),
-        "message should name the union export gap: {message}"
+        compiled
+            .statement
+            .ends_with("NEXT RETURN name ORDER BY name ASC LIMIT 2"),
+        "{}",
+        compiled.statement
+    );
+    let (arena, root) = query.build();
+    let exported = voyager_ogm::spec_export::spec_from_ast(&arena, root)
+        .expect("ordered union export should succeed");
+    assert_eq!(
+        exported.to_json_value()["order_by"],
+        serde_json::json!([[["ident", "name"], true]])
+    );
+}
+
+#[test]
+fn union_rejects_a_branch_after_whole_union_pagination() {
+    let mut query = combined(false);
+    let output = query.ident("name");
+    query.order_by(output, true).limit(1);
+    query.union(branch("Manager"));
+    let error = query
+        .try_build()
+        .expect_err("a branch after whole-union pagination must be rejected");
+    assert!(matches!(error, Error::InvalidClause(_)), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("already has its own ORDER BY/SKIP/LIMIT"),
+        "{error}"
     );
 }
 
@@ -482,6 +578,32 @@ fn sql_pgq_rejects_a_single_branch_union() {
         .expect_err("a hand-built single-branch union must be rejected");
     assert!(matches!(error, Error::InvalidClause(_)), "{error:?}");
     assert!(error.to_string().contains("at least 2 branches"), "{error}");
+}
+
+#[test]
+fn age_rejects_a_hand_built_property_union_order_by() {
+    let (mut arena, root) = combined(false).build();
+    let target = arena.alloc(AstNode::Identifier("name".to_string()));
+    let expression = arena.alloc(AstNode::PropertyAccess {
+        target,
+        property: "length".to_string(),
+    });
+    if let Ok(AstNode::UnionStatement { order_by, .. }) = arena.get_mut(root) {
+        order_by.push((expression, true));
+    }
+    let error = compile(
+        (&arena, root),
+        Dialect::age("g"),
+        &CompileOptions::default(),
+    )
+    .expect_err("AGE cannot lower a property whole-union ORDER BY");
+    match error {
+        Error::UnsupportedFeature { dialect, feature } => {
+            assert_eq!(dialect, "age");
+            assert!(feature.contains("bare output-column name"), "{feature}");
+        }
+        other => panic!("expected UnsupportedFeature, got {other:?}"),
+    }
 }
 
 #[test]
