@@ -1815,6 +1815,7 @@ impl CypherEmitter {
                 AggregationFunc::Min => self.buffer.push_str("MIN("),
                 AggregationFunc::Max => self.buffer.push_str("MAX("),
                 AggregationFunc::Collect => self.buffer.push_str("COLLECT("),
+                AggregationFunc::CollectDistinct => self.buffer.push_str("COLLECT(DISTINCT "),
             }
             self.emit_expression(arena, proj.expression, false)?;
             if self.age_aggregates && func == AggregationFunc::Sum {

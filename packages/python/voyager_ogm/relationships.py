@@ -229,6 +229,12 @@ def _bind_predicate(expr: Any, target_model: type[Any], target_alias: str, query
         )
 
     if isinstance(expr, AggregationExpr):
+        if expr.expr is not None:
+            return AggregationExpr(
+                _bind_predicate(expr.expr, target_model, target_alias, query),
+                func=expr.func,
+                model_class=expr.model_class,
+            )
         target = expr.target
         if not target and expr.model_class is target_model:
             target = target_alias

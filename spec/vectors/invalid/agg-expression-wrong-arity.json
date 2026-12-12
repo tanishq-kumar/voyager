@@ -1,0 +1,40 @@
+{
+  "description": "An aggregate projection past the 5-element legacy shape is rejected at the extra item's pointer, naming both shapes.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "agg",
+        [
+          "prop",
+          "p",
+          "age"
+        ],
+        "sum",
+        "total",
+        "extra",
+        "extra2"
+      ]
+    ]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/5"
+  }
+}

@@ -116,6 +116,7 @@ fn aggregation_name(function: AggregationFunc) -> &'static str {
         AggregationFunc::Min => "min",
         AggregationFunc::Max => "max",
         AggregationFunc::Collect => "collect",
+        AggregationFunc::CollectDistinct => "collect_distinct",
     }
 }
 
@@ -162,6 +163,218 @@ pub(crate) fn projection_is_aggregation(arena: &QueryAstArena, item: &Projection
             arena.get(item.expression),
             Ok(AstNode::FunctionCall { name, .. }) if is_aggregate_function_name(name)
         )
+}
+
+/// Message for an aggregate nested inside another aggregate's expression.
+const NESTED_AGGREGATE_MESSAGE: &str = "nested aggregation: an aggregate function cannot contain another aggregate; compute the inner aggregate in a WITH clause and aggregate its projected alias in a later clause";
+
+/// True when an aggregate function call sits inside another aggregate's
+/// expression.
+///
+/// `inside_aggregate` starts true for the typed [`ProjectionItem::aggregation`]
+/// spelling, whose outer aggregate is implicit, and flips on when the walk
+/// enters an aggregate `FunctionCall` such as `fn.sum(...)`. Two sibling
+/// aggregates in an expression over a group (`sum(x) + count(y)`) are fine;
+/// an aggregate in an aggregate's argument (`sum(count(x))`) is not.
+fn expression_has_nested_aggregate(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+    inside_aggregate: bool,
+    depth: usize,
+) -> Result<bool> {
+    if depth > MAX_SCOPE_DEPTH {
+        return Ok(false);
+    }
+    match arena.get(handle)? {
+        AstNode::FunctionCall { name, arguments } => {
+            let is_aggregate = is_aggregate_function_name(name);
+            if is_aggregate && inside_aggregate {
+                return Ok(true);
+            }
+            for &argument in arguments {
+                if expression_has_nested_aggregate(
+                    arena,
+                    argument,
+                    inside_aggregate || is_aggregate,
+                    depth + 1,
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::PropertyAccess { target, .. } => {
+            expression_has_nested_aggregate(arena, *target, inside_aggregate, depth + 1)
+        }
+        AstNode::BinaryExpression { left, right, .. } => {
+            Ok(
+                expression_has_nested_aggregate(arena, *left, inside_aggregate, depth + 1)?
+                    || expression_has_nested_aggregate(arena, *right, inside_aggregate, depth + 1)?,
+            )
+        }
+        AstNode::UnaryExpression { operand, .. } => {
+            expression_has_nested_aggregate(arena, *operand, inside_aggregate, depth + 1)
+        }
+        AstNode::CaseExpression {
+            operand,
+            when_then_branches,
+            else_branch,
+        } => {
+            if let Some(operand) = operand
+                && expression_has_nested_aggregate(arena, *operand, inside_aggregate, depth + 1)?
+            {
+                return Ok(true);
+            }
+            for &(when, then) in when_then_branches {
+                if expression_has_nested_aggregate(arena, when, inside_aggregate, depth + 1)?
+                    || expression_has_nested_aggregate(arena, then, inside_aggregate, depth + 1)?
+                {
+                    return Ok(true);
+                }
+            }
+            match else_branch {
+                Some(else_branch) => expression_has_nested_aggregate(
+                    arena,
+                    *else_branch,
+                    inside_aggregate,
+                    depth + 1,
+                ),
+                None => Ok(false),
+            }
+        }
+        AstNode::ListLiteral(items) => {
+            for &item in items {
+                if expression_has_nested_aggregate(arena, item, inside_aggregate, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::ListComprehension {
+            list_expression,
+            where_filter,
+            map_expression,
+            ..
+        } => {
+            if expression_has_nested_aggregate(
+                arena,
+                *list_expression,
+                inside_aggregate,
+                depth + 1,
+            )? {
+                return Ok(true);
+            }
+            if let Some(where_filter) = where_filter
+                && expression_has_nested_aggregate(
+                    arena,
+                    *where_filter,
+                    inside_aggregate,
+                    depth + 1,
+                )?
+            {
+                return Ok(true);
+            }
+            match map_expression {
+                Some(map_expression) => expression_has_nested_aggregate(
+                    arena,
+                    *map_expression,
+                    inside_aggregate,
+                    depth + 1,
+                ),
+                None => Ok(false),
+            }
+        }
+        AstNode::WhereClause { root_predicate } => {
+            expression_has_nested_aggregate(arena, *root_predicate, inside_aggregate, depth + 1)
+        }
+        AstNode::NodePattern { predicates, .. } => {
+            for &predicate in predicates {
+                if expression_has_nested_aggregate(arena, predicate, inside_aggregate, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::EdgePattern {
+            predicates,
+            target_node,
+            ..
+        } => {
+            for &predicate in predicates {
+                if expression_has_nested_aggregate(arena, predicate, inside_aggregate, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            expression_has_nested_aggregate(arena, *target_node, inside_aggregate, depth + 1)
+        }
+        AstNode::MatchClause {
+            paths,
+            where_clause,
+            ..
+        } => {
+            for &path in paths {
+                if expression_has_nested_aggregate(arena, path, inside_aggregate, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            match where_clause {
+                Some(where_clause) => expression_has_nested_aggregate(
+                    arena,
+                    *where_clause,
+                    inside_aggregate,
+                    depth + 1,
+                ),
+                None => Ok(false),
+            }
+        }
+        AstNode::QueryStatement { clauses, .. } => {
+            for clause in clauses {
+                if expression_has_nested_aggregate(
+                    arena,
+                    clause.handle(),
+                    inside_aggregate,
+                    depth + 1,
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::PathChain {
+            start_node, edges, ..
+        } => {
+            if expression_has_nested_aggregate(arena, *start_node, inside_aggregate, depth + 1)? {
+                return Ok(true);
+            }
+            for &edge in edges {
+                if expression_has_nested_aggregate(arena, edge, inside_aggregate, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::PatternComprehension {
+            path,
+            where_filter,
+            projection,
+        } => {
+            if expression_has_nested_aggregate(arena, *path, inside_aggregate, depth + 1)? {
+                return Ok(true);
+            }
+            if let Some(where_filter) = where_filter
+                && expression_has_nested_aggregate(
+                    arena,
+                    *where_filter,
+                    inside_aggregate,
+                    depth + 1,
+                )?
+            {
+                return Ok(true);
+            }
+            expression_has_nested_aggregate(arena, *projection, inside_aggregate, depth + 1)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// The root variable of a dotted identifier expression (`a.age` -> `a`).
@@ -634,9 +847,13 @@ impl ScopeValidator<'_> {
             return false;
         }
         if let Some(function) = item.aggregation {
-            // `COUNT(DISTINCT x)` has no function-call expression spelling, so
-            // an ORDER BY cannot repeat it as an expression.
-            if function == AggregationFunc::CountDistinct {
+            // `COUNT(DISTINCT x)` and `COLLECT(DISTINCT x)` have no
+            // function-call expression spelling, so an ORDER BY cannot repeat
+            // them as an expression.
+            if matches!(
+                function,
+                AggregationFunc::CountDistinct | AggregationFunc::CollectDistinct
+            ) {
                 return false;
             }
             let Ok(AstNode::FunctionCall { name, arguments }) = self.arena.get(expression) else {
@@ -911,6 +1128,7 @@ impl ScopeValidator<'_> {
                         }
                     }
                     if let Some(where_clause) = where_clause {
+                        self.reject_nested_aggregate(*where_clause, false)?;
                         let mut where_scope = projected.clone();
                         if !only_projected {
                             where_scope.include(&before);
@@ -928,6 +1146,7 @@ impl ScopeValidator<'_> {
                         )?;
                     }
                     for &(expression, _) in order_by {
+                        self.reject_nested_aggregate(expression, false)?;
                         let mut order_scope = projected.clone();
                         if !only_projected {
                             order_scope.include(&before);
@@ -1010,6 +1229,7 @@ impl ScopeValidator<'_> {
                         order_scope.bind(&name);
                     }
                     for &(expression, _) in order_by {
+                        self.reject_nested_aggregate(expression, false)?;
                         if only_projected
                             && self.expression_is_derivable(
                                 expression,
@@ -1159,6 +1379,7 @@ impl ScopeValidator<'_> {
             }
         }
         for &(expression, _) in order_by {
+            self.reject_nested_aggregate(expression, false)?;
             for name in collect_expression_identifiers(self.arena, expression)? {
                 if !expected_columns.iter().any(|column| column.name == name) {
                     return Err(Error::InvalidClause(format!(
@@ -1242,6 +1463,7 @@ impl ScopeValidator<'_> {
         match self.arena.get(handle)? {
             AstNode::CreateClause { paths } => {
                 for &path in paths {
+                    self.reject_nested_aggregate(path, false)?;
                     let mut names = Vec::new();
                     self.collect_path_names(path, &mut names, depth)?;
                     let mut local = scope.clone();
@@ -1265,6 +1487,7 @@ impl ScopeValidator<'_> {
                 on_create_set,
                 on_match_set,
             } => {
+                self.reject_nested_aggregate(*path, false)?;
                 let mut names = Vec::new();
                 self.collect_path_names(*path, &mut names, depth)?;
                 let mut local = scope.clone();
@@ -1312,6 +1535,7 @@ impl ScopeValidator<'_> {
         match self.arena.get(handle)? {
             AstNode::SetItem { target, value, .. } => {
                 self.validate_expr(*target, scope, Clause::Mutation, last_with, depth + 1)?;
+                self.reject_nested_aggregate(*value, false)?;
                 self.validate_expr(*value, scope, Clause::Mutation, last_with, depth + 1)
             }
             AstNode::SetLabels { variable, .. } => {
@@ -1343,6 +1567,18 @@ impl ScopeValidator<'_> {
         self.validate_expr(predicate, scope, clause, last_with, depth + 1)
     }
 
+    /// Rejects an aggregate nested inside another aggregate's expression.
+    ///
+    /// `inside_aggregate` starts true for a typed projection aggregate, whose
+    /// outer aggregate is implicit. Sibling aggregates are not nested; an
+    /// aggregate in another aggregate's argument is.
+    fn reject_nested_aggregate(&self, handle: NodeHandle, inside_aggregate: bool) -> Result<()> {
+        if expression_has_nested_aggregate(self.arena, handle, inside_aggregate, 0)? {
+            return Err(Error::InvalidClause(NESTED_AGGREGATE_MESSAGE.to_string()));
+        }
+        Ok(())
+    }
+
     fn validate_projection_item(
         &self,
         item: &ProjectionItem,
@@ -1351,6 +1587,7 @@ impl ScopeValidator<'_> {
         last_with: Option<usize>,
         depth: usize,
     ) -> Result<()> {
+        self.reject_nested_aggregate(item.expression, item.aggregation.is_some())?;
         self.validate_expr(item.expression, scope, clause, last_with, depth + 1)
     }
 

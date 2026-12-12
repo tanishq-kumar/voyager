@@ -1,0 +1,73 @@
+{
+  "description": "The 4-element aggregate form aggregates an arbitrary arithmetic expression.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "agg",
+        [
+          "bin",
+          "mul",
+          [
+            "prop",
+            "p",
+            "age"
+          ],
+          [
+            "lit",
+            2
+          ]
+        ],
+        "sum",
+        "double_age"
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) RETURN SUM(p.age * $__v0) AS double_age",
+      "parameters": {
+        "__v0": 2
+      }
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN coalesce(sum(p.age * $__v0), 0) AS double_age $$, %s) AS (\"double_age\" agtype)",
+      "parameters": {
+        "__v0": 2
+      }
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) RETURN SUM(p.age * $__v0) AS double_age",
+      "parameters": {
+        "__v0": 2
+      }
+    },
+    "sql_pgq": {
+      "statement": "SELECT COALESCE(SUM(\"col_0\"), 0) AS \"double_age\" FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"age\" * $__v0 AS \"col_0\"))",
+      "parameters": {
+        "__v0": 2
+      }
+    },
+    "duck_pgq": {
+      "statement": "SELECT COALESCE(SUM(\"col_0\"), 0) AS \"double_age\" FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"age\" * $__v0 AS \"col_0\"))",
+      "parameters": {
+        "__v0": 2
+      }
+    }
+  }
+}

@@ -1100,7 +1100,7 @@ fn expression_tag(array: &[Value], path: &SpecPath) -> Result<String, SpecError>
     if tag == "agg" {
         return Err(make_spec_err(
             path,
-            "Invalid expression 'agg': aggregations are only valid as projection items in 'projections' or 'with_clauses[i].projections', not in where, order_by, set, function arguments or other expression positions. Write the aggregate as [\"agg\", variable, property, func, alias] in a projection list instead.",
+            "Invalid expression 'agg': aggregations are only valid as projection items in 'projections' or 'with_clauses[i].projections', not in where, order_by, set, function arguments or other expression positions. Write the aggregate as [\"agg\", variable, property, func, alias] or [\"agg\", expression, func, alias] in a projection list instead.",
         ));
     }
     if !is_known_expr_tag(tag) {
@@ -1788,6 +1788,32 @@ fn array_optional_string(sequence: &[Value], index: usize) -> Option<String> {
     }
 }
 
+/// True when an `agg` projection uses the 4-element expression form.
+///
+/// `["agg", expression, func, alias]` sits next to the legacy 5-element
+/// `["agg", variable, property, func, alias]`; a malformed length is rejected
+/// when the projection is built, so the scope helpers treat anything that is
+/// not exactly four elements as the legacy form.
+fn agg_is_expression_form(sequence: &[Value]) -> bool {
+    sequence.len() == 4
+}
+
+fn agg_function_index(sequence: &[Value]) -> usize {
+    if agg_is_expression_form(sequence) {
+        2
+    } else {
+        3
+    }
+}
+
+fn agg_alias_index(sequence: &[Value]) -> usize {
+    if agg_is_expression_form(sequence) {
+        3
+    } else {
+        4
+    }
+}
+
 fn map_string(dict: &Map<String, Value>, key: &str) -> Option<String> {
     dict.get(key).and_then(Value::as_str).map(str::to_owned)
 }
@@ -1832,7 +1858,7 @@ fn projection_scope_outputs(item: &Value) -> ProjectionScope {
             },
         },
         "agg" => {
-            if let Some(alias) = array_optional_string(sequence, 4) {
+            if let Some(alias) = array_optional_string(sequence, agg_alias_index(sequence)) {
                 outputs.projected.push(alias);
             }
         }
@@ -1890,7 +1916,7 @@ fn with_projection_has_alias(item: &Value, path: &SpecPath) -> Result<bool, Spec
     };
     match tag {
         "field" => Ok(array_optional_string(sequence, 3).is_some()),
-        "agg" => Ok(array_optional_string(sequence, 4).is_some()),
+        "agg" => Ok(array_optional_string(sequence, agg_alias_index(sequence)).is_some()),
         "expr" => {
             if array_optional_string(sequence, 2).is_some() {
                 return Ok(true);
@@ -1944,7 +1970,15 @@ fn render_with_projection(item: &Value) -> String {
             _ => "expression".to_string(),
         },
         "agg" => {
-            let function = array_string(sequence, 3).unwrap_or_else(|| "agg".to_string());
+            let function = array_string(sequence, agg_function_index(sequence))
+                .unwrap_or_else(|| "agg".to_string());
+            if agg_is_expression_form(sequence) {
+                let target = sequence
+                    .get(1)
+                    .map(render_expression_spec)
+                    .unwrap_or_else(|| "expression".to_string());
+                return format!("{function}({target})");
+            }
             let target = match (array_string(sequence, 1), array_string(sequence, 2)) {
                 (Some(variable), Some(property)) if !property.is_empty() && property != "*" => {
                     format!("{variable}.{property}")
@@ -2159,6 +2193,34 @@ fn projection_matches_expression(expression: &Value, item: &Value, depth: usize)
             }
         }
         "agg" => {
+            if agg_is_expression_form(sequence) {
+                // The 4-element form repeats the aggregate function call over
+                // the projected expression; an ORDER BY may name the projected
+                // alias instead. Mirror the AST matcher: the function has to
+                // match, and distinct aggregates have no function-call spelling.
+                let Some(function) = array_string(sequence, 2) else {
+                    return false;
+                };
+                if function == "count_distinct" || function == "collect_distinct" {
+                    return false;
+                }
+                let Some((expression_sequence, "fn")) = seq_tag(expression) else {
+                    return false;
+                };
+                let Some(name) = array_string(expression_sequence, 1) else {
+                    return false;
+                };
+                if !name.eq_ignore_ascii_case(&function) {
+                    return false;
+                }
+                let Some(arguments) = expression_sequence.get(2).and_then(Value::as_array) else {
+                    return false;
+                };
+                return arguments.len() == 1
+                    && sequence.get(1).is_some_and(|target| {
+                        expression_specs_equivalent(&arguments[0], target, depth + 1)
+                    });
+            }
             let (Some(variable), Some(property), Some(function)) = (
                 array_string(sequence, 1),
                 array_string(sequence, 2),
@@ -2166,9 +2228,10 @@ fn projection_matches_expression(expression: &Value, item: &Value, depth: usize)
             ) else {
                 return false;
             };
-            // `COUNT(DISTINCT x)` has no function-call expression spelling, so
-            // an ORDER BY cannot repeat it as an expression.
-            if function == "count_distinct" {
+            // `COUNT(DISTINCT x)` and `COLLECT(DISTINCT x)` have no
+            // function-call expression spelling, so an ORDER BY cannot repeat
+            // them as an expression.
+            if function == "count_distinct" || function == "collect_distinct" {
                 return false;
             }
             let Some((expression_sequence, "fn")) = seq_tag(expression) else {
@@ -2503,8 +2566,25 @@ fn validate_projection_item_scope(
         return Ok(outputs);
     };
     match tag {
-        "field" | "agg" => {
+        "field" => {
             if let Some(variable) = array_string(sequence, 1) {
+                ensure_in_scope(&variable, &path.index(1), scope, clause, last_with, hints)?;
+            }
+        }
+        "agg" => {
+            if agg_is_expression_form(sequence) {
+                if let Some(expression) = sequence.get(1) {
+                    validate_expr_scope(
+                        expression,
+                        &path.index(1),
+                        scope,
+                        clause,
+                        last_with,
+                        hints,
+                        depth,
+                    )?;
+                }
+            } else if let Some(variable) = array_string(sequence, 1) {
                 ensure_in_scope(&variable, &path.index(1), scope, clause, last_with, hints)?;
             }
         }
@@ -3717,6 +3797,30 @@ fn parse_non_negative(val: &Value, path: &SpecPath, field: &str) -> Result<u64, 
     Ok(value as u64)
 }
 
+/// Maps an aggregation function name to the typed [`AggregationFunc`].
+fn aggregation_func_from_name(func: &str, path: &SpecPath) -> Result<AggregationFunc, SpecError> {
+    match func {
+        "count" => Ok(AggregationFunc::Count),
+        "count_distinct" => Ok(AggregationFunc::CountDistinct),
+        "sum" => Ok(AggregationFunc::Sum),
+        "avg" => Ok(AggregationFunc::Avg),
+        "min" => Ok(AggregationFunc::Min),
+        "max" => Ok(AggregationFunc::Max),
+        "collect" => Ok(AggregationFunc::Collect),
+        "collect_distinct" => Ok(AggregationFunc::CollectDistinct),
+        other => Err(make_spec_err(
+            path,
+            format!(
+                "Unknown aggregation function '{other}'. Expected count, count_distinct, sum, avg, min, max, collect, or collect_distinct."
+            ),
+        )),
+    }
+}
+
+/// The two accepted aggregate projection shapes, shared by arity and type errors.
+const AGG_PROJECTION_SHAPES: &str =
+    "[agg, expression, func, alias] or [agg, variable, property, func, alias]";
+
 /// Builds one projection item (`field`, `agg`, or `expr`).
 fn build_projection_item(
     builder: &mut QueryBuilder,
@@ -3745,42 +3849,43 @@ fn build_projection_item(
             builder.field(var, prop, alias);
         }
         "agg" => {
-            check_spec_arity_bounded(
-                array,
-                path,
-                "projection 'agg'",
-                5,
-                5,
-                "[agg, variable, property, func, alias]",
-            )?;
-            let var = extract_string(&array[1], &path.index(1), "a string variable")?;
-            let prop = extract_string(&array[2], &path.index(2), "a string property")?;
-            let func_path = path.index(3);
-            let func_str = extract_string(&array[3], &func_path, "a string aggregation function")?;
-            let alias =
-                extract_optional_string(&array[4], &path.index(4), "a string or null alias")?;
-            let agg = match func_str.as_str() {
-                "count" => AggregationFunc::Count,
-                "count_distinct" => AggregationFunc::CountDistinct,
-                "sum" => AggregationFunc::Sum,
-                "avg" => AggregationFunc::Avg,
-                "min" => AggregationFunc::Min,
-                "max" => AggregationFunc::Max,
-                "collect" => AggregationFunc::Collect,
-                other => {
+            check_spec_arity_bounded(array, path, "projection 'agg'", 4, 5, AGG_PROJECTION_SHAPES)?;
+            if array.len() == 4 {
+                let expr_path = path.index(1);
+                let func_path = path.index(2);
+                let func_str =
+                    extract_string(&array[2], &func_path, "a string aggregation function")?;
+                let alias =
+                    extract_optional_string(&array[3], &path.index(3), "a string or null alias")?;
+                let agg = aggregation_func_from_name(&func_str, &func_path)?;
+                let expr =
+                    value_to_node_handle_in_projection(builder, &array[1], depth, &expr_path)?;
+                builder.select_aggregate(expr, agg, alias);
+            } else {
+                let var_path = path.index(1);
+                if !array[1].is_string() {
                     return Err(make_spec_err(
-                        &func_path,
+                        &var_path,
                         format!(
-                            "Unknown aggregation function '{other}'. Expected count, count_distinct, sum, avg, min, max, collect."
+                            "Invalid 'projection 'agg'': a 5-item aggregate requires a string variable at index 1, got {}. The two supported shapes are {AGG_PROJECTION_SHAPES}.",
+                            json_type_name(&array[1])
                         ),
                     ));
                 }
-            };
-            if prop == "*" || prop.is_empty() {
-                let expr = builder.ident(var);
-                builder.select_aggregate(expr, agg, alias);
-            } else {
-                builder.select_property_aggregate(var, prop, agg, alias);
+                let var = extract_string(&array[1], &var_path, "a string variable")?;
+                let prop = extract_string(&array[2], &path.index(2), "a string property")?;
+                let func_path = path.index(3);
+                let func_str =
+                    extract_string(&array[3], &func_path, "a string aggregation function")?;
+                let alias =
+                    extract_optional_string(&array[4], &path.index(4), "a string or null alias")?;
+                let agg = aggregation_func_from_name(&func_str, &func_path)?;
+                if prop == "*" || prop.is_empty() {
+                    let expr = builder.ident(var);
+                    builder.select_aggregate(expr, agg, alias);
+                } else {
+                    builder.select_property_aggregate(var, prop, agg, alias);
+                }
             }
         }
         "expr" => {

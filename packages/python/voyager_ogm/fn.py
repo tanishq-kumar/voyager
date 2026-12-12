@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from voyager_ogm.expressions import (
+    AggregationExpr,
     CaseBuilder,
     Expression,
     FunctionExpr,
@@ -413,6 +414,11 @@ def count(subquery_or_expr: Any) -> Expression:
     if _is_query_like(subquery_or_expr):
         return SubqueryExpr("count", subquery_or_expr)
     return FunctionExpr("count", [to_expression(subquery_or_expr)])
+
+
+def collect_distinct(expr: Any) -> AggregationExpr:
+    """Emits the `COLLECT(DISTINCT expr)` column aggregation in a projection."""
+    return AggregationExpr(to_expression(expr), func="collect_distinct")
 
 
 def case(operand: Any | None = None) -> CaseBuilder:

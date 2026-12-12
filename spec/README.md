@@ -187,8 +187,8 @@ The following are rejected:
   `acyclic`, `walk`, `none`), `execution_mode` (`normal`, `explain`, `profile`,
   `explain_and_profile`), edge `direction` (`outgoing`, `incoming`,
   `undirected`), pipeline item keys, and aggregation function names (`count`,
-  `count_distinct`, `sum`, `avg`, `min`, `max`, `collect`) are exact and
-  case-sensitive. The
+  `count_distinct`, `sum`, `avg`, `min`, `max`, `collect`, `collect_distinct`)
+  are exact and case-sensitive. The
   former direction aliases `out`/`->` (for `outgoing`), `in`/`<-` (for
   `incoming`) and `both`/`-`/`--` (for `undirected`) are rejected; the error
   names the canonical spelling. So are the mutation, path-step, projection and
@@ -488,19 +488,26 @@ predicate list in both spellings.
 ### Projection items
 
 Root `projections` and `with_clauses[i].projections` both contain projection
-items with one of three exact shapes:
+items with one of four exact shapes:
 
 | Shape | Description |
 | :--- | :--- |
 | `["field", variable, property, alias]` | Project `variable.property` as `alias`. `alias` is a string or `null`. |
 | `["expr", expression, alias]` | Project an expression as `alias`. `alias` is a string or `null`; when it is `null`, an outer `["alias", expression, name]` supplies it. |
-| `["agg", variable, property, func, alias]` | Aggregate `variable.property`. `func` is one of `count`, `count_distinct`, `sum`, `avg`, `min`, `max`, `collect`. A `property` of `"*"` (or `""`) aggregates the variable itself, so `["agg", "p", "*", "count", "n"]` compiles to `COUNT(p) AS n`. |
+| `["agg", variable, property, func, alias]` | Legacy aggregate `variable.property`. `func` is one of `count`, `count_distinct`, `sum`, `avg`, `min`, `max`, `collect`, `collect_distinct`. A `property` of `"*"` (or `""`) aggregates the variable itself, so `["agg", "p", "*", "count", "n"]` compiles to `COUNT(p) AS n`. |
+| `["agg", expression, func, alias]` | Aggregate an arbitrary expression. `func` is the same enum, so `["agg", ["bin", "*", ["prop", "r", "amount"], ["prop", "r", "qty"]], "sum", "revenue"]` compiles to `SUM(r.amount * r.qty) AS revenue`. The exporter keeps the legacy 5-element form whenever the expression is a property access or a bare variable, and uses this 4-element form only for other expressions. |
+
+A `collect_distinct` aggregate lowers to `COLLECT(DISTINCT expr)` on `cypher`, `cypher_25`, `falkordb`, `age`, and `iso_gql`. On `sql_pgq` and `duck_pgq`, `collect_distinct` compiles to a null-filtered distinct array aggregate with an empty-array default (`COALESCE(ARRAY_AGG(DISTINCT expr) FILTER (WHERE expr IS NOT NULL), ...)`); a whole-entity `collect(DISTINCT n)` is `UNSUPPORTED_FEATURE` there, exactly like `collect(n)`. An aggregate nested inside another aggregate's expression (for example `SUM(COUNT(x))`) is rejected with `INVALID_SPEC` from a Query Spec document and with `INVALID_CLAUSE` on the fluent/AST path. The guard covers projection expressions, `ORDER BY` items, a `WITH` clause's `where`, `SET`/mutation values, and a pattern comprehension's path predicates and property maps; compute the inner aggregate in a `WITH` clause first.
 
 An `["alias", expression, name]` name takes effect in an `expr` projection (or
 as the projection's explicit alias). The wrapper is accepted only inside a
 projection; in any other expression position it is `INVALID_SPEC` at the
-wrapper's path. Every shape above is exact: an item past the documented length
-is `INVALID_SPEC` at the extra item's path.
+wrapper's path. Every shape above is exact: an `agg` item with fewer than four
+items is `INVALID_SPEC` at the projection item's path, an `agg` item with more
+than five items is `INVALID_SPEC` at the extra item's path, and a five-item `agg`
+whose index 1 is not a string is `INVALID_SPEC` at `/projections/<i>/1`. Each
+message names both aggregate shapes: `[agg, expression, func, alias]` or
+`[agg, variable, property, func, alias]`.
 
 ### Aggregations are projection items only
 
@@ -568,9 +575,10 @@ The scope rules follow that order:
   `["field", "p", "name", "n"]` keeps `n` and drops `p`. `load_csv`, `unwinds`,
   match and `let` names are dropped by a `WITH` unless the clause projects them.
 - A `WITH` projection item that is not a bare variable must have an alias. The
-  consumer rejects an unaliased `["field", "p", "name", null]`, `["agg", ...]`
-  without an alias, or a non-identifier `expr` projection without an alias, at
-  the projection item's pointer. Only a bare variable may be projected without
+  consumer rejects an unaliased `["field", "p", "name", null]`, a 5-element
+  `["agg", ...]` without an alias, a 4-element `["agg", expression, func,
+  null]` without an alias, or a non-identifier `expr` projection without an
+  alias, at the projection item's pointer. Only a bare variable may be projected without
   one. `RETURN` projections keep working without aliases.
 - `with_clauses[i].where` and `with_clauses[i].order_by` see the names that
   clause projects plus the names that were in scope before the `WITH`. When the

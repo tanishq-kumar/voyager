@@ -226,6 +226,7 @@ fn aggregation_name(func: AggregationFunc) -> &'static str {
         AggregationFunc::Min => "min",
         AggregationFunc::Max => "max",
         AggregationFunc::Collect => "collect",
+        AggregationFunc::CollectDistinct => "collect_distinct",
     }
 }
 
@@ -823,23 +824,25 @@ fn export_projection_item(
         let func = aggregation_name(func);
         match node(arena, item.expression)? {
             AstNode::PropertyAccess { target, property } => {
-                let variable = match node(arena, *target)? {
-                    AstNode::Identifier(name) if !name.is_empty() => name.clone(),
-                    _ => {
-                        return Err(unsupported(
-                            "an aggregation over a non-identifier expression",
-                        ));
-                    }
-                };
-                let property = if property == "*" || property.is_empty() {
-                    "*".to_string()
-                } else {
-                    property.clone()
-                };
+                if let AstNode::Identifier(name) = node(arena, *target)?
+                    && !name.is_empty()
+                {
+                    let property = if property == "*" || property.is_empty() {
+                        "*".to_string()
+                    } else {
+                        property.clone()
+                    };
+                    return Ok(SpecValue::Array(vec![
+                        text("agg"),
+                        text(name),
+                        text(property),
+                        text(func),
+                        alias,
+                    ]));
+                }
                 Ok(SpecValue::Array(vec![
                     text("agg"),
-                    text(variable),
-                    text(property),
+                    export_expression(arena, item.expression)?,
                     text(func),
                     alias,
                 ]))
@@ -851,7 +854,12 @@ fn export_projection_item(
                 text(func),
                 alias,
             ])),
-            _ => Err(unsupported("an aggregation over a non-property expression")),
+            _ => Ok(SpecValue::Array(vec![
+                text("agg"),
+                export_expression(arena, item.expression)?,
+                text(func),
+                alias,
+            ])),
         }
     } else {
         match node(arena, item.expression)? {

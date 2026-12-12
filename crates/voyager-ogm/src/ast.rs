@@ -295,6 +295,8 @@ pub enum AggregationFunc {
     Max,
     /// Collect elements into a list: `COLLECT(x)`
     Collect,
+    /// Collect distinct elements into a list: `COLLECT(DISTINCT x)`
+    CollectDistinct,
 }
 
 impl fmt::Display for AggregationFunc {
@@ -307,6 +309,7 @@ impl fmt::Display for AggregationFunc {
             Self::Min => write!(f, "min"),
             Self::Max => write!(f, "max"),
             Self::Collect => write!(f, "collect"),
+            Self::CollectDistinct => write!(f, "collect_distinct"),
         }
     }
 }

@@ -1,0 +1,73 @@
+{
+  "description": "The 4-element form also accepts collect_distinct over an arbitrary expression.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "agg",
+        [
+          "bin",
+          "add",
+          [
+            "prop",
+            "p",
+            "age"
+          ],
+          [
+            "lit",
+            1
+          ]
+        ],
+        "collect_distinct",
+        "ages"
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) RETURN COLLECT(DISTINCT p.age + $__v0) AS ages",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN COLLECT(DISTINCT p.age + $__v0) AS ages $$, %s) AS (\"ages\" agtype)",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) RETURN COLLECT(DISTINCT p.age + $__v0) AS ages",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "sql_pgq": {
+      "statement": "SELECT COALESCE(ARRAY_AGG(DISTINCT \"col_0\") FILTER (WHERE \"col_0\" IS NOT NULL), '{}') AS \"ages\" FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"age\" + $__v0 AS \"col_0\"))",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "duck_pgq": {
+      "statement": "SELECT COALESCE(ARRAY_AGG(DISTINCT \"col_0\") FILTER (WHERE \"col_0\" IS NOT NULL), []) AS \"ages\" FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"age\" + $__v0 AS \"col_0\"))",
+      "parameters": {
+        "__v0": 1
+      }
+    }
+  }
+}
