@@ -1,0 +1,45 @@
+{
+  "description": "A pipeline WITH needs at least one projection.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "with": {
+          "projections": []
+        }
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "field",
+              "p",
+              "name",
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/1/with/projections"
+  }
+}

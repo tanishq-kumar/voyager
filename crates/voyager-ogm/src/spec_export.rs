@@ -271,27 +271,44 @@ fn export_literal(value: &LiteralValue) -> SpecExportResult<SpecValue> {
 /// Serialises a finished query arena and root statement into a Query Spec value.
 pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResult<SpecValue> {
     let root_node = node(arena, root)?;
-    let AstNode::QueryStatement { execution_mode, .. } = root_node else {
-        return Err(match root_node {
-            AstNode::ProcedureCall { .. } => {
-                unsupported("a procedure call (CALL ...), including vector and full-text search")
+    match root_node {
+        AstNode::QueryStatement {
+            execution_mode,
+            clauses,
+        } => {
+            if clauses_are_canonical(arena, clauses) {
+                export_flat_query(arena, root_node)
+            } else {
+                export_pipeline_query(arena, *execution_mode, clauses)
             }
-            AstNode::UnionStatement { .. } => unsupported(
-                "a UNION / UNION ALL query; Query Spec union export is not supported yet",
-            ),
-            _ => unsupported("a query root that is not a complete query statement"),
-        });
-    };
-    ensure_canonical_clause_order(root_node)?;
-    let load_csv = root_node.query_load_csv();
-    let mut unwinds = root_node.query_unwinds().peekable();
-    let mut matches = root_node.query_matches().peekable();
-    let mut linear_clauses = root_node.query_linear_clauses().peekable();
-    let mut with_clauses = root_node.query_with_clauses().peekable();
-    let mut mutations = root_node.query_mutations().peekable();
-    let return_clause = root_node.query_return_clause();
+        }
+        AstNode::UnionStatement {
+            execution_mode,
+            queries,
+            all,
+            order_by,
+            skip,
+            limit,
+        } => export_union(
+            arena,
+            *execution_mode,
+            queries,
+            *all,
+            order_by,
+            skip.clone(),
+            limit.clone(),
+        ),
+        AstNode::ProcedureCall { .. } => Err(unsupported(
+            "a procedure call (CALL ...), including vector and full-text search",
+        )),
+        _ => Err(unsupported(
+            "a query root that is not a complete query statement",
+        )),
+    }
+}
 
-    let mut members = vec![
+fn spec_members() -> Vec<(String, SpecValue)> {
+    vec![
         (
             "spec_version".to_string(),
             SpecValue::Int(i64::from(SPEC_VERSION)),
@@ -300,7 +317,22 @@ pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResul
             "spec_revision".to_string(),
             SpecValue::Int(i64::from(SPEC_REVISION)),
         ),
-    ];
+    ]
+}
+
+fn export_flat_query(arena: &QueryAstArena, root_node: &AstNode) -> SpecExportResult<SpecValue> {
+    let AstNode::QueryStatement { execution_mode, .. } = root_node else {
+        return Err(invalid("expected a complete query statement"));
+    };
+    let load_csv = root_node.query_load_csv();
+    let mut unwinds = root_node.query_unwinds().peekable();
+    let mut matches = root_node.query_matches().peekable();
+    let mut linear_clauses = root_node.query_linear_clauses().peekable();
+    let mut with_clauses = root_node.query_with_clauses().peekable();
+    let mut mutations = root_node.query_mutations().peekable();
+    let return_clause = root_node.query_return_clause();
+
+    let mut members = spec_members();
     let mut produced = false;
 
     if let Some(handle) = load_csv {
@@ -380,6 +412,91 @@ pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResul
     Ok(SpecValue::Object(members))
 }
 
+fn tagged_member(key: &str, value: SpecValue) -> SpecValue {
+    SpecValue::Object(vec![(key.to_string(), value)])
+}
+
+fn export_pipeline_query(
+    arena: &QueryAstArena,
+    execution_mode: ExecutionMode,
+    clauses: &[QueryClause],
+) -> SpecExportResult<SpecValue> {
+    let mut items = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        match clause {
+            QueryClause::LoadCsv(handle) => {
+                items.push(tagged_member("load_csv", export_load_csv(arena, *handle)?));
+            }
+            QueryClause::Unwind(handle) => {
+                items.push(tagged_member("unwind", export_unwind(arena, *handle)?));
+            }
+            QueryClause::Match(handle) => {
+                items.push(tagged_member("match", export_match(arena, *handle)?));
+            }
+            QueryClause::Linear(handle) => {
+                items.push(tagged_member("linear", export_linear(arena, *handle)?));
+            }
+            QueryClause::With(handle) => {
+                items.push(tagged_member("with", export_with(arena, *handle)?));
+            }
+            QueryClause::Mutation(handle) => {
+                for entry in export_mutation(arena, *handle)? {
+                    items.push(tagged_member("mutation", entry));
+                }
+            }
+            QueryClause::Return(handle) => {
+                let members = export_return_members(arena, *handle)?;
+                items.push(tagged_member("return", SpecValue::Object(members)));
+            }
+        }
+    }
+    let mut members = spec_members();
+    members.push(("pipeline".to_string(), SpecValue::Array(items)));
+    if execution_mode != ExecutionMode::Normal {
+        members.push((
+            "execution_mode".to_string(),
+            text(execution_mode_name(execution_mode)),
+        ));
+    }
+    Ok(SpecValue::Object(members))
+}
+
+fn export_union(
+    arena: &QueryAstArena,
+    execution_mode: ExecutionMode,
+    queries: &[NodeHandle],
+    all: bool,
+    order_by: &[(NodeHandle, bool)],
+    skip: Option<PaginationValue>,
+    limit: Option<PaginationValue>,
+) -> SpecExportResult<SpecValue> {
+    let mut members = spec_members();
+    let branches = queries
+        .iter()
+        .map(|branch| spec_from_ast(arena, *branch))
+        .collect::<SpecExportResult<Vec<_>>>()?;
+    members.push((
+        if all { "union_all" } else { "union" }.to_string(),
+        SpecValue::Array(branches),
+    ));
+    if !order_by.is_empty() {
+        members.push(("order_by".to_string(), export_order_by(arena, order_by)?));
+    }
+    if let Some(skip) = skip {
+        members.push(("skip".to_string(), export_pagination(&skip)));
+    }
+    if let Some(limit) = limit {
+        members.push(("limit".to_string(), export_pagination(&limit)));
+    }
+    if execution_mode != ExecutionMode::Normal {
+        members.push((
+            "execution_mode".to_string(),
+            text(execution_mode_name(execution_mode)),
+        ));
+    }
+    Ok(SpecValue::Object(members))
+}
+
 /// Returns the Query Spec v1 bucket rank of a clause.
 ///
 /// Query Spec v1 stores each clause kind in its own top-level array, so the
@@ -398,21 +515,48 @@ fn clause_rank(clause: &QueryClause) -> u8 {
     }
 }
 
-fn ensure_canonical_clause_order(root_node: &AstNode) -> SpecExportResult<()> {
-    let AstNode::QueryStatement { clauses, .. } = root_node else {
-        return Err(invalid("expected a complete query statement"));
+fn unwind_is_parameter(arena: &QueryAstArena, handle: NodeHandle) -> bool {
+    let Ok(AstNode::UnwindClause { expression, .. }) = node(arena, handle) else {
+        return false;
     };
+    matches!(
+        node(arena, *expression),
+        Ok(AstNode::Parameter(_)) | Ok(AstNode::Literal(LiteralValue::ParameterRef(_)))
+    )
+}
+
+fn clauses_are_canonical(arena: &QueryAstArena, clauses: &[QueryClause]) -> bool {
     let mut last_rank = 0;
+    let mut load_csv = 0usize;
+    let mut returns = 0usize;
     for clause in clauses {
         let rank = clause_rank(clause);
         if rank < last_rank {
-            return Err(unsupported(
-                "a query whose clauses are not in Query Spec v1 order (for example MATCH ... WITH ... MATCH, a read after a mutation, or a mutation after a WITH); multi-stage pipeline export needs the ordered pipeline revision of Query Spec",
-            ));
+            return false;
         }
         last_rank = rank;
+        match clause {
+            QueryClause::LoadCsv(_) => {
+                load_csv += 1;
+                if load_csv > 1 {
+                    return false;
+                }
+            }
+            QueryClause::Unwind(handle) => {
+                if !unwind_is_parameter(arena, *handle) {
+                    return false;
+                }
+            }
+            QueryClause::Return(_) => {
+                returns += 1;
+                if returns > 1 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
     }
-    Ok(())
+    true
 }
 
 fn export_load_csv(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportResult<SpecValue> {
@@ -441,14 +585,12 @@ fn export_unwind(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportResult<
     let AstNode::UnwindClause { expression, alias } = node(arena, handle)? else {
         return Err(unsupported("an UNWIND clause that is not an unwind node"));
     };
-    let name = match node(arena, *expression)? {
-        AstNode::Parameter(name) => name.clone(),
-        AstNode::Literal(LiteralValue::ParameterRef(name)) => name.clone(),
-        _ => {
-            return Err(unsupported("UNWIND over a non-parameter expression"));
-        }
+    let source = match node(arena, *expression)? {
+        AstNode::Parameter(name) => text(name),
+        AstNode::Literal(LiteralValue::ParameterRef(name)) => text(name),
+        _ => export_expression(arena, *expression)?,
     };
-    Ok(SpecValue::Array(vec![text(name), text(alias)]))
+    Ok(SpecValue::Array(vec![source, text(alias)]))
 }
 
 fn path_metadata(
@@ -1171,6 +1313,11 @@ fn export_expression(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportRes
             };
             if variable.is_empty() {
                 return Err(unsupported("property access on an empty variable name"));
+            }
+            // `field(variable, "")` is a bare-variable projection; export the
+            // canonical `ident` form rather than an empty property access.
+            if property.is_empty() {
+                return Ok(SpecValue::Array(vec![text("ident"), text(variable)]));
             }
             Ok(SpecValue::Array(vec![
                 text("prop"),

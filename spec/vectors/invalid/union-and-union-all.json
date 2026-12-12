@@ -1,0 +1,27 @@
+{
+  "description": "union and union_all cannot both be present.",
+  "spec": {
+    "spec_version": 1,
+    "union": [
+      {
+        "spec_version": 1
+      },
+      {
+        "spec_version": 1
+      }
+    ],
+    "union_all": [
+      {
+        "spec_version": 1
+      },
+      {
+        "spec_version": 1
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/union_all"
+  }
+}

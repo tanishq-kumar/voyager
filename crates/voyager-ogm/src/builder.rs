@@ -2216,9 +2216,16 @@ impl QueryBuilder {
     /// Adds an ORDER BY sort specification.
     ///
     /// After `.union()` / `.union_all()` it applies to the whole union instead
-    /// of the last branch.
+    /// of the last branch, and the expression must name an output column: pass
+    /// an identifier such as `builder.ident("name")`, not a property access.
     pub fn order_by(&mut self, expr: NodeHandle, ascending: bool) -> &mut Self {
         if self.union_started {
+            if !matches!(self.arena.get(expr), Ok(AstNode::Identifier(_))) {
+                self.record_build_error(
+                    "whole-union ORDER BY may only reference an output column by name; pass an identifier such as builder.ident(\"name\") (Python: .order_by(\"name\")) instead of a property or expression".to_string(),
+                );
+                return self;
+            }
             self.union_order_bys.push((expr, ascending));
         } else {
             self.order_bys.push((expr, ascending));
@@ -2227,13 +2234,23 @@ impl QueryBuilder {
     }
 
     /// Adds an ORDER BY sort on a property: `ORDER BY var.prop ASC/DESC`.
+    ///
+    /// An empty `prop` builds a bare identifier (`ORDER BY var`), matching the
+    /// Query Spec `["ident", var]` form; a union-level ORDER BY only accepts
+    /// that bare form.
     pub fn order_by_property(
         &mut self,
         var: impl Into<String>,
         prop: impl Into<String>,
         ascending: bool,
     ) -> &mut Self {
-        let expr = self.prop(var, prop);
+        let var = var.into();
+        let prop = prop.into();
+        let expr = if prop.is_empty() {
+            self.ident(var)
+        } else {
+            self.prop(var, prop)
+        };
         self.order_by(expr, ascending)
     }
 
@@ -2684,9 +2701,12 @@ impl QueryBuilder {
     /// Combines this query with `other` using `UNION` (deduplicated rows).
     ///
     /// Every branch must return the same column names in the same order. Call
-    /// [`Self::order_by`], [`Self::skip`] or [`Self::limit`] after `union` to
-    /// apply them to the whole union. Mixing `union` and `union_all` on one
-    /// chain is rejected because the Cypher engines do not accept it.
+    /// [`Self::order_by`], [`Self::skip`] or [`Self::limit`] after the final
+    /// `union` to apply them to the whole union; a later `union`/`union_all`
+    /// call is rejected with [`Error::InvalidClause`]. A whole-union
+    /// [`Self::order_by`] only accepts a bare output-column identifier.
+    /// Mixing `union` and `union_all` on one chain is rejected because the
+    /// Cypher engines do not accept it.
     pub fn union(&mut self, other: QueryBuilder) -> &mut Self {
         self.union_with(other, false)
     }
@@ -2709,6 +2729,15 @@ impl QueryBuilder {
             return self;
         }
         if self.union_started {
+            if !self.union_order_bys.is_empty()
+                || self.union_skip.is_some()
+                || self.union_limit.is_some()
+            {
+                self.record_build_error(
+                    "cannot combine a UNION that already has its own ORDER BY/SKIP/LIMIT; apply the ordering and pagination after the final .union()/.union_all() instead".to_string(),
+                );
+                return self;
+            }
             if self.union_all != all {
                 self.record_build_error(Self::mixed_union_error());
                 return self;

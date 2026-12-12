@@ -1,0 +1,92 @@
+{
+  "description": "A mutation pipeline item keeps SET after WITH.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "with": {
+          "projections": [
+            [
+              "expr",
+              [
+                "ident",
+                "p"
+              ],
+              null
+            ]
+          ]
+        }
+      },
+      {
+        "mutation": [
+          "set",
+          "p",
+          "age",
+          [
+            "lit",
+            30
+          ]
+        ]
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "field",
+              "p",
+              "name",
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) WITH p SET p.age = $__v0 RETURN p.name",
+      "parameters": {
+        "__v0": 30
+      }
+    },
+    "cypher_25": {
+      "statement": "MATCH (p:Person) WITH p SET p.age = $__v0 RETURN p.name",
+      "parameters": {
+        "__v0": 30
+      }
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WITH p SET p.age = $__v0 RETURN p.name $$, %s) AS (\"name\" agtype)",
+      "parameters": {
+        "__v0": 30
+      }
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) WITH p SET p.age = $__v0 RETURN p.name",
+      "parameters": {
+        "__v0": 30
+      }
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

@@ -330,14 +330,15 @@ def test_age_reserved_alias_stays_quoted_in_the_second_with() -> None:
     assert "WITH match" not in statement, statement
 
 
-def test_spec_export_rejects_a_multi_stage_pipeline() -> None:
+def test_spec_export_round_trips_a_multi_stage_pipeline() -> None:
     p = Person.alias("p")
     q = Person.alias("q")
     multi_stage = Query.match(p).with_(p).match(q).return_(q.name)
-    with pytest.raises(VoyagerError) as exc_info:
-        multi_stage.to_spec_dict()
-    assert exc_info.value.code == "UNSUPPORTED_FEATURE", str(exc_info.value)
-    assert "Query Spec v1 order" in str(exc_info.value), str(exc_info.value)
+    spec = multi_stage.to_spec_dict()
+    assert isinstance(spec["pipeline"], list), spec
+    assert compile_query_from_spec(spec, "cypher")["statement"] == (
+        multi_stage.compile("cypher").statement
+    )
 
 
 def test_spec_export_round_trips_a_single_stage_query() -> None:

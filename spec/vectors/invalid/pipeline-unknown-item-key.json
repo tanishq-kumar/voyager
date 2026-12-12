@@ -1,0 +1,16 @@
+{
+  "description": "An unknown pipeline item key is rejected at that key's pointer.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "bogus": 1
+      }
+    ]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/0/bogus"
+  }
+}

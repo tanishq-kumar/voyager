@@ -123,6 +123,10 @@ q_proxy = (
 q_plain = (
     Query.match(d).to(c).node(p).where(d.title == "Paper", c.weight > 0.5).return_(d[Doc.title])
 )
+q_pipeline = Query.match(p).with_(p).match(p2).return_(p[Person.name], p2[Person.name])
+q_union = q_class.union(q_proxy)
+q_union_all = q_class.union_all(q_plain)
+q_union_ordered = q_class.union(q_proxy).order_by("name").limit(5).skip(1)
 
 session = Session(dialect="cypher")
 fetched = session.get(Person, "Alice")

@@ -1,0 +1,47 @@
+{
+  "description": "A pipeline match WHERE reports an unbound variable below its own item key.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ],
+          "where": [
+            "label",
+            "mystery",
+            [
+              "Admin"
+            ]
+          ]
+        }
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "field",
+              "p",
+              "name",
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/0/match/where/1"
+  }
+}

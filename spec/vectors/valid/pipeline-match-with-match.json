@@ -1,0 +1,94 @@
+{
+  "description": "Ordered pipeline keeps MATCH after WITH instead of reordering the clauses.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "with": {
+          "projections": [
+            [
+              "expr",
+              [
+                "ident",
+                "p"
+              ],
+              null
+            ]
+          ]
+        }
+      },
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "q",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "field",
+              "p",
+              "name",
+              null
+            ],
+            [
+              "field",
+              "q",
+              "name",
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) WITH p MATCH (q:Person) RETURN p.name, q.name",
+      "parameters": {}
+    },
+    "cypher_25": {
+      "statement": "MATCH (p:Person) WITH p MATCH (q:Person) RETURN p.name, q.name",
+      "parameters": {}
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WITH p MATCH (q:Person) RETURN p.name, q.name $$) AS (\"name\" agtype, \"name_1\" agtype)",
+      "parameters": {}
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) WITH p MATCH (q:Person) RETURN p.name, q.name",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

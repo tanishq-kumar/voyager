@@ -92,9 +92,148 @@
         "execution_mode": {
           "description": "Query plan execution mode. The spelling is exact. null means omitted.",
           "oneOf": [{ "$ref": "#/$defs/ExecutionMode" }, { "type": "null" }]
+        },
+        "pipeline": {
+          "description": "Ordered clause pipeline. Each item is a single-key tagged clause object; clauses emit in list order. Cannot be combined with the legacy flat clause keys. null means omitted.",
+          "type": ["array", "null"],
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/PipelineItem" }
+        },
+        "union": {
+          "description": "Set combination of 2 or more query specs with UNION (deduplicated). Whole-union order_by, skip, limit and execution_mode stay on this object. Cannot be combined with pipeline, union_all, or the legacy flat clause keys. null means omitted.",
+          "type": ["array", "null"],
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/QuerySpec" }
+        },
+        "union_all": {
+          "description": "Set combination of 2 or more query specs with UNION ALL (duplicates kept). Whole-union order_by, skip, limit and execution_mode stay on this object. Cannot be combined with pipeline, union, or the legacy flat clause keys. null means omitted.",
+          "type": ["array", "null"],
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/QuerySpec" }
         }
       },
       "additionalProperties": false
+    },
+    "PipelineItem": {
+      "description": "One clause in an ordered pipeline, tagged by its single key: load_csv, unwind, match, linear, with, mutation, or return.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["load_csv"],
+          "properties": { "load_csv": { "$ref": "#/$defs/LoadCsvClause" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["unwind"],
+          "properties": { "unwind": { "$ref": "#/$defs/UnwindClause" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["match"],
+          "properties": { "match": { "$ref": "#/$defs/MatchClause" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["linear"],
+          "properties": { "linear": { "$ref": "#/$defs/LinearClause" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["with"],
+          "properties": { "with": { "$ref": "#/$defs/WithClause" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["mutation"],
+          "properties": { "mutation": { "$ref": "#/$defs/MutationClause" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["return"],
+          "properties": { "return": { "$ref": "#/$defs/PipelineReturn" } },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "PipelineReturn": {
+      "type": "object",
+      "required": ["projections"],
+      "properties": {
+        "spec_version": {
+          "description": "Optional nested spec version; if present it must be 1.",
+          "type": "integer",
+          "const": 1
+        },
+        "spec_revision": {
+          "description": "Optional v1 revision this return clause requires. Missing or null means revision 1.",
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "projections": {
+          "description": "Non-empty list of RETURN projection items.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/ProjectionItem" }
+        },
+        "distinct": {
+          "description": "Whether this RETURN applies distinct deduplication. null means omitted.",
+          "type": ["boolean", "null"]
+        },
+        "order_by": {
+          "description": "List of ORDER BY ordering specifications. null means omitted.",
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/OrderByItem" }
+        },
+        "skip": {
+          "description": "Pagination skip / offset count. null means omitted.",
+          "oneOf": [
+            { "$ref": "#/$defs/PaginationValue" },
+            { "type": "null" }
+          ]
+        },
+        "limit": {
+          "description": "Pagination maximum result rows. null means omitted.",
+          "oneOf": [
+            { "$ref": "#/$defs/PaginationValue" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "LoadCsvClause": {
+      "description": "LOAD CSV: [url, with_headers, alias].",
+      "type": "array",
+      "prefixItems": [
+        { "type": "string" },
+        { "type": "boolean" },
+        { "type": "string" }
+      ],
+      "minItems": 3,
+      "items": false
+    },
+    "UnwindClause": {
+      "description": "UNWIND source: a parameter name string, or an expression, followed by the row alias.",
+      "oneOf": [
+        {
+          "type": "array",
+          "prefixItems": [{ "type": "string", "minLength": 1 }, { "type": "string" }],
+          "minItems": 2,
+          "items": false
+        },
+        {
+          "type": "array",
+          "prefixItems": [{ "$ref": "#/$defs/Expression" }, { "type": "string" }],
+          "minItems": 2,
+          "items": false
+        }
+      ]
     },
     "MatchClause": {
       "type": "object",

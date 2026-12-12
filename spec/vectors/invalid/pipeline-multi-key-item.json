@@ -1,0 +1,38 @@
+{
+  "description": "A pipeline item must carry exactly one clause key.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        },
+        "return": {
+          "projections": [
+            [
+              "field",
+              "p",
+              "name",
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/0"
+  }
+}

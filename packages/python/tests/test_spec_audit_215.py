@@ -582,6 +582,9 @@ CLAUSE_KEYS = {
     "with_clauses",
     "projections",
     "linear_clauses",
+    "pipeline",
+    "union",
+    "union_all",
 }
 
 
@@ -611,15 +614,18 @@ def test_readme_has_a_compilable_spec_example() -> None:
 
 
 @pytest.mark.filterwarnings("ignore:Dialect 'cypher' does not support explicit path search modes")
-@pytest.mark.parametrize("dialect", ["cypher", "iso_gql", "age", "sql_pgq"])
+@pytest.mark.parametrize(
+    "dialect", ["cypher", "cypher_25", "iso_gql", "age", "sql_pgq", "duck_pgq"]
+)
 @pytest.mark.parametrize("spec", README_SPECS, ids=range(len(README_SPECS)))
 def test_readme_example_compiles(spec: dict[str, Any], dialect: str) -> None:
     try:
         compiled = compile_query_from_spec(json.loads(json.dumps(spec)), dialect)
     except VoyagerError as error:
-        # ISO GQL, Apache AGE and SQL:PGQ reject some constructs (for example
-        # LOAD CSV and WITH pipelines) instead of emitting a partial statement.
-        assert dialect in {"iso_gql", "age", "sql_pgq"}
+        # ISO GQL, Apache AGE, SQL:PGQ, DuckPGQ and openCypher reject some
+        # constructs (for example LOAD CSV and WITH pipelines) instead of
+        # emitting a partial statement.
+        assert dialect in {"cypher", "iso_gql", "age", "sql_pgq", "duck_pgq"}
         assert error.code in {"UNSUPPORTED_FEATURE", "UNSUPPORTED_DIALECT"}
         return
     assert isinstance(compiled["statement"], str)

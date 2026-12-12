@@ -110,12 +110,11 @@ fn age_union_pagination(
             }
             let name = match arena.get(expression)? {
                 AstNode::Identifier(name) => name.as_str(),
-                AstNode::PropertyAccess { property, .. } => property.as_str(),
                 _ => {
                     return Err(Error::UnsupportedFeature {
                         dialect: "age".to_string(),
                         feature:
-                            "a whole-UNION ORDER BY expression other than an output column name"
+                            "a whole-UNION ORDER BY expression other than a bare output-column name; name an output column or order each branch before the UNION"
                                 .to_string(),
                     });
                 }

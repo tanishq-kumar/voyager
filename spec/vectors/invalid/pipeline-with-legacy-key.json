@@ -1,0 +1,29 @@
+{
+  "description": "A pipeline cannot be combined with a legacy flat clause key.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      }
+    ],
+    "matches": []
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline"
+  }
+}

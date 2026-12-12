@@ -1,0 +1,36 @@
+{
+  "description": "A pipeline and a union cannot be combined on one root.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      }
+    ],
+    "union": [
+      {
+        "spec_version": 1
+      },
+      {
+        "spec_version": 1
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline"
+  }
+}

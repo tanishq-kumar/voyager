@@ -1,0 +1,86 @@
+{
+  "description": "UNION ALL combines two complete branch query specs.",
+  "spec": {
+    "spec_version": 1,
+    "union_all": [
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "p",
+                  [
+                    "Person"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "field",
+            "p",
+            "name",
+            "name"
+          ]
+        ]
+      },
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "q",
+                  [
+                    "Employee"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "field",
+            "q",
+            "name",
+            "name"
+          ]
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) RETURN p.name AS name UNION ALL MATCH (q:Employee) RETURN q.name AS name",
+      "parameters": {}
+    },
+    "cypher_25": {
+      "statement": "MATCH (p:Person) RETURN p.name AS name UNION ALL MATCH (q:Employee) RETURN q.name AS name",
+      "parameters": {}
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN p.name AS name UNION ALL MATCH (q:Employee) RETURN q.name AS name $$) AS (\"name\" agtype)",
+      "parameters": {}
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) RETURN p.name AS name UNION ALL MATCH (q:Employee) RETURN q.name AS name",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\" AS \"name\")) UNION ALL SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"q\" IS \"Employee\") COLUMNS (\"q\".\"name\" AS \"name\"))",
+      "parameters": {}
+    },
+    "duck_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\" AS \"name\")) UNION ALL SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"q\" IS \"Employee\") COLUMNS (\"q\".\"name\" AS \"name\"))",
+      "parameters": {}
+    }
+  }
+}

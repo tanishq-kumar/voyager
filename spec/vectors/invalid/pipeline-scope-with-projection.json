@@ -1,0 +1,54 @@
+{
+  "description": "A pipeline with projection reports an unbound variable below its own item key.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "with": {
+          "projections": [
+            [
+              "expr",
+              [
+                "ident",
+                "mystery"
+              ],
+              null
+            ]
+          ]
+        }
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "field",
+              "p",
+              "name",
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/1/with/projections/0/1/1"
+  }
+}

@@ -1,0 +1,67 @@
+{
+  "description": "A pipeline WITH drops a match variable unless the clause projects it.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "p",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "match": {
+          "paths": [
+            [
+              [
+                "node",
+                "q",
+                [
+                  "Person"
+                ]
+              ]
+            ]
+          ]
+        }
+      },
+      {
+        "with": {
+          "projections": [
+            [
+              "field",
+              "p",
+              "name",
+              "n"
+            ]
+          ]
+        }
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "field",
+              "q",
+              "name",
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/3/return/projections/0/1"
+  }
+}

@@ -1,0 +1,106 @@
+{
+  "description": "A nested union branch cannot carry its own ORDER BY/LIMIT, even as the first branch.",
+  "spec": {
+    "spec_version": 1,
+    "union": [
+      {
+        "spec_version": 1,
+        "union": [
+          {
+            "spec_version": 1,
+            "matches": [
+              {
+                "paths": [
+                  [
+                    [
+                      "node",
+                      "p",
+                      [
+                        "Person"
+                      ]
+                    ]
+                  ]
+                ]
+              }
+            ],
+            "projections": [
+              [
+                "field",
+                "p",
+                "name",
+                "name"
+              ]
+            ]
+          },
+          {
+            "spec_version": 1,
+            "matches": [
+              {
+                "paths": [
+                  [
+                    [
+                      "node",
+                      "q",
+                      [
+                        "Employee"
+                      ]
+                    ]
+                  ]
+                ]
+              }
+            ],
+            "projections": [
+              [
+                "field",
+                "q",
+                "name",
+                "name"
+              ]
+            ]
+          }
+        ],
+        "order_by": [
+          [
+            [
+              "ident",
+              "name"
+            ],
+            true
+          ]
+        ],
+        "limit": 1
+      },
+      {
+        "spec_version": 1,
+        "matches": [
+          {
+            "paths": [
+              [
+                [
+                  "node",
+                  "r",
+                  [
+                    "Manager"
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "projections": [
+          [
+            "field",
+            "r",
+            "name",
+            "name"
+          ]
+        ]
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/union/0"
+  }
+}
