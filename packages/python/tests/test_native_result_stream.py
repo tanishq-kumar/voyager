@@ -585,8 +585,17 @@ def test_pool_max_size_1_waits_or_times_out_and_succeeds_after_close() -> None:
         stream.close_sync()
         assert client._pool_metrics()["active_count"] == 0
         assert client.execute_sync("RETURN 1").to_dicts() == [{"n": 1}]
+    finally:
+        client.close()
+        stub.close()
 
-        # 2. Async waiter succeeds once the open stream closes before acquire_timeout
+    # 2. Async waiter succeeds once the open stream closes before acquire_timeout.
+    # A separate client with a generous timeout: the waiter must outlast the
+    # delayed close even on a slow CI runner (150ms flaked on macOS).
+    stub = _BoltStreamStub()
+    client = NativeClient(stub.uri, min_idle=0, max_size=1, acquire_timeout=10.0)
+    try:
+
         async def waiter_unblocks() -> None:
             s = await client.stream("ROWS 50", fetch_size=10)
             c1 = await s.next_chunk()
