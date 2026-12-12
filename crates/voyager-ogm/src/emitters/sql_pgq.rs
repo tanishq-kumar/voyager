@@ -137,6 +137,7 @@ fn whole_entity_aggregate_feature(func: AggregationFunc, var: &str) -> String {
         AggregationFunc::Min => format!("MIN({var})"),
         AggregationFunc::Max => format!("MAX({var})"),
         AggregationFunc::Collect => format!("COLLECT({var})"),
+        AggregationFunc::CollectDistinct => format!("COLLECT(DISTINCT {var})"),
     };
     format!(
         "Aggregate '{call}' over a whole node or relationship variable - SQL:2023 PGQ GRAPH_TABLE COLUMNS clause only supports scalar expressions and properties, so a whole element cannot be aggregated; project a property instead"
@@ -1350,6 +1351,7 @@ impl SqlPgqEmitter {
                         AggregationFunc::Min => name.eq_ignore_ascii_case("min"),
                         AggregationFunc::Max => name.eq_ignore_ascii_case("max"),
                         AggregationFunc::Collect => name.eq_ignore_ascii_case("collect"),
+                        AggregationFunc::CollectDistinct => false,
                     };
                     if arguments.len() == 1
                         && func_name_matches
@@ -1776,6 +1778,13 @@ impl SqlPgqEmitter {
                             "COALESCE(ARRAY_AGG({expr}) FILTER (WHERE {expr} IS NOT NULL), {empty_arr})"
                         ));
                     }
+                    AggregationFunc::CollectDistinct => {
+                        let expr = self.render_expression_to_string(arena, proj.expression)?;
+                        let empty_arr = self.empty_array_literal();
+                        self.buffer.push_str(&format!(
+                            "COALESCE(ARRAY_AGG(DISTINCT {expr}) FILTER (WHERE {expr} IS NOT NULL), {empty_arr})"
+                        ));
+                    }
                 }
             } else {
                 self.emit_expression(arena, proj.expression, false)?;
@@ -2199,6 +2208,12 @@ impl AstVisitor for SqlPgqEmitter {
                                 let empty_arr = self.empty_array_literal();
                                 format!(
                                     "COALESCE(ARRAY_AGG({quoted_inner}) FILTER (WHERE {quoted_inner} IS NOT NULL), {empty_arr})"
+                                )
+                            }
+                            AggregationFunc::CollectDistinct => {
+                                let empty_arr = self.empty_array_literal();
+                                format!(
+                                    "COALESCE(ARRAY_AGG(DISTINCT {quoted_inner}) FILTER (WHERE {quoted_inner} IS NOT NULL), {empty_arr})"
                                 )
                             }
                         };

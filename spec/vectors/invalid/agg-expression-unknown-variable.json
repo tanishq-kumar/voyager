@@ -1,0 +1,38 @@
+{
+  "description": "The expression inside the 4-element aggregate form is scope-checked like any other expression.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "agg",
+        [
+          "prop",
+          "q",
+          "age"
+        ],
+        "sum",
+        "total"
+      ]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1"
+  }
+}

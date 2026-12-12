@@ -7,7 +7,7 @@ arithmetic calculations, functions, conditional CASE WHEN expressions, and compr
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal, cast, overload
 
 _native_module: Any
 try:
@@ -214,6 +214,39 @@ class _ExpressionBase:
         """Computes spatial distance expression `point.distance(self, other)`."""
         return FunctionExpr("point.distance", [self, to_expression(other)])
 
+    # Aggregation Operators
+    def count(self) -> AggregationExpr:
+        """Returns a `COUNT(self)` aggregation expression."""
+        return AggregationExpr(self, func="count")
+
+    def count_distinct(self) -> AggregationExpr:
+        """Returns a `COUNT(DISTINCT self)` aggregation expression."""
+        return AggregationExpr(self, func="count_distinct")
+
+    def sum(self) -> AggregationExpr:
+        """Returns a `SUM(self)` aggregation expression."""
+        return AggregationExpr(self, func="sum")
+
+    def avg(self) -> AggregationExpr:
+        """Returns an `AVG(self)` aggregation expression."""
+        return AggregationExpr(self, func="avg")
+
+    def min(self) -> AggregationExpr:
+        """Returns a `MIN(self)` aggregation expression."""
+        return AggregationExpr(self, func="min")
+
+    def max(self) -> AggregationExpr:
+        """Returns a `MAX(self)` aggregation expression."""
+        return AggregationExpr(self, func="max")
+
+    def collect(self) -> AggregationExpr:
+        """Returns a `COLLECT(self)` aggregation expression."""
+        return AggregationExpr(self, func="collect")
+
+    def collect_distinct(self) -> AggregationExpr:
+        """Returns a `COLLECT(DISTINCT self)` aggregation expression."""
+        return AggregationExpr(self, func="collect_distinct")
+
 
 class Expression(_ExpressionBase):
     """Base class for all Voyager OGM AST expressions."""
@@ -229,6 +262,123 @@ class Expression(_ExpressionBase):
     def endswith(self, suffix: Any) -> BinaryExpr:
         """Constructs a string `ENDS WITH` predicate expression."""
         return BinaryExpr(self, "ENDS WITH", to_expression(suffix))
+
+
+AggregationFunction = Literal[
+    "count",
+    "count_distinct",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "collect",
+    "collect_distinct",
+]
+
+_AGGREGATION_FUNCTIONS: tuple[str, ...] = (
+    "count",
+    "count_distinct",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "collect",
+    "collect_distinct",
+)
+
+
+def _validated_aggregation_function(candidate: Any) -> AggregationFunction:
+    """Returns a known aggregation function name or raises a coded error."""
+    if candidate not in _AGGREGATION_FUNCTIONS:
+        raise VoyagerError(
+            f"Unknown aggregation function: {candidate}. Expected one of: "
+            f"{', '.join(_AGGREGATION_FUNCTIONS)}.",
+            code="INVALID_CLAUSE",
+        )
+    return cast(AggregationFunction, candidate)
+
+
+class AggregationExpr(Expression):
+    """Container for AST column aggregation expressions (e.g. COUNT, AVG).
+
+    The legacy ``(target, field, func)`` spelling aggregates ``target.field``
+    and requires ``func``. Passing an :class:`Expression` as the first argument
+    aggregates that whole expression instead, so ``(p.age * 2).sum()`` compiles
+    to ``SUM(p.age * 2)``; name that function positionally or as ``func=``, not
+    both.
+    """
+
+    _is_aggregation = True
+
+    @overload
+    def __init__(
+        self,
+        target: _ExpressionBase,
+        field: AggregationFunction | None = None,
+        func: AggregationFunction | None = None,
+        model_class: type | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        target: str,
+        field: str | None = None,
+        func: AggregationFunction | None = None,
+        model_class: type | None = None,
+    ) -> None: ...
+
+    def __init__(
+        self,
+        target: str | _ExpressionBase,
+        field: str | None = None,
+        func: AggregationFunction | None = None,
+        model_class: type | None = None,
+    ) -> None:
+        if isinstance(target, _ExpressionBase):
+            if field is not None and func is not None:
+                raise TypeError(
+                    "AggregationExpr() accepts the aggregation function either "
+                    "positionally or as func=, not both"
+                )
+            self.expr: _ExpressionBase | None = target
+            self.target = ""
+            self.target_alias = ""
+            self.field = ""
+            self.field_name = ""
+            # `AggregationExpr(expr, "sum")` and
+            # `AggregationExpr(expr, func="sum")` both name the function.
+            self.func = _validated_aggregation_function(
+                func if func is not None else field or "count"
+            )
+        else:
+            if func is None:
+                raise TypeError(
+                    "AggregationExpr() requires func for the legacy (target, field, func) form"
+                )
+            self.expr = None
+            self.target = target
+            self.target_alias = target
+            self.field = field or ""
+            self.field_name = field or ""
+            self.func = _validated_aggregation_function(func)
+        self.model_class = model_class
+
+    def to_spec(
+        self,
+    ) -> tuple[str, object, str, None] | tuple[str, str, str, str, None]:
+        """Converts this aggregation into an AST spec descriptor tuple."""
+        if self.expr is not None:
+            return ("agg", self.expr.to_spec(), self.func, None)
+        return ("agg", self.target, self.field, self.func, None)
+
+    def __repr__(self) -> str:
+        if self.expr is not None:
+            return f"{self.func.upper()}({self.expr!r})"
+        tgt = self.target or (self.model_class.__name__ if self.model_class else "")
+        if tgt:
+            return f"{self.func.upper()}({tgt}.{self.field})"
+        return f"{self.func.upper()}(.{self.field})"
 
 
 class PropExpr(Expression):

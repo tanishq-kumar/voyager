@@ -43,6 +43,7 @@ from voyager_ogm.errors import (
     emit_warning,
 )
 from voyager_ogm.expressions import (
+    AggregationExpr,
     BinaryExpr,
     Expression,
     FunctionExpr,
@@ -1104,6 +1105,14 @@ class Mapped(Generic[_T]):
         """Returns a `COLLECT(self)` column aggregation expression."""
         return AggregationExpr("", self.name or "", "collect", model_class=self._owner)
 
+    def count_distinct(self) -> AggregationExpr:
+        """Returns a `COUNT(DISTINCT self)` column aggregation expression."""
+        return AggregationExpr("", self.name or "", "count_distinct", model_class=self._owner)
+
+    def collect_distinct(self) -> AggregationExpr:
+        """Returns a `COLLECT(DISTINCT self)` column aggregation expression."""
+        return AggregationExpr("", self.name or "", "collect_distinct", model_class=self._owner)
+
     def distance_to(self, other: Any) -> FunctionExpr:
         """Computes spatial distance expression `point.distance(field, other)`.
 
@@ -1517,6 +1526,18 @@ class BoundField(_BoundFieldBase, Generic[_T]):
             self.target_alias, self.field_name, "collect", model_class=self.model_class
         )
 
+    def count_distinct(self) -> AggregationExpr:
+        """Returns a `COUNT(DISTINCT alias.prop)` aggregation expression."""
+        return AggregationExpr(
+            self.target_alias, self.field_name, "count_distinct", model_class=self.model_class
+        )
+
+    def collect_distinct(self) -> AggregationExpr:
+        """Returns a `COLLECT(DISTINCT alias.prop)` aggregation expression."""
+        return AggregationExpr(
+            self.target_alias, self.field_name, "collect_distinct", model_class=self.model_class
+        )
+
     def distance_to(self, other: Any) -> FunctionExpr:
         """Creates a spatial distance expression `point.distance(self, other)`.
 
@@ -1651,36 +1672,6 @@ class _AliasDescriptor:
             assert owner is not None
             return _AliasFactory(owner)
         return instance._alias
-
-
-class AggregationExpr(Expression):
-    """Container for AST column aggregation expressions (e.g. COUNT, AVG)."""
-
-    _is_aggregation = True
-
-    def __init__(
-        self,
-        target: str,
-        field: str,
-        func: str,
-        model_class: type | None = None,
-    ) -> None:
-        self.target = target
-        self.target_alias = target
-        self.field = field
-        self.field_name = field
-        self.func = func
-        self.model_class = model_class
-
-    def to_spec(self) -> tuple[str, str, str, str, None]:
-        """Converts this aggregation into an AST spec descriptor tuple."""
-        return ("agg", self.target, self.field, self.func, None)
-
-    def __repr__(self) -> str:
-        tgt = self.target or (self.model_class.__name__ if self.model_class else "")
-        if tgt:
-            return f"{self.func.upper()}({tgt}.{self.field})"
-        return f"{self.func.upper()}(.{self.field})"
 
 
 class PredicateExpr(BinaryExpr):

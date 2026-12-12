@@ -433,6 +433,18 @@
           "items": false
         },
         {
+          "description": "Aggregate function over an arbitrary expression: ['agg', expression, func, alias | null]",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "agg" },
+            { "$ref": "#/$defs/Expression" },
+            { "$ref": "#/$defs/AggregationFunction" },
+            { "type": ["string", "null"] }
+          ],
+          "minItems": 4,
+          "items": false
+        },
+        {
           "description": "Aggregate function: ['agg', variable, property, func, alias | null]",
           "type": "array",
           "prefixItems": [
@@ -466,7 +478,7 @@
     "AggregationFunction": {
       "description": "Aggregation function name. The spelling is exact.",
       "type": "string",
-      "enum": ["count", "count_distinct", "sum", "avg", "min", "max", "collect"]
+      "enum": ["count", "count_distinct", "sum", "avg", "min", "max", "collect", "collect_distinct"]
     },
     "OrderByItem": {
       "description": "Ordering specification: [variable, property, direction] or [expression_spec, direction]. direction is true (ascending), false (descending), or the string \"ASC\" / \"DESC\".",

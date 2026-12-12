@@ -1,0 +1,38 @@
+{
+  "description": "The 4-element aggregate form requires a string function name at index 2.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "agg",
+        [
+          "prop",
+          "p",
+          "age"
+        ],
+        7,
+        "total"
+      ]
+    ]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/2"
+  }
+}

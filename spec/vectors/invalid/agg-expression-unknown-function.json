@@ -1,0 +1,38 @@
+{
+  "description": "The 4-element aggregate form rejects an unknown aggregation function at the function pointer.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "agg",
+        [
+          "prop",
+          "p",
+          "age"
+        ],
+        "median",
+        "m"
+      ]
+    ]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/2"
+  }
+}

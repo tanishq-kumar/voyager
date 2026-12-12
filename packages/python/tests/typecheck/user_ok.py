@@ -19,10 +19,11 @@ from voyager_ogm import (
     Session,
     VectorProperty,
     alias,
+    fn,
     node,
     relationship,
 )
-from voyager_ogm.expressions import Expression
+from voyager_ogm.expressions import AggregationExpr, Expression
 
 if TYPE_CHECKING:
     from typing import reveal_type
@@ -124,6 +125,24 @@ q_plain = (
     Query.match(d).to(c).node(p).where(d.title == "Paper", c.weight > 0.5).return_(d[Doc.title])
 )
 q_pipeline = Query.match(p).with_(p).match(p2).return_(p[Person.name], p2[Person.name])
+q_aggregates = (
+    Query.match(p)
+    .return_(
+        people=p[Person.name].count(),
+        unique_names=p[Person.name].count_distinct(),
+        total=(p[Person.age] * 2).sum(),
+        average=p[Person.age].avg(),
+        youngest=p[Person.age].min(),
+        oldest=p[Person.age].max(),
+        names=p[Person.name].collect(),
+        unique_cities=p[Person.name].collect_distinct(),
+        fn_unique=fn.collect_distinct(p[Person.name]),
+    )
+    .order_by("total")
+)
+expression_aggregation: AggregationExpr = (p[Person.age] * 2).sum()
+legacy_aggregation: AggregationExpr = AggregationExpr("p", "age", "count")
+takes_expression(expression_aggregation)
 q_union = q_class.union(q_proxy)
 q_union_all = q_class.union_all(q_plain)
 q_union_ordered = q_class.union(q_proxy).order_by("name").limit(5).skip(1)

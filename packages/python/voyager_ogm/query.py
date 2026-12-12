@@ -11,11 +11,12 @@ from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from dataclasses import field as dc_field
-from typing import Any
+from typing import Any, cast
 
 from voyager_ogm._voyager_rs import NativeQueryBuilder, VoyagerError
 from voyager_ogm.expressions import (
     SPEC_VERSION,
+    AggregationFunction,
     AliasedExpr,
     BinaryExpr,
     Expression,
@@ -24,6 +25,7 @@ from voyager_ogm.expressions import (
     ParamExpr,
     PropExpr,
     UnaryExpr,
+    _ExpressionBase,
     _reject_aggregation,
     to_expression,
 )
@@ -570,6 +572,12 @@ class Query:
             )
 
         if isinstance(expr, AggregationExpr):
+            if expr.expr is not None:
+                return AggregationExpr(
+                    self._resolve_expr(expr.expr),
+                    func=expr.func,
+                    model_class=expr.model_class,
+                )
             target = expr.target
             if (not target) and expr.model_class is not None:
                 target = self._resolve_model_alias(expr.model_class)
@@ -1900,23 +1908,47 @@ class Query:
                 self._native.remove_property(var, prop)
         return self
 
+    def _project_aggregation(self, agg: AggregationExpr, alias: str | None) -> None:
+        """Projects an aggregation, keeping the legacy target/field path."""
+        if agg.expr is not None:
+            nat = getattr(agg.expr, "_native_expr", None)
+            expr_spec = agg.expr.to_spec() if nat is None else nat
+            self._native.aggregate_expr(expr_spec, agg.func, alias)
+            return
+        self._native.aggregate(agg.target_alias, agg.field_name, agg.func, alias)
+
     def _project_field(self, field: Any, alias: str | None = None) -> None:
         field = self._resolve_expr(field)
+        if isinstance(field, tuple) and field and field[0] == "agg":
+            if (
+                len(field) != 4
+                or not isinstance(field[1], _ExpressionBase)
+                or not isinstance(field[2], str)
+                or (field[3] is not None and not isinstance(field[3], str))
+            ):
+                raise VoyagerError(
+                    "projection 'agg' expects exactly 4 elements "
+                    '["agg", expression, func, alias] with an expression at '
+                    "index 1, a string aggregation function at index 2, and a "
+                    "string or null alias at index 3; use an AggregationExpr or "
+                    "the typed aggregation methods for other forms",
+                    code="INVALID_CLAUSE",
+                )
+            final_alias = alias if alias is not None else field[3]
+            self._project_aggregation(
+                AggregationExpr(field[1], func=cast(AggregationFunction, field[2])), final_alias
+            )
+            return
         if isinstance(field, AliasedExpr):
             final_alias = field.alias if alias is None else alias
             if isinstance(field.expr, AggregationExpr):
-                self._native.aggregate(
-                    field.expr.target_alias,
-                    field.expr.field_name,
-                    field.expr.func,
-                    final_alias,
-                )
+                self._project_aggregation(field.expr, final_alias)
                 return
             nat = getattr(field.expr, "_native_expr", None)
             expr_spec = field.expr.to_spec() if nat is None else nat
             self._native.select_expr(expr_spec, final_alias)
         elif isinstance(field, AggregationExpr):
-            self._native.aggregate(field.target_alias, field.field_name, field.func, alias)
+            self._project_aggregation(field, alias)
         elif isinstance(field, BoundField):
             self._native.field(field.target_alias, field.field_name, alias)
         elif isinstance(field, Expression):
@@ -1957,6 +1989,10 @@ class Query:
 
         Args:
             *fields: Positional fields, expressions, or raw strings to project.
+                A Python tuple ``("agg", expression, func, alias)`` projects an
+                aggregate over ``expression``; other ``"agg"``-headed tuples
+                raise ``VoyagerError`` with code ``INVALID_CLAUSE``. A list is
+                always bound as one literal value.
             distinct: If True, emits `WITH DISTINCT`.
             **aliased_fields: Keyword arguments mapping custom alias names to fields.
 
@@ -1965,6 +2001,8 @@ class Query:
 
         Raises:
             ValueError: If called with no projection fields.
+            VoyagerError: With code ``INVALID_CLAUSE`` when an ``"agg"``-headed
+                tuple is not the 4-element aggregate shape.
 
         Example:
             >>> query = (
@@ -2089,11 +2127,19 @@ class Query:
 
         Args:
             *fields: Positional fields, expressions, or raw strings to project.
+                A Python tuple ``("agg", expression, func, alias)`` projects an
+                aggregate over ``expression``; other ``"agg"``-headed tuples
+                raise ``VoyagerError`` with code ``INVALID_CLAUSE``. A list is
+                always bound as one literal value.
             distinct: If True, emits `RETURN DISTINCT`.
             **aliased_fields: Keyword arguments mapping custom alias names to fields.
 
         Returns:
             The Query instance for fluent chaining.
+
+        Raises:
+            VoyagerError: With code ``INVALID_CLAUSE`` when an ``"agg"``-headed
+                tuple is not the 4-element aggregate shape.
 
         Example:
             >>> query.return_(p.name, p.age, distinct=True, user_city=p.city)

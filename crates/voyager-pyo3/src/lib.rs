@@ -440,6 +440,25 @@ fn parse_binary_op(s: &str) -> PyResult<BinaryOp> {
     }
 }
 
+fn parse_aggregation_func(func: &str) -> PyResult<AggregationFunc> {
+    match func.to_lowercase().as_str() {
+        "count" => Ok(AggregationFunc::Count),
+        "count_distinct" => Ok(AggregationFunc::CountDistinct),
+        "sum" => Ok(AggregationFunc::Sum),
+        "avg" => Ok(AggregationFunc::Avg),
+        "min" => Ok(AggregationFunc::Min),
+        "max" => Ok(AggregationFunc::Max),
+        "collect" => Ok(AggregationFunc::Collect),
+        "collect_distinct" => Ok(AggregationFunc::CollectDistinct),
+        _ => Err(make_voyager_err(
+            voyager_ogm::ErrorCode::InvalidClause,
+            format!(
+                "Unknown aggregation function: {func}. Expected one of: count, count_distinct, sum, avg, min, max, collect, collect_distinct."
+            ),
+        )),
+    }
+}
+
 fn parse_unary_op(s: &str) -> PyResult<UnaryOp> {
     match s.to_ascii_lowercase().as_str() {
         "not" | "~" => Ok(UnaryOp::Not),
@@ -1518,7 +1537,7 @@ fn expression_tag(tuple: &Bound<'_, PyTuple>, path: &SpecPath) -> PyResult<Strin
     if tag == "agg" {
         return Err(path_error(
             path,
-            "Invalid expression 'agg': aggregations are only valid as projection items in 'projections' or 'with_clauses[i].projections', not in where, order_by, set, function arguments or other expression positions. Write the aggregate as [\"agg\", variable, property, func, alias] in a projection list instead.",
+            "Invalid expression 'agg': aggregations are only valid as projection items in 'projections' or 'with_clauses[i].projections', not in where, order_by, set, function arguments or other expression positions. Write the aggregate as [\"agg\", variable, property, func, alias] or [\"agg\", expression, func, alias] in a projection list instead.",
         ));
     }
     if !is_known_expr_tag(&tag) {
@@ -2449,25 +2468,35 @@ impl PyQueryBuilder {
 
     #[pyo3(signature = (expr, alias=None))]
     fn select_expr(&mut self, expr: &Bound<'_, PyAny>, alias: Option<String>) -> PyResult<()> {
-        let (h, resolved_alias) = if let Ok(tuple) = expr.cast::<PyTuple>() {
-            if !tuple.is_empty()
-                && tuple
-                    .get_item(0)?
-                    .extract::<String>()
-                    .map(|t| t == "alias")
-                    .unwrap_or(false)
-            {
+        if let Ok(tuple) = expr.cast::<PyTuple>() {
+            let tag: Option<String> = tuple.get_item(0)?.extract().ok();
+            if tag.as_deref() == Some("agg") {
+                check_spec_arity_bounded(
+                    tuple,
+                    &SpecPath::fluent(),
+                    "projection 'agg'",
+                    4,
+                    4,
+                    "[agg, expression, func, alias]",
+                )?;
+                let func: String = tuple.get_item(2)?.extract()?;
+                let agg = parse_aggregation_func(&func)?;
+                let tuple_alias: Option<String> = tuple.get_item(3)?.extract().ok();
+                let inner = tuple.get_item(1)?;
+                let h = py_to_node_handle(&mut self.inner, &inner)?;
+                self.inner.select_aggregate(h, agg, alias.or(tuple_alias));
+                return Ok(());
+            }
+            if tag.as_deref() == Some("alias") {
                 let inner = tuple.get_item(1)?;
                 let tuple_alias: Option<String> = tuple.get_item(2)?.extract().ok();
                 let inner_h = py_to_node_handle(&mut self.inner, &inner)?;
-                (inner_h, alias.or(tuple_alias))
-            } else {
-                (py_to_node_handle(&mut self.inner, expr)?, alias)
+                self.inner.select_expr(inner_h, alias.or(tuple_alias));
+                return Ok(());
             }
-        } else {
-            (py_to_node_handle(&mut self.inner, expr)?, alias)
-        };
-        self.inner.select_expr(h, resolved_alias);
+        }
+        let h = py_to_node_handle(&mut self.inner, expr)?;
+        self.inner.select_expr(h, alias);
         Ok(())
     }
 
@@ -2781,26 +2810,26 @@ impl PyQueryBuilder {
         func: String,
         alias: Option<String>,
     ) -> PyResult<()> {
-        let agg = match func.to_lowercase().as_str() {
-            "count" => AggregationFunc::Count,
-            "count_distinct" => AggregationFunc::CountDistinct,
-            "sum" => AggregationFunc::Sum,
-            "avg" => AggregationFunc::Avg,
-            "min" => AggregationFunc::Min,
-            "max" => AggregationFunc::Max,
-            "collect" => AggregationFunc::Collect,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "Unknown aggregation function: {other}"
-                )));
-            }
-        };
+        let agg = parse_aggregation_func(&func)?;
         if prop == "*" || prop.is_empty() {
             let expr = self.inner.ident(var);
             self.inner.select_aggregate(expr, agg, alias);
         } else {
             self.inner.select_property_aggregate(var, prop, agg, alias);
         }
+        Ok(())
+    }
+
+    #[pyo3(signature = (expr, func, alias=None))]
+    fn aggregate_expr(
+        &mut self,
+        expr: &Bound<'_, PyAny>,
+        func: String,
+        alias: Option<String>,
+    ) -> PyResult<()> {
+        let agg = parse_aggregation_func(&func)?;
+        let expression = py_to_node_handle(&mut self.inner, expr)?;
+        self.inner.select_aggregate(expression, agg, alias);
         Ok(())
     }
 

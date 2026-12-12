@@ -1,0 +1,52 @@
+{
+  "description": "collect_distinct over a property keeps the legacy 5-element aggregate form.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "agg",
+        "p",
+        "city",
+        "collect_distinct",
+        "cities"
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) RETURN COLLECT(DISTINCT p.city) AS cities",
+      "parameters": {}
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN COLLECT(DISTINCT p.city) AS cities $$) AS (\"cities\" agtype)",
+      "parameters": {}
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) RETURN COLLECT(DISTINCT p.city) AS cities",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "statement": "SELECT COALESCE(ARRAY_AGG(DISTINCT \"city\") FILTER (WHERE \"city\" IS NOT NULL), '{}') AS \"cities\" FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"city\" AS \"city\"))",
+      "parameters": {}
+    },
+    "duck_pgq": {
+      "statement": "SELECT COALESCE(ARRAY_AGG(DISTINCT \"city\") FILTER (WHERE \"city\" IS NOT NULL), []) AS \"cities\" FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"city\" AS \"city\"))",
+      "parameters": {}
+    }
+  }
+}
