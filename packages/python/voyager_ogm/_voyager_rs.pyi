@@ -996,7 +996,22 @@ def compile_query_from_spec(
     ...
 
 def extract_topology_from_query(query: str, dialect: str | None = None) -> dict[str, Any]: ...
-def classify_statement_mutations(statement: str) -> dict[str, Any]: ...
+def classify_statement_mutations(statement: str) -> dict[str, Any]:
+    r"""Classifies a raw statement's mutation footprint.
+
+    The text is also read with Cypher ``\uXXXX`` escapes decoded, for every
+    Cypher-family target. Memgraph and FalkorDB decode the escapes inside string
+    literals but not outside them, so the decoded reading can add refusals that a
+    stricter classifier reports; it can only add mutation and destructive flags:
+    it never removes a flag and never lowers ``recognized``, and no property of
+    that reading discards a flag it detected. A nested or unterminated block
+    comment still reports ``recognized: false`` in this function, but keeps the
+    flags from the written and decoded readings, including when the text has no
+    escape. The Cypher governance entry point instead keeps ``recognized`` from
+    the written Cypher reading.
+    """
+    ...
+
 def validate_query_against_schema(
     query: str, registry: NativeSchemaRegistry | None = None, dialect: str | None = None
 ) -> dict[str, Any]: ...
@@ -1136,7 +1151,13 @@ def migrate_plan_json(
     migrations_dir: str,
     options_json: str | None = None,
 ) -> str:
-    """Computes an exact live database migration plan without acquiring locks or mutating the DB."""
+    r"""Computes an exact live database migration plan without acquiring locks or mutating the DB.
+
+    Raw Cypher steps and files store the same written `;`-separated statements as
+    before; the safety verdict reads every stored statement as written and with
+    its Cypher ``\uXXXX`` escapes decoded, and also reads the whole step text the
+    same way, so either reading can only add the destructive flag.
+    """
     ...
 
 def migrate_plan_offline_json(
@@ -1144,7 +1165,13 @@ def migrate_plan_offline_json(
     engine: str,
     options_json: str | None = None,
 ) -> str:
-    """Computes an offline migration plan for an engine without connecting to a database."""
+    r"""Computes an offline migration plan for an engine without connecting to a database.
+
+    Raw Cypher steps and files store the same written `;`-separated statements as
+    before; the safety verdict reads every stored statement as written and with
+    its Cypher ``\uXXXX`` escapes decoded, and also reads the whole step text the
+    same way, so either reading can only add the destructive flag.
+    """
     ...
 
 def migrate_apply_json(

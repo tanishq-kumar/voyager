@@ -570,6 +570,35 @@ fn split_raw_statements_for_dialect_with_offset(
     Ok(stmts_text)
 }
 
+/// Splits written text on top-level `;` separators while keeping comments in
+/// each piece.
+///
+/// This only gives each written piece its own decoded reading when a whole raw
+/// step does not decode. It never decides what the plan stores.
+pub(super) fn written_statement_segments(text: &str, dialect: Option<&str>) -> Vec<String> {
+    let cfg = dialect_config_for_raw(dialect);
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    for tok in Lexer::new(text, cfg) {
+        match tok.kind {
+            TokenKind::Error(_) => return vec![text.trim().to_string()],
+            TokenKind::Semicolon => {
+                let segment = text[start..tok.span.start as usize].trim();
+                if !segment.is_empty() {
+                    segments.push(segment.to_string());
+                }
+                start = tok.span.end as usize;
+            }
+            _ => {}
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail.to_string());
+    }
+    segments
+}
+
 /// Checked variant for a `RawFile` body that may start with a UTF-8 BOM, preserving
 /// file-relative byte offsets in lexical errors while stripping the BOM before lexing.
 pub(super) fn split_raw_statements_for_dialect_raw_file_checked(
@@ -785,23 +814,48 @@ pub fn load_migrations_dir(dir: &Path) -> Result<MigrationChain> {
                 .dialect
                 .clone()
                 .unwrap_or_else(|| part.default_dialect.clone());
-            let stmts = split_raw_statements_for_dialect_with_offset(
+            let safety_dialect = Some(resolved_dialect.as_str());
+            // A standalone raw file becomes a statement list, so the full body is
+            // only available here. Record a destructive whole-body reading on the
+            // step; the compiler still classifies every stored statement.
+            let whole_destructive = super::compiler::raw_cypher_text_looks_destructive(
                 &part.header.body,
-                Some(resolved_dialect.as_str()),
+                safety_dialect,
+            );
+            let split_result = split_raw_statements_for_dialect_with_offset(
+                &part.header.body,
+                safety_dialect,
                 Some(FileOffsetOrigin::Header(&part.file_content, &part.header)),
-            )
-            .map_err(|err| match err {
-                Error::MigrationError(msg) => {
-                    Error::MigrationError(format!("In '{}': {msg}", part.path.display()))
+            );
+            let (statement, stmts) = match split_result {
+                Ok(stmts) => (None, stmts),
+                Err(Error::MigrationError(_)) if whole_destructive => {
+                    // The written body does not split, but its decoded reading is
+                    // destructive. Keep the body on the step so the compiler can
+                    // apply the same protected/non-protected decision as an inline
+                    // raw step: a protected plan stores no statements, while a
+                    // non-protected plan keeps the base `MIGRATION_ERROR`.
+                    (Some(part.header.body.clone()), Vec::new())
                 }
-                other => other,
-            })?;
+                Err(err) => {
+                    return Err(match err {
+                        Error::MigrationError(msg) => {
+                            Error::MigrationError(format!("In '{}': {msg}", part.path.display()))
+                        }
+                        other => other,
+                    });
+                }
+            };
             let step = MigrationStep::Raw {
                 dialect: Some(resolved_dialect),
-                statement: None,
+                statement,
                 statements: stmts,
                 statements_by_dialect: BTreeMap::new(),
-                safety: part.header.safety,
+                safety: if whole_destructive {
+                    Some(StepSafety::Destructive)
+                } else {
+                    part.header.safety
+                },
             };
             match part.header.direction.as_str() {
                 "upgrade" | "up" => upgrade.push(step),

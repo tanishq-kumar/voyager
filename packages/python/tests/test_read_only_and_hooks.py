@@ -716,6 +716,123 @@ class TestBulkGovernance:
         finally:
             session.close()
 
+    def test_protected_blocks_escaped_clause_keyword_bulk_statements(self) -> None:
+        statements = [
+            r"MATCH (n:ZzUescOffline) \u0044ELETE n",
+            r"MATCH (n:ZzUescOffline) DETACH \u0044ELETE n",
+            r"MATCH (n:ZzUescOffline) \u0053ET n.p = null",
+        ]
+        for statement in statements:
+            session = Session(_ExplodingBridge(), protected=True)
+            try:
+                with pytest.raises(VoyagerError) as exc_info:
+                    session.run_bulk(_destructive_bulk_plan(statement))
+                assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED", statement
+            finally:
+                session.close()
+
+        session = Session(_ExplodingBridge(), protected=True)
+        try:
+            plan = BulkIngestionPlan(
+                statement="CREATE (p:Person)",
+                total_records=2,
+                batch_size=1,
+                dialect="cypher",
+                batches_data=[[{"name": "a"}], [{"name": "b"}]],
+                batch_statements=[
+                    "CREATE (p:Person)",
+                    r"MATCH (n:ZzUescOffline) \u0044ELETE n",
+                ],
+            )
+            with pytest.raises(VoyagerError) as exc_info:
+                session.run_bulk(plan)
+            assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED"
+        finally:
+            session.close()
+
+    def test_protected_allows_escaped_read_bulk_statement(self) -> None:
+        session = Session(MockBridge(), protected=True)
+        try:
+            metrics = session.run_bulk(
+                _destructive_bulk_plan(r"MATCH (n:ZzUescOffline) RETURN n \u0041S x")
+            )
+            assert metrics.total_records == 1
+        finally:
+            session.close()
+
+    def test_protected_allows_literal_escape_that_breaks_the_decoded_text(self) -> None:
+        statements = [
+            r"SELECT '\u0027'",
+            r"SELECT '\u005c'",
+            r"RETURN '\u0027'",
+            r"RETURN '\u005c'",
+            'MATCH (n:ZzUescOffline) WHERE n.p = \'{"q":"\\u0027"}\' RETURN n',
+            'MATCH (n:ZzUescOffline) WHERE n.p = \'{"q":"\\u005c"}\' RETURN n',
+        ]
+        for statement in statements:
+            session = Session(MockBridge(), protected=True)
+            try:
+                metrics = session.run_bulk(_destructive_bulk_plan(statement))
+                assert metrics.total_records == 1, statement
+            finally:
+                session.close()
+
+    def test_protected_blocks_decoded_readings_with_odd_characters(self) -> None:
+        statements = [
+            r"MATCH (n:ZzUescOffline) WITH n, 1 AS a\u200bb \u0044ELETE n",
+            r"MATCH (n:ZzUescOffline) WITH n, 1 AS a\u034fb \u0044ELETE n",
+            "MATCH (n:ZzUescOffline) // $q$ note $q$\n\\u0044ELETE n",
+            "MATCH (n:ZzUescOffline) WHERE n.`$q$ $q$` = 1 \\u0044ELETE n",
+            r"MATCH (n:ZzUescOffline) /* x \u002a\u002f DELETE n",
+            r"MATCH (n:ZzUescOffline) /* x \u002a\u002f \u0044ELETE n",
+            "MATCH (n:ZzUescOffline) /* /* */ DETACH DELETE n",
+            "MATCH (n:ZzUescOffline) // note \\u000aDELETE n",
+            "MATCH (n:ZzUescOffline) // note \\u000dDELETE n",
+            "MATCH (n:ZzUescOffline) // note \\u000a\\u0044ELETE n",
+            "MATCH (n:ZzUescOffline) // note \\u000d\\u0044ELETE n",
+        ]
+        for statement in statements:
+            session = Session(_ExplodingBridge(), protected=True)
+            try:
+                with pytest.raises(VoyagerError) as exc_info:
+                    session.run_bulk(_destructive_bulk_plan(statement))
+                assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED", statement
+            finally:
+                session.close()
+
+    def test_protected_allows_r1_literal_escape_controls(self) -> None:
+        statements = [
+            r"SELECT '\u0027'",
+            r"SELECT '\u005c'",
+            r"RETURN '\u0027'",
+            r"RETURN '\u005c'",
+            'MATCH (n:ZzUescOffline) WHERE n.p = \'{"q":"\\u0027"}\' RETURN n',
+            'MATCH (n:ZzUescOffline) WHERE n.p = \'{"q":"\\u005c"}\' RETURN n',
+        ]
+        for statement in statements:
+            session = Session(MockBridge(), protected=True)
+            try:
+                metrics = session.run_bulk(_destructive_bulk_plan(statement))
+                assert metrics.total_records == 1, statement
+            finally:
+                session.close()
+
+    def test_protected_refuses_unrecognized_decoded_literal_boundary(self) -> None:
+        statements = [
+            "SELECT '''",
+            "SELECT '\\'",
+            "RETURN '''",
+            "RETURN '\\'",
+        ]
+        for statement in statements:
+            session = Session(_ExplodingBridge(), protected=True)
+            try:
+                with pytest.raises(VoyagerError) as exc_info:
+                    session.run_bulk(_destructive_bulk_plan(statement))
+                assert exc_info.value.code == "DESTRUCTIVE_OPERATION_BLOCKED", statement
+            finally:
+                session.close()
+
     def test_protected_blocks_destructive_batch_statement(self) -> None:
         plan = BulkIngestionPlan(
             statement="CREATE (p:Person)",

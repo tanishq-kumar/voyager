@@ -31,6 +31,18 @@ fn is_reachable(port: u16) -> bool {
         .any(|address| TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok())
 }
 
+fn live_required() -> bool {
+    matches!(
+        std::env::var("VOYAGER_LIVE_REQUIRED")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
 fn unique_prefix(tag: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1655,5 +1667,265 @@ fn live_postgres_read_only_refuses_copy_and_do_client_side() {
             );
             let _ = verify_conn.close().await;
         });
+    }
+}
+
+/// Protected `exec` must refuse comment-boundary escapes that the engine decodes
+/// and executes, and must leave the fixture unchanged.
+#[test]
+fn live_exec_protected_refuses_comment_boundary_escapes() {
+    let host = host();
+    for port in [7687u16, 7691u16] {
+        if !is_reachable(port) {
+            let msg = format!("Neo4j is not reachable on {host}:{port}");
+            assert!(
+                !live_required(),
+                "VOYAGER_LIVE_REQUIRED is set, refusing to skip: {msg}"
+            );
+            eprintln!("[SKIP] {msg}");
+            continue;
+        }
+        let temp = TempDir::new();
+        let dir = temp.path();
+        let label = unique_prefix("zz_uesc4_live_");
+        let raw_uri = format!("bolt://neo4j:voyagerpass123@{host}:{port}");
+        let profile_uri = format!("bolt://{host}:{port}");
+        fs::write(
+            dir.join("voyager.toml"),
+            format!(
+                "[profiles.zz_uesc4_protected]\nuri = \"{profile_uri}\"\nusername = \"neo4j\"\npassword_env = \"VOYAGER_EXEC494_PASSWORD\"\nprotected = true\n"
+            ),
+        )
+        .expect("write voyager.toml");
+        let cleanup = format!("MATCH (n:{label}) DETACH DELETE n");
+        let setup = format!("CREATE (:{label})");
+        run_cli(dir, &["exec", "--uri", &raw_uri, &cleanup], &[]);
+        for _ in 0..2 {
+            let out = run_cli(dir, &["exec", "--uri", &raw_uri, &setup], &[]);
+            assert!(out.status.success(), "setup: {}", stderr(&out));
+        }
+
+        let statements = [
+            format!("MATCH (n:{label}) /* note \\u002a\\u002f DELETE n"),
+            format!("MATCH (n:{label}) /* note \\u002a\\u002f \\u0044ELETE n"),
+            format!("MATCH (n:{label}) /* /* */ DETACH DELETE n"),
+            format!("MATCH (n:{label}) // note \\u000aDELETE n"),
+            format!("MATCH (n:{label}) // note \\u000dDELETE n"),
+        ];
+        for statement in statements {
+            let out = run_cli(
+                dir,
+                &["exec", "-p", "zz_uesc4_protected", &statement, "-f", "json"],
+                &[],
+            );
+            assert!(
+                !out.status.success(),
+                "protected exec allowed {statement:?}: {}",
+                stdout(&out)
+            );
+            let payload = json_stderr(&out);
+            assert_eq!(
+                payload["code"], "DESTRUCTIVE_OPERATION_BLOCKED",
+                "{statement:?}: {payload}"
+            );
+            let count_out = run_cli(
+                dir,
+                &[
+                    "exec",
+                    "--uri",
+                    &raw_uri,
+                    &format!("MATCH (n:{label}) RETURN count(n) AS c"),
+                    "-f",
+                    "json",
+                ],
+                &[],
+            );
+            assert!(count_out.status.success(), "count: {}", stderr(&count_out));
+            let count = json_stdout(&count_out);
+            assert_eq!(
+                count["rows"][0]["c"], 2,
+                "fixture changed after {statement:?}: {count}"
+            );
+        }
+        let out = run_cli(dir, &["exec", "--uri", &raw_uri, &cleanup], &[]);
+        assert!(out.status.success(), "cleanup: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn live_exec_protected_refuses_split_breaking_escaped_deletes() {
+    // Both inverse arrangements store a statement that deletes when it reaches the
+    // engine: an escape supplies the `//` newline in one and the `*/` terminator
+    // in the other. Neither written text tokenizes once the escapes are decoded
+    // (the trailing quote opens a string, and the clause falls inside a decoded
+    // `//` comment), so only the stored statement that `migrate plan` prints
+    // deletes. The test runs that plan text on a protected profile and requires
+    // an unchanged fixture.
+    let host = host();
+    for port in [7687u16, 7691u16] {
+        if !is_reachable(port) {
+            let msg = format!("Neo4j is not reachable on {host}:{port}");
+            assert!(
+                !live_required(),
+                "VOYAGER_LIVE_REQUIRED is set, refusing to skip: {msg}"
+            );
+            eprintln!("[SKIP] {msg}");
+            continue;
+        }
+        let temp = TempDir::new();
+        let dir = temp.path();
+        let label = unique_prefix("zz_uesc8_live_");
+        let raw_uri = format!("bolt://neo4j:voyagerpass123@{host}:{port}");
+        let profile_uri = format!("bolt://{host}:{port}");
+        fs::write(
+            dir.join("voyager.toml"),
+            format!(
+                "[profiles.zz_uesc8_protected]\nuri = \"{profile_uri}\"\nusername = \"neo4j\"\npassword_env = \"VOYAGER_EXEC494_PASSWORD\"\nprotected = true\n"
+            ),
+        )
+        .expect("write voyager.toml");
+        let cleanup = format!("MATCH (n:{label}) DETACH DELETE n");
+        let setup = format!("CREATE (:{label})");
+        let count_statement = format!("MATCH (n:{label}) RETURN count(n) AS c");
+        let count_rows = |dir: &Path| -> i64 {
+            let out = run_cli(
+                dir,
+                &["exec", "--uri", &raw_uri, &count_statement, "-f", "json"],
+                &[],
+            );
+            assert!(out.status.success(), "count: {}", stderr(&out));
+            json_stdout(&out)["rows"][0]["c"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("count is not an integer: {}", stdout(&out)))
+        };
+        run_cli(dir, &["exec", "--uri", &raw_uri, &cleanup], &[]);
+        for _ in 0..2 {
+            let out = run_cli(dir, &["exec", "--uri", &raw_uri, &setup], &[]);
+            assert!(out.status.success(), "setup: {}", stderr(&out));
+        }
+
+        let mut last_stored: Vec<String> = Vec::new();
+        let arrangements = [
+            format!("MATCH (n:{label}) \\u0044ELETE n // note \\u000a'"),
+            format!("MATCH (n:{label}) /* \\u002a\\u002f\\u002f\\u002f */ \\u0044ELETE n"),
+        ];
+        for (index, statement) in arrangements.iter().enumerate() {
+            let migrations_path = dir.join(format!("mig_{index}"));
+            fs::create_dir_all(&migrations_path).expect("create migrations dir");
+            fs::write(
+                migrations_path.join("0001_init.json"),
+                json!({
+                    "schema_version": 1,
+                    "id": "0001_init",
+                    "parent": null,
+                    "upgrade": [{"kind": "raw", "dialect": "cypher", "statement": statement}],
+                    "downgrade": [],
+                })
+                .to_string(),
+            )
+            .expect("write revision");
+            let migrations_dir = migrations_path.to_str().expect("utf-8 migrations dir");
+
+            let open = run_cli(
+                dir,
+                &[
+                    "migrate",
+                    "plan",
+                    "--migrations-dir",
+                    migrations_dir,
+                    "--dialect",
+                    "cypher",
+                    "--format",
+                    "json",
+                ],
+                &[],
+            );
+            assert!(open.status.success(), "open plan: {}", stderr(&open));
+            let plan = json_stdout(&open);
+            let step = &plan["revisions"][0]["steps"][0];
+            assert_eq!(step["safety"], "destructive", "{statement:?}: {plan}");
+            let stored: Vec<String> = step["statements"]
+                .as_array()
+                .unwrap_or_else(|| panic!("statements missing: {plan}"))
+                .iter()
+                .map(|value| value.as_str().expect("statement text").to_string())
+                .collect();
+            assert!(!stored.is_empty(), "{statement:?}: {plan}");
+
+            let protected_plan = run_cli(
+                dir,
+                &[
+                    "migrate",
+                    "plan",
+                    "--migrations-dir",
+                    migrations_dir,
+                    "--dialect",
+                    "cypher",
+                    "--protected",
+                    "--format",
+                    "json",
+                ],
+                &[],
+            );
+            assert!(!protected_plan.status.success(), "{statement:?}");
+            assert_eq!(
+                json_stderr(&protected_plan)["code"],
+                "MIGRATION_GUARDRAIL_BLOCKED",
+                "{statement:?}"
+            );
+
+            let out = run_cli(
+                dir,
+                &["exec", "-p", "zz_uesc8_protected", statement, "-f", "json"],
+                &[],
+            );
+            assert_eq!(
+                count_rows(dir),
+                2,
+                "fixture changed after the written text {statement:?}: {}\n{}",
+                stderr(&out),
+                stdout(&out)
+            );
+            for attempt in &stored {
+                let out = run_cli(
+                    dir,
+                    &["exec", "-p", "zz_uesc8_protected", attempt, "-f", "json"],
+                    &[],
+                );
+                assert!(
+                    !out.status.success(),
+                    "protected exec allowed {attempt:?}: {}",
+                    stdout(&out)
+                );
+                assert_eq!(
+                    json_stderr(&out)["code"],
+                    "DESTRUCTIVE_OPERATION_BLOCKED",
+                    "{attempt:?}"
+                );
+                assert_eq!(
+                    count_rows(dir),
+                    2,
+                    "fixture changed after {attempt:?}: {}",
+                    stderr(&out)
+                );
+            }
+            last_stored = stored;
+        }
+        // The protected refusal is load-bearing: the stored text of the last
+        // arrangement deletes the fixture when it runs without the guardrail.
+        let out = run_cli(dir, &["exec", "--uri", &raw_uri, &last_stored[0]], &[]);
+        assert!(
+            out.status.success(),
+            "open exec of the stored text: {}",
+            stderr(&out)
+        );
+        assert_eq!(
+            count_rows(dir),
+            0,
+            "the stored text must delete the fixture"
+        );
+        let out = run_cli(dir, &["exec", "--uri", &raw_uri, &cleanup], &[]);
+        assert!(out.status.success(), "cleanup: {}", stderr(&out));
+        assert_eq!(count_rows(dir), 0, "fixture not cleaned up");
     }
 }

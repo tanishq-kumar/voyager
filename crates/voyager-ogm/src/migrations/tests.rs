@@ -2964,6 +2964,25 @@ fn cypher_loader_treats_dash_dash_dollar_and_nested_comments_per_engine() {
             "RETURN 1".to_string(),
         ]
     );
+
+    // 9. A standalone Cypher file is split exactly as written; the whole body's
+    // decoded reading still records the hidden clause as destructive.
+    let boundary_tmp = tempdir().expect("tempdir");
+    let boundary_body = "// @voyager id: 0001_boundary\n// @voyager dialect: cypher\nMATCH (n:zz) // note \\u000aDELETE n\n";
+    fs::write(
+        boundary_tmp.path().join("0001_boundary.cypher"),
+        boundary_body,
+    )
+    .unwrap();
+    let chain = load_migrations_dir(boundary_tmp.path()).expect("load boundary file");
+    let MigrationStep::Raw {
+        statements, safety, ..
+    } = &chain.revisions[0].revision.upgrade[0]
+    else {
+        panic!("expected raw step");
+    };
+    assert_eq!(statements, &vec!["MATCH (n:zz)".to_string()]);
+    assert_eq!(*safety, Some(StepSafety::Destructive));
 }
 
 #[test]
@@ -3544,6 +3563,40 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
             r"CALL apoc.cypher.doIt('MATCH (n:L) DETACH \u0044ELETE n', {})",
             EngineTarget::FalkorDb,
         ),
+        // Raw Cypher steps read the escapes outside string literals as well.
+        (
+            "cypher",
+            r"MATCH (n:zz_uesc_L) \u0044ELETE n",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r"MATCH (n:zz_uesc_L) DETACH \u0044ELETE n",
+            EngineTarget::Neo4jCommunity,
+        ),
+        // A decoded destructive clause is kept when the decoded text has a
+        // lexical anomaly or a SQL dollar-quoted span, and the decoded
+        // context-sensitive `SET` is destructive as well.
+        (
+            "cypher",
+            r"MATCH (n:zz_uesc_L) WITH n, 1 AS a\u200bb \u0044ELETE n",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            "MATCH (n:zz_uesc_L) // $q$ note $q$\n\\u0044ELETE n",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            "MATCH (n:zz_uesc_L) WHERE n.`$q$ $q$` = 1 \\u0044ELETE n",
+            EngineTarget::Neo4jCommunity,
+        ),
+        (
+            "cypher",
+            r"MATCH (n:zz_uesc_L) \u0053ET n.p = null",
+            EngineTarget::Neo4jCommunity,
+        ),
         // A `UESCAPE` value written as a dollar-quoted or octal `E'...'` constant.
         (
             "age",
@@ -3638,6 +3691,15 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
         ),
         ("cypher", "RETURN 'A'", EngineTarget::Neo4jCommunity),
         ("cypher", r"RETURN '\u0044'", EngineTarget::Neo4jCommunity),
+        // A decoding that does not tokenize contributes nothing, so the written
+        // verdict is kept.
+        ("cypher", r"RETURN '\u0027'", EngineTarget::Neo4jCommunity),
+        ("cypher", r"RETURN '\u005c'", EngineTarget::Neo4jCommunity),
+        (
+            "cypher",
+            r#"MATCH (n) WHERE n.p = '{"q":"\u0027"}' RETURN n"#,
+            EngineTarget::Neo4jCommunity,
+        ),
         (
             "cypher",
             r"SET n.text = 'line1\nline2'",
@@ -3721,6 +3783,742 @@ fn compiler_decodes_escaped_bodies_and_quoted_cypher_for_safety() {
     let err = check_plan_guardrails(&plan, &opts)
         .expect_err("protected mode must block the raw Cypher file");
     assert_eq!(err.code(), ErrorCode::MigrationGuardrailBlocked);
+}
+
+#[test]
+fn compiler_reads_comment_boundary_escapes_in_the_whole_step() {
+    let plan_for = |stmt: &str| {
+        let chain = MigrationChain {
+            revisions: vec![pgq_test_loaded(
+                "0001_raw",
+                None,
+                vec![MigrationStep::Raw {
+                    dialect: Some("cypher".to_string()),
+                    statement: Some(stmt.to_string()),
+                    statements: Vec::new(),
+                    statements_by_dialect: BTreeMap::new(),
+                    safety: None,
+                }],
+                Vec::new(),
+            )],
+        };
+        let opts = CompileMigrationOptions {
+            protected: true,
+            ..CompileMigrationOptions::default()
+        };
+        let plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::Neo4jCommunity,
+            &opts,
+        )
+        .expect("compile");
+        (plan, opts)
+    };
+
+    // The plan stores the written split, but the whole step's decoded reading marks
+    // an escape-produced newline, CR or comment terminator as destructive.
+    for (stmt, expected) in [
+        ("MATCH (n) // note \\u000aDELETE n", vec!["MATCH (n)"]),
+        ("MATCH (n) // note \\u000dDELETE n", vec!["MATCH (n)"]),
+        ("MATCH (n) // note \\u000a\\u0044ELETE n", vec!["MATCH (n)"]),
+        ("MATCH (n) // note \\u000d\\u0044ELETE n", vec!["MATCH (n)"]),
+        // The written block comment is unterminated, so the base split rejects it;
+        // the decoded reading is destructive and the step carries no statements.
+        ("MATCH (n) /* x \\u002a\\u002f DELETE n", Vec::new()),
+        ("MATCH (n) /* x \\u002a\\u002f \\u0044ELETE n", Vec::new()),
+    ] {
+        let (plan, opts) = plan_for(stmt);
+        let step = &plan.revisions[0].steps[0];
+        assert_eq!(step.safety, StepSafety::Destructive, "{stmt:?}");
+        assert_eq!(
+            step.statements,
+            expected
+                .iter()
+                .map(|stmt| stmt.to_string())
+                .collect::<Vec<_>>(),
+            "{stmt:?} must store the written split"
+        );
+        assert_eq!(
+            check_plan_guardrails(&plan, &opts)
+                .expect_err("protected mode must block")
+                .code(),
+            ErrorCode::MigrationGuardrailBlocked,
+            "{stmt:?}"
+        );
+    }
+
+    // One decode only: the decoded form of this text still contains a literal
+    // `\u0044`, so the plan takes the same single-decode verdict as exec.
+    let stmt = r"MATCH (n) \u005cu0044ELETE n";
+    let (plan, opts) = plan_for(stmt);
+    assert_eq!(plan.revisions[0].steps[0].safety, StepSafety::Caution);
+    assert!(
+        check_plan_guardrails(&plan, &opts).is_ok(),
+        "single-decode text must not be blocked"
+    );
+
+    // A raw Cypher file stores its written split and reads the whole body too.
+    let rawfile_dir = tempdir().expect("tempdir");
+    let body = "MATCH (n:zz_uesc4) // note \\u000aDELETE n\n";
+    fs::write(rawfile_dir.path().join("step.cypher"), body).unwrap();
+    write_json(
+        rawfile_dir.path(),
+        "0001_boundary.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_boundary".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::RawFile {
+                dialect: Some("cypher".to_string()),
+                path: "step.cypher".to_string(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+    let chain = load_migrations_dir(rawfile_dir.path()).expect("load rawfile chain");
+    let opts = CompileMigrationOptions {
+        protected: true,
+        ..CompileMigrationOptions::default()
+    };
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Neo4jCommunity,
+        &opts,
+    )
+    .expect("compile rawfile");
+    assert_eq!(
+        plan.revisions[0].steps[0].safety,
+        StepSafety::Destructive,
+        "raw Cypher file with an escape-produced newline"
+    );
+    assert_eq!(
+        plan.revisions[0].steps[0].statements,
+        vec!["MATCH (n:zz_uesc4)".to_string()],
+        "raw Cypher file must store its written split"
+    );
+    assert_eq!(
+        check_plan_guardrails(&plan, &opts)
+            .expect_err("protected mode must block the raw Cypher file")
+            .code(),
+        ErrorCode::MigrationGuardrailBlocked
+    );
+}
+
+#[test]
+fn compiler_reads_stored_statements_after_the_written_split() {
+    // The written split strips comments, so a comment whose escapes break or hide
+    // the whole-text decode must not remove the stored statements' decoded reading.
+    let patterns = [
+        (
+            "comment_breaks_whole_decode",
+            "MATCH (n:ZzStored) \\u0044ELETE n // note \\u000a'",
+            "MATCH (n:ZzStored) \\u0044ELETE n",
+        ),
+        (
+            "comment_hides_whole_decode",
+            "MATCH (n:ZzStored) /* \\u002a\\u002f\\u002f\\u002f */ \\u0044ELETE n",
+            "MATCH (n:ZzStored)  \\u0044ELETE n",
+        ),
+    ];
+    for (name, body, stored) in patterns {
+        let mut chains: Vec<(&str, MigrationChain)> = vec![(
+            "inline",
+            MigrationChain {
+                revisions: vec![pgq_test_loaded(
+                    "0001_raw",
+                    None,
+                    vec![MigrationStep::Raw {
+                        dialect: Some("cypher".to_string()),
+                        statement: Some(body.to_string()),
+                        statements: Vec::new(),
+                        statements_by_dialect: BTreeMap::new(),
+                        safety: None,
+                    }],
+                    Vec::new(),
+                )],
+            },
+        )];
+        let rawfile_dir = tempdir().expect("tempdir");
+        fs::write(rawfile_dir.path().join("step.cypher"), format!("{body}\n")).unwrap();
+        write_json(
+            rawfile_dir.path(),
+            "0001_raw.json",
+            &MigrationRevision {
+                schema_version: MIGRATION_SCHEMA_VERSION,
+                id: "0001_raw".to_string(),
+                parent: None,
+                description: None,
+                upgrade: vec![MigrationStep::RawFile {
+                    dialect: Some("cypher".to_string()),
+                    path: "step.cypher".to_string(),
+                    safety: None,
+                }],
+                downgrade: Vec::new(),
+            },
+        );
+        chains.push((
+            "raw_file",
+            load_migrations_dir(rawfile_dir.path()).expect("load rawfile chain"),
+        ));
+        let standalone_dir = tempdir().expect("tempdir");
+        fs::write(
+            standalone_dir.path().join("0001_raw.cypher"),
+            format!("// @voyager id: 0001_raw\n// @voyager dialect: cypher\n{body}\n"),
+        )
+        .unwrap();
+        chains.push((
+            "standalone",
+            load_migrations_dir(standalone_dir.path()).expect("load standalone chain"),
+        ));
+
+        for (label, chain) in &chains {
+            let open_opts = CompileMigrationOptions::default();
+            let open = compile_plan(
+                chain,
+                MigrationDirection::Upgrade,
+                None,
+                None,
+                EngineTarget::Neo4jCommunity,
+                &open_opts,
+            )
+            .expect("compile open plan");
+            let open_step = &open.revisions[0].steps[0];
+            assert_eq!(
+                open_step.safety,
+                StepSafety::Destructive,
+                "{name} {label} open plan"
+            );
+            assert_eq!(
+                open_step.statements,
+                vec![stored.to_string()],
+                "{name} {label} stores the written split"
+            );
+
+            let protected_opts = CompileMigrationOptions {
+                protected: true,
+                ..CompileMigrationOptions::default()
+            };
+            let protected = compile_plan(
+                chain,
+                MigrationDirection::Upgrade,
+                None,
+                None,
+                EngineTarget::Neo4jCommunity,
+                &protected_opts,
+            )
+            .expect("compile protected plan");
+            assert_eq!(
+                protected.revisions[0].steps[0].safety,
+                StepSafety::Destructive,
+                "{name} {label} protected plan"
+            );
+            assert_eq!(
+                check_plan_guardrails(&protected, &protected_opts)
+                    .expect_err("protected mode must block")
+                    .code(),
+                ErrorCode::MigrationGuardrailBlocked,
+                "{name} {label} protected guardrail"
+            );
+        }
+    }
+}
+
+#[test]
+fn compiler_keeps_migration_error_for_a_rejected_written_step_outside_protected_mode() {
+    // The written text has an unterminated block comment, but its decoded reading
+    // is destructive. A protected plan without the destructive override keeps the
+    // destructive empty step so the guardrail blocks it; every other plan (open,
+    // `allow_destructive`, and protected with `allow_destructive`) keeps the base
+    // `MIGRATION_ERROR` instead of silently planning a step that stores no
+    // statements.
+    let body = "MATCH (n:ZzStored) /* x \\u002a\\u002f DELETE n";
+    let mut chains: Vec<(&str, MigrationChain)> = vec![(
+        "inline",
+        MigrationChain {
+            revisions: vec![pgq_test_loaded(
+                "0001_raw",
+                None,
+                vec![MigrationStep::Raw {
+                    dialect: Some("cypher".to_string()),
+                    statement: Some(body.to_string()),
+                    statements: Vec::new(),
+                    statements_by_dialect: BTreeMap::new(),
+                    safety: None,
+                }],
+                Vec::new(),
+            )],
+        },
+    )];
+    let rawfile_dir = tempdir().expect("tempdir");
+    fs::write(rawfile_dir.path().join("step.cypher"), format!("{body}\n")).unwrap();
+    write_json(
+        rawfile_dir.path(),
+        "0001_raw.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_raw".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::RawFile {
+                dialect: Some("cypher".to_string()),
+                path: "step.cypher".to_string(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+    chains.push((
+        "raw_file",
+        load_migrations_dir(rawfile_dir.path()).expect("load rawfile chain"),
+    ));
+    let standalone_dir = tempdir().expect("tempdir");
+    fs::write(
+        standalone_dir.path().join("0001_raw.cypher"),
+        format!("// @voyager id: 0001_raw\n// @voyager dialect: cypher\n{body}\n"),
+    )
+    .unwrap();
+    chains.push((
+        "standalone",
+        load_migrations_dir(standalone_dir.path()).expect("load standalone chain"),
+    ));
+
+    for (label, chain) in &chains {
+        let open_opts = CompileMigrationOptions::default();
+        let open_err = compile_plan(
+            chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::Neo4jCommunity,
+            &open_opts,
+        )
+        .expect_err("non-protected plan must keep the base error");
+        assert_eq!(open_err.code(), ErrorCode::MigrationError, "{label}");
+
+        let allow_opts = CompileMigrationOptions {
+            allow_destructive: true,
+            ..CompileMigrationOptions::default()
+        };
+        let allow_err = compile_plan(
+            chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::Neo4jCommunity,
+            &allow_opts,
+        )
+        .expect_err("non-protected plan with allow_destructive must keep the base error");
+        assert_eq!(allow_err.code(), ErrorCode::MigrationError, "{label}");
+
+        let protected_allow_opts = CompileMigrationOptions {
+            protected: true,
+            allow_destructive: true,
+            ..CompileMigrationOptions::default()
+        };
+        let protected_allow_err = compile_plan(
+            chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::Neo4jCommunity,
+            &protected_allow_opts,
+        )
+        .expect_err("protected plan with allow_destructive must keep the base error");
+        assert_eq!(
+            protected_allow_err.code(),
+            ErrorCode::MigrationError,
+            "{label}"
+        );
+
+        let protected_opts = CompileMigrationOptions {
+            protected: true,
+            ..CompileMigrationOptions::default()
+        };
+        let protected = compile_plan(
+            chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::Neo4jCommunity,
+            &protected_opts,
+        )
+        .expect("compile protected plan");
+        let step = &protected.revisions[0].steps[0];
+        assert_eq!(step.safety, StepSafety::Destructive, "{label}");
+        assert!(step.statements.is_empty(), "{label}");
+        assert_eq!(
+            check_plan_guardrails(&protected, &protected_opts)
+                .expect_err("protected mode must block")
+                .code(),
+            ErrorCode::MigrationGuardrailBlocked,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn compiler_never_plans_an_applyable_step_without_statements() {
+    // The apply loop walks a step's statements, so a step that stores none would
+    // record the revision after running nothing. Only a protected plan without
+    // the destructive override may hold the empty destructive step that lets the
+    // guardrail report the class, and that plan is refused before it is applied.
+    let bodies = [
+        "MATCH (n:ZzStored) /* x \\u002a\\u002f DELETE n",
+        "MATCH (n:ZzStored) \\u0044ELETE n // note \\u000a'",
+        "MATCH (n:ZzStored) /* \\u002a\\u002f\\u002f\\u002f */ \\u0044ELETE n",
+        "MATCH (n:ZzStored) RETURN n",
+        "MATCH (n:ZzStored) RETURN n; MATCH (m:ZzStored) RETURN m",
+    ];
+    let option_sets = [
+        ("open", CompileMigrationOptions::default()),
+        (
+            "allow",
+            CompileMigrationOptions {
+                allow_destructive: true,
+                ..CompileMigrationOptions::default()
+            },
+        ),
+        (
+            "protected",
+            CompileMigrationOptions {
+                protected: true,
+                ..CompileMigrationOptions::default()
+            },
+        ),
+        (
+            "protected_allow",
+            CompileMigrationOptions {
+                protected: true,
+                allow_destructive: true,
+                ..CompileMigrationOptions::default()
+            },
+        ),
+    ];
+
+    for body in bodies {
+        let mut chains: Vec<(&str, MigrationChain)> = vec![(
+            "inline",
+            MigrationChain {
+                revisions: vec![pgq_test_loaded(
+                    "0001_raw",
+                    None,
+                    vec![MigrationStep::Raw {
+                        dialect: Some("cypher".to_string()),
+                        statement: Some(body.to_string()),
+                        statements: Vec::new(),
+                        statements_by_dialect: BTreeMap::new(),
+                        safety: None,
+                    }],
+                    Vec::new(),
+                )],
+            },
+        )];
+        let rawfile_dir = tempdir().expect("tempdir");
+        fs::write(rawfile_dir.path().join("step.cypher"), format!("{body}\n")).unwrap();
+        write_json(
+            rawfile_dir.path(),
+            "0001_raw.json",
+            &MigrationRevision {
+                schema_version: MIGRATION_SCHEMA_VERSION,
+                id: "0001_raw".to_string(),
+                parent: None,
+                description: None,
+                upgrade: vec![MigrationStep::RawFile {
+                    dialect: Some("cypher".to_string()),
+                    path: "step.cypher".to_string(),
+                    safety: None,
+                }],
+                downgrade: Vec::new(),
+            },
+        );
+        chains.push((
+            "raw_file",
+            load_migrations_dir(rawfile_dir.path()).expect("load rawfile chain"),
+        ));
+        let standalone_dir = tempdir().expect("tempdir");
+        fs::write(
+            standalone_dir.path().join("0001_raw.cypher"),
+            format!("// @voyager id: 0001_raw\n// @voyager dialect: cypher\n{body}\n"),
+        )
+        .unwrap();
+        chains.push((
+            "standalone",
+            load_migrations_dir(standalone_dir.path()).expect("load standalone chain"),
+        ));
+
+        for (label, chain) in &chains {
+            for (options_label, opts) in &option_sets {
+                let plan = match compile_plan(
+                    chain,
+                    MigrationDirection::Upgrade,
+                    None,
+                    None,
+                    EngineTarget::Neo4jCommunity,
+                    opts,
+                ) {
+                    Ok(plan) => plan,
+                    // A refused plan never reaches the apply loop.
+                    Err(err) => {
+                        assert_eq!(
+                            err.code(),
+                            ErrorCode::MigrationError,
+                            "{body:?} {label} {options_label}"
+                        );
+                        continue;
+                    }
+                };
+                let applyable = check_plan_guardrails(&plan, opts).is_ok();
+                for revision in &plan.revisions {
+                    for step in &revision.steps {
+                        if !step.statements.is_empty() {
+                            continue;
+                        }
+                        assert!(
+                            !applyable,
+                            "{body:?} {label} {options_label} planned an applyable step without statements: {:?}",
+                            step.description
+                        );
+                        assert_eq!(
+                            step.safety,
+                            StepSafety::Destructive,
+                            "{body:?} {label} {options_label} empty step safety"
+                        );
+                        assert!(
+                            opts.protected && !opts.allow_destructive,
+                            "{body:?} {label} {options_label} empty step is only allowed on a protected plan without the destructive override"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compiler_keeps_multi_statement_plans_when_escapes_only_change_whitespace() {
+    let plan_for = |stmt: &str| {
+        let chain = MigrationChain {
+            revisions: vec![pgq_test_loaded(
+                "0001_raw",
+                None,
+                vec![MigrationStep::Raw {
+                    dialect: Some("cypher".to_string()),
+                    statement: Some(stmt.to_string()),
+                    statements: Vec::new(),
+                    statements_by_dialect: BTreeMap::new(),
+                    safety: None,
+                }],
+                Vec::new(),
+            )],
+        };
+        compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            EngineTarget::Neo4jCommunity,
+            &CompileMigrationOptions::default(),
+        )
+        .expect("compile")
+        .revisions[0]
+            .steps[0]
+            .clone()
+    };
+
+    for (statement, expected) in [
+        (
+            "MATCH (n:Zz) RETURN n\\u0020; MATCH (m:Zz) RETURN m",
+            vec!["MATCH (n:Zz) RETURN n\\u0020", "MATCH (m:Zz) RETURN m"],
+        ),
+        (
+            "MATCH (n:Zz) RETURN n\\u0009; MATCH (m:Zz) RETURN m",
+            vec!["MATCH (n:Zz) RETURN n\\u0009", "MATCH (m:Zz) RETURN m"],
+        ),
+        (
+            "MATCH (n:Zz) RETURN n\\u000a; MATCH (m:Zz) RETURN m",
+            vec!["MATCH (n:Zz) RETURN n\\u000a", "MATCH (m:Zz) RETURN m"],
+        ),
+        (
+            "MATCH (n:Zz) RETURN n\\u000d; MATCH (m:Zz) RETURN m",
+            vec!["MATCH (n:Zz) RETURN n\\u000d", "MATCH (m:Zz) RETURN m"],
+        ),
+        (
+            "MATCH (n:Zz) RETURN n; \\u000aMATCH (m:Zz) RETURN m",
+            vec!["MATCH (n:Zz) RETURN n", "\\u000aMATCH (m:Zz) RETURN m"],
+        ),
+    ] {
+        let step = plan_for(statement);
+        assert_eq!(
+            step.statements,
+            expected
+                .iter()
+                .map(|stmt| stmt.to_string())
+                .collect::<Vec<_>>(),
+            "{statement:?} must plan the same statements as the written text"
+        );
+        assert_eq!(step.safety, StepSafety::Caution, "{statement:?}");
+    }
+
+    // The same rule applies to a raw Cypher file body.
+    let rawfile_dir = tempdir().expect("tempdir");
+    let body = "MATCH (n:Zz) RETURN n\\u0020; MATCH (m:Zz) RETURN m";
+    fs::write(rawfile_dir.path().join("step.cypher"), body).unwrap();
+    write_json(
+        rawfile_dir.path(),
+        "0001_multi.json",
+        &MigrationRevision {
+            schema_version: MIGRATION_SCHEMA_VERSION,
+            id: "0001_multi".to_string(),
+            parent: None,
+            description: None,
+            upgrade: vec![MigrationStep::RawFile {
+                dialect: Some("cypher".to_string()),
+                path: "step.cypher".to_string(),
+                safety: None,
+            }],
+            downgrade: Vec::new(),
+        },
+    );
+    let chain = load_migrations_dir(rawfile_dir.path()).expect("load rawfile chain");
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Neo4jCommunity,
+        &CompileMigrationOptions::default(),
+    )
+    .expect("compile rawfile");
+    assert_eq!(
+        plan.revisions[0].steps[0].statements,
+        vec![
+            "MATCH (n:Zz) RETURN n\\u0020".to_string(),
+            "MATCH (m:Zz) RETURN m".to_string()
+        ],
+        "raw Cypher file must keep both written statements"
+    );
+}
+
+#[test]
+fn compiler_classifies_a_whole_step_when_one_statement_does_not_decode() {
+    let stmt = "RETURN 1 AS 'a\\u0027b'; MATCH (m:Zz) // note \\u000aDELETE m";
+    let chain = MigrationChain {
+        revisions: vec![pgq_test_loaded(
+            "0001_raw",
+            None,
+            vec![MigrationStep::Raw {
+                dialect: Some("cypher".to_string()),
+                statement: Some(stmt.to_string()),
+                statements: Vec::new(),
+                statements_by_dialect: BTreeMap::new(),
+                safety: None,
+            }],
+            Vec::new(),
+        )],
+    };
+    let opts = CompileMigrationOptions {
+        protected: true,
+        ..CompileMigrationOptions::default()
+    };
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Neo4jCommunity,
+        &opts,
+    )
+    .expect("compile");
+    let step = &plan.revisions[0].steps[0];
+    assert_eq!(
+        step.statements,
+        vec![
+            "RETURN 1 AS 'a\\u0027b'".to_string(),
+            "MATCH (m:Zz)".to_string()
+        ],
+        "the plan stores the written split"
+    );
+    assert_eq!(
+        step.safety,
+        StepSafety::Destructive,
+        "the decodable written piece still adds its destructive flag"
+    );
+    assert_eq!(
+        check_plan_guardrails(&plan, &opts)
+            .expect_err("protected mode must block")
+            .code(),
+        ErrorCode::MigrationGuardrailBlocked
+    );
+}
+
+#[test]
+fn compiler_keeps_string_literal_statements_that_do_not_decode_as_written() {
+    // Memgraph and FalkorDB decode the escape inside the string literal, but the
+    // written text is still two valid statements and must stay two statements.
+    for (dialect, stmt) in [
+        (
+            Some("memgraph"),
+            "RETURN 1 AS x, 'a\\u0027b' AS y; RETURN 2 AS z",
+        ),
+        (
+            Some("falkordb"),
+            "RETURN 1 AS x, 'a\\u0027b' AS y; RETURN 2 AS z",
+        ),
+        (
+            Some("memgraph"),
+            "RETURN 1 AS x, \"a\\u0022b\" AS y; RETURN 2 AS z",
+        ),
+        (
+            Some("falkordb"),
+            "RETURN 1 AS x, \"a\\u0022b\" AS y; RETURN 2 AS z",
+        ),
+        (None, "RETURN 1 AS x, 'a\\u0027b' AS y; RETURN 2 AS z"),
+    ] {
+        let chain = MigrationChain {
+            revisions: vec![pgq_test_loaded(
+                "0001_raw",
+                None,
+                vec![MigrationStep::Raw {
+                    dialect: dialect.map(str::to_string),
+                    statement: Some(stmt.to_string()),
+                    statements: Vec::new(),
+                    statements_by_dialect: BTreeMap::new(),
+                    safety: None,
+                }],
+                Vec::new(),
+            )],
+        };
+        let target = match dialect {
+            Some("memgraph") => EngineTarget::Memgraph,
+            Some("falkordb") => EngineTarget::FalkorDb,
+            _ => EngineTarget::Memgraph,
+        };
+        let plan = compile_plan(
+            &chain,
+            MigrationDirection::Upgrade,
+            None,
+            None,
+            target,
+            &CompileMigrationOptions::default(),
+        )
+        .expect("compile");
+        let step = &plan.revisions[0].steps[0];
+        let expected_first = stmt.split("; ").next().unwrap();
+        assert_eq!(
+            step.statements,
+            vec![expected_first.to_string(), "RETURN 2 AS z".to_string()],
+            "{dialect:?} {stmt:?}"
+        );
+        assert_eq!(step.safety, StepSafety::Caution, "{dialect:?} {stmt:?}");
+    }
 }
 
 #[test]
