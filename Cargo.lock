@@ -2879,6 +2879,7 @@ dependencies = [
  "tracing",
  "unicode-width",
  "voyager-drivers",
+ "voyager-lex",
  "voyager-ogm",
 ]
 

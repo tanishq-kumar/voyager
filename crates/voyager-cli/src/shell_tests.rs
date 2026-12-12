@@ -14,71 +14,538 @@ fn test_out() -> OutputWriter {
     ))
 }
 
+fn session_dialect(dialect: DialectConfig) -> Arc<RwLock<DialectConfig>> {
+    Arc::new(RwLock::new(dialect))
+}
+
 #[test]
 fn statement_terminator_ignores_strings_comments_and_dollar_quotes() {
-    assert!(statement_terminated("RETURN 1;"));
-    assert!(statement_terminated("RETURN 1;   "));
-    assert!(statement_terminated("RETURN 1; // done"));
-    assert!(statement_terminated("RETURN 1; /* done */"));
-    assert!(!statement_terminated("RETURN ';'"));
-    assert!(!statement_terminated("MATCH (n) WHERE n.name = 'x;"));
-    assert!(!statement_terminated("RETURN 1 // ; not a terminator"));
-    assert!(!statement_terminated("/* ; */ RETURN 1"));
-    assert!(!statement_terminated("RETURN 1"));
+    let cypher = DialectConfig::CYPHER_NEO4J;
+    assert!(statement_terminated("RETURN 1;", cypher));
+    assert!(statement_terminated("RETURN 1;   ", cypher));
+    assert!(statement_terminated("RETURN 1; // done", cypher));
+    assert!(statement_terminated("RETURN 1; /* done */", cypher));
+    assert!(!statement_terminated("RETURN ';'", cypher));
+    assert!(!statement_terminated(
+        "MATCH (n) WHERE n.name = 'x;",
+        cypher
+    ));
+    assert!(!statement_terminated(
+        "RETURN 1 // ; not a terminator",
+        cypher
+    ));
+    assert!(!statement_terminated("/* ; */ RETURN 1", cypher));
+    assert!(!statement_terminated("RETURN 1", cypher));
     assert!(statement_terminated(
-        "SELECT * FROM cypher('g', $$ RETURN 1; $$) AS (x agtype);"
+        "SELECT * FROM cypher('g', $$ RETURN 1; $$) AS (x agtype);",
+        DialectConfig::sql_postgres_age(true)
     ));
 }
 
 #[test]
 fn dollar_quote_scanner_matches_the_opening_tag_and_identifier_dollars() {
-    assert!(statement_terminated("SELECT $$a$x$b$$ AS v;"));
+    let sql = DialectConfig::SQL_POSTGRES;
+    assert!(statement_terminated("SELECT $$a$x$b$$ AS v;", sql));
     assert_eq!(
-        strip_terminator("SELECT $$a$x$;$$ AS v;"),
+        strip_terminator("SELECT $$a$x$;$$ AS v;", sql),
         "SELECT $$a$x$;$$ AS v"
     );
-    assert!(!statement_terminated("SELECT $tag$..$other$..$tag$"));
-    assert!(statement_terminated("SELECT $tag$..$other$..$tag$;"));
-    assert_eq!(statement_count("SELECT $$a$x$b$$ AS v"), 1);
-    assert!(!statement_terminated("RETURN foo$tag$bar"));
-    assert!(statement_terminated("RETURN foo$tag$bar;"));
-    assert_eq!(statement_count("RETURN foo$tag$bar"), 1);
+    assert!(!statement_terminated("SELECT $tag$..$other$..$tag$", sql));
+    assert!(statement_terminated("SELECT $tag$..$other$..$tag$;", sql));
+    assert_eq!(statement_count("SELECT $$a$x$b$$ AS v", sql), 1);
+    assert!(!statement_terminated("RETURN foo$tag$bar", sql));
+    assert!(statement_terminated("RETURN foo$tag$bar;", sql));
+    assert_eq!(statement_count("RETURN foo$tag$bar", sql), 1);
 }
 
 #[test]
 fn scanner_handles_escape_strings_and_nested_block_comments() {
-    assert!(statement_terminated(r"SELECT E'a\';';"));
+    let sql = DialectConfig::SQL_POSTGRES;
+    assert!(statement_terminated(r"SELECT E'a\';';", sql));
     assert!(statement_terminated(
-        "SELECT 1 /* outer /* inner */ still outer */;"
+        "SELECT 1 /* outer /* inner */ still outer */;",
+        sql
     ));
     assert!(!statement_terminated(
-        "SELECT 1 /* outer /* inner */ still outer */"
+        "SELECT 1 /* outer /* inner */ still outer */",
+        sql
     ));
 }
 
 #[test]
 fn scanner_counts_top_level_statements_and_ignores_trailing_comments() {
-    assert_eq!(statement_count("SELECT 1; SELECT 2"), 2);
-    assert_eq!(statement_count("SELECT 1; -- trailing"), 1);
-    assert_eq!(statement_count("SELECT 1; /* trailing */"), 1);
-    assert_eq!(statement_count("-- only a comment\n;"), 0);
-    assert_eq!(statement_count("SELECT 1;; SELECT 2;"), 2);
+    let cypher = DialectConfig::CYPHER_NEO4J;
+    assert_eq!(statement_count("SELECT 1; SELECT 2", cypher), 2);
+    assert_eq!(statement_count("SELECT 1; // trailing", cypher), 1);
+    assert_eq!(statement_count("SELECT 1; /* trailing */", cypher), 1);
+    assert_eq!(statement_count("// only a comment\n;", cypher), 0);
+    assert_eq!(statement_count("SELECT 1;; SELECT 2;", cypher), 2);
+    let sql = DialectConfig::SQL_POSTGRES;
+    assert_eq!(statement_count("SELECT 1; -- trailing", sql), 1);
+    assert_eq!(statement_count("-- only a comment\n;", sql), 0);
 }
 
 #[test]
 fn strip_terminator_removes_only_the_submitting_semicolon() {
-    assert_eq!(strip_terminator("RETURN 1;"), "RETURN 1");
-    assert_eq!(strip_terminator("RETURN 1; // done"), "RETURN 1 // done");
-    assert_eq!(strip_terminator("RETURN ';';"), "RETURN ';'");
+    let cypher = DialectConfig::CYPHER_NEO4J;
+    assert_eq!(strip_terminator("RETURN 1;", cypher), "RETURN 1");
     assert_eq!(
-        strip_terminator("SELECT * FROM cypher('g', $$ RETURN 1; $$) AS (x agtype);"),
+        strip_terminator("RETURN 1; // done", cypher),
+        "RETURN 1 // done"
+    );
+    assert_eq!(strip_terminator("RETURN ';';", cypher), "RETURN ';'");
+    let age = DialectConfig::sql_postgres_age(true);
+    assert_eq!(
+        strip_terminator(
+            "SELECT * FROM cypher('g', $$ RETURN 1; $$) AS (x agtype);",
+            age
+        ),
         "SELECT * FROM cypher('g', $$ RETURN 1; $$) AS (x agtype)"
     );
 }
 
 #[test]
+fn cypher_double_dash_is_an_operator_not_a_line_comment() {
+    for dialect in [
+        DialectConfig::CYPHER_NEO4J,
+        DialectConfig::CYPHER_MEMGRAPH,
+        DialectConfig::CYPHER_FALKORDB,
+    ] {
+        assert!(statement_terminated("MATCH (a)--(b) RETURN a;", dialect));
+        assert!(!statement_terminated("MATCH (a)--(b) RETURN a", dialect));
+        assert_eq!(
+            strip_terminator("MATCH (a)--(b) RETURN a;", dialect),
+            "MATCH (a)--(b) RETURN a"
+        );
+    }
+    let sql = DialectConfig::SQL_POSTGRES;
+    assert!(!statement_terminated("SELECT 1 -- ; still a comment", sql));
+    assert!(statement_terminated("SELECT 1; -- trailing", sql));
+}
+
+#[test]
+fn shell_dialect_maps_every_protocol_dialect_product_and_scs_arm() {
+    use voyager_drivers::DatabaseProtocol as P;
+
+    let cases = [
+        (
+            P::Postgres,
+            "cypher",
+            false,
+            None,
+            true,
+            DialectConfig::sql_postgres(true),
+        ),
+        (
+            P::Postgres,
+            "sql_pgq",
+            false,
+            None,
+            false,
+            DialectConfig::sql_postgres(false),
+        ),
+        (
+            P::Postgres,
+            "iso_gql",
+            false,
+            None,
+            true,
+            DialectConfig::sql_postgres(true),
+        ),
+        (
+            P::Postgres,
+            "age",
+            true,
+            None,
+            true,
+            DialectConfig::sql_postgres_age(true),
+        ),
+        (
+            P::Postgres,
+            "age",
+            true,
+            None,
+            false,
+            DialectConfig::sql_postgres_age(false),
+        ),
+        (
+            P::Postgres,
+            "iso_gql",
+            true,
+            None,
+            false,
+            DialectConfig::sql_postgres_age(false),
+        ),
+        (
+            P::DuckDb,
+            "cypher",
+            false,
+            None,
+            true,
+            DialectConfig::SQL_DUCKDB,
+        ),
+        (
+            P::DuckDb,
+            "duck_pgq",
+            false,
+            None,
+            true,
+            DialectConfig::SQL_DUCKPGQ,
+        ),
+        (
+            P::DuckDb,
+            "duckpgq",
+            false,
+            None,
+            true,
+            DialectConfig::SQL_DUCKPGQ,
+        ),
+        (
+            P::Redis,
+            "cypher",
+            false,
+            None,
+            true,
+            DialectConfig::CYPHER_FALKORDB,
+        ),
+        (
+            P::Redis,
+            "iso_gql",
+            false,
+            None,
+            true,
+            DialectConfig::CYPHER_FALKORDB,
+        ),
+        (
+            P::Bolt,
+            "iso_gql",
+            false,
+            None,
+            true,
+            DialectConfig::ISO_GQL,
+        ),
+        (P::Bolt, "gql", false, None, true, DialectConfig::ISO_GQL),
+        (
+            P::Bolt,
+            "memgraph",
+            false,
+            Some("Neo4j"),
+            true,
+            DialectConfig::CYPHER_MEMGRAPH,
+        ),
+        (
+            P::Bolt,
+            "falkordb",
+            false,
+            Some("Neo4j"),
+            true,
+            DialectConfig::CYPHER_FALKORDB,
+        ),
+        (
+            P::Bolt,
+            "falkor",
+            false,
+            Some("Neo4j"),
+            true,
+            DialectConfig::CYPHER_FALKORDB,
+        ),
+        (
+            P::Bolt,
+            "cypher",
+            false,
+            Some("Memgraph/2.20.0"),
+            true,
+            DialectConfig::CYPHER_MEMGRAPH,
+        ),
+        (
+            P::Bolt,
+            "cypher",
+            false,
+            Some("FalkorDB"),
+            true,
+            DialectConfig::CYPHER_FALKORDB,
+        ),
+        (
+            P::Bolt,
+            "  Cypher ",
+            false,
+            Some("Neo4j/5.26.0"),
+            true,
+            DialectConfig::CYPHER_NEO4J,
+        ),
+        (
+            P::Bolt,
+            "cypher",
+            false,
+            None,
+            true,
+            DialectConfig::CYPHER_NEO4J,
+        ),
+        (
+            P::Bolt,
+            "cypher_25",
+            false,
+            Some("Memgraph"),
+            true,
+            DialectConfig::CYPHER_NEO4J,
+        ),
+    ];
+    for (protocol, dialect, age, product, scs, expected) in cases {
+        assert_eq!(
+            shell_dialect_for(protocol, dialect, age, product, scs),
+            expected,
+            "{protocol:?} {dialect} age={age} product={product:?} scs={scs}"
+        );
+    }
+}
+
+#[test]
+fn age_iso_gql_override_is_ignored_so_a_dollar_quoted_body_is_one_statement() {
+    let dialect = shell_dialect_for(
+        voyager_drivers::DatabaseProtocol::Postgres,
+        "iso_gql",
+        true,
+        None,
+        true,
+    );
+    assert_eq!(dialect, DialectConfig::sql_postgres_age(true));
+    let statement = "SELECT * FROM cypher('g', $$ MATCH (n) RETURN n; $$) AS (n agtype);";
+    assert_eq!(statement_count(statement, dialect), 1);
+    assert!(statement_terminated(statement, dialect));
+}
+
+#[test]
+fn standard_conforming_strings_reload_trigger_follows_set_and_transaction_keywords() {
+    let sql = DialectConfig::SQL_POSTGRES;
+    for text in [
+        "SET standard_conforming_strings = off;",
+        "  set standard_conforming_strings = off;",
+        "-- comment\nRESET standard_conforming_strings;",
+        "/* c */ COMMIT;",
+        "ROLLBACK;",
+        "ABORT;",
+        "END;",
+        "DISCARD ALL;",
+        "  discard all;",
+        "SELECT set_config('standard_conforming_strings', 'off', false);",
+        "SELECT SET_CONFIG('standard_conforming_strings', 'off', false);",
+        "SELECT pg_catalog.set_config('standard_conforming_strings', 'off', false);",
+    ] {
+        assert!(
+            should_reload_standard_conforming_strings(text, sql),
+            "{text:?} must trigger a re-read"
+        );
+    }
+    for text in [
+        "SELECT 1;",
+        "BEGIN;",
+        "CREATE TABLE t (id int);",
+        "SETTING up;",
+        "SELECT 'set_config' AS x;",
+        "SELECT \"set_config\" FROM t;",
+        "-- set_config in a comment\nSELECT 1;",
+    ] {
+        assert!(
+            !should_reload_standard_conforming_strings(text, sql),
+            "{text:?} must not trigger a re-read"
+        );
+    }
+}
+
+#[test]
+fn connection_level_failures_trigger_a_session_settings_reload() {
+    use voyager_drivers::NetError;
+
+    for error in [
+        NetError::ConnectionFailed("reset by peer".into()),
+        NetError::Closed("connection closed".into()),
+        NetError::IoError(std::io::Error::other("socket")),
+        NetError::ProtocolError("framing".into()),
+        NetError::TlsError("handshake".into()),
+    ] {
+        assert!(is_connection_level_error(&error), "{error:?}");
+    }
+    for error in [
+        NetError::ExecutionError("syntax error".into()),
+        NetError::DatabaseError(Box::new(voyager_drivers::DatabaseErrorDetails::new(
+            "bad query",
+        ))),
+        NetError::Timeout("query timeout".into()),
+        NetError::Cancelled("by user".into()),
+        NetError::PoolExhausted("waiting".into()),
+        NetError::AuthenticationFailed("bad password".into()),
+    ] {
+        assert!(!is_connection_level_error(&error), "{error:?}");
+    }
+}
+
+#[test]
+fn profile_labels_the_lexer_rules_in_use() {
+    assert_eq!(
+        lexer_label(DialectConfig::SQL_POSTGRES),
+        "postgresql (standard_conforming_strings on)"
+    );
+    assert_eq!(
+        lexer_label(DialectConfig::SQL_POSTGRES_SCS_OFF),
+        "postgresql (standard_conforming_strings off)"
+    );
+    assert_eq!(
+        lexer_label(DialectConfig::sql_postgres_age(true)),
+        "apache age (standard_conforming_strings on)"
+    );
+    assert_eq!(
+        lexer_label(DialectConfig::sql_postgres_age(false)),
+        "apache age (standard_conforming_strings off)"
+    );
+    assert_eq!(lexer_label(DialectConfig::SQL_DUCKDB), "duckdb");
+    assert_eq!(lexer_label(DialectConfig::CYPHER_FALKORDB), "falkordb");
+    assert_eq!(lexer_label(DialectConfig::ISO_GQL), "iso_gql");
+    assert_eq!(lexer_label(DialectConfig::CYPHER_NEO4J), "cypher");
+    assert_eq!(lexer_label(DialectConfig::CYPHER_MEMGRAPH), "cypher");
+}
+
+#[test]
+fn explicit_falkordb_dialect_wins_over_the_neo4j_server_product() {
+    let dialect = shell_dialect_for(
+        voyager_drivers::DatabaseProtocol::Bolt,
+        "falkordb",
+        false,
+        Some("Neo4j/5.26.0"),
+        true,
+    );
+    assert_eq!(dialect, DialectConfig::CYPHER_FALKORDB);
+    assert_ne!(dialect, DialectConfig::CYPHER_NEO4J);
+    let alias = shell_dialect_for(
+        voyager_drivers::DatabaseProtocol::Bolt,
+        "falkor",
+        false,
+        Some("Neo4j"),
+        true,
+    );
+    assert_eq!(alias, DialectConfig::CYPHER_FALKORDB);
+    let inferred = shell_dialect_for(
+        voyager_drivers::DatabaseProtocol::Bolt,
+        "cypher",
+        false,
+        Some("Neo4j/5.26.0"),
+        true,
+    );
+    assert_eq!(inferred, DialectConfig::CYPHER_NEO4J);
+}
+
+#[test]
+fn statement_buffer_uses_the_current_session_dialect() {
+    let mut buffer = StatementBuffer::new(DialectConfig::SQL_POSTGRES);
+    assert!(buffer.push(r"SELECT 'a\'' AS x;").is_none());
+    buffer.clear();
+    buffer.set_dialect(DialectConfig::SQL_POSTGRES_SCS_OFF);
+    assert_eq!(
+        buffer.push(r"SELECT 'a\'' AS x;").as_deref(),
+        Some(r"SELECT 'a\'' AS x")
+    );
+}
+
+#[test]
+fn non_breaking_space_terminates_only_where_it_is_whitespace() {
+    for sql in [
+        DialectConfig::SQL_POSTGRES,
+        DialectConfig::SQL_POSTGRES_SCS_OFF,
+        DialectConfig::sql_postgres_age(true),
+        DialectConfig::CYPHER_FALKORDB,
+    ] {
+        assert!(
+            !statement_terminated("SELECT 1;\u{00a0}", sql),
+            "{sql:?} must not accept NBSP as whitespace"
+        );
+    }
+    for cypher in [
+        DialectConfig::CYPHER_NEO4J,
+        DialectConfig::CYPHER_MEMGRAPH,
+        DialectConfig::ISO_GQL,
+    ] {
+        assert!(
+            statement_terminated("RETURN 1;\u{00a0}", cypher),
+            "{cypher:?} treats NBSP as whitespace"
+        );
+    }
+}
+
+#[test]
+fn block_comments_follow_each_engines_nesting_rule() {
+    for sql in [DialectConfig::SQL_POSTGRES, DialectConfig::SQL_DUCKDB] {
+        assert!(!statement_terminated("SELECT 1 /* a /* b */ ;", sql));
+        assert!(statement_terminated("SELECT 1 /* a /* b */ */;", sql));
+    }
+    for cypher in [
+        DialectConfig::CYPHER_NEO4J,
+        DialectConfig::CYPHER_MEMGRAPH,
+        DialectConfig::CYPHER_FALKORDB,
+        DialectConfig::ISO_GQL,
+    ] {
+        assert!(statement_terminated("SELECT 1 /* a /* b */ ;", cypher));
+    }
+}
+
+#[test]
+fn postgres_string_prefixes_and_standard_conforming_strings_decide_escapes() {
+    let scs_on = DialectConfig::SQL_POSTGRES;
+    let scs_off = DialectConfig::SQL_POSTGRES_SCS_OFF;
+    assert!(statement_terminated(r"SELECT E'a\';';", scs_on));
+    assert!(statement_terminated(r"SELECT E'a\';';", scs_off));
+    assert!(statement_terminated(r"SELECT 'a\';';", scs_off));
+    assert!(!statement_terminated(r"SELECT 'a\';';", scs_on));
+    for prefixed in [
+        "SELECT U&'d\\0061t\\+000061';",
+        "SELECT B'1010';",
+        "SELECT X'1f';",
+        "SELECT N'text';",
+    ] {
+        assert!(statement_terminated(prefixed, scs_on), "{prefixed}");
+    }
+}
+
+#[test]
+fn unterminated_constructs_are_never_complete() {
+    let sql = DialectConfig::SQL_POSTGRES;
+    for text in [
+        "SELECT 'unterminated",
+        "SELECT \"unterminated",
+        "SELECT $$unterminated",
+        "SELECT /* unterminated",
+    ] {
+        assert!(!statement_terminated(text, sql), "{text}");
+    }
+    let cypher = DialectConfig::CYPHER_NEO4J;
+    for text in [
+        "RETURN 'unterminated",
+        "RETURN \"unterminated",
+        "RETURN `unterminated",
+        "RETURN /* unterminated",
+    ] {
+        assert!(!statement_terminated(text, cypher), "{text}");
+    }
+}
+
+#[test]
+fn crlf_line_endings_follow_the_dialect_comment_rules() {
+    let sql = DialectConfig::SQL_POSTGRES;
+    assert!(statement_terminated("SELECT 1; -- comment\r\n", sql));
+    assert!(!statement_terminated("SELECT 1 -- comment ;\r\n", sql));
+    assert!(statement_terminated("SELECT 1 -- comment\r\n;", sql));
+    let cypher = DialectConfig::CYPHER_NEO4J;
+    assert!(statement_terminated("MATCH (a)--(b)\r\nRETURN a;", cypher));
+    assert!(statement_terminated("RETURN 1; // comment\r\n", cypher));
+    // A bare `\r` ends a `//` comment on Neo4j but not on FalkorDB, which is
+    // the preset difference the bare-`bolt://` product mapping must preserve.
+    let falkor = DialectConfig::CYPHER_FALKORDB;
+    let car = "RETURN 1; // comment\rRETURN 1 AS x;";
+    assert_eq!(statement_count(car, falkor), 1);
+    assert_eq!(statement_count(car, cypher), 2);
+}
+
+#[test]
 fn statement_buffer_accumulates_until_a_terminator() {
-    let mut buffer = StatementBuffer::new();
+    let mut buffer = StatementBuffer::new(DialectConfig::CYPHER_NEO4J);
     assert_eq!(buffer.push("MATCH (n)"), None);
     assert_eq!(
         buffer.push("RETURN n.name;"),
@@ -88,6 +555,137 @@ fn statement_buffer_accumulates_until_a_terminator() {
     assert_eq!(buffer.push(";"), None);
     assert!(buffer.is_empty());
     assert_eq!(buffer.push("RETURN 1;"), Some("RETURN 1".into()));
+}
+
+#[test]
+fn statement_buffer_uses_the_engine_lexical_rules() {
+    let mut cypher_buffer = StatementBuffer::new(DialectConfig::CYPHER_NEO4J);
+    assert_eq!(cypher_buffer.push("MATCH (a)--(b)"), None);
+    assert_eq!(
+        cypher_buffer.push("RETURN a;"),
+        Some("MATCH (a)--(b)\nRETURN a".into())
+    );
+
+    let mut sql_buffer = StatementBuffer::new(DialectConfig::SQL_POSTGRES);
+    assert_eq!(sql_buffer.push("SELECT E'a;"), None);
+    assert_eq!(sql_buffer.push("b';"), Some("SELECT E'a;\nb'".into()));
+
+    let mut dollar_buffer = StatementBuffer::new(DialectConfig::SQL_POSTGRES);
+    assert_eq!(dollar_buffer.push("SELECT $$a;"), None);
+    assert_eq!(dollar_buffer.push("b$$;"), Some("SELECT $$a;\nb$$".into()));
+}
+
+#[test]
+fn buffered_statements_are_never_unterminated() {
+    fn has_unterminated(text: &str, dialect: DialectConfig) -> bool {
+        Lexer::new(text, dialect).any(|token| {
+            matches!(
+                token.kind,
+                TokenKind::Error(
+                    LexErrorKind::UnterminatedString
+                        | LexErrorKind::UnterminatedQuotedIdent
+                        | LexErrorKind::UnterminatedDollarQuote
+                        | LexErrorKind::UnterminatedBlockComment
+                )
+            )
+        })
+    }
+
+    let pieces = [
+        "SELECT",
+        " ",
+        "1",
+        ";",
+        "'",
+        "\"",
+        "`",
+        "$$",
+        "/*",
+        "*/",
+        "--",
+        "//",
+        "\\",
+        "\n",
+        "\r\n",
+        "é",
+        "e\u{301}",
+        "日本語",
+        "\u{00a0}",
+        "\u{200b}",
+    ];
+    let dialects = [
+        DialectConfig::SQL_POSTGRES,
+        DialectConfig::SQL_POSTGRES_SCS_OFF,
+        DialectConfig::SQL_DUCKDB,
+        DialectConfig::CYPHER_NEO4J,
+        DialectConfig::CYPHER_MEMGRAPH,
+        DialectConfig::CYPHER_FALKORDB,
+        DialectConfig::ISO_GQL,
+    ];
+    let mut seed = 0x5eed_u64;
+    for dialect in dialects {
+        for _ in 0..250 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let length = (seed as usize % 12) + 1;
+            let mut text = String::new();
+            for _ in 0..length {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                text.push_str(pieces[seed as usize % pieces.len()]);
+            }
+            let mut buffer = StatementBuffer::new(dialect);
+            for line in text.split_inclusive('\n') {
+                if let Some(statement) = buffer.push(line) {
+                    assert!(
+                        !has_unterminated(&statement, dialect),
+                        "{dialect:?} returned unterminated statement {statement:?} from {text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Engine-complete text from the D1 (line comments), D2 (block-comment
+    // nesting) and D3 (string prefixes and standard_conforming_strings) corpus:
+    // every preset must submit exactly one non-empty statement.
+    let complete = [
+        (DialectConfig::SQL_POSTGRES, "SELECT 1 /* a /* b */ */;"),
+        (DialectConfig::SQL_POSTGRES, "SELECT 1; -- trailing"),
+        (DialectConfig::SQL_POSTGRES, r"SELECT 'a\' AS x;"),
+        (DialectConfig::SQL_POSTGRES_SCS_OFF, r"SELECT 'a\'' AS x;"),
+        (DialectConfig::SQL_POSTGRES_SCS_OFF, r"SELECT E'a\';';"),
+        (DialectConfig::SQL_DUCKDB, "SELECT B'1010' AS x;"),
+        (
+            DialectConfig::sql_postgres_age(true),
+            "SELECT * FROM cypher('g', $$ MATCH (n) RETURN n; $$) AS (n agtype);",
+        ),
+        (DialectConfig::CYPHER_NEO4J, "MATCH (a)--(b) RETURN a;"),
+        (DialectConfig::CYPHER_MEMGRAPH, "MATCH (a)--(b) RETURN a;"),
+        (DialectConfig::CYPHER_FALKORDB, "MATCH (a)--(b) RETURN a;"),
+        (
+            DialectConfig::CYPHER_FALKORDB,
+            "RETURN 1; // no CR\rRETURN 2;",
+        ),
+        (DialectConfig::CYPHER_NEO4J, "SELECT 1 /* a /* b */ ;"),
+        (DialectConfig::CYPHER_NEO4J, r"RETURN 'a\'' AS x;"),
+        (DialectConfig::ISO_GQL, "RETURN 1;"),
+        (DialectConfig::ISO_GQL, "RETURN 1 /* a /* b */;"),
+    ];
+    for (dialect, text) in complete {
+        let mut buffer = StatementBuffer::new(dialect);
+        let statement = buffer
+            .push(text)
+            .unwrap_or_else(|| panic!("{dialect:?} did not submit complete text {text:?}"));
+        assert!(!statement.trim().is_empty(), "{dialect:?} {text:?}");
+        assert_eq!(
+            statement_count(&statement, dialect),
+            1,
+            "{dialect:?} complete text {text:?} produced {statement:?}"
+        );
+        assert!(
+            !has_unterminated(&statement, dialect),
+            "{dialect:?} returned unterminated statement {statement:?}"
+        );
+    }
 }
 
 #[test]
@@ -238,16 +836,10 @@ fn completion_candidates_include_schema_and_meta_commands() {
         properties: vec!["name".into(), "age".into()],
         meta_commands: META_COMMANDS.iter().map(|item| (*item).into()).collect(),
     };
-    assert_eq!(
-        data.candidates("MATCH (n:Per", "MATCH (n:Per".len()),
-        vec!["Person".to_string()]
-    );
-    assert_eq!(
-        data.candidates("MATCH (n)-[:WOR", 16),
-        vec!["WORKS_AT".to_string()]
-    );
-    assert_eq!(data.candidates("RETURN n.na", 11), vec!["name".to_string()]);
-    assert_eq!(data.candidates(":refr", 5), vec![":refresh".to_string()]);
+    assert_eq!(data.schema_matches("Per"), vec!["Person".to_string()]);
+    assert_eq!(data.schema_matches("wor"), vec!["WORKS_AT".to_string()]);
+    assert_eq!(data.schema_matches("na"), vec!["name".to_string()]);
+    assert_eq!(data.meta_matches(":refr"), vec![":refresh".to_string()]);
 }
 
 #[test]
@@ -258,7 +850,10 @@ fn completer_returns_a_suggestion_span_and_value() {
         properties: vec!["name".into()],
         meta_commands: META_COMMANDS.iter().map(|item| (*item).into()).collect(),
     };
-    let mut completer = ShellCompleter::new(Arc::new(RwLock::new(data)));
+    let mut completer = ShellCompleter::new(
+        Arc::new(RwLock::new(data)),
+        session_dialect(DialectConfig::CYPHER_NEO4J),
+    );
     let suggestions = completer.complete("MATCH (n:Per", "MATCH (n:Per".len());
     assert_eq!(suggestions.len(), 1);
     assert_eq!(suggestions[0].value, "Person");
@@ -266,6 +861,56 @@ fn completer_returns_a_suggestion_span_and_value() {
     let meta = completer.complete(":refr", 5);
     assert_eq!(meta[0].value, ":refresh");
     assert_eq!(meta[0].span, Span::new(0, 5));
+}
+
+#[test]
+fn completer_suppresses_query_completions_inside_quoted_or_comment_tokens() {
+    let data = CompletionData {
+        labels: vec!["Person".into()],
+        relationship_types: Vec::new(),
+        properties: vec!["name".into()],
+        meta_commands: META_COMMANDS.iter().map(|item| (*item).into()).collect(),
+    };
+    let mut cypher = ShellCompleter::new(
+        Arc::new(RwLock::new(data.clone())),
+        session_dialect(DialectConfig::CYPHER_NEO4J),
+    );
+    for line in [
+        "RETURN 'Per",
+        "RETURN \"Per",
+        "RETURN `Per",
+        "RETURN /* Per",
+        "RETURN // Per",
+    ] {
+        assert!(cypher.complete(line, line.len()).is_empty(), "{line:?}");
+    }
+    let ok = cypher.complete("RETURN n.na", "RETURN n.na".len());
+    assert_eq!(ok[0].value, "name");
+
+    let mut sql = ShellCompleter::new(
+        Arc::new(RwLock::new(data)),
+        session_dialect(DialectConfig::SQL_POSTGRES),
+    );
+    for line in [
+        "SELECT 'Per",
+        "SELECT \"Per",
+        "SELECT $$Per",
+        "SELECT /* Per",
+        "SELECT -- Per",
+    ] {
+        assert!(sql.complete(line, line.len()).is_empty(), "{line:?}");
+    }
+
+    let mut dollar = ShellCompleter::new(
+        Arc::new(RwLock::new(CompletionData {
+            labels: vec!["Person".into()],
+            relationship_types: Vec::new(),
+            properties: Vec::new(),
+            meta_commands: META_COMMANDS.iter().map(|item| (*item).into()).collect(),
+        })),
+        session_dialect(DialectConfig::SQL_POSTGRES),
+    );
+    assert!(dollar.complete("SELECT $$Per", 12).is_empty());
 }
 
 #[test]
@@ -295,10 +940,10 @@ fn ansi_follows_the_resolved_color_settings() {
 
 #[test]
 fn highlighter_preserves_the_input_text() {
-    let highlighter = KeywordHighlighter::new(keywords_for(
-        "cypher",
-        voyager_drivers::DatabaseProtocol::Bolt,
-    ));
+    let highlighter = KeywordHighlighter::new(
+        keywords_for("cypher", voyager_drivers::DatabaseProtocol::Bolt),
+        session_dialect(DialectConfig::CYPHER_NEO4J),
+    );
     for line in [
         "MATCH (n:Person) WHERE n.name = 'Ada' RETURN n",
         "// comment with RETURN",
@@ -312,6 +957,30 @@ fn highlighter_preserves_the_input_text() {
             .collect::<String>();
         assert_eq!(rendered, line);
     }
+}
+
+#[test]
+fn highlighter_follows_engine_comment_and_string_tokens() {
+    let cypher = KeywordHighlighter::new(
+        keywords_for("cypher", voyager_drivers::DatabaseProtocol::Bolt),
+        session_dialect(DialectConfig::CYPHER_NEO4J),
+    );
+    let styled = cypher.highlight("MATCH (a)--(b) RETURN a", 0);
+    assert!(
+        styled
+            .buffer
+            .iter()
+            .all(|(_, text)| !text.contains("--(b)"))
+    );
+
+    let sql = KeywordHighlighter::new(
+        keywords_for("sql_pgq", voyager_drivers::DatabaseProtocol::Postgres),
+        session_dialect(DialectConfig::SQL_POSTGRES),
+    );
+    let styled = sql.highlight("SELECT 'a\\' RETURN 1", 0);
+    assert!(styled.buffer.iter().any(|(_, text)| text == "RETURN"));
+    let styled = sql.highlight("SELECT 1 -- comment", 0);
+    assert!(styled.buffer.iter().any(|(_, text)| text == "-- comment"));
 }
 
 #[test]
@@ -377,7 +1046,10 @@ fn table_width_uses_unicode_display_cells() {
 
 #[test]
 fn multiple_top_level_statements_use_the_execution_error() {
-    assert_eq!(statement_count("SELECT 1; SELECT 2"), 2);
+    assert_eq!(
+        statement_count("SELECT 1; SELECT 2", DialectConfig::SQL_POSTGRES),
+        2
+    );
     let error = multiple_statement_error("SELECT 1; SELECT 2", 2);
     assert_eq!(error.error_code, voyager_ogm::ErrorCode::ExecutionError);
     assert!(error.format_text().contains("EXECUTION_ERROR"), "{error:?}");
@@ -556,16 +1228,27 @@ fn unique(tag: &str) -> String {
     format!("{tag}{}x{nanos}", std::process::id())
 }
 
-async fn live_session(uri: &str) -> ShellSession {
+async fn try_live_session(uri: &str) -> Result<ShellSession, Failure> {
+    try_live_session_with_dialect(uri, None).await
+}
+
+async fn try_live_session_with_dialect(
+    uri: &str,
+    dialect: Option<&str>,
+) -> Result<ShellSession, Failure> {
     let start = std::env::temp_dir().join(format!("voyager-shell495-{}", unique("cfg")));
     let _ = fs::create_dir_all(&start);
-    let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
-        start_dir: Some(start.clone()),
-        ignore_process_env: true,
-        uri: Some(uri.to_string()),
-        ..voyager_ogm::config::ConfigLoadOptions::default()
-    })
-    .expect("load isolated project config");
+    let mut cfg =
+        voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
+            start_dir: Some(start.clone()),
+            ignore_process_env: true,
+            uri: Some(uri.to_string()),
+            ..voyager_ogm::config::ConfigLoadOptions::default()
+        })
+        .expect("load isolated project config");
+    if let Some(dialect) = dialect {
+        cfg.effective.dialect = dialect.to_string();
+    }
     let parsed = ParsedUri::parse(uri).expect("parse live URI");
     let resolved = ResolvedConnection {
         cfg,
@@ -579,7 +1262,11 @@ async fn live_session(uri: &str) -> ShellSession {
         limit: Some(50),
         timeout: Some("30s".to_string()),
     };
-    ShellSession::connect(resolved, &args, &test_out())
+    ShellSession::connect(resolved, &args, &test_out()).await
+}
+
+async fn live_session(uri: &str) -> ShellSession {
+    try_live_session(uri)
         .await
         .expect("connect live shell session")
 }
@@ -659,6 +1346,11 @@ async fn live_shell_neo4j_query_explain_and_begin_rollback() {
     let profile = submit(&mut session, ":profile").await;
     assert_ok(&profile, ":profile");
     assert!(profile.stdout.contains("profile:"), "{}", profile.stdout);
+    assert!(
+        profile.stdout.contains("lexer: cypher\n"),
+        "{}",
+        profile.stdout
+    );
     let help = submit(&mut session, ":help").await;
     assert_ok(&help, ":help");
     assert!(help.stdout.contains(":begin"), "{}", help.stdout);
@@ -1094,6 +1786,214 @@ async fn live_shell_pg19_query_explain_and_begin_rollback() {
         let reply = submit(&mut session, &statement).await;
         assert_ok(&reply, &statement);
     }
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_shell_neo4j_double_dash_relationship_completes_a_statement() {
+    if !reachable(7687) {
+        eprintln!("[SKIP] Neo4j is not reachable on {}:7687", live_host());
+        return;
+    }
+    let label = unique("ZzLexCliNeo");
+    let uri = format!("bolt://neo4j:voyagerpass123@{}:7687", live_host());
+    let _guard = lock_live_shell().await;
+    let mut session = live_session(&uri).await;
+    let created = submit(
+        &mut session,
+        &format!("CREATE (a:{label} {{name: 'a'}})-[:KNOWS]->(b:{label} {{name: 'b'}});"),
+    )
+    .await;
+    assert_ok(&created, "create relationship");
+    // The OGM emitter always writes `-[]-`, so the shell's `--` operator path
+    // can only be exercised with the user text the shell actually receives.
+    let query = submit(
+        &mut session,
+        &format!(
+            "MATCH (a:{label} {{name: 'a'}})--(b:{label} {{name: 'b'}}) RETURN b.name AS name;"
+        ),
+    )
+    .await;
+    assert_ok(&query, "double-dash relationship query");
+    assert!(query.stdout.contains("\"name\":\"b\""), "{}", query.stdout);
+    let cleanup = submit(&mut session, &format!("MATCH (n:{label}) DETACH DELETE n;")).await;
+    assert_ok(&cleanup, "cleanup");
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_shell_age_statement_split_across_lines_with_a_dollar_quote() {
+    if !reachable(5455) {
+        eprintln!("[SKIP] Apache AGE is not reachable on {}:5455", live_host());
+        return;
+    }
+    let uri = format!(
+        "age://postgres:voyagerpass123@{}:5455/voyager_graph",
+        live_host()
+    );
+    let _guard = lock_live_shell().await;
+    let mut session = live_session(&uri).await;
+    // The shell receives raw user text; this is the PostgreSQL dollar-quoted
+    // literal the scanner must keep together across lines.
+    let first = submit(&mut session, "SELECT").await;
+    assert_ok(&first, "first line");
+    assert!(first.stdout.is_empty(), "{}", first.stdout);
+    let second = submit(&mut session, "$$a;b$$ AS v;").await;
+    assert_ok(&second, "second line");
+    assert!(second.stdout.contains("\"v\":\"a;b\""), "{}", second.stdout);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_shell_age_follows_the_server_standard_conforming_strings() {
+    if !reachable(5455) {
+        eprintln!("[SKIP] Apache AGE is not reachable on {}:5455", live_host());
+        return;
+    }
+    let uri = format!(
+        "age://postgres:voyagerpass123@{}:5455/voyager_graph",
+        live_host()
+    );
+    let _guard = lock_live_shell().await;
+    let mut session = live_session(&uri).await;
+    assert_eq!(session.dialect(), DialectConfig::sql_postgres_age(true));
+
+    let off = submit(&mut session, "SET standard_conforming_strings = off;").await;
+    assert_ok(&off, "set standard_conforming_strings off");
+    assert_eq!(
+        session.dialect(),
+        DialectConfig::sql_postgres_age(false),
+        "the shell must re-read the server value after SET"
+    );
+    // The shell pins one connection, so running more statements than the old
+    // pool's default size cannot silently switch to a fresh `on` connection.
+    for _ in 0..12 {
+        let reply = submit(&mut session, "SELECT 1 AS n;").await;
+        assert_ok(&reply, "statement while standard_conforming_strings is off");
+    }
+    assert_eq!(
+        session.dialect(),
+        DialectConfig::sql_postgres_age(false),
+        "the server value must survive more statements than the old pool size"
+    );
+    // An idle pause longer than the pool's default test-on-acquire threshold
+    // must not change the lexer either.
+    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+    let after_idle = submit(&mut session, "SELECT 2 AS n;").await;
+    assert_ok(&after_idle, "statement after an idle pause");
+    assert_eq!(
+        session.dialect(),
+        DialectConfig::sql_postgres_age(false),
+        "the server value must survive an idle pause"
+    );
+    assert_eq!(
+        session.client.pool().metrics().connections_created,
+        1,
+        "the shell must keep one pinned physical connection"
+    );
+    let first = submit(&mut session, r"SELECT 'a\'' AS x").await;
+    assert_ok(&first, "first line with scs off");
+    assert!(first.stdout.is_empty(), "{}", first.stdout);
+    let second = submit(&mut session, ";").await;
+    assert_ok(&second, "second line with scs off");
+    assert!(second.stdout.contains("\"x\":\"a'\""), "{}", second.stdout);
+
+    let on = submit(&mut session, "SET standard_conforming_strings = on;").await;
+    assert_ok(&on, "restore standard_conforming_strings on");
+    assert_eq!(session.dialect(), DialectConfig::sql_postgres_age(true));
+    // With the default `on` rule the backslash is an ordinary character, so
+    // this needs no second line and the value keeps the backslash.
+    let restored = submit(&mut session, r"SELECT 'a\' AS x;").await;
+    assert_ok(&restored, "default on rule after restore");
+    assert!(
+        restored.stdout.contains("\"x\":\"a\\\\\""),
+        "{}",
+        restored.stdout
+    );
+
+    // A connection-level failure may replace the physical connection, so the
+    // shell must read the server value again instead of keeping `off`.
+    let off_again = submit(&mut session, "SET standard_conforming_strings = off;").await;
+    assert_ok(&off_again, "set standard_conforming_strings off again");
+    assert_eq!(session.dialect(), DialectConfig::sql_postgres_age(false));
+    let terminated = submit(
+        &mut session,
+        "SELECT pg_terminate_backend(pg_backend_pid());",
+    )
+    .await;
+    assert!(
+        !terminated.stderr.is_empty(),
+        "terminating the backend must report a connection-level error: {}",
+        terminated.stdout
+    );
+    assert_eq!(
+        session.dialect(),
+        DialectConfig::sql_postgres_age(true),
+        "the shell must re-read the server value after a connection-level failure"
+    );
+    let after_reconnect = submit(&mut session, "SELECT 1 AS n;").await;
+    assert_ok(&after_reconnect, "query after the connection was replaced");
+    assert_eq!(session.dialect(), DialectConfig::sql_postgres_age(true));
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_shell_explicit_memgraph_dialect_uses_its_preset() {
+    if !reachable(7688) {
+        eprintln!("[SKIP] Memgraph is not reachable on {}:7688", live_host());
+        return;
+    }
+    let uri = format!("bolt://{}:7688", live_host());
+    let _guard = lock_live_shell().await;
+    let mut session = live_session_with_dialect(&uri, Some("memgraph")).await;
+    assert_eq!(session.dialect(), DialectConfig::CYPHER_MEMGRAPH);
+    let reply = submit(&mut session, "RETURN 1 AS n;").await;
+    assert_ok(&reply, "explicit memgraph query");
+    assert!(reply.stdout.contains("\"n\":1"), "{}", reply.stdout);
+    session.shutdown().await;
+}
+
+async fn live_session_with_dialect(uri: &str, dialect: Option<&str>) -> ShellSession {
+    try_live_session_with_dialect(uri, dialect)
+        .await
+        .expect("connect live shell session")
+}
+
+#[tokio::test]
+async fn live_shell_bare_bolt_falkordb_uses_the_handshake_product_preset() {
+    if !reachable(7689) {
+        eprintln!(
+            "[SKIP] FalkorDB Bolt is not reachable on {}:7689",
+            live_host()
+        );
+        return;
+    }
+    let uri = format!("bolt://{}:7689", live_host());
+    let _guard = lock_live_shell().await;
+    let mut session = match try_live_session(&uri).await {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!(
+                "[SKIP] FalkorDB Bolt on {}:7689 accepts TCP but not a Bolt session: {}",
+                live_host(),
+                error.message
+            );
+            return;
+        }
+    };
+    assert_eq!(session.dialect(), DialectConfig::CYPHER_FALKORDB);
+    // On FalkorDB a bare `\r` does not end a `//` comment, so everything after
+    // the first terminator stays in the comment and this is one statement.
+    // Under the Neo4j preset the `\r` would end it and trip the two-statement
+    // check instead.
+    let reply = submit(
+        &mut session,
+        "RETURN 42 AS x; // keep going\rRETURN 1 AS y;",
+    )
+    .await;
+    assert_ok(&reply, "FalkorDB product-preset query");
+    assert!(reply.stdout.contains("\"x\":42"), "{}", reply.stdout);
+    assert!(!reply.stdout.contains("\"y\""), "{}", reply.stdout);
     session.shutdown().await;
 }
 

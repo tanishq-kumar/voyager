@@ -23,9 +23,10 @@ use reedline::{
 use serde_json::{Map, Value};
 use voyager_drivers::introspect::{GraphSchema, IntrospectOptions};
 use voyager_drivers::{
-    CancelHandle, ConnectOptions, ExecuteOptions, NativeClient, NativeTransaction, ParamValue,
-    ParsedUri,
+    CancelHandle, ConnectOptions, ExecuteOptions, NativeClient, NativeTransaction, NetError,
+    ParamValue, ParsedUri, PoolConfig,
 };
+use voyager_lex::{DialectConfig, LexErrorKind, Lexer, Token, TokenKind, split_statements};
 use voyager_ogm::spec::SpecCompileOptions;
 
 use crate::Failure;
@@ -149,14 +150,22 @@ struct LastResult {
     statement: String,
 }
 
-/// Pure multiline statement buffer with Cypher/SQL terminator scanning.
+/// Pure multiline statement buffer driven by the shared dialect lexer.
 pub(crate) struct StatementBuffer {
     lines: Vec<String>,
+    dialect: DialectConfig,
 }
 
 impl StatementBuffer {
-    fn new() -> Self {
-        Self { lines: Vec::new() }
+    fn new(dialect: DialectConfig) -> Self {
+        Self {
+            lines: Vec::new(),
+            dialect,
+        }
+    }
+
+    fn set_dialect(&mut self, dialect: DialectConfig) {
+        self.dialect = dialect;
     }
 
     fn is_empty(&self) -> bool {
@@ -175,15 +184,15 @@ impl StatementBuffer {
         }
         self.lines.push(line.to_string());
         let joined = self.lines.join("\n");
-        if !statement_terminated(&joined) {
+        if !statement_terminated(&joined, self.dialect) {
             return None;
         }
-        let scan = scan_statements(&joined);
+        let count = statement_count(&joined, self.dialect);
         self.lines.clear();
-        if scan.statements == 0 {
+        if count == 0 {
             return None;
         }
-        let statement = strip_terminator(&joined);
+        let statement = strip_terminator(&joined, self.dialect);
         let statement = statement.trim().to_string();
         if statement.is_empty() {
             None
@@ -193,149 +202,203 @@ impl StatementBuffer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ScanState {
-    Normal,
-    SingleQuote,
-    DoubleQuote,
-    Backtick,
-    LineComment,
-    BlockComment(usize),
-    DollarQuote(String),
+/// Chooses the lexical preset for a resolved shell connection.
+///
+/// The protocol decides the family: a PostgreSQL or AGE connection always uses
+/// the SQL preset with the server-reported `standard_conforming_strings`, and a
+/// DuckDB connection always uses its SQL preset, whatever `--dialect` says.
+/// `iso_gql`/`gql` only selects ISO GQL on a Bolt connection, where the server
+/// can execute it.
+///
+/// On Bolt, an explicit `memgraph`/`falkordb`/`falkor` dialect wins. The shell
+/// cannot tell an inferred `cypher` dialect from an explicit one (the resolved
+/// config does not record the source), so a generic `cypher` uses the product
+/// reported by the Bolt handshake and otherwise falls back to Neo4j.
+fn shell_dialect(
+    connection: &ResolvedConnection,
+    server_product: Option<&str>,
+    standard_conforming_strings: bool,
+) -> DialectConfig {
+    shell_dialect_for(
+        connection.parsed.protocol,
+        &connection.cfg.effective.dialect,
+        connection_uses_age(connection),
+        server_product,
+        standard_conforming_strings,
+    )
 }
 
-#[derive(Debug, Default)]
-struct StatementScan {
-    last_code: Option<char>,
-    last_semicolon: Option<usize>,
-    statements: usize,
+fn shell_dialect_for(
+    protocol: voyager_drivers::DatabaseProtocol,
+    dialect: &str,
+    age: bool,
+    server_product: Option<&str>,
+    standard_conforming_strings: bool,
+) -> DialectConfig {
+    use voyager_drivers::DatabaseProtocol;
+
+    let dialect = dialect.trim().to_ascii_lowercase();
+    match protocol {
+        DatabaseProtocol::Postgres => {
+            if age {
+                DialectConfig::sql_postgres_age(standard_conforming_strings)
+            } else {
+                DialectConfig::sql_postgres(standard_conforming_strings)
+            }
+        }
+        DatabaseProtocol::DuckDb => {
+            // The shell cannot open embedded DuckDB today: the native client
+            // rejects `duckdb://`, so these arms are unit-tested only.
+            if matches!(dialect.as_str(), "duck_pgq" | "duckpgq") {
+                DialectConfig::SQL_DUCKPGQ
+            } else {
+                DialectConfig::SQL_DUCKDB
+            }
+        }
+        DatabaseProtocol::Redis => DialectConfig::CYPHER_FALKORDB,
+        DatabaseProtocol::Bolt => {
+            if matches!(dialect.as_str(), "iso_gql" | "gql") {
+                return DialectConfig::ISO_GQL;
+            }
+            match dialect.as_str() {
+                "memgraph" => DialectConfig::CYPHER_MEMGRAPH,
+                "falkordb" | "falkor" => DialectConfig::CYPHER_FALKORDB,
+                "cypher" => match server_product {
+                    Some(product) if product.to_ascii_lowercase().contains("memgraph") => {
+                        DialectConfig::CYPHER_MEMGRAPH
+                    }
+                    Some(product) if product.to_ascii_lowercase().contains("falkordb") => {
+                        DialectConfig::CYPHER_FALKORDB
+                    }
+                    _ => DialectConfig::CYPHER_NEO4J,
+                },
+                _ => DialectConfig::CYPHER_NEO4J,
+            }
+        }
+    }
+}
+
+/// The interactive shell is a single-user session: keep exactly one physical
+/// connection alive so the server-reported settings read from it stay valid.
+fn shell_pool_config() -> PoolConfig {
+    PoolConfig::new()
+        .with_max_size(1)
+        .with_idle_timeout(None)
+        .with_max_lifetime(None)
+}
+
+/// Whether a failure may have replaced the physical connection, in which case
+/// the server-reported session settings must be read again.
+fn is_connection_level_error(error: &NetError) -> bool {
+    matches!(
+        error,
+        NetError::ConnectionFailed(_)
+            | NetError::Closed(_)
+            | NetError::IoError(_)
+            | NetError::ProtocolError(_)
+            | NetError::TlsError(_)
+    )
+}
+
+/// A short label for the lexical rules the shell is using.
+fn lexer_label(dialect: DialectConfig) -> &'static str {
+    if dialect == DialectConfig::SQL_POSTGRES {
+        "postgresql (standard_conforming_strings on)"
+    } else if dialect == DialectConfig::SQL_POSTGRES_SCS_OFF {
+        "postgresql (standard_conforming_strings off)"
+    } else if dialect == DialectConfig::sql_postgres_age(true) {
+        "apache age (standard_conforming_strings on)"
+    } else if dialect == DialectConfig::sql_postgres_age(false) {
+        "apache age (standard_conforming_strings off)"
+    } else if dialect == DialectConfig::SQL_DUCKDB {
+        "duckdb"
+    } else if dialect == DialectConfig::CYPHER_FALKORDB {
+        "falkordb"
+    } else if dialect == DialectConfig::ISO_GQL {
+        "iso_gql"
+    } else {
+        // Memgraph is lexically identical to Neo4j, so both report the shared preset.
+        "cypher"
+    }
+}
+
+/// Returns the first non-trivia identifier token, which is a statement keyword.
+fn first_statement_keyword(text: &str, dialect: DialectConfig) -> Option<String> {
+    Lexer::new(text, dialect)
+        .find(|token| !token.is_trivia())
+        .filter(|token| token.kind == TokenKind::Ident)
+        .map(|token| token.text(text).to_ascii_uppercase())
+}
+
+/// Whether a successfully executed statement can change the session's
+/// `standard_conforming_strings` value and the shell must re-read it.
+fn should_reload_standard_conforming_strings(text: &str, dialect: DialectConfig) -> bool {
+    if matches!(
+        first_statement_keyword(text, dialect).as_deref(),
+        Some("SET" | "RESET" | "COMMIT" | "ROLLBACK" | "ABORT" | "END" | "DISCARD")
+    ) {
+        return true;
+    }
+    Lexer::new(text, dialect).any(|token| {
+        token.kind == TokenKind::Ident && token.text(text).eq_ignore_ascii_case("set_config")
+    })
+}
+
+/// Reads the `standard_conforming_strings` value from a `SHOW` result.
+fn standard_conforming_strings_from_result(result: &voyager_drivers::QueryResult) -> Option<bool> {
+    let rows = result.result_rows.as_ref()?;
+    let text = cell_text(rows.first()?.first()?, "")
+        .trim()
+        .to_ascii_lowercase();
+    match text.as_str() {
+        "off" => Some(false),
+        "on" => Some(true),
+        _ => None,
+    }
+}
+
+async fn read_client_standard_conforming_strings(client: &NativeClient) -> Option<bool> {
+    let params = HashMap::new();
+    let result = client
+        .execute_rows("SHOW standard_conforming_strings", &params)
+        .await
+        .ok()?;
+    standard_conforming_strings_from_result(&result)
+}
+
+/// Returns the last non-trivia token, which decides whether the buffer is complete.
+fn last_significant_token(text: &str, dialect: DialectConfig) -> Option<Token> {
+    Lexer::new(text, dialect)
+        .filter(|token| !token.is_trivia())
+        .last()
 }
 
 /// Returns whether the last significant token outside strings/comments is `;`.
-pub(crate) fn statement_terminated(text: &str) -> bool {
-    scan_statements(text).last_code == Some(';')
+pub(crate) fn statement_terminated(text: &str, dialect: DialectConfig) -> bool {
+    last_significant_token(text, dialect).is_some_and(|token| token.kind == TokenKind::Semicolon)
 }
 
 /// Removes the terminator semicolon from a complete statement, keeping any
 /// trailing comment or whitespace.
-pub(crate) fn strip_terminator(text: &str) -> String {
-    let scan = scan_statements(text);
-    if scan.last_code != Some(';') {
-        return text.to_string();
-    }
-    let Some(offset) = scan.last_semicolon else {
+pub(crate) fn strip_terminator(text: &str, dialect: DialectConfig) -> String {
+    let Some(token) = last_significant_token(text, dialect) else {
         return text.to_string();
     };
-    let mut result = String::with_capacity(text.len().saturating_sub(1));
-    result.push_str(&text[..offset]);
-    result.push_str(&text[offset + 1..]);
+    if token.kind != TokenKind::Semicolon {
+        return text.to_string();
+    }
+    let span = token.span.as_range();
+    let mut result = String::with_capacity(text.len().saturating_sub(span.len()));
+    result.push_str(&text[..span.start]);
+    result.push_str(&text[span.end..]);
     result
 }
 
-fn scan_statements(text: &str) -> StatementScan {
-    let mut state = ScanState::Normal;
-    let mut escaped = false;
-    let mut scan = StatementScan::default();
-    let mut has_code = false;
-    let chars = text.char_indices().collect::<Vec<_>>();
-    let mut index = 0usize;
-    while index < chars.len() {
-        let (offset, ch) = chars[index];
-        let next = chars.get(index + 1).map(|(_, ch)| *ch);
-        match &mut state {
-            ScanState::Normal => {
-                if (ch == '/' && next == Some('/')) || (ch == '-' && next == Some('-')) {
-                    state = ScanState::LineComment;
-                    index += 1;
-                } else if ch == '/' && next == Some('*') {
-                    state = ScanState::BlockComment(1);
-                    index += 1;
-                } else if ch == '\'' || ch == '"' || ch == '`' {
-                    state = match ch {
-                        '\'' => ScanState::SingleQuote,
-                        '"' => ScanState::DoubleQuote,
-                        _ => ScanState::Backtick,
-                    };
-                    escaped = false;
-                    has_code = true;
-                    scan.last_code = Some(ch);
-                } else if ch == '$'
-                    && !is_identifier_char(
-                        index
-                            .checked_sub(1)
-                            .and_then(|previous| chars.get(previous))
-                            .map(|(_, ch)| *ch),
-                    )
-                    && let Some((tag, open_len)) = dollar_quote_tag(&text[offset..])
-                {
-                    state = ScanState::DollarQuote(format!("${tag}$"));
-                    index += open_len.saturating_sub(1);
-                    has_code = true;
-                    scan.last_code = Some('$');
-                } else if ch == ';' {
-                    if has_code {
-                        scan.statements += 1;
-                        has_code = false;
-                    }
-                    scan.last_semicolon = Some(offset);
-                    scan.last_code = Some(';');
-                } else if !ch.is_whitespace() {
-                    has_code = true;
-                    scan.last_code = Some(ch);
-                }
-            }
-            ScanState::SingleQuote | ScanState::DoubleQuote | ScanState::Backtick => {
-                let close = match &state {
-                    ScanState::SingleQuote => '\'',
-                    ScanState::DoubleQuote => '"',
-                    _ => '`',
-                };
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == close {
-                    state = ScanState::Normal;
-                    scan.last_code = Some(close);
-                }
-            }
-            ScanState::LineComment => {
-                if ch == '\n' {
-                    state = ScanState::Normal;
-                }
-            }
-            ScanState::BlockComment(depth) => {
-                if ch == '/' && next == Some('*') {
-                    *depth += 1;
-                    index += 1;
-                } else if ch == '*' && next == Some('/') {
-                    index += 1;
-                    if *depth == 1 {
-                        state = ScanState::Normal;
-                    } else {
-                        *depth -= 1;
-                    }
-                }
-            }
-            ScanState::DollarQuote(close) => {
-                if ch == '$' && text[offset..].starts_with(close.as_str()) {
-                    index += close.chars().count().saturating_sub(1);
-                    state = ScanState::Normal;
-                    scan.last_code = Some('$');
-                }
-            }
-        }
-        index += 1;
-    }
-    if has_code {
-        scan.statements += 1;
-    }
-    scan
-}
-
 /// Counts statements separated by top-level semicolons outside strings/comments.
-fn statement_count(text: &str) -> usize {
-    scan_statements(text).statements
+fn statement_count(text: &str, dialect: DialectConfig) -> usize {
+    split_statements(text, dialect)
+        .filter(|statement| statement.has_code)
+        .count()
 }
 
 fn multiple_statement_error(statement: &str, count: usize) -> Failure {
@@ -347,26 +410,6 @@ fn multiple_statement_error(statement: &str, count: usize) -> Failure {
     )
     .with_command("shell")
     .with_statement(statement.to_string())
-}
-
-fn is_identifier_char(ch: Option<char>) -> bool {
-    ch.is_some_and(|ch| ch == '_' || ch == '$' || ch.is_alphanumeric())
-}
-
-fn dollar_quote_tag(text: &str) -> Option<(&str, usize)> {
-    let rest = text.strip_prefix('$')?;
-    let end = rest.find('$')?;
-    let tag = &rest[..end];
-    if !tag.is_empty()
-        && !(tag
-            .chars()
-            .next()
-            .is_some_and(|ch| ch == '_' || ch.is_alphabetic())
-            && tag.chars().all(|ch| ch == '_' || ch.is_alphanumeric()))
-    {
-        return None;
-    }
-    Some((tag, end + 2))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,31 +544,20 @@ impl CompletionData {
         }
     }
 
-    pub(crate) fn candidates(&self, line: &str, pos: usize) -> Vec<String> {
-        let pos = pos.min(line.len());
-        let before = &line[..pos];
-        let trimmed = before.trim_start();
-        if trimmed.starts_with(':') && !trimmed.contains(char::is_whitespace) {
-            let prefix = trimmed.to_ascii_lowercase();
-            return self
-                .meta_commands
-                .iter()
-                .filter(|candidate| candidate.to_ascii_lowercase().starts_with(&prefix))
-                .cloned()
-                .collect();
-        }
-        let mut start = pos;
-        for (index, ch) in before.char_indices().rev() {
-            if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
-                start = index;
-            } else {
-                break;
-            }
-        }
-        let prefix = line[start..pos].to_ascii_lowercase();
+    pub(crate) fn meta_matches(&self, prefix: &str) -> Vec<String> {
+        let prefix = prefix.to_ascii_lowercase();
+        self.meta_commands
+            .iter()
+            .filter(|candidate| candidate.to_ascii_lowercase().starts_with(&prefix))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn schema_matches(&self, prefix: &str) -> Vec<String> {
         if prefix.is_empty() {
             return Vec::new();
         }
+        let prefix = prefix.to_ascii_lowercase();
         let mut seen = BTreeSet::new();
         for candidate in self
             .labels
@@ -541,13 +573,41 @@ impl CompletionData {
     }
 }
 
+/// Returns the start of the identifier token under the cursor.
+///
+/// `None` means the cursor is inside (or at the end of) a token where query
+/// completions must not appear: a string, quoted identifier, dollar quote or
+/// comment. A cursor in whitespace or punctuation also has no word to complete.
+fn completion_word_start(line: &str, pos: usize, dialect: DialectConfig) -> Option<usize> {
+    let pos = pos.min(line.len());
+    for token in Lexer::new(line, dialect) {
+        let span = token.span.as_range();
+        if span.start >= pos {
+            return if span.start == pos && token.kind == TokenKind::Ident {
+                Some(span.start)
+            } else {
+                None
+            };
+        }
+        if span.end >= pos {
+            return if token.kind == TokenKind::Ident {
+                Some(span.start)
+            } else {
+                None
+            };
+        }
+    }
+    None
+}
+
 struct ShellCompleter {
     data: Arc<RwLock<CompletionData>>,
+    dialect: Arc<RwLock<DialectConfig>>,
 }
 
 impl ShellCompleter {
-    fn new(data: Arc<RwLock<CompletionData>>) -> Self {
-        Self { data }
+    fn new(data: Arc<RwLock<CompletionData>>, dialect: Arc<RwLock<DialectConfig>>) -> Self {
+        Self { data, dialect }
     }
 }
 
@@ -558,22 +618,26 @@ impl Completer for ShellCompleter {
             .data
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let candidates = data.candidates(line, pos);
         let before = &line[..pos];
         let trimmed = before.trim_start();
         let meta = trimmed.starts_with(':') && !trimmed.contains(char::is_whitespace);
-        let start = if meta {
-            before.len().saturating_sub(trimmed.len())
+        let (start, candidates) = if meta {
+            (
+                before.len().saturating_sub(trimmed.len()),
+                data.meta_matches(trimmed),
+            )
         } else {
-            let mut start = pos;
-            for (index, ch) in before.char_indices().rev() {
-                if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
-                    start = index;
-                } else {
-                    break;
-                }
+            let dialect = *self
+                .dialect
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(start) = completion_word_start(line, pos, dialect) else {
+                return Vec::new();
+            };
+            if start >= pos {
+                return Vec::new();
             }
-            start
+            (start, data.schema_matches(&line[start..pos]))
         };
         candidates
             .into_iter()
@@ -649,15 +713,17 @@ pub(crate) fn keywords_for(
 
 struct KeywordHighlighter {
     keywords: BTreeSet<String>,
+    dialect: Arc<RwLock<DialectConfig>>,
 }
 
 impl KeywordHighlighter {
-    fn new(keywords: Vec<String>) -> Self {
+    fn new(keywords: Vec<String>, dialect: Arc<RwLock<DialectConfig>>) -> Self {
         Self {
             keywords: keywords
                 .into_iter()
                 .map(|word| word.to_ascii_uppercase())
                 .collect(),
+            dialect,
         }
     }
 }
@@ -669,89 +735,33 @@ impl Highlighter for KeywordHighlighter {
         let comment = Style::new().fg(Color::DarkGray);
         let plain = Style::new();
         let mut styled = StyledText::new();
-        let chars = line.char_indices().collect::<Vec<_>>();
-        let mut index = 0usize;
-        let mut plain_start = 0usize;
-        while index < chars.len() {
-            let (offset, ch) = chars[index];
-            let next = chars.get(index + 1).map(|(_, ch)| *ch);
-            if ch == '\'' || ch == '"' || ch == '`' {
-                if plain_start < offset {
-                    styled.push((plain, line[plain_start..offset].to_string()));
-                }
-                let close = ch;
-                let mut end = line.len();
-                let mut escaped = false;
-                let mut scan = index + 1;
-                while scan < chars.len() {
-                    let (inner_offset, inner) = chars[scan];
-                    if escaped {
-                        escaped = false;
-                    } else if inner == '\\' {
-                        escaped = true;
-                    } else if inner == close {
-                        end = inner_offset + inner.len_utf8();
-                        index = scan;
-                        break;
-                    }
-                    scan += 1;
-                }
-                styled.push((string, line[offset..end].to_string()));
-                plain_start = end;
-                index += 1;
-                continue;
-            }
-            if (ch == '/' && next == Some('/')) || (ch == '-' && next == Some('-')) {
-                if plain_start < offset {
-                    styled.push((plain, line[plain_start..offset].to_string()));
-                }
-                styled.push((comment, line[offset..].to_string()));
-                return styled;
-            }
-            if ch == '/' && next == Some('*') {
-                if plain_start < offset {
-                    styled.push((plain, line[plain_start..offset].to_string()));
-                }
-                let end = line[offset..]
-                    .find("*/")
-                    .map(|relative| offset + relative + 2)
-                    .unwrap_or(line.len());
-                styled.push((comment, line[offset..end].to_string()));
-                plain_start = end;
-                index = chars
-                    .iter()
-                    .position(|(inner, _)| *inner >= end)
-                    .unwrap_or(chars.len());
-                continue;
-            }
-            if ch.is_alphanumeric() || ch == '_' {
-                let mut scan = index + 1;
-                while scan < chars.len()
-                    && (chars[scan].1.is_alphanumeric() || chars[scan].1 == '_')
-                {
-                    scan += 1;
-                }
-                let end = chars
-                    .get(scan)
-                    .map(|(inner, _)| *inner)
-                    .unwrap_or(line.len());
-                if plain_start < offset {
-                    styled.push((plain, line[plain_start..offset].to_string()));
-                }
-                let word = &line[offset..end];
-                if self.keywords.contains(&word.to_ascii_uppercase()) {
-                    styled.push((keyword, word.to_string()));
-                } else {
-                    styled.push((plain, word.to_string()));
-                }
-                plain_start = end;
-                index = scan;
-                continue;
-            }
-            index += 1;
-        }
-        if plain_start < line.len() {
-            styled.push((plain, line[plain_start..].to_string()));
+        let dialect = *self
+            .dialect
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for token in Lexer::new(line, dialect) {
+            let text = token.text(line).to_string();
+            let style = match token.kind {
+                TokenKind::Ident if self.keywords.contains(&text.to_ascii_uppercase()) => keyword,
+                TokenKind::StringLit
+                | TokenKind::EscapeStringLit
+                | TokenKind::UnicodeStringLit
+                | TokenKind::BitStringLit
+                | TokenKind::HexStringLit
+                | TokenKind::NationalStringLit
+                | TokenKind::DollarStringLit { .. }
+                | TokenKind::QuotedIdent => string,
+                TokenKind::LineComment | TokenKind::BlockComment { .. } => comment,
+                TokenKind::Error(kind) => match kind {
+                    LexErrorKind::UnterminatedString
+                    | LexErrorKind::UnterminatedQuotedIdent
+                    | LexErrorKind::UnterminatedDollarQuote => string,
+                    LexErrorKind::UnterminatedBlockComment => comment,
+                    _ => plain,
+                },
+                _ => plain,
+            };
+            styled.push((style, text));
         }
         styled
     }
@@ -1021,6 +1031,8 @@ pub(crate) struct ShellSession {
     completion: Arc<RwLock<CompletionData>>,
     last_result: Option<LastResult>,
     buffer: StatementBuffer,
+    dialect: DialectConfig,
+    shared_dialect: Arc<RwLock<DialectConfig>>,
     out: OutputWriter,
 }
 
@@ -1032,7 +1044,7 @@ impl ShellSession {
     ) -> Result<Self, Failure> {
         let client = NativeClient::new_with_options(
             &resolved.parsed.raw,
-            None,
+            Some(shell_pool_config()),
             ConnectOptions {
                 age: connection_uses_age(&resolved),
                 database: connect_database(&resolved),
@@ -1042,15 +1054,44 @@ impl ShellSession {
         )
         .map_err(|error| net_failure("shell", error))?;
         client
+            .pool()
+            .warm_up()
+            .await
+            .map_err(|error| net_failure("shell", error))?;
+        client
             .ping()
             .await
             .map_err(|error| net_failure("shell", error))?;
+        let server_product = if resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::Bolt
+        {
+            client
+                .server_info()
+                .await
+                .ok()
+                .and_then(|info| info.product)
+        } else {
+            None
+        };
+        let standard_conforming_strings =
+            if resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::Postgres {
+                read_client_standard_conforming_strings(&client)
+                    .await
+                    .unwrap_or(true)
+            } else {
+                true
+            };
         let timeout = args.timeout.as_deref().map(parse_duration).transpose()?;
         let limit = match args.limit {
             Some(0) => None,
             Some(limit) => Some(limit),
             None => Some(resolved.cfg.effective.limit),
         };
+        let dialect = shell_dialect(
+            &resolved,
+            server_product.as_deref(),
+            standard_conforming_strings,
+        );
+        let shared_dialect = Arc::new(RwLock::new(dialect));
         let mut session = Self {
             resolved,
             client,
@@ -1063,13 +1104,62 @@ impl ShellSession {
             schema: None,
             completion: Arc::new(RwLock::new(CompletionData::default())),
             last_result: None,
-            buffer: StatementBuffer::new(),
+            buffer: StatementBuffer::new(dialect),
+            dialect,
+            shared_dialect,
             out: out.clone(),
         };
         if let Err(error) = session.refresh_schema().await {
             session.out.warn(&error.message);
         }
         Ok(session)
+    }
+
+    fn dialect(&self) -> DialectConfig {
+        self.dialect
+    }
+
+    fn set_dialect(&mut self, dialect: DialectConfig) {
+        self.dialect = dialect;
+        self.buffer.set_dialect(dialect);
+        *self
+            .shared_dialect
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = dialect;
+    }
+
+    async fn read_standard_conforming_strings(&mut self) -> Option<bool> {
+        let params = HashMap::new();
+        let cancel = CancelHandle::new();
+        let _active = ActiveCancelGuard::install(cancel.clone());
+        let mut options = ExecuteOptions::default().with_cancel(cancel);
+        if let Some(timeout) = self.timeout {
+            options = options.with_timeout(timeout);
+        }
+        let result = if let Some(tx) = self.tx.as_mut() {
+            tx.execute_rows_with_options("SHOW standard_conforming_strings", &params, &options)
+                .await
+        } else {
+            self.client
+                .execute_rows_with_options("SHOW standard_conforming_strings", &params, &options)
+                .await
+        };
+        standard_conforming_strings_from_result(&result.ok()?)
+    }
+
+    /// Re-reads the server value after a statement that can change it. A failed
+    /// `SHOW` falls back to the PostgreSQL default (`on`) without failing the
+    /// user's statement, and no other protocol needs the round-trip.
+    async fn reload_standard_conforming_strings(&mut self) {
+        if self.resolved.parsed.protocol != voyager_drivers::DatabaseProtocol::Postgres {
+            return;
+        }
+        let standard_conforming_strings = self
+            .read_standard_conforming_strings()
+            .await
+            .unwrap_or(true);
+        let dialect = shell_dialect(&self.resolved, None, standard_conforming_strings);
+        self.set_dialect(dialect);
     }
 
     async fn shutdown(&mut self) {
@@ -1106,14 +1196,20 @@ impl ShellSession {
         );
         let completion_menu = Box::new(ColumnarMenu::default().with_name("completion_menu"));
         let mut editor = Reedline::create()
-            .with_completer(Box::new(ShellCompleter::new(self.completion.clone())))
+            .with_completer(Box::new(ShellCompleter::new(
+                self.completion.clone(),
+                self.shared_dialect.clone(),
+            )))
             .with_menu(ReedlineMenu::EngineCompleter(completion_menu))
             .with_edit_mode(Box::new(Emacs::new(keybindings)))
             .with_quick_completions(true)
-            .with_highlighter(Box::new(KeywordHighlighter::new(keywords_for(
-                &self.resolved.cfg.effective.dialect,
-                self.resolved.parsed.protocol,
-            ))))
+            .with_highlighter(Box::new(KeywordHighlighter::new(
+                keywords_for(
+                    &self.resolved.cfg.effective.dialect,
+                    self.resolved.parsed.protocol,
+                ),
+                self.shared_dialect.clone(),
+            )))
             .with_hinter(Box::new(DefaultHinter::default().with_min_chars(2)))
             .with_ansi_colors(ansi_enabled(&self.out));
         let history_path = shell_data_dir().map(|base| {
@@ -1365,6 +1461,7 @@ impl ShellSession {
             engine_label(self.resolved.parsed.protocol),
             cfg.effective.dialect
         ));
+        text.push_str(&format!("lexer: {}\n", lexer_label(self.dialect)));
         text.push_str(&format!("uri: {uri}\n"));
         if let Some(database) = &cfg.effective.database {
             text.push_str(&format!("database: {database}\n"));
@@ -1442,9 +1539,17 @@ impl ShellSession {
         match self.client.begin_transaction_with_options(&options).await {
             Ok(tx) => {
                 self.tx = Some(tx);
+                self.reload_standard_conforming_strings().await;
                 ShellReply::default().stdout("transaction: open\n")
             }
-            Err(error) => ShellReply::error(&net_failure("shell", error)),
+            Err(error) => {
+                let connection_level = is_connection_level_error(&error);
+                let reply = ShellReply::error(&net_failure("shell", error));
+                if connection_level {
+                    self.reload_standard_conforming_strings().await;
+                }
+                reply
+            }
         }
     }
 
@@ -1455,6 +1560,7 @@ impl ShellSession {
         match tx.commit().await {
             Ok(summary) => {
                 self.tx = None;
+                self.reload_standard_conforming_strings().await;
                 ShellReply::default().stdout(format!(
                     "transaction: committed ({} nodes created, {} relationships created)\n",
                     summary.nodes_created, summary.relationships_created
@@ -1464,6 +1570,7 @@ impl ShellSession {
                 let failure = net_failure("shell", error);
                 let rolled_back = tx.rollback().await.is_ok();
                 self.tx = None;
+                self.reload_standard_conforming_strings().await;
                 ShellReply::error(&failure).stderr(if rolled_back {
                     "transaction: discarded and rolled back after the failed commit"
                 } else {
@@ -1478,8 +1585,15 @@ impl ShellSession {
             return ShellReply::error(&usage_error("no open transaction"));
         };
         match tx.rollback().await {
-            Ok(()) => ShellReply::default().stdout("transaction: rolled back\n"),
-            Err(error) => ShellReply::error(&net_failure("shell", error)),
+            Ok(()) => {
+                self.reload_standard_conforming_strings().await;
+                ShellReply::default().stdout("transaction: rolled back\n")
+            }
+            Err(error) => {
+                let reply = ShellReply::error(&net_failure("shell", error));
+                self.reload_standard_conforming_strings().await;
+                reply
+            }
         }
     }
 
@@ -1585,7 +1699,7 @@ impl ShellSession {
     }
 
     async fn execute_and_render(&mut self, statement: &str) -> ShellReply {
-        let count = statement_count(statement);
+        let count = statement_count(statement, self.dialect);
         if count > 1 {
             return ShellReply::error(&multiple_statement_error(statement, count));
         }
@@ -1614,7 +1728,13 @@ impl ShellSession {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                return ShellReply::error(&net_failure_with_statement("shell", error, statement));
+                let connection_level = is_connection_level_error(&error);
+                let reply =
+                    ShellReply::error(&net_failure_with_statement("shell", error, statement));
+                if connection_level {
+                    self.reload_standard_conforming_strings().await;
+                }
+                return reply;
             }
         };
         let columns = result.columns.clone();
@@ -1640,6 +1760,9 @@ impl ShellSession {
             rows: stored_rows,
             statement: statement.to_string(),
         });
+        if should_reload_standard_conforming_strings(statement, self.dialect()) {
+            self.reload_standard_conforming_strings().await;
+        }
         reply
     }
 

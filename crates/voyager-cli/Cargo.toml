@@ -33,6 +33,7 @@ tls = ["voyager-drivers/tls"]
 [dependencies]
 voyager-ogm = { workspace = true, features = ["serde", "arrow"] }
 voyager-drivers = { workspace = true }
+voyager-lex = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 serde = { workspace = true }
