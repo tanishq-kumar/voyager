@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use arrow_array::{Array, StringArray};
 use voyager_drivers::CompiledQueryDriverExt;
+use voyager_drivers::ParamValue;
 use voyager_drivers::bolt::BoltConnection;
 use voyager_drivers::config::ConnectionConfig;
 use voyager_drivers::engine::{AsyncConnection, QueryResult};
@@ -199,23 +200,9 @@ fn null_counts(result: &QueryResult, column: usize) -> (usize, usize) {
 }
 
 fn literal_json(value: &LiteralValue) -> serde_json::Value {
-    match value {
-        LiteralValue::Null => serde_json::Value::Null,
-        LiteralValue::Bool(value) => serde_json::json!(value),
-        LiteralValue::Int64(value) => serde_json::json!(value),
-        LiteralValue::Float64(value) => serde_json::json!(value),
-        LiteralValue::String(value) => serde_json::json!(value),
-        LiteralValue::ParameterRef(name) => panic!("unexpected parameter reference {name}"),
-        LiteralValue::List(items) => {
-            serde_json::Value::Array(items.iter().map(literal_json).collect())
-        }
-        LiteralValue::Map(entries) => serde_json::Value::Object(
-            entries
-                .iter()
-                .map(|(key, value)| (key.clone(), literal_json(value)))
-                .collect(),
-        ),
-    }
+    ParamValue::try_from(value)
+        .expect("literal converts to a driver parameter")
+        .to_json_value()
 }
 
 async fn falkordb_rows(

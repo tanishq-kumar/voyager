@@ -322,6 +322,24 @@ fn live_required() -> bool {
     std::env::var("VOYAGER_LIVE_REQUIRED").as_deref() == Ok("1")
 }
 
+/// Serialises a point with the same openCypher map shape as
+/// `voyager_drivers::ParamValue` (`latitude`/`longitude` or `x`/`y`); this crate
+/// does not depend on the driver crate.
+fn point_json(srid: u32, x: f64, y: f64, z: Option<f64>) -> Value {
+    let (x_key, y_key, z_key) = if matches!(srid, 4326 | 4979) {
+        ("longitude", "latitude", "height")
+    } else {
+        ("x", "y", "z")
+    };
+    let mut map = serde_json::Map::new();
+    map.insert(x_key.to_string(), serde_json::json!(x));
+    map.insert(y_key.to_string(), serde_json::json!(y));
+    if let Some(z) = z {
+        map.insert(z_key.to_string(), serde_json::json!(z));
+    }
+    Value::Object(map)
+}
+
 fn literal_to_json(value: &LiteralValue) -> Value {
     match value {
         LiteralValue::Null => Value::Null,
@@ -339,6 +357,14 @@ fn literal_to_json(value: &LiteralValue) -> Value {
                 .map(|(key, value)| (key.clone(), literal_to_json(value)))
                 .collect(),
         ),
+        LiteralValue::Date(value)
+        | LiteralValue::DateTime(value)
+        | LiteralValue::LocalDateTime(value)
+        | LiteralValue::Time(value)
+        | LiteralValue::LocalTime(value)
+        | LiteralValue::Duration(value) => Value::String(value.clone()),
+        LiteralValue::Point2D { srid, x, y } => point_json(*srid, *x, *y, None),
+        LiteralValue::Point3D { srid, x, y, z } => point_json(*srid, *x, *y, Some(*z)),
     }
 }
 

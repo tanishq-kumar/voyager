@@ -11,6 +11,7 @@ from voyager_ogm import (
     Point,
     Query,
     Session,
+    VoyagerError,
     fn,
 )
 from voyager_ogm.types import (
@@ -206,14 +207,13 @@ def test_query_spatial_distance_cross_dialect():
     assert "point.distance(p.location, point(" in compiled_cypher.statement
     assert "<" in compiled_cypher.statement
 
-    # ISO GQL emission
-    compiled_gql = q.compile("iso_gql")
-    assert "point.distance(p.location, point(" in compiled_gql.statement
-    assert "<" in compiled_gql.statement
-
-    # SQL/PGQ emission
-    compiled_pgq = q.compile("sql_pgq")
-    assert 'ST_Distance("p"."location", point(' in compiled_pgq.statement
+    # ISO GQL and SQL/PGQ have no spatial literal, so the target point is
+    # rejected instead of being lowered to an unsupported constructor.
+    for dialect in ("iso_gql", "sql_pgq"):
+        with pytest.raises(VoyagerError) as exc_info:
+            q.compile(dialect)
+        assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+        assert "Point" in str(exc_info.value)
 
 
 def test_query_spatial_fn_helpers():

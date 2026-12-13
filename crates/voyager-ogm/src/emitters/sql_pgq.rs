@@ -646,6 +646,86 @@ impl SqlPgqEmitter {
         }
     }
 
+    /// Lowers a typed literal to a SQL cast over one bound parameter.
+    ///
+    /// Returns the SQL type name and the JSON-safe parameter value. Durations
+    /// always travel as the equivalent SQL interval spelling, which both
+    /// PostgreSQL and DuckDB accept for positive, negative and mixed-sign
+    /// values. A zoned date-time whose offset PostgreSQL cannot represent is
+    /// normalised to the same instant in UTC; a zoned time has no UTC form in a
+    /// `TIMETZ` cast and is rejected instead.
+    fn typed_literal_cast(
+        &self,
+        lit: &LiteralValue,
+    ) -> Result<Option<(&'static str, LiteralValue)>> {
+        let typed = match lit {
+            LiteralValue::Date(value) => ("DATE", LiteralValue::String(value.clone())),
+            LiteralValue::DateTime(value) => {
+                let offset = crate::ast::iso_time_offset_seconds(
+                    value
+                        .split_once('T')
+                        .map_or(value.as_str(), |(_, time)| time),
+                );
+                let text = match offset {
+                    Some(offset) if offset % 60 != 0 || offset.abs() > 15 * 3_600 + 59 * 60 => {
+                        crate::ast::normalise_iso_datetime_to_utc(value).ok_or_else(|| {
+                            Error::InvalidClause(format!(
+                                "Invalid date-time literal '{value}': expected ISO-8601 'YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)'"
+                            ))
+                        })?
+                    }
+                    _ => value.clone(),
+                };
+                ("TIMESTAMPTZ", LiteralValue::String(text))
+            }
+            LiteralValue::LocalDateTime(value) => {
+                ("TIMESTAMP", LiteralValue::String(value.clone()))
+            }
+            LiteralValue::Time(value) => {
+                if let Some(offset) = crate::ast::iso_time_offset_seconds(value) {
+                    if offset % 60 != 0 || offset.abs() > 15 * 3_600 + 59 * 60 {
+                        return Err(Error::InvalidClause(format!(
+                            "Time literal '{value}' uses a UTC offset PostgreSQL and DuckDB TIMETZ cannot represent; the limit is +/-15:59 with whole minutes. Bind a local time or normalise the value to UTC first."
+                        )));
+                    }
+                }
+                ("TIMETZ", LiteralValue::String(value.clone()))
+            }
+            LiteralValue::LocalTime(value) => ("TIME", LiteralValue::String(value.clone())),
+            LiteralValue::Duration(value) => {
+                let text = crate::ast::iso_duration_to_sql_interval(value).ok_or_else(|| {
+                    Error::InvalidClause(format!(
+                        "Invalid duration literal '{value}': expected ISO-8601 such as 'P1Y2M3DT4H5M6S'"
+                    ))
+                })?;
+                ("INTERVAL", LiteralValue::String(text))
+            }
+            LiteralValue::Point2D { .. } | LiteralValue::Point3D { .. } => {
+                return Err(Error::UnsupportedFeature {
+                    dialect: self.dialect_name.clone(),
+                    feature: "Point literal; SQL/PGQ and DuckPGQ have no spatial literal and plain PostgreSQL has no PostGIS point type".to_string(),
+                });
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(typed))
+    }
+
+    fn emit_typed_literal(&mut self, lit: &LiteralValue) -> Result<bool> {
+        let Some((sql_type, value)) = self.typed_literal_cast(lit)? else {
+            return Ok(false);
+        };
+        let param_name = crate::emitters::generated_param_name(self.param_counter);
+        self.param_counter += 1;
+        self.buffer.push_str("CAST($");
+        self.buffer.push_str(&param_name);
+        self.buffer.push_str(" AS ");
+        self.buffer.push_str(sql_type);
+        self.buffer.push(')');
+        self.parameters.insert(param_name, value);
+        Ok(true)
+    }
+
     fn emit_expression(
         &mut self,
         arena: &QueryAstArena,
@@ -691,6 +771,9 @@ impl SqlPgqEmitter {
                     .to_string(),
             }),
             AstNode::Literal(lit) => {
+                if self.emit_typed_literal(lit)? {
+                    return Ok(());
+                }
                 if let LiteralValue::Float64(value) = lit
                     && !value.is_finite()
                 {

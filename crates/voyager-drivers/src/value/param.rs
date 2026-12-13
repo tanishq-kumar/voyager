@@ -331,6 +331,26 @@ impl From<Vec<u8>> for ParamValue {
 
 const MAX_LITERAL_PARAM_DEPTH: usize = 256;
 
+/// Converts a typed spatial literal into the openCypher `point({...})` map that
+/// every Bolt driver understands, keeping the parameter JSON-safe.
+fn point_literal_to_param(srid: u32, x: f64, y: f64, z: Option<f64>) -> ParamValue {
+    let mut map = HashMap::with_capacity(4);
+    if matches!(srid, 4326 | 4979) {
+        map.insert("latitude".to_string(), ParamValue::from(y));
+        map.insert("longitude".to_string(), ParamValue::from(x));
+        if let Some(z) = z {
+            map.insert("height".to_string(), ParamValue::from(z));
+        }
+    } else {
+        map.insert("x".to_string(), ParamValue::from(x));
+        map.insert("y".to_string(), ParamValue::from(y));
+        if let Some(z) = z {
+            map.insert("z".to_string(), ParamValue::from(z));
+        }
+    }
+    ParamValue::Map(map)
+}
+
 fn literal_to_param_depth(
     value: &voyager_ogm::LiteralValue,
     depth: usize,
@@ -362,6 +382,18 @@ fn literal_to_param_depth(
                 map.insert(k.clone(), literal_to_param_depth(v, depth + 1)?);
             }
             Ok(ParamValue::Map(map))
+        }
+        voyager_ogm::LiteralValue::Date(value)
+        | voyager_ogm::LiteralValue::DateTime(value)
+        | voyager_ogm::LiteralValue::LocalDateTime(value)
+        | voyager_ogm::LiteralValue::Time(value)
+        | voyager_ogm::LiteralValue::LocalTime(value)
+        | voyager_ogm::LiteralValue::Duration(value) => Ok(ParamValue::from(value.as_str())),
+        voyager_ogm::LiteralValue::Point2D { srid, x, y } => {
+            Ok(point_literal_to_param(*srid, *x, *y, None))
+        }
+        voyager_ogm::LiteralValue::Point3D { srid, x, y, z } => {
+            Ok(point_literal_to_param(*srid, *x, *y, Some(*z)))
         }
         voyager_ogm::LiteralValue::ParameterRef(name) => Err(crate::error::NetError::CoreError(
             voyager_ogm::Error::UnsupportedFeature {

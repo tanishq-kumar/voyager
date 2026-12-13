@@ -290,12 +290,33 @@ fn is_age_reserved_word(word: &str) -> bool {
 fn literal_contains_non_finite(lit: &LiteralValue) -> bool {
     match lit {
         LiteralValue::Float64(value) => !value.is_finite(),
+        LiteralValue::Point2D { x, y, .. } => !x.is_finite() || !y.is_finite(),
+        LiteralValue::Point3D { x, y, z, .. } => !x.is_finite() || !y.is_finite() || !z.is_finite(),
         LiteralValue::List(items) => items.iter().any(literal_contains_non_finite),
         LiteralValue::Map(entries) => entries
             .iter()
             .any(|(_, value)| literal_contains_non_finite(value)),
         _ => false,
     }
+}
+
+/// Builds the openCypher `point({...})` map for a typed spatial literal.
+fn point_param_map(srid: u32, x: f64, y: f64, z: Option<f64>) -> LiteralValue {
+    let mut entries = Vec::with_capacity(4);
+    if matches!(srid, 4326 | 4979) {
+        entries.push(("latitude".to_string(), LiteralValue::Float64(y)));
+        entries.push(("longitude".to_string(), LiteralValue::Float64(x)));
+        if let Some(z) = z {
+            entries.push(("height".to_string(), LiteralValue::Float64(z)));
+        }
+    } else {
+        entries.push(("x".to_string(), LiteralValue::Float64(x)));
+        entries.push(("y".to_string(), LiteralValue::Float64(y)));
+        if let Some(z) = z {
+            entries.push(("z".to_string(), LiteralValue::Float64(z)));
+        }
+    }
+    LiteralValue::Map(entries)
 }
 
 /// Emits standardized, parameterized openCypher 9 and Cypher 25 query strings.
@@ -576,6 +597,152 @@ impl CypherEmitter {
         }
     }
 
+    /// Returns the JSON-safe parameter value the engine should receive for a
+    /// typed literal, or `None` for every other literal kind.
+    ///
+    /// Temporal values travel as ISO-8601 strings. Spatial values travel as the
+    /// same map openCypher `point({...})` accepts. The dialect guards reject a
+    /// typed literal only where the live engine refuses that constructor.
+    fn typed_literal_param_value(&self, lit: &LiteralValue) -> Result<Option<LiteralValue>> {
+        let unsupported = |kind: &str| {
+            Err(Error::UnsupportedFeature {
+                dialect: self.dialect_name.to_string(),
+                feature: format!("{kind} literal"),
+            })
+        };
+        if self.dialect_name == "age" || self.falkordb {
+            // Apache AGE and FalkorDB have no temporal constructors (and
+            // FalkorDB's save/bulk path stores strings), so bind the ISO text
+            // as a plain parameter exactly like the pre-typed-literal
+            // behaviour. Points still have no constructor at all and are
+            // refused, except for FalkorDB's WGS-84 2D map.
+            match lit {
+                LiteralValue::Date(value)
+                | LiteralValue::DateTime(value)
+                | LiteralValue::LocalDateTime(value)
+                | LiteralValue::Time(value)
+                | LiteralValue::LocalTime(value)
+                | LiteralValue::Duration(value) => {
+                    return Ok(Some(LiteralValue::String(value.clone())));
+                }
+                LiteralValue::Point2D { .. } | LiteralValue::Point3D { .. }
+                    if self.dialect_name == "age" =>
+                {
+                    return unsupported("Point");
+                }
+                _ => {}
+            }
+        }
+        match lit {
+            LiteralValue::Date(value)
+            | LiteralValue::LocalDateTime(value)
+            | LiteralValue::LocalTime(value)
+            | LiteralValue::Duration(value) => Ok(Some(LiteralValue::String(value.clone()))),
+            LiteralValue::DateTime(value) => {
+                // Neo4j/Memgraph reject a UTC offset with a seconds component
+                // or beyond +/-18:00; bind the same instant in UTC instead.
+                if !self.falkordb
+                    && crate::ast::iso_time_offset_seconds(value)
+                        .is_some_and(|o| o % 60 != 0 || o.abs() > 18 * 3_600)
+                {
+                    let text = crate::ast::normalise_iso_datetime_to_utc(value).ok_or_else(|| {
+                        Error::InvalidClause(format!(
+                            "Invalid date-time literal '{value}': expected ISO-8601 'YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)'"
+                        ))
+                    })?;
+                    return Ok(Some(LiteralValue::String(text)));
+                }
+                Ok(Some(LiteralValue::String(value.clone())))
+            }
+            LiteralValue::Time(value) => {
+                if !self.falkordb
+                    && crate::ast::iso_time_offset_seconds(value)
+                        .is_some_and(|o| o % 60 != 0 || o.abs() > 18 * 3_600)
+                {
+                    return Err(Error::InvalidClause(format!(
+                        "Time literal '{value}' uses a UTC offset with a seconds component or beyond +/-18:00; bind a local time or an offset with whole minutes"
+                    )));
+                }
+                Ok(Some(LiteralValue::String(value.clone())))
+            }
+            LiteralValue::Point2D { srid, x, y } => {
+                if self.falkordb && *srid != 4326 {
+                    return unsupported("Cartesian or non-WGS-84 2D Point");
+                }
+                Ok(Some(point_param_map(*srid, *x, *y, None)))
+            }
+            LiteralValue::Point3D { srid, x, y, z } => {
+                if self.falkordb {
+                    return unsupported("3D Point");
+                }
+                Ok(Some(point_param_map(*srid, *x, *y, Some(*z))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns the constructor for a typed literal, or `None` when the dialect
+    /// has no such type and the value must bind as a plain ISO string.
+    fn typed_literal_constructor(&self, lit: &LiteralValue) -> Option<&'static str> {
+        let must_bind_as_string = match lit {
+            LiteralValue::Date(_)
+            | LiteralValue::DateTime(_)
+            | LiteralValue::LocalDateTime(_)
+            | LiteralValue::Time(_)
+            | LiteralValue::LocalTime(_)
+            | LiteralValue::Duration(_) => self.dialect_name == "age" || self.falkordb,
+            _ => false,
+        };
+        if must_bind_as_string {
+            return None;
+        }
+        match lit {
+            LiteralValue::Date(_) => Some("date"),
+            LiteralValue::DateTime(_) => Some("datetime"),
+            LiteralValue::LocalDateTime(_) => Some("localdatetime"),
+            LiteralValue::Time(_) => Some("time"),
+            LiteralValue::LocalTime(_) => Some("localtime"),
+            LiteralValue::Duration(_) => Some("duration"),
+            LiteralValue::Point2D { .. } | LiteralValue::Point3D { .. } => Some("point"),
+            _ => None,
+        }
+    }
+
+    /// Emits a typed literal as its constructor applied to one bound parameter.
+    ///
+    /// A dialect without a matching type binds the value as a plain parameter
+    /// (the historical behaviour) instead of emitting an unknown constructor.
+    fn emit_typed_literal(&mut self, lit: &LiteralValue) -> Result<bool> {
+        let Some(mut value) = self.typed_literal_param_value(lit)? else {
+            return Ok(false);
+        };
+        let constructor = self.typed_literal_constructor(lit);
+        if constructor == Some("duration")
+            && let LiteralValue::String(text) = &value
+        {
+            // Memgraph rejects a leading `-P` inside `duration()`; Neo4j accepts
+            // both spellings, so give the constructor the per-component form.
+            // FalkorDB and Apache AGE emit no constructor and keep the original
+            // ISO text (see `typed_literal_constructor`).
+            if let Some(rewritten) = crate::ast::iso_duration_to_per_component(text) {
+                value = LiteralValue::String(rewritten);
+            }
+        }
+        let param_name = crate::emitters::generated_param_name(self.param_counter);
+        self.param_counter += 1;
+        if let Some(constructor) = constructor {
+            self.buffer.push_str(constructor);
+            self.buffer.push_str("($");
+            self.buffer.push_str(&param_name);
+            self.buffer.push(')');
+        } else {
+            self.buffer.push('$');
+            self.buffer.push_str(&param_name);
+        }
+        self.parameters.insert(param_name, value);
+        Ok(true)
+    }
+
     fn emit_inline_literal(&mut self, lit: &LiteralValue) -> Result<()> {
         match lit {
             LiteralValue::List(items) => {
@@ -605,11 +772,14 @@ impl CypherEmitter {
                 self.emit_non_finite_float(*value);
             }
             other => {
+                let value = self
+                    .typed_literal_param_value(other)?
+                    .unwrap_or_else(|| other.clone());
                 let param_name = crate::emitters::generated_param_name(self.param_counter);
                 self.param_counter += 1;
                 self.buffer.push('$');
                 self.buffer.push_str(&param_name);
-                self.parameters.insert(param_name, other.clone());
+                self.parameters.insert(param_name, value);
             }
         }
         Ok(())
@@ -1044,6 +1214,10 @@ impl CypherEmitter {
                 Ok(())
             }
             AstNode::Literal(lit) => {
+                if self.emit_typed_literal(lit)? {
+                    self.saw_literal = true;
+                    return Ok(());
+                }
                 if self.inline_literal_names {
                     self.saw_literal = true;
                     self.buffer.push_str(&lit.to_string());

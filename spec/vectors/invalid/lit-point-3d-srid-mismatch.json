@@ -1,0 +1,12 @@
+{
+  "description": "A 3D point cannot use the 2D WGS-84 SRID 4326.",
+  "spec": {
+    "spec_version": 1,
+    "projections": [["expr", ["lit_point", [4326, 1.0, 2.0, 3.0]], "p"]]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1/0"
+  }
+}

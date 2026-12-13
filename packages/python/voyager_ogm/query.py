@@ -2384,6 +2384,11 @@ class Query:
         Args:
             dialect: Target dialect name ('cypher', 'cypher_25', 'sql_pgq', 'iso_gql', 'age', 'apache_age').
             graph_name: Optional graph name for SQL:2023 PGQ or Apache AGE queries.
+                A compiled Apache AGE statement keeps the graph name it was
+                compiled with; a later ``Session(graph_name=...)`` does not
+                re-target it, so pass the graph here (or execute an
+                uncompiled ``Query`` through a session configured with
+                ``graph_name``).
             optimize: Optional override to enable/disable AST optimization.
             optimization_level: Optional override for optimization level ('none', 'standard', 'aggressive').
 

@@ -1,0 +1,12 @@
+{
+  "description": "A WGS-84 latitude above 90 degrees is rejected at the latitude element.",
+  "spec": {
+    "spec_version": 1,
+    "projections": [["expr", ["lit_point", [4326, 0.0, 91.0]], "p"]]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1/2"
+  }
+}

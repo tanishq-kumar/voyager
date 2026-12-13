@@ -1,0 +1,12 @@
+{
+  "description": "Hour 25 is outside the ISO-8601 clock range.",
+  "spec": {
+    "spec_version": 1,
+    "projections": [["expr", ["lit_time", "25:00:00Z"], "t"]]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1"
+  }
+}

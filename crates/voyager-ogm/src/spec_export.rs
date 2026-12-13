@@ -256,12 +256,70 @@ fn literal_json_value(value: &LiteralValue) -> SpecExportResult<SpecValue> {
                 .map(|(key, value)| Ok((key.clone(), literal_json_value(value)?)))
                 .collect::<SpecExportResult<Vec<_>>>()?,
         )),
+        LiteralValue::Date(value)
+        | LiteralValue::DateTime(value)
+        | LiteralValue::LocalDateTime(value)
+        | LiteralValue::Time(value)
+        | LiteralValue::LocalTime(value)
+        | LiteralValue::Duration(value) => Ok(text(value)),
+        LiteralValue::Point2D { srid, x, y } => Ok(point_map_spec(*srid, *x, *y, None)),
+        LiteralValue::Point3D { srid, x, y, z } => Ok(point_map_spec(*srid, *x, *y, Some(*z))),
     }
+}
+
+/// Builds the same `point({...})` map the emitters bind for a nested spatial
+/// literal, so a literal container and a driver parameter use one shape.
+fn point_map_spec(srid: u32, x: f64, y: f64, z: Option<f64>) -> SpecValue {
+    let (x_key, y_key, z_key) = if matches!(srid, 4326 | 4979) {
+        ("longitude", "latitude", "height")
+    } else {
+        ("x", "y", "z")
+    };
+    let mut members = vec![
+        (x_key.to_string(), SpecValue::Float(x)),
+        (y_key.to_string(), SpecValue::Float(y)),
+    ];
+    if let Some(z) = z {
+        members.push((z_key.to_string(), SpecValue::Float(z)));
+    }
+    SpecValue::Object(members)
 }
 
 fn export_literal(value: &LiteralValue) -> SpecExportResult<SpecValue> {
     match value {
         LiteralValue::ParameterRef(name) => Ok(SpecValue::Array(vec![text("param"), text(name)])),
+        LiteralValue::Date(value) => Ok(SpecValue::Array(vec![text("lit_date"), text(value)])),
+        LiteralValue::DateTime(value) => {
+            Ok(SpecValue::Array(vec![text("lit_datetime"), text(value)]))
+        }
+        LiteralValue::LocalDateTime(value) => Ok(SpecValue::Array(vec![
+            text("lit_localdatetime"),
+            text(value),
+        ])),
+        LiteralValue::Time(value) => Ok(SpecValue::Array(vec![text("lit_time"), text(value)])),
+        LiteralValue::LocalTime(value) => {
+            Ok(SpecValue::Array(vec![text("lit_localtime"), text(value)]))
+        }
+        LiteralValue::Duration(value) => {
+            Ok(SpecValue::Array(vec![text("lit_duration"), text(value)]))
+        }
+        LiteralValue::Point2D { srid, x, y } => Ok(SpecValue::Array(vec![
+            text("lit_point"),
+            SpecValue::Array(vec![
+                SpecValue::Int(i64::from(*srid)),
+                SpecValue::Float(*x),
+                SpecValue::Float(*y),
+            ]),
+        ])),
+        LiteralValue::Point3D { srid, x, y, z } => Ok(SpecValue::Array(vec![
+            text("lit_point"),
+            SpecValue::Array(vec![
+                SpecValue::Int(i64::from(*srid)),
+                SpecValue::Float(*x),
+                SpecValue::Float(*y),
+                SpecValue::Float(*z),
+            ]),
+        ])),
         other => Ok(SpecValue::Array(vec![
             text("lit"),
             literal_json_value(other)?,

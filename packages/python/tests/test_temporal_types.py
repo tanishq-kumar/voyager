@@ -98,6 +98,22 @@ def test_iso_duration_formatting_and_roundtrip() -> None:
     assert to_iso_duration(datetime.timedelta(0)) == "PT0S"
     assert to_iso_duration(datetime.timedelta(hours=1, minutes=30)) == "PT1H30M"
     assert to_iso_duration(datetime.timedelta(days=2)) == "P2D"
+    # Keep origin/main's leading-sign text so AGE/FalkorDB plain-string
+    # bindings and save/bulk/ingest stay byte-identical; the Cypher-family
+    # duration() lowering rewrites it to per-component signs.
+    assert to_iso_duration(datetime.timedelta(days=-1, hours=-2)) == "-P1DT2H"
+    assert to_iso_duration(datetime.timedelta(hours=-2)) == "-PT2H"
+    assert to_iso_duration(datetime.timedelta(seconds=-1.5)) == "-PT1.5S"
+    for td in (
+        datetime.timedelta(days=-1, hours=-2),
+        datetime.timedelta(hours=-2),
+        datetime.timedelta(seconds=-1.5),
+    ):
+        assert parse_iso_duration(to_iso_duration(td)) == td
+    # parse_iso_duration also accepts the per-component spelling the Cypher
+    # duration() lowering emits.
+    assert parse_iso_duration("P-1DT-2H") == datetime.timedelta(days=-1, hours=-2)
+    assert parse_iso_duration("PT-2H") == datetime.timedelta(hours=-2)
 
 
 def test_iso_duration_invalid_format_raises() -> None:
