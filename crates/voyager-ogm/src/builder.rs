@@ -2102,12 +2102,40 @@ impl QueryBuilder {
     }
 
     /// Adds expression projections to the RETURN clause.
+    ///
+    /// A projection whose expression is the `Identifier("*")` sentinel is
+    /// normalized to the first-class wildcard, exactly like
+    /// [`Self::select_expr`], so exporting and re-importing the AST keeps the
+    /// wildcard meaning.
     pub fn select(&mut self, items: Vec<ProjectionItem>) -> &mut Self {
         if self.reject_projection_after_union() {
             return self;
         }
-        self.projections.extend(items);
+        for item in items {
+            let item = self.normalize_wildcard_projection(item);
+            self.projections.push(item);
+        }
         self
+    }
+
+    /// Marks an `Identifier("*")` projection as the wildcard unless it already is.
+    fn normalize_wildcard_projection(&self, mut item: ProjectionItem) -> ProjectionItem {
+        if !item.is_wildcard && self.expression_is_wildcard_sentinel(item.expression) {
+            item.is_wildcard = true;
+        }
+        item
+    }
+
+    /// True when `expression` is the `*` sentinel identifier or an empty-property access on it.
+    fn expression_is_wildcard_sentinel(&self, expression: NodeHandle) -> bool {
+        match self.arena.get(expression) {
+            Ok(AstNode::Identifier(name)) => name == "*",
+            Ok(AstNode::PropertyAccess { target, property }) => {
+                property.is_empty()
+                    && matches!(self.arena.get(*target), Ok(AstNode::Identifier(name)) if name == "*")
+            }
+            _ => false,
+        }
     }
 
     /// Fluent alias for [`Self::select`].
@@ -2117,6 +2145,13 @@ impl QueryBuilder {
     }
 
     /// Appends an aliased column projection: `expr AS alias`.
+    ///
+    /// An identifier `*` (or a property access with an empty property on it)
+    /// is the wildcard projection, including the legacy `field("*", "")`
+    /// spelling and the nested Query Spec forms
+    /// `["expr", ["ident", "*"], alias]` / `["expr", ["prop", "*", ""], alias]`.
+    /// Give it no alias: a wildcard carries every variable in scope and cannot
+    /// be renamed.
     pub fn select_expr(
         &mut self,
         expression: NodeHandle,
@@ -2125,12 +2160,42 @@ impl QueryBuilder {
         if self.reject_projection_after_union() {
             return self;
         }
+        let is_wildcard = self.expression_is_wildcard_sentinel(expression);
         self.projections.push(ProjectionItem {
             expression,
             alias: alias.map(Into::into),
             aggregation: None,
+            is_wildcard,
         });
         self
+    }
+
+    /// Appends the wildcard projection `*` to the current WITH or RETURN clause.
+    pub fn select_wildcard(&mut self) -> &mut Self {
+        if self.reject_projection_after_union() {
+            return self;
+        }
+        let item = ProjectionItem::wildcard(&mut self.arena);
+        self.projections.push(item);
+        self
+    }
+
+    /// Starts a `WITH` clause that carries every variable in scope: `WITH *`.
+    ///
+    /// The wildcard is the first item of the clause. Follow it with ordinary
+    /// projections to add computed columns, for example
+    /// `builder.with_wildcard().select_property("p", "age", Some("age"))`.
+    pub fn with_wildcard(&mut self) -> &mut Self {
+        self.r#with();
+        self.select_wildcard()
+    }
+
+    /// Starts a `RETURN` clause that returns every variable in scope: `RETURN *`.
+    ///
+    /// The wildcard is the first item of the clause; add computed columns after it.
+    pub fn return_wildcard(&mut self) -> &mut Self {
+        self.r#return();
+        self.select_wildcard()
     }
 
     /// Fluent alias for [`Self::select_expr`].
@@ -2179,6 +2244,7 @@ impl QueryBuilder {
             expression,
             alias: alias.map(Into::into),
             aggregation: Some(func),
+            is_wildcard: false,
         });
         self
     }
@@ -2559,7 +2625,7 @@ impl QueryBuilder {
                 continue;
             };
             for (projection_index, projection) in projections.iter().enumerate() {
-                if projection.alias.is_some() {
+                if projection.alias.is_some() || projection.is_wildcard {
                     continue;
                 }
                 let expression = self.arena.get(projection.expression)?;
@@ -2580,6 +2646,61 @@ impl QueryBuilder {
                 let rendered = render_with_projection(&self.arena, expression, projection);
                 return Err(Error::InvalidClause(format!(
                     "WITH projection `{rendered}` needs an alias (for example `{rendered} AS name`); only a bare variable may be projected without one (with_clauses[{with_index}].projections[{projection_index}])"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects a wildcard item that is not first or that carries an alias or
+    /// an aggregation.
+    ///
+    /// Unlike the scope validator this runs for every completed clause, so a
+    /// fragment built with [`Self::build`] cannot reach an emitter that would
+    /// silently drop the alias or the aggregation.
+    fn validate_wildcard_projections(&self) -> Result<()> {
+        for (with_index, with_handle) in self
+            .clauses
+            .iter()
+            .filter_map(|clause| match clause {
+                QueryClause::With(handle) => Some(*handle),
+                _ => None,
+            })
+            .enumerate()
+        {
+            let AstNode::WithClause { projections, .. } = self.arena.get(with_handle)? else {
+                continue;
+            };
+            Self::validate_wildcard_projection_list(
+                projections,
+                &format!("with_clauses[{with_index}].projections"),
+            )?;
+        }
+        Self::validate_wildcard_projection_list(&self.projections, "projections")
+    }
+
+    fn validate_wildcard_projection_list(
+        projections: &[ProjectionItem],
+        path_prefix: &str,
+    ) -> Result<()> {
+        let wildcard_count = projections.iter().filter(|item| item.is_wildcard).count();
+        if wildcard_count > 1 {
+            return Err(Error::InvalidClause(
+                "a WITH or RETURN clause may contain at most one wildcard projection: write `WITH *, <extra items>` or `RETURN *, <extra items>` instead of repeating `*`".to_string(),
+            ));
+        }
+        for (index, item) in projections.iter().enumerate() {
+            if !item.is_wildcard {
+                continue;
+            }
+            if index != 0 {
+                return Err(Error::InvalidClause(format!(
+                    "the wildcard projection '*' must be the first item of its clause; it is item {index} at {path_prefix}[{index}]. Put `*` first, for example `RETURN *, <other items>`"
+                )));
+            }
+            if item.alias.is_some() || item.aggregation.is_some() {
+                return Err(Error::InvalidClause(format!(
+                    "the wildcard projection '*' cannot have an alias or an aggregation ({path_prefix}[{index}]); project `*` on its own and add computed columns as separate items"
                 )));
             }
         }
@@ -2647,6 +2768,7 @@ impl QueryBuilder {
             return Err(Error::InvalidClause(err_msg));
         }
 
+        self.validate_wildcard_projections()?;
         self.validate_with_projection_aliases()?;
 
         let return_clause = if self.projections.is_empty() {

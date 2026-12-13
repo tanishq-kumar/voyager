@@ -49,6 +49,7 @@ fn main() {
             expression: prop_expr,
             alias: Some("dev_name".into()),
             aggregation: None,
+            is_wildcard: false,
         }],
         order_by: vec![],
         skip: None,

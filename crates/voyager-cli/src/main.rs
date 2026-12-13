@@ -2450,6 +2450,7 @@ mod tests {
                 expression: name_prop,
                 alias: None,
                 aggregation: None,
+                is_wildcard: false,
             }],
             vec![],
             None,

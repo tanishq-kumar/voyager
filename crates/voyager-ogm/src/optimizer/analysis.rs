@@ -188,6 +188,10 @@ fn collect_statement_vars(
             }
         }
         AstNode::QueryStatement { clauses, .. } => {
+            // Variables in scope at each clause. A wildcard projects every one of
+            // them, so pruning must treat them all as used even when no later
+            // expression reads them.
+            let mut scope_names: HashSet<String> = HashSet::new();
             for clause in clauses {
                 match clause {
                     QueryClause::LoadCsv(load_h) => {
@@ -196,6 +200,7 @@ fn collect_statement_vars(
                         };
                         collect_expr_vars(arena, *url, used_vars)?;
                         used_vars.insert(alias.clone());
+                        scope_names.insert(alias.clone());
                     }
                     QueryClause::Unwind(unwind_h) => {
                         let AstNode::UnwindClause { expression, alias } = arena.get(*unwind_h)?
@@ -204,6 +209,7 @@ fn collect_statement_vars(
                         };
                         collect_expr_vars(arena, *expression, used_vars)?;
                         used_vars.insert(alias.clone());
+                        scope_names.insert(alias.clone());
                     }
                     QueryClause::Linear(lin_h) => match arena.get(*lin_h)? {
                         AstNode::LetClause {
@@ -211,6 +217,7 @@ fn collect_statement_vars(
                             expression,
                         } => {
                             used_vars.insert(variable.clone());
+                            scope_names.insert(variable.clone());
                             collect_expr_vars(arena, *expression, used_vars)?;
                         }
                         AstNode::FilterClause { predicate } => {
@@ -260,8 +267,23 @@ fn collect_statement_vars(
                         else {
                             continue;
                         };
+                        let has_wildcard = projections.iter().any(|proj| proj.is_wildcard);
+                        if has_wildcard {
+                            used_vars.extend(scope_names.iter().cloned());
+                        }
+                        let mut projected = if has_wildcard {
+                            scope_names.clone()
+                        } else {
+                            HashSet::new()
+                        };
                         for proj in projections {
+                            if proj.is_wildcard {
+                                continue;
+                            }
                             collect_expr_vars(arena, proj.expression, used_vars)?;
+                            if let Some(name) = crate::scope::projection_output_name(arena, proj) {
+                                projected.insert(name);
+                            }
                         }
                         for (order_expr, _) in order_by {
                             collect_expr_vars(arena, *order_expr, used_vars)?;
@@ -269,6 +291,7 @@ fn collect_statement_vars(
                         if let Some(wh) = where_clause {
                             collect_expr_vars(arena, *wh, used_vars)?;
                         }
+                        scope_names = projected;
                     }
                     QueryClause::Match(match_h) => {
                         collect_match_clause_vars(
@@ -277,9 +300,30 @@ fn collect_statement_vars(
                             used_vars,
                             include_pattern_bindings,
                         )?;
+                        let AstNode::MatchClause { paths, .. } = arena.get(*match_h)? else {
+                            continue;
+                        };
+                        for &path in paths {
+                            scope_names
+                                .extend(crate::scope::collect_bound_path_names(arena, path)?);
+                        }
                     }
                     QueryClause::Mutation(mut_h) => {
                         collect_mutation_vars(arena, *mut_h, used_vars)?;
+                        match arena.get(*mut_h)? {
+                            AstNode::CreateClause { paths } => {
+                                for &path in paths {
+                                    scope_names.extend(crate::scope::collect_bound_path_names(
+                                        arena, path,
+                                    )?);
+                                }
+                            }
+                            AstNode::MergeClause { path, .. } => {
+                                scope_names
+                                    .extend(crate::scope::collect_bound_path_names(arena, *path)?);
+                            }
+                            _ => {}
+                        }
                     }
                     QueryClause::Return(ret_h) => {
                         let AstNode::ReturnClause {
@@ -290,7 +334,13 @@ fn collect_statement_vars(
                         else {
                             continue;
                         };
+                        if projections.iter().any(|proj| proj.is_wildcard) {
+                            used_vars.extend(scope_names.iter().cloned());
+                        }
                         for proj in projections {
+                            if proj.is_wildcard {
+                                continue;
+                            }
                             collect_expr_vars(arena, proj.expression, used_vars)?;
                         }
                         for (order_expr, _) in order_by {

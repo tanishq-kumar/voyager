@@ -198,6 +198,7 @@ fn normalize_function_form_aggregate(
         expression: *argument,
         alias: proj.alias.clone(),
         aggregation: Some(func),
+        is_wildcard: false,
     })
 }
 
@@ -1989,6 +1990,12 @@ impl AstVisitor for SqlPgqEmitter {
                 } = ret_node
                 {
                     distinct = *return_distinct;
+                    if projections.iter().any(|proj| proj.is_wildcard) {
+                        return Err(Error::UnsupportedFeature {
+                            dialect: self.dialect_name.clone(),
+                            feature: "Wildcard projections (RETURN *) - SQL:2023 PGQ GRAPH_TABLE COLUMNS requires an explicit list of scalar columns, so every returned variable or property must be projected by name".to_string(),
+                        });
+                    }
                     projections_list = projections.clone();
                     order_by_clause = Some(order_by);
                     limit_clause = limit.clone();
@@ -3588,6 +3595,7 @@ mod tests {
             expression: expr,
             alias: Some("quoted\"alias".to_string()),
             aggregation: None,
+            is_wildcard: false,
         }];
         let disambiguated = vec![DisambiguatedColumn {
             name: "quoted\"alias".to_string(),

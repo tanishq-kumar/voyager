@@ -378,6 +378,14 @@ pub struct ProjectionItem {
     pub alias: Option<String>,
     /// Optional aggregation function applied to the expression
     pub aggregation: Option<AggregationFunc>,
+    /// Whether this item is the wildcard projection `*`
+    ///
+    /// A wildcard carries every variable in scope forward. It has no alias and
+    /// no aggregation. The expression handle points at an `Identifier("*")`
+    /// sentinel so handle-walking code stays panic-free; this flag is the
+    /// authoritative meaning.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub is_wildcard: bool,
 }
 
 impl ProjectionItem {
@@ -387,6 +395,18 @@ impl ProjectionItem {
             expression,
             alias: None,
             aggregation: None,
+            is_wildcard: false,
+        }
+    }
+
+    /// Creates the wildcard projection item `*`.
+    pub fn wildcard(arena: &mut QueryAstArena) -> Self {
+        let expression = arena.alloc(AstNode::Identifier("*".to_string()));
+        Self {
+            expression,
+            alias: None,
+            aggregation: None,
+            is_wildcard: true,
         }
     }
 
@@ -396,6 +416,7 @@ impl ProjectionItem {
             expression,
             alias: Some(alias.into()),
             aggregation: None,
+            is_wildcard: false,
         }
     }
 
@@ -409,6 +430,7 @@ impl ProjectionItem {
             expression,
             alias: alias.map(Into::into),
             aggregation: Some(func),
+            is_wildcard: false,
         }
     }
 }

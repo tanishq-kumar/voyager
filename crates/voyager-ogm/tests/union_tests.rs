@@ -524,6 +524,7 @@ fn projections_after_union_are_rejected() {
         expression,
         alias: Some("age".to_string()),
         aggregation: None,
+        is_wildcard: false,
     }]);
     assert_projection_after_union(select);
 

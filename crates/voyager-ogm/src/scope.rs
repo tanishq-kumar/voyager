@@ -494,6 +494,9 @@ pub(crate) fn projection_output_name(
     arena: &QueryAstArena,
     item: &ProjectionItem,
 ) -> Option<String> {
+    if item.is_wildcard {
+        return None;
+    }
     if let Some(alias) = &item.alias {
         return Some(alias.clone());
     }
@@ -505,6 +508,52 @@ pub(crate) fn projection_output_name(
         AstNode::PropertyAccess { target, property } => match arena.get(*target).ok()? {
             AstNode::Identifier(variable) if property.is_empty() => Some(variable.clone()),
             AstNode::Identifier(_) => Some(property.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Output column name of a non-wildcard `WITH`/`RETURN` projection.
+///
+/// Mirrors how [`crate::visitor::ColumnMeta`] names a projection: an alias
+/// wins, a bare variable projection emits the variable, and a property access
+/// emits `variable.property`. The AST scope validator and the Query Spec
+/// importer both pass their resolved parts through this function so the
+/// duplicate-output check names the same column in both paths. Expressions
+/// [`crate::visitor::ColumnMeta`] cannot name (functions, literals, arithmetic)
+/// and unaliased aggregations expose no comparable name and are not checked.
+pub(crate) fn projection_column_name(
+    alias: Option<&str>,
+    variable: Option<&str>,
+    property: Option<&str>,
+) -> Option<String> {
+    if let Some(alias) = alias {
+        return Some(alias.to_string());
+    }
+    let variable = variable?;
+    match property {
+        Some(property) if !property.is_empty() => Some(format!("{variable}.{property}")),
+        _ => Some(variable.to_string()),
+    }
+}
+
+/// Resolves the emitted column name of an AST projection item.
+fn projection_column_output_name(arena: &QueryAstArena, item: &ProjectionItem) -> Option<String> {
+    if item.is_wildcard {
+        return None;
+    }
+    if item.aggregation.is_some() {
+        return projection_column_name(item.alias.as_deref(), None, None);
+    }
+    match arena.get(item.expression).ok()? {
+        AstNode::Identifier(name) => {
+            projection_column_name(item.alias.as_deref(), Some(name), None)
+        }
+        AstNode::PropertyAccess { target, property } => match arena.get(*target).ok()? {
+            AstNode::Identifier(variable) => {
+                projection_column_name(item.alias.as_deref(), Some(variable), Some(property))
+            }
             _ => None,
         },
         _ => None,
@@ -1108,14 +1157,31 @@ impl ScopeValidator<'_> {
                         continue;
                     };
                     let before = scope.clone();
+                    let wildcard_count = projections.iter().filter(|item| item.is_wildcard).count();
+                    if wildcard_count > 1 {
+                        return Err(Error::InvalidClause(
+                            "a WITH clause may contain at most one wildcard projection: write `WITH *, <extra items>` instead of repeating `*`".to_string(),
+                        ));
+                    }
+                    if wildcard_count == 1 && before.names.is_empty() {
+                        return Err(Error::InvalidClause(
+                            "WITH * requires at least one variable in scope; bind a variable with MATCH, UNWIND, LOAD CSV or an earlier WITH before using `WITH *`".to_string(),
+                        ));
+                    }
                     let only_projected = *distinct
                         || projections
                             .iter()
                             .any(|item| projection_is_aggregation(self.arena, item));
                     let split_filter = where_clause.is_some()
                         && (!order_by.is_empty() || skip.is_some() || limit.is_some());
-                    let mut projected = Scope::empty(before.valid_identifiers);
-                    for item in projections {
+                    let mut projected = if wildcard_count == 1 {
+                        before.clone()
+                    } else {
+                        Scope::empty(before.valid_identifiers)
+                    };
+                    let mut emitted_outputs: Option<HashSet<String>> =
+                        (wildcard_count == 1).then(|| before.names.iter().cloned().collect());
+                    for (projection_index, item) in projections.iter().enumerate() {
                         self.validate_projection_item(
                             item,
                             &before,
@@ -1123,6 +1189,14 @@ impl ScopeValidator<'_> {
                             last_with,
                             depth,
                         )?;
+                        if let Some(name) = projection_column_output_name(self.arena, item)
+                            && let Some(seen) = emitted_outputs.as_mut()
+                            && !seen.insert(name.clone())
+                        {
+                            return Err(Error::InvalidClause(format!(
+                                "duplicate output column '{name}' in WITH: the wildcard projects every variable in scope, so an extra item cannot introduce '{name}' again (with_clauses[{index}].projections[{projection_index}]); rename the item's alias or remove it"
+                            )));
+                        }
                         if let Some(name) = self.projection_output(item) {
                             projected.bind(&name);
                         }
@@ -1203,8 +1277,27 @@ impl ScopeValidator<'_> {
                     else {
                         continue;
                     };
-                    let mut return_names = Vec::new();
-                    for item in projections {
+                    let wildcard_count = projections.iter().filter(|item| item.is_wildcard).count();
+                    if wildcard_count > 1 {
+                        return Err(Error::InvalidClause(
+                            "a RETURN clause may contain at most one wildcard projection: write `RETURN *, <extra items>` instead of repeating `*`".to_string(),
+                        ));
+                    }
+                    if wildcard_count == 1 && scope.names.is_empty() {
+                        return Err(Error::InvalidClause(
+                            "RETURN * requires at least one variable in scope; bind a variable with MATCH, UNWIND, LOAD CSV or an earlier WITH before using `RETURN *`".to_string(),
+                        ));
+                    }
+                    let mut return_names = if wildcard_count == 1 {
+                        let mut names: Vec<String> = scope.names.iter().cloned().collect();
+                        names.sort();
+                        names
+                    } else {
+                        Vec::new()
+                    };
+                    let mut emitted_outputs: Option<HashSet<String>> =
+                        (wildcard_count == 1).then(|| return_names.iter().cloned().collect());
+                    for (projection_index, item) in projections.iter().enumerate() {
                         self.validate_projection_item(
                             item,
                             &scope,
@@ -1212,6 +1305,14 @@ impl ScopeValidator<'_> {
                             last_with,
                             depth,
                         )?;
+                        if let Some(name) = projection_column_output_name(self.arena, item)
+                            && let Some(seen) = emitted_outputs.as_mut()
+                            && !seen.insert(name.clone())
+                        {
+                            return Err(Error::InvalidClause(format!(
+                                "duplicate output column '{name}' in RETURN: the wildcard expands to every variable in scope, so '{name}' would appear twice (projections[{projection_index}]); remove the item or rename its alias"
+                            )));
+                        }
                         if let Some(name) = self.projection_output(item) {
                             return_names.push(name);
                         }
@@ -1415,6 +1516,11 @@ impl ScopeValidator<'_> {
                 "RETURN clause entry does not point at a ReturnClause".to_string(),
             ));
         };
+        if projections.iter().any(|projection| projection.is_wildcard) {
+            return Err(Error::InvalidClause(format!(
+                "UNION branch {branch_number} cannot use RETURN *: every branch must name the same output columns in the same order, and `*` depends on the variables each branch happens to bind. Project the variables explicitly, for example RETURN p.name AS name"
+            )));
+        }
         projections
             .iter()
             .map(|projection| union_output_name(self.arena, projection))
@@ -1587,6 +1693,12 @@ impl ScopeValidator<'_> {
         last_with: Option<usize>,
         depth: usize,
     ) -> Result<()> {
+        if item.is_wildcard {
+            // The structural wildcard checks (first item, no alias, no
+            // aggregation) run in `QueryBuilder` even when scope validation is
+            // skipped, and the emitters repeat them before writing any text.
+            return Ok(());
+        }
         self.reject_nested_aggregate(item.expression, item.aggregation.is_some())?;
         self.validate_expr(item.expression, scope, clause, last_with, depth + 1)
     }

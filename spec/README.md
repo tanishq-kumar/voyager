@@ -488,10 +488,11 @@ predicate list in both spellings.
 ### Projection items
 
 Root `projections` and `with_clauses[i].projections` both contain projection
-items with one of four exact shapes:
+items with one of five exact shapes:
 
 | Shape | Description |
 | :--- | :--- |
+| `["wildcard"]` | Project every variable in scope: `WITH *` or `RETURN *`. The array is exactly one item. A wildcard must be the first item of its projection list, has no alias and no aggregation, may appear at most once per clause, and may be combined with other items (`["wildcard"]` plus `["field", "p", "age", "age"]` compiles to `WITH *, p.age AS age`). When a wildcard is present, each extra item's output name must be distinct from the wildcard-expanded in-scope names and from the other extras: `["wildcard"]` plus `["field", "p", "name", "p"]` is `INVALID_SPEC` at the extra item. The output name is the alias when present, otherwise the emitted column name (`p.name` for `["field", "p", "name", null]`, not the scope name `name`). |
 | `["field", variable, property, alias]` | Project `variable.property` as `alias`. `alias` is a string or `null`. |
 | `["expr", expression, alias]` | Project an expression as `alias`. `alias` is a string or `null`; when it is `null`, an outer `["alias", expression, name]` supplies it. |
 | `["agg", variable, property, func, alias]` | Legacy aggregate `variable.property`. `func` is one of `count`, `count_distinct`, `sum`, `avg`, `min`, `max`, `collect`, `collect_distinct`. A `property` of `"*"` (or `""`) aggregates the variable itself, so `["agg", "p", "*", "count", "n"]` compiles to `COUNT(p) AS n`. |
@@ -507,7 +508,20 @@ items is `INVALID_SPEC` at the projection item's path, an `agg` item with more
 than five items is `INVALID_SPEC` at the extra item's path, and a five-item `agg`
 whose index 1 is not a string is `INVALID_SPEC` at `/projections/<i>/1`. Each
 message names both aggregate shapes: `[agg, expression, func, alias]` or
-`[agg, variable, property, func, alias]`.
+`[agg, variable, property, func, alias]`. A `wildcard` item accepts no extra
+items: `["wildcard", ...]` is `INVALID_SPEC` at the item path.
+
+A wildcard compiles to `WITH *` / `RETURN *` on `cypher`, `cypher_25`,
+`falkordb`, and `iso_gql`, and `WITH *` also compiles on `age`. `RETURN *` is
+`UNSUPPORTED_FEATURE` on `age`, because the outer PostgreSQL `cypher()` call
+needs an explicit `AS (column agtype, ...)` list, and both `WITH *` and
+`RETURN *` are `UNSUPPORTED_FEATURE` on `sql_pgq` and `duck_pgq`, because
+`GRAPH_TABLE ... COLUMNS` requires explicit scalar columns. The importer also
+accepts the older `["expr", ["ident", "*"], alias]`,
+`["expr", ["prop", "*", ""], alias]`, and `["field", "*", "", null]`
+spellings as the same wildcard; top-level `["ident", "*"]` and
+`["prop", "*", ""]` are not projection tags and stay `INVALID_SPEC` unknown
+tags. The exporter always writes `["wildcard"]`.
 
 ### Aggregations are projection items only
 
@@ -574,6 +588,18 @@ The scope rules follow that order:
   projected as `["expr", ["ident", "p"], "x"]` keeps `x`, and
   `["field", "p", "name", "n"]` keeps `n` and drops `p`. `load_csv`, `unwinds`,
   match and `let` names are dropped by a `WITH` unless the clause projects them.
+- A `WITH *` keeps every variable in scope and then adds the aliases of its
+  other items; its `where`, `order_by`, `skip` and `limit` see that carried
+  scope. `WITH *` and `RETURN *` require at least one variable in scope
+  (`INVALID_SPEC` at the wildcard item otherwise). A wildcard must be the first
+  item of its `WITH`/`RETURN` list (`INVALID_SPEC` at the wildcard item
+  otherwise), and when it is present an extra item must not repeat a
+  wildcard-expanded name (`INVALID_SPEC` at that extra item). A `RETURN *` in a
+  `UNION` branch is `INVALID_CLAUSE` on the builder path and `INVALID_SPEC` at
+  the branch (`/union/<i>`) from the spec consumer, because branches must name
+  the same columns in the same order. The duplicate-output rule covers the
+  projection list it validates; a fluent `LET` that re-binds a name already in
+  scope is not covered by the wildcard duplicate rule.
 - A `WITH` projection item that is not a bare variable must have an alias. The
   consumer rejects an unaliased `["field", "p", "name", null]`, a 5-element
   `["agg", ...]` without an alias, a 4-element `["agg", expression, func,

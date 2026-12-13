@@ -273,6 +273,18 @@ fn validate_projection_identifiers(
     if let Some(alias) = &projection.alias {
         validate_identifier("alias", alias)?;
     }
+    // The wildcard expression is an `Identifier("*")` sentinel, not a user
+    // identifier, so skip the dotted-identifier check for it. Reject an alias
+    // or aggregation here as well so an emitter can never silently drop one
+    // from an AST that was built without the structural builder checks.
+    if projection.is_wildcard {
+        if projection.alias.is_some() || projection.aggregation.is_some() {
+            return Err(Error::InvalidClause(
+                "the wildcard projection '*' cannot have an alias or an aggregation".to_string(),
+            ));
+        }
+        return Ok(());
+    }
     validate_node_identifiers(arena, projection.expression, visited)
 }
 
@@ -931,6 +943,32 @@ pub(crate) fn union_output_name(
 /// Escapes a union output column name for a Cypher/GQL column list or `ORDER BY`.
 pub(crate) fn union_output_identifier(name: &str) -> String {
     ddl::escape_cypher_ident(name)
+}
+
+/// Resolves the output columns of a WITH/RETURN projection list.
+///
+/// A wildcard expands to every name in `scope`, sorted by name to match the
+/// column order Cypher engines use for `RETURN *`; any extra projection keeps
+/// its own column metadata in projection order. The non-wildcard items are
+/// resolved in one pass over the whole list so the `col_{idx}` fallback keeps
+/// the absolute projection index, including after a wildcard.
+pub(crate) fn projection_columns(
+    arena: &QueryAstArena,
+    projections: &[crate::ast::ProjectionItem],
+    scope: &[String],
+) -> Vec<crate::visitor::ColumnMeta> {
+    let resolved = crate::visitor::ColumnMeta::from_projections(arena, projections);
+    let mut columns = Vec::with_capacity(projections.len());
+    for (projection, metadata) in projections.iter().zip(resolved) {
+        if projection.is_wildcard {
+            let mut names: Vec<&str> = scope.iter().map(String::as_str).collect();
+            names.sort_unstable();
+            columns.extend(names.into_iter().map(crate::visitor::ColumnMeta::new));
+        } else {
+            columns.push(metadata);
+        }
+    }
+    columns
 }
 
 /// Returns `true` when a projection renders as a bare variable.

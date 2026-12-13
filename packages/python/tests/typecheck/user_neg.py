@@ -6,8 +6,11 @@ mypy and ty. ``scripts/check_types.py`` verifies each marker.
 
 from __future__ import annotations
 
-from voyager_ogm import Field, Mapped, Node, Query, VectorProperty
-from voyager_ogm.expressions import AggregationExpr
+from voyager_ogm import STAR, Field, Mapped, Node, Query, VectorProperty
+from voyager_ogm.expressions import AggregationExpr, Expression
+
+
+def takes_expression(expr: Expression) -> None: ...
 
 
 class BadDefaults(Node):
@@ -43,3 +46,4 @@ bad_union = q_ok.union("not a query")  # expect-error
 bad_union_all = q_ok.union_all(1)  # expect-error
 bad_aggregation_function = AggregationExpr(p[Person.age], func="median")  # expect-error
 bad_aggregation_function_positional = AggregationExpr(p[Person.age], "median")  # expect-error
+takes_expression(STAR)  # expect-error

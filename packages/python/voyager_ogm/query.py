@@ -25,8 +25,10 @@ from voyager_ogm.expressions import (
     ParamExpr,
     PropExpr,
     UnaryExpr,
+    WildcardExpr,
     _ExpressionBase,
     _reject_aggregation,
+    _reject_wildcard,
     to_expression,
 )
 from voyager_ogm.models import (
@@ -1919,6 +1921,14 @@ class Query:
 
     def _project_field(self, field: Any, alias: str | None = None) -> None:
         field = self._resolve_expr(field)
+        if isinstance(field, WildcardExpr):
+            if alias is not None:
+                raise VoyagerError(
+                    "the wildcard projection '*' cannot have an alias; project the wildcard on its own with STAR",
+                    code="INVALID_CLAUSE",
+                )
+            self._native.wildcard()
+            return
         if isinstance(field, tuple) and field and field[0] == "agg":
             if (
                 len(field) != 4
@@ -1941,6 +1951,11 @@ class Query:
             return
         if isinstance(field, AliasedExpr):
             final_alias = field.alias if alias is None else alias
+            if isinstance(field.expr, WildcardExpr):
+                raise VoyagerError(
+                    "the wildcard projection '*' cannot have an alias; project the wildcard on its own with STAR",
+                    code="INVALID_CLAUSE",
+                )
             if isinstance(field.expr, AggregationExpr):
                 self._project_aggregation(field.expr, final_alias)
                 return
@@ -1960,6 +1975,14 @@ class Query:
             name = getattr(field, "name", "") or ""
             self._native.field(var_name, name, alias)
         elif isinstance(field, str):
+            if field.strip() == "*":
+                if alias is not None:
+                    raise VoyagerError(
+                        "the wildcard projection '*' cannot have an alias; project the wildcard on its own with STAR",
+                        code="INVALID_CLAUSE",
+                    )
+                self._native.wildcard()
+                return
             parts = field.split()
             if len(parts) == 3 and parts[1].upper() == "AS":
                 final_alias = alias or parts[2]
@@ -1973,6 +1996,13 @@ class Query:
                 self._native.field(var_prop[0], var_prop[1], alias)
             else:
                 self._native.field(parts[0], "", alias)
+        elif isinstance(field, tuple):
+            for part in field:
+                _reject_wildcard(part)
+            expr_obj = to_expression(field)
+            nat = getattr(expr_obj, "_native_expr", None)
+            expr_spec = expr_obj.to_spec() if nat is None else nat
+            self._native.select_expr(expr_spec, alias)
         else:
             expr_obj = to_expression(field)
             nat = getattr(expr_obj, "_native_expr", None)
@@ -1989,10 +2019,13 @@ class Query:
 
         Args:
             *fields: Positional fields, expressions, or raw strings to project.
-                A Python tuple ``("agg", expression, func, alias)`` projects an
-                aggregate over ``expression``; other ``"agg"``-headed tuples
-                raise ``VoyagerError`` with code ``INVALID_CLAUSE``. A list is
-                always bound as one literal value.
+                ``STAR`` (or the bare string ``"*"``) projects every variable in
+                scope and may be combined with extra items, for example
+                ``with_(STAR, age=p.age)``. A Python tuple
+                ``("agg", expression, func, alias)`` projects an aggregate over
+                ``expression``; other ``"agg"``-headed tuples raise
+                ``VoyagerError`` with code ``INVALID_CLAUSE``. A list is always
+                bound as one literal value.
             distinct: If True, emits `WITH DISTINCT`.
             **aliased_fields: Keyword arguments mapping custom alias names to fields.
 
@@ -2127,10 +2160,13 @@ class Query:
 
         Args:
             *fields: Positional fields, expressions, or raw strings to project.
-                A Python tuple ``("agg", expression, func, alias)`` projects an
-                aggregate over ``expression``; other ``"agg"``-headed tuples
-                raise ``VoyagerError`` with code ``INVALID_CLAUSE``. A list is
-                always bound as one literal value.
+                ``STAR`` (or the bare string ``"*"``) returns every variable in
+                scope and may be combined with extra items, for example
+                ``return_(STAR, name=p.name)``. A Python tuple
+                ``("agg", expression, func, alias)`` projects an aggregate over
+                ``expression``; other ``"agg"``-headed tuples raise
+                ``VoyagerError`` with code ``INVALID_CLAUSE``. A list is always
+                bound as one literal value.
             distinct: If True, emits `RETURN DISTINCT`.
             **aliased_fields: Keyword arguments mapping custom alias names to fields.
 

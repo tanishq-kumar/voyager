@@ -388,6 +388,7 @@ fn age_parenthesises_property_access_over_expression_value() {
             expression: projection,
             alias: Some("name".to_string()),
             aggregation: None,
+            is_wildcard: false,
         }],
         order_by: Vec::new(),
         skip: None,

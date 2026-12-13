@@ -1,0 +1,82 @@
+{
+  "description": "WITH *, p.age AS age carries the existing scope and adds a column before WHERE.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "with_clauses": [
+      {
+        "projections": [
+          [
+            "wildcard"
+          ],
+          [
+            "field",
+            "p",
+            "age",
+            "age"
+          ]
+        ],
+        "where": [
+          "bin",
+          "gt",
+          [
+            "ident",
+            "age"
+          ],
+          [
+            "lit",
+            21
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "field",
+        "p",
+        "name",
+        "name"
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) WITH *, p.age AS age WHERE age > $__v0 RETURN p.name AS name",
+      "parameters": {
+        "__v0": 21
+      }
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WITH *, p.age AS age WHERE age > $__v0 RETURN p.name AS name $$, %s) AS (\"name\" agtype)",
+      "parameters": {
+        "__v0": 21
+      }
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) WITH *, p.age AS age WHERE age > $__v0 RETURN p.name AS name",
+      "parameters": {
+        "__v0": 21
+      }
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

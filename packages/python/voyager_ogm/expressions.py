@@ -341,6 +341,7 @@ class AggregationExpr(Expression):
                     "AggregationExpr() accepts the aggregation function either "
                     "positionally or as func=, not both"
                 )
+            _reject_wildcard(target)
             self.expr: _ExpressionBase | None = target
             self.target = ""
             self.target_alias = ""
@@ -428,6 +429,44 @@ class IdentExpr(Expression):
         return self.name
 
 
+class WildcardExpr(_ExpressionBase):
+    """Wildcard projection carrying every variable in scope: `WITH *` / `RETURN *`.
+
+    Use the exported :data:`STAR` singleton in a WITH or RETURN projection
+    position. A wildcard cannot be aliased, aggregated, or used as an ordinary
+    expression.
+
+    ``STAR`` is a singleton, so compare it with ``is``. Its ``__hash__`` is
+    object identity, which lets it be a set/dict key without changing the
+    expression semantics: like every Voyager expression, ``STAR == other``
+    builds a ``BinaryExpr`` predicate instead of returning a bool.
+    """
+
+    __hash__ = object.__hash__
+
+    def to_spec(self) -> tuple[str]:
+        """Converts this wildcard into an AST spec descriptor tuple."""
+        return ("wildcard",)
+
+    def __repr__(self) -> str:
+        return "*"
+
+
+STAR = WildcardExpr()
+
+
+WILDCARD_AS_EXPRESSION_MESSAGE = (
+    "wildcard cannot be used as an expression or an aggregation argument; "
+    "use STAR only as a WITH/RETURN projection item"
+)
+
+
+def _reject_wildcard(value: object) -> None:
+    """Raises when the wildcard projection is placed inside an expression."""
+    if isinstance(value, WildcardExpr):
+        raise VoyagerError(WILDCARD_AS_EXPRESSION_MESSAGE, code="INVALID_CLAUSE")
+
+
 class LabelPredicateExpr(Expression):
     """Label predicate on a bound node or relationship: `var:Label1:Label2`.
 
@@ -508,6 +547,7 @@ class ListLiteralExpr(Expression):
     def __init__(self, items: Sequence[_ExpressionBase]) -> None:
         for item in items:
             _reject_aggregation(item)
+            _reject_wildcard(item)
         self.items = list(items)
 
     def to_spec(self) -> tuple[str, list[Any]]:
@@ -588,6 +628,7 @@ class FunctionExpr(Expression):
     def __init__(self, name: str, args: Sequence[_ExpressionBase]) -> None:
         for arg in args:
             _reject_aggregation(arg)
+            _reject_wildcard(arg)
         self.name = name
         self.args = list(args)
         if HAS_VOYAGER_RS and AstExpr is not None:
@@ -770,6 +811,7 @@ class AliasedExpr(Expression):
 
 def to_expression(val: Any) -> Expression:
     """Coerces any Python object into a Voyager OGM AST `Expression`."""
+    _reject_wildcard(val)
     if isinstance(val, Expression):
         return val
     if hasattr(val, "_alias"):
@@ -794,6 +836,11 @@ def to_expression(val: Any) -> Expression:
 def ident(name: str) -> IdentExpr:
     """Creates an identifier expression."""
     return IdentExpr(name)
+
+
+def wildcard() -> WildcardExpr:
+    """Returns the wildcard projection `*` (same object as :data:`STAR`)."""
+    return STAR
 
 
 def has_label(variable: str | IdentExpr, *labels: str) -> LabelPredicateExpr:
