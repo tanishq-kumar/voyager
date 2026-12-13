@@ -1,0 +1,39 @@
+{
+  "description": "Relationship type wildcard in the typed LabelExpr object form.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            ["node", "a", []],
+            ["edge", "outgoing", { "wildcard": true }, "r"],
+            ["node", "b", []]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      ["field", "a", "name", null]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (a)-[r:%]->(b) RETURN a.name",
+      "parameters": {}
+    },
+    "age": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "iso_gql": {
+      "statement": "MATCH (a)-[r:%]->(b) RETURN a.name",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

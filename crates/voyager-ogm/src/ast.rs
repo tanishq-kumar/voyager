@@ -1058,39 +1058,64 @@ impl LabelExpression {
     /// Constructs a conjunction expression from an iterator of label strings.
     ///
     /// Empty iterators return `None`. Each string is parsed using [`Self::parse_heuristic`]
-    /// and joined with `And`.
+    /// and joined with `And` in a balanced tree, so a long list does not build
+    /// a tree deep enough to overflow the stack during validation or emission.
+    /// The compiled text is identical to the previous left-nested tree.
     pub fn from_labels<I, S>(labels: I) -> Option<Self>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut iter = labels.into_iter();
-        let first = iter.next()?;
-        let mut current = Self::parse_heuristic(first.as_ref());
-        for next in iter {
-            let next_expr = Self::parse_heuristic(next.as_ref());
-            current = Self::and(current, next_expr);
-        }
-        Some(current)
+        let expressions = labels
+            .into_iter()
+            .map(|label| Self::parse_heuristic(label.as_ref()))
+            .collect();
+        Self::and_all(expressions)
     }
 
     /// Constructs a disjunction expression from an iterator of relationship types.
     ///
     /// Empty iterators return `None`. In Cypher and ISO GQL, multiple relationship types
-    /// (e.g. `[:KNOWS|FOLLOWS]`) indicate alternatives (`Or`).
+    /// (e.g. `[:KNOWS|FOLLOWS]`) indicate alternatives (`Or`). The tree is
+    /// balanced for the same reason as [`Self::from_labels`].
     pub fn from_edge_types<I, S>(edge_types: I) -> Option<Self>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut iter = edge_types.into_iter();
-        let first = iter.next()?;
-        let mut current = Self::parse_heuristic(first.as_ref());
-        for next in iter {
-            let next_expr = Self::parse_heuristic(next.as_ref());
-            current = Self::or(current, next_expr);
+        let expressions = edge_types
+            .into_iter()
+            .map(|edge_type| Self::parse_heuristic(edge_type.as_ref()))
+            .collect();
+        Self::or_all(expressions)
+    }
+
+    /// Combines expressions with `And` in a balanced tree.
+    pub(crate) fn and_all(expressions: Vec<Self>) -> Option<Self> {
+        Self::fold_balanced(expressions, Self::and)
+    }
+
+    /// Combines expressions with `Or` in a balanced tree.
+    pub(crate) fn or_all(expressions: Vec<Self>) -> Option<Self> {
+        Self::fold_balanced(expressions, Self::or)
+    }
+
+    fn fold_balanced(mut level: Vec<Self>, combine: impl Fn(Self, Self) -> Self) -> Option<Self> {
+        if level.is_empty() {
+            return None;
         }
-        Some(current)
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut items = level.into_iter();
+            while let Some(left) = items.next() {
+                match items.next() {
+                    Some(right) => next.push(combine(left, right)),
+                    None => next.push(left),
+                }
+            }
+            level = next;
+        }
+        level.pop()
     }
 
     /// Collects all concrete label names referenced within this expression in order of appearance.

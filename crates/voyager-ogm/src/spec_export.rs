@@ -8,7 +8,7 @@
 //! parameter names the emitters assign.
 
 use crate::ast::{
-    AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LiteralValue,
+    AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LabelExpression, LiteralValue,
     MapProjectionElement, NodeHandle, PaginationValue, PathMode, ProjectionItem, QueryAstArena,
     QueryClause, UnaryOp,
 };
@@ -761,18 +761,15 @@ fn export_node_step(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportResu
         return Err(unsupported("a node step that is not a node pattern"));
     };
     let labels = match label_expression {
-        Some(label_expression) => label_expression
-            .to_conjunction_labels()
-            .ok_or_else(|| unsupported("a node label expression using OR or NOT"))?,
-        None => Vec::new(),
+        Some(label_expression) => match label_expression.to_conjunction_labels() {
+            Some(labels) => SpecValue::Array(labels.into_iter().map(text).collect()),
+            None => export_label_expr(label_expression),
+        },
+        None => SpecValue::Array(Vec::new()),
     };
     let properties = export_pattern_properties(arena, variable.as_deref(), predicates, "node")?;
 
-    let mut items = vec![
-        text("node"),
-        optional_text(variable),
-        SpecValue::Array(labels.into_iter().map(text).collect()),
-    ];
+    let mut items = vec![text("node"), optional_text(variable), labels];
     if !properties.is_empty() {
         items.push(SpecValue::Object(properties));
     }
@@ -793,18 +790,15 @@ fn export_edge_step(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportResu
         return Err(unsupported("an edge step that is not an edge pattern"));
     };
     let types = match label_expression {
-        Some(label_expression) => label_expression
-            .to_disjunction_labels()
-            .ok_or_else(|| unsupported("an edge type expression using AND or NOT"))?,
-        None => Vec::new(),
+        Some(label_expression) => match label_expression.to_disjunction_labels() {
+            Some(types) => SpecValue::Array(types.into_iter().map(text).collect()),
+            None => export_label_expr(label_expression),
+        },
+        None => SpecValue::Array(Vec::new()),
     };
     let properties = export_pattern_properties(arena, variable.as_deref(), predicates, "edge")?;
 
-    let mut items = vec![
-        text("edge"),
-        text(direction_name(*direction)),
-        SpecValue::Array(types.into_iter().map(text).collect()),
-    ];
+    let mut items = vec![text("edge"), text(direction_name(*direction)), types];
     let has_hops = min_hops.is_some() || max_hops.is_some();
     if variable.is_some() || has_hops || !properties.is_empty() {
         items.push(optional_text(variable));
@@ -823,6 +817,33 @@ fn export_edge_step(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportResu
         items.push(SpecValue::Object(properties));
     }
     Ok(SpecValue::Array(items))
+}
+
+/// Exports a typed label expression that a legacy `string[]` cannot express.
+///
+/// Simple conjunctions (nodes) and disjunctions (edges) still export as the
+/// legacy array, so every existing document keeps its exact shape.
+fn export_label_expr(expr: &LabelExpression) -> SpecValue {
+    match expr {
+        LabelExpression::Label(label) => SpecValue::Object(vec![(
+            "label".to_string(),
+            SpecValue::String(label.clone()),
+        )]),
+        LabelExpression::And(left, right) => SpecValue::Object(vec![(
+            "and".to_string(),
+            SpecValue::Array(vec![export_label_expr(left), export_label_expr(right)]),
+        )]),
+        LabelExpression::Or(left, right) => SpecValue::Object(vec![(
+            "or".to_string(),
+            SpecValue::Array(vec![export_label_expr(left), export_label_expr(right)]),
+        )]),
+        LabelExpression::Not(inner) => {
+            SpecValue::Object(vec![("not".to_string(), export_label_expr(inner))])
+        }
+        LabelExpression::Wildcard => {
+            SpecValue::Object(vec![("wildcard".to_string(), SpecValue::Bool(true))])
+        }
+    }
 }
 
 fn export_pattern_properties(

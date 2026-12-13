@@ -1,0 +1,27 @@
+{
+  "description": "A LabelExpr object rejects an unknown operator key.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "n",
+              { "bogus": true }
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      ["field", "n", "name", null]
+    ]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/matches/0/paths/0/0/2/bogus"
+  }
+}

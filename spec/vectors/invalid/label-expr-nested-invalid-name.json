@@ -1,0 +1,32 @@
+{
+  "description": "A label name nested inside a LabelExpr keeps the identifier rule, reported at the exact nested pointer.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "n",
+              {
+                "and": [
+                  { "label": "A" },
+                  { "label": "$$" }
+                ]
+              }
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      ["field", "n", "name", null]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/matches/0/paths/0/0/2/and/1/label"
+  }
+}

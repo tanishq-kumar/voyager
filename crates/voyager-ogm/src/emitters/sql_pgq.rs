@@ -2001,6 +2001,21 @@ impl SqlPgqEmitter {
     }
 
     fn validate_node_label_expression(&self, expr: &LabelExpression) -> Result<()> {
+        if self.is_duckpgq() {
+            // DuckPGQ accepts a single label only; it rejects the SQL/PGQ
+            // disjunction spelling that PostgreSQL accepts (live-verified).
+            return match expr.to_conjunction_labels() {
+                Some(labels) if labels.len() <= 1 => Ok(()),
+                Some(_) => Err(Error::UnsupportedFeature {
+                    dialect: self.dialect_name.clone(),
+                    feature: "Node pattern with multiple labels - DuckPGQ does not support multiple labels per node pattern".to_string(),
+                }),
+                None => Err(Error::UnsupportedFeature {
+                    dialect: self.dialect_name.clone(),
+                    feature: "Label expression with disjunction ('|'), negation ('!'), conjunction ('&'), grouping, or wildcard ('%') - DuckPGQ only supports a single label per node pattern".to_string(),
+                }),
+            };
+        }
         if expr.is_simple_disjunction() {
             // Single label or plain disjunction: (A) or (A | B | C)
             Ok(())
@@ -2022,6 +2037,18 @@ impl SqlPgqEmitter {
     }
 
     fn validate_edge_label_expression(&self, expr: &LabelExpression) -> Result<()> {
+        if self.is_duckpgq() {
+            // DuckPGQ accepts a single relationship type only; it rejects the
+            // SQL/PGQ alternation spelling that PostgreSQL accepts (live-verified).
+            return if matches!(expr, LabelExpression::Label(_)) {
+                Ok(())
+            } else {
+                Err(Error::UnsupportedFeature {
+                    dialect: self.dialect_name.clone(),
+                    feature: "Relationship type expression with alternation ('|'), conjunction ('&'), negation ('!'), grouping, or wildcard ('%') - DuckPGQ only supports a single relationship type".to_string(),
+                })
+            };
+        }
         if expr.is_simple_disjunction() {
             // Single type or plain disjunction: -[r IS "KNOWS"]-> or -[r IS "KNOWS" | "HATES"]->
             Ok(())

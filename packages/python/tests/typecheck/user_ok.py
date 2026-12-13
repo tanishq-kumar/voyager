@@ -10,6 +10,7 @@ import datetime
 from typing import TYPE_CHECKING
 
 from voyager_ogm import (
+    ANY_LABEL,
     STAR,
     AstExpr,
     BoundField,
@@ -24,6 +25,7 @@ from voyager_ogm import (
     VectorProperty,
     alias,
     fn,
+    label,
     map_,
     node,
     relationship,
@@ -175,6 +177,21 @@ takes_expression(expression_aggregation)
 q_union = q_class.union(q_proxy)
 q_union_all = q_class.union_all(q_plain)
 q_union_ordered = q_class.union(q_proxy).order_by("name").limit(5).skip(1)
+label_expr = (label("Person") | label("Company")) & ~label("Archived")
+q_label_node = Query.match_node("p", labels=label_expr).return_("p.name")
+q_label_any = Query.match_node("p", labels=ANY_LABEL).return_("p.name")
+q_label_edge = (
+    Query.match_node("p", labels=["Person"])
+    .to(label("KNOWS") | label("LIKES"), "r")
+    .node("q", labels=["Person"])
+    .return_("p.name")
+)
+q_label_edge_kw = (
+    Query.match_node("p", labels=["Person"])
+    .to(edge_type=label("KNOWS") & label("LIKES"), var="r")
+    .node("q", labels=["Person"])
+    .return_("p.name")
+)
 
 session = Session(dialect="cypher")
 fetched = session.get(Person, "Alice")

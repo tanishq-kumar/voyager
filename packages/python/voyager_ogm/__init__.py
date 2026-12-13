@@ -74,6 +74,7 @@ from voyager_ogm.errors import (
     silence_warning,
 )
 from voyager_ogm.expressions import (
+    ANY_LABEL,
     STAR,
     AliasedExpr,
     BinaryExpr,
@@ -82,6 +83,7 @@ from voyager_ogm.expressions import (
     Expression,
     FunctionExpr,
     IdentExpr,
+    LabelExpr,
     LabelPredicateExpr,
     ListCompExpr,
     ListLiteralExpr,
@@ -97,6 +99,7 @@ from voyager_ogm.expressions import (
     col,
     has_label,
     ident,
+    label,
     list_comprehension,
     lit,
     map_,
@@ -269,6 +272,7 @@ query = Query
 GraphQuery = Query
 
 __all__ = [
+    "ANY_LABEL",
     "AliasProxy",
     "AmbiguousModelError",
     "AliasedExpr",
@@ -318,6 +322,7 @@ __all__ = [
     "HybridSession",
     "IdentExpr",
     "Json",
+    "LabelExpr",
     "LabelPredicateExpr",
     "ListCompExpr",
     "ListLiteralExpr",
@@ -437,6 +442,7 @@ __all__ = [
     "get_config",
     "has_label",
     "ident",
+    "label",
     "list_comprehension",
     "lit",
     "map_",

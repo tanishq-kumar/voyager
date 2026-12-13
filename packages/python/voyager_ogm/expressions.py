@@ -567,6 +567,105 @@ class LabelPredicateExpr(Expression):
         return f"{self.variable}:{':'.join(self.labels)}"
 
 
+class LabelExpr:
+    """Typed boolean label or relationship-type expression.
+
+    Use :func:`label` for a concrete name, :data:`ANY_LABEL` for the wildcard,
+    and the ``|``, ``&`` and ``~`` operators to combine them. The result is
+    accepted wherever :meth:`Query.node`, :meth:`Query.to`, :meth:`Query.from_`
+    or :meth:`Query.edge` takes labels or relationship types.
+
+    Instances are immutable and can only be created through :func:`label`,
+    :data:`ANY_LABEL` and those operators; constructing one directly raises
+    :class:`TypeError`.
+    """
+
+    __slots__ = ("_kind", "_label", "_children")
+
+    _kind: Literal["label", "and", "or", "not", "wildcard"]
+    _label: str | None
+    _children: tuple[LabelExpr, ...]
+
+    def __init__(
+        self,
+        kind: Literal["label", "and", "or", "not", "wildcard"],
+        label_name: str | None = None,
+        children: tuple[LabelExpr, ...] = (),
+        *,
+        _key: object,
+    ) -> None:
+        if _key is not _LABEL_EXPR_KEY:
+            raise TypeError(
+                "LabelExpr is immutable and must be created with label(), "
+                "ANY_LABEL, or the |, & and ~ operators"
+            )
+        object.__setattr__(self, "_kind", kind)
+        object.__setattr__(self, "_label", label_name)
+        object.__setattr__(self, "_children", children)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("LabelExpr is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("LabelExpr is immutable")
+
+    def __or__(self, other: LabelExpr) -> LabelExpr:
+        if not isinstance(other, LabelExpr):
+            raise TypeError("label expressions can only be combined with another LabelExpr")
+        return LabelExpr("or", children=(self, other), _key=_LABEL_EXPR_KEY)
+
+    def __and__(self, other: LabelExpr) -> LabelExpr:
+        if not isinstance(other, LabelExpr):
+            raise TypeError("label expressions can only be combined with another LabelExpr")
+        return LabelExpr("and", children=(self, other), _key=_LABEL_EXPR_KEY)
+
+    def __invert__(self) -> LabelExpr:
+        return LabelExpr("not", children=(self,), _key=_LABEL_EXPR_KEY)
+
+    def __bool__(self) -> bool:
+        raise TypeError(
+            "a Voyager LabelExpr cannot be evaluated as a boolean; pass it to Query.node() or Query.edge()"
+        )
+
+    def to_spec(self) -> dict[str, object]:
+        """Returns the Query Spec ``LabelExpr`` object for this expression."""
+        if self._kind == "label":
+            return {"label": self._label if self._label is not None else ""}
+        if self._kind == "wildcard":
+            return {"wildcard": True}
+        if self._kind == "not":
+            return {"not": self._children[0].to_spec()}
+        return {self._kind: [child.to_spec() for child in self._children]}
+
+    def __repr__(self) -> str:
+        if self._kind == "label":
+            return f"label({self._label!r})"
+        if self._kind == "wildcard":
+            return "ANY_LABEL"
+        if self._kind == "not":
+            child = self._children[0]
+            inner = f"({child!r})" if child._kind in ("and", "or") else repr(child)
+            return f"~{inner}"
+        if self._kind == "or":
+            return " | ".join(repr(child) for child in self._children)
+        return " & ".join(
+            f"({child!r})" if child._kind == "or" else repr(child) for child in self._children
+        )
+
+
+_LABEL_EXPR_KEY = object()
+
+
+def label(name: str) -> LabelExpr:
+    """Creates a single label or relationship-type name for a :class:`LabelExpr`."""
+    if not isinstance(name, str):
+        raise TypeError("label() requires a string name")
+    return LabelExpr("label", name, _key=_LABEL_EXPR_KEY)
+
+
+ANY_LABEL: LabelExpr = LabelExpr("wildcard", _key=_LABEL_EXPR_KEY)
+
+
 class ParamExpr(Expression):
     """Parameter reference expression: `$param`."""
 

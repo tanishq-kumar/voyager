@@ -1332,6 +1332,19 @@ impl QueryBuilder {
         self.node_pattern_internal(variable.map(Into::into), Some(expr))
     }
 
+    /// Defines a node with an explicit typed [`LabelExpression`] and inline
+    /// property equality predicates whose right-hand sides are expression handles.
+    pub fn node_expr_with_prop_exprs(
+        &mut self,
+        variable: Option<impl Into<String>>,
+        expr: LabelExpression,
+        properties: Vec<(impl Into<String>, NodeHandle)>,
+    ) -> &mut Self {
+        let var = variable.map(Into::into);
+        let preds = self.pattern_prop_predicates(var.as_deref(), properties);
+        self.node_pattern_internal_with_predicates(var, Some(expr), preds)
+    }
+
     /// Defines a node with inline property equality predicates: `(variable:Label {prop: val, ...})`.
     pub fn node_with_props(
         &mut self,
@@ -1518,6 +1531,28 @@ impl QueryBuilder {
         self.to_expr_opt(Some(expr), variable)
     }
 
+    /// Chains an **outgoing** relationship traversal with an explicit
+    /// [`LabelExpression`] and inline property predicates whose right-hand
+    /// sides are expression handles.
+    pub fn to_expr_with_prop_exprs(
+        &mut self,
+        expr: LabelExpression,
+        variable: Option<impl Into<String>>,
+        properties: Vec<(impl Into<String>, NodeHandle)>,
+    ) -> &mut Self {
+        let var = variable.map(Into::into);
+        let preds = self.pattern_prop_predicates(var.as_deref(), properties);
+        self.pending_edge = Some(PendingEdge {
+            direction: Direction::Outgoing,
+            label_expression: Some(expr),
+            variable: var,
+            min_hops: None,
+            max_hops: None,
+            predicates: preds,
+        });
+        self
+    }
+
     /// Chains an **outgoing** relationship traversal with an optional [`LabelExpression`].
     pub fn to_expr_opt(
         &mut self,
@@ -1632,6 +1667,28 @@ impl QueryBuilder {
         self.from_expr_opt(Some(expr), variable)
     }
 
+    /// Chains an **incoming** relationship traversal with an explicit
+    /// [`LabelExpression`] and inline property predicates whose right-hand
+    /// sides are expression handles.
+    pub fn from_expr_with_prop_exprs(
+        &mut self,
+        expr: LabelExpression,
+        variable: Option<impl Into<String>>,
+        properties: Vec<(impl Into<String>, NodeHandle)>,
+    ) -> &mut Self {
+        let var = variable.map(Into::into);
+        let preds = self.pattern_prop_predicates(var.as_deref(), properties);
+        self.pending_edge = Some(PendingEdge {
+            direction: Direction::Incoming,
+            label_expression: Some(expr),
+            variable: var,
+            min_hops: None,
+            max_hops: None,
+            predicates: preds,
+        });
+        self
+    }
+
     /// Chains an **incoming** relationship traversal with an optional [`LabelExpression`].
     pub fn from_expr_opt(
         &mut self,
@@ -1741,6 +1798,28 @@ impl QueryBuilder {
         variable: Option<impl Into<String>>,
     ) -> &mut Self {
         self.edge_expr_opt(Some(expr), variable)
+    }
+
+    /// Chains an **undirected** relationship traversal with an explicit
+    /// [`LabelExpression`] and inline property predicates whose right-hand
+    /// sides are expression handles.
+    pub fn edge_expr_with_prop_exprs(
+        &mut self,
+        expr: LabelExpression,
+        variable: Option<impl Into<String>>,
+        properties: Vec<(impl Into<String>, NodeHandle)>,
+    ) -> &mut Self {
+        let var = variable.map(Into::into);
+        let preds = self.pattern_prop_predicates(var.as_deref(), properties);
+        self.pending_edge = Some(PendingEdge {
+            direction: Direction::Undirected,
+            label_expression: Some(expr),
+            variable: var,
+            min_hops: None,
+            max_hops: None,
+            predicates: preds,
+        });
+        self
     }
 
     /// Chains an **undirected** relationship traversal with an optional [`LabelExpression`].

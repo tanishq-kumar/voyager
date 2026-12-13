@@ -216,7 +216,7 @@ fn invalid_dotted_identifier(kind: &str, value: &str) -> Error {
     ))
 }
 
-fn validate_identifier(kind: &str, value: &str) -> Result<()> {
+pub(crate) fn validate_identifier(kind: &str, value: &str) -> Result<()> {
     if is_plain_identifier(value) {
         Ok(())
     } else {

@@ -1,0 +1,47 @@
+{
+  "description": "Node label disjunction in the typed LabelExpr object form.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "n",
+              {
+                "or": [
+                  { "label": "Person" },
+                  { "label": "Company" }
+                ]
+              }
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      ["field", "n", "name", null]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (n:(Person|Company)) RETURN n.name",
+      "parameters": {}
+    },
+    "age": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "iso_gql": {
+      "statement": "MATCH (n:(Person|Company)) RETURN n.name",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"n\" IS \"Person\" | \"Company\") COLUMNS (\"n\".\"name\"))",
+      "parameters": {}
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}
