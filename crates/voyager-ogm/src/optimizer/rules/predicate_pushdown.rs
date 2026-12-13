@@ -295,6 +295,8 @@ fn hoist_predicate_to_path(
             | AstNode::ExistsSubquery { .. }
             | AstNode::CountSubquery { .. }
             | AstNode::ListLiteral(_)
+            | AstNode::MapLiteral(_)
+            | AstNode::MapProjection { .. }
             | AstNode::PropertyAccess { .. }
             | AstNode::LabelPredicate { .. }
             | AstNode::Literal(_)

@@ -1,0 +1,100 @@
+{
+  "description": "A map literal holds identifier-keyed expression values, nested maps and a parameter reference; every key follows the property identifier rule.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "expr",
+        [
+          "map",
+          [
+            [
+              "a",
+              [
+                "lit",
+                1
+              ]
+            ],
+            [
+              "odd_key",
+              [
+                "prop",
+                "p",
+                "name"
+              ]
+            ],
+            [
+              "nested",
+              [
+                "map",
+                [
+                  [
+                    "b",
+                    [
+                      "param",
+                      "v"
+                    ]
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ],
+        "m"
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) RETURN {a: $__v0, odd_key: p.name, nested: {b: $v}} AS m",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "cypher_25": {
+      "statement": "MATCH (p:Person) RETURN {a: $__v0, odd_key: p.name, nested: {b: $v}} AS m",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN {a: $__v0, odd_key: p.name, nested: {b: $v}} AS m $$, %s) AS (\"m\" agtype)",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) RETURN RECORD { \"a\": $__v0, \"odd_key\": p.name, \"nested\": RECORD { \"b\": $v } } AS m",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "sql_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (jsonb_build_object('a', CAST($__v0 AS BIGINT), 'odd_key', \"p\".\"name\", 'nested', jsonb_build_object('b', $v)) AS \"m\"))",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "duck_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (json_object('a', CAST($__v0 AS BIGINT), 'odd_key', \"p\".\"name\", 'nested', json_object('b', $v)) AS \"m\"))",
+      "parameters": {
+        "__v0": 1
+      }
+    }
+  }
+}

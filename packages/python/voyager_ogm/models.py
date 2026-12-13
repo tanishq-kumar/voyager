@@ -47,8 +47,10 @@ from voyager_ogm.expressions import (
     BinaryExpr,
     Expression,
     FunctionExpr,
+    MapProjectionExpr,
     PropExpr,
     _ExpressionBase,
+    _MapValue,
     to_expression,
 )
 from voyager_ogm.relationships import (
@@ -1603,6 +1605,15 @@ class AliasProxy(Generic[_M]):
         """Returns a `COUNT(alias)` aggregation expression."""
         return AggregationExpr(self._alias, "*", "count")
 
+    def project(
+        self,
+        *props: str,
+        all_properties: bool = False,
+        **computed: _MapValue,
+    ) -> MapProjectionExpr:
+        """Builds a map projection over this alias: ``alias {.prop, .*, key: expr}``."""
+        return MapProjectionExpr(self, props, all_properties, computed)
+
     def __getitem__(self, field: BoundField[_T]) -> BoundField[_T]:
         """Binds a class-level ``Model.field`` expression to this proxy's alias."""
         field_model = getattr(field, "model_class", None)
@@ -2781,6 +2792,15 @@ class Node:
         """Returns a `COUNT(alias)` node aggregation expression."""
         return AggregationExpr(self._alias, "*", "count")
 
+    def project(
+        self,
+        *props: str,
+        all_properties: bool = False,
+        **computed: _MapValue,
+    ) -> MapProjectionExpr:
+        """Builds a map projection over this node: ``node {.prop, .*, key: expr}``."""
+        return MapProjectionExpr(self, props, all_properties, computed)
+
     if not TYPE_CHECKING:
 
         def __getattr__(self, name: str) -> BoundField[Any]:
@@ -3140,6 +3160,15 @@ class Relationship:
         return (
             getattr(self, "__edge_type__", None) or self.__type__ or self.__class__.__name__.upper()
         )
+
+    def project(
+        self,
+        *props: str,
+        all_properties: bool = False,
+        **computed: _MapValue,
+    ) -> MapProjectionExpr:
+        """Builds a map projection over this relationship."""
+        return MapProjectionExpr(self, props, all_properties, computed)
 
     def get(self, name: str, default: Any = None) -> Any:
         """Retrieves an in-memory property value by attribute or database name."""

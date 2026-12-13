@@ -403,6 +403,8 @@ Expression trees used in `where`, `set`, and projections support fine-grained op
 | **Function** | `["fn", name, [args...]]` | Function call: `["fn", "toUpper", [["prop", "u", "name"]]]` |
 | **CASE WHEN** | `["case", operand, [[when, then]...], else]` | Conditional branching |
 | **List Literal** | `["list", [items...]]` | Literal list of expressions |
+| **Map Literal** | `["map", [[key, expr], ...]]` | Explicit map of expression values. Keys follow the same identifier rule as property names: a Unicode letter or `_` followed by Unicode letters, digits and `_`, so a key never contains statement syntax; keys must be unique. An empty `["map", []]` is valid. Cypher-family engines emit `{key: expr}` (an Apache AGE reserved-word key is backtick-quoted like the equivalent property name), ISO GQL emits `RECORD { "key": expr }` with a delimited field name, PostgreSQL SQL/PGQ emits `jsonb_build_object('key', ...)` and DuckPGQ emits `json_object('key', ...)`. A map that mixes an aggregate with a non-aggregated value (an implicit grouping key) is `UNSUPPORTED_FEATURE` on `cypher` (Neo4j and Memgraph), `cypher_25`, `falkordb`, `age` and `iso_gql`; compute the grouping values in a `WITH` first. A map whose values are only aggregates, constants and parameters compiles on every dialect (ISO GQL is compile-only), and a list-comprehension variable used inside the comprehension is locally bound and is not a grouping key. With no matching rows, `{c: count(p), k: 1}` returns one row `{c: 0, k: 1}` on Neo4j, FalkorDB and Apache AGE but no row on Memgraph, which treats a constant, parameter or locally-bound comprehension value next to an aggregate as a grouping key; SQL/PGQ and DuckPGQ also return no row because they group by that value. They group by the plain entries, cast a scalar literal value by its kind, and bind a list or map literal value as JSON text cast to the JSON type so `[]` stays a JSON array and `{}` an object; a null map-projection target on Apache AGE yields `{}` where Neo4j, Memgraph and FalkorDB yield `null`. |
+| **Map Projection** | `["map_proj", target, [element, ...]]` | Map projection over a bound variable. `target` must be a variable identifier (`["ident", name]`, a node, a relationship, or a WITH/UNWIND-bound value); any other expression is `INVALID_SPEC` at the target pointer (`/…/1`). `elements` is non-empty and each element is one of `["prop", name]` (`.name`), `["entry", key, expr]` (`key: expr`) or `["all"]` (`.*`); output keys and `.*` may not repeat. Cypher-family engines emit `target {.name, .*, key: expr}`; ISO GQL rejects it with `UNSUPPORTED_FEATURE`; SQL/PGQ and DuckPGQ emit a JSON object constructor and reject `["all"]` with `UNSUPPORTED_FEATURE`. The aggregate rule and the Apache AGE null-target difference from Map Literal apply. |
 | **Subquery Exists**| `["exists", subquery_spec]` | Existential graph subquery |
 | **Subquery Count** | `["count", subquery_spec]` | Scalar subquery count |
 | **Alias** | `["alias", inner, alias_name]` | Projection aliasing (only meaningful in projections) |
@@ -417,6 +419,19 @@ The recursive payload positions are fully typed:
 - An `exists` or `count` payload is either a nested query spec object (the same
   shape as the root document, with `spec_version` optional) or a path-step list.
 - `["lit", value]` accepts any JSON value.
+- `["map", entries]` is an explicit expression map, not a nested query spec. A JSON
+  object in an expression position keeps its object-wrapped-expression meaning
+  (`{"expr": ...}`); a bare object that is not a valid nested spec is
+  `INVALID_SPEC`, and its message names the `["map", ...]` tag. A key outside
+  the identifier rule (a space, quote, backtick, backslash, `%`, `$`, control
+  character, or an empty key) is `INVALID_SPEC` at the key's JSON Pointer.
+- `["map_proj", target, elements]` follows the same duplicate-output rule as the
+  fluent API. The target must be a variable identifier; a property, literal or
+  other expression is `INVALID_SPEC` at `/…/1`. An empty `elements` array is
+  `INVALID_SPEC` at the elements array; a duplicate key is `INVALID_SPEC` at the
+  repeated key; a key outside the identifier rule is `INVALID_SPEC` at the key.
+  Unknown element tags and bad arities are `INVALID_SPEC` at the element's JSON
+  Pointer.
 - A typed literal is an expression, not a member of a `["lit", ...]`
   container: write `["list", [["lit_date", "2026-11-01"], ...]]` to get typed
   list elements, while a temporal value nested inside a `["lit", [...]]` list

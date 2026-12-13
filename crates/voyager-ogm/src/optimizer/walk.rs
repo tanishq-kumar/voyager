@@ -19,7 +19,7 @@
 //! Clause and pattern nodes stay leaves here: the rule files traverse their children
 //! so a pattern is folded or analysed once, not once per expression walk.
 
-use crate::ast::{AstNode, NodeHandle, QueryAstArena};
+use crate::ast::{AstNode, MapProjectionElement, NodeHandle, QueryAstArena};
 use crate::error::Result;
 
 /// Callbacks used while [`rewrite_expression`] walks an expression tree bottom-up.
@@ -231,6 +231,48 @@ pub(crate) fn rewrite_expression(
             }
             let rebuilt = if changed {
                 arena.alloc(AstNode::ListLiteral(rewritten))
+            } else {
+                handle
+            };
+            rewriter.rewrite_node(arena, rebuilt)
+        }
+        AstNode::MapLiteral(entries) => {
+            let mut changed = false;
+            let mut rewritten = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
+                let new_value = rewrite_expression(arena, value, rewriter)?;
+                changed |= new_value != value;
+                rewritten.push((key, new_value));
+            }
+            let rebuilt = if changed {
+                arena.alloc(AstNode::MapLiteral(rewritten))
+            } else {
+                handle
+            };
+            rewriter.rewrite_node(arena, rebuilt)
+        }
+        AstNode::MapProjection { target, elements } => {
+            let new_target = rewrite_expression(arena, target, rewriter)?;
+            let mut changed = new_target != target;
+            let mut rewritten = Vec::with_capacity(elements.len());
+            for element in elements {
+                match element {
+                    MapProjectionElement::Entry { key, expression } => {
+                        let new_expression = rewrite_expression(arena, expression, rewriter)?;
+                        changed |= new_expression != expression;
+                        rewritten.push(MapProjectionElement::Entry {
+                            key,
+                            expression: new_expression,
+                        });
+                    }
+                    other => rewritten.push(other),
+                }
+            }
+            let rebuilt = if changed {
+                arena.alloc(AstNode::MapProjection {
+                    target: new_target,
+                    elements: rewritten,
+                })
             } else {
                 handle
             };

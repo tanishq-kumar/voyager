@@ -8,8 +8,9 @@
 //! parameter names the emitters assign.
 
 use crate::ast::{
-    AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LiteralValue, NodeHandle,
-    PaginationValue, PathMode, ProjectionItem, QueryAstArena, QueryClause, UnaryOp,
+    AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LiteralValue,
+    MapProjectionElement, NodeHandle, PaginationValue, PathMode, ProjectionItem, QueryAstArena,
+    QueryClause, UnaryOp,
 };
 use std::fmt;
 
@@ -1371,6 +1372,44 @@ fn export_expression(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportRes
                 items
                     .iter()
                     .map(|item| export_expression(arena, *item))
+                    .collect::<SpecExportResult<Vec<_>>>()?,
+            ),
+        ])),
+        AstNode::MapLiteral(entries) => Ok(SpecValue::Array(vec![
+            text("map"),
+            SpecValue::Array(
+                entries
+                    .iter()
+                    .map(|(key, value)| {
+                        Ok(SpecValue::Array(vec![
+                            text(key),
+                            export_expression(arena, *value)?,
+                        ]))
+                    })
+                    .collect::<SpecExportResult<Vec<_>>>()?,
+            ),
+        ])),
+        AstNode::MapProjection { target, elements } => Ok(SpecValue::Array(vec![
+            text("map_proj"),
+            export_expression(arena, *target)?,
+            SpecValue::Array(
+                elements
+                    .iter()
+                    .map(|element| match element {
+                        MapProjectionElement::Property(name) => {
+                            Ok(SpecValue::Array(vec![text("prop"), text(name)]))
+                        }
+                        MapProjectionElement::Entry { key, expression } => {
+                            Ok(SpecValue::Array(vec![
+                                text("entry"),
+                                text(key),
+                                export_expression(arena, *expression)?,
+                            ]))
+                        }
+                        MapProjectionElement::AllProperties => {
+                            Ok(SpecValue::Array(vec![text("all")]))
+                        }
+                    })
                     .collect::<SpecExportResult<Vec<_>>>()?,
             ),
         ])),

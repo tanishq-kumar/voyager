@@ -6,11 +6,14 @@ collected by pytest; ``scripts/check_types.py`` runs the checkers over it.
 
 from __future__ import annotations
 
+import datetime
 from typing import TYPE_CHECKING
 
 from voyager_ogm import (
     STAR,
+    AstExpr,
     BoundField,
+    Duration,
     Field,
     ListCompExpr,
     Mapped,
@@ -21,6 +24,7 @@ from voyager_ogm import (
     VectorProperty,
     alias,
     fn,
+    map_,
     node,
     relationship,
 )
@@ -104,6 +108,27 @@ auto_alias = Person.alias()
 takes_expression(p[Person.name])
 takes_expression(Person.name)
 tags_comprehension = ListCompExpr("t", p[Person.tags])
+map_literal = map_(
+    {
+        "name": p[Person.name],
+        "age": p[Person.age],
+        "none": None,
+        "items": [1, 2],
+        "nested": {"x": 1},
+        "day": datetime.date(2026, 1, 2),
+        "span": datetime.timedelta(days=1),
+        "duration": Duration(days=1),
+    }
+)
+map_projection = p.project("name", "age", doubled=p[Person.age] * 2)
+map_projection_all = p.project("name", all_properties=True)
+native_map = AstExpr.map_literal([("a", AstExpr.literal(1))])
+native_projection = AstExpr.map_projection(AstExpr.ident("p"), [["prop", "name"]])
+takes_expression(map_literal)
+takes_expression(map_projection)
+takes_expression(map_projection_all)
+native_values: list[object] = [native_map, native_projection]
+assert len(native_values) == 2
 
 q_class = (
     Query.match(Person)

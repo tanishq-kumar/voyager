@@ -62,7 +62,9 @@ pub fn unsupported_query_dialect_message(dialect: &str) -> String {
     )
 }
 
-use crate::ast::{AstNode, LabelExpression, NodeHandle, PaginationValue, QueryAstArena};
+use crate::ast::{
+    AstNode, LabelExpression, MapProjectionElement, NodeHandle, PaginationValue, QueryAstArena,
+};
 use crate::error::{Error, Result};
 use std::collections::HashSet;
 
@@ -220,6 +222,385 @@ fn validate_identifier(kind: &str, value: &str) -> Result<()> {
     } else {
         Err(invalid_identifier(kind, value))
     }
+}
+
+/// Validates a map key or map-projection property selector.
+///
+/// Map keys use exactly the same identifier rule as property names, labels and
+/// aliases. Every dialect can then emit a key unquoted (or with the same
+/// reserved-word quoting a property name gets) without a key ever carrying
+/// statement syntax.
+pub fn validate_map_key(kind: &str, value: &str) -> Result<()> {
+    validate_identifier(kind, value)
+}
+
+/// Rejects duplicate map-literal keys and validates every key.
+pub(crate) fn validate_map_literal_structure(entries: &[(String, NodeHandle)]) -> Result<()> {
+    let mut seen = HashSet::with_capacity(entries.len());
+    for (key, _) in entries {
+        validate_map_key("map key", key)?;
+        if !seen.insert(key.as_str()) {
+            return Err(Error::InvalidClause(format!(
+                "Invalid map literal: duplicate key {key:?}; every key in a map literal must be unique"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects an empty map projection, duplicate output keys and duplicate `.*`.
+pub(crate) fn validate_map_projection_structure(elements: &[MapProjectionElement]) -> Result<()> {
+    if elements.is_empty() {
+        return Err(Error::InvalidClause(
+            "Invalid map projection: at least one selector or entry is required".to_string(),
+        ));
+    }
+    let mut seen = HashSet::with_capacity(elements.len());
+    let mut all_properties = 0usize;
+    for element in elements {
+        let key = match element {
+            MapProjectionElement::Property(property) => {
+                validate_map_key("map projection property", property)?;
+                property.as_str()
+            }
+            MapProjectionElement::Entry { key, .. } => {
+                validate_map_key("map projection key", key)?;
+                key.as_str()
+            }
+            MapProjectionElement::AllProperties => {
+                all_properties += 1;
+                if all_properties > 1 {
+                    return Err(Error::InvalidClause(
+                        "Invalid map projection: the `.*` selector may appear at most once"
+                            .to_string(),
+                    ));
+                }
+                continue;
+            }
+        };
+        if !seen.insert(key) {
+            return Err(Error::InvalidClause(format!(
+                "Invalid map projection: duplicate output key {key:?}; each property and entry key may appear at most once"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when `handle` is a variable reference, the only valid map-projection target.
+pub(crate) fn is_map_projection_target(arena: &QueryAstArena, handle: NodeHandle) -> Result<bool> {
+    Ok(matches!(arena.get(handle)?, AstNode::Identifier(_)))
+}
+
+#[derive(Default)]
+struct MapAggregateAnalysis {
+    has_aggregate: bool,
+    group_key: bool,
+}
+
+/// Walks a map value collecting aggregate calls and variable references that sit
+/// outside an aggregate argument.
+fn is_locally_bound(bound: &[String], name: &str) -> bool {
+    bound.iter().any(|candidate| candidate == name)
+}
+
+fn analyze_map_value(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+    inside_aggregate: bool,
+    bound: &[String],
+    analysis: &mut MapAggregateAnalysis,
+    depth: usize,
+) -> Result<()> {
+    if depth > 256 {
+        analysis.group_key = true;
+        return Ok(());
+    }
+    match arena.get(handle)? {
+        AstNode::FunctionCall { name, arguments } => {
+            let aggregate = crate::scope::is_aggregate_function_name(name);
+            if aggregate {
+                analysis.has_aggregate = true;
+            }
+            for &argument in arguments {
+                analyze_map_value(
+                    arena,
+                    argument,
+                    inside_aggregate || aggregate,
+                    bound,
+                    analysis,
+                    depth + 1,
+                )?;
+            }
+        }
+        AstNode::Identifier(name) => {
+            if !inside_aggregate && !is_locally_bound(bound, name) {
+                analysis.group_key = true;
+            }
+        }
+        AstNode::LabelPredicate { variable, .. } => {
+            if !inside_aggregate && !is_locally_bound(bound, variable) {
+                analysis.group_key = true;
+            }
+        }
+        AstNode::PropertyAccess { target, .. } => {
+            analyze_map_value(arena, *target, inside_aggregate, bound, analysis, depth + 1)?;
+        }
+        AstNode::BinaryExpression { left, right, .. } => {
+            analyze_map_value(arena, *left, inside_aggregate, bound, analysis, depth + 1)?;
+            analyze_map_value(arena, *right, inside_aggregate, bound, analysis, depth + 1)?;
+        }
+        AstNode::UnaryExpression { operand, .. } => {
+            analyze_map_value(
+                arena,
+                *operand,
+                inside_aggregate,
+                bound,
+                analysis,
+                depth + 1,
+            )?;
+        }
+        AstNode::CaseExpression {
+            operand,
+            when_then_branches,
+            else_branch,
+        } => {
+            if let Some(operand) = operand {
+                analyze_map_value(
+                    arena,
+                    *operand,
+                    inside_aggregate,
+                    bound,
+                    analysis,
+                    depth + 1,
+                )?;
+            }
+            for (when_expr, then_expr) in when_then_branches {
+                analyze_map_value(
+                    arena,
+                    *when_expr,
+                    inside_aggregate,
+                    bound,
+                    analysis,
+                    depth + 1,
+                )?;
+                analyze_map_value(
+                    arena,
+                    *then_expr,
+                    inside_aggregate,
+                    bound,
+                    analysis,
+                    depth + 1,
+                )?;
+            }
+            if let Some(else_branch) = else_branch {
+                analyze_map_value(
+                    arena,
+                    *else_branch,
+                    inside_aggregate,
+                    bound,
+                    analysis,
+                    depth + 1,
+                )?;
+            }
+        }
+        AstNode::ListComprehension {
+            variable,
+            list_expression,
+            where_filter,
+            map_expression,
+        } => {
+            // The iterated list is evaluated in the surrounding scope; the
+            // iteration variable is bound only inside WHERE and the projection,
+            // so a reference to it there is not an outer grouping key.
+            analyze_map_value(
+                arena,
+                *list_expression,
+                inside_aggregate,
+                bound,
+                analysis,
+                depth + 1,
+            )?;
+            let mut scoped = bound.to_vec();
+            if !is_locally_bound(&scoped, variable) {
+                scoped.push(variable.clone());
+            }
+            if let Some(where_filter) = where_filter {
+                analyze_map_value(
+                    arena,
+                    *where_filter,
+                    inside_aggregate,
+                    &scoped,
+                    analysis,
+                    depth + 1,
+                )?;
+            }
+            if let Some(map_expression) = map_expression {
+                analyze_map_value(
+                    arena,
+                    *map_expression,
+                    inside_aggregate,
+                    &scoped,
+                    analysis,
+                    depth + 1,
+                )?;
+            }
+        }
+        AstNode::PatternComprehension {
+            path,
+            where_filter,
+            projection,
+        } => {
+            // A pattern-comprehension variable may name an outer binding (the
+            // pattern then references it), so the path stays conservative and
+            // counts as an outer reference; only the list-comprehension
+            // variable is unambiguously local.
+            analyze_map_value(arena, *path, inside_aggregate, bound, analysis, depth + 1)?;
+            if let Some(where_filter) = where_filter {
+                analyze_map_value(
+                    arena,
+                    *where_filter,
+                    inside_aggregate,
+                    bound,
+                    analysis,
+                    depth + 1,
+                )?;
+            }
+            analyze_map_value(
+                arena,
+                *projection,
+                inside_aggregate,
+                bound,
+                analysis,
+                depth + 1,
+            )?;
+        }
+        AstNode::ExistsSubquery { subquery } | AstNode::CountSubquery { subquery } => {
+            analyze_map_value(
+                arena,
+                *subquery,
+                inside_aggregate,
+                bound,
+                analysis,
+                depth + 1,
+            )?;
+        }
+        AstNode::ListLiteral(items) => {
+            for &item in items {
+                analyze_map_value(arena, item, inside_aggregate, bound, analysis, depth + 1)?;
+            }
+        }
+        AstNode::MapLiteral(entries) => {
+            for (_, value) in entries {
+                analyze_map_value(arena, *value, inside_aggregate, bound, analysis, depth + 1)?;
+            }
+        }
+        AstNode::MapProjection { target, elements } => {
+            analyze_map_value(arena, *target, inside_aggregate, bound, analysis, depth + 1)?;
+            for element in elements {
+                if let MapProjectionElement::Entry { expression, .. } = element {
+                    analyze_map_value(
+                        arena,
+                        *expression,
+                        inside_aggregate,
+                        bound,
+                        analysis,
+                        depth + 1,
+                    )?;
+                }
+            }
+        }
+        AstNode::ProcedureCall { arguments, .. } => {
+            for &argument in arguments {
+                analyze_map_value(
+                    arena,
+                    argument,
+                    inside_aggregate,
+                    bound,
+                    analysis,
+                    depth + 1,
+                )?;
+            }
+        }
+        AstNode::WhereClause { root_predicate } => {
+            analyze_map_value(
+                arena,
+                *root_predicate,
+                inside_aggregate,
+                bound,
+                analysis,
+                depth + 1,
+            )?;
+        }
+        AstNode::MatchClause {
+            paths,
+            where_clause,
+            ..
+        } => {
+            for &path in paths {
+                analyze_map_value(arena, path, inside_aggregate, bound, analysis, depth + 1)?;
+            }
+            if let Some(where_clause) = where_clause {
+                analyze_map_value(
+                    arena,
+                    *where_clause,
+                    inside_aggregate,
+                    bound,
+                    analysis,
+                    depth + 1,
+                )?;
+            }
+        }
+        AstNode::NodePattern { .. }
+        | AstNode::EdgePattern { .. }
+        | AstNode::PathChain { .. }
+        | AstNode::QueryStatement { .. }
+        | AstNode::UnionStatement { .. } => {
+            if !inside_aggregate {
+                analysis.group_key = true;
+            }
+        }
+        AstNode::Literal(_) | AstNode::Parameter(_) => {}
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Rejects a map on a dialect whose engine cannot express an implicit grouping key.
+///
+/// Neo4j (5.26 and 2026.04) and Apache AGE reject a map that mixes an aggregate
+/// with a non-aggregated expression, and the SQL/PGQ GROUP BY split does not exist
+/// on the Cypher-family dialects. A map whose values are only aggregates,
+/// constants and parameters is still allowed.
+pub(crate) fn reject_implicit_grouping_in_map(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+    dialect: &str,
+) -> Result<()> {
+    let mut analysis = MapAggregateAnalysis::default();
+    match arena.get(handle)? {
+        AstNode::MapLiteral(entries) => {
+            for (_, value) in entries {
+                analyze_map_value(arena, *value, false, &[], &mut analysis, 0)?;
+            }
+        }
+        AstNode::MapProjection { target, elements } => {
+            analyze_map_value(arena, *target, false, &[], &mut analysis, 0)?;
+            for element in elements {
+                if let MapProjectionElement::Entry { expression, .. } = element {
+                    analyze_map_value(arena, *expression, false, &[], &mut analysis, 0)?;
+                }
+            }
+        }
+        _ => return Ok(()),
+    }
+    if analysis.has_aggregate && analysis.group_key {
+        return Err(Error::UnsupportedFeature {
+            dialect: dialect.to_string(),
+            feature: "a map literal or map projection that combines an aggregate with a non-aggregated value (an implicit grouping key) in one map; compute the grouping values in a WITH first, for example `WITH p.name AS name, sum(p.age) AS total RETURN {name: name, total: total}`".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_dotted_identifier(kind: &str, value: &str) -> Result<()> {
@@ -409,6 +790,26 @@ fn validate_node_identifiers(
         }
         AstNode::ListLiteral(items) => {
             validate_handle_list(arena, items, visited)?;
+        }
+        AstNode::MapLiteral(entries) => {
+            validate_map_literal_structure(entries)?;
+            for (_, value) in entries {
+                validate_node_identifiers(arena, *value, visited)?;
+            }
+        }
+        AstNode::MapProjection { target, elements } => {
+            if !is_map_projection_target(arena, *target)? {
+                return Err(Error::InvalidClause(
+                    "Invalid map projection target: a map projection must target a bound variable (a node, a relationship, or a WITH/UNWIND-bound value); select the value with an identifier such as `p` instead of a property, literal or other expression".to_string(),
+                ));
+            }
+            validate_node_identifiers(arena, *target, visited)?;
+            validate_map_projection_structure(elements)?;
+            for element in elements {
+                if let crate::ast::MapProjectionElement::Entry { expression, .. } = element {
+                    validate_node_identifiers(arena, *expression, visited)?;
+                }
+            }
         }
         AstNode::PropertyAccess { target, property } => {
             validate_node_identifiers(arena, *target, visited)?;

@@ -36,8 +36,8 @@ use std::fmt;
 use serde_json::{Map, Value};
 
 use crate::ast::{
-    AggregationFunc, AstNode, BinaryOp, Direction, LiteralValue, NodeHandle, PaginationValue,
-    PathMode, QueryAstArena, UnaryOp,
+    AggregationFunc, AstNode, BinaryOp, Direction, LiteralValue, MapProjectionElement, NodeHandle,
+    PaginationValue, PathMode, QueryAstArena, UnaryOp,
 };
 use crate::builder::QueryBuilder;
 use crate::cache::global_query_cache;
@@ -552,6 +552,8 @@ fn is_known_expr_tag(tag: &str) -> bool {
             | "exists"
             | "count"
             | "list"
+            | "map"
+            | "map_proj"
             | "alias"
             | "label"
     )
@@ -1205,6 +1207,184 @@ fn handle_list_literal_tuple(
     Ok(builder.list_literal(item_handles))
 }
 
+/// Parses `["map", [[key, expression], ...]]` into a map-literal AST node.
+#[inline(never)]
+fn handle_map_literal_tuple(
+    builder: &mut QueryBuilder,
+    array: &[Value],
+    depth: usize,
+    path: &SpecPath,
+    allow_alias: bool,
+) -> Result<NodeHandle, SpecError> {
+    check_spec_arity_bounded(array, path, "expression 'map'", 2, 2, "[map, entries]")?;
+    let entries_path = path.index(1);
+    let entries = expect_spec_array(&array[1], &entries_path, "map entries")?;
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut parsed = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let entry_path = entries_path.index(index);
+        let pair = expect_spec_array(entry, &entry_path, "map entry")?;
+        check_spec_arity_bounded(pair, &entry_path, "map entry", 2, 2, "[key, expression]")?;
+        let key_path = entry_path.index(0);
+        let key = extract_string(&pair[0], &key_path, "a string map key")?;
+        crate::emitters::validate_map_key("map key", &key)
+            .map_err(|error| clause_error_at(&key_path, error))?;
+        if !seen.insert(key.clone()) {
+            return Err(make_spec_err(
+                &key_path,
+                format!(
+                    "Invalid map literal: duplicate key {key:?}; every key in a map literal must be unique"
+                ),
+            ));
+        }
+        let value = value_to_node_handle_with_alias(
+            builder,
+            &pair[1],
+            depth + 1,
+            &entry_path.index(1),
+            allow_alias,
+        )?;
+        parsed.push((key, value));
+    }
+    Ok(builder.map_literal(parsed))
+}
+
+/// Parses `["map_proj", target, [["prop"|"entry"|"all", ...], ...]]`.
+#[inline(never)]
+fn handle_map_projection_tuple(
+    builder: &mut QueryBuilder,
+    array: &[Value],
+    depth: usize,
+    path: &SpecPath,
+    allow_alias: bool,
+) -> Result<NodeHandle, SpecError> {
+    check_spec_arity_bounded(
+        array,
+        path,
+        "expression 'map_proj'",
+        3,
+        3,
+        "[map_proj, target, elements]",
+    )?;
+    let target = value_to_node_handle_with_alias(
+        builder,
+        &array[1],
+        depth + 1,
+        &path.index(1),
+        allow_alias,
+    )?;
+    if !matches!(builder.arena().get(target), Ok(AstNode::Identifier(_))) {
+        return Err(make_spec_err(
+            &path.index(1),
+            "Invalid map projection target: a map projection must target a bound variable (a node, a relationship, or a WITH/UNWIND-bound value); use [\"ident\", name] instead of a property, literal or other expression",
+        ));
+    }
+    let elements_path = path.index(2);
+    let elements = expect_spec_array(&array[2], &elements_path, "map projection elements")?;
+    if elements.is_empty() {
+        return Err(make_spec_err(
+            &elements_path,
+            "Invalid map projection: at least one selector or entry is required",
+        ));
+    }
+    let mut seen = HashSet::with_capacity(elements.len());
+    let mut all_properties = 0usize;
+    let mut parsed = Vec::with_capacity(elements.len());
+    for (index, element) in elements.iter().enumerate() {
+        let element_path = elements_path.index(index);
+        let sequence = expect_spec_array(element, &element_path, "map projection element")?;
+        if sequence.is_empty() {
+            return Err(make_spec_err(
+                &element_path,
+                "Invalid map projection element: expected [prop, name], [entry, key, expression] or [all]",
+            ));
+        }
+        let tag = extract_string(&sequence[0], &element_path.index(0), "a string element tag")?;
+        match tag.as_str() {
+            "prop" => {
+                check_spec_arity_bounded(
+                    sequence,
+                    &element_path,
+                    "map projection element 'prop'",
+                    2,
+                    2,
+                    "[prop, name]",
+                )?;
+                let name_path = element_path.index(1);
+                let name = extract_string(&sequence[1], &name_path, "a string property name")?;
+                crate::emitters::validate_map_key("map projection property", &name)
+                    .map_err(|error| clause_error_at(&name_path, error))?;
+                if !seen.insert(name.clone()) {
+                    return Err(make_spec_err(
+                        &name_path,
+                        format!(
+                            "Invalid map projection: duplicate output key {name:?}; each property and entry key may appear at most once"
+                        ),
+                    ));
+                }
+                parsed.push(MapProjectionElement::Property(name));
+            }
+            "entry" => {
+                check_spec_arity_bounded(
+                    sequence,
+                    &element_path,
+                    "map projection element 'entry'",
+                    3,
+                    3,
+                    "[entry, key, expression]",
+                )?;
+                let key_path = element_path.index(1);
+                let key = extract_string(&sequence[1], &key_path, "a string entry key")?;
+                crate::emitters::validate_map_key("map projection key", &key)
+                    .map_err(|error| clause_error_at(&key_path, error))?;
+                if !seen.insert(key.clone()) {
+                    return Err(make_spec_err(
+                        &key_path,
+                        format!(
+                            "Invalid map projection: duplicate output key {key:?}; each property and entry key may appear at most once"
+                        ),
+                    ));
+                }
+                let expression = value_to_node_handle_with_alias(
+                    builder,
+                    &sequence[2],
+                    depth + 1,
+                    &element_path.index(2),
+                    allow_alias,
+                )?;
+                parsed.push(MapProjectionElement::Entry { key, expression });
+            }
+            "all" => {
+                check_spec_arity_bounded(
+                    sequence,
+                    &element_path,
+                    "map projection element 'all'",
+                    1,
+                    1,
+                    "[all]",
+                )?;
+                all_properties += 1;
+                if all_properties > 1 {
+                    return Err(make_spec_err(
+                        &element_path,
+                        "Invalid map projection: the `.*` selector may appear at most once",
+                    ));
+                }
+                parsed.push(MapProjectionElement::AllProperties);
+            }
+            other => {
+                return Err(make_spec_err(
+                    &element_path.index(0),
+                    format!(
+                        "Unknown map projection element tag '{other}': expected 'prop', 'entry' or 'all'"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(builder.map_projection(target, parsed))
+}
+
 /// Validates the first item of an expression array and returns its tag.
 #[inline(never)]
 fn expression_tag(array: &[Value], path: &SpecPath) -> Result<String, SpecError> {
@@ -1339,6 +1519,8 @@ fn handle_expr_sequence(
         "exists" => handle_exists_tuple(builder, array, depth, path),
         "count" => handle_count_tuple(builder, array, depth, path),
         "list" => handle_list_literal_tuple(builder, array, depth, path, allow_alias),
+        "map" => handle_map_literal_tuple(builder, array, depth, path, allow_alias),
+        "map_proj" => handle_map_projection_tuple(builder, array, depth, path, allow_alias),
         "alias" => {
             if !allow_alias {
                 return Err(make_spec_err(
@@ -1404,7 +1586,7 @@ fn handle_dict_expr(
     }
     Err(make_spec_err(
         path,
-        "expected an object-wrapped expression with an 'expr' key; a nested query spec is only accepted by the 'exists', 'count', and 'pattern_comp' payloads",
+        "expected an object-wrapped expression with an 'expr' key; a nested query spec is only accepted by the 'exists', 'count', and 'pattern_comp' payloads. If you meant a map value, write it with the \"map\" expression tag: [\"map\", [[key, expression], ...]]",
     ))
 }
 

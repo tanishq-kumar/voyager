@@ -28,6 +28,8 @@ from voyager_ogm.expressions import (
     ListCompExpr,
     ListLiteralExpr,
     LiteralExpr,
+    MapLiteralExpr,
+    MapProjectionExpr,
     ParamExpr,
     PatternCompExpr,
     PropExpr,
@@ -75,6 +77,14 @@ def _make_literal() -> Expression:
 
 def _make_list_literal() -> Expression:
     return ListLiteralExpr([LiteralExpr(1), LiteralExpr(2)])
+
+
+def _make_map_literal() -> Expression:
+    return MapLiteralExpr({"a": LiteralExpr(1), "b": IdentExpr("p")})
+
+
+def _make_map_projection() -> Expression:
+    return MapProjectionExpr(IdentExpr("p"), ["name"], False, {"age": IdentExpr("p")})
 
 
 def _make_binary() -> Expression:
@@ -146,6 +156,8 @@ EXPRESSION_FACTORIES: dict[type[Expression], Callable[[], Expression]] = {
     ListCompExpr: _make_list_comp,
     ListLiteralExpr: _make_list_literal,
     LiteralExpr: _make_literal,
+    MapLiteralExpr: _make_map_literal,
+    MapProjectionExpr: _make_map_projection,
     ParamExpr: _make_param,
     PatternCompExpr: _make_pattern_comp,
     Point: _make_point,

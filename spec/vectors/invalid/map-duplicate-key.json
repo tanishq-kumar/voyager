@@ -1,0 +1,15 @@
+{
+  "description": "Duplicate keys in a map literal are INVALID_SPEC at the repeated key.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+    "projections": [
+      ["expr", ["map", [["a", ["lit", 1]], ["a", ["lit", 2]]]], "m"]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1/1/0"
+  }
+}

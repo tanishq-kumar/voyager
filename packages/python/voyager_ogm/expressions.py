@@ -7,9 +7,12 @@ arithmetic calculations, functions, conditional CASE WHEN expressions, and compr
 from __future__ import annotations
 
 import datetime
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
-from typing import Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, Union, cast, overload
+
+if TYPE_CHECKING:
+    from voyager_ogm.types import Duration, Point
 
 _native_module: Any
 try:
@@ -45,6 +48,51 @@ def _reject_aggregation(value: Any) -> None:
     """Raises when an aggregation is placed in a non-projection expression."""
     if getattr(value, "_is_aggregation", False):
         raise VoyagerError(AGGREGATION_CONTEXT_MESSAGE, code="INVALID_CLAUSE")
+
+
+def _map_value_expression(value: Any) -> _ExpressionBase:
+    """Lowers one map value, keeping an aggregation as the function-call AST form.
+
+    The AST has no separate aggregate node inside an expression: an aggregate in
+    a map value is a plain function call, which is what a Query Spec document
+    writes as ``["fn", name, [expression]]``. ``AggregationExpr`` is only a
+    projection-item wrapper, so it is lowered to that same call here; the Rust
+    implicit-grouping and nesting guards still run on the result.
+
+    ``count_distinct`` and ``collect_distinct`` are refused because the
+    map-value lowering has no way to spell the ``DISTINCT`` modifier; a plain
+    ``fn.call("count_distinct", ...)`` or ``fn.call("collect_distinct", ...)``
+    is not an ``AggregationExpr`` and is left to the compiler as before.
+    """
+    expression = to_expression(value)
+    if not getattr(expression, "_is_aggregation", False):
+        return expression
+    aggregation = cast(AggregationExpr, expression)
+    distinct_rewrites = {
+        "count_distinct": "WITH count(DISTINCT x) AS n RETURN {n: n}",
+        "collect_distinct": "WITH collect(DISTINCT x) AS xs RETURN {xs: xs}",
+    }
+    rewrite = distinct_rewrites.get(aggregation.func)
+    if rewrite is not None:
+        raise VoyagerError(
+            f"DISTINCT aggregates cannot be map values yet: compute {aggregation.func} in a "
+            "WITH clause and reference the projected alias, for example "
+            f"`{rewrite}`",
+            code="INVALID_CLAUSE",
+        )
+    if aggregation.expr is not None:
+        argument = aggregation.expr
+    elif aggregation.field_name in ("", "*"):
+        # The legacy whole-variable form aggregates the variable itself, the
+        # same way `_project_aggregation` lowers `aggregate(var, "*", ...)`.
+        argument = IdentExpr(aggregation.target_alias)
+    else:
+        argument = PropExpr(
+            aggregation.target_alias,
+            aggregation.field_name,
+            model_class=aggregation.model_class,
+        )
+    return FunctionExpr(aggregation.func, [argument])
 
 
 class _ExpressionBase:
@@ -427,6 +475,15 @@ class IdentExpr(Expression):
         """Converts this identifier into an AST spec descriptor tuple."""
         return ("ident", self.name)
 
+    def project(
+        self,
+        *props: str,
+        all_properties: bool = False,
+        **computed: _MapValue,
+    ) -> MapProjectionExpr:
+        """Builds a map projection over this variable: ``target {.prop, .*, key: expr}``."""
+        return MapProjectionExpr(self, props, all_properties, computed)
+
     def __repr__(self) -> str:
         return self.name
 
@@ -649,6 +706,174 @@ class ListLiteralExpr(Expression):
 
     def __repr__(self) -> str:
         return f"[{', '.join(repr(i) for i in self.items)}]"
+
+
+_MapValue = Union[
+    _ExpressionBase,
+    int,
+    float,
+    str,
+    bool,
+    None,
+    Sequence[object],
+    Mapping[str, object],
+    datetime.date,
+    datetime.datetime,
+    datetime.time,
+    datetime.timedelta,
+    "Duration",
+    "Point",
+]
+
+
+class MapLiteralExpr(Expression):
+    """Map literal of expression values: `{key1: expr1, key2: expr2}`."""
+
+    def __init__(self, entries: Mapping[str, _MapValue]) -> None:
+        if not isinstance(entries, Mapping):
+            raise VoyagerError(
+                "map_() requires a mapping of keys to values",
+                code="INVALID_CLAUSE",
+            )
+        self.entries: list[tuple[str, _ExpressionBase]] = []
+        seen: set[str] = set()
+        for key, value in entries.items():
+            if not isinstance(key, str):
+                raise VoyagerError(
+                    "map literal keys must be strings",
+                    code="INVALID_CLAUSE",
+                )
+            if key in seen:
+                raise VoyagerError(
+                    f"Invalid map literal: duplicate key {key!r}",
+                    code="INVALID_CLAUSE",
+                )
+            seen.add(key)
+            expression = _map_value_expression(value)
+            _reject_wildcard(expression)
+            self.entries.append((key, expression))
+
+    def to_spec(self) -> tuple[str, list[tuple[str, object]]]:
+        """Converts this map literal into an AST spec descriptor tuple."""
+        return ("map", [(key, value.to_spec()) for key, value in self.entries])
+
+    def __repr__(self) -> str:
+        return "{" + ", ".join(f"{k!r}: {v!r}" for k, v in self.entries) + "}"
+
+
+class MapProjectionExpr(Expression):
+    """Map projection over a bound value: `target {.prop, .*, key: expr}`."""
+
+    def __init__(
+        self,
+        target: _ExpressionBase | object,
+        props: Sequence[str],
+        all_properties: bool,
+        computed: Mapping[str, _MapValue],
+    ) -> None:
+        self.target = _projection_target(target)
+        self.props: list[str] = []
+        seen: set[str] = set()
+        for prop in props:
+            if not isinstance(prop, str):
+                raise VoyagerError(
+                    "map projection property names must be strings",
+                    code="INVALID_CLAUSE",
+                )
+            if prop in seen:
+                raise VoyagerError(
+                    f"Invalid map projection: duplicate output key {prop!r}",
+                    code="INVALID_CLAUSE",
+                )
+            seen.add(prop)
+            self.props.append(prop)
+        if not isinstance(all_properties, bool):
+            raise VoyagerError(
+                "Invalid map projection: 'all_properties' is a reserved keyword and must be a bool; rename the computed entry",
+                code="INVALID_CLAUSE",
+            )
+        self.all_properties = all_properties
+        self.computed: list[tuple[str, _ExpressionBase]] = []
+        for key, value in computed.items():
+            if key in seen:
+                raise VoyagerError(
+                    f"Invalid map projection: duplicate output key {key!r}",
+                    code="INVALID_CLAUSE",
+                )
+            seen.add(key)
+            expression = _map_value_expression(value)
+            _reject_wildcard(expression)
+            self.computed.append((key, expression))
+        if not self.props and not self.all_properties and not self.computed:
+            raise VoyagerError(
+                "Invalid map projection: at least one selector or entry is required",
+                code="INVALID_CLAUSE",
+            )
+
+    def to_spec(self) -> tuple[str, object, list[object]]:
+        """Converts this map projection into an AST spec descriptor tuple."""
+        elements: list[object] = [("prop", prop) for prop in self.props]
+        if self.all_properties:
+            elements.append(("all",))
+        elements.extend(("entry", key, value.to_spec()) for key, value in self.computed)
+        return ("map_proj", self.target.to_spec(), elements)
+
+    def __repr__(self) -> str:
+        parts = [f".{prop}" for prop in self.props]
+        if self.all_properties:
+            parts.append(".*")
+        parts.extend(f"{key}: {value!r}" for key, value in self.computed)
+        return f"{self.target!r} {{{', '.join(parts)}}}"
+
+
+def _projection_target(target: _ExpressionBase | object) -> _ExpressionBase:
+    """Resolves a projection target to a variable identifier expression."""
+    if isinstance(target, IdentExpr):
+        return target
+    if isinstance(target, _ExpressionBase):
+        raise VoyagerError(
+            "Invalid map projection target: a map projection must target a bound variable "
+            "(a node, a relationship, or a WITH/UNWIND-bound value); use an identifier "
+            "such as col('p') instead of a property, literal or other expression",
+            code="INVALID_CLAUSE",
+        )
+    to_spec = getattr(target, "to_spec", None)
+    if callable(to_spec):
+        expression = to_spec()
+        if isinstance(expression, IdentExpr):
+            return expression
+    alias = getattr(target, "_alias", None)
+    if isinstance(alias, str) and alias:
+        return IdentExpr(alias)
+    alias = getattr(target, "alias", None)
+    if isinstance(alias, str) and alias:
+        return IdentExpr(alias)
+    raise VoyagerError(
+        "map projection target must be a bound variable alias",
+        code="INVALID_CLAUSE",
+    )
+
+
+def map_(entries: Mapping[str, _MapValue]) -> MapLiteralExpr:
+    """Creates an explicit map literal expression from a mapping.
+
+    A raw Python ``dict`` in an expression position keeps its historical
+    meaning as a nested Query Spec document. Use this factory (or an
+    object-wrapped spec with an ``expr`` key) when a Cypher map value is
+    intended. Keys follow the same identifier rule as property names (a
+    Unicode letter or ``_`` followed by letters, digits and ``_``); a
+    non-mapping argument raises ``VoyagerError`` with code ``INVALID_CLAUSE``.
+    Values may be expressions, lists, maps and aggregation expressions such as
+    ``p.count()`` or ``p.name.sum()``. A ``count_distinct`` or
+    ``collect_distinct`` aggregation (``p.name.count_distinct()``,
+    ``p.name.collect_distinct()`` or ``fn.collect_distinct(...)``) raises
+    ``VoyagerError`` with code ``INVALID_CLAUSE`` and the rewrite ``WITH
+    count(DISTINCT x) AS n RETURN {n: n}`` or ``WITH collect(DISTINCT x) AS xs
+    RETURN {xs: xs}``; a plain ``fn.call("count_distinct", ...)`` or
+    ``fn.call("collect_distinct", ...)`` is not an ``AggregationExpr`` and is
+    not refused here.
+    """
+    return MapLiteralExpr(entries)
 
 
 class BinaryExpr(Expression):

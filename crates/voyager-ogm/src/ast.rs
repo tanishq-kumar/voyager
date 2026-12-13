@@ -951,6 +951,23 @@ impl ProjectionItem {
     }
 }
 
+/// One selector inside a map projection (`target { .prop, .*, key: expr }`).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum MapProjectionElement {
+    /// Property selector: `.name`
+    Property(String),
+    /// Computed or renamed entry: `key: expr`
+    Entry {
+        /// Output key of the entry
+        key: String,
+        /// Value expression handle
+        expression: NodeHandle,
+    },
+    /// All-properties wildcard selector: `.*`
+    AllProperties,
+}
+
 /// Typed label expression supporting boolean combinations and wildcards.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -1492,6 +1509,18 @@ pub enum AstNode {
     },
     /// Explicit list literal of expressions: `[expr1, expr2, ...]`.
     ListLiteral(Vec<NodeHandle>),
+    /// Map literal of expression values: `{key1: expr1, key2: expr2}`.
+    ///
+    /// Every key must satisfy the same identifier rule as a property name, so a
+    /// key can never carry statement or map syntax.
+    MapLiteral(Vec<(String, NodeHandle)>),
+    /// Map projection over a bound variable: `target {.prop, .*, key: expr}`.
+    MapProjection {
+        /// Bound variable handle; a map projection target must be an identifier
+        target: NodeHandle,
+        /// Selectors and computed entries; always non-empty after validation
+        elements: Vec<MapProjectionElement>,
+    },
     /// Property access: `target.property_name` (e.g. `p.age`).
     PropertyAccess {
         /// Variable / Target handle

@@ -1,0 +1,15 @@
+{
+  "description": "A property selector has exactly two items.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+    "projections": [
+      ["expr", ["map_proj", ["ident", "p"], [["prop", "name", "extra"]]], "m"]
+    ]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/2/0/2"
+  }
+}

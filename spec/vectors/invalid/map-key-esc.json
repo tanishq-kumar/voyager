@@ -1,0 +1,15 @@
+{
+  "description": "A map key containing an ESC control character is INVALID_SPEC.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+    "projections": [
+      ["expr", ["map", [["esc\u001b[31m", ["lit", 1]]]], "m"]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1/0/0"
+  }
+}

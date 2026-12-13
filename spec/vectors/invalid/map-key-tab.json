@@ -1,0 +1,15 @@
+{
+  "description": "A map key containing a tab is INVALID_SPEC.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+    "projections": [
+      ["expr", ["map", [["tab\tkey", ["lit", 1]]]], "m"]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1/0/0"
+  }
+}

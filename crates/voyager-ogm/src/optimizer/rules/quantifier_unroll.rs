@@ -101,6 +101,8 @@ fn unroll_statement(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
@@ -171,6 +173,8 @@ fn unroll_clause(
             | AstNode::ExistsSubquery { .. }
             | AstNode::CountSubquery { .. }
             | AstNode::ListLiteral(_)
+            | AstNode::MapLiteral(_)
+            | AstNode::MapProjection { .. }
             | AstNode::PropertyAccess { .. }
             | AstNode::LabelPredicate { .. }
             | AstNode::Literal(_)
@@ -395,6 +399,8 @@ fn unroll_mutation_clause(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
@@ -539,6 +545,8 @@ fn unroll_pattern(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)

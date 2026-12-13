@@ -1,0 +1,77 @@
+{
+  "description": "A Unicode map key is accepted by the importer's identifier rule (a Unicode letter followed by Unicode letters or digits) on every dialect.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "expr",
+        [
+          "map",
+          [
+            [
+              "café",
+              [
+                "lit",
+                1
+              ]
+            ]
+          ]
+        ],
+        "m"
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) RETURN {café: $__v0} AS m",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "cypher_25": {
+      "statement": "MATCH (p:Person) RETURN {café: $__v0} AS m",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN {café: $__v0} AS m $$, %s) AS (\"m\" agtype)",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) RETURN RECORD { \"café\": $__v0 } AS m",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "sql_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (jsonb_build_object('café', CAST($__v0 AS BIGINT)) AS \"m\"))",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "duck_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (json_object('café', CAST($__v0 AS BIGINT)) AS \"m\"))",
+      "parameters": {
+        "__v0": 1
+      }
+    }
+  }
+}

@@ -65,6 +65,8 @@ impl ExpressionRewriter for OptimizerContext<'_> {
             | AstNode::ExistsSubquery { .. }
             | AstNode::CountSubquery { .. }
             | AstNode::ListLiteral(_)
+            | AstNode::MapLiteral(_)
+            | AstNode::MapProjection { .. }
             | AstNode::PropertyAccess { .. }
             | AstNode::LabelPredicate { .. }
             | AstNode::Literal(_)
@@ -267,6 +269,8 @@ pub(crate) fn fold_all_expressions(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
@@ -325,6 +329,8 @@ fn fold_linear_clause(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
@@ -525,6 +531,8 @@ fn fold_path_predicates(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
@@ -1085,6 +1093,8 @@ fn fold_subquery(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
@@ -1168,6 +1178,8 @@ fn optimize_mutation_clause(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
