@@ -1,0 +1,12 @@
+{
+  "description": "A zoned date-time literal must carry an offset; a local wall-clock value belongs in lit_localdatetime.",
+  "spec": {
+    "spec_version": 1,
+    "projections": [["expr", ["lit_datetime", "2026-11-01T12:30:00"], "dt"]]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1"
+  }
+}

@@ -13,7 +13,9 @@ use pyo3::exceptions::{
     PyRuntimeError, PyStopAsyncIteration, PyStopIteration, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyInt, PyList, PyString, PyTime, PyTuple,
+};
 
 pub(crate) use errors::{
     VoyagerError, core_err_to_py, ddl_err_to_py as to_py_schema_err, emit_driver_warnings,
@@ -193,6 +195,15 @@ fn json_type_name(val: &Bound<'_, PyAny>) -> &'static str {
     }
 }
 
+/// Returns the Python class name for an unsupported value, so a coded error can
+/// name the type the caller passed instead of the generic JSON `value`.
+fn python_type_name(val: &Bound<'_, PyAny>) -> String {
+    val.get_type()
+        .name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|_| "object".to_string())
+}
+
 /// Renders a scalar Python value the way JSON spells it, for error messages.
 ///
 /// Containers and arbitrary objects fall back to their JSON type name, so a
@@ -224,6 +235,12 @@ fn path_error(_path: &SpecPath, msg: impl Into<String>) -> PyErr {
 /// Value error for a fluent builder argument.
 fn path_value_error(_path: &SpecPath, msg: impl Into<String>) -> PyErr {
     PyValueError::new_err(msg.into())
+}
+
+/// Value error for the typed-literal spec descriptors, which callers match on
+/// the coded `INVALID_CLAUSE` error instead of a plain `ValueError`.
+fn typed_literal_path_error(_path: &SpecPath, msg: impl Into<String>) -> PyErr {
+    make_voyager_err(voyager_ogm::ErrorCode::InvalidClause, msg.into())
 }
 
 /// Extracts a Python value for a fluent builder argument.
@@ -298,6 +315,141 @@ fn compiled_query_to_py_dict<'py>(
     Ok(dict)
 }
 
+/// Returns whether an ISO-8601 time or date-time text carries a UTC offset.
+///
+/// A Python `time` with a `zoneinfo.ZoneInfo` has a `tzinfo` object but no
+/// offset in `isoformat()` because there is no date to resolve it; treat that
+/// value as a local time instead of a zoned time with a missing offset.
+fn iso_text_has_offset(iso: &str) -> bool {
+    if iso.ends_with('Z') {
+        return true;
+    }
+    let time = iso.split_once('T').map_or(iso, |(_, time)| time);
+    time.len() > 8 && (time[8..].contains('+') || time[8..].contains('-'))
+}
+
+/// Returns whether `val` is a `voyager_ogm.types.Duration` (or a subclass).
+///
+/// The imported class is authoritative, so a subclass is accepted while an
+/// unrelated class that happens to be named `Duration` is not; the class name
+/// is only a fallback for when the Python class cannot be imported.
+fn duration_value_matches(val: &Bound<'_, PyAny>) -> PyResult<bool> {
+    match values::duration_class(val.py()) {
+        Ok(class) => val.is_instance(&class),
+        Err(_) => Ok(val.get_type().name()? == "Duration"),
+    }
+}
+
+/// Returns whether `val` is a `voyager_ogm.types.Point` (or a subclass).
+///
+/// The imported class is authoritative, so a subclass is accepted while an
+/// unrelated class that happens to be named `Point` is not; the class name is
+/// only a fallback for when the Python class cannot be imported.
+fn point_value_matches(val: &Bound<'_, PyAny>) -> PyResult<bool> {
+    match values::point_class(val.py()) {
+        Ok(class) => val.is_instance(&class),
+        Err(_) => Ok(val.get_type().name()? == "Point"),
+    }
+}
+
+/// Formats a Python `datetime.timedelta` field triple with the same encoder the
+/// native save/bulk/ingest path uses, so a typed literal binds exactly the text
+/// Voyager writes for that value on a plain-string engine (FalkorDB, Apache AGE).
+#[pyfunction]
+fn format_timedelta_iso(days: i64, seconds: i64, microseconds: i64) -> String {
+    voyager_drivers::value::format_iso_duration(
+        0,
+        days,
+        seconds,
+        microseconds.saturating_mul(1_000),
+    )
+}
+
+/// Converts Python's typed temporal and spatial values into typed AST literals.
+fn py_typed_literal(val: &Bound<'_, PyAny>) -> PyResult<Option<LiteralValue>> {
+    if let Ok(_datetime) = val.cast::<PyDateTime>() {
+        let iso: String = val.call_method0("isoformat")?.extract()?;
+        let aware = iso_text_has_offset(&iso);
+        return Ok(Some(if aware {
+            LiteralValue::DateTime(iso)
+        } else {
+            LiteralValue::LocalDateTime(iso)
+        }));
+    }
+    if let Ok(_date) = val.cast::<PyDate>() {
+        let iso: String = val.call_method0("isoformat")?.extract()?;
+        return Ok(Some(LiteralValue::Date(iso)));
+    }
+    if let Ok(_time) = val.cast::<PyTime>() {
+        let iso: String = val.call_method0("isoformat")?.extract()?;
+        let aware = iso_text_has_offset(&iso);
+        return Ok(Some(if aware {
+            LiteralValue::Time(iso)
+        } else {
+            LiteralValue::LocalTime(iso)
+        }));
+    }
+    if let Ok(_delta) = val.cast::<PyDelta>() {
+        let days: i64 = val.getattr("days")?.extract()?;
+        let seconds: i64 = val.getattr("seconds")?.extract()?;
+        let microseconds: i64 = val.getattr("microseconds")?.extract()?;
+        // Share the driver's save/bulk encoder over the raw `timedelta` fields,
+        // so a typed predicate binds exactly the text that Voyager wrote for
+        // the same value on a plain-string engine (FalkorDB, Apache AGE).
+        return Ok(Some(LiteralValue::Duration(format_timedelta_iso(
+            days,
+            seconds,
+            microseconds,
+        ))));
+    }
+    if duration_value_matches(val)? && val.hasattr("to_iso")? {
+        let iso: String = val.call_method0("to_iso")?.extract()?;
+        return Ok(Some(LiteralValue::Duration(iso)));
+    }
+    if point_value_matches(val)? && val.hasattr("srid")? && val.hasattr("x")? && val.hasattr("y")? {
+        let srid: u32 = val.getattr("srid")?.extract()?;
+        let x: f64 = val.getattr("x")?.extract()?;
+        let y: f64 = val.getattr("y")?.extract()?;
+        let z = val.getattr("z")?;
+        return Ok(Some(if z.is_none() {
+            LiteralValue::Point2D { srid, x, y }
+        } else {
+            LiteralValue::Point3D {
+                srid,
+                x,
+                y,
+                z: z.extract()?,
+            }
+        }));
+    }
+    Ok(None)
+}
+
+fn point_srid(srid: i64) -> PyResult<u32> {
+    u32::try_from(srid).map_err(|_| {
+        make_voyager_err(
+            voyager_ogm::ErrorCode::InvalidClause,
+            format!("Invalid point SRID {srid}: SRID must be a non-negative 32-bit integer"),
+        )
+    })
+}
+
+fn typed_expr(
+    build: impl FnOnce(&mut QueryBuilder) -> voyager_ogm::Result<NodeHandle>,
+) -> PyResult<PyAstExpr> {
+    let mut builder = QueryBuilder::new();
+    let handle = build(&mut builder).map_err(|error| match error {
+        voyager_ogm::Error::InvalidClause(message) => {
+            make_voyager_err(voyager_ogm::ErrorCode::InvalidClause, message)
+        }
+        other => make_voyager_err(voyager_ogm::ErrorCode::InvalidClause, other.to_string()),
+    })?;
+    Ok(PyAstExpr {
+        arena: builder.into_arena(),
+        handle,
+    })
+}
+
 fn py_to_literal(val: &Bound<'_, PyAny>) -> PyResult<LiteralValue> {
     py_to_literal_depth(val, 0)
 }
@@ -345,6 +497,13 @@ fn py_to_literal_depth(val: &Bound<'_, PyAny>, depth: usize) -> PyResult<Literal
             entries.push((key_str, val_lit));
         }
         Ok(LiteralValue::Map(entries))
+    } else if depth == 0
+        && let Some(typed) = py_typed_literal(val)?
+    {
+        typed
+            .validate()
+            .map_err(|message| make_voyager_err(voyager_ogm::ErrorCode::InvalidClause, message))?;
+        Ok(typed)
     } else if val.hasattr("isoformat")? {
         let iso: String = val.call_method0("isoformat")?.extract()?;
         Ok(LiteralValue::String(iso))
@@ -361,6 +520,13 @@ fn py_to_literal_depth(val: &Bound<'_, PyAny>, depth: usize) -> PyResult<Literal
             let s: String = val.str()?.extract()?;
             Ok(LiteralValue::String(s))
         }
+    } else if depth == 0 {
+        // A typed literal path names the offending Python type with a coded
+        // error; a nested value keeps origin/main's plain ValueError.
+        Err(make_voyager_err(
+            voyager_ogm::ErrorCode::InvalidClause,
+            format!("Unsupported parameter type: {}", python_type_name(val)),
+        ))
     } else {
         Err(PyValueError::new_err(format!(
             "Unsupported parameter type: {}",
@@ -520,6 +686,48 @@ impl PyAstExpr {
             arena: b.into_arena(),
             handle: h,
         })
+    }
+
+    #[staticmethod]
+    fn lit_date(value: String) -> PyResult<Self> {
+        typed_expr(|builder| builder.lit_date(value))
+    }
+
+    #[staticmethod]
+    fn lit_datetime(value: String) -> PyResult<Self> {
+        typed_expr(|builder| builder.lit_datetime(value))
+    }
+
+    #[staticmethod]
+    fn lit_localdatetime(value: String) -> PyResult<Self> {
+        typed_expr(|builder| builder.lit_localdatetime(value))
+    }
+
+    #[staticmethod]
+    fn lit_time(value: String) -> PyResult<Self> {
+        typed_expr(|builder| builder.lit_time(value))
+    }
+
+    #[staticmethod]
+    fn lit_localtime(value: String) -> PyResult<Self> {
+        typed_expr(|builder| builder.lit_localtime(value))
+    }
+
+    #[staticmethod]
+    fn lit_duration(value: String) -> PyResult<Self> {
+        typed_expr(|builder| builder.lit_duration(value))
+    }
+
+    #[staticmethod]
+    fn lit_point_2d(srid: i64, x: f64, y: f64) -> PyResult<Self> {
+        let srid = point_srid(srid)?;
+        typed_expr(|builder| builder.lit_point_2d(srid, x, y))
+    }
+
+    #[staticmethod]
+    fn lit_point_3d(srid: i64, x: f64, y: f64, z: f64) -> PyResult<Self> {
+        let srid = point_srid(srid)?;
+        typed_expr(|builder| builder.lit_point_3d(srid, x, y, z))
     }
 
     #[staticmethod]
@@ -884,6 +1092,13 @@ fn is_known_expr_tag(tag: &str) -> bool {
             | "ident"
             | "param"
             | "lit"
+            | "lit_date"
+            | "lit_datetime"
+            | "lit_localdatetime"
+            | "lit_time"
+            | "lit_localtime"
+            | "lit_duration"
+            | "lit_point"
             | "bin"
             | "unary"
             | "fn"
@@ -1220,9 +1435,103 @@ fn handle_lit_tuple(
 ) -> PyResult<NodeHandle> {
     check_spec_arity_bounded(tuple, path, "expression 'lit'", 2, 2, "[lit, value]")?;
     let value_path = path.index(1);
-    let lit = py_to_literal(&tuple.get_item(1)?)
-        .map_err(|e| path_value_error(&value_path, e.to_string()))?;
+    let raw = tuple.get_item(1)?;
+    let lit = py_to_literal(&raw).map_err(|error| {
+        // A coded typed-literal error names the Python type; keep it instead of
+        // wrapping it back into origin/main's plain ValueError.
+        if error.is_instance_of::<VoyagerError>(raw.py()) {
+            error
+        } else {
+            path_value_error(&value_path, error.to_string())
+        }
+    })?;
     Ok(builder.literal(lit))
+}
+
+fn typed_literal_message(error: voyager_ogm::Error) -> String {
+    match error {
+        voyager_ogm::Error::InvalidClause(message) | voyager_ogm::Error::InvalidSpec(message) => {
+            message
+        }
+        other => other.to_string(),
+    }
+}
+
+#[inline(never)]
+fn handle_lit_temporal_tuple(
+    builder: &mut QueryBuilder,
+    tuple: &Bound<'_, PyTuple>,
+    path: &SpecPath,
+    kind: &str,
+) -> PyResult<NodeHandle> {
+    check_spec_arity_bounded(
+        tuple,
+        path,
+        &format!("expression '{kind}'"),
+        2,
+        2,
+        &format!("[{kind}, iso8601]"),
+    )?;
+    let value_path = path.index(1);
+    let value: String = extract_required(&tuple.get_item(1)?, &value_path, "an ISO-8601 string")?;
+    let result = match kind {
+        "lit_date" => builder.lit_date(value),
+        "lit_datetime" => builder.lit_datetime(value),
+        "lit_localdatetime" => builder.lit_localdatetime(value),
+        "lit_time" => builder.lit_time(value),
+        "lit_localtime" => builder.lit_localtime(value),
+        "lit_duration" => builder.lit_duration(value),
+        _ => {
+            return Err(typed_literal_path_error(
+                path,
+                format!("Unknown typed literal tag '{kind}'."),
+            ));
+        }
+    };
+    result.map_err(|error| typed_literal_path_error(&value_path, typed_literal_message(error)))
+}
+
+#[inline(never)]
+fn handle_lit_point_tuple(
+    builder: &mut QueryBuilder,
+    tuple: &Bound<'_, PyTuple>,
+    path: &SpecPath,
+) -> PyResult<NodeHandle> {
+    check_spec_arity_bounded(
+        tuple,
+        path,
+        "expression 'lit_point'",
+        2,
+        2,
+        "[lit_point, [srid, x, y(, z)]]",
+    )?;
+    let coords_path = path.index(1);
+    let coords = expect_spec_array(&tuple.get_item(1)?, &coords_path, "lit_point coordinates")?;
+    if coords.len() != 3 && coords.len() != 4 {
+        return Err(typed_literal_path_error(
+            &coords_path,
+            format!(
+                "Invalid 'lit_point': expected [srid, x, y] or [srid, x, y, z], got {} items.",
+                coords.len()
+            ),
+        ));
+    }
+    let srid_path = coords_path.index(0);
+    let srid: i64 = extract_required(
+        &coords.get_item(0)?,
+        &srid_path,
+        "a non-negative integer SRID",
+    )?;
+    let srid = point_srid(srid)?;
+    let x: f64 = extract_required(&coords.get_item(1)?, &coords_path.index(1), "a finite x")?;
+    let y: f64 = extract_required(&coords.get_item(2)?, &coords_path.index(2), "a finite y")?;
+    let result = if coords.len() == 3 {
+        builder.lit_point_2d(srid, x, y)
+    } else {
+        let z: f64 = extract_required(&coords.get_item(3)?, &coords_path.index(3), "a finite z")?;
+        builder.lit_point_3d(srid, x, y, z)
+    };
+    result.map_err(|error| typed_literal_path_error(&coords_path, typed_literal_message(error)))
 }
 
 #[inline(never)]
@@ -1565,6 +1874,9 @@ fn handle_expr_sequence(
         "ident" => handle_ident_tuple(builder, &tuple, path),
         "param" => handle_param_tuple(builder, &tuple, path),
         "lit" => handle_lit_tuple(builder, &tuple, path),
+        "lit_date" | "lit_datetime" | "lit_localdatetime" | "lit_time" | "lit_localtime"
+        | "lit_duration" => handle_lit_temporal_tuple(builder, &tuple, path, tag.as_str()),
+        "lit_point" => handle_lit_point_tuple(builder, &tuple, path),
         "bin" => {
             check_spec_arity_bounded(
                 &tuple,
@@ -1973,6 +2285,36 @@ fn literal_to_py<'py>(lit: &LiteralValue, py: Python<'py>) -> PyResult<Bound<'py
             let dict = PyDict::new(py);
             for (k, v) in m {
                 dict.set_item(k, literal_to_py(v, py)?)?;
+            }
+            Ok(dict.into_any())
+        }
+        LiteralValue::Date(value)
+        | LiteralValue::DateTime(value)
+        | LiteralValue::LocalDateTime(value)
+        | LiteralValue::Time(value)
+        | LiteralValue::LocalTime(value)
+        | LiteralValue::Duration(value) => Ok(value.into_pyobject(py)?.to_owned().into_any()),
+        LiteralValue::Point2D { srid, x, y } => {
+            let dict = PyDict::new(py);
+            if matches!(*srid, 4326 | 4979) {
+                dict.set_item("latitude", *y)?;
+                dict.set_item("longitude", *x)?;
+            } else {
+                dict.set_item("x", *x)?;
+                dict.set_item("y", *y)?;
+            }
+            Ok(dict.into_any())
+        }
+        LiteralValue::Point3D { srid, x, y, z } => {
+            let dict = PyDict::new(py);
+            if matches!(*srid, 4326 | 4979) {
+                dict.set_item("latitude", *y)?;
+                dict.set_item("longitude", *x)?;
+                dict.set_item("height", *z)?;
+            } else {
+                dict.set_item("x", *x)?;
+                dict.set_item("y", *y)?;
+                dict.set_item("z", *z)?;
             }
             Ok(dict.into_any())
         }
@@ -9991,6 +10333,7 @@ mod mig_tracing {
 #[pymodule]
 fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(format_timedelta_iso, m)?)?;
     m.add_function(wrap_pyfunction!(pgq_unavailable_guidance, m)?)?;
     m.add_function(wrap_pyfunction!(enable_migration_logging, m)?)?;
     m.add_function(wrap_pyfunction!(generate_synthetic_stream, m)?)?;

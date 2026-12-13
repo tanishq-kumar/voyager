@@ -1373,6 +1373,14 @@ fn format_literal_for_diagnostic(val: &LiteralValue) -> String {
         LiteralValue::ParameterRef(p) => format!("parameter {p}"),
         LiteralValue::List(_) => format!("list {val}"),
         LiteralValue::Map(_) => format!("map {val}"),
+        LiteralValue::Date(_)
+        | LiteralValue::DateTime(_)
+        | LiteralValue::LocalDateTime(_)
+        | LiteralValue::Time(_)
+        | LiteralValue::LocalTime(_)
+        | LiteralValue::Duration(_)
+        | LiteralValue::Point2D { .. }
+        | LiteralValue::Point3D { .. } => format!("typed literal {val}"),
     }
 }
 

@@ -348,6 +348,68 @@ impl IsoGqlEmitter {
         }
     }
 
+    /// Emits an ISO GQL typed literal as a cast over one bound parameter.
+    ///
+    /// Temporal values travel as ISO-8601 strings. ISO GQL has no spatial
+    /// literal, so a Point is rejected instead of emitting a constructor the
+    /// dialect does not define.
+    fn emit_typed_literal(&mut self, lit: &LiteralValue) -> Result<bool> {
+        let (sql_type, value) = match lit {
+            LiteralValue::Date(value) => ("DATE", LiteralValue::String(value.clone())),
+            LiteralValue::DateTime(value) => {
+                let text = if crate::ast::iso_time_offset_seconds(value)
+                    .is_some_and(|offset| offset % 60 != 0 || offset.abs() > 18 * 3_600)
+                {
+                    crate::ast::normalise_iso_datetime_to_utc(value).ok_or_else(|| {
+                        Error::InvalidClause(format!(
+                            "Invalid date-time literal '{value}': expected ISO-8601 'YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)'"
+                        ))
+                    })?
+                } else {
+                    value.clone()
+                };
+                ("ZONED DATETIME", LiteralValue::String(text))
+            }
+            LiteralValue::LocalDateTime(value) => {
+                ("LOCAL DATETIME", LiteralValue::String(value.clone()))
+            }
+            LiteralValue::Time(value) => {
+                if crate::ast::iso_time_offset_seconds(value)
+                    .is_some_and(|offset| offset % 60 != 0 || offset.abs() > 18 * 3_600)
+                {
+                    return Err(Error::InvalidClause(format!(
+                        "Time literal '{value}' uses a UTC offset with a seconds component or beyond +/-18:00; bind a local time or an offset with whole minutes"
+                    )));
+                }
+                ("ZONED TIME", LiteralValue::String(value.clone()))
+            }
+            LiteralValue::LocalTime(value) => ("LOCAL TIME", LiteralValue::String(value.clone())),
+            LiteralValue::Duration(value) => (
+                "DURATION",
+                LiteralValue::String(
+                    crate::ast::iso_duration_to_per_component(value)
+                        .unwrap_or_else(|| value.clone()),
+                ),
+            ),
+            LiteralValue::Point2D { .. } | LiteralValue::Point3D { .. } => {
+                return Err(Error::UnsupportedFeature {
+                    dialect: "iso_gql".to_string(),
+                    feature: "Point literal; ISO GQL has no spatial literal".to_string(),
+                });
+            }
+            _ => return Ok(false),
+        };
+        let param_name = crate::emitters::generated_param_name(self.param_counter);
+        self.param_counter += 1;
+        self.buffer.push_str("CAST($");
+        self.buffer.push_str(&param_name);
+        self.buffer.push_str(" AS ");
+        self.buffer.push_str(sql_type);
+        self.buffer.push(')');
+        self.parameters.insert(param_name, value);
+        Ok(true)
+    }
+
     fn emit_expression(
         &mut self,
         arena: &QueryAstArena,
@@ -406,6 +468,9 @@ impl IsoGqlEmitter {
                 Ok(())
             }
             AstNode::Literal(lit) => {
+                if self.emit_typed_literal(lit)? {
+                    return Ok(());
+                }
                 if let LiteralValue::Float64(value) = lit
                     && !value.is_finite()
                 {

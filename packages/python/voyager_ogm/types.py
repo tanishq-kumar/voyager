@@ -18,7 +18,6 @@ from voyager_ogm.errors import VoyagerError, format_diagnostic
 from voyager_ogm.expressions import (
     Expression,
     FunctionExpr,
-    LiteralExpr,
     _ExpressionBase,
     to_expression,
 )
@@ -313,7 +312,10 @@ class Point(Expression):
         expr: Any = None
         if HAS_VOYAGER_RS and AstExpr is not None:
             try:
-                expr = AstExpr.function("point", [AstExpr.literal(self.to_cypher_dict())])
+                if self._is_3d and self._z is not None:
+                    expr = AstExpr.lit_point_3d(self._srid, self._x, self._y, self._z)
+                else:
+                    expr = AstExpr.lit_point_2d(self._srid, self._x, self._y)
             except Exception:
                 expr = None
         self.__dict__["_native_expr"] = expr
@@ -619,9 +621,12 @@ class Point(Expression):
             return cls.from_dict(data)
         raise TypeError(f"Cannot convert {type(data).__name__} to Point")
 
-    def to_spec(self) -> tuple[str, str, list[Any]]:
-        """Converts this Point into an AST function specification tuple."""
-        return ("fn", "point", [LiteralExpr(self.to_cypher_dict()).to_spec()])
+    def to_spec(self) -> tuple[str, list[Any]]:
+        """Converts this Point into a typed `lit_point` AST specification tuple."""
+        coords: list[Any] = [self._srid, self._x, self._y]
+        if self._is_3d and self._z is not None:
+            coords.append(self._z)
+        return ("lit_point", coords)
 
     def __eq__(self, other: Any) -> Any:  # type: ignore[override]
         if isinstance(other, Point):
@@ -826,7 +831,8 @@ def parse_iso_duration(val: str) -> datetime.timedelta:
         - Time only: 'PT1H30M', 'PT0.5S'
         - Date only: 'P2D', 'P1W'
         - Zero: 'PT0S', 'P0D'
-        - Negative: '-PT5M'
+        - Negative: '-PT5M' (leading sign, the spelling ``to_iso_duration``
+          emits) or per-component signs such as 'PT-5M', 'P-1DT-2H'
 
     Note:
         Year and month components are approximated as 365.25 days and 30.4375 days

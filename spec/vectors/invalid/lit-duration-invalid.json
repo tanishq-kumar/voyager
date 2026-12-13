@@ -1,0 +1,12 @@
+{
+  "description": "A duration must start with P and contain at least one designator.",
+  "spec": {
+    "spec_version": 1,
+    "projections": [["expr", ["lit_duration", "1Y"], "dur"]]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1"
+  }
+}

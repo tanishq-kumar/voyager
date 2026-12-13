@@ -222,6 +222,70 @@ pub enum LiteralValue {
     List(Vec<LiteralValue>),
     /// Key-value property map literal
     Map(Vec<(String, LiteralValue)>),
+    /// ISO-8601 calendar date: `YYYY-MM-DD`
+    Date(String),
+    /// ISO-8601 zoned date-time: `YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`
+    DateTime(String),
+    /// ISO-8601 local date-time without an offset: `YYYY-MM-DDTHH:MM:SS[.fff]`
+    LocalDateTime(String),
+    /// ISO-8601 zoned time: `HH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`
+    Time(String),
+    /// ISO-8601 local time without an offset: `HH:MM:SS[.fff]`
+    LocalTime(String),
+    /// ISO-8601 duration: `[-]P[nY][nM][nW][nD][T[nH][nM][nS]]`
+    Duration(String),
+    /// 2D spatial point (SRID 4326 WGS-84 or 7203 Cartesian; x=lon/x, y=lat/y)
+    Point2D {
+        /// Spatial Reference System Identifier (4326 WGS-84 or 7203 Cartesian)
+        srid: u32,
+        /// Longitude (WGS-84) or X coordinate (Cartesian)
+        x: f64,
+        /// Latitude (WGS-84) or Y coordinate (Cartesian)
+        y: f64,
+    },
+    /// 3D spatial point (SRID 4979 WGS-84 3D or 9157 Cartesian 3D; z=height/z)
+    Point3D {
+        /// Spatial Reference System Identifier (4979 WGS-84 3D or 9157 Cartesian 3D)
+        srid: u32,
+        /// Longitude (WGS-84) or X coordinate (Cartesian)
+        x: f64,
+        /// Latitude (WGS-84) or Y coordinate (Cartesian)
+        y: f64,
+        /// Height (WGS-84) or Z coordinate (Cartesian)
+        z: f64,
+    },
+}
+
+impl LiteralValue {
+    /// Validates the syntax and coordinate ranges of a typed literal.
+    ///
+    /// Scalar, parameter, list and map literals are always valid here; their
+    /// payloads are validated by the caller that built them. Temporal literals
+    /// must use ISO-8601 syntax, and spatial literals must use one of the four
+    /// supported SRIDs with finite coordinates inside the WGS-84 bounds.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        match self {
+            Self::Date(value) => validate_iso_date(value),
+            Self::DateTime(value) => validate_iso_datetime(value, true),
+            Self::LocalDateTime(value) => validate_iso_datetime(value, false),
+            Self::Time(value) => validate_iso_time(value, true),
+            Self::LocalTime(value) => validate_iso_time(value, false),
+            Self::Duration(value) => parse_iso_duration(value).map(|_| ()).ok_or_else(|| {
+                format!(
+                    "Invalid duration literal '{value}': expected ISO-8601 such as 'P1Y2M3DT4H5M6S'"
+                )
+            }),
+            Self::Point2D { srid, x, y } => validate_point(*srid, *x, *y, None),
+            Self::Point3D { srid, x, y, z } => validate_point(*srid, *x, *y, Some(*z)),
+            Self::List(items) => items.iter().try_for_each(Self::validate),
+            Self::Map(entries) => entries.iter().try_for_each(|(_, value)| value.validate()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "\\'"))
 }
 
 impl fmt::Display for LiteralValue {
@@ -253,8 +317,460 @@ impl fmt::Display for LiteralValue {
                 }
                 write!(f, "}}")
             }
+            Self::Date(value) => write!(f, "date({})", quoted(value)),
+            Self::DateTime(value) => write!(f, "datetime({})", quoted(value)),
+            Self::LocalDateTime(value) => write!(f, "localdatetime({})", quoted(value)),
+            Self::Time(value) => write!(f, "time({})", quoted(value)),
+            Self::LocalTime(value) => write!(f, "localtime({})", quoted(value)),
+            Self::Duration(value) => write!(f, "duration({})", quoted(value)),
+            Self::Point2D { srid, x, y } => {
+                if *srid == 4326 {
+                    write!(f, "point({{longitude: {x}, latitude: {y}}})")
+                } else {
+                    write!(f, "point({{x: {x}, y: {y}}})")
+                }
+            }
+            Self::Point3D { srid, x, y, z } => {
+                if *srid == 4979 {
+                    write!(f, "point({{longitude: {x}, latitude: {y}, height: {z}}})")
+                } else {
+                    write!(f, "point({{x: {x}, y: {y}, z: {z}}})")
+                }
+            }
         }
     }
+}
+
+fn parse_two_digits(bytes: &[u8], index: usize) -> Option<u32> {
+    let high = *bytes.get(index)?;
+    let low = *bytes.get(index + 1)?;
+    if !high.is_ascii_digit() || !low.is_ascii_digit() {
+        return None;
+    }
+    Some(u32::from(high - b'0') * 10 + u32::from(low - b'0'))
+}
+
+fn parse_four_digits(bytes: &[u8], index: usize) -> Option<u32> {
+    let mut value = 0u32;
+    for offset in 0..4 {
+        let digit = *bytes.get(index + offset)?;
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(digit - b'0');
+    }
+    Some(value)
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+fn days_in_month(year: u32, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 if is_leap_year(year) => Some(29),
+        2 => Some(28),
+        _ => None,
+    }
+}
+
+/// Parses `YYYY-MM-DD` and checks that the calendar date exists.
+fn parse_date(value: &str) -> Option<(u32, u32, u32)> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year = parse_four_digits(bytes, 0)?;
+    let month = parse_two_digits(bytes, 5)?;
+    let day = parse_two_digits(bytes, 8)?;
+    let max_day = days_in_month(year, month)?;
+    if day == 0 || day > max_day {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+fn validate_iso_date(value: &str) -> std::result::Result<(), String> {
+    parse_date(value)
+        .map(|_| ())
+        .ok_or_else(|| format!("Invalid date literal '{value}': expected ISO-8601 'YYYY-MM-DD'"))
+}
+
+fn split_time_offset(value: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(clock) = value.strip_suffix('Z') {
+        return Some((clock, Some("Z")));
+    }
+    if let Some(index) = value.rfind(['+', '-']) {
+        if index == 0 {
+            return None;
+        }
+        return Some((&value[..index], Some(&value[index..])));
+    }
+    Some((value, None))
+}
+
+fn validate_clock(clock: &str) -> Option<()> {
+    let bytes = clock.as_bytes();
+    if bytes.len() < 8 || bytes[2] != b':' || bytes[5] != b':' {
+        return None;
+    }
+    let hour = parse_two_digits(bytes, 0)?;
+    let minute = parse_two_digits(bytes, 3)?;
+    let second = parse_two_digits(bytes, 6)?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    if bytes.len() == 8 {
+        return Some(());
+    }
+    if bytes[8] != b'.' {
+        return None;
+    }
+    let fraction = &bytes[9..];
+    if fraction.is_empty() || fraction.len() > 9 || !fraction.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(())
+}
+
+/// Parses an ISO-8601 UTC offset (`Z`, `+HH:MM` or `+HH:MM:SS`) into seconds.
+///
+/// Fractions of a minute are accepted because Python emits them for historical
+/// local-mean-time zones; each emitter decides whether its engine can represent
+/// the offset.
+fn parse_offset_seconds(offset: &str) -> Option<i64> {
+    if offset == "Z" {
+        return Some(0);
+    }
+    let bytes = offset.as_bytes();
+    if !matches!(bytes.len(), 6 | 9)
+        || !matches!(bytes[0], b'+' | b'-')
+        || bytes[3] != b':'
+        || (bytes.len() == 9 && bytes[6] != b':')
+    {
+        return None;
+    }
+    let hour = i64::from(parse_two_digits(bytes, 1)?);
+    let minute = i64::from(parse_two_digits(bytes, 4)?);
+    let second = if bytes.len() == 9 {
+        i64::from(parse_two_digits(bytes, 7)?)
+    } else {
+        0
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let total = hour * 3_600 + minute * 60 + second;
+    Some(if bytes[0] == b'-' { -total } else { total })
+}
+
+/// Returns the offset in seconds of a zoned ISO-8601 time string.
+pub(crate) fn iso_time_offset_seconds(value: &str) -> Option<i64> {
+    let (_, offset) = split_time_offset(value)?;
+    parse_offset_seconds(offset?)
+}
+
+fn validate_offset(offset: &str) -> Option<()> {
+    parse_offset_seconds(offset).map(|_| ())
+}
+
+fn validate_time_with_zone(value: &str, zoned: bool) -> Option<()> {
+    let (clock, offset) = split_time_offset(value)?;
+    validate_clock(clock)?;
+    match (zoned, offset) {
+        (true, Some(offset)) => validate_offset(offset),
+        (false, None) => Some(()),
+        _ => None,
+    }
+}
+
+fn validate_iso_time(value: &str, zoned: bool) -> std::result::Result<(), String> {
+    validate_time_with_zone(value, zoned).ok_or_else(|| {
+        let expected = if zoned {
+            "HH:MM:SS[.fff](Z|+HH:MM|-HH:MM)"
+        } else {
+            "HH:MM:SS[.fff]"
+        };
+        format!("Invalid time literal '{value}': expected ISO-8601 '{expected}'")
+    })
+}
+
+fn validate_iso_datetime(value: &str, zoned: bool) -> std::result::Result<(), String> {
+    let parsed = value.split_once('T').and_then(|(date, time)| {
+        parse_date(date)?;
+        validate_time_with_zone(time, zoned)
+    });
+    parsed.map(|_| ()).ok_or_else(|| {
+        let expected = if zoned {
+            "YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)"
+        } else {
+            "YYYY-MM-DDTHH:MM:SS[.fff]"
+        };
+        format!("Invalid date-time literal '{value}': expected ISO-8601 '{expected}'")
+    })
+}
+
+fn add_days(mut year: u32, mut month: u32, mut day: u32, delta: i64) -> Option<(u32, u32, u32)> {
+    let mut remaining = delta;
+    while remaining > 0 {
+        let last = days_in_month(year, month)?;
+        if day < last {
+            day += 1;
+        } else {
+            day = 1;
+            if month == 12 {
+                month = 1;
+                year = year.checked_add(1)?;
+            } else {
+                month += 1;
+            }
+        }
+        remaining -= 1;
+    }
+    while remaining < 0 {
+        if day > 1 {
+            day -= 1;
+        } else {
+            if month == 1 {
+                month = 12;
+                year = year.checked_sub(1)?;
+            } else {
+                month -= 1;
+            }
+            day = days_in_month(year, month)?;
+        }
+        remaining += 1;
+    }
+    Some((year, month, day))
+}
+
+/// Rewrites a zoned ISO-8601 date-time to the same instant in UTC.
+///
+/// Used by engines whose zoned date-time type cannot represent an offset with a
+/// seconds component or beyond its accepted range.
+pub(crate) fn normalise_iso_datetime_to_utc(value: &str) -> Option<String> {
+    let (date, time) = value.split_once('T')?;
+    let (year, month, day) = parse_date(date)?;
+    let (clock, offset) = split_time_offset(time)?;
+    validate_clock(clock)?;
+    let offset_seconds = parse_offset_seconds(offset?)?;
+    let bytes = clock.as_bytes();
+    let hour = i64::from(parse_two_digits(bytes, 0)?);
+    let minute = i64::from(parse_two_digits(bytes, 3)?);
+    let second = i64::from(parse_two_digits(bytes, 6)?);
+    let fraction = if bytes.len() > 8 { &clock[8..] } else { "" };
+    let total_seconds = hour * 3_600 + minute * 60 + second - offset_seconds;
+    let day_delta = total_seconds.div_euclid(86_400);
+    let clock_seconds = total_seconds.rem_euclid(86_400);
+    let (year, month, day) = add_days(year, month, day, day_delta)?;
+    let hour = clock_seconds / 3_600;
+    let minute = (clock_seconds % 3_600) / 60;
+    let second = clock_seconds % 60;
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{fraction}Z"
+    ))
+}
+
+/// One parsed ISO-8601 duration component: its numeric text, designator and
+/// whether it appeared in the time part after `T`.
+pub(crate) struct DurationPart {
+    pub(crate) value: String,
+    pub(crate) designator: char,
+    pub(crate) is_time: bool,
+    /// Effective sign after combining the leading sign with a per-component sign.
+    pub(crate) negative: bool,
+}
+
+/// Parses an ISO-8601 duration into its ordered components.
+///
+/// The returned parts preserve the caller's numeric text (including a
+/// fractional part) so a dialect that cannot parse ISO-8601 directly can be
+/// given an equivalent SQL interval string without losing precision.
+pub(crate) fn parse_iso_duration(value: &str) -> Option<(bool, Vec<DurationPart>)> {
+    let mut chars = value.chars().peekable();
+    let negative = match chars.peek() {
+        Some('+') => {
+            chars.next();
+            false
+        }
+        Some('-') => {
+            chars.next();
+            true
+        }
+        _ => false,
+    };
+    if chars.next()? != 'P' {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut in_time = false;
+    let mut last_date_rank = 0u8;
+    let mut last_time_rank = 0u8;
+    let mut saw_designator = false;
+    let mut saw_time_designator = false;
+    while let Some(&ch) = chars.peek() {
+        if ch == 'T' {
+            if in_time {
+                return None;
+            }
+            chars.next();
+            in_time = true;
+            continue;
+        }
+        let component_negative = match chars.peek() {
+            Some('+') => {
+                chars.next();
+                Some(false)
+            }
+            Some('-') => {
+                chars.next();
+                Some(true)
+            }
+            _ => None,
+        };
+        let mut number = String::new();
+        let mut saw_dot = false;
+        while let Some(&ch) = chars.peek() {
+            if ch.is_ascii_digit() {
+                number.push(ch);
+                chars.next();
+            } else if ch == '.' && !saw_dot && !number.is_empty() {
+                saw_dot = true;
+                number.push(ch);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if number.is_empty() || number == "." {
+            return None;
+        }
+        let designator = chars.next()?;
+        let rank = match designator {
+            'Y' if !in_time => 1,
+            'M' if !in_time => 2,
+            'W' if !in_time => 3,
+            'D' if !in_time => 4,
+            'H' if in_time => 1,
+            'M' if in_time => 2,
+            'S' if in_time => 3,
+            _ => return None,
+        };
+        if in_time {
+            if rank <= last_time_rank {
+                return None;
+            }
+            last_time_rank = rank;
+        } else {
+            if rank <= last_date_rank {
+                return None;
+            }
+            last_date_rank = rank;
+        }
+        saw_designator = true;
+        saw_time_designator |= in_time;
+        parts.push(DurationPart {
+            value: number,
+            designator,
+            is_time: in_time,
+            negative: component_negative.unwrap_or(negative),
+        });
+    }
+    if !saw_designator || (in_time && !saw_time_designator) {
+        return None;
+    }
+    Some((negative, parts))
+}
+
+/// Rewrites an ISO-8601 duration into the SQL interval text PostgreSQL and
+/// DuckDB accept, keeping a sign on every component.
+pub(crate) fn iso_duration_to_sql_interval(value: &str) -> Option<String> {
+    let (_, parts) = parse_iso_duration(value)?;
+    let mut rendered = Vec::with_capacity(parts.len());
+    for part in parts {
+        let unit = match (part.designator, part.is_time) {
+            ('Y', false) => "years",
+            ('M', false) => "months",
+            ('W', false) => "weeks",
+            ('D', false) => "days",
+            ('H', true) => "hours",
+            ('M', true) => "minutes",
+            ('S', true) => "seconds",
+            _ => return None,
+        };
+        let sign = if part.negative { "-" } else { "" };
+        rendered.push(format!("{sign}{} {unit}", part.value));
+    }
+    if rendered.is_empty() {
+        return Some("0 seconds".to_string());
+    }
+    Some(rendered.join(" "))
+}
+
+/// Rewrites an ISO-8601 duration into the per-component sign spelling that
+/// Memgraph and FalkorDB's `duration()` accept, for example `-P1DT2H` ->
+/// `P-1DT-2H` or `-PT5M` -> `PT-5M`.
+///
+/// Only a Cypher-family `duration($p)` parameter uses this; the SQL interval
+/// renderer already keeps a sign on every component, and FalkorDB/Apache AGE
+/// bind the caller's original ISO text as a plain string.
+pub(crate) fn iso_duration_to_per_component(value: &str) -> Option<String> {
+    let (_, parts) = parse_iso_duration(value)?;
+    let mut rendered = String::from("P");
+    let mut in_time = false;
+    let mut all_zero = true;
+    for part in parts {
+        if part.is_time && !in_time {
+            rendered.push('T');
+            in_time = true;
+        }
+        if part.negative {
+            rendered.push('-');
+        }
+        rendered.push_str(&part.value);
+        rendered.push(part.designator);
+        all_zero &= part.value.chars().all(|ch| ch == '0' || ch == '.');
+    }
+    if all_zero {
+        return Some("PT0S".to_string());
+    }
+    Some(rendered)
+}
+
+fn validate_point(srid: u32, x: f64, y: f64, z: Option<f64>) -> std::result::Result<(), String> {
+    let dimensions_match = match z {
+        None => matches!(srid, 4326 | 7203),
+        Some(_) => matches!(srid, 4979 | 9157),
+    };
+    if !dimensions_match {
+        return Err(format!(
+            "Invalid point SRID {srid}: a {} point requires SRID {}",
+            if z.is_some() { "3D" } else { "2D" },
+            if z.is_some() {
+                "4979 or 9157"
+            } else {
+                "4326 or 7203"
+            }
+        ));
+    }
+    if !x.is_finite() || !y.is_finite() || z.is_some_and(|value| !value.is_finite()) {
+        return Err("Invalid point: coordinates must be finite numbers".to_string());
+    }
+    if matches!(srid, 4326 | 4979) {
+        if !(-90.0..=90.0).contains(&y) {
+            return Err(format!(
+                "Invalid WGS-84 point: latitude {y} must be between -90 and 90 degrees"
+            ));
+        }
+        if !(-180.0..=180.0).contains(&x) {
+            return Err(format!(
+                "Invalid WGS-84 point: longitude {x} must be between -180 and 180 degrees"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A pagination value for `SKIP`/`OFFSET` and `LIMIT`: a literal row count or a

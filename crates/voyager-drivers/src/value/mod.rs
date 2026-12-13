@@ -334,6 +334,9 @@ pub fn parse_decimal_f64(raw: &str) -> Option<f64> {
 /// Normalizes `(seconds, nanoseconds)` carry into one signed sub-day total without
 /// folding `days` into `seconds`. When all non-zero components are negative, emits
 /// a leading `"-P..."` prefix; when component signs differ, emits per-component signs.
+/// The Cypher-family `duration($p)` lowering rewrites a leading sign to
+/// per-component signs (`P-1DT-2H`) for engines that reject the leading form; a
+/// plain-string binding (FalkorDB, Apache AGE, save/bulk/ingest) keeps this text.
 pub fn format_iso_duration(months: i64, days: i64, seconds: i64, nanoseconds: i64) -> String {
     let total_ns = (seconds as i128) * 1_000_000_000 + (nanoseconds as i128);
     if months == 0 && days == 0 && total_ns == 0 {

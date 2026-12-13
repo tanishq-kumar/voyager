@@ -1846,6 +1846,7 @@ impl ScopeValidator<'_> {
             AstNode::WhereClause { root_predicate } => {
                 self.validate_expr(*root_predicate, scope, clause, last_with, depth + 1)
             }
+            AstNode::Literal(value) => value.validate().map_err(Error::InvalidClause),
             AstNode::QueryStatement { .. } => self.validate_statement(handle, scope, depth + 1),
             AstNode::UnionStatement { .. } => {
                 self.validate_union_statement(handle, scope, depth + 1)?;

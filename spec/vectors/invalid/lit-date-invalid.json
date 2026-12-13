@@ -1,0 +1,12 @@
+{
+  "description": "27 February does not exist; the date literal is rejected at its value pointer.",
+  "spec": {
+    "spec_version": 1,
+    "projections": [["expr", ["lit_date", "2026-02-30"], "d"]]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1"
+  }
+}

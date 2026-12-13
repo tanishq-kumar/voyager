@@ -6,7 +6,9 @@ arithmetic calculations, functions, conditional CASE WHEN expressions, and compr
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import datetime
+from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Any, Literal, cast, overload
 
 _native_module: Any
@@ -522,19 +524,110 @@ class ParamExpr(Expression):
         return f"${self.name}"
 
 
+def _iso_text_has_offset(iso: str) -> bool:
+    """Returns whether an ISO time or date-time text carries a UTC offset.
+
+    A `zoneinfo.ZoneInfo` on a bare `datetime.time` has a `tzinfo` but no date
+    to resolve, so `isoformat()` emits no offset; that wall-clock value is a
+    local time, matching what origin/main bound as a plain string.
+    """
+    if iso.endswith("Z"):
+        return True
+    time = iso.split("T", 1)[1] if "T" in iso else iso
+    return len(time) > 8 and ("+" in time[8:] or "-" in time[8:])
+
+
+def _format_timedelta_iso(value: datetime.timedelta) -> str:
+    """Formats a timedelta exactly as Voyager's native save/bulk path writes it.
+
+    The driver encoder is the single source of truth so a typed predicate binds
+    the same text as the saved value on a plain-string engine (FalkorDB, Apache
+    AGE); the ``Duration`` fallback keeps documentation tooling without the
+    compiled extension working.
+    """
+    if HAS_VOYAGER_RS:
+        return cast(
+            "str",
+            _native_module.format_timedelta_iso(value.days, value.seconds, value.microseconds),
+        )
+    from voyager_ogm.types import Duration
+
+    return Duration.from_timedelta(value).to_iso()
+
+
 class LiteralExpr(Expression):
-    """Literal scalar or list value: `42`, `'Alice'`, `True`, `null`."""
+    """Literal scalar or list value: `42`, `'Alice'`, `True`, `null`.
+
+    Standard Python temporal values and Voyager's rich Duration/Point types are
+    converted to their typed literal descriptors so the native Rust emitter can
+    choose the constructor each dialect supports.
+    """
 
     def __init__(self, value: Any) -> None:
         self.value = value
-        if HAS_VOYAGER_RS and AstExpr is not None:
-            try:
-                self._native_expr = AstExpr.literal(value)
-            except Exception:
-                self._native_expr = None
+        self._typed_spec: tuple[str, Any] | None = None
+        typed_native: Callable[[], Any] | None = None
+        has_native = HAS_VOYAGER_RS and AstExpr is not None
+
+        def native_literal(name: str, *args: Any) -> Callable[[], Any] | None:
+            if not has_native:
+                return None
+            return partial(getattr(AstExpr, name), *args)
+
+        if isinstance(value, datetime.datetime):
+            iso = value.isoformat()
+            if _iso_text_has_offset(iso):
+                self._typed_spec = ("lit_datetime", iso)
+                typed_native = native_literal("lit_datetime", iso)
+            else:
+                self._typed_spec = ("lit_localdatetime", iso)
+                typed_native = native_literal("lit_localdatetime", iso)
+        elif isinstance(value, datetime.date):
+            iso = value.isoformat()
+            self._typed_spec = ("lit_date", iso)
+            typed_native = native_literal("lit_date", iso)
+        elif isinstance(value, datetime.time):
+            iso = value.isoformat()
+            if _iso_text_has_offset(iso):
+                self._typed_spec = ("lit_time", iso)
+                typed_native = native_literal("lit_time", iso)
+            else:
+                self._typed_spec = ("lit_localtime", iso)
+                typed_native = native_literal("lit_localtime", iso)
+        elif isinstance(value, datetime.timedelta):
+            iso = _format_timedelta_iso(value)
+            self._typed_spec = ("lit_duration", iso)
+            typed_native = native_literal("lit_duration", iso)
+        else:
+            from voyager_ogm.types import Duration, Point
+
+            if isinstance(value, Duration):
+                iso = value.to_iso()
+                self._typed_spec = ("lit_duration", iso)
+                typed_native = native_literal("lit_duration", iso)
+            elif isinstance(value, Point):
+                self._typed_spec = value.to_spec()
+
+                def point_native(point: Point = value) -> Any:
+                    return point._native_expr
+
+                typed_native = point_native if has_native else None
+        if has_native:
+            if typed_native is not None:
+                # A typed literal is validated by the native builder; an invalid
+                # value must surface as its coded VoyagerError instead of being
+                # swallowed and retried as a plain spec literal.
+                self._native_expr = typed_native()
+            else:
+                try:
+                    self._native_expr = AstExpr.literal(value)
+                except Exception:
+                    self._native_expr = None
 
     def to_spec(self) -> tuple[str, Any]:
         """Converts this literal value into an AST spec descriptor tuple."""
+        if self._typed_spec is not None:
+            return self._typed_spec
         return ("lit", self.value)
 
     def __repr__(self) -> str:

@@ -662,6 +662,87 @@
           "items": false
         },
         {
+          "description": "ISO-8601 date literal: ['lit_date', 'YYYY-MM-DD']",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "lit_date" },
+            { "type": "string" }
+          ],
+          "minItems": 2,
+          "items": false
+        },
+        {
+          "description": "ISO-8601 zoned date-time literal: ['lit_datetime', 'YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM|+HH:MM:SS|-HH:MM:SS)']",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "lit_datetime" },
+            { "type": "string" }
+          ],
+          "minItems": 2,
+          "items": false
+        },
+        {
+          "description": "ISO-8601 local date-time literal: ['lit_localdatetime', 'YYYY-MM-DDTHH:MM:SS[.fff]']",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "lit_localdatetime" },
+            { "type": "string" }
+          ],
+          "minItems": 2,
+          "items": false
+        },
+        {
+          "description": "ISO-8601 zoned time literal: ['lit_time', 'HH:MM:SS[.fff](Z|+HH:MM|-HH:MM|+HH:MM:SS|-HH:MM:SS)']",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "lit_time" },
+            { "type": "string" }
+          ],
+          "minItems": 2,
+          "items": false
+        },
+        {
+          "description": "ISO-8601 local time literal: ['lit_localtime', 'HH:MM:SS[.fff]']",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "lit_localtime" },
+            { "type": "string" }
+          ],
+          "minItems": 2,
+          "items": false
+        },
+        {
+          "description": "ISO-8601 duration literal: ['lit_duration', 'P1Y2M3DT4H5M6S']. Per-component signs are accepted, for example 'P1M-2D', 'P1MT-1S', and 'P-1M2D'.",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "lit_duration" },
+            { "type": "string" }
+          ],
+          "minItems": 2,
+          "items": false
+        },
+        {
+          "description": "Spatial point literal: ['lit_point', [srid, x, y]] for 2D or ['lit_point', [srid, x, y, z]] for 3D. SRIDs: 4326/7203 (2D) and 4979/9157 (3D).",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "lit_point" },
+            {
+              "type": "array",
+              "prefixItems": [
+                { "type": "integer", "enum": [4326, 7203, 4979, 9157] },
+                { "type": "number" },
+                { "type": "number" },
+                { "type": "number" }
+              ],
+              "minItems": 3,
+              "maxItems": 4,
+              "items": false
+            }
+          ],
+          "minItems": 2,
+          "items": false
+        },
+        {
           "description": "Binary expression: ['bin', operator, left, right]",
           "type": "array",
           "prefixItems": [

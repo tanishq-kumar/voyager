@@ -1,0 +1,12 @@
+{
+  "description": "SRID 1234 is not one of the four supported spatial reference systems.",
+  "spec": {
+    "spec_version": 1,
+    "projections": [["expr", ["lit_point", [1234, 1.0, 2.0]], "p"]]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1/0"
+  }
+}

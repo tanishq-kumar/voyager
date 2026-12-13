@@ -395,6 +395,54 @@ impl QueryBuilder {
         self.arena.alloc(AstNode::Literal(val.into()))
     }
 
+    /// Allocates a typed ISO-8601 date literal: `date($param)`.
+    ///
+    /// The value is validated here so an invalid calendar date fails with
+    /// [`Error::InvalidClause`] before it reaches an emitter.
+    pub fn lit_date(&mut self, value: impl Into<String>) -> Result<NodeHandle> {
+        self.typed_literal(LiteralValue::Date(value.into()))
+    }
+
+    /// Allocates a typed ISO-8601 zoned date-time literal: `datetime($param)`.
+    pub fn lit_datetime(&mut self, value: impl Into<String>) -> Result<NodeHandle> {
+        self.typed_literal(LiteralValue::DateTime(value.into()))
+    }
+
+    /// Allocates a typed ISO-8601 local date-time literal: `localdatetime($param)`.
+    pub fn lit_localdatetime(&mut self, value: impl Into<String>) -> Result<NodeHandle> {
+        self.typed_literal(LiteralValue::LocalDateTime(value.into()))
+    }
+
+    /// Allocates a typed ISO-8601 zoned time literal: `time($param)`.
+    pub fn lit_time(&mut self, value: impl Into<String>) -> Result<NodeHandle> {
+        self.typed_literal(LiteralValue::Time(value.into()))
+    }
+
+    /// Allocates a typed ISO-8601 local time literal: `localtime($param)`.
+    pub fn lit_localtime(&mut self, value: impl Into<String>) -> Result<NodeHandle> {
+        self.typed_literal(LiteralValue::LocalTime(value.into()))
+    }
+
+    /// Allocates a typed ISO-8601 duration literal: `duration($param)`.
+    pub fn lit_duration(&mut self, value: impl Into<String>) -> Result<NodeHandle> {
+        self.typed_literal(LiteralValue::Duration(value.into()))
+    }
+
+    /// Allocates a typed 2D spatial point literal: `point($param)`.
+    pub fn lit_point_2d(&mut self, srid: u32, x: f64, y: f64) -> Result<NodeHandle> {
+        self.typed_literal(LiteralValue::Point2D { srid, x, y })
+    }
+
+    /// Allocates a typed 3D spatial point literal: `point($param)`.
+    pub fn lit_point_3d(&mut self, srid: u32, x: f64, y: f64, z: f64) -> Result<NodeHandle> {
+        self.typed_literal(LiteralValue::Point3D { srid, x, y, z })
+    }
+
+    fn typed_literal(&mut self, value: LiteralValue) -> Result<NodeHandle> {
+        value.validate().map_err(Error::InvalidClause)?;
+        Ok(self.literal(value))
+    }
+
     /// Allocates a property access expression node: `variable.property`.
     #[inline(always)]
     pub fn prop(&mut self, var_name: impl Into<String>, property: impl Into<String>) -> NodeHandle {

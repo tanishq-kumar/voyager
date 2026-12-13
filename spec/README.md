@@ -391,6 +391,13 @@ Expression trees used in `where`, `set`, and projections support fine-grained op
 | **Label Predicate** | `["label", var, labels]` | Node or relationship label test: `i:TextNode`. `labels` is a non-empty array of strings; every label must be present, so several labels mean all of them, like Cypher `i:A:B`. `var` is a variable reference and must be in scope. |
 | **Parameter** | `["param", name]` | Query parameter reference: `$param` |
 | **Literal** | `["lit", value]` | Any JSON value: a scalar (`42`, `"Alice"`, `true`, `null`), a list or an object |
+| **Date** | `["lit_date", "YYYY-MM-DD"]` | Typed ISO-8601 calendar date with exactly four year digits. Cypher (Neo4j, Memgraph) emits `date($p)`; SQL/PGQ casts a date parameter; ISO GQL emits `CAST($p AS DATE)`; FalkorDB and Apache AGE bind the ISO string as a plain parameter. |
+| **Zoned DateTime** | `["lit_datetime", "YYYY-MM-DDTHH:MM:SS[.fff](Z\|+HH:MM\|+HH:MM:SS\|-HH:MM)"]` | Typed zoned date-time. Cypher (Neo4j, Memgraph) emits `datetime($p)` and normalises a seconds-component offset or one beyond +/-18:00 to the same instant in UTC; SQL/PGQ casts to `TIMESTAMPTZ` (an offset beyond +/-15:59 or with a seconds component is normalised to the same instant in UTC); ISO GQL emits `CAST($p AS ZONED DATETIME)` and normalises the same offsets as Cypher; FalkorDB and Apache AGE bind the ISO string as a plain parameter. Memgraph shares `cypher` and has no zoned `time()` function, but `datetime()` works. |
+| **Local DateTime** | `["lit_localdatetime", "YYYY-MM-DDTHH:MM:SS[.fff]"]` | Typed date-time without an offset. Cypher (Neo4j, Memgraph) emits `localdatetime($p)`; SQL/PGQ casts to `TIMESTAMP`; ISO GQL emits `CAST($p AS LOCAL DATETIME)`; FalkorDB and Apache AGE bind the ISO string as a plain parameter. |
+| **Zoned Time** | `["lit_time", "HH:MM:SS[.fff](Z\|+HH:MM\|+HH:MM:SS\|-HH:MM)"]` | Typed zoned time. Cypher (Neo4j, Memgraph) emits `time($p)`; a seconds-component offset or one beyond +/-18:00 raises `INVALID_CLAUSE` there; SQL/PGQ casts to `TIMETZ`, which requires a whole-minute offset in +/-15:59 or the value is `INVALID_CLAUSE`; ISO GQL emits `CAST($p AS ZONED TIME)` and uses the Cypher offset limits; FalkorDB and Apache AGE bind the ISO string as a plain parameter. Memgraph has no `time()` function, so it compiles and fails at runtime there. |
+| **Local Time** | `["lit_localtime", "HH:MM:SS[.fff]"]` | Typed local time. Cypher (Neo4j, Memgraph) emits `localtime($p)`; SQL/PGQ casts to `TIME`; ISO GQL emits `CAST($p AS LOCAL TIME)`; FalkorDB and Apache AGE bind the ISO string as a plain parameter. |
+| **Duration** | `["lit_duration", "P1Y2M3DT4H5M6S"]` | Typed ISO-8601 duration. A value may use a leading sign (`-P1DT2H`) or per-component signs (`P1M-2D`, `P1MT-1S`, `P-1M2D`). Cypher (Neo4j, Memgraph) emits `duration($p)` and rewrites a leading sign to per-component signs (`P-1DT-2H`, `PT-2H`, `PT-1.5S`), which Memgraph and FalkorDB accept inside `duration()`; Neo4j accepts both spellings. SQL/PGQ and DuckPGQ cast to `INTERVAL` and receive the equivalent SQL interval text (`1 months -2 days`, `-1 days -2 hours`); ISO GQL emits `CAST($p AS DURATION)` with the per-component spelling; FalkorDB and Apache AGE bind the original ISO string as a plain parameter. Memgraph accepts day/time durations but rejects year/month durations at runtime. A `lit_duration` on FalkorDB is bound and returned as a string; the 30-day month resolution applies only to an engine-native duration such as `fn.duration(...)`, which returns `Duration(days=30)` for `P1M`. |
+| **Point** | `["lit_point", [srid, x, y]]` / `["lit_point", [srid, x, y, z]]` | Typed spatial point. `srid` is one of `4326`/`7203` (2D) or `4979`/`9157` (3D); WGS-84 coordinates must be finite and inside the latitude/longitude bounds. Cypher emits `point($p)`; FalkorDB only accepts WGS-84 2D; SQL/PGQ, DuckPGQ, Apache AGE and ISO GQL reject it. The `fn.point(...)` function form is not dialect-guarded. |
 | **Binary Op** | `["bin", op, left, right]` | Binary operators (canonical lowercase spellings; the consumer also accepts the uppercase word spellings): `eq` (`=`), `neq` (`!=`, `ne`, `<>`), `gt` (`>`), `gte` (`>=`, `ge`), `lt` (`<`), `lte` (`<=`, `le`), `and` (`&`), `or` (`\|`), `xor` (`^`), `add` (`+`), `sub` (`-`), `mul` (`*`), `div` (`/`), `mod` (`%`), `concat` (`\|\|`), `contains`, `starts_with` (`startswith`), `ends_with` (`endswith`), `regex` (`=~`), `in`, `not_in` (`not in`). Any other operator is `INVALID_SPEC` at the operator element. |
 | **Unary Op** | `["unary", op, operand]` | `not` (`~`), unary minus as `["unary", "-", operand]` (the operator `neg` is an alias for `-`), `is_null` (`is null`), `is_not_null` (`is not null`). Negation has no top-level `neg` or `negate` tag. |
 | **Function** | `["fn", name, [args...]]` | Function call: `["fn", "toUpper", [["prop", "u", "name"]]]` |
@@ -410,6 +417,23 @@ The recursive payload positions are fully typed:
 - An `exists` or `count` payload is either a nested query spec object (the same
   shape as the root document, with `spec_version` optional) or a path-step list.
 - `["lit", value]` accepts any JSON value.
+- A typed literal is an expression, not a member of a `["lit", ...]`
+  container: write `["list", [["lit_date", "2026-11-01"], ...]]` to get typed
+  list elements, while a temporal value nested inside a `["lit", [...]]` list
+  or object is an ordinary JSON string. The Rust builder follows the same rule:
+  a `lit_*` value inside a `LiteralValue::List`/`Map` container degrades to the
+  plain ISO string (and a nested Point to its `{latitude, longitude[, height]}`
+  / `{x, y[, z]}` map), exactly as `["lit", ...]` exports it. The Python fluent
+  API also follows the rule: a `datetime` inside a Python list or dict binds as
+  the same plain value origin/main used, a `timedelta`/`Duration` or `Point`
+  there is refused (origin/main refused them too), and only a scalar value or an
+  explicit `["list", ...]` descriptor produces typed elements.
+- A `lit_*` temporal value must be a valid ISO-8601 string with a four-digit
+  year; an invalid value is rejected with `INVALID_SPEC` at the value element.
+  A `lit_point` payload must be an array of three or four numbers, using one of
+  the SRIDs `4326`, `7203`, `4979`, or `9157` with finite coordinates that
+  match the dimensionality; a bad arity, SRID, non-finite coordinate or
+  out-of-range WGS-84 coordinate is `INVALID_SPEC` at the coordinate path.
 - A merge `ON CREATE SET` / `ON MATCH SET` entry is exactly
   `[variable, property, value_expression]`.
 - A `bin` operator is one of the operators in the table above; anything else is

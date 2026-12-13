@@ -536,6 +536,13 @@ fn is_known_expr_tag(tag: &str) -> bool {
             | "ident"
             | "param"
             | "lit"
+            | "lit_date"
+            | "lit_datetime"
+            | "lit_localdatetime"
+            | "lit_time"
+            | "lit_localtime"
+            | "lit_duration"
+            | "lit_point"
             | "bin"
             | "unary"
             | "fn"
@@ -831,6 +838,131 @@ fn handle_lit_tuple(
     let value_path = path.index(1);
     let lit = json_to_literal(&array[1]).map_err(|message| make_spec_err(&value_path, message))?;
     Ok(builder.literal(lit))
+}
+
+fn literal_error(message: crate::Error) -> String {
+    match message {
+        crate::Error::InvalidClause(message) | crate::Error::InvalidSpec(message) => message,
+        other => other.to_string(),
+    }
+}
+
+#[inline(never)]
+fn handle_lit_temporal_tuple(
+    builder: &mut QueryBuilder,
+    array: &[Value],
+    path: &SpecPath,
+    kind: &str,
+) -> Result<NodeHandle, SpecError> {
+    check_spec_arity_bounded(
+        array,
+        path,
+        &format!("expression '{kind}'"),
+        2,
+        2,
+        &format!("[{kind}, iso8601]"),
+    )?;
+    let value_path = path.index(1);
+    let value = extract_string(&array[1], &value_path, "an ISO-8601 string")?.to_string();
+    let result = match kind {
+        "lit_date" => builder.lit_date(value),
+        "lit_datetime" => builder.lit_datetime(value),
+        "lit_localdatetime" => builder.lit_localdatetime(value),
+        "lit_time" => builder.lit_time(value),
+        "lit_localtime" => builder.lit_localtime(value),
+        "lit_duration" => builder.lit_duration(value),
+        _ => {
+            return Err(make_spec_err(
+                path,
+                format!("Unknown typed literal tag '{kind}'."),
+            ));
+        }
+    };
+    result.map_err(|error| make_spec_err(&value_path, literal_error(error)))
+}
+
+#[inline(never)]
+fn handle_lit_point_tuple(
+    builder: &mut QueryBuilder,
+    array: &[Value],
+    path: &SpecPath,
+) -> Result<NodeHandle, SpecError> {
+    check_spec_arity_bounded(
+        array,
+        path,
+        "expression 'lit_point'",
+        2,
+        2,
+        "[lit_point, [srid, x, y(, z)]]",
+    )?;
+    let coords_path = path.index(1);
+    let coords = expect_spec_array(&array[1], &coords_path, "lit_point coordinates")?;
+    if coords.len() != 3 && coords.len() != 4 {
+        return Err(make_spec_err(
+            &coords_path,
+            format!(
+                "Invalid 'lit_point': expected [srid, x, y] or [srid, x, y, z], got {} items.",
+                coords.len()
+            ),
+        ));
+    }
+    let srid_path = coords_path.index(0);
+    let srid = match &coords[0] {
+        Value::Number(number) => number.as_u64().and_then(|value| u32::try_from(value).ok()),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        make_spec_err(
+            &srid_path,
+            "Invalid 'lit_point' SRID: expected a non-negative integer.",
+        )
+    })?;
+    let mut values = [0.0f64; 3];
+    for (index, value) in coords.iter().enumerate().skip(1) {
+        let coord_path = coords_path.index(index);
+        let parsed = match value {
+            Value::Number(number) => number.as_f64(),
+            _ => json_float_sentinel(value),
+        }
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| {
+            make_spec_err(
+                &coord_path,
+                "Invalid 'lit_point' coordinate: expected a finite number.",
+            )
+        })?;
+        values[index - 1] = parsed;
+    }
+    let literal = if coords.len() == 3 {
+        LiteralValue::Point2D {
+            srid,
+            x: values[0],
+            y: values[1],
+        }
+    } else {
+        LiteralValue::Point3D {
+            srid,
+            x: values[0],
+            y: values[1],
+            z: values[2],
+        }
+    };
+    literal.validate().map_err(|message| {
+        let index = if message.contains("SRID") {
+            0
+        } else if message.contains("latitude") {
+            2
+        } else {
+            1
+        };
+        make_spec_err(&coords_path.index(index), message)
+    })?;
+    let result = if coords.len() == 3 {
+        builder.lit_point_2d(srid, values[0], values[1])
+    } else {
+        builder.lit_point_3d(srid, values[0], values[1], values[2])
+    };
+    result.map_err(|error| make_spec_err(&coords_path, literal_error(error)))
 }
 
 #[inline(never)]
@@ -1194,6 +1326,9 @@ fn handle_expr_sequence(
         "ident" => handle_ident_tuple(builder, array, path),
         "param" => handle_param_tuple(builder, array, path),
         "lit" => handle_lit_tuple(builder, array, path),
+        "lit_date" | "lit_datetime" | "lit_localdatetime" | "lit_time" | "lit_localtime"
+        | "lit_duration" => handle_lit_temporal_tuple(builder, array, path, tag.as_str()),
+        "lit_point" => handle_lit_point_tuple(builder, array, path),
         "label" => handle_label_tuple(builder, array, path),
         "bin" => handle_bin_tuple(builder, array, depth, path, allow_alias),
         "unary" => handle_unary_tuple(builder, array, depth, path, allow_alias),
@@ -2047,6 +2182,11 @@ fn render_expression_spec(expression: &Value) -> String {
             .get(1)
             .and_then(render_json_scalar)
             .unwrap_or_else(|| "expression".to_string()),
+        "lit_date" | "lit_datetime" | "lit_localdatetime" | "lit_time" | "lit_localtime"
+        | "lit_duration" => array_string(sequence, 1)
+            .map(|value| format!("{tag}({value})"))
+            .unwrap_or_else(|| "expression".to_string()),
+        "lit_point" => "point(...)".to_string(),
         "label" => match array_string(sequence, 1) {
             Some(variable) => format!("{variable}:<label>"),
             None => "expression".to_string(),
@@ -2378,6 +2518,8 @@ fn expression_is_derivable(
         "prop" => array_string(sequence, 1).is_some_and(|variable| scope.contains(&variable)),
         "label" => array_string(sequence, 1).is_some_and(|variable| scope.contains(&variable)),
         "param" | "lit" => true,
+        "lit_date" | "lit_datetime" | "lit_localdatetime" | "lit_time" | "lit_localtime"
+        | "lit_duration" | "lit_point" => true,
         "bin" => sequence
             .get(2)
             .zip(sequence.get(3))
@@ -2849,6 +2991,8 @@ fn validate_expr_scope(
             Ok(())
         }
         "param" | "lit" => Ok(()),
+        "lit_date" | "lit_datetime" | "lit_localdatetime" | "lit_time" | "lit_localtime"
+        | "lit_duration" | "lit_point" => Ok(()),
         "bin" => validate_expr_scope_bin(sequence, path, scope, clause, last_with, hints, depth),
         "unary" => {
             validate_expr_scope_unary(sequence, path, scope, clause, last_with, hints, depth)

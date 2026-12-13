@@ -861,3 +861,36 @@ fn table_driven_schema_diff_all_engines_four_buckets_and_sampled_rule() {
         );
     }
 }
+
+#[test]
+fn point_field_defaults_use_the_driver_point_map_shape() {
+    let registry = SchemaRegistry::new();
+    let node = NodeSchema::new("Place", vec!["Place".to_string()])
+        .with_field(FieldDescriptor::new("id", FieldType::String).primary_key())
+        .with_field(FieldDescriptor::new("geo", FieldType::Point).with_default(
+            LiteralValue::Point2D {
+                srid: 4326,
+                x: 2.35,
+                y: 48.85,
+            },
+        ))
+        .with_field(FieldDescriptor::new("cart", FieldType::Point).with_default(
+            LiteralValue::Point3D {
+                srid: 9157,
+                x: 1.5,
+                y: 2.5,
+                z: 3.5,
+            },
+        ));
+    registry.register_node(node).unwrap();
+
+    let doc = SchemaDocument::from_registry(&registry).to_json_value();
+    assert_eq!(
+        doc["nodes"][0]["properties"]["geo"]["default"],
+        json!({"latitude": 48.85, "longitude": 2.35})
+    );
+    assert_eq!(
+        doc["nodes"][0]["properties"]["cart"]["default"],
+        json!({"x": 1.5, "y": 2.5, "z": 3.5})
+    );
+}

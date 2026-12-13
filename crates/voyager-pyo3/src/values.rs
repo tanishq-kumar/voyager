@@ -83,6 +83,16 @@ fn entity_constructors<'py>(py: Python<'py>) -> PyResult<&'py EntityConstructors
     })
 }
 
+/// Returns the imported `voyager_ogm.types.Duration` class for `isinstance` checks.
+pub(crate) fn duration_class<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    Ok(entity_constructors(py)?.duration_cls.bind(py).clone())
+}
+
+/// Returns the imported `voyager_ogm.types.Point` class for `isinstance` checks.
+pub(crate) fn point_class<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    Ok(entity_constructors(py)?.point_cls.bind(py).clone())
+}
+
 /// Returns a cached `ZoneInfo` for `zone_id`, constructing it on first use.
 ///
 /// Hydrating a zoned datetime otherwise builds a fresh `ZoneInfo` per cell.

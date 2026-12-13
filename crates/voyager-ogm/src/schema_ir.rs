@@ -700,7 +700,42 @@ fn literal_to_json_value(lit: &LiteralValue) -> Option<Value> {
             Some(Value::Object(out))
         }
         LiteralValue::ParameterRef(_) => None,
+        LiteralValue::Date(value)
+        | LiteralValue::DateTime(value)
+        | LiteralValue::LocalDateTime(value)
+        | LiteralValue::Time(value)
+        | LiteralValue::LocalTime(value)
+        | LiteralValue::Duration(value) => Some(Value::String(value.clone())),
+        LiteralValue::Point2D { srid, x, y } => point_to_json_value(*srid, *x, *y, None),
+        LiteralValue::Point3D { srid, x, y, z } => point_to_json_value(*srid, *x, *y, Some(*z)),
     }
+}
+
+/// Serialises a point with the same openCypher `point({...})` map the spec
+/// export and the drivers bind, so a schema-IR default and a query parameter
+/// use one shape.
+fn point_to_json_value(srid: u32, x: f64, y: f64, z: Option<f64>) -> Option<Value> {
+    let (x_key, y_key, z_key) = if matches!(srid, 4326 | 4979) {
+        ("longitude", "latitude", "height")
+    } else {
+        ("x", "y", "z")
+    };
+    let mut out = Map::new();
+    out.insert(
+        x_key.to_string(),
+        serde_json::Number::from_f64(x).map(Value::Number)?,
+    );
+    out.insert(
+        y_key.to_string(),
+        serde_json::Number::from_f64(y).map(Value::Number)?,
+    );
+    if let Some(z) = z {
+        out.insert(
+            z_key.to_string(),
+            serde_json::Number::from_f64(z).map(Value::Number)?,
+        );
+    }
+    Some(Value::Object(out))
 }
 
 fn declared_property_entry(

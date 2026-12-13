@@ -1,0 +1,71 @@
+{
+  "description": "Typed temporal literals lower to each dialect's constructor or cast; dialects with no temporal type bind the ISO string as a plain parameter.",
+  "spec": {
+    "spec_version": 1,
+    "projections": [
+      ["expr", ["lit_date", "2026-11-01"], "d"],
+      ["expr", ["lit_datetime", "2026-11-01T12:30:00Z"], "dt"],
+      ["expr", ["lit_localdatetime", "2026-11-01T12:30:00"], "ldt"],
+      ["expr", ["lit_time", "12:30:00Z"], "t"],
+      ["expr", ["lit_localtime", "12:30:00"], "lt"],
+      ["expr", ["lit_duration", "P1Y2M3DT4H5M6S"], "dur"]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": " RETURN date($__v0) AS d, datetime($__v1) AS dt, localdatetime($__v2) AS ldt, time($__v3) AS t, localtime($__v4) AS lt, duration($__v5) AS dur",
+      "parameters": {
+        "__v0": "2026-11-01",
+        "__v1": "2026-11-01T12:30:00Z",
+        "__v2": "2026-11-01T12:30:00",
+        "__v3": "12:30:00Z",
+        "__v4": "12:30:00",
+        "__v5": "P1Y2M3DT4H5M6S"
+      }
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$  RETURN $__v0 AS d, $__v1 AS dt, $__v2 AS ldt, $__v3 AS t, $__v4 AS lt, $__v5 AS dur $$, %s) AS (\"d\" agtype, \"dt\" agtype, \"ldt\" agtype, \"t\" agtype, \"lt\" agtype, \"dur\" agtype)",
+      "parameters": {
+        "__v0": "2026-11-01",
+        "__v1": "2026-11-01T12:30:00Z",
+        "__v2": "2026-11-01T12:30:00",
+        "__v3": "12:30:00Z",
+        "__v4": "12:30:00",
+        "__v5": "P1Y2M3DT4H5M6S"
+      }
+    },
+    "iso_gql": {
+      "statement": " RETURN CAST($__v0 AS DATE) AS d, CAST($__v1 AS ZONED DATETIME) AS dt, CAST($__v2 AS LOCAL DATETIME) AS ldt, CAST($__v3 AS ZONED TIME) AS t, CAST($__v4 AS LOCAL TIME) AS lt, CAST($__v5 AS DURATION) AS dur",
+      "parameters": {
+        "__v0": "2026-11-01",
+        "__v1": "2026-11-01T12:30:00Z",
+        "__v2": "2026-11-01T12:30:00",
+        "__v3": "12:30:00Z",
+        "__v4": "12:30:00",
+        "__v5": "P1Y2M3DT4H5M6S"
+      }
+    },
+    "sql_pgq": {
+      "statement": "SELECT CAST($__v0 AS DATE) AS \"d\", CAST($__v1 AS TIMESTAMPTZ) AS \"dt\", CAST($__v2 AS TIMESTAMP) AS \"ldt\", CAST($__v3 AS TIMETZ) AS \"t\", CAST($__v4 AS TIME) AS \"lt\", CAST($__v5 AS INTERVAL) AS \"dur\"",
+      "parameters": {
+        "__v0": "2026-11-01",
+        "__v1": "2026-11-01T12:30:00Z",
+        "__v2": "2026-11-01T12:30:00",
+        "__v3": "12:30:00Z",
+        "__v4": "12:30:00",
+        "__v5": "1 years 2 months 3 days 4 hours 5 minutes 6 seconds"
+      }
+    },
+    "duck_pgq": {
+      "statement": "SELECT CAST($__v0 AS DATE) AS \"d\", CAST($__v1 AS TIMESTAMPTZ) AS \"dt\", CAST($__v2 AS TIMESTAMP) AS \"ldt\", CAST($__v3 AS TIMETZ) AS \"t\", CAST($__v4 AS TIME) AS \"lt\", CAST($__v5 AS INTERVAL) AS \"dur\"",
+      "parameters": {
+        "__v0": "2026-11-01",
+        "__v1": "2026-11-01T12:30:00Z",
+        "__v2": "2026-11-01T12:30:00",
+        "__v3": "12:30:00Z",
+        "__v4": "12:30:00",
+        "__v5": "1 years 2 months 3 days 4 hours 5 minutes 6 seconds"
+      }
+    }
+  }
+}
