@@ -378,6 +378,78 @@ openCypher, Apache AGE and ISO GQL; SQL:PGQ renders the same values as
 `WHERE` predicates inside its node/edge pattern (for example
 `(p IS Person WHERE p.name = $__v0)`).
 
+### Label expressions
+
+The `labels` position of a node step and the `types` position of an edge step
+accept either the legacy `string[]` or a typed `LabelExpr` object. The legacy
+form keeps its meaning: a node array is a conjunction (`["Person",
+"Employee"]` compiles to `:Person:Employee`) and an edge array is a
+disjunction (`["KNOWS", "LIKES"]` compiles to `:KNOWS|LIKES`). An empty array
+means no label or type constraint, exactly as before. The typed object form has
+exactly one key:
+
+| Shape | Meaning |
+| :--- | :--- |
+| `{"label": "Person"}` | One concrete label or relationship type. |
+| `{"and": [expr, expr, ...]}` | Conjunction; at least two sub-expressions. |
+| `{"or": [expr, expr, ...]}` | Disjunction; at least two sub-expressions. |
+| `{"not": expr}` | Negation of one sub-expression. |
+| `{"wildcard": true}` | The explicit `%` wildcard, which matches any label or relationship type. For a node, `%` excludes a node with no label, whereas an empty legacy array adds no constraint at all; on a relationship both accept every type. |
+
+```json
+{
+  "matches": [
+    {
+      "paths": [[
+        ["node", "n", {"and": [
+          {"or": [{"label": "Person"}, {"label": "Company"}]},
+          {"not": {"label": "Inactive"}}
+        ]}],
+        ["edge", "outgoing", {"or": [{"label": "KNOWS"}, {"label": "LIKES"}]}, "r"],
+        ["node", "m", ["Person"]]
+      ]]
+    }
+  ],
+  "projections": [["field", "n", "name", null]]
+}
+```
+
+Every concrete name inside every nested expression follows the same identifier
+rule as a label, relationship type, property or alias: a Unicode letter or `_`
+followed by Unicode letters, digits and `_`. A name that fails the rule is
+`INVALID_SPEC` at the exact nested pointer (for example
+`/matches/0/paths/0/0/2/and/1/label`), so no part of an expression can carry
+statement syntax. Malformed objects are rejected at their own pointer: multiple
+keys at the labels/type object, an unknown key at that key, an `and`/`or` with
+fewer than two items at that operator, a non-object `not` payload at `not`, and
+a non-`true` `wildcard` at `wildcard`.
+
+`spec_export` still emits the legacy array whenever the value is a simple node
+conjunction or edge disjunction, so every existing document keeps its exact
+shape. It emits the object form only when the array cannot express the value.
+Engine support differs, and unsupported forms are compile-time
+`UNSUPPORTED_FEATURE` rather than text an engine rejects:
+
+- `cypher` and `cypher_25` (Neo4j 5.26 and 2026.04) support every form on both
+  nodes and relationships. Memgraph shares the `cypher` dialect: its nodes
+  accept every form, but its relationships accept only a single type or a plain
+  `|` alternation; edge negation, conjunction, grouping and wildcard are a
+  documented Memgraph runtime gap because the dialect cannot distinguish the
+  engines.
+- `falkordb` nodes accept only a colon-separated conjunction; relationships
+  accept only a single type or a plain `|` alternation. Every other form raises
+  `UNSUPPORTED_FEATURE` naming the dialect and operator.
+- `age` accepts only one label and one relationship type per pattern, so any
+  multiple-label, alternative-type or boolean expression raises
+  `UNSUPPORTED_FEATURE`.
+- `sql_pgq` accepts one label/type or a plain `|` disjunction on each end
+  (`IS "A" | "B"`). Conjunction, negation, grouping and wildcard raise
+  `UNSUPPORTED_FEATURE`.
+- `duck_pgq` accepts only one label/type per pattern. Unlike PostgreSQL SQL/PGQ
+  it rejects `IS "A" | "B"` with a parser error, so a disjunction raises
+  `UNSUPPORTED_FEATURE`.
+- `iso_gql` emits every form and is compile-only in this build.
+
 ---
 
 ## 4. Expression AST Descriptors

@@ -964,6 +964,16 @@ impl CypherEmitter {
                 self.emit_ident(var);
             }
 
+            if self.falkordb
+                && let Some(expr) = label_expression
+                && expr.to_disjunction_labels().is_none()
+            {
+                return Err(Error::UnsupportedFeature {
+                    dialect: "falkordb".to_string(),
+                    feature: "Relationship type expressions with conjunction ('&'), negation ('!'), grouping, or wildcard ('%') - FalkorDB only supports a single type or an alternation such as '-[:KNOWS|LIKES]->'"
+                        .to_string(),
+                });
+            }
             crate::emitters::emit_cypher_edge_labels(&mut self.buffer, label_expression.as_ref());
 
             let has_quantifier = min_hops.is_some() || max_hops.is_some();

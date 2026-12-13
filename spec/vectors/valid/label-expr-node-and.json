@@ -1,0 +1,46 @@
+{
+  "description": "Node label conjunction in the typed LabelExpr object form; the exporter still emits the legacy string array for this shape.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "n",
+              {
+                "and": [
+                  { "label": "Person" },
+                  { "label": "Employee" }
+                ]
+              }
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      ["field", "n", "name", null]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (n:Person:Employee) RETURN n.name",
+      "parameters": {}
+    },
+    "age": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "iso_gql": {
+      "statement": "MATCH (n:Person&Employee) RETURN n.name",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

@@ -21,6 +21,7 @@ from voyager_ogm.expressions import (
     BinaryExpr,
     Expression,
     FunctionExpr,
+    LabelExpr,
     LiteralExpr,
     ParamExpr,
     PropExpr,
@@ -52,6 +53,22 @@ def _supported_set_forms_message(clause: str = "set") -> str:
         f"a Node with changed fields, "
         f'{clause}(**{{"p.city": value}})'
     )
+
+
+def _raise_label_expr_conflict(detail: str) -> None:
+    """Rejects a label expression combined with a model class or alias."""
+    raise VoyagerError(
+        f"a label expression cannot be combined with {detail}: "
+        "pass the model alone, or use a variable name with label(...)",
+        code="INVALID_CLAUSE",
+    )
+
+
+def _relationship_conflict_detail(rel: object) -> str:
+    """Names what already fills the relationship position in a conflicting call."""
+    if isinstance(rel, (str, list)):
+        return "a relationship type or model class/alias"
+    return "a Relationship model class or alias"
 
 
 class hybridmethod:  # noqa: N801
@@ -659,14 +676,14 @@ class Query:
     def match(
         self: Any,
         node_or_type: Node | AliasProxy[Any] | type[Any] | str | None = None,
-        labels: list[str] | str | None = None,
+        labels: list[str] | str | LabelExpr | None = None,
         variable: str | None = None,
     ) -> Query:
         """Starts or appends a standard MATCH clause.
 
         Args:
             node_or_type: Optional Node instance, subclass, or variable alias.
-            labels: Optional label or list of labels.
+            labels: Optional label expression, label, or list of labels.
             variable: Optional variable alias name.
 
         Returns:
@@ -685,7 +702,7 @@ class Query:
     def match_node(
         self: Any,
         variable: str | None = None,
-        labels: list[str] | str | None = None,
+        labels: list[str] | str | LabelExpr | None = None,
     ) -> Query:
         """Convenience method that begins or appends a MATCH clause for a single node."""
         return self.match(variable=variable, labels=labels)
@@ -731,14 +748,14 @@ class Query:
     def create(
         self: Any,
         node_or_type: Node | AliasProxy[Any] | type[Any] | str | None = None,
-        labels: list[str] | str | None = None,
+        labels: list[str] | str | LabelExpr | None = None,
         variable: str | None = None,
     ) -> Query:
         """Starts or appends a CREATE mutation clause.
 
         Args:
             node_or_type: Optional Node instance, subclass, or variable alias.
-            labels: Optional label or list of labels.
+            labels: Optional label expression, label, or list of labels.
             variable: Optional variable alias name.
 
         Returns:
@@ -757,14 +774,14 @@ class Query:
     def merge(
         self: Any,
         node_or_type: Node | AliasProxy[Any] | type[Any] | str | None = None,
-        labels: list[str] | str | None = None,
+        labels: list[str] | str | LabelExpr | None = None,
         variable: str | None = None,
     ) -> Query:
         """Starts or appends a MERGE idempotent upsert clause.
 
         Args:
             node_or_type: Optional Node instance, subclass, or variable alias.
-            labels: Optional label or list of labels.
+            labels: Optional label expression, label, or list of labels.
             variable: Optional variable alias name.
 
         Returns:
@@ -1000,14 +1017,14 @@ class Query:
     def optional_match(
         self: Any,
         node_or_type: Node | AliasProxy[Any] | type[Any] | str | None = None,
-        labels: list[str] | str | None = None,
+        labels: list[str] | str | LabelExpr | None = None,
         variable: str | None = None,
     ) -> Query:
         """Starts or appends an OPTIONAL MATCH clause.
 
         Args:
             node_or_type: Optional Node instance, subclass, or variable alias.
-            labels: Optional label or list of labels.
+            labels: Optional label expression, label, or list of labels.
             variable: Optional variable alias name.
 
         Returns:
@@ -1287,14 +1304,14 @@ class Query:
     def node(
         self,
         node_or_var: Node | AliasProxy[Any] | type[Any] | str | None = None,
-        labels: list[str] | str | None = None,
+        labels: list[str] | str | LabelExpr | None = None,
         variable: str | None = None,
     ) -> Query:
         """Appends a node pattern to the query path.
 
         Args:
             node_or_var: Node instance, AliasProxy, Node subclass, variable alias string, or None.
-            labels: Optional label or list of labels when `node_or_var` is a variable name.
+            labels: Optional label expression, label, or list of labels when `node_or_var` is a variable name.
             variable: Optional variable alias name.
 
         Returns:
@@ -1302,9 +1319,18 @@ class Query:
 
         Example:
             >>> query.node("p", labels=["Person", "Actor"])
+            >>> query.node("p", labels=label("Person") | label("Company"))
         """
         if variable is not None and node_or_var is None:
             node_or_var = variable
+        if isinstance(labels, LabelExpr):
+            if isinstance(node_or_var, (Node, AliasProxy)) or (
+                isinstance(node_or_var, type) and issubclass(node_or_var, Node)
+            ):
+                _raise_label_expr_conflict("a Node model class or alias")
+            alias = node_or_var if isinstance(node_or_var, str) else None
+            self._native.node_label_expr(labels.to_spec(), alias)
+            return self
         mode = self._native.clause_mode()
         if isinstance(node_or_var, AliasProxy):
             lbls = node_or_var.labels
@@ -1397,16 +1423,22 @@ class Query:
 
     def to(
         self,
-        rel: Relationship | AliasProxy[Any] | type[Relationship] | str | list[str] | None = None,
+        rel: Relationship
+        | AliasProxy[Any]
+        | type[Relationship]
+        | str
+        | list[str]
+        | LabelExpr
+        | None = None,
         var: str | None = None,
         *,
-        edge_type: str | list[str] | None = None,
+        edge_type: str | list[str] | LabelExpr | None = None,
         variable: str | None = None,
     ) -> Query:
         """Appends an outgoing relationship traversal `-[r:TYPE]->`.
 
         Args:
-            rel: Relationship model, subclass, edge type string, or list of types.
+            rel: Relationship model, subclass, edge type string, list of types, or LabelExpr.
             var: Optional variable alias for the relationship edge.
             edge_type: Keyword argument alias for `rel`.
             variable: Keyword argument alias for `var`.
@@ -1414,6 +1446,16 @@ class Query:
         Returns:
             The Query instance for fluent chaining.
         """
+        if isinstance(rel, LabelExpr):
+            if edge_type is not None:
+                _raise_label_expr_conflict("a Relationship model, alias, or edge_type value")
+            self._native.out_label_expr(rel.to_spec(), var if var is not None else variable)
+            return self
+        if isinstance(edge_type, LabelExpr):
+            if rel is not None:
+                _raise_label_expr_conflict(_relationship_conflict_detail(rel))
+            self._native.out_label_expr(edge_type.to_spec(), var if var is not None else variable)
+            return self
         types, edge_var, props = self._extract_rel_info(
             rel, var, edge_type=edge_type, variable=variable
         )
@@ -1422,16 +1464,22 @@ class Query:
 
     def from_(
         self,
-        rel: Relationship | AliasProxy[Any] | type[Relationship] | str | list[str] | None = None,
+        rel: Relationship
+        | AliasProxy[Any]
+        | type[Relationship]
+        | str
+        | list[str]
+        | LabelExpr
+        | None = None,
         var: str | None = None,
         *,
-        edge_type: str | list[str] | None = None,
+        edge_type: str | list[str] | LabelExpr | None = None,
         variable: str | None = None,
     ) -> Query:
         """Appends an incoming relationship traversal `<-[r:TYPE]-`.
 
         Args:
-            rel: Relationship model, subclass, edge type string, or list of types.
+            rel: Relationship model, subclass, edge type string, list of types, or LabelExpr.
             var: Optional variable alias for the relationship edge.
             edge_type: Keyword argument alias for `rel`.
             variable: Keyword argument alias for `var`.
@@ -1439,6 +1487,16 @@ class Query:
         Returns:
             The Query instance for fluent chaining.
         """
+        if isinstance(rel, LabelExpr):
+            if edge_type is not None:
+                _raise_label_expr_conflict("a Relationship model, alias, or edge_type value")
+            self._native.in_label_expr(rel.to_spec(), var if var is not None else variable)
+            return self
+        if isinstance(edge_type, LabelExpr):
+            if rel is not None:
+                _raise_label_expr_conflict(_relationship_conflict_detail(rel))
+            self._native.in_label_expr(edge_type.to_spec(), var if var is not None else variable)
+            return self
         types, edge_var, props = self._extract_rel_info(
             rel, var, edge_type=edge_type, variable=variable
         )
@@ -1447,16 +1505,22 @@ class Query:
 
     def edge(
         self,
-        rel: Relationship | AliasProxy[Any] | type[Relationship] | str | list[str] | None = None,
+        rel: Relationship
+        | AliasProxy[Any]
+        | type[Relationship]
+        | str
+        | list[str]
+        | LabelExpr
+        | None = None,
         var: str | None = None,
         *,
-        edge_type: str | list[str] | None = None,
+        edge_type: str | list[str] | LabelExpr | None = None,
         variable: str | None = None,
     ) -> Query:
         """Appends an undirected relationship traversal `-[r:TYPE]-`.
 
         Args:
-            rel: Relationship model, subclass, edge type string, or list of types.
+            rel: Relationship model, subclass, edge type string, list of types, or LabelExpr.
             var: Optional variable alias for the relationship edge.
             edge_type: Keyword argument alias for `rel`.
             variable: Keyword argument alias for `var`.
@@ -1464,6 +1528,16 @@ class Query:
         Returns:
             The Query instance for fluent chaining.
         """
+        if isinstance(rel, LabelExpr):
+            if edge_type is not None:
+                _raise_label_expr_conflict("a Relationship model, alias, or edge_type value")
+            self._native.edge_label_expr(rel.to_spec(), var if var is not None else variable)
+            return self
+        if isinstance(edge_type, LabelExpr):
+            if rel is not None:
+                _raise_label_expr_conflict(_relationship_conflict_detail(rel))
+            self._native.edge_label_expr(edge_type.to_spec(), var if var is not None else variable)
+            return self
         types, edge_var, props = self._extract_rel_info(
             rel, var, edge_type=edge_type, variable=variable
         )

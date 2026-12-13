@@ -36,8 +36,8 @@ use std::fmt;
 use serde_json::{Map, Value};
 
 use crate::ast::{
-    AggregationFunc, AstNode, BinaryOp, Direction, LiteralValue, MapProjectionElement, NodeHandle,
-    PaginationValue, PathMode, QueryAstArena, UnaryOp,
+    AggregationFunc, AstNode, BinaryOp, Direction, LabelExpression, LiteralValue,
+    MapProjectionElement, NodeHandle, PaginationValue, PathMode, QueryAstArena, UnaryOp,
 };
 use crate::builder::QueryBuilder;
 use crate::cache::global_query_cache;
@@ -356,6 +356,213 @@ fn extract_string_array(
         strings.push(string.to_string());
     }
     Ok(strings)
+}
+
+/// The labels or relationship types written on one path step.
+///
+/// A JSON array keeps the legacy `string[]` meaning (a node-label conjunction
+/// or a relationship-type disjunction, parsed with the historical heuristic).
+/// A JSON object is the typed `LabelExpr` form.
+enum StepLabels {
+    Legacy(Vec<String>),
+    Expression(LabelExpression),
+}
+
+fn parse_step_labels(
+    val: &Value,
+    path: &SpecPath,
+    field: &str,
+    kind: &str,
+) -> Result<StepLabels, SpecError> {
+    if val.is_array() {
+        return extract_string_array(val, path, "an array of strings or a LabelExpr object")
+            .map(StepLabels::Legacy);
+    }
+    if val.is_object() {
+        return parse_label_expr(val, path, kind, 0, LabelExprMode::Spec)
+            .map(StepLabels::Expression);
+    }
+    Err(make_spec_err(
+        path,
+        format!(
+            "Invalid {field}: expected an array of strings or a LabelExpr object, got {}.",
+            json_type_name(val)
+        ),
+    ))
+}
+
+/// Where a typed `LabelExpr` came from, which decides the error code.
+#[derive(Clone, Copy)]
+enum LabelExprMode {
+    /// A Query Spec document: `INVALID_SPEC` with a JSON Pointer.
+    Spec,
+    /// A fluent builder argument: `INVALID_CLAUSE` with no document pointer.
+    Fluent,
+}
+
+fn label_expr_error(mode: LabelExprMode, path: &SpecPath, message: impl Into<String>) -> SpecError {
+    match mode {
+        LabelExprMode::Spec => make_spec_err(path, message),
+        LabelExprMode::Fluent => SpecError::new(ErrorCode::InvalidClause, None, message.into()),
+    }
+}
+
+fn label_expr_expected_error(
+    mode: LabelExprMode,
+    val: &Value,
+    path: &SpecPath,
+    expected: &str,
+) -> SpecError {
+    label_expr_error(
+        mode,
+        path,
+        format!("expected {expected}, got {}", json_type_name(val)),
+    )
+}
+
+/// Parses a typed `LabelExpr` object.
+///
+/// The object has exactly one key: `label`, `and`, `or`, `not` or `wildcard`.
+/// Each concrete label or relationship type is validated with the same
+/// identifier rule every emitter uses, so no part of the expression can carry
+/// statement syntax into the compiled text. One core serves the Query Spec
+/// consumer and the fluent/PyO3 helpers; only the error code and pointer differ.
+fn parse_label_expr(
+    val: &Value,
+    path: &SpecPath,
+    kind: &str,
+    depth: usize,
+    mode: LabelExprMode,
+) -> Result<LabelExpression, SpecError> {
+    if depth > MAX_AST_DEPTH {
+        return Err(label_expr_error(
+            mode,
+            path,
+            format!("Maximum label expression recursion depth exceeded ({MAX_AST_DEPTH})."),
+        ));
+    }
+    let Some(object) = val.as_object() else {
+        return Err(label_expr_error(
+            mode,
+            path,
+            format!(
+                "Invalid LabelExpr: expected an object with exactly one of 'label', 'and', 'or', 'not' or 'wildcard', got {}.",
+                json_type_name(val)
+            ),
+        ));
+    };
+    if object.len() != 1 {
+        return Err(label_expr_error(
+            mode,
+            path,
+            "Invalid LabelExpr: expected exactly one key ('label', 'and', 'or', 'not' or 'wildcard').",
+        ));
+    }
+    let Some((key, value)) = object.iter().next() else {
+        return Err(label_expr_error(
+            mode,
+            path,
+            "Invalid LabelExpr: expected exactly one key ('label', 'and', 'or', 'not' or 'wildcard').",
+        ));
+    };
+    match key.as_str() {
+        "label" => {
+            let label_path = path.key("label");
+            let Some(name) = value.as_str() else {
+                return Err(label_expr_expected_error(
+                    mode,
+                    value,
+                    &label_path,
+                    "a string label name",
+                ));
+            };
+            crate::emitters::validate_identifier(kind, name)
+                .map_err(|error| label_expr_error(mode, &label_path, error.to_string()))?;
+            Ok(LabelExpression::label(name))
+        }
+        "and" | "or" => {
+            let list_path = path.key(key);
+            let Some(items) = value.as_array() else {
+                return Err(label_expr_expected_error(
+                    mode,
+                    value,
+                    &list_path,
+                    "an array of at least two LabelExpr objects",
+                ));
+            };
+            if items.len() < 2 {
+                return Err(label_expr_error(
+                    mode,
+                    &list_path,
+                    format!(
+                        "Invalid LabelExpr '{key}': expected at least 2 items, got {}.",
+                        items.len()
+                    ),
+                ));
+            }
+            let mut expressions = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                expressions.push(parse_label_expr(
+                    item,
+                    &list_path.index(index),
+                    kind,
+                    depth + 1,
+                    mode,
+                )?);
+            }
+            let expression = if key == "and" {
+                LabelExpression::and_all(expressions)
+            } else {
+                LabelExpression::or_all(expressions)
+            };
+            Ok(expression.expect("a non-empty list always yields an expression"))
+        }
+        "not" => {
+            let inner = parse_label_expr(value, &path.key("not"), kind, depth + 1, mode)?;
+            Ok(LabelExpression::not(inner))
+        }
+        "wildcard" => {
+            let wildcard_path = path.key("wildcard");
+            match value {
+                Value::Bool(true) => Ok(LabelExpression::wildcard()),
+                Value::Bool(false) => Err(label_expr_error(
+                    mode,
+                    &wildcard_path,
+                    "Invalid LabelExpr 'wildcard': expected true; omit the key for no wildcard.",
+                )),
+                _ => Err(label_expr_expected_error(
+                    mode,
+                    value,
+                    &wildcard_path,
+                    "the boolean true",
+                )),
+            }
+        }
+        other => Err(label_expr_error(
+            mode,
+            &path.key(other),
+            format!(
+                "Invalid LabelExpr key {other:?}: expected 'label', 'and', 'or', 'not' or 'wildcard'."
+            ),
+        )),
+    }
+}
+
+/// Parses one typed `LabelExpr` JSON object from a Query Spec document.
+pub fn parse_label_expression(value: &Value) -> Result<LabelExpression, SpecError> {
+    parse_label_expr(value, &SpecPath::root(), "label", 0, LabelExprMode::Spec)
+}
+
+/// Parses one typed `LabelExpr` JSON object from a fluent builder argument.
+///
+/// The fluent and PyO3 paths have no Query Spec document, so an invalid name or
+/// shape is `INVALID_CLAUSE` without a JSON Pointer, and the `kind` names the
+/// position (`node label` or `relationship type`).
+pub fn parse_fluent_label_expression(
+    value: &Value,
+    kind: &str,
+) -> Result<LabelExpression, SpecError> {
+    parse_label_expr(value, &SpecPath::root(), kind, 0, LabelExprMode::Fluent)
 }
 
 /// Extracts an optional unsigned 32-bit integer (an integer or `null`).
@@ -1704,10 +1911,11 @@ fn build_path_steps_into_builder(
                     &step_path.index(1),
                     "a string or null variable",
                 )?;
-                let labels = extract_string_array(
+                let labels = parse_step_labels(
                     &array[2],
                     &step_path.index(2),
-                    "an array of string labels",
+                    "path step 'node' labels",
+                    "node label",
                 )?;
                 let properties = parse_step_properties(
                     builder,
@@ -1717,10 +1925,19 @@ fn build_path_steps_into_builder(
                     &step_path,
                     "path step 'node'",
                 )?;
-                if properties.is_empty() {
-                    builder.node(var, labels);
-                } else {
-                    builder.node_with_prop_exprs(var, labels, properties);
+                match (labels, properties.is_empty()) {
+                    (StepLabels::Legacy(labels), true) => {
+                        builder.node(var, labels);
+                    }
+                    (StepLabels::Legacy(labels), false) => {
+                        builder.node_with_prop_exprs(var, labels, properties);
+                    }
+                    (StepLabels::Expression(expr), true) => {
+                        builder.node_expr(var, expr);
+                    }
+                    (StepLabels::Expression(expr), false) => {
+                        builder.node_expr_with_prop_exprs(var, expr, properties);
+                    }
                 }
             }
             "edge" => {
@@ -1742,10 +1959,11 @@ fn build_path_steps_into_builder(
                 let dir_str = extract_string(&array[1], &dir_path, "a string edge direction")?;
                 let dir = parse_direction(&dir_str)
                     .map_err(|message| make_spec_err(&dir_path, message))?;
-                let edge_types = extract_string_array(
+                let edge_types = parse_step_labels(
                     &array[2],
                     &step_path.index(2),
-                    "an array of string edge types",
+                    "path step 'edge' types",
+                    "relationship type",
                 )?;
                 let var = match array.get(3) {
                     Some(item) => extract_optional_string(
@@ -1775,18 +1993,42 @@ fn build_path_steps_into_builder(
                     &step_path,
                     "path step 'edge'",
                 )?;
-                match (dir, properties.is_empty()) {
-                    (Direction::Outgoing, true) => builder.to(edge_types, var),
-                    (Direction::Incoming, true) => builder.from(edge_types, var),
-                    (Direction::Undirected, true) => builder.edge(edge_types, var),
-                    (Direction::Outgoing, false) => {
-                        builder.to_with_prop_exprs(edge_types, var, properties)
+                match (dir, edge_types, properties.is_empty()) {
+                    (Direction::Outgoing, StepLabels::Legacy(types), true) => {
+                        builder.to(types, var);
                     }
-                    (Direction::Incoming, false) => {
-                        builder.from_with_prop_exprs(edge_types, var, properties)
+                    (Direction::Incoming, StepLabels::Legacy(types), true) => {
+                        builder.from(types, var);
                     }
-                    (Direction::Undirected, false) => {
-                        builder.edge_with_prop_exprs(edge_types, var, properties)
+                    (Direction::Undirected, StepLabels::Legacy(types), true) => {
+                        builder.edge(types, var);
+                    }
+                    (Direction::Outgoing, StepLabels::Legacy(types), false) => {
+                        builder.to_with_prop_exprs(types, var, properties);
+                    }
+                    (Direction::Incoming, StepLabels::Legacy(types), false) => {
+                        builder.from_with_prop_exprs(types, var, properties);
+                    }
+                    (Direction::Undirected, StepLabels::Legacy(types), false) => {
+                        builder.edge_with_prop_exprs(types, var, properties);
+                    }
+                    (Direction::Outgoing, StepLabels::Expression(expr), true) => {
+                        builder.to_expr(expr, var);
+                    }
+                    (Direction::Incoming, StepLabels::Expression(expr), true) => {
+                        builder.from_expr(expr, var);
+                    }
+                    (Direction::Undirected, StepLabels::Expression(expr), true) => {
+                        builder.edge_expr(expr, var);
+                    }
+                    (Direction::Outgoing, StepLabels::Expression(expr), false) => {
+                        builder.to_expr_with_prop_exprs(expr, var, properties);
+                    }
+                    (Direction::Incoming, StepLabels::Expression(expr), false) => {
+                        builder.from_expr_with_prop_exprs(expr, var, properties);
+                    }
+                    (Direction::Undirected, StepLabels::Expression(expr), false) => {
+                        builder.edge_expr_with_prop_exprs(expr, var, properties);
                     }
                 };
                 match (min_hops, max_hops) {

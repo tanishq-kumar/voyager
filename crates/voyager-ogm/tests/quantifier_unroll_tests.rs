@@ -488,6 +488,15 @@ fn build_label_expression(builder: &mut QueryBuilder) {
         .field("b", "name", Some("b_name"));
 }
 
+fn build_single_label_expression(builder: &mut QueryBuilder) {
+    builder
+        .match_node(Some("a"), vec!["Person"])
+        .to_expr(LabelExpression::label("KNOWS"), None::<String>)
+        .hops(1, 1)
+        .node(Some("b"), vec!["Person"])
+        .field("b", "name", Some("b_name"));
+}
+
 fn build_two_unrolled_edges(builder: &mut QueryBuilder) {
     builder
         .match_node(Some("a"), vec!["Person"])
@@ -612,27 +621,29 @@ fn does_not_unroll_a_pattern_comprehension() {
     }
 }
 
+type LabelExpressionCase = (Dialect, fn(&mut QueryBuilder), &'static str);
+
 #[test]
 fn unrolls_an_edge_with_a_label_expression() {
-    for dialect in [
-        Dialect::Cypher,
-        Dialect::Cypher25,
-        Dialect::FalkorDb,
-        Dialect::IsoGql,
-        Dialect::SqlPgq,
-        Dialect::DuckPgq,
-    ] {
+    let cases: [LabelExpressionCase; 6] = [
+        (Dialect::Cypher, build_label_expression, "KNOWS | LIKES"),
+        (Dialect::Cypher25, build_label_expression, "KNOWS | LIKES"),
+        (Dialect::FalkorDb, build_label_expression, "KNOWS | LIKES"),
+        (Dialect::IsoGql, build_label_expression, "KNOWS | LIKES"),
+        (Dialect::SqlPgq, build_label_expression, "KNOWS | LIKES"),
+        (Dialect::DuckPgq, build_single_label_expression, "KNOWS"),
+    ];
+    for (dialect, build, label_text) in cases {
         let name = dialect.canonical_name();
-        let (compiled, changes) = compile_with(
-            build_label_expression,
-            dialect.clone(),
-            OptimizationLevel::Standard,
-            vec![],
-        )
-        .unwrap_or_else(|error| panic!("{name} label-expression compile failed: {error}"));
+        let (compiled, changes) =
+            compile_with(build, dialect.clone(), OptimizationLevel::Standard, vec![])
+                .unwrap_or_else(|error| panic!("{name} label-expression compile failed: {error}"));
+        let expected = format!(
+            "quantifier_unroll_single_hop: unrolled anonymous 1..1 quantifier on edge `{label_text}` to single hop"
+        );
         assert_eq!(
             quantifier_changes(&changes),
-            vec![&"quantifier_unroll_single_hop: unrolled anonymous 1..1 quantifier on edge `KNOWS | LIKES` to single hop".to_string()],
+            vec![&expected],
             "{name} must unroll a label-expression edge: {changes:?}"
         );
         assert!(

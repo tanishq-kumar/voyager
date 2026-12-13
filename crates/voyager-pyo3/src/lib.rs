@@ -259,8 +259,8 @@ where
 }
 
 use voyager_ogm::ast::{
-    AggregationFunc, BinaryOp, Direction, LiteralValue, MapProjectionElement, NodeHandle,
-    QueryAstArena, UnaryOp,
+    AggregationFunc, BinaryOp, Direction, LabelExpression, LiteralValue, MapProjectionElement,
+    NodeHandle, QueryAstArena, UnaryOp,
 };
 use voyager_ogm::builder::{
     MergeRelationshipProperties, QueryBuilder, RelationshipBatchSpec, RelationshipConnectSpec,
@@ -453,6 +453,32 @@ fn typed_expr(
 
 fn py_to_literal(val: &Bound<'_, PyAny>) -> PyResult<LiteralValue> {
     py_to_literal_depth(val, 0)
+}
+
+/// Converts a Python `LabelExpr.to_spec()` object into a typed label expression.
+///
+/// Fluent/PyO3 label errors are `INVALID_CLAUSE` without a JSON Pointer and name
+/// the position (`node label` or `relationship type`); the Query Spec importer
+/// keeps its `INVALID_SPEC` pointers for the same validation core.
+fn py_to_label_expression(val: &Bound<'_, PyAny>, kind: &str) -> PyResult<LabelExpression> {
+    let json = py_spec_to_json_value(val)?;
+    voyager_ogm::spec::import::parse_fluent_label_expression(&json, kind).map_err(spec_error_to_py)
+}
+
+/// Converts the fluent label-expression property list into AST literal handles.
+fn label_expr_property_handles(
+    builder: &mut QueryBuilder,
+    properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+) -> PyResult<Vec<(String, NodeHandle)>> {
+    let Some(items) = properties else {
+        return Ok(Vec::new());
+    };
+    let mut handles = Vec::with_capacity(items.len());
+    for (name, value) in items {
+        let literal = py_to_literal(&value)?;
+        handles.push((name, builder.literal(literal)));
+    }
+    Ok(handles)
 }
 
 fn py_to_literal_depth(val: &Bound<'_, PyAny>, depth: usize) -> PyResult<LiteralValue> {
@@ -2253,6 +2279,33 @@ fn relationship_spec_properties(dict: &Bound<'_, PyDict>) -> PyResult<Vec<(Strin
     optional_property_list_to_literals(Some(properties))
 }
 
+/// The labels or relationship types on one sequence path step.
+///
+/// A list keeps the legacy `string[]` meaning; a dict is the typed `LabelExpr`
+/// object, parsed by the shared Query Spec validation core with fluent errors.
+enum PathStepLabels {
+    Legacy(Vec<String>),
+    Expression(LabelExpression),
+}
+
+fn parse_path_step_labels(
+    item: &Bound<'_, PyAny>,
+    path: &SpecPath,
+    kind: &str,
+) -> PyResult<PathStepLabels> {
+    if item.cast::<PyDict>().is_ok() {
+        return Ok(PathStepLabels::Expression(py_to_label_expression(
+            item, kind,
+        )?));
+    }
+    let labels: Vec<String> = extract_required(
+        item,
+        path,
+        "an array of string labels or a LabelExpr object",
+    )?;
+    Ok(PathStepLabels::Legacy(labels))
+}
+
 fn build_path_steps_into_builder(
     builder: &mut QueryBuilder,
     steps: &Bound<'_, PyTuple>,
@@ -2286,11 +2339,8 @@ fn build_path_steps_into_builder(
                     &step_path.index(1),
                     "a string or null variable",
                 )?;
-                let labels: Vec<String> = extract_required(
-                    &tuple.get_item(2)?,
-                    &step_path.index(2),
-                    "an array of string labels",
-                )?;
+                let labels =
+                    parse_path_step_labels(&tuple.get_item(2)?, &step_path.index(2), "node label")?;
                 let properties = parse_step_properties(
                     builder,
                     &tuple,
@@ -2299,10 +2349,19 @@ fn build_path_steps_into_builder(
                     &step_path,
                     "path step 'node'",
                 )?;
-                if properties.is_empty() {
-                    builder.node(var, labels);
-                } else {
-                    builder.node_with_prop_exprs(var, labels, properties);
+                match (labels, properties.is_empty()) {
+                    (PathStepLabels::Legacy(labels), true) => {
+                        builder.node(var, labels);
+                    }
+                    (PathStepLabels::Legacy(labels), false) => {
+                        builder.node_with_prop_exprs(var, labels, properties);
+                    }
+                    (PathStepLabels::Expression(expr), true) => {
+                        builder.node_expr(var, expr);
+                    }
+                    (PathStepLabels::Expression(expr), false) => {
+                        builder.node_expr_with_prop_exprs(var, expr, properties);
+                    }
                 }
             }
             "edge" => {
@@ -2325,10 +2384,10 @@ fn build_path_steps_into_builder(
                     extract_required(&tuple.get_item(1)?, &dir_path, "a string edge direction")?;
                 let dir =
                     parse_direction(&dir_str).map_err(|e| path_error(&dir_path, e.to_string()))?;
-                let edge_types: Vec<String> = extract_required(
+                let edge_types = parse_path_step_labels(
                     &tuple.get_item(2)?,
                     &step_path.index(2),
-                    "an array of string edge types",
+                    "relationship type",
                 )?;
                 let var: Option<String> = match optional_step_item(&tuple, 3)? {
                     Some(item) => {
@@ -2377,18 +2436,42 @@ fn build_path_steps_into_builder(
                     &step_path,
                     "path step 'edge'",
                 )?;
-                match (dir, properties.is_empty()) {
-                    (Direction::Outgoing, true) => builder.to(edge_types, var),
-                    (Direction::Incoming, true) => builder.from(edge_types, var),
-                    (Direction::Undirected, true) => builder.edge(edge_types, var),
-                    (Direction::Outgoing, false) => {
-                        builder.to_with_prop_exprs(edge_types, var, properties)
+                match (dir, edge_types, properties.is_empty()) {
+                    (Direction::Outgoing, PathStepLabels::Legacy(types), true) => {
+                        builder.to(types, var)
                     }
-                    (Direction::Incoming, false) => {
-                        builder.from_with_prop_exprs(edge_types, var, properties)
+                    (Direction::Incoming, PathStepLabels::Legacy(types), true) => {
+                        builder.from(types, var)
                     }
-                    (Direction::Undirected, false) => {
-                        builder.edge_with_prop_exprs(edge_types, var, properties)
+                    (Direction::Undirected, PathStepLabels::Legacy(types), true) => {
+                        builder.edge(types, var)
+                    }
+                    (Direction::Outgoing, PathStepLabels::Legacy(types), false) => {
+                        builder.to_with_prop_exprs(types, var, properties)
+                    }
+                    (Direction::Incoming, PathStepLabels::Legacy(types), false) => {
+                        builder.from_with_prop_exprs(types, var, properties)
+                    }
+                    (Direction::Undirected, PathStepLabels::Legacy(types), false) => {
+                        builder.edge_with_prop_exprs(types, var, properties)
+                    }
+                    (Direction::Outgoing, PathStepLabels::Expression(expr), true) => {
+                        builder.to_expr(expr, var)
+                    }
+                    (Direction::Incoming, PathStepLabels::Expression(expr), true) => {
+                        builder.from_expr(expr, var)
+                    }
+                    (Direction::Undirected, PathStepLabels::Expression(expr), true) => {
+                        builder.edge_expr(expr, var)
+                    }
+                    (Direction::Outgoing, PathStepLabels::Expression(expr), false) => {
+                        builder.to_expr_with_prop_exprs(expr, var, properties)
+                    }
+                    (Direction::Incoming, PathStepLabels::Expression(expr), false) => {
+                        builder.from_expr_with_prop_exprs(expr, var, properties)
+                    }
+                    (Direction::Undirected, PathStepLabels::Expression(expr), false) => {
+                        builder.edge_expr_with_prop_exprs(expr, var, properties)
                     }
                 };
                 match (min_hops, max_hops) {
@@ -2902,6 +2985,25 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends a node pattern with a typed label expression.
+    #[pyo3(signature = (expr, variable=None, properties=None))]
+    fn node_label_expr(
+        &mut self,
+        expr: &Bound<'_, PyAny>,
+        variable: Option<String>,
+        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+    ) -> PyResult<()> {
+        let label_expr = py_to_label_expression(expr, "node label")?;
+        let handles = label_expr_property_handles(&mut self.inner, properties)?;
+        if handles.is_empty() {
+            self.inner.node_expr(variable, label_expr);
+        } else {
+            self.inner
+                .node_expr_with_prop_exprs(variable, label_expr, handles);
+        }
+        Ok(())
+    }
+
     #[pyo3(signature = (edge_types=vec![], variable=None, properties=None))]
     fn to(
         &mut self,
@@ -2918,6 +3020,25 @@ impl PyQueryBuilder {
             self.inner.to_with_props(edge_types, variable, props_lit);
         } else {
             self.inner.to(edge_types, variable);
+        }
+        Ok(())
+    }
+
+    /// Appends an outgoing relationship with a typed type expression.
+    #[pyo3(signature = (expr, variable=None, properties=None))]
+    fn out_label_expr(
+        &mut self,
+        expr: &Bound<'_, PyAny>,
+        variable: Option<String>,
+        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+    ) -> PyResult<()> {
+        let label_expr = py_to_label_expression(expr, "relationship type")?;
+        let handles = label_expr_property_handles(&mut self.inner, properties)?;
+        if handles.is_empty() {
+            self.inner.to_expr(label_expr, variable);
+        } else {
+            self.inner
+                .to_expr_with_prop_exprs(label_expr, variable, handles);
         }
         Ok(())
     }
@@ -2943,6 +3064,25 @@ impl PyQueryBuilder {
         Ok(())
     }
 
+    /// Appends an incoming relationship with a typed type expression.
+    #[pyo3(signature = (expr, variable=None, properties=None))]
+    fn in_label_expr(
+        &mut self,
+        expr: &Bound<'_, PyAny>,
+        variable: Option<String>,
+        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+    ) -> PyResult<()> {
+        let label_expr = py_to_label_expression(expr, "relationship type")?;
+        let handles = label_expr_property_handles(&mut self.inner, properties)?;
+        if handles.is_empty() {
+            self.inner.from_expr(label_expr, variable);
+        } else {
+            self.inner
+                .from_expr_with_prop_exprs(label_expr, variable, handles);
+        }
+        Ok(())
+    }
+
     #[pyo3(signature = (edge_types=vec![], variable=None, properties=None))]
     fn edge(
         &mut self,
@@ -2959,6 +3099,25 @@ impl PyQueryBuilder {
             self.inner.edge_with_props(edge_types, variable, props_lit);
         } else {
             self.inner.edge(edge_types, variable);
+        }
+        Ok(())
+    }
+
+    /// Appends an undirected relationship with a typed type expression.
+    #[pyo3(signature = (expr, variable=None, properties=None))]
+    fn edge_label_expr(
+        &mut self,
+        expr: &Bound<'_, PyAny>,
+        variable: Option<String>,
+        properties: Option<Vec<(String, Bound<'_, PyAny>)>>,
+    ) -> PyResult<()> {
+        let label_expr = py_to_label_expression(expr, "relationship type")?;
+        let handles = label_expr_property_handles(&mut self.inner, properties)?;
+        if handles.is_empty() {
+            self.inner.edge_expr(label_expr, variable);
+        } else {
+            self.inner
+                .edge_expr_with_prop_exprs(label_expr, variable, handles);
         }
         Ok(())
     }

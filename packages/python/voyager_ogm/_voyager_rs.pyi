@@ -41,9 +41,21 @@ class NativeQueryBuilder:
         labels: list[str] | None = None,
         properties: list[tuple[str, Any]] | None = None,
     ) -> None: ...
+    def node_label_expr(
+        self,
+        expr: Mapping[str, object],
+        variable: str | None = None,
+        properties: list[tuple[str, Any]] | None = None,
+    ) -> None: ...
     def to(
         self,
         edge_types: list[str] | None = None,
+        variable: str | None = None,
+        properties: list[tuple[str, Any]] | None = None,
+    ) -> None: ...
+    def out_label_expr(
+        self,
+        expr: Mapping[str, object],
         variable: str | None = None,
         properties: list[tuple[str, Any]] | None = None,
     ) -> None: ...
@@ -53,9 +65,21 @@ class NativeQueryBuilder:
         variable: str | None = None,
         properties: list[tuple[str, Any]] | None = None,
     ) -> None: ...
+    def in_label_expr(
+        self,
+        expr: Mapping[str, object],
+        variable: str | None = None,
+        properties: list[tuple[str, Any]] | None = None,
+    ) -> None: ...
     def edge(
         self,
         edge_types: list[str] | None = None,
+        variable: str | None = None,
+        properties: list[tuple[str, Any]] | None = None,
+    ) -> None: ...
+    def edge_label_expr(
+        self,
+        expr: Mapping[str, object],
         variable: str | None = None,
         properties: list[tuple[str, Any]] | None = None,
     ) -> None: ...

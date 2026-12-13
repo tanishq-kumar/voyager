@@ -1,0 +1,48 @@
+{
+  "description": "Typed LabelExpr relationship-type disjunction with an inline property map; AGE and DuckPGQ reject the alternation while keeping the property predicate.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            ["node", "a", []],
+            [
+              "edge",
+              "outgoing",
+              { "or": [{ "label": "KNOWS" }, { "label": "LIKES" }] },
+              "r",
+              null,
+              null,
+              { "since": ["lit", 2020] }
+            ],
+            ["node", "b", []]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      ["field", "a", "name", null]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (a)-[r:KNOWS|LIKES {since: $__v0}]->(b) RETURN a.name",
+      "parameters": { "__v0": 2020 }
+    },
+    "age": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "iso_gql": {
+      "statement": "MATCH (a)-[r:KNOWS|LIKES {since: $__v0}]->(b) RETURN a.name",
+      "parameters": { "__v0": 2020 }
+    },
+    "sql_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"a\") -[\"r\" IS \"KNOWS\" | \"LIKES\" WHERE \"r\".\"since\" = $__v0]-> (\"b\") COLUMNS (\"a\".\"name\"))",
+      "parameters": { "__v0": 2020 }
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

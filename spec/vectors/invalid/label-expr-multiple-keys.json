@@ -1,0 +1,33 @@
+{
+  "description": "A LabelExpr object must have exactly one key.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "n",
+              {
+                "label": "A",
+                "or": [
+                  { "label": "B" },
+                  { "label": "C" }
+                ]
+              }
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      ["field", "n", "name", null]
+    ]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/matches/0/paths/0/0/2"
+  }
+}

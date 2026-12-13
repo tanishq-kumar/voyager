@@ -1,0 +1,27 @@
+{
+  "description": "A LabelExpr 'not' payload must be another LabelExpr object.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "n",
+              { "not": "A" }
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      ["field", "n", "name", null]
+    ]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/matches/0/paths/0/0/2/not"
+  }
+}

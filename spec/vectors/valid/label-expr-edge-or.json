@@ -1,0 +1,50 @@
+{
+  "description": "Relationship type disjunction in the typed LabelExpr object form.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            ["node", "a", []],
+            [
+              "edge",
+              "outgoing",
+              {
+                "or": [
+                  { "label": "KNOWS" },
+                  { "label": "LIKES" }
+                ]
+              },
+              "r"
+            ],
+            ["node", "b", []]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      ["field", "a", "name", null]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (a)-[r:KNOWS|LIKES]->(b) RETURN a.name",
+      "parameters": {}
+    },
+    "age": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "iso_gql": {
+      "statement": "MATCH (a)-[r:KNOWS|LIKES]->(b) RETURN a.name",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "statement": "SELECT * FROM GRAPH_TABLE (graph_table MATCH (\"a\") -[\"r\" IS \"KNOWS\" | \"LIKES\"]-> (\"b\") COLUMNS (\"a\".\"name\"))",
+      "parameters": {}
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}
