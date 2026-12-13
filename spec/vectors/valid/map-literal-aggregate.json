@@ -1,0 +1,76 @@
+{
+  "description": "A map literal that mixes an aggregate with a grouping expression is refused on the Cypher-family and ISO GQL dialects; SQL/PGQ and DuckPGQ group by the plain entries and aggregate the others in the outer SELECT.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "expr",
+        [
+          "map",
+          [
+            [
+              "name",
+              [
+                "prop",
+                "p",
+                "name"
+              ]
+            ],
+            [
+              "total",
+              [
+                "fn",
+                "sum",
+                [
+                  [
+                    "prop",
+                    "p",
+                    "age"
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ],
+        "m"
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "cypher_25": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "age": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "iso_gql": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "sql_pgq": {
+      "statement": "SELECT jsonb_build_object('name', \"name\", 'total', COALESCE(SUM(\"total\"), 0)) AS \"m\" FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\" AS \"name\", \"p\".\"age\" AS \"total\")) GROUP BY \"name\"",
+      "parameters": {}
+    },
+    "duck_pgq": {
+      "statement": "SELECT json_object('name', \"name\", 'total', COALESCE(SUM(\"total\"), 0)) AS \"m\" FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"name\" AS \"name\", \"p\".\"age\" AS \"total\")) GROUP BY \"name\"",
+      "parameters": {}
+    }
+  }
+}

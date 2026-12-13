@@ -63,6 +63,14 @@ pub(crate) fn is_constant_expression(arena: &QueryAstArena, handle: NodeHandle) 
             }
             Ok(true)
         }
+        AstNode::MapLiteral(entries) => {
+            for (_, value) in entries {
+                if !is_constant_expression(arena, *value)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         AstNode::NodePattern { .. }
         | AstNode::EdgePattern { .. }
         | AstNode::PathChain { .. }
@@ -70,6 +78,7 @@ pub(crate) fn is_constant_expression(arena: &QueryAstArena, handle: NodeHandle) 
         | AstNode::CaseExpression { .. }
         | AstNode::ListComprehension { .. }
         | AstNode::PatternComprehension { .. }
+        | AstNode::MapProjection { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::PropertyAccess { .. }
@@ -235,6 +244,8 @@ fn collect_statement_vars(
                         | AstNode::ExistsSubquery { .. }
                         | AstNode::CountSubquery { .. }
                         | AstNode::ListLiteral(_)
+                        | AstNode::MapLiteral(_)
+                        | AstNode::MapProjection { .. }
                         | AstNode::PropertyAccess { .. }
                         | AstNode::LabelPredicate { .. }
                         | AstNode::Literal(_)
@@ -367,6 +378,8 @@ fn collect_statement_vars(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
@@ -467,6 +480,8 @@ fn collect_mutation_vars(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
@@ -519,6 +534,8 @@ fn collect_set_item_vars(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
@@ -628,6 +645,19 @@ pub(crate) fn collect_expr_vars(
                 collect_expr_vars(arena, item, used_vars)?;
             }
         }
+        AstNode::MapLiteral(entries) => {
+            for (_, value) in entries {
+                collect_expr_vars(arena, *value, used_vars)?;
+            }
+        }
+        AstNode::MapProjection { target, elements } => {
+            collect_expr_vars(arena, *target, used_vars)?;
+            for element in elements {
+                if let crate::ast::MapProjectionElement::Entry { expression, .. } = element {
+                    collect_expr_vars(arena, *expression, used_vars)?;
+                }
+            }
+        }
         AstNode::ProcedureCall { arguments, .. } => {
             for &argument in arguments {
                 collect_expr_vars(arena, argument, used_vars)?;
@@ -731,6 +761,8 @@ fn collect_path_vars(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)

@@ -259,7 +259,8 @@ where
 }
 
 use voyager_ogm::ast::{
-    AggregationFunc, BinaryOp, Direction, LiteralValue, NodeHandle, QueryAstArena, UnaryOp,
+    AggregationFunc, BinaryOp, Direction, LiteralValue, MapProjectionElement, NodeHandle,
+    QueryAstArena, UnaryOp,
 };
 use voyager_ogm::builder::{
     MergeRelationshipProperties, QueryBuilder, RelationshipBatchSpec, RelationshipConnectSpec,
@@ -688,6 +689,41 @@ impl PyAstExpr {
         })
     }
 
+    /// Builds an explicit map literal from a sequence of (key, value) pairs.
+    #[staticmethod]
+    fn map_literal(entries: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let py = entries.py();
+        let sequence = PyTuple::new(py, [PyString::new(py, "map").into_any(), entries.clone()])?;
+        let mut builder = QueryBuilder::new();
+        let handle =
+            py_to_node_handle_depth(&mut builder, sequence.as_any(), 0, &SpecPath::fluent())?;
+        Ok(Self {
+            arena: builder.into_arena(),
+            handle,
+        })
+    }
+
+    /// Builds a map projection from a target expression and element descriptors.
+    #[staticmethod]
+    fn map_projection(target: &Bound<'_, PyAny>, elements: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let py = elements.py();
+        let sequence = PyTuple::new(
+            py,
+            [
+                PyString::new(py, "map_proj").into_any(),
+                target.clone(),
+                elements.clone(),
+            ],
+        )?;
+        let mut builder = QueryBuilder::new();
+        let handle =
+            py_to_node_handle_depth(&mut builder, sequence.as_any(), 0, &SpecPath::fluent())?;
+        Ok(Self {
+            arena: builder.into_arena(),
+            handle,
+        })
+    }
+
     #[staticmethod]
     fn lit_date(value: String) -> PyResult<Self> {
         typed_expr(|builder| builder.lit_date(value))
@@ -1108,6 +1144,8 @@ fn is_known_expr_tag(tag: &str) -> bool {
             | "exists"
             | "count"
             | "list"
+            | "map"
+            | "map_proj"
             | "alias"
     )
 }
@@ -1177,10 +1215,21 @@ fn handle_dict_expr(
     }
     // A dict without an `expr` key is a nested query spec in the fluent API.
     // Convert it to JSON and build it through the Rust consumer so the parsing
-    // logic exists in one place.
+    // logic exists in one place. A dict that is not a valid spec keeps that
+    // meaning, and the error names map_(...) so a caller who meant a map value
+    // has an explicit spelling.
     let nested = py_spec_to_json_value(dict.as_any())?;
-    let nested_builder =
-        voyager_ogm::spec::build_nested_query(&nested).map_err(spec_error_to_py)?;
+    let nested_builder = voyager_ogm::spec::build_nested_query(&nested).map_err(|error| {
+        let message = format!(
+            "{} If you meant a Cypher map value, wrap it with map_(...): a plain dict in an expression position is a nested Query Spec document.",
+            error.message()
+        );
+        spec_error_to_py(voyager_ogm::spec::SpecError::new(
+            error.code(),
+            error.path().map(str::to_string),
+            message,
+        ))
+    })?;
     let (nested_arena, nested_handle) = nested_builder.build();
     Ok(builder.import_subarena(nested_arena, nested_handle))
 }
@@ -1754,6 +1803,183 @@ fn handle_list_literal_tuple(
     Ok(builder.list_literal(item_handles))
 }
 
+fn validate_py_map_key(kind: &str, key: &str, path: &SpecPath) -> PyResult<()> {
+    voyager_ogm::emitters::validate_map_key(kind, key)
+        .map_err(|error| path_error(path, error.to_string()))
+}
+
+#[inline(never)]
+fn handle_map_literal_tuple(
+    builder: &mut QueryBuilder,
+    tuple: &Bound<'_, PyTuple>,
+    depth: usize,
+    path: &SpecPath,
+) -> PyResult<NodeHandle> {
+    check_spec_arity_bounded(tuple, path, "expression 'map'", 2, 2, "[map, entries]")?;
+    let entries_path = path.index(1);
+    let entries = expect_spec_array(&tuple.get_item(1)?, &entries_path, "map entries")?;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut parsed = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let entry_path = entries_path.index(index);
+        let pair = expect_spec_array(&entry, &entry_path, "map entry")?;
+        check_spec_arity_bounded(&pair, &entry_path, "map entry", 2, 2, "[key, expression]")?;
+        let key_path = entry_path.index(0);
+        let key: String = extract_required(&pair.get_item(0)?, &key_path, "a string map key")?;
+        validate_py_map_key("map key", &key, &key_path)?;
+        if !seen.insert(key.clone()) {
+            return Err(path_error(
+                &key_path,
+                format!(
+                    "Invalid map literal: duplicate key {key:?}; every key in a map literal must be unique"
+                ),
+            ));
+        }
+        let value =
+            py_to_node_handle_depth(builder, &pair.get_item(1)?, depth + 1, &entry_path.index(1))?;
+        parsed.push((key, value));
+    }
+    Ok(builder.map_literal(parsed))
+}
+
+#[inline(never)]
+fn handle_map_projection_tuple(
+    builder: &mut QueryBuilder,
+    tuple: &Bound<'_, PyTuple>,
+    depth: usize,
+    path: &SpecPath,
+) -> PyResult<NodeHandle> {
+    check_spec_arity_bounded(
+        tuple,
+        path,
+        "expression 'map_proj'",
+        3,
+        3,
+        "[map_proj, target, elements]",
+    )?;
+    let target = py_to_node_handle_depth(builder, &tuple.get_item(1)?, depth + 1, &path.index(1))?;
+    if !matches!(
+        builder.arena().get(target),
+        Ok(voyager_ogm::AstNode::Identifier(_))
+    ) {
+        return Err(path_error(
+            &path.index(1),
+            "Invalid map projection target: a map projection must target a bound variable (a node, a relationship, or a WITH/UNWIND-bound value); use [\"ident\", name] instead of a property, literal or other expression",
+        ));
+    }
+    let elements_path = path.index(2);
+    let elements = expect_spec_array(
+        &tuple.get_item(2)?,
+        &elements_path,
+        "map projection elements",
+    )?;
+    if elements.is_empty() {
+        return Err(path_error(
+            &elements_path,
+            "Invalid map projection: at least one selector or entry is required",
+        ));
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut all_properties = 0usize;
+    let mut parsed = Vec::with_capacity(elements.len());
+    for (index, element) in elements.iter().enumerate() {
+        let element_path = elements_path.index(index);
+        let sequence = expect_spec_array(&element, &element_path, "map projection element")?;
+        if sequence.is_empty() {
+            return Err(path_error(
+                &element_path,
+                "Invalid map projection element: expected [prop, name], [entry, key, expression] or [all]",
+            ));
+        }
+        let tag: String = extract_required(
+            &sequence.get_item(0)?,
+            &element_path.index(0),
+            "a string element tag",
+        )?;
+        match tag.as_str() {
+            "prop" => {
+                check_spec_arity_bounded(
+                    &sequence,
+                    &element_path,
+                    "map projection element 'prop'",
+                    2,
+                    2,
+                    "[prop, name]",
+                )?;
+                let name_path = element_path.index(1);
+                let name: String =
+                    extract_required(&sequence.get_item(1)?, &name_path, "a string property name")?;
+                validate_py_map_key("map projection property", &name, &name_path)?;
+                if !seen.insert(name.clone()) {
+                    return Err(path_error(
+                        &name_path,
+                        format!(
+                            "Invalid map projection: duplicate output key {name:?}; each property and entry key may appear at most once"
+                        ),
+                    ));
+                }
+                parsed.push(MapProjectionElement::Property(name));
+            }
+            "entry" => {
+                check_spec_arity_bounded(
+                    &sequence,
+                    &element_path,
+                    "map projection element 'entry'",
+                    3,
+                    3,
+                    "[entry, key, expression]",
+                )?;
+                let key_path = element_path.index(1);
+                let key: String =
+                    extract_required(&sequence.get_item(1)?, &key_path, "a string entry key")?;
+                validate_py_map_key("map projection key", &key, &key_path)?;
+                if !seen.insert(key.clone()) {
+                    return Err(path_error(
+                        &key_path,
+                        format!(
+                            "Invalid map projection: duplicate output key {key:?}; each property and entry key may appear at most once"
+                        ),
+                    ));
+                }
+                let expression = py_to_node_handle_depth(
+                    builder,
+                    &sequence.get_item(2)?,
+                    depth + 1,
+                    &element_path.index(2),
+                )?;
+                parsed.push(MapProjectionElement::Entry { key, expression });
+            }
+            "all" => {
+                check_spec_arity_bounded(
+                    &sequence,
+                    &element_path,
+                    "map projection element 'all'",
+                    1,
+                    1,
+                    "[all]",
+                )?;
+                all_properties += 1;
+                if all_properties > 1 {
+                    return Err(path_error(
+                        &element_path,
+                        "Invalid map projection: the `.*` selector may appear at most once",
+                    ));
+                }
+                parsed.push(MapProjectionElement::AllProperties);
+            }
+            other => {
+                return Err(path_error(
+                    &element_path.index(0),
+                    format!(
+                        "Unknown map projection element tag '{other}': expected 'prop', 'entry' or 'all'"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(builder.map_projection(target, parsed))
+}
+
 #[inline(never)]
 fn handle_literal_fallback(
     builder: &mut QueryBuilder,
@@ -1922,6 +2148,8 @@ fn handle_expr_sequence(
         "exists" => handle_exists_tuple(builder, &tuple, depth, path),
         "count" => handle_count_tuple(builder, &tuple, depth, path),
         "list" => handle_list_literal_tuple(builder, &tuple, depth, path),
+        "map" => handle_map_literal_tuple(builder, &tuple, depth, path),
+        "map_proj" => handle_map_projection_tuple(builder, &tuple, depth, path),
         "alias" => {
             check_spec_arity_bounded(
                 &tuple,

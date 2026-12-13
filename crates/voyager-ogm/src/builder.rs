@@ -28,7 +28,8 @@ use std::collections::HashSet;
 
 use crate::ast::{
     AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LabelExpression, LiteralValue,
-    NodeHandle, PaginationValue, PathMode, ProjectionItem, QueryAstArena, QueryClause, UnaryOp,
+    MapProjectionElement, NodeHandle, PaginationValue, PathMode, ProjectionItem, QueryAstArena,
+    QueryClause, UnaryOp,
 };
 use crate::error::{Error, Result};
 use crate::schema::{DdlDialect, resolve_fulltext_search};
@@ -576,6 +577,34 @@ impl QueryBuilder {
     /// Allocates a list literal of expression handles: `[expr1, expr2, ...]`.
     pub fn list_literal(&mut self, items: Vec<NodeHandle>) -> NodeHandle {
         self.arena.alloc(AstNode::ListLiteral(items))
+    }
+
+    /// Allocates a map literal of expression handles: `{key1: expr1, key2: expr2}`.
+    pub fn map_literal(&mut self, entries: Vec<(String, NodeHandle)>) -> NodeHandle {
+        if let Err(error) = crate::emitters::validate_map_literal_structure(&entries) {
+            self.record_build_error(error.to_string());
+        }
+        self.arena.alloc(AstNode::MapLiteral(entries))
+    }
+
+    /// Allocates a map projection over `target`: `target {.prop, .*, key: expr}`.
+    pub fn map_projection(
+        &mut self,
+        target: NodeHandle,
+        elements: Vec<MapProjectionElement>,
+    ) -> NodeHandle {
+        if let Err(error) = crate::emitters::validate_map_projection_structure(&elements) {
+            self.record_build_error(error.to_string());
+        }
+        match crate::emitters::is_map_projection_target(&self.arena, target) {
+            Ok(true) => {}
+            Ok(false) => self.record_build_error(
+                "Invalid map projection target: a map projection must target a bound variable (a node, a relationship, or a WITH/UNWIND-bound value); select the value with an identifier such as `p` instead of a property, literal or other expression".to_string(),
+            ),
+            Err(error) => self.record_build_error(error.to_string()),
+        }
+        self.arena
+            .alloc(AstNode::MapProjection { target, elements })
     }
 
     /// Allocates an explicit named parameter node: `$param_name`.
@@ -3361,6 +3390,19 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
         AstNode::ListLiteral(items) => {
             for item in items {
                 *item = remap_handle(*item, offset);
+            }
+        }
+        AstNode::MapLiteral(entries) => {
+            for (_, value) in entries {
+                *value = remap_handle(*value, offset);
+            }
+        }
+        AstNode::MapProjection { target, elements } => {
+            *target = remap_handle(*target, offset);
+            for element in elements {
+                if let MapProjectionElement::Entry { expression, .. } = element {
+                    *expression = remap_handle(*expression, offset);
+                }
             }
         }
         AstNode::PropertyAccess { target, .. } => {

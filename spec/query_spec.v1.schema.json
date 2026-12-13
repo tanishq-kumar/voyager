@@ -844,6 +844,39 @@
           "items": false
         },
         {
+          "description": "Map literal: ['map', [[key, expression], ...]]. Keys must be unique and non-empty; the importer enforces the same identifier rule as property names (a Unicode letter or '_' followed by Unicode letters, digits, and '_'), and each dialect emits a key without carrying key syntax.",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "map" },
+            {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "prefixItems": [
+                  { "type": "string", "minLength": 1 },
+                  { "$ref": "#/$defs/Expression" }
+                ],
+                "minItems": 2,
+                "maxItems": 2,
+                "items": false
+              }
+            }
+          ],
+          "minItems": 2,
+          "items": false
+        },
+        {
+          "description": "Map projection: ['map_proj', target, elements]. `target` must be a variable identifier; `elements` is a non-empty array of MapProjectionElement descriptors, and output keys and .* may not repeat.",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "map_proj" },
+            { "$ref": "#/$defs/Expression" },
+            { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/MapProjectionElement" } }
+          ],
+          "minItems": 3,
+          "items": false
+        },
+        {
           "description": "Aliased expression: ['alias', inner_expression, alias_string]. The alias is only meaningful in a projection; elsewhere the consumer validates the name and uses the inner expression.",
           "type": "array",
           "prefixItems": [
@@ -884,6 +917,39 @@
       ],
       "minItems": 2,
       "items": false
+    },
+    "MapProjectionElement": {
+      "description": "One map-projection selector: ['prop', name] for .name, ['entry', key, expression] for key: expression, or ['all'] for .*.",
+      "oneOf": [
+        {
+          "description": "Property selector: ['prop', name]. The name must be non-empty and the importer enforces the property identifier rule.",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "prop" },
+            { "type": "string", "minLength": 1 }
+          ],
+          "minItems": 2,
+          "items": false
+        },
+        {
+          "description": "Computed or renamed entry: ['entry', key, expression]. The key must be non-empty and the importer enforces the property identifier rule.",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "entry" },
+            { "type": "string", "minLength": 1 },
+            { "$ref": "#/$defs/Expression" }
+          ],
+          "minItems": 3,
+          "items": false
+        },
+        {
+          "description": "All-properties selector: ['all'].",
+          "type": "array",
+          "prefixItems": [{ "type": "string", "const": "all" }],
+          "minItems": 1,
+          "items": false
+        }
+      ]
     },
     "JsonValue": {
       "description": "Any JSON value, used by the ['lit', value] payload.",

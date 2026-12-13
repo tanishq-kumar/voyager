@@ -57,6 +57,17 @@ fn is_likely_string_expr(arena: &QueryAstArena, handle: NodeHandle) -> bool {
     }
 }
 
+/// Emits one ISO GQL record field name.
+///
+/// Every key is emitted as a double-quoted delimited identifier, which keeps a
+/// key that is an ISO GQL reserved word valid and cannot break out of the record
+/// syntax. Keys already pass the shared identifier rule before emission.
+fn push_gql_map_key(buffer: &mut String, key: &str) {
+    buffer.push('"');
+    buffer.push_str(&key.replace('"', "\"\""));
+    buffer.push('"');
+}
+
 /// Emits standardized ISO/IEC 39075:2024 GQL statements.
 #[derive(Debug, Default)]
 pub struct IsoGqlEmitter {
@@ -716,6 +727,34 @@ impl IsoGqlEmitter {
                 self.buffer.push(']');
                 Ok(())
             }
+            AstNode::MapLiteral(entries) => {
+                crate::emitters::reject_implicit_grouping_in_map(
+                    arena,
+                    handle,
+                    "iso_gql",
+                )?;
+                self.buffer.push_str("RECORD {");
+                for (i, (key, value)) in entries.iter().enumerate() {
+                    if i == 0 {
+                        self.buffer.push(' ');
+                    } else {
+                        self.buffer.push_str(", ");
+                    }
+                    push_gql_map_key(&mut self.buffer, key);
+                    self.buffer.push_str(": ");
+                    self.emit_expression(arena, *value, false)?;
+                }
+                if entries.is_empty() {
+                    self.buffer.push('}');
+                } else {
+                    self.buffer.push_str(" }");
+                }
+                Ok(())
+            }
+            AstNode::MapProjection { .. } => Err(Error::UnsupportedFeature {
+                dialect: "iso_gql".to_string(),
+                feature: "Map projections (`target {.prop, .*, key: expr}`) - ISO GQL has no map-projection syntax; build an explicit RECORD literal instead".to_string(),
+            }),
             other => Err(Error::AstInvariantViolation(format!(
                 "Unsupported expression node: {other:?}"
             ))),

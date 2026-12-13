@@ -580,6 +580,19 @@ fn descend_expression_for_subqueries(
                     descend_expression_for_subqueries(arena, item, paths, wheres);
                 }
             }
+            AstNode::MapLiteral(entries) => {
+                for (_, value) in entries {
+                    descend_expression_for_subqueries(arena, *value, paths, wheres);
+                }
+            }
+            AstNode::MapProjection { target, elements } => {
+                descend_expression_for_subqueries(arena, *target, paths, wheres);
+                for element in elements {
+                    if let crate::ast::MapProjectionElement::Entry { expression, .. } = element {
+                        descend_expression_for_subqueries(arena, *expression, paths, wheres);
+                    }
+                }
+            }
             AstNode::CaseExpression {
                 operand,
                 when_then_branches,

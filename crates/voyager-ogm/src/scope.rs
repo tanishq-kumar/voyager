@@ -43,7 +43,8 @@
 use std::collections::HashSet;
 
 use crate::ast::{
-    AggregationFunc, AstNode, NodeHandle, ProjectionItem, QueryAstArena, QueryClause,
+    AggregationFunc, AstNode, MapProjectionElement, NodeHandle, ProjectionItem, QueryAstArena,
+    QueryClause,
 };
 use crate::emitters::{UnionOutputName, union_output_name};
 use crate::error::{Error, Result};
@@ -245,6 +246,32 @@ fn expression_has_nested_aggregate(
         AstNode::ListLiteral(items) => {
             for &item in items {
                 if expression_has_nested_aggregate(arena, item, inside_aggregate, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::MapLiteral(entries) => {
+            for (_, value) in entries {
+                if expression_has_nested_aggregate(arena, *value, inside_aggregate, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::MapProjection { target, elements } => {
+            if expression_has_nested_aggregate(arena, *target, inside_aggregate, depth + 1)? {
+                return Ok(true);
+            }
+            for element in elements {
+                if let MapProjectionElement::Entry { expression, .. } = element
+                    && expression_has_nested_aggregate(
+                        arena,
+                        *expression,
+                        inside_aggregate,
+                        depth + 1,
+                    )?
+                {
                     return Ok(true);
                 }
             }
@@ -712,6 +739,19 @@ pub(crate) fn collect_expression_identifiers(
                     walk(arena, item, names, depth + 1)?;
                 }
             }
+            AstNode::MapLiteral(entries) => {
+                for (_, value) in entries {
+                    walk(arena, *value, names, depth + 1)?;
+                }
+            }
+            AstNode::MapProjection { target, elements } => {
+                walk(arena, *target, names, depth + 1)?;
+                for element in elements {
+                    if let MapProjectionElement::Entry { expression, .. } = element {
+                        walk(arena, *expression, names, depth + 1)?;
+                    }
+                }
+            }
             AstNode::WhereClause { root_predicate } => {
                 walk(arena, *root_predicate, names, depth + 1)?;
             }
@@ -995,6 +1035,15 @@ impl ScopeValidator<'_> {
                         .zip(right_items.iter())
                         .all(|(&l, &r)| self.expressions_equivalent(l, r, depth + 1))
             }
+            (AstNode::MapLiteral(left_entries), AstNode::MapLiteral(right_entries)) => {
+                left_entries.len() == right_entries.len()
+                    && left_entries.iter().zip(right_entries.iter()).all(
+                        |((left_key, left_value), (right_key, right_value))| {
+                            left_key == right_key
+                                && self.expressions_equivalent(*left_value, *right_value, depth + 1)
+                        },
+                    )
+            }
             (
                 AstNode::LabelPredicate {
                     variable: left_variable,
@@ -1058,6 +1107,20 @@ impl ScopeValidator<'_> {
             AstNode::ListLiteral(items) => items
                 .iter()
                 .all(|&item| self.expression_is_derivable(item, projections, scope, depth + 1)),
+            AstNode::MapLiteral(entries) => entries.iter().all(|(_, value)| {
+                self.expression_is_derivable(*value, projections, scope, depth + 1)
+            }),
+            AstNode::MapProjection { target, elements } => {
+                self.expression_is_derivable(*target, projections, scope, depth + 1)
+                    && elements.iter().all(|element| match element {
+                        MapProjectionElement::Entry { expression, .. } => {
+                            self.expression_is_derivable(*expression, projections, scope, depth + 1)
+                        }
+                        MapProjectionElement::Property(_) | MapProjectionElement::AllProperties => {
+                            true
+                        }
+                    })
+            }
             AstNode::CaseExpression {
                 operand,
                 when_then_branches,
@@ -1840,6 +1903,32 @@ impl ScopeValidator<'_> {
             AstNode::ListLiteral(items) => {
                 for &item in items {
                     self.validate_expr(item, scope, clause, last_with, depth + 1)?;
+                }
+                Ok(())
+            }
+            AstNode::MapLiteral(entries) => {
+                crate::emitters::validate_map_literal_structure(entries)?;
+                for (_, value) in entries {
+                    self.validate_expr(*value, scope, clause, last_with, depth + 1)?;
+                }
+                Ok(())
+            }
+            AstNode::MapProjection { target, elements } => {
+                crate::emitters::validate_map_projection_structure(elements)?;
+                if !crate::emitters::is_map_projection_target(self.arena, *target)? {
+                    return Err(Error::InvalidClause(
+                        "Invalid map projection target: a map projection must target a bound variable (a node, a relationship, or a WITH/UNWIND-bound value); select the value with an identifier such as `p` instead of a property, literal or other expression".to_string(),
+                    ));
+                }
+                self.validate_expr(*target, scope, clause, last_with, depth + 1)?;
+                for element in elements {
+                    match element {
+                        MapProjectionElement::Entry { expression, .. } => {
+                            self.validate_expr(*expression, scope, clause, last_with, depth + 1)?;
+                        }
+                        MapProjectionElement::Property(_) | MapProjectionElement::AllProperties => {
+                        }
+                    }
                 }
                 Ok(())
             }

@@ -1,8 +1,9 @@
 //! openCypher & Cypher 25 Dialect Emitter.
 
 use crate::ast::{
-    AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LiteralValue, NodeHandle,
-    PaginationValue, PathMode, ProjectionItem, QueryAstArena, QueryClause, UnaryOp,
+    AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LiteralValue,
+    MapProjectionElement, NodeHandle, PaginationValue, PathMode, ProjectionItem, QueryAstArena,
+    QueryClause, UnaryOp,
 };
 use crate::error::{Error, Result};
 use crate::scope::{
@@ -345,6 +346,12 @@ pub struct CypherEmitter {
     suppress_union_pagination: bool,
     inline_literal_names: bool,
     saw_literal: bool,
+    /// True while rendering a UNION output column name only.
+    ///
+    /// The name-only render has no target dialect, so it must not apply a
+    /// dialect guard; the real per-dialect emission does that with its own
+    /// dialect name.
+    name_only_render: bool,
 }
 
 /// How a `FILTER` that immediately follows a `WITH` is lowered.
@@ -392,6 +399,7 @@ impl CypherEmitter {
             suppress_union_pagination: false,
             inline_literal_names: false,
             saw_literal: false,
+            name_only_render: false,
         }
     }
 
@@ -475,6 +483,13 @@ impl CypherEmitter {
             }
             self.emit_ident(ident);
         }
+    }
+
+    /// Emits a map key or map-projection property through the same identifier
+    /// path a property name uses, so an Apache AGE reserved word is quoted exactly
+    /// like the equivalent property name.
+    fn emit_map_key(&mut self, key: &str) {
+        self.emit_ident(key);
     }
 
     /// Keeps the emitter's in-scope list unique and ordered by first binding.
@@ -761,6 +776,11 @@ impl CypherEmitter {
                     if index > 0 {
                         self.buffer.push_str(", ");
                     }
+                    // A map key is written into the statement text, so it must
+                    // pass the same identifier rule as every other map key; a
+                    // key such as `$$) ; ...` would otherwise close an Apache
+                    // AGE `$$` body before its time.
+                    crate::emitters::validate_map_key("map key", key)?;
                     self.buffer.push('`');
                     self.buffer.push_str(&key.replace('`', "``"));
                     self.buffer.push_str("`: ");
@@ -1432,6 +1452,58 @@ impl CypherEmitter {
                 self.buffer.push(']');
                 Ok(())
             }
+            AstNode::MapLiteral(entries) => {
+                if !self.name_only_render {
+                    crate::emitters::reject_implicit_grouping_in_map(
+                        arena,
+                        handle,
+                        self.dialect_name,
+                    )?;
+                }
+                self.buffer.push('{');
+                for (i, (key, value)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        self.buffer.push_str(", ");
+                    }
+                    self.emit_map_key(key);
+                    self.buffer.push_str(": ");
+                    self.emit_expression(arena, *value, false)?;
+                }
+                self.buffer.push('}');
+                Ok(())
+            }
+            AstNode::MapProjection { target, elements } => {
+                if !self.name_only_render {
+                    crate::emitters::reject_implicit_grouping_in_map(
+                        arena,
+                        handle,
+                        self.dialect_name,
+                    )?;
+                }
+                self.emit_expression(arena, *target, false)?;
+                self.buffer.push_str(" {");
+                for (i, element) in elements.iter().enumerate() {
+                    if i > 0 {
+                        self.buffer.push_str(", ");
+                    }
+                    match element {
+                        MapProjectionElement::Property(property) => {
+                            self.buffer.push('.');
+                            self.emit_map_key(property);
+                        }
+                        MapProjectionElement::Entry { key, expression } => {
+                            self.emit_map_key(key);
+                            self.buffer.push_str(": ");
+                            self.emit_expression(arena, *expression, false)?;
+                        }
+                        MapProjectionElement::AllProperties => {
+                            self.buffer.push_str(".*");
+                        }
+                    }
+                }
+                self.buffer.push('}');
+                Ok(())
+            }
             other => Err(Error::AstInvariantViolation(format!(
                 "Unsupported expression node: {other:?}"
             ))),
@@ -1462,6 +1534,7 @@ impl CypherEmitter {
                 nested_emitter.falkordb = self.falkordb;
                 nested_emitter.cypher_25 = self.cypher_25;
                 nested_emitter.dialect_name = self.dialect_name;
+                nested_emitter.name_only_render = self.name_only_render;
                 nested_emitter.param_counter = self.param_counter;
                 let compiled = nested_emitter.visit_query(arena, handle)?;
                 self.buffer.push_str(&compiled.statement);
@@ -2540,6 +2613,7 @@ pub(crate) fn union_output_name(
     }
     let mut emitter = CypherEmitter {
         inline_literal_names: true,
+        name_only_render: true,
         ..Default::default()
     };
     emitter.emit_projection_item(arena, projection)?;
@@ -2966,5 +3040,45 @@ impl AstVisitor for CypherEmitter {
                 "Invalid root AST node: {other:?}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::ProjectionItem;
+    use crate::builder::QueryBuilder;
+
+    #[test]
+    fn name_only_render_is_propagated_into_nested_subqueries() {
+        let mut builder = QueryBuilder::new();
+        builder.r#match().node(Some("p"), vec!["Person"]);
+        let subquery = builder.subquery(|sub| {
+            sub.r#match().node(Some("q"), vec!["Person"]);
+            let name = sub.prop("q", "name");
+            let age = sub.prop("q", "age");
+            let total = sub.function("sum", vec![age]);
+            let map = sub.map_literal(vec![
+                ("name".to_string(), name),
+                ("total".to_string(), total),
+            ]);
+            sub.r#return().custom_expr(map, None::<String>);
+        });
+        let exists = builder.exists_subquery(subquery);
+        let projection = ProjectionItem::simple(exists);
+        builder.r#return().custom_expr(exists, Some("e"));
+        let (arena, root) = builder.build();
+
+        let error = CypherEmitter::new()
+            .visit_query(&arena, root)
+            .expect_err("the real emission still applies the grouping guard");
+        assert!(
+            error.to_string().contains("implicit grouping key"),
+            "{error}"
+        );
+
+        let (name, _) = union_output_name(&arena, &projection)
+            .expect("a name-only render applies no dialect guard, including nested subqueries");
+        assert!(name.starts_with("EXISTS {"), "{name}");
     }
 }

@@ -88,6 +88,8 @@ pub(crate) fn prune_dead_variables(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
@@ -150,6 +152,8 @@ fn prune_path_variables(
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
         | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Literal(_)
@@ -195,6 +199,8 @@ fn prune_path_variables(
             | AstNode::ExistsSubquery { .. }
             | AstNode::CountSubquery { .. }
             | AstNode::ListLiteral(_)
+            | AstNode::MapLiteral(_)
+            | AstNode::MapProjection { .. }
             | AstNode::PropertyAccess { .. }
             | AstNode::LabelPredicate { .. }
             | AstNode::Literal(_)

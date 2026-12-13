@@ -2,7 +2,7 @@
 
 use crate::ast::{
     AggregationFunc, AstNode, BinaryOp, Direction, ExecutionMode, LabelExpression, LiteralValue,
-    NodeHandle, ProjectionItem, QueryAstArena, UnaryOp,
+    MapProjectionElement, NodeHandle, ProjectionItem, QueryAstArena, UnaryOp,
 };
 use crate::emitters::{DisambiguatedColumn, push_pgq_quoted_ident, quote_sql_ident};
 use crate::error::{Error, Result};
@@ -97,6 +97,8 @@ fn ast_node_kind(node: &AstNode) -> &'static str {
         AstNode::ExistsSubquery { .. } => "ExistsSubquery",
         AstNode::CountSubquery { .. } => "CountSubquery",
         AstNode::ListLiteral(_) => "ListLiteral",
+        AstNode::MapLiteral(_) => "MapLiteral",
+        AstNode::MapProjection { .. } => "MapProjection",
         AstNode::PropertyAccess { .. } => "PropertyAccess",
         AstNode::LabelPredicate { .. } => "LabelPredicate",
         AstNode::Literal(_) => "Literal",
@@ -200,6 +202,274 @@ fn normalize_function_form_aggregate(
         aggregation: Some(func),
         is_wildcard: false,
     })
+}
+
+/// A plain entry inside an aggregate-bearing map projection.
+#[derive(Debug, Clone)]
+enum MapPlanValue {
+    /// `.name` selector on the projection target.
+    Property(String),
+    /// A non-aggregate value expression.
+    Expression(NodeHandle),
+    /// A top-level aggregate function and its single argument.
+    Aggregate(AggregationFunc, NodeHandle),
+}
+
+/// The split of one map projection into SQL group keys and aggregate calls.
+#[derive(Debug, Clone)]
+struct MapAggregatePlan {
+    target: Option<NodeHandle>,
+    entries: Vec<(String, MapPlanValue)>,
+}
+
+/// Splits a map literal or map projection whose top-level entries contain an
+/// aggregate into inner group-key expressions and outer aggregate calls.
+///
+/// Returns `None` for any other expression, or for a map with no aggregate (its
+/// plain rendering is already valid inside `COLUMNS`). Aggregates nested inside
+/// a larger value expression are left to the normal emitter, which rejects them
+/// with the same message as the equivalent non-map projection.
+fn map_aggregate_plan(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+) -> Result<Option<MapAggregatePlan>> {
+    fn aggregate_value(
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+    ) -> Result<Option<(AggregationFunc, NodeHandle)>> {
+        let Ok(AstNode::FunctionCall { name, arguments }) = arena.get(handle) else {
+            return Ok(None);
+        };
+        let Some(func) = aggregate_func_from_function_name(name) else {
+            return Ok(None);
+        };
+        let [argument] = arguments.as_slice() else {
+            return Err(Error::EmissionError(format!(
+                "Function-form aggregate '{name}(...)' inside a SQL/PGQ map projection must take exactly one argument; write it as its own projection, for example 'fn.{name}(field).alias(...)' or the equivalent method form 'field.sum()' on one field, instead of nesting it in another expression"
+            )));
+        };
+        Ok(Some((func, *argument)))
+    }
+
+    let mut plan = MapAggregatePlan {
+        target: None,
+        entries: Vec::new(),
+    };
+    match arena.get(handle)? {
+        AstNode::MapLiteral(entries) => {
+            for (key, value) in entries {
+                let value = match aggregate_value(arena, *value)? {
+                    Some((func, argument)) => MapPlanValue::Aggregate(func, argument),
+                    None => MapPlanValue::Expression(*value),
+                };
+                plan.entries.push((key.clone(), value));
+            }
+        }
+        AstNode::MapProjection { target, elements } => {
+            plan.target = Some(*target);
+            for element in elements {
+                match element {
+                    MapProjectionElement::Property(property) => plan
+                        .entries
+                        .push((property.clone(), MapPlanValue::Property(property.clone()))),
+                    MapProjectionElement::Entry { key, expression } => {
+                        let value = match aggregate_value(arena, *expression)? {
+                            Some((func, argument)) => MapPlanValue::Aggregate(func, argument),
+                            None => MapPlanValue::Expression(*expression),
+                        };
+                        plan.entries.push((key.clone(), value));
+                    }
+                    MapProjectionElement::AllProperties => return Ok(None),
+                }
+            }
+        }
+        _ => return Ok(None),
+    }
+    if plan
+        .entries
+        .iter()
+        .any(|(_, value)| matches!(value, MapPlanValue::Aggregate(..)))
+    {
+        Ok(Some(plan))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Quotes a string as a SQL string literal.
+fn sql_string_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Renders a literal collection as the JSON text a JSON-typed parameter carries.
+///
+/// PostgreSQL and DuckDB both read the text through a JSON cast, so a list or
+/// map value keeps its JSON shape (`[]` stays an array, `{}` an object)
+/// whatever the driver's own list adaptation does. A non-finite float becomes
+/// the same `"NaN"` / `"Infinity"` / `"-Infinity"` string PostgreSQL uses for
+/// a scalar map value, because JSON has no non-finite number. The text is built
+/// here rather than with `serde_json` because the emitter is compiled without
+/// the optional `serde` feature too.
+fn literal_collection_json_text(value: &LiteralValue) -> Result<String> {
+    fn push_string(out: &mut String, text: &str) {
+        out.push('"');
+        for character in text.chars() {
+            match character {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\u{08}' => out.push_str("\\b"),
+                '\u{0c}' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                character if (character as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", character as u32));
+                }
+                character => out.push(character),
+            }
+        }
+        out.push('"');
+    }
+
+    fn push_float(out: &mut String, value: f64) {
+        if value.is_finite() {
+            out.push_str(&format!("{value}"));
+        } else {
+            push_string(
+                out,
+                if value.is_nan() {
+                    "NaN"
+                } else if value.is_sign_negative() {
+                    "-Infinity"
+                } else {
+                    "Infinity"
+                },
+            );
+        }
+    }
+
+    fn push_point(out: &mut String, srid: u32, x: f64, y: f64, z: Option<f64>) {
+        out.push('{');
+        if srid == 4326 || srid == 4979 {
+            out.push_str("\"latitude\":");
+            push_float(out, y);
+            out.push_str(",\"longitude\":");
+            push_float(out, x);
+            if let Some(z) = z {
+                out.push_str(",\"height\":");
+                push_float(out, z);
+            }
+        } else {
+            out.push_str("\"x\":");
+            push_float(out, x);
+            out.push_str(",\"y\":");
+            push_float(out, y);
+            if let Some(z) = z {
+                out.push_str(",\"z\":");
+                push_float(out, z);
+            }
+        }
+        out.push('}');
+    }
+
+    fn push_value(out: &mut String, value: &LiteralValue, depth: usize) -> Result<()> {
+        if depth > 256 {
+            return Err(Error::EmissionError(
+                "A literal collection nested more than 256 levels deep cannot be lowered to JSON text"
+                    .to_string(),
+            ));
+        }
+        match value {
+            LiteralValue::Null => out.push_str("null"),
+            LiteralValue::Bool(boolean) => out.push_str(if *boolean { "true" } else { "false" }),
+            LiteralValue::Int64(integer) => out.push_str(&integer.to_string()),
+            LiteralValue::Float64(float) => push_float(out, *float),
+            LiteralValue::String(string) => push_string(out, string),
+            LiteralValue::List(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    push_value(out, item, depth + 1)?;
+                }
+                out.push(']');
+            }
+            LiteralValue::Map(entries) => {
+                out.push('{');
+                for (index, (key, entry)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    push_string(out, key);
+                    out.push(':');
+                    push_value(out, entry, depth + 1)?;
+                }
+                out.push('}');
+            }
+            LiteralValue::Date(text)
+            | LiteralValue::DateTime(text)
+            | LiteralValue::LocalDateTime(text)
+            | LiteralValue::Time(text)
+            | LiteralValue::LocalTime(text)
+            | LiteralValue::Duration(text) => push_string(out, text),
+            LiteralValue::Point2D { srid, x, y } => push_point(out, *srid, *x, *y, None),
+            LiteralValue::Point3D { srid, x, y, z } => push_point(out, *srid, *x, *y, Some(*z)),
+            LiteralValue::ParameterRef(name) => {
+                return Err(Error::EmissionError(format!(
+                    "Unresolved parameter reference '${name}' inside a literal collection cannot be lowered to JSON text"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    let mut out = String::new();
+    push_value(&mut out, value, 0)?;
+    Ok(out)
+}
+
+/// Builds the outer SQL aggregate call for an already projected inner column.
+fn aggregate_call_sql(func: AggregationFunc, inner: &str, empty_array: &str) -> String {
+    match func {
+        AggregationFunc::Count => format!("COUNT({inner})"),
+        AggregationFunc::CountDistinct => format!("COUNT(DISTINCT {inner})"),
+        AggregationFunc::Sum => format!("COALESCE(SUM({inner}), 0)"),
+        AggregationFunc::Avg => format!("CAST(AVG({inner}) AS DOUBLE PRECISION)"),
+        AggregationFunc::Min => format!("MIN({inner})"),
+        AggregationFunc::Max => format!("MAX({inner})"),
+        AggregationFunc::Collect => format!(
+            "COALESCE(ARRAY_AGG({inner}) FILTER (WHERE {inner} IS NOT NULL), {empty_array})"
+        ),
+        AggregationFunc::CollectDistinct => format!(
+            "COALESCE(ARRAY_AGG(DISTINCT {inner}) FILTER (WHERE {inner} IS NOT NULL), {empty_array})"
+        ),
+    }
+}
+
+/// Adds one expression to the inner `COLUMNS` list, reusing an alias when the
+/// same SQL text is already projected, and returns the alias.
+fn ensure_inner_column(
+    inner_columns: &mut Vec<(String, String)>,
+    expr_sql: String,
+    fallback_name: &str,
+) -> String {
+    if let Some((_, alias)) = inner_columns.iter().find(|(expr, _)| expr == &expr_sql) {
+        return alias.clone();
+    }
+    let base_name = if fallback_name.is_empty() {
+        "col"
+    } else {
+        fallback_name
+    };
+    let mut alias = base_name.to_string();
+    let mut counter = 1usize;
+    while inner_columns.iter().any(|(_, existing)| existing == &alias) {
+        alias = format!("{base_name}_{counter}");
+        counter += 1;
+    }
+    inner_columns.push((expr_sql, alias.clone()));
+    alias
 }
 
 /// Target dialect flavor for SQL:PGQ query emission.
@@ -1037,11 +1307,89 @@ impl SqlPgqEmitter {
                     .to_string(),
             }),
             AstNode::ListLiteral(items) => self.emit_list_literal(arena, items),
+            AstNode::MapLiteral(entries) => self.emit_map_literal(arena, entries),
+            AstNode::MapProjection { target, elements } => {
+                self.emit_map_projection(arena, *target, elements)
+            }
             other => Err(Error::AstInvariantViolation(format!(
                 "Unsupported expression node kind: {}",
                 ast_node_kind(other)
             ))),
         }
+    }
+
+    /// Lowers a map literal to the dialect's JSON object constructor.
+    fn emit_map_literal(
+        &mut self,
+        arena: &QueryAstArena,
+        entries: &[(String, NodeHandle)],
+    ) -> Result<()> {
+        let function = match self.flavor {
+            SqlPgqFlavor::Postgres => "jsonb_build_object",
+            SqlPgqFlavor::DuckPgq => "json_object",
+        };
+        self.buffer.push_str(function);
+        self.buffer.push('(');
+        for (index, (key, value)) in entries.iter().enumerate() {
+            if index > 0 {
+                self.buffer.push_str(", ");
+            }
+            self.buffer.push('\'');
+            self.buffer.push_str(&key.replace('\'', "''"));
+            self.buffer.push_str("', ");
+            self.emit_json_map_value(arena, *value)?;
+        }
+        self.buffer.push(')');
+        Ok(())
+    }
+
+    /// Lowers a map projection to a JSON object constructor over the target's
+    /// selected properties and computed entries.
+    fn emit_map_projection(
+        &mut self,
+        arena: &QueryAstArena,
+        target: NodeHandle,
+        elements: &[MapProjectionElement],
+    ) -> Result<()> {
+        if elements
+            .iter()
+            .any(|element| matches!(element, MapProjectionElement::AllProperties))
+        {
+            return Err(Error::UnsupportedFeature {
+                dialect: self.dialect_name.clone(),
+                feature: "Map projection `.*` selector - SQL:2023 PGQ GRAPH_TABLE requires an explicit list of scalar columns and cannot enumerate every property of a vertex or edge dynamically; list the properties with `.name` selectors instead".to_string(),
+            });
+        }
+        let function = match self.flavor {
+            SqlPgqFlavor::Postgres => "jsonb_build_object",
+            SqlPgqFlavor::DuckPgq => "json_object",
+        };
+        self.buffer.push_str(function);
+        self.buffer.push('(');
+        for (index, element) in elements.iter().enumerate() {
+            if index > 0 {
+                self.buffer.push_str(", ");
+            }
+            match element {
+                MapProjectionElement::Property(property) => {
+                    self.buffer.push('\'');
+                    self.buffer.push_str(&property.replace('\'', "''"));
+                    self.buffer.push_str("', ");
+                    self.emit_expression(arena, target, false)?;
+                    self.buffer.push('.');
+                    push_pgq_quoted_ident(&mut self.buffer, property);
+                }
+                MapProjectionElement::Entry { key, expression } => {
+                    self.buffer.push('\'');
+                    self.buffer.push_str(&key.replace('\'', "''"));
+                    self.buffer.push_str("', ");
+                    self.emit_json_map_value(arena, *expression)?;
+                }
+                MapProjectionElement::AllProperties => unreachable!(),
+            }
+        }
+        self.buffer.push(')');
+        Ok(())
     }
 
     /// Lowers a list literal to a standard SQL `ARRAY[...]` constructor.
@@ -1245,6 +1593,71 @@ impl SqlPgqEmitter {
     ) -> Result<String> {
         let saved_buffer = std::mem::take(&mut self.buffer);
         let res = self.emit_expression(arena, handle, false);
+        let expr_str = std::mem::replace(&mut self.buffer, saved_buffer);
+        res.map(|_| expr_str)
+    }
+
+    /// Emits one JSON object value. A null literal becomes SQL `NULL` rather
+    /// than an untyped parameter, because PostgreSQL cannot infer the type of
+    /// a bare `$n` passed to `jsonb_build_object`. A scalar literal is cast by
+    /// its literal kind for the same reason: PG cannot infer an untyped
+    /// placeholder inside a variadic `"any"` constructor.
+    ///
+    /// A literal collection is bound as its JSON text and cast to the JSON
+    /// type, not bound as its own engine value. A list parameter is adapted to
+    /// a PostgreSQL array by psycopg (which rejects a mixed list) and the SQL
+    /// JSON type has no array-to-JSON cast, while an empty array renders as
+    /// `{}` through that cast; the JSON text of `[]` is a JSON array and binds
+    /// the same way in every driver. DuckPGQ uses the same text binding so its
+    /// lowering does not depend on how DuckDB adapts a Python list.
+    fn emit_json_map_value(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+        let node = arena.get(handle)?;
+        if matches!(node, AstNode::Literal(LiteralValue::Null)) {
+            self.buffer.push_str("NULL");
+            return Ok(());
+        }
+        if let AstNode::Literal(literal) = node
+            && matches!(literal, LiteralValue::List(_) | LiteralValue::Map(_))
+        {
+            let json_text = literal_collection_json_text(literal)?;
+            let param_name = crate::emitters::generated_param_name(self.param_counter);
+            self.param_counter += 1;
+            self.buffer.push_str("CAST($");
+            self.buffer.push_str(&param_name);
+            self.buffer.push_str(match self.flavor {
+                SqlPgqFlavor::Postgres => " AS JSONB)",
+                SqlPgqFlavor::DuckPgq => " AS JSON)",
+            });
+            self.parameters
+                .insert(param_name, LiteralValue::String(json_text));
+            return Ok(());
+        }
+        let sql_type = match node {
+            AstNode::Literal(LiteralValue::String(_)) => Some("TEXT"),
+            AstNode::Literal(LiteralValue::Int64(_)) => Some("BIGINT"),
+            AstNode::Literal(LiteralValue::Float64(_)) => Some("DOUBLE PRECISION"),
+            AstNode::Literal(LiteralValue::Bool(_)) => Some("BOOLEAN"),
+            _ => None,
+        };
+        if let Some(sql_type) = sql_type {
+            self.buffer.push_str("CAST(");
+            self.emit_expression(arena, handle, false)?;
+            self.buffer.push_str(" AS ");
+            self.buffer.push_str(sql_type);
+            self.buffer.push(')');
+            Ok(())
+        } else {
+            self.emit_expression(arena, handle, false)
+        }
+    }
+
+    fn render_json_map_value_to_string(
+        &mut self,
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+    ) -> Result<String> {
+        let saved_buffer = std::mem::take(&mut self.buffer);
+        let res = self.emit_json_map_value(arena, handle);
         let expr_str = std::mem::replace(&mut self.buffer, saved_buffer);
         res.map(|_| expr_str)
     }
@@ -2171,7 +2584,12 @@ impl AstVisitor for SqlPgqEmitter {
                 }
             }
 
-            let has_aggregates = projections_list.iter().any(|p| p.aggregation.is_some());
+            let map_plans = projections_list
+                .iter()
+                .map(|proj| map_aggregate_plan(arena, proj.expression))
+                .collect::<Result<Vec<_>>>()?;
+            let has_aggregates = projections_list.iter().any(|p| p.aggregation.is_some())
+                || map_plans.iter().any(Option::is_some);
 
             let mut hidden_columns: Vec<(NodeHandle, String)> = Vec::new();
             let mut order_by_compiled: Vec<(String, bool)> = Vec::new();
@@ -2241,6 +2659,79 @@ impl AstVisitor for SqlPgqEmitter {
                 let mut group_by_keys: Vec<String> = Vec::new();
 
                 for (idx, proj) in projections_list.iter().enumerate() {
+                    if let Some(plan) = &map_plans[idx] {
+                        let mut json_parts: Vec<String> = Vec::new();
+                        for (key, value) in &plan.entries {
+                            let key_sql = sql_string_literal(key);
+                            match value {
+                                MapPlanValue::Property(property) => {
+                                    let Some(target) = plan.target else {
+                                        return Err(Error::AstInvariantViolation(
+                                            "map projection aggregate plan is missing its target"
+                                                .to_string(),
+                                        ));
+                                    };
+                                    let target_sql =
+                                        self.render_expression_to_string(arena, target)?;
+                                    let expr_sql =
+                                        format!("{target_sql}.{}", quote_sql_ident(property));
+                                    let inner =
+                                        ensure_inner_column(&mut inner_columns, expr_sql, key);
+                                    let quoted_inner = quote_sql_ident(&inner);
+                                    if !group_by_keys.contains(&inner) {
+                                        group_by_keys.push(inner);
+                                    }
+                                    json_parts.push(format!("{key_sql}, {quoted_inner}"));
+                                }
+                                MapPlanValue::Expression(expression) => {
+                                    let expr_sql =
+                                        self.render_json_map_value_to_string(arena, *expression)?;
+                                    let inner =
+                                        ensure_inner_column(&mut inner_columns, expr_sql, key);
+                                    let quoted_inner = quote_sql_ident(&inner);
+                                    if !group_by_keys.contains(&inner) {
+                                        group_by_keys.push(inner);
+                                    }
+                                    json_parts.push(format!("{key_sql}, {quoted_inner}"));
+                                }
+                                MapPlanValue::Aggregate(func, argument) => {
+                                    if let Some(var) =
+                                        self.is_whole_entity_expression(arena, *argument)?
+                                    {
+                                        if *func == AggregationFunc::Count {
+                                            json_parts.push(format!("{key_sql}, COUNT(*)"));
+                                            continue;
+                                        }
+                                        return Err(Error::UnsupportedFeature {
+                                            dialect: self.dialect_name.clone(),
+                                            feature: whole_entity_aggregate_feature(*func, &var),
+                                        });
+                                    }
+                                    let expr_sql =
+                                        self.render_expression_to_string(arena, *argument)?;
+                                    let inner =
+                                        ensure_inner_column(&mut inner_columns, expr_sql, key);
+                                    let quoted_inner = quote_sql_ident(&inner);
+                                    let func_call = aggregate_call_sql(
+                                        *func,
+                                        &quoted_inner,
+                                        self.empty_array_literal(),
+                                    );
+                                    json_parts.push(format!("{key_sql}, {func_call}"));
+                                }
+                            }
+                        }
+                        let json_fn = match self.flavor {
+                            SqlPgqFlavor::Postgres => "jsonb_build_object",
+                            SqlPgqFlavor::DuckPgq => "json_object",
+                        };
+                        outer_select_items.push(format!(
+                            "{json_fn}({}) AS {}",
+                            json_parts.join(", "),
+                            quote_sql_ident(&disambiguated[idx].name)
+                        ));
+                        continue;
+                    }
                     if let Some(func) = proj.aggregation {
                         if func == AggregationFunc::Count
                             && self

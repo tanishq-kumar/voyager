@@ -1,0 +1,15 @@
+{
+  "description": "A map projection target must be a variable identifier; a property expression is INVALID_SPEC at the target pointer.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+    "projections": [
+      ["expr", ["map_proj", ["prop", "p", "name"], [["prop", "name"]]], "m"]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1"
+  }
+}

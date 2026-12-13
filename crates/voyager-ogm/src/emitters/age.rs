@@ -339,6 +339,19 @@ fn validate_age_node(
                 validate_age_node(arena, item, visited)?;
             }
         }
+        AstNode::MapLiteral(entries) => {
+            for (_, value) in entries {
+                validate_age_node(arena, *value, visited)?;
+            }
+        }
+        AstNode::MapProjection { target, elements } => {
+            validate_age_node(arena, *target, visited)?;
+            for element in elements {
+                if let crate::ast::MapProjectionElement::Entry { expression, .. } = element {
+                    validate_age_node(arena, *expression, visited)?;
+                }
+            }
+        }
         AstNode::LoadCsvClause { .. } => {
             return Err(Error::UnsupportedFeature {
                 dialect: "age".to_string(),

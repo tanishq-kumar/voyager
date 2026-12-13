@@ -1,0 +1,85 @@
+{
+  "description": "A map literal whose values are only aggregates is allowed on every dialect; SQL/PGQ and DuckPGQ need no GROUP BY key.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "expr",
+        [
+          "map",
+          [
+            [
+              "c",
+              [
+                "fn",
+                "count",
+                [
+                  [
+                    "ident",
+                    "p"
+                  ]
+                ]
+              ]
+            ],
+            [
+              "s",
+              [
+                "fn",
+                "sum",
+                [
+                  [
+                    "prop",
+                    "p",
+                    "age"
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ],
+        "m"
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) RETURN {c: count(p), s: sum(p.age)} AS m",
+      "parameters": {}
+    },
+    "cypher_25": {
+      "statement": "MATCH (p:Person) RETURN {c: count(p), s: sum(p.age)} AS m",
+      "parameters": {}
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) RETURN {c: count(p), s: sum(p.age)} AS m $$) AS (\"m\" agtype)",
+      "parameters": {}
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) RETURN RECORD { \"c\": count(p), \"s\": sum(p.age) } AS m",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "statement": "SELECT jsonb_build_object('c', COUNT(*), 's', COALESCE(SUM(\"s\"), 0)) AS \"m\" FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"age\" AS \"s\"))",
+      "parameters": {}
+    },
+    "duck_pgq": {
+      "statement": "SELECT json_object('c', COUNT(*), 's', COALESCE(SUM(\"s\"), 0)) AS \"m\" FROM GRAPH_TABLE (graph_table MATCH (\"p\" IS \"Person\") COLUMNS (\"p\".\"age\" AS \"s\"))",
+      "parameters": {}
+    }
+  }
+}

@@ -38,6 +38,7 @@ class_missing = Person.nonexistent  # expect-error
 p = Person.alias("p")
 assert p[Person.age] > "x"  # expect-error
 p_age_wrong: str = p[Person.age]  # expect-error
+bad_map_projection_target = p[Person.name].project("name")  # expect-error
 q_ok: Query = Query.match(p).where(p[Person.age] > 1)
 q_bad = Query.match(p).where(Person.age > "x")  # expect-error
 

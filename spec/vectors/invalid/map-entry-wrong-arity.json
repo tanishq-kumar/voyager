@@ -1,0 +1,15 @@
+{
+  "description": "A map entry must be exactly a two-item [key, expression] array.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [{"paths": [[["node", "p", ["Person"]]]]}],
+    "projections": [
+      ["expr", ["map", [[["k", ["lit", 1], ["lit", 2]]]]], "m"]
+    ]
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1/0"
+  }
+}
