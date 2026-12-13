@@ -1,0 +1,45 @@
+{
+  "description": "RETURN * projects every variable in scope.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "wildcard"
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) RETURN *",
+      "parameters": {}
+    },
+    "age": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) RETURN *",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

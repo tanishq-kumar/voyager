@@ -2505,6 +2505,11 @@ impl PyQueryBuilder {
         self.select_expr(expr, alias)
     }
 
+    /// Appends the wildcard projection `*` to the current WITH or RETURN clause.
+    fn wildcard(&mut self) {
+        self.inner.select_wildcard();
+    }
+
     fn where_property(
         &mut self,
         var: String,

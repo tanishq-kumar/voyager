@@ -1,0 +1,46 @@
+{
+  "description": "An extra WITH item cannot alias a variable the wildcard already carries.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "with_clauses": [
+      {
+        "projections": [
+          [
+            "wildcard"
+          ],
+          [
+            "field",
+            "p",
+            "name",
+            "p"
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "wildcard"
+      ]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/with_clauses/0/projections/1"
+  }
+}

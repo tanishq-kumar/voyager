@@ -44,6 +44,7 @@ use crate::cache::global_query_cache;
 use crate::compile::{CompileOptions, Dialect, compile_with_warnings};
 use crate::error::ErrorCode;
 use crate::optimizer::OptimizationLevel;
+use crate::scope::projection_column_name;
 use crate::spec::{SPEC_REVISION, SPEC_VERSION};
 use crate::visitor::CompiledQuery;
 
@@ -1838,8 +1839,98 @@ fn expression_projection_name(expression: &Value) -> Option<String> {
     }
 }
 
+/// Resolves the emitted column name of a Query Spec projection item.
+///
+/// Uses the same [`projection_column_name`] helper as the AST scope validator,
+/// so a duplicate-output error names the column the emitters actually write.
+fn spec_projection_column_name(item: &Value) -> Option<String> {
+    if projection_spec_is_wildcard(item) {
+        return None;
+    }
+    let (sequence, tag) = seq_tag(item)?;
+    match tag {
+        "field" => {
+            let alias = array_optional_string(sequence, 3);
+            if alias.is_some() {
+                return projection_column_name(alias.as_deref(), None, None);
+            }
+            projection_column_name(
+                None,
+                array_string(sequence, 1).as_deref(),
+                array_string(sequence, 2).as_deref(),
+            )
+        }
+        "agg" => projection_column_name(
+            array_optional_string(sequence, agg_alias_index(sequence)).as_deref(),
+            None,
+            None,
+        ),
+        "expr" => {
+            let alias = array_optional_string(sequence, 2);
+            if alias.is_some() {
+                return projection_column_name(alias.as_deref(), None, None);
+            }
+            spec_expression_column_name(sequence.get(1)?)
+        }
+        _ => None,
+    }
+}
+
+fn spec_expression_column_name(expression: &Value) -> Option<String> {
+    let (sequence, tag) = seq_tag(expression)?;
+    match tag {
+        "ident" => projection_column_name(None, array_string(sequence, 1).as_deref(), None),
+        "prop" => projection_column_name(
+            None,
+            array_string(sequence, 1).as_deref(),
+            array_string(sequence, 2).as_deref(),
+        ),
+        "alias" => projection_column_name(array_string(sequence, 2).as_deref(), None, None),
+        _ => None,
+    }
+}
+
+/// True when a projection item is the wildcard, including the older
+/// `["expr", ["ident", "*"], alias|null]`, `["expr", ["prop", "*", ""], alias|null]`,
+/// and `["field", "*", "", null]` spellings that the importer maps to the
+/// same first-class item. A top-level `["ident", "*"]` / `["prop", "*", ""]`
+/// is not a projection tag and stays an unknown tag.
+fn projection_spec_is_wildcard(item: &Value) -> bool {
+    let Some((sequence, tag)) = seq_tag(item) else {
+        return false;
+    };
+    match tag {
+        "wildcard" => true,
+        "field" => {
+            array_string(sequence, 1).as_deref() == Some("*")
+                && array_string(sequence, 2).is_none_or(|property| property.is_empty())
+        }
+        "expr" => sequence
+            .get(1)
+            .is_some_and(expression_spec_is_wildcard_identifier),
+        _ => false,
+    }
+}
+
+fn expression_spec_is_wildcard_identifier(expression: &Value) -> bool {
+    let Some((sequence, tag)) = seq_tag(expression) else {
+        return false;
+    };
+    match tag {
+        "ident" => array_string(sequence, 1).as_deref() == Some("*"),
+        "prop" => {
+            array_string(sequence, 1).as_deref() == Some("*")
+                && array_string(sequence, 2).is_none_or(|property| property.is_empty())
+        }
+        _ => false,
+    }
+}
+
 fn projection_scope_outputs(item: &Value) -> ProjectionScope {
     let mut outputs = ProjectionScope::default();
+    if projection_spec_is_wildcard(item) {
+        return outputs;
+    }
     let Some((sequence, tag)) = seq_tag(item) else {
         return outputs;
     };
@@ -1893,8 +1984,12 @@ fn expression_spec_is_bare_identifier(expression: &Value) -> bool {
     }
 }
 
-/// True when a projection item projects a bare variable rather than an expression.
+/// True when a projection item projects a bare variable or the wildcard rather
+/// than an expression that must be aliased.
 fn with_projection_is_bare_variable(item: &Value) -> bool {
+    if projection_spec_is_wildcard(item) {
+        return true;
+    }
     let Some((sequence, tag)) = seq_tag(item) else {
         return false;
     };
@@ -1969,6 +2064,7 @@ fn render_with_projection(item: &Value) -> String {
             (Some(variable), Some(property)) => format!("{variable}.{property}"),
             _ => "expression".to_string(),
         },
+        "wildcard" => "*".to_string(),
         "agg" => {
             let function = array_string(sequence, agg_function_index(sequence))
                 .unwrap_or_else(|| "agg".to_string());
@@ -2552,6 +2648,19 @@ fn validate_order_by_scope(
 
 /// Validates one projection item and returns the names it introduces.
 #[inline(never)]
+/// True when a wildcard projection spec carries an alias.
+fn wildcard_spec_has_alias(item: &Value, path: &SpecPath) -> Result<bool, SpecError> {
+    let Some((sequence, tag)) = seq_tag(item) else {
+        return Ok(false);
+    };
+    match tag {
+        "wildcard" => Ok(false),
+        "field" => Ok(array_optional_string(sequence, 3).is_some()),
+        "expr" => with_projection_has_alias(item, path),
+        _ => Ok(false),
+    }
+}
+
 fn validate_projection_item_scope(
     item: &Value,
     path: &SpecPath,
@@ -2562,10 +2671,20 @@ fn validate_projection_item_scope(
     depth: usize,
 ) -> Result<ProjectionScope, SpecError> {
     let outputs = projection_scope_outputs(item);
+    if projection_spec_is_wildcard(item) {
+        if wildcard_spec_has_alias(item, path)? {
+            return Err(make_spec_err(
+                path,
+                "the wildcard projection '*' cannot have an alias; project the wildcard on its own as [\"wildcard\"] and add computed columns as separate items",
+            ));
+        }
+        return Ok(outputs);
+    }
     let Some((sequence, tag)) = seq_tag(item) else {
         return Ok(outputs);
     };
     match tag {
+        "wildcard" => {}
         "field" => {
             if let Some(variable) = array_string(sequence, 1) {
                 ensure_in_scope(&variable, &path.index(1), scope, clause, last_with, hints)?;
@@ -3263,14 +3382,51 @@ fn validate_spec_scope_inner(
             let projections_item = with_dict.get("projections");
             let only_projected = dict_flag_is_true(with_dict, "distinct")
                 || projections_item.is_some_and(projections_contain_aggregation);
-            let mut projected = SpecScope {
-                names: HashSet::new(),
-                valid_identifiers: before.valid_identifiers,
+            let has_wildcard = projections_item
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.iter().any(projection_spec_is_wildcard));
+            let mut projected = if has_wildcard {
+                before.clone()
+            } else {
+                SpecScope {
+                    names: HashSet::new(),
+                    valid_identifiers: before.valid_identifiers,
+                }
             };
             if let Some(projections) = projections_item
                 && let Some(projections) = projections.as_array()
             {
                 let projections_path = entry_path.key("projections");
+                let wildcard_positions: Vec<usize> = projections
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, item)| {
+                        projection_spec_is_wildcard(item).then_some(position)
+                    })
+                    .collect();
+                if let Some(position) = wildcard_positions.get(1) {
+                    return Err(make_spec_err(
+                        &projections_path.index(*position),
+                        "a WITH clause may contain at most one wildcard projection: write `[\"wildcard\"]` once and add the computed columns next to it",
+                    ));
+                }
+                if let Some(position) = wildcard_positions.first()
+                    && *position != 0
+                {
+                    return Err(make_spec_err(
+                        &projections_path.index(*position),
+                        "the wildcard projection ['wildcard'] must be the first item of its WITH clause; move it to the start and add the computed columns after it",
+                    ));
+                }
+                if let Some(position) = wildcard_positions.first()
+                    && before.names.is_empty()
+                {
+                    return Err(make_spec_err(
+                        &projections_path.index(*position),
+                        "WITH * requires at least one variable in scope; bind a variable with a match, unwind, load_csv or an earlier WITH projection before using `[\"wildcard\"]`",
+                    ));
+                }
+                let mut seen_names = has_wildcard.then(|| before.names.clone());
                 for (projection_index, projection) in projections.iter().enumerate() {
                     let projection_path = projections_path.index(projection_index);
                     validate_with_projection_alias(projection, &projection_path)?;
@@ -3285,6 +3441,17 @@ fn validate_spec_scope_inner(
                         &hints,
                         depth,
                     )?;
+                    if let Some(name) = spec_projection_column_name(projection)
+                        && let Some(seen) = seen_names.as_mut()
+                        && !seen.insert(name.clone())
+                    {
+                        return Err(make_spec_err(
+                            &projection_path,
+                            format!(
+                                "duplicate output column '{name}' in WITH: the wildcard projects every variable in scope, so an extra item cannot introduce '{name}' again; rename the item's alias or remove it"
+                            ),
+                        ));
+                    }
                     for name in outputs.projected {
                         projected.bind(&name);
                     }
@@ -3520,6 +3687,43 @@ fn validate_spec_scope_inner(
         && let Some(projections) = projections.as_array()
     {
         let projections_path = path.key("projections");
+        let wildcard_positions: Vec<usize> = projections
+            .iter()
+            .enumerate()
+            .filter_map(|(position, item)| projection_spec_is_wildcard(item).then_some(position))
+            .collect();
+        if let Some(position) = wildcard_positions.get(1) {
+            return Err(make_spec_err(
+                &projections_path.index(*position),
+                "a RETURN clause may contain at most one wildcard projection: write `[\"wildcard\"]` once and add the computed columns next to it",
+            ));
+        }
+        if let Some(position) = wildcard_positions.first()
+            && *position != 0
+        {
+            return Err(make_spec_err(
+                &projections_path.index(*position),
+                "the wildcard projection ['wildcard'] must be the first item of its RETURN clause; move it to the start and add the computed columns after it",
+            ));
+        }
+        if let Some(position) = wildcard_positions.first()
+            && scope.names.is_empty()
+        {
+            return Err(make_spec_err(
+                &projections_path.index(*position),
+                "RETURN * requires at least one variable in scope; bind a variable with a match, unwind, load_csv or an earlier WITH projection before using `[\"wildcard\"]`",
+            ));
+        }
+        if !wildcard_positions.is_empty() {
+            let mut names: Vec<String> = scope.names.iter().cloned().collect();
+            names.sort();
+            return_names.extend(names);
+        }
+        let mut seen_names = if wildcard_positions.is_empty() {
+            None
+        } else {
+            Some(return_names.iter().cloned().collect::<HashSet<String>>())
+        };
         for (index, projection) in projections.iter().enumerate() {
             let outputs = validate_projection_item_scope(
                 projection,
@@ -3530,7 +3734,20 @@ fn validate_spec_scope_inner(
                 &hints,
                 depth,
             )?;
-            return_names.extend(outputs.projected);
+            if let Some(name) = spec_projection_column_name(projection)
+                && let Some(seen) = seen_names.as_mut()
+                && !seen.insert(name.clone())
+            {
+                return Err(make_spec_err(
+                    &projections_path.index(index),
+                    format!(
+                        "duplicate output column '{name}' in RETURN: the wildcard expands to every variable in scope, so '{name}' would appear twice; remove the item or rename its alias"
+                    ),
+                ));
+            }
+            for name in outputs.projected {
+                return_names.push(name);
+            }
         }
     }
     if let Some(order_item) = spec.get("order_by")
@@ -3888,6 +4105,18 @@ fn build_projection_item(
                 }
             }
         }
+        "wildcard" => {
+            if array.len() != 1 {
+                return Err(make_spec_err(
+                    path,
+                    format!(
+                        "Invalid projection 'wildcard': expected exactly ['wildcard'] with no other items, got {} item(s). A wildcard cannot carry an alias, an aggregation, or an expression.",
+                        array.len()
+                    ),
+                ));
+            }
+            builder.select_wildcard();
+        }
         "expr" => {
             check_spec_arity_bounded(
                 array,
@@ -3910,7 +4139,9 @@ fn build_projection_item(
         other => {
             return Err(make_spec_err(
                 &tag_path,
-                format!("Unknown projection tag '{other}'. Expected 'field', 'agg', or 'expr'."),
+                format!(
+                    "Unknown projection tag '{other}'. Expected 'field', 'agg', 'expr', or 'wildcard'."
+                ),
             ));
         }
     }
@@ -3923,6 +4154,39 @@ fn build_projection_item(
 mod pipeline_helpers;
 
 use pipeline_helpers::{build_pipeline_or_union, present_value, validate_complete_spec_scope};
+
+/// True when a union branch spec returns a wildcard at any depth: a flat
+/// `projections` list, a pipeline `return` item, or a nested union branch.
+fn branch_spec_uses_return_wildcard(item: &Value) -> bool {
+    let Some(dict) = item.as_object() else {
+        return false;
+    };
+    if dict
+        .get("projections")
+        .and_then(Value::as_array)
+        .is_some_and(|projections| projections.iter().any(projection_spec_is_wildcard))
+    {
+        return true;
+    }
+    if let Some(pipeline) = dict.get("pipeline").and_then(Value::as_array)
+        && pipeline.iter().any(|entry| {
+            entry
+                .as_object()
+                .and_then(|entry| entry.get("return"))
+                .and_then(Value::as_object)
+                .and_then(|return_dict| return_dict.get("projections"))
+                .and_then(Value::as_array)
+                .is_some_and(|projections| projections.iter().any(projection_spec_is_wildcard))
+        })
+    {
+        return true;
+    }
+    ["union", "union_all"].into_iter().any(|key| {
+        dict.get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|branches| branches.iter().any(branch_spec_uses_return_wildcard))
+    })
+}
 
 fn build_query_internal(
     builder: &mut QueryBuilder,
@@ -3973,6 +4237,22 @@ fn build_query_internal(
         || present_value(spec, "union").is_some()
         || present_value(spec, "union_all").is_some()
     {
+        for key in ["union", "union_all"] {
+            let Some(branches) = spec.get(key).and_then(Value::as_array) else {
+                continue;
+            };
+            for (index, branch) in branches.iter().enumerate() {
+                if branch_spec_uses_return_wildcard(branch) {
+                    return Err(make_spec_err(
+                        &path.key(key).index(index),
+                        format!(
+                            "UNION branch {} cannot use RETURN *: every branch must name the same output columns in the same order, and `*` depends on the variables each branch happens to bind. Project the variables explicitly, for example [\"field\", \"p\", \"name\", \"name\"]",
+                            index + 1
+                        ),
+                    ));
+                }
+            }
+        }
         build_pipeline_or_union(builder, spec, depth, path)?;
         if depth == 0 {
             validate_complete_spec_scope(spec, path, depth)?;

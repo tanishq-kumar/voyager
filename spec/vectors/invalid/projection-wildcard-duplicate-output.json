@@ -1,0 +1,37 @@
+{
+  "description": "An extra RETURN item cannot duplicate a wildcard-expanded output name.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "wildcard"
+      ],
+      [
+        "field",
+        "p",
+        "name",
+        "p"
+      ]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/1"
+  }
+}

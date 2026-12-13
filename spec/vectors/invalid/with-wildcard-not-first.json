@@ -1,0 +1,46 @@
+{
+  "description": "A WITH wildcard must be the first projection item.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "with_clauses": [
+      {
+        "projections": [
+          [
+            "field",
+            "p",
+            "age",
+            "age"
+          ],
+          [
+            "wildcard"
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "wildcard"
+      ]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/with_clauses/0/projections/1"
+  }
+}

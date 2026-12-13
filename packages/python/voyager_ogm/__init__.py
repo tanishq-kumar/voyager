@@ -74,6 +74,7 @@ from voyager_ogm.errors import (
     silence_warning,
 )
 from voyager_ogm.expressions import (
+    STAR,
     AliasedExpr,
     BinaryExpr,
     CaseBuilder,
@@ -89,6 +90,7 @@ from voyager_ogm.expressions import (
     PatternCompExpr,
     PropExpr,
     SubqueryExpr,
+    WildcardExpr,
     case,
     col,
     has_label,
@@ -99,6 +101,7 @@ from voyager_ogm.expressions import (
     pattern_comprehension,
     prop,
     to_expression,
+    wildcard,
 )
 from voyager_ogm.hybrid import AsyncHybridSession, HybridQuery, HybridSession
 from voyager_ogm.ingestion import (
@@ -363,6 +366,7 @@ __all__ = [
     "Session",
     "SessionHealth",
     "SPEC_VERSION",
+    "STAR",
     "SubqueryExpr",
     "TextIndex",
     "Transaction",
@@ -453,6 +457,8 @@ __all__ = [
     "version",
     "view_graph",
     "visualize_query",
+    "WildcardExpr",
+    "wildcard",
 ]
 
 if _HAS_SQLALCHEMY:

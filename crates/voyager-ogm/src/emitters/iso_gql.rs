@@ -9,7 +9,7 @@ use crate::scope::{
     collect_bound_path_names, collect_expression_identifiers, projection_is_aggregation,
     projection_output_name,
 };
-use crate::visitor::{AstVisitor, ColumnMeta, CompiledQuery};
+use crate::visitor::{AstVisitor, CompiledQuery};
 use std::collections::{HashMap, HashSet};
 
 /// Detects whether an expression is likely to produce a string value.
@@ -716,6 +716,10 @@ impl IsoGqlEmitter {
     }
 
     fn emit_projection_item(&mut self, arena: &QueryAstArena, proj: &ProjectionItem) -> Result<()> {
+        if proj.is_wildcard {
+            self.buffer.push('*');
+            return Ok(());
+        }
         if let Some(func) = proj.aggregation {
             match func {
                 AggregationFunc::Count => self.buffer.push_str("COUNT("),
@@ -765,11 +769,20 @@ impl IsoGqlEmitter {
         } = node
         {
             let path_variables_before = self.path_variables.clone();
-            let projected_names: Vec<String> = projections
+            let has_wildcard = projections.iter().any(|item| item.is_wildcard);
+            let mut projected_names: Vec<String> = if has_wildcard {
+                in_scope_before.to_vec()
+            } else {
+                Vec::new()
+            };
+            projected_names.extend(
+                projections
+                    .iter()
+                    .filter_map(|proj| projection_output_name(arena, proj)),
+            );
+            let all_named = projections
                 .iter()
-                .filter_map(|proj| projection_output_name(arena, proj))
-                .collect();
-            let all_named = projected_names.len() == projections.len();
+                .all(|item| item.is_wildcard || projection_output_name(arena, item).is_some());
             let order_page = !order_by.is_empty() || skip.is_some() || limit.is_some();
             let where_ids = match where_clause {
                 Some(where_clause) => collect_expression_identifiers(arena, *where_clause)?,
@@ -818,7 +831,9 @@ impl IsoGqlEmitter {
 
                 if case_a {
                     self.buffer.push_str("WITH ");
-                    if in_scope_before.is_empty() {
+                    if has_wildcard {
+                        self.buffer.push('*');
+                    } else if in_scope_before.is_empty() {
                         self.buffer.push_str("1 AS __voyager_barrier");
                     } else {
                         self.buffer.push_str(&in_scope_before.join(", "));
@@ -895,15 +910,31 @@ impl IsoGqlEmitter {
             // A WITH replaces the names in scope: keep the path kind only for names the
             // clause still projects from a known path, and drop it when an alias shadows
             // a path variable with a non-path value such as a string property.
-            let mut path_variables_after = HashSet::new();
+            let mut path_variables_after = if has_wildcard {
+                path_variables_before.clone()
+            } else {
+                HashSet::new()
+            };
             for proj in projections {
-                if proj.aggregation.is_some() {
+                if proj.is_wildcard {
                     continue;
                 }
-                if let Ok(AstNode::Identifier(id)) = arena.get(proj.expression)
-                    && path_variables_before.contains(id)
-                {
-                    path_variables_after.insert(proj.alias.clone().unwrap_or_else(|| id.clone()));
+                let preserves_path = proj.aggregation.is_none()
+                    && matches!(
+                        arena.get(proj.expression),
+                        Ok(AstNode::Identifier(id)) if path_variables_before.contains(id)
+                    );
+                let Some(name) = projection_output_name(arena, proj).or_else(|| proj.alias.clone())
+                else {
+                    continue;
+                };
+                if preserves_path {
+                    path_variables_after.insert(name);
+                } else if path_variables_before.contains(&name) {
+                    // A non-path expression that aliases a carried path variable
+                    // shadows it with a scalar, so later `length(name)` must use
+                    // the string function, not `path_length`.
+                    path_variables_after.remove(&name);
                 }
             }
             self.path_variables = path_variables_after;
@@ -1518,7 +1549,11 @@ impl AstVisitor for IsoGqlEmitter {
                                 skip.clone(),
                                 limit.clone(),
                             )?;
-                            columns = ColumnMeta::from_projections(arena, projections);
+                            columns = crate::emitters::projection_columns(
+                                arena,
+                                projections,
+                                &self.in_scope,
+                            );
                         }
                     }
                 }

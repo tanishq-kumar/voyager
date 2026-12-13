@@ -1,0 +1,87 @@
+{
+  "description": "WITH * with both WHERE and ORDER BY keeps the filter-then-order split.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "with_clauses": [
+      {
+        "projections": [
+          [
+            "wildcard"
+          ]
+        ],
+        "where": [
+          "bin",
+          "gt",
+          [
+            "prop",
+            "p",
+            "age"
+          ],
+          [
+            "lit",
+            21
+          ]
+        ],
+        "order_by": [
+          [
+            [
+              "prop",
+              "p",
+              "name"
+            ],
+            true
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "field",
+        "p",
+        "name",
+        null
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) WITH * WHERE p.age > $__v0 WITH p ORDER BY p.name ASC RETURN p.name",
+      "parameters": {
+        "__v0": 21
+      }
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) WITH * WHERE p.age > $__v0 WITH p ORDER BY p.name ASC RETURN p.name $$, %s) AS (\"name\" agtype)",
+      "parameters": {
+        "__v0": 21
+      }
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) WITH * WHERE p.age > $__v0 WITH p ORDER BY p.name ASC RETURN p.name",
+      "parameters": {
+        "__v0": 21
+      }
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

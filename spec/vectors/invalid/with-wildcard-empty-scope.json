@@ -1,0 +1,25 @@
+{
+  "description": "WITH * requires at least one variable in scope.",
+  "spec": {
+    "spec_version": 1,
+    "with_clauses": [
+      {
+        "projections": [
+          [
+            "wildcard"
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "wildcard"
+      ]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/with_clauses/0/projections/0"
+  }
+}

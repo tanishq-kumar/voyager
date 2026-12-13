@@ -1800,6 +1800,10 @@ impl CypherEmitter {
     }
 
     fn emit_projection_item(&mut self, arena: &QueryAstArena, proj: &ProjectionItem) -> Result<()> {
+        if proj.is_wildcard {
+            self.buffer.push('*');
+            return Ok(());
+        }
         if let Some(func) = proj.aggregation {
             match func {
                 AggregationFunc::Count => self.buffer.push_str("COUNT("),
@@ -2081,11 +2085,20 @@ impl CypherEmitter {
             where_clause,
         } = node
         {
-            let projected_names: Vec<String> = projections
+            let has_wildcard = projections.iter().any(|item| item.is_wildcard);
+            let mut projected_names: Vec<String> = if has_wildcard {
+                in_scope_before.to_vec()
+            } else {
+                Vec::new()
+            };
+            projected_names.extend(
+                projections
+                    .iter()
+                    .filter_map(|item| projection_output_name(arena, item)),
+            );
+            let all_named = projections
                 .iter()
-                .filter_map(|item| projection_output_name(arena, item))
-                .collect();
-            let all_named = projected_names.len() == projections.len();
+                .all(|item| item.is_wildcard || projection_output_name(arena, item).is_some());
             let order_page = !order_by.is_empty() || skip.is_some() || limit.is_some();
 
             let where_ids = match where_clause {
@@ -2140,7 +2153,9 @@ impl CypherEmitter {
 
                 if case_a {
                     self.buffer.push_str("WITH ");
-                    if in_scope_before.is_empty() {
+                    if has_wildcard {
+                        self.buffer.push('*');
+                    } else if in_scope_before.is_empty() {
                         self.buffer.push_str("1 AS __voyager_barrier");
                     } else {
                         self.emit_ident_list(in_scope_before);
@@ -2571,7 +2586,11 @@ impl AstVisitor for CypherEmitter {
                                     skip.clone(),
                                     limit.clone(),
                                 )?;
-                                columns = ColumnMeta::from_projections(arena, projections);
+                                columns = crate::emitters::projection_columns(
+                                    arena,
+                                    projections,
+                                    &self.in_scope,
+                                );
                             }
                         }
                     }

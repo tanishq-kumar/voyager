@@ -407,8 +407,16 @@
       "additionalProperties": { "$ref": "#/$defs/Expression" }
     },
     "ProjectionItem": {
-      "description": "A projected column or expression in WITH / RETURN clauses.",
+      "description": "A projected column, expression, or wildcard in WITH / RETURN clauses. A ['wildcard'] item carries every variable in scope, may appear at most once per clause, and may be combined with other items.",
       "oneOf": [
+        {
+          "description": "Wildcard projecting every variable in scope: ['wildcard']",
+          "type": "array",
+          "prefixItems": [{ "type": "string", "const": "wildcard" }],
+          "minItems": 1,
+          "maxItems": 1,
+          "items": false
+        },
         {
           "description": "Direct property access: ['field', variable, property, alias | null]",
           "type": "array",

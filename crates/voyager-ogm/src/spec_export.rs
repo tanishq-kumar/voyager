@@ -819,6 +819,9 @@ fn export_projection_item(
     arena: &QueryAstArena,
     item: &ProjectionItem,
 ) -> SpecExportResult<SpecValue> {
+    if item.is_wildcard {
+        return Ok(SpecValue::Array(vec![text("wildcard")]));
+    }
     let alias = optional_text(&item.alias);
     if let Some(func) = item.aggregation {
         let func = aggregation_name(func);

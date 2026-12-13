@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from voyager_ogm import (
+    STAR,
     BoundField,
     Field,
     ListCompExpr,
@@ -125,6 +126,9 @@ q_plain = (
     Query.match(d).to(c).node(p).where(d.title == "Paper", c.weight > 0.5).return_(d[Doc.title])
 )
 q_pipeline = Query.match(p).with_(p).match(p2).return_(p[Person.name], p2[Person.name])
+q_wildcard = Query.match(p).with_(STAR).where(p[Person.age] > 18).return_(STAR)
+q_wildcard_extra = Query.match(p).with_(STAR, age=p[Person.age]).return_(STAR, name=p[Person.name])
+q_wildcard_string = Query.match(p).return_("*")
 q_aggregates = (
     Query.match(p)
     .return_(

@@ -403,6 +403,12 @@ fn validate_age_node(
             order_by,
             ..
         } => {
+            if projections.iter().any(|proj| proj.is_wildcard) {
+                return Err(Error::UnsupportedFeature {
+                    dialect: "age".to_string(),
+                    feature: "RETURN * - Apache AGE needs an explicit `AS (column agtype, ...)` list after the cypher() call, so name every returned variable or property instead; WITH * is supported".to_string(),
+                });
+            }
             for proj in projections {
                 validate_age_node(arena, proj.expression, visited)?;
             }
