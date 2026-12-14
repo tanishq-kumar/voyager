@@ -294,6 +294,8 @@ fn hoist_predicate_to_path(
             | AstNode::PatternComprehension { .. }
             | AstNode::ExistsSubquery { .. }
             | AstNode::CountSubquery { .. }
+            | AstNode::CollectSubquery { .. }
+            | AstNode::CallSubquery { .. }
             | AstNode::ListLiteral(_)
             | AstNode::MapLiteral(_)
             | AstNode::MapProjection { .. }

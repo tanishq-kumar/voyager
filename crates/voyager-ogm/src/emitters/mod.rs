@@ -837,6 +837,19 @@ fn validate_node_identifiers(
         AstNode::ExistsSubquery { subquery } | AstNode::CountSubquery { subquery } => {
             validate_node_identifiers(arena, *subquery, visited)?;
         }
+        AstNode::CollectSubquery { subquery } => {
+            validate_node_identifiers(arena, *subquery, visited)?;
+        }
+        AstNode::CallSubquery {
+            subquery,
+            import_variables,
+            ..
+        } => {
+            for name in import_variables {
+                validate_identifier("CALL subquery import", name)?;
+            }
+            validate_node_identifiers(arena, *subquery, visited)?;
+        }
         AstNode::ListLiteral(items) => {
             validate_handle_list(arena, items, visited)?;
         }

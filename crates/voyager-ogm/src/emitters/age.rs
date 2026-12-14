@@ -334,6 +334,20 @@ fn validate_age_node(
         AstNode::ExistsSubquery { subquery } | AstNode::CountSubquery { subquery } => {
             validate_age_node(arena, *subquery, visited)?;
         }
+        AstNode::CollectSubquery { .. } => {
+            return Err(Error::UnsupportedFeature {
+                dialect: "age".to_string(),
+                feature: "COLLECT { ... } subquery expressions - Apache AGE does not support Cypher COLLECT subqueries; run the query on Neo4j or Memgraph"
+                    .to_string(),
+            });
+        }
+        AstNode::CallSubquery { .. } => {
+            return Err(Error::UnsupportedFeature {
+                dialect: "age".to_string(),
+                feature: "CALL { ... } subquery clauses - Apache AGE does not support Cypher CALL subqueries; run the query on Neo4j, Memgraph or FalkorDB"
+                    .to_string(),
+            });
+        }
         AstNode::ListLiteral(items) => {
             for &item in items {
                 validate_age_node(arena, item, visited)?;
@@ -461,6 +475,13 @@ fn validate_age_node(
                     | QueryClause::Return(handle) => validate_age_node(arena, *handle, visited)?,
                     QueryClause::ProcedureCall(handle) => {
                         validate_age_node(arena, *handle, visited)?
+                    }
+                    QueryClause::CallSubquery(_) => {
+                        return Err(Error::UnsupportedFeature {
+                            dialect: "age".to_string(),
+                            feature: "CALL { ... } subquery clauses - Apache AGE does not support Cypher CALL subqueries; run the query on Neo4j, Memgraph or FalkorDB"
+                                .to_string(),
+                        });
                     }
                     QueryClause::Linear(_) => {}
                 }

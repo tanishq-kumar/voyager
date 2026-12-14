@@ -1,0 +1,53 @@
+{
+  "description": "batch_size is only valid when in_transactions is true.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "unwind": [
+          "batch",
+          "r"
+        ]
+      },
+      {
+        "call_subquery": {
+          "query": {
+            "projections": [
+              [
+                "expr",
+                [
+                  "ident",
+                  "r"
+                ],
+                "v"
+              ]
+            ]
+          },
+          "import": [
+            "r"
+          ],
+          "batch_size": 5
+        }
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "expr",
+              [
+                "ident",
+                "v"
+              ],
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/1/call_subquery/batch_size"
+  }
+}

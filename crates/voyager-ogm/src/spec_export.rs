@@ -408,6 +408,47 @@ fn export_procedure_call_spec(
     ]))
 }
 
+/// Serialises one anonymous `CALL` subquery clause.
+fn export_call_subquery_spec(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+) -> SpecExportResult<SpecValue> {
+    let AstNode::CallSubquery {
+        subquery,
+        import_variables,
+        in_transactions,
+        batch_size,
+    } = node(arena, handle)?
+    else {
+        return Err(unsupported(
+            "a CALL subquery clause that is not a CALL subquery node",
+        ));
+    };
+    if let Some(size) = batch_size
+        && *size > i64::MAX as u64
+    {
+        return Err(invalid(format!(
+            "CALL subquery IN TRANSACTIONS batch size {size} does not fit in a signed 64-bit integer; use at most {}",
+            i64::MAX
+        )));
+    }
+    Ok(SpecValue::Object(vec![
+        ("query".to_string(), spec_from_ast(arena, *subquery)?),
+        (
+            "import".to_string(),
+            SpecValue::Array(import_variables.iter().map(text).collect()),
+        ),
+        (
+            "in_transactions".to_string(),
+            SpecValue::Bool(*in_transactions),
+        ),
+        (
+            "batch_size".to_string(),
+            batch_size.map_or(SpecValue::Null, |size| SpecValue::Int(size as i64)),
+        ),
+    ]))
+}
+
 /// Serialises a statement whose only clause is a procedure call as a root
 /// `"call"` document, so it round-trips to the same statement.
 fn export_call_query(
@@ -572,6 +613,12 @@ fn export_pipeline_query(
                     export_procedure_call_spec(arena, *handle)?,
                 ));
             }
+            QueryClause::CallSubquery(handle) => {
+                items.push(tagged_member(
+                    "call_subquery",
+                    export_call_subquery_spec(arena, *handle)?,
+                ));
+            }
             QueryClause::Return(handle) => {
                 let members = export_return_members(arena, *handle)?;
                 items.push(tagged_member("return", SpecValue::Object(members)));
@@ -644,6 +691,9 @@ fn clause_rank(clause: &QueryClause) -> u8 {
         // kept in the pipeline, so a call-bearing statement never exports through
         // the flat keys.
         QueryClause::ProcedureCall(_) => 6,
+        // An anonymous CALL subquery is also a pipeline boundary and ranks with
+        // the procedure call for the same reason.
+        QueryClause::CallSubquery(_) => 6,
         QueryClause::Return(_) => 7,
     }
 }
@@ -687,6 +737,7 @@ fn clauses_are_canonical(arena: &QueryAstArena, clauses: &[QueryClause]) -> bool
                 }
             }
             QueryClause::ProcedureCall(_) => return false,
+            QueryClause::CallSubquery(_) => return false,
             _ => {}
         }
     }
@@ -1456,6 +1507,10 @@ fn export_expression(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportRes
         AstNode::ExistsSubquery { subquery } => Ok(SpecValue::Array(vec![
             text("exists"),
             export_subquery_payload(arena, *subquery)?,
+        ])),
+        AstNode::CollectSubquery { subquery } => Ok(SpecValue::Array(vec![
+            text("collect_subquery"),
+            spec_from_ast(arena, *subquery)?,
         ])),
         AstNode::CountSubquery { subquery } => Ok(SpecValue::Array(vec![
             text("count"),

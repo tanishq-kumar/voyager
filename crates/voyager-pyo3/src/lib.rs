@@ -1169,6 +1169,7 @@ fn is_known_expr_tag(tag: &str) -> bool {
             | "pattern_comp"
             | "exists"
             | "count"
+            | "collect_subquery"
             | "list"
             | "map"
             | "map_proj"
@@ -1808,6 +1809,25 @@ fn handle_count_tuple(
 }
 
 #[inline(never)]
+fn handle_collect_subquery_tuple(
+    builder: &mut QueryBuilder,
+    tuple: &Bound<'_, PyTuple>,
+    depth: usize,
+    path: &SpecPath,
+) -> PyResult<NodeHandle> {
+    check_spec_arity_bounded(
+        tuple,
+        path,
+        "expression 'collect_subquery'",
+        2,
+        2,
+        "[collect_subquery, query_spec]",
+    )?;
+    let sub = build_subquery_from_py(builder, &tuple.get_item(1)?, depth + 1, &path.index(1))?;
+    Ok(builder.collect_subquery_handle(sub))
+}
+
+#[inline(never)]
 fn handle_list_literal_tuple(
     builder: &mut QueryBuilder,
     tuple: &Bound<'_, PyTuple>,
@@ -2173,6 +2193,7 @@ fn handle_expr_sequence(
         "pattern_comp" => handle_pattern_comp_tuple(builder, &tuple, depth, path),
         "exists" => handle_exists_tuple(builder, &tuple, depth, path),
         "count" => handle_count_tuple(builder, &tuple, depth, path),
+        "collect_subquery" => handle_collect_subquery_tuple(builder, &tuple, depth, path),
         "list" => handle_list_literal_tuple(builder, &tuple, depth, path),
         "map" => handle_map_literal_tuple(builder, &tuple, depth, path),
         "map_proj" => handle_map_projection_tuple(builder, &tuple, depth, path),
@@ -2517,7 +2538,7 @@ fn build_path_from_py(
     };
     if let Ok(py_builder) = target.extract::<PyRef<PyQueryBuilder>>() {
         let sub = py_builder.inner.clone();
-        let (sub_arena, sub_handle) = sub.build();
+        let (sub_arena, sub_handle) = sub.try_build_unchecked().map_err(core_err_to_py)?;
         let sub_h = builder.import_subarena(sub_arena, sub_handle);
         return Ok(sub_h);
     }
@@ -2550,7 +2571,7 @@ fn build_subquery_from_py(
     };
     if let Ok(py_builder) = target.extract::<PyRef<PyQueryBuilder>>() {
         let sub = py_builder.inner.clone();
-        let (sub_arena, sub_handle) = sub.build();
+        let (sub_arena, sub_handle) = sub.try_build_unchecked().map_err(core_err_to_py)?;
         let sub_h = builder.import_subarena(sub_arena, sub_handle);
         return Ok(sub_h);
     }
@@ -2558,7 +2579,9 @@ fn build_subquery_from_py(
         let nested = py_spec_to_json_value_depth(dict.as_any(), depth)?;
         let nested_builder =
             voyager_ogm::spec::build_nested_query(&nested).map_err(spec_error_to_py)?;
-        let (nested_arena, nested_handle) = nested_builder.build();
+        let (nested_arena, nested_handle) = nested_builder
+            .try_build_unchecked()
+            .map_err(core_err_to_py)?;
         Ok(builder.import_subarena(nested_arena, nested_handle))
     } else if let Some(steps) = as_spec_sequence(spec) {
         let mut err: Option<PyErr> = None;
@@ -3678,6 +3701,63 @@ impl PyQueryBuilder {
 
     fn yield_items(&mut self, items: Vec<String>) {
         self.inner.yield_items(items);
+    }
+
+    /// Appends an anonymous `CALL [(imports)] { ... } [IN TRANSACTIONS [OF n ROWS]]`
+    /// clause.
+    ///
+    /// The body is a complete query built in its own builder, so it may read
+    /// only the names listed in `import_vars`. `batch_size` is only valid with
+    /// `in_transactions` and must be a positive integer that fits in a signed
+    /// 64-bit integer; a boolean, zero, a negative value or a larger integer
+    /// raises `INVALID_CLAUSE`.
+    #[pyo3(signature = (subquery, import_vars=vec![], in_transactions=false, batch_size=None))]
+    fn call_subquery(
+        &mut self,
+        subquery: &Bound<'_, PyAny>,
+        import_vars: Vec<String>,
+        in_transactions: bool,
+        batch_size: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let batch_size = match batch_size {
+            Some(value) => {
+                if value.is_instance_of::<PyBool>() {
+                    return Err(make_voyager_err(
+                        voyager_ogm::ErrorCode::InvalidClause,
+                        "batch_size must be a positive integer, not a boolean".to_string(),
+                    ));
+                }
+                let size: i64 = value.extract().map_err(|_| {
+                    make_voyager_err(
+                        voyager_ogm::ErrorCode::InvalidClause,
+                        "batch_size must be a positive integer that fits in a signed 64-bit integer"
+                            .to_string(),
+                    )
+                })?;
+                if size <= 0 {
+                    return Err(make_voyager_err(
+                        voyager_ogm::ErrorCode::InvalidClause,
+                        "IN TRANSACTIONS batch size must be a positive integer".to_string(),
+                    ));
+                }
+                Some(size as u64)
+            }
+            None => None,
+        };
+        let sub = build_subquery_from_py(&mut self.inner, subquery, 0, &SpecPath::fluent())?;
+        if in_transactions {
+            self.inner
+                .call_subquery_in_transactions_handle(sub, import_vars, batch_size);
+        } else {
+            if batch_size.is_some() {
+                return Err(make_voyager_err(
+                    voyager_ogm::ErrorCode::InvalidClause,
+                    "batch_size is only valid for CALL { ... } IN TRANSACTIONS; drop batch_size or set in_transactions=true".to_string(),
+                ));
+            }
+            self.inner.call_subquery_handle(sub, import_vars);
+        }
+        self.take_builder_error()
     }
 
     #[allow(clippy::too_many_arguments)]

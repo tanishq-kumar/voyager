@@ -144,8 +144,35 @@
       },
       "additionalProperties": false
     },
+    "CallSubquerySpec": {
+      "description": "One anonymous CALL subquery clause: CALL [(imports)] { query } [IN TRANSACTIONS [OF batch_size ROWS]]. query is a complete query spec object; import lists the outer variables the body may read and defaults to []; in_transactions defaults to false; batch_size is a positive integer and is only valid when in_transactions is true. A body with a RETURN must be followed by a return or mutation pipeline item; a write-only unit body may end the pipeline.",
+      "type": "object",
+      "required": ["query"],
+      "properties": {
+        "query": {
+          "description": "Complete query spec run inside the CALL subquery.",
+          "$ref": "#/$defs/QuerySpec"
+        },
+        "import": {
+          "description": "Outer variable names imported into the subquery scope. Missing or null means no imports.",
+          "type": ["array", "null"],
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "in_transactions": {
+          "description": "Run the body in batched sub-transactions. Missing or null means false.",
+          "type": ["boolean", "null"]
+        },
+        "batch_size": {
+          "description": "Rows per IN TRANSACTIONS batch: a positive integer that fits in a signed 64-bit integer. Missing or null means the engine default. It is only valid when in_transactions is true.",
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 9223372036854775807
+        }
+      },
+      "additionalProperties": false
+    },
     "PipelineItem": {
-      "description": "One clause in an ordered pipeline, tagged by its single key: load_csv, unwind, match, linear, with, mutation, call, or return.",
+      "description": "One clause in an ordered pipeline, tagged by its single key: load_csv, unwind, match, linear, with, mutation, call, call_subquery, or return.",
       "oneOf": [
         {
           "type": "object",
@@ -187,6 +214,12 @@
           "type": "object",
           "required": ["call"],
           "properties": { "call": { "$ref": "#/$defs/ProcedureCallSpec" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["call_subquery"],
+          "properties": { "call_subquery": { "$ref": "#/$defs/CallSubquerySpec" } },
           "additionalProperties": false
         },
         {
@@ -926,6 +959,16 @@
           "prefixItems": [
             { "type": "string", "const": "count" },
             { "$ref": "#/$defs/SubqueryPayload" }
+          ],
+          "minItems": 2,
+          "items": false
+        },
+        {
+          "description": "List-collecting subquery: ['collect_subquery', query_spec]. The nested query must return exactly one column and must not contain a mutation.",
+          "type": "array",
+          "prefixItems": [
+            { "type": "string", "const": "collect_subquery" },
+            { "$ref": "#/$defs/QuerySpec" }
           ],
           "minItems": 2,
           "items": false

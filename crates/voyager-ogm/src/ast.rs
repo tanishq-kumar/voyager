@@ -1411,6 +1411,9 @@ pub enum QueryClause {
     Mutation(NodeHandle),
     /// Procedure call handle (`CALL <proc>(args) YIELD ...`) inside a pipeline.
     ProcedureCall(NodeHandle),
+    /// Anonymous subquery call handle (`CALL [(imports)] { ... } [IN TRANSACTIONS ...]`)
+    /// inside a pipeline.
+    CallSubquery(NodeHandle),
     /// Final `RETURN` projection handle.
     Return(NodeHandle),
 }
@@ -1427,6 +1430,7 @@ impl QueryClause {
             | Self::With(handle)
             | Self::Mutation(handle)
             | Self::ProcedureCall(handle)
+            | Self::CallSubquery(handle)
             | Self::Return(handle) => handle,
         }
     }
@@ -1534,6 +1538,29 @@ pub enum AstNode {
     CountSubquery {
         /// Target subquery handle (PathChain, MatchClause, or QueryStatement)
         subquery: NodeHandle,
+    },
+    /// Scalar list-collecting subquery expression:
+    /// `COLLECT { MATCH ... RETURN expr ORDER BY ... LIMIT ... }`.
+    CollectSubquery {
+        /// Handle to a `QueryStatement` or `UnionStatement` returning exactly
+        /// one column and containing no mutations.
+        subquery: NodeHandle,
+    },
+    /// Anonymous `CALL` subquery clause:
+    /// `CALL [(imports)] { ... } [IN TRANSACTIONS [OF n ROWS]]`.
+    CallSubquery {
+        /// Handle to a `QueryStatement` or `UnionStatement`.
+        subquery: NodeHandle,
+        /// Outer variables explicitly imported into the subquery scope.
+        import_variables: Vec<String>,
+        /// Whether the subquery runs in batched sub-transactions.
+        in_transactions: bool,
+        /// Optional batch size (`OF n ROWS`); only valid with `in_transactions`.
+        ///
+        /// A value above [`i64::MAX`] is rejected by the emitters and the Query
+        /// Spec exporter with a coded error, so a hand-built node can never emit
+        /// or export a negative batch size.
+        batch_size: Option<u64>,
     },
     /// Explicit list literal of expressions: `[expr1, expr2, ...]`.
     ListLiteral(Vec<NodeHandle>),
@@ -1797,6 +1824,11 @@ impl AstNode {
     /// Iterates over all procedure call handles in pipeline order.
     pub fn query_procedure_calls(&self) -> impl Iterator<Item = NodeHandle> + '_ {
         self.query_clause_handles(|clause| matches!(clause, QueryClause::ProcedureCall(_)))
+    }
+
+    /// Iterates over all anonymous `CALL` subquery handles in pipeline order.
+    pub fn query_call_subqueries(&self) -> impl Iterator<Item = NodeHandle> + '_ {
+        self.query_clause_handles(|clause| matches!(clause, QueryClause::CallSubquery(_)))
     }
 
     /// Returns the handle of the first `RETURN` clause in this statement's

@@ -1,0 +1,83 @@
+{
+  "description": "Write-only CALL subquery with IN TRANSACTIONS OF n ROWS importing one variable and closing with a RETURN.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "unwind": [
+          "batch",
+          "r"
+        ]
+      },
+      {
+        "call_subquery": {
+          "query": {
+            "mutations": [
+              [
+                "create",
+                [
+                  [
+                    [
+                      "node",
+                      null,
+                      [
+                        "Event"
+                      ],
+                      {
+                        "v": [
+                          "ident",
+                          "r"
+                        ]
+                      }
+                    ]
+                  ]
+                ]
+              ]
+            ]
+          },
+          "import": [
+            "r"
+          ],
+          "in_transactions": true,
+          "batch_size": 100
+        }
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "expr",
+              [
+                "ident",
+                "r"
+              ],
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "UNWIND $batch AS r CALL { WITH r CREATE (:Event {v: r}) } IN TRANSACTIONS OF 100 ROWS RETURN r",
+      "parameters": {}
+    },
+    "cypher_25": {
+      "statement": "UNWIND $batch AS r CALL (r) { CREATE (:Event {v: r}) } IN TRANSACTIONS OF 100 ROWS RETURN r",
+      "parameters": {}
+    },
+    "age": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "iso_gql": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

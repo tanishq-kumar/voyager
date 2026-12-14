@@ -1,0 +1,38 @@
+{
+  "description": "A COLLECT subquery may not contain a mutation.",
+  "spec": {
+    "spec_version": 1,
+    "projections": [
+      [
+        "expr",
+        [
+          "collect_subquery",
+          {
+            "mutations": [
+              [
+                "create",
+                [
+                  [
+                    [
+                      "node",
+                      null,
+                      [
+                        "Event"
+                      ]
+                    ]
+                  ]
+                ]
+              ]
+            ]
+          }
+        ],
+        "c"
+      ]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1"
+  }
+}

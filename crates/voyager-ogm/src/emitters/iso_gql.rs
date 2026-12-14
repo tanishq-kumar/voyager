@@ -716,6 +716,14 @@ impl IsoGqlEmitter {
                 self.buffer.push_str(" }");
                 Ok(())
             }
+            AstNode::CollectSubquery { .. } => Err(Error::UnsupportedFeature {
+                dialect: "iso_gql".to_string(),
+                feature: "COLLECT { ... } subquery expressions (ISO GQL has no COLLECT subquery form; use the Cypher-family dialects or aggregate with a list aggregation)"
+                    .to_string(),
+            }),
+            AstNode::CallSubquery { .. } => Err(Error::AstInvariantViolation(
+                "a CALL subquery clause reached the ISO GQL expression emitter; it is a pipeline clause, not an expression".to_string(),
+            )),
             AstNode::ListLiteral(items) => {
                 self.buffer.push('[');
                 for (i, &item) in items.iter().enumerate() {
@@ -791,6 +799,8 @@ impl IsoGqlEmitter {
             AstNode::QueryStatement { .. } | AstNode::UnionStatement { .. } => {
                 let mut nested_emitter = IsoGqlEmitter::new().without_execution_mode();
                 nested_emitter.param_counter = self.param_counter;
+                nested_emitter.parameters = self.parameters.clone();
+                nested_emitter.preserve_state = true;
                 let compiled = nested_emitter.visit_query(arena, handle)?;
                 self.buffer.push_str(&compiled.statement);
                 self.param_counter = nested_emitter.param_counter;
@@ -1315,6 +1325,77 @@ impl IsoGqlEmitter {
         }
     }
 
+    /// Writes a `CALL (<vars>) { ... }` clause.
+    ///
+    /// ISO GQL uses the variable-scope form and has no `IN TRANSACTIONS`.
+    fn emit_call_subquery(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+        let AstNode::CallSubquery {
+            subquery,
+            import_variables,
+            in_transactions,
+            batch_size,
+        } = arena.get(handle)?
+        else {
+            return Err(Error::AstInvariantViolation(format!(
+                "Expected CallSubquery, got {:?}",
+                arena.get(handle)?
+            )));
+        };
+        if let Some(size) = batch_size
+            && *size > i64::MAX as u64
+        {
+            return Err(Error::InvalidClause(format!(
+                "IN TRANSACTIONS batch size {size} does not fit in a signed 64-bit integer; use at most {}",
+                i64::MAX
+            )));
+        }
+        if *in_transactions {
+            return Err(Error::UnsupportedFeature {
+                dialect: "iso_gql".to_string(),
+                feature: "CALL { ... } IN TRANSACTIONS (ISO GQL has no sub-transaction batching)"
+                    .to_string(),
+            });
+        }
+        self.buffer.push_str("CALL (");
+        self.buffer.push_str(&import_variables.join(", "));
+        self.buffer.push_str(") {");
+        let start = self.buffer.len();
+        self.emit_subquery_body(arena, *subquery)?;
+        let body = self.buffer.split_off(start);
+        self.buffer.push(' ');
+        self.buffer.push_str(body.trim_start());
+        self.buffer.push_str(" }");
+        Ok(())
+    }
+
+    /// Binds the names a `CALL` subquery body returns into the emitter scope.
+    fn bind_call_subquery_outputs(
+        &mut self,
+        arena: &QueryAstArena,
+        subquery: NodeHandle,
+    ) -> Result<()> {
+        let output_query = match arena.get(subquery)? {
+            AstNode::UnionStatement { queries, .. } => queries.first().copied(),
+            AstNode::QueryStatement { .. } => Some(subquery),
+            _ => None,
+        };
+        let Some(output_query) = output_query else {
+            return Ok(());
+        };
+        let Some(return_clause) = arena.get(output_query)?.query_return_clause() else {
+            return Ok(());
+        };
+        let AstNode::ReturnClause { projections, .. } = arena.get(return_clause)? else {
+            return Ok(());
+        };
+        let names: Vec<String> = projections
+            .iter()
+            .filter_map(|projection| projection_output_name(arena, projection))
+            .collect();
+        self.bind_names(names);
+        Ok(())
+    }
+
     fn emit_unwind(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
         let node = arena.get(handle)?;
         if let AstNode::UnwindClause { expression, alias } = node {
@@ -1662,6 +1743,17 @@ impl AstVisitor for IsoGqlEmitter {
                             arena.get(call_handle)?
                         {
                             self.bind_names(crate::emitters::yield_item_output_names(yield_items));
+                        }
+                    }
+                    QueryClause::CallSubquery(call_handle) => {
+                        self.emit_read_barrier();
+                        if has_emitted {
+                            self.buffer.push(' ');
+                        }
+                        has_emitted = true;
+                        self.emit_call_subquery(arena, call_handle)?;
+                        if let AstNode::CallSubquery { subquery, .. } = arena.get(call_handle)? {
+                            self.bind_call_subquery_outputs(arena, *subquery)?;
                         }
                     }
                     QueryClause::Return(ret_handle) => {

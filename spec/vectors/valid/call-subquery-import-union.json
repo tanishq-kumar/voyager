@@ -1,0 +1,100 @@
+{
+  "description": "CALL subquery whose body is a UNION ALL over an imported variable; the legacy dialects import with WITH in each branch.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "unwind": [
+          "batch",
+          "r"
+        ]
+      },
+      {
+        "call_subquery": {
+          "query": {
+            "union_all": [
+              {
+                "projections": [
+                  [
+                    "expr",
+                    [
+                      "ident",
+                      "r"
+                    ],
+                    "v"
+                  ]
+                ]
+              },
+              {
+                "projections": [
+                  [
+                    "expr",
+                    [
+                      "bin",
+                      "add",
+                      [
+                        "ident",
+                        "r"
+                      ],
+                      [
+                        "lit",
+                        1
+                      ]
+                    ],
+                    "v"
+                  ]
+                ]
+              }
+            ]
+          },
+          "import": [
+            "r"
+          ]
+        }
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "expr",
+              [
+                "ident",
+                "v"
+              ],
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "UNWIND $batch AS r CALL { WITH r RETURN r AS v UNION ALL WITH r RETURN r + $__v0 AS v } RETURN v",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "cypher_25": {
+      "statement": "UNWIND $batch AS r CALL (r) { RETURN r AS v UNION ALL  RETURN r + $__v0 AS v } RETURN v",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "age": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "iso_gql": {
+      "statement": "UNWIND $batch AS r CALL (r) { RETURN r AS v UNION ALL  RETURN r + $__v0 AS v } RETURN v",
+      "parameters": {
+        "__v0": 1
+      }
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

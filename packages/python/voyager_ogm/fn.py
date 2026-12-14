@@ -6,7 +6,7 @@ temporal math, existential/count subqueries, and conditional branching.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from voyager_ogm.expressions import (
     AggregationExpr,
@@ -16,6 +16,9 @@ from voyager_ogm.expressions import (
     SubqueryExpr,
     to_expression,
 )
+
+if TYPE_CHECKING:
+    from voyager_ogm.query import Query
 
 
 # String Functions
@@ -419,6 +422,18 @@ def count(subquery_or_expr: Any) -> Expression:
 def collect_distinct(expr: Any) -> AggregationExpr:
     """Emits the `COLLECT(DISTINCT expr)` column aggregation in a projection."""
     return AggregationExpr(to_expression(expr), func="collect_distinct")
+
+
+def collect_subquery(subquery: Query) -> SubqueryExpr:
+    """Emits a scalar list-collecting subquery `COLLECT { MATCH ... RETURN ... }`.
+
+    The subquery must return exactly one column and may not contain a write
+    clause. It sees the outer query's variables, so it can correlate on a bound
+    name.
+    """
+    if _has_mutations(subquery):
+        raise ValueError("Subqueries do not support mutating clauses (CREATE/MERGE/SET/DELETE)")
+    return SubqueryExpr("collect_subquery", subquery)
 
 
 def case(operand: Any | None = None) -> CaseBuilder:

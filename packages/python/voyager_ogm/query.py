@@ -26,6 +26,7 @@ from voyager_ogm.expressions import (
     LiteralExpr,
     ParamExpr,
     PropExpr,
+    SubqueryExpr,
     UnaryExpr,
     WildcardExpr,
     _ExpressionBase,
@@ -717,6 +718,18 @@ class Query:
 
         return fn_count(subquery_or_expr)
 
+    @staticmethod
+    def collect_subquery(subquery: Query) -> SubqueryExpr:
+        """Creates a scalar list-collecting subquery `COLLECT { MATCH ... RETURN ... }`.
+
+        The subquery must return exactly one column and may not contain a write
+        clause. It sees the outer query's variables, so it can correlate on a
+        bound name.
+        """
+        from voyager_ogm.fn import collect_subquery as fn_collect_subquery
+
+        return fn_collect_subquery(subquery)
+
     def _start_match_clause(self, optional: bool = False) -> None:
         if optional:
             self._native.optional_match()
@@ -1133,6 +1146,47 @@ class Query:
             key: _procedure_argument(value) for key, value in kwargs.items()
         }
         q._native.call_procedure(procedure_name, arg_literals, kwarg_values)
+        return q
+
+    @hybridmethod
+    def call_subquery(
+        self: Query | type[Query],
+        subquery: Query,
+        *,
+        import_vars: Sequence[str] = (),
+        in_transactions: bool = False,
+        batch_size: int | None = None,
+    ) -> Query:
+        """Starts or appends an anonymous `CALL { ... }` subquery clause.
+
+        The subquery body sees only the outer variables named in ``import_vars``;
+        its RETURN columns become names that later clauses may read. A write-only
+        body with no RETURN is a unit subquery and binds nothing. Every RETURN
+        column in a returning body needs an explicit alias and the body may not
+        use ``RETURN *``. A ``where()`` written after ``call_subquery()``
+        filters the call's rows before the next clause.
+
+        Args:
+            subquery: The complete query to run inside the CALL subquery.
+            import_vars: Outer variable names to make visible inside the body.
+            in_transactions: Runs the body in batched sub-transactions. Neo4j
+                accepts this only in an implicit (auto-commit) transaction.
+            batch_size: Rows per batch for ``IN TRANSACTIONS``. It must be a
+                positive integer and is only valid with ``in_transactions``.
+
+        Returns:
+            The Query instance chained with the CALL subquery clause.
+        """
+        if isinstance(self, type):
+            q = self()
+        else:
+            q = self
+        q._native.call_subquery(
+            subquery,
+            [str(name) for name in import_vars],
+            in_transactions,
+            batch_size,
+        )
         return q
 
     @hybridmethod
@@ -2474,7 +2528,9 @@ class Query:
         :meth:`union_all` call raises ``INVALID_CLAUSE``. A whole-union
         :meth:`order_by` names an output column only, for example
         ``order_by("name")``. Mixing ``union()`` and :meth:`union_all` in one
-        chain raises ``INVALID_CLAUSE``.
+        chain raises ``INVALID_CLAUSE``. Branch variable scope is checked when
+        the query is compiled, so a branch may read a variable imported by an
+        enclosing ``CALL`` subquery.
 
         Args:
             other: A complete :class:`Query` whose final clause is ``RETURN``.

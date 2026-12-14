@@ -547,6 +547,180 @@ impl CypherEmitter {
         Ok(())
     }
 
+    /// Writes a `CALL { ... }` / `CALL (<vars>) { ... }` clause, including an
+    /// optional `IN TRANSACTIONS [OF n ROWS]` suffix.
+    fn emit_call_subquery(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+        let AstNode::CallSubquery {
+            subquery,
+            import_variables,
+            in_transactions,
+            batch_size,
+        } = arena.get(handle)?
+        else {
+            return Err(Error::AstInvariantViolation(format!(
+                "expected a CallSubquery clause, got {:?}",
+                arena.get(handle)?
+            )));
+        };
+        if let Some(size) = batch_size
+            && *size > i64::MAX as u64
+        {
+            return Err(Error::InvalidClause(format!(
+                "IN TRANSACTIONS batch size {size} does not fit in a signed 64-bit integer; use at most {}",
+                i64::MAX
+            )));
+        }
+        if self.falkordb && *in_transactions {
+            return Err(Error::UnsupportedFeature {
+                dialect: "falkordb".to_string(),
+                feature: "CALL { ... } IN TRANSACTIONS (FalkorDB does not support batched sub-transactions)"
+                    .to_string(),
+            });
+        }
+        self.buffer.push_str("CALL ");
+        if self.cypher_25 {
+            self.buffer.push('(');
+            self.emit_ident_list(import_variables);
+            self.buffer.push_str(") {");
+            let start = self.buffer.len();
+            self.emit_subquery_body(arena, *subquery)?;
+            let body = self.buffer.split_off(start);
+            self.buffer.push(' ');
+            self.buffer.push_str(body.trim_start());
+            self.buffer.push_str(" }");
+        } else {
+            self.buffer.push('{');
+            self.emit_legacy_call_subquery_body(arena, *subquery, import_variables)?;
+            self.buffer.push_str(" }");
+        }
+        if *in_transactions {
+            self.buffer.push_str(" IN TRANSACTIONS");
+            if let Some(batch_size) = batch_size {
+                self.buffer.push_str(&format!(" OF {batch_size} ROWS"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates a nested emitter with the same dialect and generated-parameter state.
+    ///
+    /// `preserve_state` is set so the nested `visit_query` does not reset the
+    /// shared `param_counter` to zero and the body continues the enclosing
+    /// query's generated `$__v<n>` numbering. The enclosing parameter map is
+    /// copied in so a value produced inside the body can never overwrite an
+    /// outer literal that happened to get the same name.
+    fn nested_subquery_emitter(&self) -> CypherEmitter {
+        let mut nested = CypherEmitter::new().without_execution_mode();
+        nested.age_label_predicates = self.age_label_predicates;
+        nested.age_aggregates = self.age_aggregates;
+        nested.age_where_pushed_predicates = self.age_where_pushed_predicates;
+        nested.age_pattern_variable_counter = self.age_pattern_variable_counter;
+        nested.age_comprehension_variable_counter = self.age_comprehension_variable_counter;
+        nested.falkordb = self.falkordb;
+        nested.cypher_25 = self.cypher_25;
+        nested.dialect_name = self.dialect_name;
+        nested.name_only_render = self.name_only_render;
+        nested.param_counter = self.param_counter;
+        nested.parameters = self.parameters.clone();
+        nested.preserve_state = true;
+        nested
+    }
+
+    /// Writes the body of an openCypher `CALL { ... }` clause.
+    ///
+    /// The legacy form imports variables with a `WITH` inside the subquery. A
+    /// `UNION` body needs that `WITH` in *each* branch, so the branches are
+    /// emitted separately instead of delegating the whole union to one nested
+    /// emitter.
+    fn emit_legacy_call_subquery_body(
+        &mut self,
+        arena: &QueryAstArena,
+        subquery: NodeHandle,
+        import_variables: &[String],
+    ) -> Result<()> {
+        if let AstNode::UnionStatement {
+            queries,
+            all,
+            order_by,
+            skip,
+            limit,
+            ..
+        } = arena.get(subquery)?
+        {
+            if !order_by.is_empty() || skip.is_some() || limit.is_some() {
+                return Err(Error::UnsupportedFeature {
+                    dialect: self.dialect_name.to_string(),
+                    feature: "a whole-UNION ORDER BY/SKIP/LIMIT inside `CALL { ... }`; apply the ordering and pagination to the outer query instead"
+                        .to_string(),
+                });
+            }
+            let mut branches = Vec::with_capacity(queries.len());
+            for &branch in queries {
+                let mut nested = self.nested_subquery_emitter();
+                let start = self.buffer.len();
+                if !import_variables.is_empty() {
+                    self.buffer.push_str("WITH ");
+                    self.emit_ident_list(import_variables);
+                    self.buffer.push(' ');
+                }
+                let compiled = nested.visit_query(arena, branch)?;
+                self.param_counter = nested.param_counter;
+                self.age_pattern_variable_counter = nested.age_pattern_variable_counter;
+                self.age_comprehension_variable_counter = nested.age_comprehension_variable_counter;
+                self.buffer.push_str(compiled.statement.trim());
+                branches.push(self.buffer.split_off(start));
+                self.parameters.extend(compiled.parameters);
+            }
+            self.buffer.push(' ');
+            self.buffer
+                .push_str(&branches.join(if *all { " UNION ALL " } else { " UNION " }));
+            return Ok(());
+        }
+        self.buffer.push(' ');
+        if !import_variables.is_empty() {
+            self.buffer.push_str("WITH ");
+            self.emit_ident_list(import_variables);
+            self.buffer.push(' ');
+        }
+        let start = self.buffer.len();
+        self.emit_subquery_body(arena, subquery)?;
+        let body = self.buffer.split_off(start);
+        self.buffer.push_str(body.trim_start());
+        Ok(())
+    }
+
+    /// Binds the names a `CALL` subquery body returns into the emitter scope.
+    ///
+    /// A unit subquery binds nothing. A union body uses the first branch's
+    /// RETURN columns, which scope validation already requires every branch to
+    /// match.
+    fn bind_call_subquery_outputs(
+        &mut self,
+        arena: &QueryAstArena,
+        subquery: NodeHandle,
+    ) -> Result<()> {
+        let output_query = match arena.get(subquery)? {
+            AstNode::UnionStatement { queries, .. } => queries.first().copied(),
+            AstNode::QueryStatement { .. } => Some(subquery),
+            _ => None,
+        };
+        let Some(output_query) = output_query else {
+            return Ok(());
+        };
+        let Some(return_clause) = arena.get(output_query)?.query_return_clause() else {
+            return Ok(());
+        };
+        let AstNode::ReturnClause { projections, .. } = arena.get(return_clause)? else {
+            return Ok(());
+        };
+        let names: Vec<String> = projections
+            .iter()
+            .filter_map(|projection| projection_output_name(arena, projection))
+            .collect();
+        self.bind_names(names);
+        Ok(())
+    }
+
     /// Writes a `CALL <namespace>.<procedure>(<args>) [YIELD ...]` clause.
     ///
     /// Names, arguments and yield entries are validated by
@@ -1491,6 +1665,21 @@ impl CypherEmitter {
                 self.buffer.push_str(" }");
                 Ok(())
             }
+            AstNode::CollectSubquery { subquery } => {
+                if self.falkordb {
+                    return Err(Error::UnsupportedFeature {
+                        dialect: "falkordb".to_string(),
+                        feature: "COLLECT { ... } subquery expressions (FalkorDB does not support \
+                                  COLLECT subqueries; collect the rows with COLLECT(...) over a \
+                                  pattern comprehension or run the query on Neo4j or Memgraph)"
+                            .to_string(),
+                    });
+                }
+                self.buffer.push_str("COLLECT { ");
+                self.emit_subquery_body(arena, *subquery)?;
+                self.buffer.push_str(" }");
+                Ok(())
+            }
             AstNode::ListLiteral(items) => {
                 self.buffer.push('[');
                 for (i, &item) in items.iter().enumerate() {
@@ -1574,18 +1763,7 @@ impl CypherEmitter {
                 self.emit_match_clause(arena, *optional, paths, *where_clause)?;
             }
             AstNode::QueryStatement { .. } | AstNode::UnionStatement { .. } => {
-                let mut nested_emitter = CypherEmitter::new().without_execution_mode();
-                nested_emitter.age_label_predicates = self.age_label_predicates;
-                nested_emitter.age_aggregates = self.age_aggregates;
-                nested_emitter.age_where_pushed_predicates = self.age_where_pushed_predicates;
-                nested_emitter.age_pattern_variable_counter = self.age_pattern_variable_counter;
-                nested_emitter.age_comprehension_variable_counter =
-                    self.age_comprehension_variable_counter;
-                nested_emitter.falkordb = self.falkordb;
-                nested_emitter.cypher_25 = self.cypher_25;
-                nested_emitter.dialect_name = self.dialect_name;
-                nested_emitter.name_only_render = self.name_only_render;
-                nested_emitter.param_counter = self.param_counter;
+                let mut nested_emitter = self.nested_subquery_emitter();
                 let compiled = nested_emitter.visit_query(arena, handle)?;
                 self.buffer.push_str(&compiled.statement);
                 self.param_counter = nested_emitter.param_counter;
@@ -2880,6 +3058,21 @@ impl AstVisitor for CypherEmitter {
                                 self.bind_names(crate::emitters::yield_item_output_names(
                                     yield_items,
                                 ));
+                            }
+                        }
+                        QueryClause::CallSubquery(call_handle) => {
+                            self.emit_read_barrier();
+                            if has_emitted {
+                                self.buffer.push(' ');
+                            }
+                            has_emitted = true;
+                            can_attach_where = false;
+                            self.last_filter_fallback = None;
+                            self.emit_call_subquery(arena, call_handle)?;
+                            if let AstNode::CallSubquery { subquery, .. } =
+                                arena.get(call_handle)?
+                            {
+                                self.bind_call_subquery_outputs(arena, *subquery)?;
                             }
                         }
                         QueryClause::Return(ret_handle) => {

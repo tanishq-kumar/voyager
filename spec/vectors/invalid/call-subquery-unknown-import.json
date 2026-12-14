@@ -1,0 +1,52 @@
+{
+  "description": "A CALL subquery may only import a variable that an earlier clause binds.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "unwind": [
+          "batch",
+          "r"
+        ]
+      },
+      {
+        "call_subquery": {
+          "query": {
+            "projections": [
+              [
+                "expr",
+                [
+                  "lit",
+                  1
+                ],
+                "v"
+              ]
+            ]
+          },
+          "import": [
+            "zz"
+          ]
+        }
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "expr",
+              [
+                "ident",
+                "v"
+              ],
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/1/call_subquery/import/0"
+  }
+}

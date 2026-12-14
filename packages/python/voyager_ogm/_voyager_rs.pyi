@@ -177,6 +177,13 @@ class NativeQueryBuilder:
         kwargs: dict[str, object] | None = None,
     ) -> None: ...
     def yield_items(self, items: list[str]) -> None: ...
+    def call_subquery(
+        self,
+        subquery: object,
+        import_vars: Sequence[str] = ...,
+        in_transactions: bool = False,
+        batch_size: int | None = None,
+    ) -> None: ...
     def fulltext_search(
         self,
         dialect: str,

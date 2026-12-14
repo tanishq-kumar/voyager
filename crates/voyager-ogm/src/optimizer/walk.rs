@@ -217,6 +217,10 @@ pub(crate) fn rewrite_expression(
             rewriter.rewrite_subquery(arena, subquery)?;
             rewriter.rewrite_node(arena, handle)
         }
+        AstNode::CollectSubquery { subquery } => {
+            rewriter.rewrite_subquery(arena, subquery)?;
+            rewriter.rewrite_node(arena, handle)
+        }
         AstNode::CountSubquery { subquery } => {
             rewriter.rewrite_subquery(arena, subquery)?;
             rewriter.rewrite_node(arena, handle)
@@ -305,6 +309,12 @@ pub(crate) fn rewrite_expression(
         | AstNode::Literal(_)
         | AstNode::Identifier(_)
         | AstNode::Parameter(_)
+        | AstNode::CallSubquery {
+            subquery: _,
+            import_variables: _,
+            in_transactions: _,
+            batch_size: _,
+        }
         | AstNode::UnwindClause {
             expression: _,
             alias: _,

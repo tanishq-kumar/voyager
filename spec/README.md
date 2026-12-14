@@ -133,7 +133,7 @@ omitting the key. This covers root `spec_revision`, `load_csv`, `projections`,
 `execution_mode`; match
 `spec_revision`, `optional`, `path_mode`, `path_variable` and `where`;
 with-clause `spec_revision`, `distinct`, `where`, `order_by`, `skip` and
-`limit`; a procedure call's `arguments` and `yield`; a pipeline `return`
+`limit`; a procedure call's `arguments` and `yield`; a `call_subquery` item's `import`, `in_transactions` and `batch_size`; a pipeline `return`
 clause's `distinct`, `order_by`, `skip` and `limit`;
 the optional node and edge path-step items; and
 the nullable expression positions (`case` operand and else branch, `list_comp`
@@ -481,6 +481,7 @@ Expression trees used in `where`, `set`, and projections support fine-grained op
 | **Map Projection** | `["map_proj", target, [element, ...]]` | Map projection over a bound variable. `target` must be a variable identifier (`["ident", name]`, a node, a relationship, or a WITH/UNWIND-bound value); any other expression is `INVALID_SPEC` at the target pointer (`/…/1`). `elements` is non-empty and each element is one of `["prop", name]` (`.name`), `["entry", key, expr]` (`key: expr`) or `["all"]` (`.*`); output keys and `.*` may not repeat. Cypher-family engines emit `target {.name, .*, key: expr}`; ISO GQL rejects it with `UNSUPPORTED_FEATURE`; SQL/PGQ and DuckPGQ emit a JSON object constructor and reject `["all"]` with `UNSUPPORTED_FEATURE`. The aggregate rule and the Apache AGE null-target difference from Map Literal apply. |
 | **Subquery Exists**| `["exists", subquery_spec]` | Existential graph subquery |
 | **Subquery Count** | `["count", subquery_spec]` | Scalar subquery count |
+| **Subquery Collect** | `["collect_subquery", query_spec]` | List-collecting subquery `COLLECT { ... }`. The payload is a complete query spec object that must return exactly one column and must not contain a mutation; the outer query's variables are visible inside, so the body may correlate on a bound name. `RETURN *` is not allowed in the body because the output name would not be statically known. `cypher` (Neo4j and Memgraph) and `cypher_25` emit the Cypher form; `falkordb`, `iso_gql`, `age`, `sql_pgq` and `duck_pgq` return `UNSUPPORTED_FEATURE`. |
 | **Alias** | `["alias", inner, alias_name]` | Projection aliasing (only meaningful in projections) |
 
 The recursive payload positions are fully typed:
@@ -492,6 +493,8 @@ The recursive payload positions are fully typed:
   `path` is a path-step list (the same shape as a `matches[i].paths` entry).
 - An `exists` or `count` payload is either a nested query spec object (the same
   shape as the root document, with `spec_version` optional) or a path-step list.
+- A `collect_subquery` payload is a complete query spec object (not a path-step
+  list); a non-object is `INVALID_SPEC` at `/.../1`.
 - `["lit", value]` accepts any JSON value.
 - `["map", entries]` is an explicit expression map, not a nested query spec. A JSON
   object in an expression position keeps its object-wrapped-expression meaning
@@ -771,7 +774,7 @@ single-key tagged object, and clauses emit in list order:
 
 That document compiles to `MATCH (p:Person) WITH p MATCH (q:Person) RETURN
 p.name, q.name`. The tagged items are `load_csv`, `unwind`, `match`, `linear`,
-`with`, `mutation`, `call`, and `return`. `unwind` accepts either a parameter-name
+`with`, `mutation`, `call`, `call_subquery`, and `return`. `unwind` accepts either a parameter-name
 string or a full expression, so `{"unwind": [["prop", "p", "tags"], "tag"]}`
 compiles to `UNWIND p.tags AS tag`. The `return` item carries `projections` and
 the optional `distinct`, `order_by`, `skip`, and `limit`, and it must be the
@@ -788,6 +791,34 @@ mutation or `return` item after it is rejected at `/pipeline/<i>` with the same
 "a query ending in WITH needs root projections" message as the flat rule.
 Scope errors inside a pipeline carry a JSON Pointer below the offending item's
 `/pipeline/<i>` prefix.
+
+A `call_subquery` item is an anonymous `CALL [(imports)] { query }` clause:
+
+```json
+{"call_subquery": {"query": {"matches": []}, "import": ["p"], "in_transactions": false, "batch_size": null}}
+```
+
+`query` is required and is a complete query spec object. `import` defaults to
+`[]` and lists the outer variables the body may read; an unknown or duplicate
+import is `INVALID_SPEC` at `/pipeline/<i>/call_subquery/import/<j>`. The body's
+RETURN aliases are bound for later clauses and must not shadow an outer name; a
+shadowing alias is `INVALID_SPEC` at `/pipeline/<i>/call_subquery/query`. Every
+RETURN column in the body needs an explicit alias and the body may not use
+`RETURN *`. A body with a RETURN must be followed by a `return` or `mutation`
+item, otherwise it is `INVALID_SPEC` at `/pipeline/<i>/call_subquery`. A unit
+body may end the pipeline, but a unit body followed only by `linear` items (a
+`filter` or `let` tail, including the filter a post-call `.where()` lowers to)
+is `INVALID_SPEC` at `/pipeline/<i>/call_subquery` because the statement would
+end in `WITH * WHERE`/`FILTER`. An empty `query` object or an empty body
+`pipeline` is rejected as `INVALID_SPEC` at the nested pointer.
+`in_transactions` defaults to `false`. `batch_size` defaults to `null`, must be
+a positive integer that fits in a signed 64-bit integer, and is only valid with
+`in_transactions`; either violation is `INVALID_SPEC` at
+`/pipeline/<i>/call_subquery/batch_size`. The Cypher-family dialects emit the
+legacy `CALL { WITH <imports> ... }` form on `cypher`/`falkordb` and the
+variable-scope `CALL (<imports>) { ... }` form on `cypher_25`/`iso_gql`.
+`IN TRANSACTIONS` is emitted only on `cypher`/`cypher_25`; `falkordb`, `iso_gql`,
+`age`, `sql_pgq` and `duck_pgq` return `UNSUPPORTED_FEATURE`.
 
 `Query.to_spec_dict()` exports the legacy flat keys whenever they can
 represent the query and uses `pipeline` otherwise (a non-canonical clause

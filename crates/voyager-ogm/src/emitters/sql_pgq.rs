@@ -96,6 +96,8 @@ fn ast_node_kind(node: &AstNode) -> &'static str {
         AstNode::PatternComprehension { .. } => "PatternComprehension",
         AstNode::ExistsSubquery { .. } => "ExistsSubquery",
         AstNode::CountSubquery { .. } => "CountSubquery",
+        AstNode::CollectSubquery { .. } => "CollectSubquery",
+        AstNode::CallSubquery { .. } => "CallSubquery",
         AstNode::ListLiteral(_) => "ListLiteral",
         AstNode::MapLiteral(_) => "MapLiteral",
         AstNode::MapProjection { .. } => "MapProjection",
@@ -1296,6 +1298,16 @@ impl SqlPgqEmitter {
                 feature: "COUNT subquery expressions (count) - SQL:2023 PGQ GRAPH_TABLE does not support Cypher count subqueries"
                     .to_string(),
             }),
+            AstNode::CollectSubquery { .. } => Err(Error::UnsupportedFeature {
+                dialect: self.dialect_name.clone(),
+                feature: "COLLECT { ... } subquery expressions (collect_subquery) - SQL:2023 PGQ GRAPH_TABLE does not support Cypher COLLECT subqueries"
+                    .to_string(),
+            }),
+            AstNode::CallSubquery { .. } => Err(Error::UnsupportedFeature {
+                dialect: self.dialect_name.clone(),
+                feature: "CALL { ... } subquery clauses (call_subquery) - a SQL/PGQ GRAPH_TABLE has no anonymous CALL subquery"
+                    .to_string(),
+            }),
             AstNode::ListComprehension { .. } => Err(Error::UnsupportedFeature {
                 dialect: self.dialect_name.clone(),
                 feature: "List comprehension expressions (list_comp) - SQL:2023 PGQ GRAPH_TABLE does not support Cypher list comprehensions"
@@ -2461,6 +2473,13 @@ impl AstVisitor for SqlPgqEmitter {
             ));
         }
         if let AstNode::QueryStatement { execution_mode, .. } = root_node {
+            if root_node.query_call_subqueries().next().is_some() {
+                return Err(Error::UnsupportedFeature {
+                    dialect: self.dialect_name.clone(),
+                    feature: "CALL { ... } subquery clauses (call_subquery) - a SQL/PGQ GRAPH_TABLE has no anonymous CALL subquery; run it on Neo4j, Memgraph or FalkorDB"
+                        .to_string(),
+                });
+            }
             if root_node.query_procedure_calls().next().is_some() {
                 return Err(Error::UnsupportedFeature {
                     dialect: self.dialect_name.clone(),

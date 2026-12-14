@@ -36,7 +36,15 @@ const UNION_FORBIDDEN_KEYS: &[&str] = &[
 ];
 
 const PIPELINE_ITEM_KEYS: &[&str] = &[
-    "load_csv", "unwind", "match", "linear", "with", "mutation", "call", "return",
+    "load_csv",
+    "unwind",
+    "match",
+    "linear",
+    "with",
+    "mutation",
+    "call",
+    "call_subquery",
+    "return",
 ];
 
 pub(super) fn present_value<'a>(dict: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
@@ -645,6 +653,49 @@ fn apply_pipeline_return(
     Ok(())
 }
 
+/// Returns the projection spec of a nested query's final RETURN, if it has one.
+pub(super) fn spec_query_return_projections(query: &Value) -> Option<&Vec<Value>> {
+    let dict = query.as_object()?;
+    if let Some(branches) = dict.get("union").or_else(|| dict.get("union_all")) {
+        let first = branches.as_array()?.first()?;
+        return spec_query_return_projections(first);
+    }
+    if let Some(pipeline) = dict.get("pipeline").and_then(Value::as_array) {
+        for item in pipeline.iter().rev() {
+            if let Some(return_value) = item.as_object().and_then(|item| item.get("return"))
+                && let Some(projections) = return_value
+                    .as_object()
+                    .and_then(|return_dict| return_dict.get("projections"))
+                    .and_then(Value::as_array)
+            {
+                return Some(projections);
+            }
+        }
+        return None;
+    }
+    dict.get("projections").and_then(Value::as_array)
+}
+
+/// True when a nested query spec ends with a RETURN projection.
+fn spec_query_has_return(query: &Value) -> bool {
+    spec_query_return_projections(query).is_some()
+}
+
+/// Resolves the output names a nested CALL subquery binds into the outer scope.
+///
+/// A unit subquery has no RETURN and binds nothing. A wildcard RETURN has no
+/// statically known names, so it binds nothing here; the AST scope validator
+/// rejects wildcard CALL bodies.
+fn spec_query_output_names(query: &Value) -> Vec<String> {
+    let Some(projections) = spec_query_return_projections(query) else {
+        return Vec::new();
+    };
+    projections
+        .iter()
+        .filter_map(spec_projection_column_name)
+        .collect()
+}
+
 fn build_pipeline(
     builder: &mut QueryBuilder,
     items: &[Value],
@@ -730,6 +781,10 @@ fn build_pipeline(
                 apply_procedure_call(builder, value, depth, &value_path)?;
                 produced = true;
             }
+            "call_subquery" => {
+                apply_call_subquery(builder, value, depth, &value_path)?;
+                produced = true;
+            }
             "return" => {
                 apply_pipeline_return(builder, value, depth, &value_path)?;
                 produced = true;
@@ -763,6 +818,47 @@ fn build_pipeline(
             return Err(make_spec_err(
                 &path.index(call_index).key("call"),
                 "a procedure call that is not the only pipeline item needs a RETURN or a write clause after it: the engines reject a query that ends with CALL. Add a 'return' or 'mutation' item after the call",
+            ));
+        }
+    }
+
+    // An anonymous CALL subquery that returns columns is also not a complete
+    // query at the end of a pipeline; a unit (write-only) call may end it.
+    let last_call_subquery = items.iter().enumerate().rev().find_map(|(index, item)| {
+        item.as_object()
+            .filter(|dict| dict.contains_key("call_subquery"))
+            .map(|_| index)
+    });
+    if let Some(call_index) = last_call_subquery {
+        let closed_after_call = items[call_index + 1..].iter().any(|item| {
+            item.as_object()
+                .and_then(|dict| dict.keys().next())
+                .is_some_and(|tag| tag == "mutation" || tag == "return")
+        });
+        let returns = items[call_index]
+            .as_object()
+            .and_then(|dict| dict.get("call_subquery"))
+            .and_then(|value| value.as_object())
+            .and_then(|dict| dict.get("query"))
+            .is_some_and(spec_query_has_return);
+        if !closed_after_call && returns {
+            return Err(make_spec_err(
+                &path.index(call_index).key("call_subquery"),
+                "a CALL subquery that returns columns needs a RETURN or a write clause after it: the engines reject a query that ends with a returning CALL. Add a 'return' or 'mutation' item after the call_subquery, or make the body write-only",
+            ));
+        }
+        // A unit body may end the pipeline, but a tail of only linear items (the
+        // filter flushed after the call, or LET/FILTER) ends with WITH/FILTER.
+        let linear_only_tail = !items[call_index + 1..].is_empty()
+            && items[call_index + 1..].iter().all(|item| {
+                item.as_object()
+                    .and_then(|dict| dict.keys().next())
+                    .is_some_and(|tag| tag == "linear")
+            });
+        if !returns && linear_only_tail {
+            return Err(make_spec_err(
+                &path.index(call_index).key("call_subquery"),
+                "a unit CALL subquery followed only by a filter or LET needs a RETURN or a write clause after it: the engines reject a query that ends with WITH or FILTER. Add a 'return' or 'mutation' item after the call_subquery, or move the filter into the subquery body",
             ));
         }
     }
@@ -841,7 +937,7 @@ fn branch_output_columns(
 ) -> Result<Vec<crate::emitters::UnionOutputName>, SpecError> {
     let (arena, root) = branch
         .clone()
-        .try_build()
+        .try_build_unchecked()
         .map_err(|error| make_spec_err(path, error.to_string()))?;
     output_columns(&arena, root, path)
 }
@@ -852,6 +948,7 @@ fn build_union(
     all: bool,
     depth: usize,
     path: &SpecPath,
+    parent_scope: Option<&SpecScope>,
 ) -> Result<Vec<String>, SpecError> {
     if items.len() < 2 {
         return Err(make_spec_err(
@@ -891,8 +988,15 @@ fn build_union(
             ));
         }
         let mut branch = QueryBuilder::new();
-        build_query_internal(&mut branch, dict, depth + 1, &branch_path, false)?;
-        validate_complete_spec_scope(dict, &branch_path, depth + 1)?;
+        build_query_internal(
+            &mut branch,
+            dict,
+            depth + 1,
+            &branch_path,
+            false,
+            parent_scope,
+        )?;
+        validate_complete_spec_scope_with_scope(dict, &branch_path, depth + 1, parent_scope)?;
         let columns = branch_output_columns(&branch, &branch_path)?;
         built.push((branch, columns));
     }
@@ -997,6 +1101,7 @@ pub(super) fn build_pipeline_or_union(
     spec: &Map<String, Value>,
     depth: usize,
     path: &SpecPath,
+    parent_scope: Option<&SpecScope>,
 ) -> Result<(), SpecError> {
     let pipeline_item = present_value(spec, "pipeline");
     let union_item = present_value(spec, "union");
@@ -1045,7 +1150,7 @@ pub(super) fn build_pipeline_or_union(
                 "a pipeline needs at least one clause item",
             ));
         }
-        validate_pipeline_scope(items, &items_path, depth)?;
+        validate_pipeline_scope(items, &items_path, depth, parent_scope)?;
         return Ok(());
     }
 
@@ -1072,7 +1177,7 @@ pub(super) fn build_pipeline_or_union(
     }
     let union_path = path.key(key);
     let items = expect_spec_array(value, &union_path, key)?;
-    let output_names = build_union(builder, items, all, depth, &union_path)?;
+    let output_names = build_union(builder, items, all, depth, &union_path, parent_scope)?;
 
     if let Some(order_item) = present_value(spec, "order_by") {
         let order_path = path.key("order_by");
@@ -1173,8 +1278,9 @@ fn validate_pipeline_scope(
     items: &[Value],
     path: &SpecPath,
     depth: usize,
+    initial_scope: Option<&SpecScope>,
 ) -> Result<(), SpecError> {
-    let mut scope = SpecScope::default();
+    let mut scope = initial_scope.cloned().unwrap_or_default();
     let mut last_with = None;
     let hints = ScopeHints::default();
     for (index, item) in items.iter().enumerate() {
@@ -1271,6 +1377,41 @@ fn validate_pipeline_scope(
                 validate_spec_scope_inner(&clause, &item_path, &mut scope, depth, &keys, None)?;
                 last_with = Some(index);
             }
+            "call_subquery" => {
+                let Some(call_dict) = value.as_object() else {
+                    continue;
+                };
+                let call_path = item_path.key("call_subquery");
+                if let Some(imports) = call_dict.get("import").and_then(Value::as_array) {
+                    let import_path = call_path.key("import");
+                    for (import_index, entry) in imports.iter().enumerate() {
+                        let Some(name) = entry.as_str() else {
+                            continue;
+                        };
+                        if !scope.contains(name) {
+                            return Err(make_spec_err(
+                                &import_path.index(import_index),
+                                format!(
+                                    "CALL subquery import `{name}` is not in scope: an imported variable must be bound by an earlier clause"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if let Some(query) = call_dict.get("query") {
+                    for name in spec_query_output_names(query) {
+                        if scope.contains(&name) {
+                            return Err(make_spec_err(
+                                &call_path.key("query"),
+                                format!(
+                                    "CALL subquery output `{name}` is already bound in the outer scope: rename the subquery's RETURN alias so it does not shadow an outer variable"
+                                ),
+                            ));
+                        }
+                        scope.bind(&name);
+                    }
+                }
+            }
             "return" => {
                 let Some(return_dict) = value.as_object() else {
                     continue;
@@ -1296,14 +1437,15 @@ fn validate_pipeline_scope(
     Ok(())
 }
 
-pub(super) fn validate_complete_spec_scope(
+pub(super) fn validate_complete_spec_scope_with_scope(
     spec: &Map<String, Value>,
     path: &SpecPath,
     depth: usize,
+    initial_scope: Option<&SpecScope>,
 ) -> Result<(), SpecError> {
     if let Some(pipeline) = present_value(spec, "pipeline") {
         if let Some(items) = pipeline.as_array() {
-            return validate_pipeline_scope(items, &path.key("pipeline"), depth);
+            return validate_pipeline_scope(items, &path.key("pipeline"), depth, initial_scope);
         }
         return Ok(());
     }
@@ -1311,7 +1453,12 @@ pub(super) fn validate_complete_spec_scope(
         if let Some(items) = union.as_array() {
             for (index, item) in items.iter().enumerate() {
                 if let Some(dict) = item.as_object() {
-                    validate_complete_spec_scope(dict, &path.key("union").index(index), depth + 1)?;
+                    validate_complete_spec_scope_with_scope(
+                        dict,
+                        &path.key("union").index(index),
+                        depth + 1,
+                        initial_scope,
+                    )?;
                 }
             }
         }
@@ -1321,15 +1468,16 @@ pub(super) fn validate_complete_spec_scope(
         if let Some(items) = union_all.as_array() {
             for (index, item) in items.iter().enumerate() {
                 if let Some(dict) = item.as_object() {
-                    validate_complete_spec_scope(
+                    validate_complete_spec_scope_with_scope(
                         dict,
                         &path.key("union_all").index(index),
                         depth + 1,
+                        initial_scope,
                     )?;
                 }
             }
         }
         return Ok(());
     }
-    validate_spec_scope(spec, path, depth)
+    validate_spec_scope_with_scope(spec, path, depth, initial_scope)
 }

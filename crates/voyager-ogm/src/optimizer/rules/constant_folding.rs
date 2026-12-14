@@ -64,6 +64,8 @@ impl ExpressionRewriter for OptimizerContext<'_> {
             | AstNode::PatternComprehension { .. }
             | AstNode::ExistsSubquery { .. }
             | AstNode::CountSubquery { .. }
+            | AstNode::CollectSubquery { .. }
+            | AstNode::CallSubquery { .. }
             | AstNode::ListLiteral(_)
             | AstNode::MapLiteral(_)
             | AstNode::MapProjection { .. }
@@ -233,6 +235,12 @@ pub(crate) fn fold_all_expressions(
                     QueryClause::ProcedureCall(call_h) => {
                         fold_procedure_call_clause(arena, *call_h, ctx)?;
                     }
+                    QueryClause::CallSubquery(call_h) => {
+                        if let AstNode::CallSubquery { subquery, .. } = arena.get(*call_h)?.clone()
+                        {
+                            fold_all_expressions(arena, subquery, ctx)?;
+                        }
+                    }
                     QueryClause::Linear(_) | QueryClause::Mutation(_) | QueryClause::Return(_) => {}
                 }
             }
@@ -257,7 +265,8 @@ pub(crate) fn fold_all_expressions(
                     | QueryClause::Match(_)
                     | QueryClause::Linear(_)
                     | QueryClause::With(_)
-                    | QueryClause::ProcedureCall(_) => {}
+                    | QueryClause::ProcedureCall(_)
+                    | QueryClause::CallSubquery(_) => {}
                 }
             }
         }
@@ -272,6 +281,8 @@ pub(crate) fn fold_all_expressions(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
@@ -332,6 +343,8 @@ fn fold_linear_clause(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
@@ -554,6 +567,8 @@ fn fold_path_predicates(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
@@ -1116,6 +1131,8 @@ fn fold_subquery(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
@@ -1201,6 +1218,8 @@ fn optimize_mutation_clause(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
