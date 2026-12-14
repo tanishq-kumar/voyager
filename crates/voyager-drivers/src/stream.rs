@@ -20,6 +20,14 @@ use crate::value::result::ResultValue;
 /// Default number of rows requested per wire pull/execute chunk.
 pub const DEFAULT_STREAM_FETCH_SIZE: usize = 4_000;
 
+/// Largest wire fetch size a driver will request.
+///
+/// PostgreSQL binds the value as an `i32` and very large pulls are rejected by
+/// the protocol or allocate unreasonably on the server, so every driver clamps
+/// the requested size to this value. It is a wire concern only: callers keep
+/// their own output row cap and can read more rows in further chunks.
+pub const MAX_STREAM_FETCH_SIZE: usize = 100_000;
+
 /// Configuration for a pull-based query stream.
 ///
 /// Any `ExecuteOptions::timeout` passed when opening a stream applies per wire
@@ -31,6 +39,10 @@ pub const DEFAULT_STREAM_FETCH_SIZE: usize = 4_000;
 #[non_exhaustive]
 pub struct StreamOptions {
     /// Maximum rows fetched per round-trip (`>= 1`; defaults to `4_000`).
+    ///
+    /// The drivers clamp a larger request to [`MAX_STREAM_FETCH_SIZE`]
+    /// (100,000 rows), so a value above that ceiling yields 100,000-row wire
+    /// chunks instead of a single larger request.
     pub fetch_size: usize,
 }
 
@@ -48,20 +60,22 @@ impl StreamOptions {
         Self { fetch_size }
     }
 
-    /// Sets the maximum rows fetched per round-trip.
+    /// Sets the requested maximum rows fetched per round-trip (clamped to
+    /// [`MAX_STREAM_FETCH_SIZE`] by the drivers).
     pub fn with_fetch_size(mut self, fetch_size: usize) -> Self {
         self.fetch_size = fetch_size;
         self
     }
 
-    /// Validates that `fetch_size >= 1` and returns it.
+    /// Validates that `fetch_size` is non-zero and returns it clamped to
+    /// [`MAX_STREAM_FETCH_SIZE`].
     pub(crate) fn validate_fetch_size(&self) -> Result<usize> {
         if self.fetch_size == 0 {
             return Err(NetError::ProtocolError(
                 "Stream fetch_size must be at least 1".to_string(),
             ));
         }
-        Ok(self.fetch_size)
+        Ok(self.fetch_size.min(MAX_STREAM_FETCH_SIZE))
     }
 }
 
@@ -627,5 +641,28 @@ impl<C: AsyncConnection + 'static> Drop for TransactionStream<'_, C> {
                 self.tx.clear_clean_stream(&self.cursor);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetch_size_is_clamped_to_the_engine_safe_maximum() {
+        assert_eq!(
+            StreamOptions::new(usize::MAX)
+                .validate_fetch_size()
+                .unwrap(),
+            MAX_STREAM_FETCH_SIZE
+        );
+        assert_eq!(
+            StreamOptions::new(MAX_STREAM_FETCH_SIZE + 1)
+                .validate_fetch_size()
+                .unwrap(),
+            MAX_STREAM_FETCH_SIZE
+        );
+        assert_eq!(StreamOptions::new(7).validate_fetch_size().unwrap(), 7);
+        assert!(StreamOptions::new(0).validate_fetch_size().is_err());
     }
 }

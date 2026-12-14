@@ -4131,7 +4131,11 @@ class Session(_SessionBase):
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw statement string.
             parameters: Query parameters dictionary (if statement is a string).
-            fetch_size: Maximum rows per batch (default 4,000).
+            fetch_size: Maximum rows per batch (default 4,000). Native backends
+                clamp the wire fetch size to 100,000 rows, so a larger value is
+                returned as batches of at most 100,000 rows (the rows are
+                unchanged); the bridge backend passes the value through as its
+                batch size.
             as_format: Batch format: ``"dicts"``, ``"arrow"``, or ``"polars"``.
             database: Optional target database override for this stream.
             timeout: Optional per-operation timeout in seconds applied when opening
@@ -6003,7 +6007,11 @@ class AsyncSession(_SessionBase):
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw statement string.
             parameters: Query parameters dictionary (if statement is a string).
-            fetch_size: Maximum rows per batch (default 4,000).
+            fetch_size: Maximum rows per batch (default 4,000). Native backends
+                clamp the wire fetch size to 100,000 rows, so a larger value is
+                returned as batches of at most 100,000 rows (the rows are
+                unchanged); the bridge backend passes the value through as its
+                batch size.
             as_format: Batch format: ``"dicts"``, ``"arrow"``, or ``"polars"``.
             database: Optional target database override for this stream.
             timeout: Optional per-operation timeout in seconds applied when opening

@@ -79,8 +79,8 @@ pub use redis::{
     RedisTransaction, RespCodec, RespValue,
 };
 pub use stream::{
-    BufferedStreamCursor, DEFAULT_STREAM_FETCH_SIZE, ResultChunk, ResultStream, StreamCursor,
-    StreamOptions, TransactionStream,
+    BufferedStreamCursor, DEFAULT_STREAM_FETCH_SIZE, MAX_STREAM_FETCH_SIZE, ResultChunk,
+    ResultStream, StreamCursor, StreamOptions, TransactionStream,
 };
 pub use tls::{NetStream, SslMode, SslNegotiation, TLS_AVAILABLE, TlsOptions, TlsVerification};
 pub use uri::{DatabaseProtocol, ParsedUri, inject_uri_credentials};

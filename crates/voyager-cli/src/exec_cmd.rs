@@ -134,12 +134,12 @@ struct QueryInputArgs {
     #[arg(long, value_name = "FILE", conflicts_with_all = ["query", "file", "spec"])]
     compiled: Option<String>,
 
-    /// Raw-query parameters as a JSON object
-    #[arg(long, value_name = "JSON", conflicts_with_all = ["spec", "compiled", "params_file"])]
+    /// Query parameters as a JSON object; merged over compiler literal parameters
+    #[arg(long, value_name = "JSON", conflicts_with = "params_file")]
     params: Option<String>,
 
-    /// Read raw-query parameters from a JSON file, or `-` for stdin
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["spec", "compiled", "params"])]
+    /// Read query parameters from a JSON file, or `-` for stdin
+    #[arg(long, value_name = "FILE", conflicts_with = "params")]
     params_file: Option<String>,
 }
 
@@ -410,9 +410,12 @@ pub(crate) async fn run_exec(
         protocol: protocol_label(resolved.parsed.protocol),
     };
 
+    // The output cap is not a wire fetch size: a large --limit keeps the same
+    // safe pull size and reads further chunks. Drivers also clamp defensively.
     let fetch_size = cap
         .and_then(|cap| usize::try_from(cap).ok())
         .filter(|cap| *cap > 0)
+        .map(|rows| rows.min(voyager_drivers::MAX_STREAM_FETCH_SIZE))
         .unwrap_or(voyager_drivers::DEFAULT_STREAM_FETCH_SIZE);
     let mut stream = tokio::select! {
         biased;
@@ -473,7 +476,7 @@ pub(crate) async fn run_explain(
         () = cancel.cancelled() => return Err(cancellation_failure("explain")),
         result = explain_plan(&resolved, &input, args.analyze, &options) => result?,
     };
-    let plan = plan_result.plan;
+    let plan = normalize_plan(plan_result.plan);
     let mut payload = Map::new();
     payload.insert(
         "engine".to_string(),
@@ -600,14 +603,14 @@ fn resolve_input(
                     "stdin is empty; pass query text, --file, or pipe SQL on stdin",
                 ));
             }
-            let params = read_raw_params(input, &mut stdin_consumed)?;
+            let params = read_user_params(input, &mut stdin_consumed)?;
             return Ok(ResolvedInput {
                 statement: text,
                 params,
                 compiled: None,
             });
         }
-        let params = read_raw_params(input, &mut stdin_consumed)?;
+        let params = read_user_params(input, &mut stdin_consumed)?;
         return Ok(ResolvedInput {
             statement: query.clone(),
             params,
@@ -624,23 +627,17 @@ fn resolve_input(
                 "the query file is empty; pass query text or --file",
             ));
         }
-        let params = read_raw_params(input, &mut stdin_consumed)?;
+        let params = read_user_params(input, &mut stdin_consumed)?;
         return Ok(ResolvedInput {
             statement: text,
             params,
             compiled: None,
         });
     }
-    if input.params.is_some() || input.params_file.is_some() {
-        return Err(usage_error(
-            "--params and --params-file apply only to a raw query or --file",
-        ));
-    }
     if let Some(spec) = &input.spec {
         if spec == "-" {
             stdin_consumed = true;
         }
-        let _ = stdin_consumed;
         let text = crate::read_input(spec)?;
         if text.trim().is_empty() {
             return Err(usage_error(
@@ -664,9 +661,11 @@ fn resolve_input(
             })?;
         crate::print_warnings(&result.warnings, out);
         let compiled = result.compiled;
-        let params = compiled
+        let mut params = compiled
             .driver_params()
             .map_err(|error| net_failure(command, error))?;
+        let user = read_user_params(input, &mut stdin_consumed)?;
+        merge_user_params(command, &mut params, user)?;
         return Ok(ResolvedInput {
             statement: compiled.statement.clone(),
             params,
@@ -674,6 +673,9 @@ fn resolve_input(
         });
     }
     if let Some(path) = &input.compiled {
+        if path == "-" {
+            stdin_consumed = true;
+        }
         let text = crate::read_input(path)?;
         if text.trim().is_empty() {
             return Err(usage_error(
@@ -684,9 +686,11 @@ fn resolve_input(
         for warning in &compiled.warnings {
             out.warn(warning);
         }
-        let params = compiled
+        let mut params = compiled
             .driver_params()
             .map_err(|error| net_failure(command, error))?;
+        let user = read_user_params(input, &mut stdin_consumed)?;
+        merge_user_params(command, &mut params, user)?;
         return Ok(ResolvedInput {
             statement: compiled.statement.clone(),
             params,
@@ -698,7 +702,7 @@ fn resolve_input(
     ))
 }
 
-fn read_raw_params(
+fn read_user_params(
     input: &QueryInputArgs,
     stdin_consumed: &mut bool,
 ) -> Result<HashMap<String, ParamValue>, Failure> {
@@ -726,6 +730,32 @@ fn read_raw_params(
         .into_iter()
         .map(|(name, value)| (name, ParamValue::Json(value)))
         .collect())
+}
+
+/// Merges caller parameters over the compiler's literal parameters.
+///
+/// A caller key in the reserved `$__v<n>` namespace (ASCII case-insensitive) is
+/// refused because it names a compiler-generated literal parameter, even when
+/// the compiled document does not currently use that name.
+fn merge_user_params(
+    command: &str,
+    params: &mut HashMap<String, ParamValue>,
+    user: HashMap<String, ParamValue>,
+) -> Result<(), Failure> {
+    for (name, value) in user {
+        if voyager_ogm::emitters::is_reserved_param_name(&name) {
+            return Err(Failure::new(
+                voyager_ogm::ErrorCode::InvalidInput,
+                format!(
+                    "parameter {name:?} is reserved for compiler-generated literal parameters; rename the --params key"
+                ),
+            )
+            .with_command(command)
+            .with_context("parameter", Value::String(name)));
+        }
+        params.insert(name, value);
+    }
+    Ok(())
 }
 
 fn parse_compiled_input(text: &str) -> Result<CompiledQuery, Failure> {
@@ -778,6 +808,9 @@ struct CompiledPayload {
 }
 
 fn json_to_literal(value: &Value) -> LiteralValue {
+    if let Some(float) = json_float_sentinel(value) {
+        return LiteralValue::Float64(float);
+    }
     match value {
         Value::Null => LiteralValue::Null,
         Value::Bool(value) => LiteralValue::Bool(*value),
@@ -793,6 +826,24 @@ fn json_to_literal(value: &Value) -> LiteralValue {
                 .map(|(key, value)| (key.clone(), json_to_literal(value)))
                 .collect(),
         ),
+    }
+}
+
+/// Recognizes the Query Spec non-finite float sentinel (`{"$voyager_float": "NaN"}`)
+/// at any nesting depth in a compiled document's parameter map.
+fn json_float_sentinel(value: &Value) -> Option<f64> {
+    let Value::Object(members) = value else {
+        return None;
+    };
+    if members.len() != 1 {
+        return None;
+    }
+    let token = members.get("$voyager_float")?.as_str()?;
+    match token {
+        "NaN" => Some(f64::NAN),
+        "Infinity" => Some(f64::INFINITY),
+        "-Infinity" => Some(f64::NEG_INFINITY),
+        _ => None,
     }
 }
 
@@ -1040,7 +1091,7 @@ async fn write_rows_with_meta(
                 if index > 0 {
                     header.push(',');
                 }
-                header.push_str(&csv_field(column));
+                header.push_str(&csv_field(&neutralise_csv_formula(column)));
             }
             header.push('\n');
             write_sink(sink, &header)?;
@@ -1099,7 +1150,7 @@ async fn write_rows_with_meta(
                         if cell_index > 0 {
                             line.push(',');
                         }
-                        line.push_str(&csv_field(&cell_text(value, "")));
+                        line.push_str(&csv_field(&csv_cell(value)));
                     }
                     line.push('\n');
                     write_sink(sink, &line)?;
@@ -1241,7 +1292,7 @@ pub(crate) fn render_buffered_rows(
                 if index > 0 {
                     text.push(',');
                 }
-                text.push_str(&csv_field(column));
+                text.push_str(&csv_field(&neutralise_csv_formula(column)));
             }
             text.push('\n');
             for row in &emitted {
@@ -1249,7 +1300,7 @@ pub(crate) fn render_buffered_rows(
                     if index > 0 {
                         text.push(',');
                     }
-                    text.push_str(&csv_field(&cell_text(value, "")));
+                    text.push_str(&csv_field(&csv_cell(value)));
                 }
                 text.push('\n');
             }
@@ -1323,13 +1374,196 @@ fn sink_error(sink: &RowSink, error: io::Error) -> Failure {
     io_failure(sink.command(), sink.path(), error)
 }
 
+/// Returns the Query Spec tag spelling for a non-finite float.
+fn non_finite_token(number: f64) -> Option<&'static str> {
+    if number.is_nan() {
+        Some("NaN")
+    } else if number.is_infinite() {
+        Some(if number.is_sign_positive() {
+            "Infinity"
+        } else {
+            "-Infinity"
+        })
+    } else {
+        None
+    }
+}
+
+/// Converts a result value to output JSON, tagging non-finite floats with the
+/// Query Spec sentinel (`{"$voyager_float": "NaN"}`) at every nesting depth.
+pub(crate) fn output_json(value: &voyager_drivers::ResultValue) -> Value {
+    use voyager_drivers::ResultValue as V;
+    match value {
+        V::Float(number) => match non_finite_token(*number) {
+            Some(token) => json!({"$voyager_float": token}),
+            None => value.to_canonical_json(),
+        },
+        V::Date(days) => Value::String(format_cli_date_days(*days)),
+        V::LocalDateTime {
+            seconds,
+            nanoseconds,
+        } => Value::String(format_cli_local_datetime(*seconds, *nanoseconds)),
+        V::DateTime(datetime) => Value::String(fix_iso_year(&datetime.to_iso_string())),
+        V::List(items) => Value::Array(items.iter().map(output_json).collect()),
+        V::Map(map) => {
+            let mut object = Map::with_capacity(map.len());
+            for (key, item) in map.iter() {
+                object.insert(key.to_string(), output_json(item));
+            }
+            Value::Object(object)
+        }
+        V::Node(node) => output_node_json(node),
+        V::Relationship(relationship) => output_relationship_json(relationship),
+        V::Path(path) => {
+            let mut object = Map::with_capacity(3);
+            object.insert("kind".to_string(), Value::String("path".to_string()));
+            object.insert(
+                "nodes".to_string(),
+                Value::Array(path.nodes.iter().map(output_node_json).collect()),
+            );
+            object.insert(
+                "relationships".to_string(),
+                Value::Array(
+                    path.relationships
+                        .iter()
+                        .map(output_relationship_json)
+                        .collect(),
+                ),
+            );
+            Value::Object(object)
+        }
+        V::Structure(structure) => json!({
+            "tag": structure.tag,
+            "fields": structure
+                .fields
+                .iter()
+                .map(output_json)
+                .collect::<Vec<_>>(),
+        }),
+        _ => value.to_canonical_json(),
+    }
+}
+
+fn output_node_json(node: &voyager_drivers::value::ResultNode) -> Value {
+    let mut labels: Vec<&str> = node.labels.iter().map(AsRef::as_ref).collect();
+    labels.sort_unstable();
+    let mut properties = Map::with_capacity(node.properties.len());
+    for (key, value) in node.properties.iter() {
+        properties.insert(key.to_string(), output_json(value));
+    }
+    json!({
+        "kind": "node",
+        "id": node.id,
+        "element_id": node.element_id.as_deref(),
+        "labels": labels,
+        "properties": Value::Object(properties),
+    })
+}
+
+fn output_relationship_json(relationship: &voyager_drivers::value::ResultRelationship) -> Value {
+    let mut properties = Map::with_capacity(relationship.properties.len());
+    for (key, value) in relationship.properties.iter() {
+        properties.insert(key.to_string(), output_json(value));
+    }
+    let mut object = Map::with_capacity(9);
+    object.insert(
+        "kind".to_string(),
+        Value::String("relationship".to_string()),
+    );
+    object.insert("id".to_string(), Value::Number(relationship.id.into()));
+    object.insert(
+        "element_id".to_string(),
+        relationship
+            .element_id
+            .as_deref()
+            .map(|element_id| Value::String(element_id.to_string()))
+            .unwrap_or(Value::Null),
+    );
+    object.insert(
+        "type".to_string(),
+        Value::String(relationship.rel_type.to_string()),
+    );
+    object.insert(
+        "start_id".to_string(),
+        Value::Number(relationship.start_node_id.into()),
+    );
+    object.insert(
+        "end_id".to_string(),
+        Value::Number(relationship.end_node_id.into()),
+    );
+    object.insert("properties".to_string(), Value::Object(properties));
+    if let Some(element_id) = &relationship.start_element_id {
+        object.insert(
+            "start_element_id".to_string(),
+            Value::String(element_id.to_string()),
+        );
+    }
+    if let Some(element_id) = &relationship.end_element_id {
+        object.insert(
+            "end_element_id".to_string(),
+            Value::String(element_id.to_string()),
+        );
+    }
+    Value::Object(object)
+}
+
+/// ISO 8601 expanded year: at least four digits, with `-` for negative years
+/// and `+` only for years above 9999.
+fn format_cli_year(year: i64) -> String {
+    if (0..=9999).contains(&year) {
+        format!("{year:04}")
+    } else if year < 0 {
+        format!("-{:04}", year.unsigned_abs())
+    } else {
+        format!("+{year}")
+    }
+}
+
+fn format_cli_date_days(days: i64) -> String {
+    let (year, month, day) = voyager_drivers::value::days_to_ymd(days);
+    format!("{}-{month:02}-{day:02}", format_cli_year(year as i64))
+}
+
+fn format_cli_local_datetime(seconds: i64, nanoseconds: u32) -> String {
+    let days = seconds.div_euclid(86_400);
+    let secs_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = voyager_drivers::value::days_to_ymd(days);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let fraction = if nanoseconds == 0 {
+        String::new()
+    } else if nanoseconds.is_multiple_of(1_000_000) {
+        format!(".{:03}", nanoseconds / 1_000_000)
+    } else if nanoseconds.is_multiple_of(1_000) {
+        format!(".{:06}", nanoseconds / 1_000)
+    } else {
+        format!(".{nanoseconds:09}")
+    };
+    format!(
+        "{}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{fraction}",
+        format_cli_year(year as i64)
+    )
+}
+
+/// Rewrites the year component of an ISO-8601 date/datetime string to the
+/// expanded form (for example `-001-...` becomes `-0001-...`).
+fn fix_iso_year(text: &str) -> String {
+    let search_start = usize::from(text.starts_with('-'));
+    let Some(relative_end) = text[search_start..].find('-') else {
+        return text.to_string();
+    };
+    let year_end = search_start + relative_end;
+    let Ok(year) = text[..year_end].parse::<i64>() else {
+        return text.to_string();
+    };
+    format!("{}{}", format_cli_year(year), &text[year_end..])
+}
+
 fn row_object(columns: &[String], row: &[voyager_drivers::ResultValue]) -> Value {
     let mut object = Map::new();
     for (index, column) in columns.iter().enumerate() {
-        let value = row
-            .get(index)
-            .map(|value| value.to_canonical_json())
-            .unwrap_or(Value::Null);
+        let value = row.get(index).map(output_json).unwrap_or(Value::Null);
         object.insert(column.clone(), value);
     }
     Value::Object(object)
@@ -1339,6 +1573,10 @@ pub(crate) fn cell_text(value: &voyager_drivers::ResultValue, null: &str) -> Str
     use voyager_drivers::ResultValue;
     match value {
         ResultValue::Null => null.to_string(),
+        ResultValue::Float(number) => match non_finite_token(*number) {
+            Some(token) => token.to_string(),
+            None => render_cli_json(&output_json(value)),
+        },
         ResultValue::Str(value) | ResultValue::Decimal(value) => value.to_string(),
         ResultValue::TypedText(value) => value.text.to_string(),
         ResultValue::Json(raw) => match serde_json::from_str::<Value>(raw) {
@@ -1351,11 +1589,70 @@ pub(crate) fn cell_text(value: &voyager_drivers::ResultValue, null: &str) -> Str
         | ResultValue::Time { .. }
         | ResultValue::LocalDateTime { .. }
         | ResultValue::DateTime(_)
-        | ResultValue::Duration(_) => match value.to_canonical_json() {
+        | ResultValue::Duration(_) => match output_json(value) {
             Value::String(text) => text,
             other => other.to_string(),
         },
-        other => serde_json::to_string(&other.to_canonical_json()).unwrap_or_default(),
+        other => render_cli_json(&output_json(other)),
+    }
+}
+
+/// Renders a JSON value for a table or CSV cell, spelling the non-finite float
+/// sentinel as `NaN` / `Infinity` / `-Infinity` instead of an object.
+fn render_cli_json(value: &Value) -> String {
+    match value {
+        Value::Object(map)
+            if map.len() == 1 && map.get("$voyager_float").is_some_and(Value::is_string) =>
+        {
+            map.get("$voyager_float")
+                .and_then(Value::as_str)
+                .unwrap_or("NaN")
+                .to_string()
+        }
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(render_cli_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(key, item)| format!(
+                    "{}:{}",
+                    serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string()),
+                    render_cli_json(item)
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+/// CSV neutralisation for spreadsheet formula prefixes on text cells.
+fn neutralise_csv_formula(text: &str) -> String {
+    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{text}")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Returns the CSV cell text for one result value. Only genuine text values are
+/// formula-neutralised; numeric and temporal cells keep their leading sign.
+fn csv_cell(value: &voyager_drivers::ResultValue) -> String {
+    use voyager_drivers::ResultValue;
+    let text = cell_text(value, "");
+    if matches!(
+        value,
+        ResultValue::Str(_) | ResultValue::TypedText(_) | ResultValue::Json(_)
+    ) {
+        neutralise_csv_formula(&text)
+    } else {
+        text
     }
 }
 
@@ -1625,6 +1922,19 @@ fn plan_cells(row: Vec<voyager_drivers::ResultValue>) -> Vec<Value> {
     row.into_iter()
         .map(|value| value.to_canonical_json())
         .collect()
+}
+
+/// One documented `explain -f json` `plan` shape: always a JSON array.
+///
+/// Engines with a structured plan contribute a single plan-node object (Neo4j,
+/// PostgreSQL, Apache AGE, SQL/PGQ) and text-only plans keep their lines as
+/// strings (Memgraph) or one string (FalkorDB). An absent plan is `[]`.
+fn normalize_plan(plan: Value) -> Value {
+    match plan {
+        Value::Array(_) => plan,
+        Value::Null => Value::Array(Vec::new()),
+        other => Value::Array(vec![other]),
+    }
 }
 
 pub(crate) fn plan_rows(plan: &Value) -> Vec<String> {
@@ -2490,6 +2800,23 @@ mod tests {
             }
             other => panic!("expected exec, got {other:?}"),
         }
+        match parse_exec(&[
+            "exec",
+            "--uri",
+            "bolt://localhost",
+            "--spec",
+            "q.json",
+            "--params",
+            "{\"p\":1}",
+        ])
+        .unwrap()
+        {
+            crate::Commands::Exec(args) => {
+                assert_eq!(args.input.spec.as_deref(), Some("q.json"));
+                assert_eq!(args.input.params.as_deref(), Some("{\"p\":1}"));
+            }
+            other => panic!("expected exec, got {other:?}"),
+        }
         match parse_exec(&["exec", "--uri", "bolt://localhost", "--compiled", "-"]).unwrap() {
             crate::Commands::Exec(args) => {
                 assert_eq!(args.input.compiled.as_deref(), Some("-"));
@@ -2536,6 +2863,8 @@ mod tests {
                 "a.json",
                 "--params",
                 "{}",
+                "--params-file",
+                "p.json",
             ],
             vec!["exec", "--uri", "bolt://localhost", "--all", "--limit", "5"],
         ] {
@@ -2876,5 +3205,185 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).expect("read"), "previous");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "temp file leaked");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn non_finite_row() -> Vec<voyager_drivers::ResultValue> {
+        use voyager_drivers::ResultValue;
+        vec![
+            ResultValue::Float(f64::NAN),
+            ResultValue::List(
+                vec![ResultValue::Float(f64::INFINITY), ResultValue::Int(1)].into_boxed_slice(),
+            ),
+            ResultValue::Map(voyager_drivers::value::ResultMap::from_entries(vec![(
+                "ninf".into(),
+                ResultValue::Float(f64::NEG_INFINITY),
+            )])),
+        ]
+    }
+
+    #[test]
+    fn json_rows_tag_non_finite_floats_at_every_depth() {
+        let object = row_object(&["nan".into(), "xs".into(), "m".into()], &non_finite_row());
+        assert_eq!(
+            object,
+            json!({
+                "nan": {"$voyager_float": "NaN"},
+                "xs": [{"$voyager_float": "Infinity"}, 1],
+                "m": {"ninf": {"$voyager_float": "-Infinity"}}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn non_finite_floats_render_in_every_output_format() {
+        let dir = test_temp_dir();
+        let out = test_output();
+        let columns = ["nan".to_string(), "xs".to_string(), "m".to_string()];
+        for (format, file) in [
+            (QueryFormat::Json, "out.json"),
+            (QueryFormat::Jsonl, "out.jsonl"),
+            (QueryFormat::Csv, "out.csv"),
+            (QueryFormat::Table, "out.txt"),
+        ] {
+            let path = dir.join(file);
+            let mut stream = sample_stream(
+                columns.iter().map(String::as_str).collect(),
+                vec![non_finite_row()],
+            );
+            write_rows(&mut stream, format, None, "TEST", &out, &mut {
+                RowSink::new(Some(&path)).expect("sink")
+            })
+            .await
+            .expect("write output");
+            let text = fs::read_to_string(&path).expect("read output");
+            match format {
+                QueryFormat::Json => {
+                    let payload: Value = serde_json::from_str(&text).expect("JSON");
+                    assert_eq!(payload["rows"][0]["nan"], json!({"$voyager_float": "NaN"}));
+                    assert_eq!(
+                        payload["rows"][0]["xs"][0],
+                        json!({"$voyager_float": "Infinity"})
+                    );
+                    assert_eq!(
+                        payload["rows"][0]["m"]["ninf"],
+                        json!({"$voyager_float": "-Infinity"})
+                    );
+                }
+                QueryFormat::Jsonl => {
+                    let payload: Value = serde_json::from_str(text.trim()).expect("JSONL row");
+                    assert_eq!(payload["nan"], json!({"$voyager_float": "NaN"}));
+                    assert_eq!(payload["xs"][0], json!({"$voyager_float": "Infinity"}));
+                }
+                QueryFormat::Csv => {
+                    assert!(text.contains("NaN"), "{text}");
+                    assert!(text.contains("[Infinity,1]"), "{text}");
+                    assert!(text.contains("ninf"), "{text}");
+                    assert!(text.contains("-Infinity"), "{text}");
+                    assert!(!text.contains("null"), "{text}");
+                }
+                QueryFormat::Table => {
+                    assert!(text.contains("NaN"), "{text}");
+                    assert!(text.contains("Infinity"), "{text}");
+                    assert!(!text.contains("null"), "{text}");
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_neutralises_formula_text_but_keeps_numeric_signs() {
+        use voyager_drivers::ResultValue;
+        for text in ["=cmd", "+1", "-x", "@x", "\t=1", "\r=1"] {
+            assert_eq!(
+                csv_cell(&ResultValue::Str(text.into())),
+                format!("'{text}"),
+                "{text:?}"
+            );
+        }
+        assert_eq!(csv_cell(&ResultValue::Str("plain".into())), "plain");
+        assert_eq!(csv_cell(&ResultValue::Int(-5)), "-5");
+        assert_eq!(csv_cell(&ResultValue::Float(-5.0)), "-5.0");
+    }
+
+    #[test]
+    fn iso_years_use_expanded_or_four_digit_forms() {
+        use voyager_drivers::ResultValue;
+        use voyager_drivers::value::ymd_to_days;
+        for (year, month, day, expected) in [
+            (-1, 1, 1, "-0001-01-01"),
+            (0, 1, 1, "0000-01-01"),
+            (1, 1, 1, "0001-01-01"),
+            (9999, 12, 31, "9999-12-31"),
+        ] {
+            assert_eq!(
+                cell_text(&ResultValue::Date(ymd_to_days(year, month, day)), ""),
+                expected,
+                "{year}"
+            );
+        }
+        assert_eq!(
+            cell_text(
+                &ResultValue::LocalDateTime {
+                    seconds: ymd_to_days(0, 1, 1) * 86_400,
+                    nanoseconds: 0,
+                },
+                ""
+            ),
+            "0000-01-01T00:00:00"
+        );
+    }
+
+    #[test]
+    fn compiled_non_finite_parameter_sentinels_are_restored() {
+        let text = r#"{"statement":" RETURN $p AS v","parameters":{"p":{"$voyager_float":"NaN"}},"contains_mutation":false,"contains_destructive_mutation":false}"#;
+        let compiled = parse_compiled_input(text).expect("parse compiled input");
+        assert!(
+            matches!(compiled.parameters.get("p"), Some(LiteralValue::Float64(value)) if value.is_nan()),
+            "{:?}",
+            compiled.parameters
+        );
+        assert!(matches!(
+            json_to_literal(&json!({"$voyager_float": "-Infinity"})),
+            LiteralValue::Float64(value) if value == f64::NEG_INFINITY
+        ));
+    }
+
+    #[test]
+    fn user_parameters_merge_over_literals_but_cannot_overwrite_generated_names() {
+        for reserved in ["__v0", "__V0", "__v_name"] {
+            let mut params = HashMap::new();
+            let error = merge_user_params(
+                "exec",
+                &mut params,
+                HashMap::from([(reserved.to_string(), ParamValue::Json(json!(9)))]),
+            )
+            .expect_err("reserved parameter name must be refused");
+            assert_eq!(error.error_code, voyager_ogm::ErrorCode::InvalidInput);
+            assert_eq!(error.exit_code(), EXIT_USAGE);
+        }
+
+        let mut params = HashMap::new();
+        merge_user_params(
+            "exec",
+            &mut params,
+            HashMap::from([("p".to_string(), ParamValue::Json(json!(7)))]),
+        )
+        .expect("ordinary parameter may be merged");
+        assert_eq!(params.get("p"), Some(&ParamValue::Json(json!(7))));
+    }
+
+    #[test]
+    fn explain_plan_is_always_an_array() {
+        assert_eq!(
+            normalize_plan(json!({"Plan": {"Node Type": "Result"}})),
+            json!([{"Plan": {"Node Type": "Result"}}])
+        );
+        assert_eq!(normalize_plan(json!([" * Produce"])), json!([" * Produce"]));
+        assert_eq!(
+            normalize_plan(json!("GRAPH.EXPLAIN text")),
+            json!(["GRAPH.EXPLAIN text"])
+        );
+        assert_eq!(normalize_plan(Value::Null), json!([]));
     }
 }
