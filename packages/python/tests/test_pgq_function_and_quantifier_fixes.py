@@ -11,6 +11,7 @@ Covers:
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from decimal import Decimal
@@ -199,6 +200,77 @@ def test_bh08_unbounded_hops_rejected(dialect: str, min_hops: int) -> None:
 
     with pytest.raises(ValueError, match="quantifier"):
         query.compile(dialect, graph_name=GRAPH_NAME)
+
+
+def test_duckpgq_multi_hop_path_warns_about_the_table_change_crash() -> None:
+    p1 = ZzBhB1Person.alias("p1")
+    p2 = ZzBhB1Person.alias("p2")
+    k = ZzBhB1Knows.alias("k")
+
+    for min_hops, max_hops, quantifier in ((1, 3, "{1,3}"), (2, 2, "{2,2}")):
+        query = Query.match(p1).to(k).hops(min_hops, max_hops).node(p2).return_(a=p1.name)
+        with pytest.warns(UserWarning, match=r"duck_pgq.*crash.*fresh connection") as caught:
+            compiled = query.compile("duckpgq", graph_name=GRAPH_NAME)
+        messages = [str(item.message) for item in caught]
+        assert len(messages) == 1, messages
+        assert quantifier in messages[0]
+        assert "Recreate the property graph" in messages[0]
+        assert f"]->{quantifier} " in compiled.statement
+
+    single_hop = Query.match(p1).to(k).hops(1, 1).node(p2).return_(a=p1.name)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        compiled = single_hop.compile("duckpgq", graph_name=GRAPH_NAME)
+    assert not [item for item in recorded if "crash" in str(item.message).lower()]
+    assert "]->{1,1} " in compiled.statement
+
+
+def test_duckpgq_multi_hop_warning_only_on_successful_compile() -> None:
+    p1 = ZzBhB1Person.alias("p1")
+    p2 = ZzBhB1Person.alias("p2")
+    p3 = ZzBhB1Person.alias("p3")
+    k = ZzBhB1Knows.alias("k")
+
+    bounded = Query.match(p1).to(k).hops(1, 3).node(p2).return_(a=p1.name)
+    spec = bounded.to_spec_dict()
+    with pytest.warns(UserWarning, match=r"duck_pgq.*crash.*fresh connection") as caught:
+        from_spec = compile_query_from_spec(spec, "duckpgq", graph_name=GRAPH_NAME)
+    messages = [str(item.message) for item in caught]
+    assert len(messages) == 1, messages
+    assert "{1,3}" in messages[0]
+    assert "]->{1,3} " in from_spec["statement"]
+
+    unbounded = Query.match(p1).to(k).hops(1, "unbounded").node(p2).return_(a=p1.name)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        with pytest.raises(VoyagerError, match="Unbounded") as exc_info:
+            unbounded.compile("duckpgq", graph_name=GRAPH_NAME)
+    assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+    assert recorded == []
+
+    unbounded_spec = unbounded.to_spec_dict()
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        with pytest.raises(VoyagerError, match="Unbounded") as exc_info:
+            compile_query_from_spec(unbounded_spec, "duckpgq", graph_name=GRAPH_NAME)
+    assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+    assert recorded == []
+
+    optional = Query.match(p1).optional_match(p3).to(k).hops(1, 3).node(p2).return_(a=p1.name)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        with pytest.raises(VoyagerError, match="OPTIONAL MATCH") as exc_info:
+            optional.compile("duckpgq", graph_name=GRAPH_NAME)
+    assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+    assert recorded == []
+
+    optional_spec = optional.to_spec_dict()
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        with pytest.raises(VoyagerError, match="OPTIONAL MATCH") as exc_info:
+            compile_query_from_spec(optional_spec, "duckpgq", graph_name=GRAPH_NAME)
+    assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+    assert recorded == []
 
 
 # ---------------------------------------------------------------------------

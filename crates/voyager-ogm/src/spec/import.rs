@@ -6985,6 +6985,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn duckpgq_multi_hop_warning_is_only_returned_on_success() {
+        let success = json!({
+            "spec_version": 1,
+            "matches": [{
+                "paths": [[
+                    ["node", "p", ["Person"]],
+                    ["edge", "outgoing", ["KNOWS"], "k", 1, 3],
+                    ["node", "q", ["Person"]]
+                ]]
+            }],
+            "projections": [["field", "p", "name", "a"]]
+        });
+        let result = compile_dialect(&success, "duckpgq").unwrap();
+        assert_eq!(result.warnings.len(), 1);
+        assert!(result.warnings[0].contains("{1,3}"));
+
+        let unbounded = json!({
+            "spec_version": 1,
+            "matches": [{
+                "paths": [[
+                    ["node", "p", ["Person"]],
+                    ["edge", "outgoing", ["KNOWS"], "k", 1, "unbounded"],
+                    ["node", "q", ["Person"]]
+                ]]
+            }],
+            "projections": [["field", "p", "name", "a"]]
+        });
+        let error = compile_dialect(&unbounded, "duckpgq").unwrap_err();
+        assert_eq!(error.code(), ErrorCode::UnsupportedFeature);
+        assert!(
+            error.warnings().is_empty(),
+            "a failed unbounded spec compile must not carry the multi-hop warning: {:?}",
+            error.warnings()
+        );
+    }
+
     fn compile_dialect(spec: &Value, dialect: &str) -> Result<SpecCompileResult, SpecError> {
         compile(
             spec,

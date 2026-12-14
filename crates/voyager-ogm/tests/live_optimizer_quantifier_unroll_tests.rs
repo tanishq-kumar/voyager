@@ -1715,6 +1715,105 @@ fn live_duckpgq_rejects_quantified_edge_maps_above_one_hop() {
     assert_eq!(single_hop.rows.len(), 3, "single-hop map row count");
 }
 
+#[test]
+fn live_duckpgq_multi_hop_path_warns_without_running_the_crashing_form() {
+    type BuildPath = fn(&mut QueryBuilder);
+    let cases: [(&str, BuildPath, &str); 2] = [
+        ("one_to_two", build_one_to_two, "{1,2}"),
+        ("two_to_two", build_two_to_two, "{2,2}"),
+    ];
+    for (name, build, quantifier) in cases {
+        let mut builder = QueryBuilder::new();
+        build(&mut builder);
+        let options = CompileOptions::default().with_graph_name(PG_GRAPH);
+        let compiled = compile(builder, Dialect::DuckPgq, &options).unwrap();
+        assert!(
+            compiled.statement.contains(&format!("]->{quantifier} ")),
+            "{name}: the emitted quantifier must stay unchanged: {}",
+            compiled.statement
+        );
+        assert_eq!(
+            compiled.warnings.len(),
+            1,
+            "{name}: expected exactly one DuckPGQ warning: {:?}",
+            compiled.warnings
+        );
+        let warning = &compiled.warnings[0];
+        for expected in [
+            "duck_pgq",
+            quantifier,
+            "crash",
+            "Recreate the property graph",
+            "fresh connection",
+            "{1,1}",
+        ] {
+            assert!(
+                warning.contains(expected),
+                "{name}: warning must mention {expected:?}: {warning}"
+            );
+        }
+    }
+
+    let mut builder = QueryBuilder::new();
+    build_named_edge(&mut builder);
+    let single_hop_compiled = compile(
+        builder,
+        Dialect::DuckPgq,
+        &CompileOptions::default().with_graph_name(PG_GRAPH),
+    )
+    .unwrap();
+    assert!(
+        single_hop_compiled.warnings.is_empty(),
+        "a single hop must not warn: {:?}",
+        single_hop_compiled.warnings
+    );
+    assert!(
+        single_hop_compiled.statement.contains("]->{1,1} "),
+        "{}",
+        single_hop_compiled.statement
+    );
+
+    // Only the single-hop form is executed. The multi-hop form is deliberately
+    // never sent to DuckPGQ: it can abort the host process after table writes.
+    let (statement, parameters) = compile_query(build_named_edge, Dialect::DuckPgq, true).unwrap();
+    let started = Instant::now();
+    let results = match run_duckpgq_probe(
+        DUCKPGQ_SETUP,
+        &[("single_hop", statement.as_str(), parameters)],
+    ) {
+        Ok(results) => results,
+        Err(error) => {
+            if let Some(reason) = error.strip_prefix("SKIP: ") {
+                if live_required() {
+                    panic!("DuckPGQ is required but skipped: {reason}");
+                }
+                println!("[SKIP] DuckPGQ variable-length warning: {reason}");
+                return;
+            }
+            panic!("DuckPGQ variable-length warning probe failed: {error}");
+        }
+    };
+    let wall = started.elapsed();
+    let server_elapsed: f64 = results.values().map(|result| result.elapsed).sum();
+    println!(
+        "[PASS] DuckPGQ variable-length warning: {} query, {wall:?} wall, {server_elapsed:.3}s server",
+        results.len()
+    );
+    assert!(
+        server_elapsed > 0.0,
+        "DuckPGQ reports no server time; the connection silently did nothing"
+    );
+    let single_hop = results
+        .get("single_hop")
+        .expect("missing single_hop result");
+    assert!(
+        single_hop.error.is_none(),
+        "the single-hop text failed: {:?}",
+        single_hop.error
+    );
+    assert_eq!(single_hop.rows.len(), 6, "single-hop row count");
+}
+
 fn check_pg19_against_neo4j() {
     if skip_or_fail("Neo4j 5.26", NEO4J_PORT) || skip_or_fail("PostgreSQL 19", PG19_PORT) {
         return;
