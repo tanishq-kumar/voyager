@@ -68,6 +68,20 @@ fn push_gql_map_key(buffer: &mut String, key: &str) {
     buffer.push('"');
 }
 
+/// Emits a projection alias, quoting a delimited name such as `a.b` so it
+/// cannot be read as a property access. Ordinary identifiers stay unquoted.
+fn gql_ident_text(ident: &str) -> String {
+    if crate::emitters::is_plain_identifier(ident) {
+        ident.to_string()
+    } else {
+        format!("\"{}\"", ident.replace('"', "\"\""))
+    }
+}
+
+fn push_gql_ident(buffer: &mut String, ident: &str) {
+    buffer.push_str(&gql_ident_text(ident));
+}
+
 /// Emits standardized ISO/IEC 39075:2024 GQL statements.
 #[derive(Debug, Default)]
 pub struct IsoGqlEmitter {
@@ -78,6 +92,9 @@ pub struct IsoGqlEmitter {
     node_params: HashMap<NodeHandle, String>,
     path_variables: HashSet<String>,
     in_scope: Vec<String>,
+    /// Output names of the projection being emitted, so a dotted alias can be
+    /// quoted in its own WHERE/ORDER BY before it enters `in_scope`.
+    projection_scope: Vec<String>,
     mutation_barrier: bool,
     preserve_state: bool,
 }
@@ -93,6 +110,7 @@ impl IsoGqlEmitter {
             node_params: HashMap::new(),
             path_variables: HashSet::new(),
             in_scope: Vec::new(),
+            projection_scope: Vec::new(),
             mutation_barrier: false,
             preserve_state: false,
         }
@@ -127,7 +145,12 @@ impl IsoGqlEmitter {
         if self.in_scope.is_empty() {
             self.buffer.push_str("1 AS __voyager_barrier");
         } else {
-            self.buffer.push_str(&self.in_scope.join(", "));
+            let names: Vec<String> = self
+                .in_scope
+                .iter()
+                .map(|name| gql_ident_text(name))
+                .collect();
+            self.buffer.push_str(&names.join(", "));
         }
         self.mutation_barrier = false;
     }
@@ -430,7 +453,14 @@ impl IsoGqlEmitter {
         let node = arena.get(handle)?;
         match node {
             AstNode::Identifier(id) => {
-                self.buffer.push_str(id);
+                if id.contains('.')
+                    && (self.in_scope.iter().any(|bound| bound == id)
+                        || self.projection_scope.iter().any(|bound| bound == id))
+                {
+                    push_gql_ident(&mut self.buffer, id);
+                } else {
+                    self.buffer.push_str(id);
+                }
                 Ok(())
             }
             AstNode::NodePattern {
@@ -861,7 +891,7 @@ impl IsoGqlEmitter {
                 self.path_variables.insert(alias.clone());
             }
             self.buffer.push_str(" AS ");
-            self.buffer.push_str(alias);
+            push_gql_ident(&mut self.buffer, alias);
         }
         Ok(())
     }
@@ -894,6 +924,8 @@ impl IsoGqlEmitter {
                     .iter()
                     .filter_map(|proj| projection_output_name(arena, proj)),
             );
+            let previous_projection_scope =
+                std::mem::replace(&mut self.projection_scope, projected_names.clone());
             let all_named = projections
                 .iter()
                 .all(|item| item.is_wildcard || projection_output_name(arena, item).is_some());
@@ -950,7 +982,11 @@ impl IsoGqlEmitter {
                     } else if in_scope_before.is_empty() {
                         self.buffer.push_str("1 AS __voyager_barrier");
                     } else {
-                        self.buffer.push_str(&in_scope_before.join(", "));
+                        let names: Vec<String> = in_scope_before
+                            .iter()
+                            .map(|name| gql_ident_text(name))
+                            .collect();
+                        self.buffer.push_str(&names.join(", "));
                     }
                     if let Some(where_clause) = where_clause {
                         self.emit_where(arena, *where_clause)?;
@@ -978,13 +1014,17 @@ impl IsoGqlEmitter {
                     }
                     for name in &carried {
                         self.buffer.push_str(", ");
-                        self.buffer.push_str(name);
+                        self.buffer.push_str(&gql_ident_text(name));
                     }
                     if let Some(where_clause) = where_clause {
                         self.emit_where(arena, *where_clause)?;
                     }
                     self.buffer.push_str(" WITH ");
-                    self.buffer.push_str(&projected_names.join(", "));
+                    let names: Vec<String> = projected_names
+                        .iter()
+                        .map(|name| gql_ident_text(name))
+                        .collect();
+                    self.buffer.push_str(&names.join(", "));
                 }
 
                 let order_extras: Vec<String> = in_scope_before
@@ -997,12 +1037,20 @@ impl IsoGqlEmitter {
                     .collect();
                 if !order_extras.is_empty() {
                     self.buffer.push_str(", ");
-                    self.buffer.push_str(&order_extras.join(", "));
+                    let names: Vec<String> = order_extras
+                        .iter()
+                        .map(|name| gql_ident_text(name))
+                        .collect();
+                    self.buffer.push_str(&names.join(", "));
                 }
                 self.emit_order_skip_limit(arena, order_by, skip, limit)?;
                 if !order_extras.is_empty() {
                     self.buffer.push_str(" WITH ");
-                    self.buffer.push_str(&projected_names.join(", "));
+                    let names: Vec<String> = projected_names
+                        .iter()
+                        .map(|name| gql_ident_text(name))
+                        .collect();
+                    self.buffer.push_str(&names.join(", "));
                 }
             } else {
                 self.buffer.push_str("WITH ");
@@ -1052,6 +1100,7 @@ impl IsoGqlEmitter {
                 }
             }
             self.path_variables = path_variables_after;
+            self.projection_scope = previous_projection_scope;
 
             Ok(projected_names)
         } else {
@@ -1091,6 +1140,39 @@ impl IsoGqlEmitter {
         Ok(())
     }
 
+    fn emit_union_order_skip_limit(
+        &mut self,
+        arena: &QueryAstArena,
+        order_by: &[(NodeHandle, bool)],
+        skip: &Option<PaginationValue>,
+        limit: &Option<PaginationValue>,
+    ) -> Result<()> {
+        if !order_by.is_empty() {
+            self.buffer.push_str(" ORDER BY ");
+            for (index, (order_expr, is_asc)) in order_by.iter().enumerate() {
+                if index > 0 {
+                    self.buffer.push_str(", ");
+                }
+                match arena.get(*order_expr)? {
+                    AstNode::Identifier(name) => push_gql_ident(&mut self.buffer, name),
+                    _ => self.emit_expression(arena, *order_expr, false)?,
+                }
+                if *is_asc {
+                    self.buffer.push_str(" ASC");
+                } else {
+                    self.buffer.push_str(" DESC");
+                }
+            }
+        }
+        if let Some(s) = skip {
+            self.buffer.push_str(&format!(" OFFSET {s}"));
+        }
+        if let Some(l) = limit {
+            self.buffer.push_str(&format!(" LIMIT {l}"));
+        }
+        Ok(())
+    }
+
     fn emit_return(
         &mut self,
         arena: &QueryAstArena,
@@ -1112,6 +1194,13 @@ impl IsoGqlEmitter {
             self.emit_projection_item(arena, proj)?;
         }
 
+        let previous_projection_scope = std::mem::replace(
+            &mut self.projection_scope,
+            projections
+                .iter()
+                .filter_map(|proj| projection_output_name(arena, proj))
+                .collect(),
+        );
         if !order_by.is_empty() {
             self.buffer.push_str(" ORDER BY ");
             for (i, (order_expr, is_asc)) in order_by.iter().enumerate() {
@@ -1126,6 +1215,7 @@ impl IsoGqlEmitter {
                 }
             }
         }
+        self.projection_scope = previous_projection_scope;
 
         if let Some(s) = skip {
             self.buffer.push_str(&format!(" OFFSET {s}"));
@@ -1582,10 +1672,9 @@ impl AstVisitor for IsoGqlEmitter {
                     if index > 0 {
                         self.buffer.push_str(", ");
                     }
-                    self.buffer
-                        .push_str(&crate::emitters::union_output_identifier(&column.name));
+                    push_gql_ident(&mut self.buffer, &column.name);
                 }
-                self.emit_order_skip_limit(arena, order_by, skip, limit)?;
+                self.emit_union_order_skip_limit(arena, order_by, skip, limit)?;
             }
 
             return Ok(CompiledQuery::with_columns(

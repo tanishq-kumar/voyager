@@ -586,23 +586,34 @@ CLAUSE_KEYS = {
     "union",
     "union_all",
 }
+ALL_DIALECTS = ("cypher", "cypher_25", "falkordb", "iso_gql", "age", "sql_pgq", "duck_pgq")
 
 
-def _readme_specs() -> list[dict[str, Any]]:
+def _documented_dialects(text: str, block_end: int) -> set[str] | None:
+    """Return the dialects documented for the example ending at ``block_end``."""
+    tail = text[block_end:]
+    next_fence = tail.find("\n```")
+    segment = tail if next_fence < 0 else tail[:next_fence]
+    annotation = re.search(r"^Compiles on:\s*(.+)$", segment, re.M)
+    if annotation is None:
+        return None
+    # The dialect list ends at the first `.` or `;`; anything after it is prose
+    # such as "`LOAD CSV` is not supported on ...".
+    list_text = re.split(r"[.;]", annotation.group(1), maxsplit=1)[0]
+    return set(re.findall(r"`([^`]+)`", list_text))
+
+
+def _readme_specs() -> list[tuple[dict[str, Any], set[str] | None]]:
     text = README_PATH.read_text(encoding="utf-8")
-    specs: list[dict[str, Any]] = []
-    for block in re.findall(r"```json\s*\n(.*?)```", text, re.S):
+    specs: list[tuple[dict[str, Any], set[str] | None]] = []
+    for block in re.finditer(r"```json\s*\n(.*?)```", text, re.S):
         try:
-            document = json.loads(block)
+            document = json.loads(block.group(1))
         except json.JSONDecodeError:
             # The README also contains expression fragments, not whole docs.
             continue
-        if (
-            isinstance(document, dict)
-            and document.get("spec_version") == 1
-            and CLAUSE_KEYS.intersection(document)
-        ):
-            specs.append(document)
+        if isinstance(document, dict) and CLAUSE_KEYS.intersection(document):
+            specs.append((document, _documented_dialects(text, block.end())))
     return specs
 
 
@@ -611,24 +622,41 @@ README_SPECS = _readme_specs()
 
 def test_readme_has_a_compilable_spec_example() -> None:
     assert README_SPECS, "spec/README.md must contain at least one complete query spec"
+    missing = [index for index, (_, dialects) in enumerate(README_SPECS) if not dialects]
+    assert not missing, (
+        f"README specs {missing} need a 'Compiles on:' line naming the dialects they are "
+        "documented to compile on"
+    )
+    unknown: dict[int, set[str]] = {}
+    for index, (_, dialects) in enumerate(README_SPECS):
+        assert dialects is not None
+        extra = dialects - set(ALL_DIALECTS)
+        if extra:
+            unknown[index] = extra
+    assert not unknown, (
+        f"README specs {sorted(unknown)} name unknown dialects on their 'Compiles on:' line: "
+        f"{unknown}; expected only {list(ALL_DIALECTS)}"
+    )
 
 
 @pytest.mark.filterwarnings("ignore:Dialect 'cypher' does not support explicit path search modes")
-@pytest.mark.parametrize(
-    "dialect", ["cypher", "cypher_25", "iso_gql", "age", "sql_pgq", "duck_pgq"]
-)
-@pytest.mark.parametrize("spec", README_SPECS, ids=range(len(README_SPECS)))
-def test_readme_example_compiles(spec: dict[str, Any], dialect: str) -> None:
-    try:
-        compiled = compile_query_from_spec(json.loads(json.dumps(spec)), dialect)
-    except VoyagerError as error:
-        # ISO GQL, Apache AGE, SQL:PGQ, DuckPGQ and openCypher reject some
-        # constructs (for example LOAD CSV and WITH pipelines) instead of
-        # emitting a partial statement.
-        assert dialect in {"cypher", "iso_gql", "age", "sql_pgq", "duck_pgq"}
-        assert error.code in {"UNSUPPORTED_FEATURE", "UNSUPPORTED_DIALECT"}
-        return
-    assert isinstance(compiled["statement"], str)
+@pytest.mark.parametrize("spec,dialects", README_SPECS, ids=range(len(README_SPECS)))
+def test_readme_example_compiles(spec: dict[str, Any], dialects: set[str] | None) -> None:
+    assert dialects, "the README example needs a 'Compiles on:' line"
+    assert not (dialects - set(ALL_DIALECTS)), (
+        f"the README example names unknown dialects: {sorted(dialects - set(ALL_DIALECTS))}"
+    )
+    for dialect in ALL_DIALECTS:
+        if dialect in dialects:
+            compiled = compile_query_from_spec(json.loads(json.dumps(spec)), dialect)
+            assert isinstance(compiled["statement"], str)
+            continue
+        with pytest.raises(VoyagerError) as exc_info:
+            compile_query_from_spec(json.loads(json.dumps(spec)), dialect)
+        assert exc_info.value.code in {"UNSUPPORTED_FEATURE", "UNSUPPORTED_DIALECT"}, (
+            f"{dialect} is not documented in the example's 'Compiles on:' line, "
+            f"but compilation failed with {exc_info.value.code}: {exc_info.value}"
+        )
 
 
 # --- F42 / F43: no Python repr, non-string keys report at the object path

@@ -2943,6 +2943,10 @@ impl PyQueryBuilder {
         self.inner.is_variable_declared(var)
     }
 
+    fn has_union(&self) -> bool {
+        self.inner.has_union()
+    }
+
     fn find_variables_by_labels(&self, labels: Vec<String>) -> Vec<String> {
         self.inner.find_variables_by_labels(&labels)
     }

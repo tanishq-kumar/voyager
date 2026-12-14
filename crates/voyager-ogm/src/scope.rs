@@ -83,6 +83,13 @@ impl Scope {
             return;
         }
         if !is_plain_identifier(name) {
+            if crate::emitters::is_dotted_identifier(name) {
+                // A dotted projection alias is a valid delimited identifier and
+                // is bound under its exact name; it must not disable scope checks
+                // for every later variable reference.
+                self.names.insert(name.to_string());
+                return;
+            }
             // Defer non-identifier names to the shared identifier validator,
             // exactly as the spec consumer does.
             self.valid_identifiers = false;
@@ -157,7 +164,10 @@ pub(crate) fn is_aggregate_function_name(name: &str) -> bool {
 ///
 /// The typed spelling carries [`ProjectionItem::aggregation`], while the
 /// `fn.count(...)` spelling is an ordinary function-call expression, so both
-/// have to count as an aggregation wherever a clause collapses its scope.
+/// have to count as an aggregation wherever a clause collapses its scope. This
+/// is the original top-level rule used to decide which names an ORDER BY can
+/// read; the broader [`projection_contains_aggregate`] detector is only used
+/// for the aggregate-position guard.
 pub(crate) fn projection_is_aggregation(arena: &QueryAstArena, item: &ProjectionItem) -> bool {
     item.aggregation.is_some()
         || matches!(
@@ -166,8 +176,240 @@ pub(crate) fn projection_is_aggregation(arena: &QueryAstArena, item: &Projection
         )
 }
 
+/// True when a projection item is or contains an aggregate anywhere.
+///
+/// Besides aggregate function calls anywhere in the expression, a `COUNT { }`,
+/// `EXISTS { }` or `COLLECT { }` subquery projection counts as aggregating for
+/// the ORDER BY guard: Apache AGE accepts an aggregate ORDER BY after such a
+/// projection while Neo4j and Memgraph reject it, so when engines disagree the
+/// guard does not refuse the input.
+pub(crate) fn projection_contains_aggregate(
+    arena: &QueryAstArena,
+    item: &ProjectionItem,
+) -> Result<bool> {
+    if item.aggregation.is_some() {
+        return Ok(true);
+    }
+    if expression_contains_aggregate(arena, item.expression, 0)? {
+        return Ok(true);
+    }
+    expression_contains_subquery(arena, item.expression, 0)
+}
+
+/// True when any projection item in `projections` is or contains an aggregate.
+pub(crate) fn projections_contain_aggregate(
+    arena: &QueryAstArena,
+    projections: &[ProjectionItem],
+) -> Result<bool> {
+    for item in projections {
+        if projection_contains_aggregate(arena, item)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Message for an aggregate nested inside another aggregate's expression.
 const NESTED_AGGREGATE_MESSAGE: &str = "nested aggregation: an aggregate function cannot contain another aggregate; compute the inner aggregate in a WITH clause and aggregate its projected alias in a later clause";
+
+/// Message for an aggregate function in a `MATCH`/`OPTIONAL MATCH` `WHERE`.
+const AGGREGATE_IN_MATCH_WHERE_MESSAGE: &str = "an aggregate function is not allowed in a MATCH or OPTIONAL MATCH WHERE: engines reject it because the WHERE filters rows before grouping. Compute the aggregate in a WITH and filter on its alias, for example WITH p, count(p) AS c WHERE c = 1 RETURN p.name";
+
+/// True when an aggregate function call appears anywhere in an expression.
+///
+/// This reuses the nested-aggregate walk with `inside_aggregate` already true,
+/// so the first aggregate call it meets reports a match. Subquery bodies are
+/// separate statements and are not entered; their own clauses are validated
+/// when the enclosing statement is walked.
+fn expression_contains_aggregate(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+    depth: usize,
+) -> Result<bool> {
+    expression_has_nested_aggregate(arena, handle, true, depth)
+}
+
+/// True when a `COUNT { }`, `EXISTS { }` or `COLLECT { }` subquery expression
+/// appears anywhere in an expression tree.
+fn expression_contains_subquery(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+    depth: usize,
+) -> Result<bool> {
+    if depth > MAX_SCOPE_DEPTH {
+        return Ok(false);
+    }
+    match arena.get(handle)? {
+        AstNode::ExistsSubquery { .. }
+        | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. } => Ok(true),
+        AstNode::FunctionCall { arguments, .. } => {
+            for &argument in arguments {
+                if expression_contains_subquery(arena, argument, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::PropertyAccess { target, .. } => {
+            expression_contains_subquery(arena, *target, depth + 1)
+        }
+        AstNode::BinaryExpression { left, right, .. } => {
+            Ok(expression_contains_subquery(arena, *left, depth + 1)?
+                || expression_contains_subquery(arena, *right, depth + 1)?)
+        }
+        AstNode::UnaryExpression { operand, .. } => {
+            expression_contains_subquery(arena, *operand, depth + 1)
+        }
+        AstNode::CaseExpression {
+            operand,
+            when_then_branches,
+            else_branch,
+        } => {
+            if let Some(operand) = operand
+                && expression_contains_subquery(arena, *operand, depth + 1)?
+            {
+                return Ok(true);
+            }
+            for &(when, then) in when_then_branches {
+                if expression_contains_subquery(arena, when, depth + 1)?
+                    || expression_contains_subquery(arena, then, depth + 1)?
+                {
+                    return Ok(true);
+                }
+            }
+            match else_branch {
+                Some(else_branch) => expression_contains_subquery(arena, *else_branch, depth + 1),
+                None => Ok(false),
+            }
+        }
+        AstNode::ListLiteral(items) => {
+            for &item in items {
+                if expression_contains_subquery(arena, item, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::MapLiteral(entries) => {
+            for (_, value) in entries {
+                if expression_contains_subquery(arena, *value, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::MapProjection { target, elements } => {
+            if expression_contains_subquery(arena, *target, depth + 1)? {
+                return Ok(true);
+            }
+            for element in elements {
+                if let MapProjectionElement::Entry { expression, .. } = element
+                    && expression_contains_subquery(arena, *expression, depth + 1)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::ListComprehension {
+            list_expression,
+            where_filter,
+            map_expression,
+            ..
+        } => {
+            if expression_contains_subquery(arena, *list_expression, depth + 1)? {
+                return Ok(true);
+            }
+            if let Some(where_filter) = where_filter
+                && expression_contains_subquery(arena, *where_filter, depth + 1)?
+            {
+                return Ok(true);
+            }
+            match map_expression {
+                Some(map_expression) => {
+                    expression_contains_subquery(arena, *map_expression, depth + 1)
+                }
+                None => Ok(false),
+            }
+        }
+        AstNode::PatternComprehension {
+            path,
+            where_filter,
+            projection,
+        } => {
+            if expression_contains_subquery(arena, *path, depth + 1)? {
+                return Ok(true);
+            }
+            if let Some(where_filter) = where_filter
+                && expression_contains_subquery(arena, *where_filter, depth + 1)?
+            {
+                return Ok(true);
+            }
+            expression_contains_subquery(arena, *projection, depth + 1)
+        }
+        AstNode::WhereClause { root_predicate } => {
+            expression_contains_subquery(arena, *root_predicate, depth + 1)
+        }
+        AstNode::NodePattern { predicates, .. } => {
+            for &predicate in predicates {
+                if expression_contains_subquery(arena, predicate, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::EdgePattern {
+            predicates,
+            target_node,
+            ..
+        } => {
+            for &predicate in predicates {
+                if expression_contains_subquery(arena, predicate, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            expression_contains_subquery(arena, *target_node, depth + 1)
+        }
+        AstNode::MatchClause {
+            paths,
+            where_clause,
+            ..
+        } => {
+            for &path in paths {
+                if expression_contains_subquery(arena, path, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            match where_clause {
+                Some(where_clause) => expression_contains_subquery(arena, *where_clause, depth + 1),
+                None => Ok(false),
+            }
+        }
+        AstNode::QueryStatement { clauses, .. } => {
+            for clause in clauses {
+                if expression_contains_subquery(arena, clause.handle(), depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        AstNode::PathChain {
+            start_node, edges, ..
+        } => {
+            if expression_contains_subquery(arena, *start_node, depth + 1)? {
+                return Ok(true);
+            }
+            for &edge in edges {
+                if expression_contains_subquery(arena, edge, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
 
 /// True when an aggregate function call sits inside another aggregate's
 /// expression.
@@ -514,6 +756,11 @@ fn missing_variable(name: &str, clause: Clause, last_with: Option<usize>) -> Err
 
 struct ScopeValidator<'a> {
     arena: &'a QueryAstArena,
+    /// Adds the aggregate-position checks used by the Cypher-family and ISO GQL
+    /// dialects. The scope rules themselves are dialect-independent and always
+    /// run; this second pass only adds the aggregate-in-WHERE and
+    /// aggregate-in-ORDER-BY verdicts.
+    aggregate_positions: bool,
 }
 
 /// Resolves the name a `WITH`/`RETURN` projection introduces for later clauses.
@@ -915,7 +1162,26 @@ pub(crate) fn collect_expression_identifiers(
 /// receive the enclosing scope while they are walked, so a subquery can read an
 /// outer variable without redeclaring it.
 pub(crate) fn validate_query_scope(arena: &QueryAstArena, root: NodeHandle) -> Result<()> {
-    ScopeValidator { arena }.validate_statement(root, &Scope::new(), 0)
+    ScopeValidator {
+        arena,
+        aggregate_positions: false,
+    }
+    .validate_statement(root, &Scope::new(), 0)
+}
+
+/// Validates the aggregate positions the Cypher-family dialects and ISO GQL
+/// reject: an aggregate inside a `MATCH`/`OPTIONAL MATCH` `WHERE`, and an
+/// aggregate inside an `ORDER BY` whose preceding projection has no aggregate.
+///
+/// The scope pass already accepted the AST, so running the same walk again only
+/// adds these verdicts; SQL/PGQ and DuckPGQ keep their emitter-specific
+/// `UNSUPPORTED_FEATURE` refusal and do not call this function.
+pub(crate) fn validate_aggregate_positions(arena: &QueryAstArena, root: NodeHandle) -> Result<()> {
+    ScopeValidator {
+        arena,
+        aggregate_positions: true,
+    }
+    .validate_statement(root, &Scope::new(), 0)
 }
 
 impl ScopeValidator<'_> {
@@ -1199,6 +1465,7 @@ impl ScopeValidator<'_> {
                 }
                 QueryClause::Unwind(unwind) => {
                     if let AstNode::UnwindClause { expression, alias } = self.arena.get(*unwind)? {
+                        self.reject_dotted_alias_in_expression(*expression, &scope, true, 0)?;
                         self.validate_expr(*expression, &scope, Clause::Unwind, None, depth + 1)?;
                         scope.bind(alias);
                     }
@@ -1211,6 +1478,7 @@ impl ScopeValidator<'_> {
                         variable,
                         expression,
                     } => {
+                        self.reject_dotted_alias_in_expression(*expression, &scope, true, 0)?;
                         self.validate_expr(
                             *expression,
                             &scope,
@@ -1218,9 +1486,15 @@ impl ScopeValidator<'_> {
                             None,
                             depth + 1,
                         )?;
+                        if scope.contains(variable) {
+                            return Err(Error::InvalidClause(format!(
+                                "LET cannot re-bind '{variable}': it is already bound in scope, and the openCypher lowering `WITH *, <expression> AS {variable}` duplicates an output column (Neo4j and FalkorDB silently replace the binding and Memgraph rejects it). Choose a new name, for example let_(<new_name>=<expression>)"
+                            )));
+                        }
                         scope.bind(variable);
                     }
                     AstNode::FilterClause { predicate } => {
+                        self.reject_dotted_alias_in_expression(*predicate, &scope, true, 0)?;
                         self.validate_expr(
                             *predicate,
                             &scope,
@@ -1257,6 +1531,8 @@ impl ScopeValidator<'_> {
                             "WITH * requires at least one variable in scope; bind a variable with MATCH, UNWIND, LOAD CSV or an earlier WITH before using `WITH *`".to_string(),
                         ));
                     }
+                    let projections_aggregate =
+                        projections_contain_aggregate(self.arena, projections)?;
                     let only_projected = *distinct
                         || projections
                             .iter()
@@ -1310,10 +1586,20 @@ impl ScopeValidator<'_> {
                     }
                     for &(expression, _) in order_by {
                         self.reject_nested_aggregate(expression, false)?;
+                        if self.aggregate_positions
+                            && !projections_aggregate
+                            && expression_contains_aggregate(self.arena, expression, 0)?
+                        {
+                            return Err(Error::InvalidClause(format!(
+                                "an aggregate function is not allowed in WITH clause {} ORDER BY because that projection has no aggregate: compute the aggregate in the WITH and order by its alias, for example WITH p, count(p) AS c ORDER BY c RETURN p.name",
+                                index + 1
+                            )));
+                        }
                         let mut order_scope = projected.clone();
                         if !only_projected {
                             order_scope.include(&before);
                         }
+                        self.reject_dotted_alias_in_expression(expression, &order_scope, true, 0)?;
                         if split_filter
                             && only_projected
                             && !self.expression_is_derivable(expression, &[], &projected, 0)
@@ -1363,6 +1649,7 @@ impl ScopeValidator<'_> {
                     // `CALL` in Neo4j, Memgraph and FalkorDB, and keeps them in
                     // scope afterwards; the yielded names are added on top.
                     for &argument in arguments {
+                        self.reject_dotted_alias_in_expression(argument, &scope, false, 0)?;
                         self.validate_expr(
                             argument,
                             &scope,
@@ -1488,6 +1775,8 @@ impl ScopeValidator<'_> {
                             return_names.push(name);
                         }
                     }
+                    let projections_aggregate =
+                        projections_contain_aggregate(self.arena, projections)?;
                     let only_projected = *distinct
                         || projections
                             .iter()
@@ -1502,6 +1791,15 @@ impl ScopeValidator<'_> {
                     }
                     for &(expression, _) in order_by {
                         self.reject_nested_aggregate(expression, false)?;
+                        self.reject_dotted_alias_in_expression(expression, &order_scope, true, 0)?;
+                        if self.aggregate_positions
+                            && !projections_aggregate
+                            && expression_contains_aggregate(self.arena, expression, 0)?
+                        {
+                            return Err(Error::InvalidClause(
+                                "an aggregate function is not allowed in the root RETURN ORDER BY because that projection has no aggregate: compute the aggregate in a WITH and order by its alias, for example WITH p, count(p) AS c ORDER BY c RETURN p.name".to_string(),
+                            ));
+                        }
                         if only_projected
                             && self.expression_is_derivable(
                                 expression,
@@ -1652,6 +1950,23 @@ impl ScopeValidator<'_> {
         }
         for &(expression, _) in order_by {
             self.reject_nested_aggregate(expression, false)?;
+            if let AstNode::Identifier(name) = self.arena.get(expression)? {
+                if !expected_columns.iter().any(|column| column.name == *name) {
+                    return Err(Error::InvalidClause(format!(
+                        "UNION ORDER BY cannot read '{name}': it is not one of the union output columns ({}); order by an output column name",
+                        expected_columns
+                            .iter()
+                            .map(|column| column.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
+                continue;
+            }
+            // A hand-built AST can still put a property or other expression in
+            // a whole-union ORDER BY. The fluent builder and the spec consumer
+            // reject that shape before this point; the emitter keeps its
+            // dialect-specific refusal for a hand-built tree.
             for name in collect_expression_identifiers(self.arena, expression)? {
                 if !expected_columns.iter().any(|column| column.name == name) {
                     return Err(Error::InvalidClause(format!(
@@ -1860,6 +2175,13 @@ impl ScopeValidator<'_> {
             }
         }
         if let Some(where_clause) = where_clause {
+            if self.aggregate_positions
+                && expression_contains_aggregate(self.arena, *where_clause, 0)?
+            {
+                return Err(Error::InvalidClause(
+                    AGGREGATE_IN_MATCH_WHERE_MESSAGE.to_string(),
+                ));
+            }
             self.validate_where(*where_clause, scope, Clause::Match, None, None, depth)?;
         }
         Ok(())
@@ -1924,11 +2246,13 @@ impl ScopeValidator<'_> {
             }
             AstNode::DeleteClause { targets, .. } => {
                 for &target in targets {
+                    self.reject_dotted_alias_in_expression(target, scope, true, 0)?;
                     self.validate_expr(target, scope, Clause::Mutation, last_with, depth + 1)?;
                 }
             }
             AstNode::RemoveClause { items } => {
                 for &item in items {
+                    self.reject_dotted_alias_in_expression(item, scope, true, 0)?;
                     self.validate_expr(item, scope, Clause::Mutation, last_with, depth + 1)?;
                 }
             }
@@ -1946,8 +2270,10 @@ impl ScopeValidator<'_> {
     ) -> Result<()> {
         match self.arena.get(handle)? {
             AstNode::SetItem { target, value, .. } => {
+                self.reject_dotted_alias_in_expression(*target, scope, true, 0)?;
                 self.validate_expr(*target, scope, Clause::Mutation, last_with, depth + 1)?;
                 self.reject_nested_aggregate(*value, false)?;
+                self.reject_dotted_alias_in_expression(*value, scope, true, 0)?;
                 self.validate_expr(*value, scope, Clause::Mutation, last_with, depth + 1)
             }
             AstNode::SetLabels { variable, .. } => {
@@ -1971,6 +2297,7 @@ impl ScopeValidator<'_> {
         } else {
             handle
         };
+        self.reject_dotted_alias_in_expression(predicate, scope, true, 0)?;
         if let Some(projections) = projections
             && self.expression_is_derivable(predicate, projections, scope, 0)
         {
@@ -2006,6 +2333,7 @@ impl ScopeValidator<'_> {
             return Ok(());
         }
         self.reject_nested_aggregate(item.expression, item.aggregation.is_some())?;
+        self.reject_dotted_alias_in_expression(item.expression, scope, true, 0)?;
         self.validate_expr(item.expression, scope, clause, last_with, depth + 1)
     }
 
@@ -2029,6 +2357,7 @@ impl ScopeValidator<'_> {
                 // A standalone `CALL` root has no preceding clause, so its
                 // arguments can only be literals or parameters.
                 for &argument in arguments {
+                    self.reject_dotted_alias_in_expression(argument, parent, false, 0)?;
                     self.validate_expr(argument, parent, Clause::ProcedureCall, None, depth + 1)?;
                 }
                 Ok(())
@@ -2044,6 +2373,155 @@ impl ScopeValidator<'_> {
                 }
                 self.validate_path_predicates(handle, &local, Clause::Match, None, depth + 1)
             }
+            _ => Ok(()),
+        }
+    }
+
+    /// Rejects a bound dotted projection alias used anywhere except as a bare
+    /// reference. Emitters cannot quote a dotted alias consistently inside
+    /// arithmetic, function-call, list, map or CASE expressions on every
+    /// dialect, so those positions are refused at compile time while a bare
+    /// identifier reference keeps working.
+    ///
+    /// `allow_bare_root` is true when the whole expression may be a single
+    /// dotted alias (a projection, WHERE predicate, ORDER BY entry or assignment
+    /// value) and false for a function or procedure argument, which is always
+    /// part of a larger expression.
+    fn reject_dotted_alias_in_expression(
+        &self,
+        handle: NodeHandle,
+        scope: &Scope,
+        allow_bare_root: bool,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_SCOPE_DEPTH {
+            return Ok(());
+        }
+        let node = self.arena.get(handle)?;
+        if allow_bare_root && matches!(node, AstNode::Identifier(_)) {
+            return Ok(());
+        }
+        match node {
+            AstNode::Identifier(name) => {
+                if name.contains('.') && scope.contains(name) {
+                    return Err(Error::InvalidClause(format!(
+                        "dotted alias '{name}' can only be used as a bare reference, not inside an expression; rename it with a plain alias or compute the expression in an earlier WITH"
+                    )));
+                }
+                Ok(())
+            }
+            AstNode::PropertyAccess { target, property } => {
+                if property.is_empty() {
+                    return Ok(());
+                }
+                self.reject_dotted_alias_in_expression(*target, scope, false, depth + 1)
+            }
+            AstNode::BinaryExpression { left, right, .. } => {
+                self.reject_dotted_alias_in_expression(*left, scope, false, depth + 1)?;
+                self.reject_dotted_alias_in_expression(*right, scope, false, depth + 1)
+            }
+            AstNode::UnaryExpression { operand, .. } => {
+                self.reject_dotted_alias_in_expression(*operand, scope, false, depth + 1)
+            }
+            AstNode::FunctionCall { arguments, .. } => {
+                for &argument in arguments {
+                    self.reject_dotted_alias_in_expression(argument, scope, false, depth + 1)?;
+                }
+                Ok(())
+            }
+            AstNode::CaseExpression {
+                operand,
+                when_then_branches,
+                else_branch,
+            } => {
+                if let Some(operand) = operand {
+                    self.reject_dotted_alias_in_expression(*operand, scope, false, depth + 1)?;
+                }
+                for &(when, then) in when_then_branches {
+                    self.reject_dotted_alias_in_expression(when, scope, false, depth + 1)?;
+                    self.reject_dotted_alias_in_expression(then, scope, false, depth + 1)?;
+                }
+                if let Some(else_branch) = else_branch {
+                    self.reject_dotted_alias_in_expression(*else_branch, scope, false, depth + 1)?;
+                }
+                Ok(())
+            }
+            AstNode::ListLiteral(items) => {
+                for &item in items {
+                    self.reject_dotted_alias_in_expression(item, scope, false, depth + 1)?;
+                }
+                Ok(())
+            }
+            AstNode::MapLiteral(entries) => {
+                for (_, value) in entries {
+                    self.reject_dotted_alias_in_expression(*value, scope, false, depth + 1)?;
+                }
+                Ok(())
+            }
+            AstNode::MapProjection { target, elements } => {
+                self.reject_dotted_alias_in_expression(*target, scope, false, depth + 1)?;
+                for element in elements {
+                    if let MapProjectionElement::Entry { expression, .. } = element {
+                        self.reject_dotted_alias_in_expression(
+                            *expression,
+                            scope,
+                            false,
+                            depth + 1,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            AstNode::ListComprehension {
+                list_expression,
+                where_filter,
+                map_expression,
+                ..
+            } => {
+                self.reject_dotted_alias_in_expression(*list_expression, scope, false, depth + 1)?;
+                if let Some(where_filter) = where_filter {
+                    self.reject_dotted_alias_in_expression(*where_filter, scope, false, depth + 1)?;
+                }
+                if let Some(map_expression) = map_expression {
+                    self.reject_dotted_alias_in_expression(
+                        *map_expression,
+                        scope,
+                        false,
+                        depth + 1,
+                    )?;
+                }
+                Ok(())
+            }
+            AstNode::PatternComprehension {
+                path,
+                where_filter,
+                projection,
+            } => {
+                self.reject_dotted_alias_in_expression(*path, scope, false, depth + 1)?;
+                if let Some(where_filter) = where_filter {
+                    self.reject_dotted_alias_in_expression(*where_filter, scope, false, depth + 1)?;
+                }
+                self.reject_dotted_alias_in_expression(*projection, scope, false, depth + 1)
+            }
+            AstNode::WhereClause { root_predicate } => self.reject_dotted_alias_in_expression(
+                *root_predicate,
+                scope,
+                allow_bare_root,
+                depth + 1,
+            ),
+            AstNode::LabelPredicate { variable, .. } => {
+                if variable.contains('.') && scope.contains(variable) {
+                    return Err(Error::InvalidClause(format!(
+                        "dotted alias '{variable}' can only be used as a bare reference, not inside an expression; rename it with a plain alias or compute the expression in an earlier WITH"
+                    )));
+                }
+                Ok(())
+            }
+            // Subquery bodies are separate statements validated by their own
+            // scope walk, so a dotted alias inside one is checked there.
+            AstNode::ExistsSubquery { .. }
+            | AstNode::CountSubquery { .. }
+            | AstNode::CollectSubquery { .. } => Ok(()),
             _ => Ok(()),
         }
     }
@@ -2318,8 +2796,10 @@ impl ScopeValidator<'_> {
         depth: usize,
     ) -> Result<()> {
         if let AstNode::BinaryExpression { right, .. } = self.arena.get(handle)? {
+            self.reject_dotted_alias_in_expression(*right, scope, false, 0)?;
             self.validate_expr(*right, scope, clause, last_with, depth + 1)
         } else {
+            self.reject_dotted_alias_in_expression(handle, scope, false, 0)?;
             self.validate_expr(handle, scope, clause, last_with, depth + 1)
         }
     }

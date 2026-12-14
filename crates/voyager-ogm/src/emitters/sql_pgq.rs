@@ -177,6 +177,38 @@ fn aggregate_func_from_function_name(name: &str) -> Option<AggregationFunc> {
     }
 }
 
+/// Returns the SQL column names the first branch of a union exposes.
+///
+/// SQL/PGQ names an unaliased property column after the property (`name`), while
+/// Cypher renders the same projection as `p.name`, so a whole-union ORDER BY has
+/// to be checked against the names SQL actually emits.
+fn sql_pgq_union_output_column_names(
+    arena: &QueryAstArena,
+    mut root: NodeHandle,
+) -> Result<Vec<String>> {
+    while let AstNode::UnionStatement { queries, .. } = arena.get(root)? {
+        let Some(&first) = queries.first() else {
+            return Ok(Vec::new());
+        };
+        root = first;
+    }
+    let Some(return_clause) = arena.get(root)?.query_return_clause() else {
+        return Ok(Vec::new());
+    };
+    let AstNode::ReturnClause { projections, .. } = arena.get(return_clause)? else {
+        return Ok(Vec::new());
+    };
+    let normalized = projections
+        .iter()
+        .map(|projection| normalize_function_form_aggregate(arena, projection))
+        .collect::<Result<Vec<_>>>()?;
+    let disambiguated = crate::emitters::disambiguate_projections(arena, &normalized)?;
+    Ok(disambiguated
+        .into_iter()
+        .map(|column| column.name)
+        .collect())
+}
+
 /// Rewrites one function-form aggregate projection into the equivalent
 /// [`AggregationFunc`] projection so it uses the same outer `SELECT ... GROUP BY`
 /// path as `field.sum()`.
@@ -2445,12 +2477,25 @@ impl AstVisitor for SqlPgqEmitter {
                 .push_str(&statements.join(if *all { " UNION ALL " } else { " UNION " }));
 
             if !order_by.is_empty() {
+                let output_columns = sql_pgq_union_output_column_names(arena, root)?;
                 self.buffer.push_str(" ORDER BY ");
                 for (index, &(expression, ascending)) in order_by.iter().enumerate() {
                     if index > 0 {
                         self.buffer.push_str(", ");
                     }
-                    self.emit_expression(arena, expression, false)?;
+                    match arena.get(expression)? {
+                        AstNode::Identifier(name) => {
+                            if !output_columns.iter().any(|column| column == name) {
+                                return Err(Error::InvalidClause(format!(
+                                    "UNION ORDER BY cannot read '{name}': it is not one of the {} union output columns ({}); order by an output column name",
+                                    self.dialect_name,
+                                    output_columns.join(", ")
+                                )));
+                            }
+                            self.buffer.push_str(&quote_sql_ident(name));
+                        }
+                        _ => self.emit_expression(arena, expression, false)?,
+                    }
                     self.buffer.push_str(if ascending {
                         " ASC NULLS LAST"
                     } else {

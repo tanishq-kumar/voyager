@@ -488,7 +488,7 @@ pub(crate) fn compile_with_warnings_and_report(
     options: &CompileOptions,
 ) -> std::result::Result<(CompiledQuery, OptimizationReport), CompileFailure> {
     let peeked_path_mode = query.peek_path_mode();
-    let (mut arena, root) = query.into_arena().map_err(|error| {
+    let (mut arena, mut root) = query.into_arena().map_err(|error| {
         let pre_warnings = dialect.warnings_for_path_mode(peeked_path_mode.as_deref());
         CompileFailure::new(error, &pre_warnings)
     })?;
@@ -501,9 +501,10 @@ pub(crate) fn compile_with_warnings_and_report(
             AstOptimizer::without_report(options.optimization_level)
         }
         .with_disabled_rules(options.disabled_rules.iter().copied());
-        let (_, report) = optimizer
+        let (optimized_root, report) = optimizer
             .optimize_with_report(&mut arena, root)
             .map_err(|error| CompileFailure::new(error, &warnings))?;
+        root = optimized_root;
         report
     } else {
         OptimizationReport {
@@ -511,6 +512,18 @@ pub(crate) fn compile_with_warnings_and_report(
             changes: Vec::new(),
         }
     };
+
+    if matches!(
+        dialect,
+        Dialect::Cypher
+            | Dialect::Cypher25
+            | Dialect::FalkorDb
+            | Dialect::IsoGql
+            | Dialect::Age { .. }
+    ) {
+        crate::scope::validate_aggregate_positions(&arena, root)
+            .map_err(|error| CompileFailure::new(error, &warnings))?;
+    }
 
     let mut compiled = match dialect {
         Dialect::Cypher => {

@@ -701,7 +701,13 @@ fn validate_projection_identifiers(
     visited: &mut HashSet<NodeHandle>,
 ) -> Result<()> {
     if let Some(alias) = &projection.alias {
-        validate_identifier("alias", alias)?;
+        // A dotted output-column name such as `a.b` is a valid delimited
+        // identifier on every engine and is needed for a whole-union ORDER BY
+        // that names such a column. Other punctuation and whitespace stay
+        // rejected.
+        if !is_plain_identifier(alias) && !is_dotted_identifier(alias) {
+            return Err(invalid_identifier("alias", alias));
+        }
     }
     // The wildcard expression is an `Identifier("*")` sentinel, not a user
     // identifier, so skip the dotted-identifier check for it. Reject an alias

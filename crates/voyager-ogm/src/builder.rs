@@ -297,6 +297,12 @@ impl QueryBuilder {
         self
     }
 
+    /// Returns whether this builder has an active `UNION` / `UNION ALL` combination.
+    #[inline(always)]
+    pub fn has_union(&self) -> bool {
+        self.union_started
+    }
+
     /// Returns the active execution mode of this builder.
     #[inline(always)]
     pub fn execution_mode(&self) -> ExecutionMode {
@@ -2703,7 +2709,7 @@ impl QueryBuilder {
         if self.union_started {
             if !matches!(self.arena.get(expr), Ok(AstNode::Identifier(_))) {
                 self.record_build_error(
-                    "whole-union ORDER BY may only reference an output column by name; pass an identifier such as builder.ident(\"name\") (Python: .order_by(\"name\")) instead of a property or expression".to_string(),
+                    "whole-union ORDER BY may only reference an output column by name; pass an identifier such as builder.ident(\"name\") (Python: .order_by(\"name\"), or .order_by(\"a.b\") for a dotted output column) instead of a property or expression".to_string(),
                 );
                 return self;
             }
@@ -2842,6 +2848,10 @@ impl QueryBuilder {
     }
 
     /// Adds a `LET variable = expression` linear statement (ISO GQL standard).
+    ///
+    /// The variable must be new; re-binding a name that is already in scope is
+    /// rejected when the query is built, because the openCypher lowering
+    /// `WITH *, <expression> AS <variable>` would duplicate an output column.
     pub fn let_(&mut self, variable: impl Into<String>, expression: NodeHandle) -> &mut Self {
         if self.reject_clause_after_return("LET") {
             return self;

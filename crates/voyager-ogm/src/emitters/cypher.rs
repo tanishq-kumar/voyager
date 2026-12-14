@@ -340,6 +340,9 @@ pub struct CypherEmitter {
     cypher_25: bool,
     dialect_name: &'static str,
     in_scope: Vec<String>,
+    /// Output names of the projection being emitted, so a dotted alias can be
+    /// quoted in its own WHERE/ORDER BY before it enters `in_scope`.
+    projection_scope: Vec<String>,
     mutation_barrier: bool,
     last_filter_fallback: Option<FilterFallback>,
     preserve_state: bool,
@@ -393,6 +396,7 @@ impl CypherEmitter {
             cypher_25: false,
             dialect_name: "cypher",
             in_scope: Vec::new(),
+            projection_scope: Vec::new(),
             mutation_barrier: false,
             last_filter_fallback: None,
             preserve_state: false,
@@ -476,12 +480,36 @@ impl CypherEmitter {
         self.buffer.push_str(&text);
     }
 
+    /// Emits a projection alias, backtick-quoting a delimited name such as
+    /// `a.b` while leaving ordinary names and the AGE reserved-word rule intact.
+    fn alias_text(&self, alias: &str) -> String {
+        if self.age_quote_reserved && is_age_reserved_word(alias) {
+            format!("`{alias}`")
+        } else {
+            crate::emitters::ddl::escape_cypher_ident(alias)
+        }
+    }
+
+    fn emit_alias(&mut self, alias: &str) {
+        let text = self.alias_text(alias);
+        self.buffer.push_str(&text);
+    }
+
+    /// True when `name` is a dotted alias bound in the current or emitted
+    /// projection scope, whose declaration is a delimited identifier.
+    fn is_bound_dotted_alias(&self, name: &str) -> bool {
+        name.contains('.')
+            && (self.in_scope.iter().any(|bound| bound == name)
+                || self.projection_scope.iter().any(|bound| bound == name))
+    }
+
     fn emit_ident_list(&mut self, idents: &[String]) {
         for (index, ident) in idents.iter().enumerate() {
             if index > 0 {
                 self.buffer.push_str(", ");
             }
-            self.emit_ident(ident);
+            let text = self.alias_text(ident);
+            self.buffer.push_str(&text);
         }
     }
 
@@ -1388,7 +1416,11 @@ impl CypherEmitter {
         let node = arena.get(handle)?;
         match node {
             AstNode::Identifier(id) => {
-                self.emit_ident(id);
+                if self.is_bound_dotted_alias(id) {
+                    self.emit_alias(id);
+                } else {
+                    self.emit_ident(id);
+                }
                 Ok(())
             }
             AstNode::NodePattern {
@@ -2308,7 +2340,7 @@ impl CypherEmitter {
 
         if let Some(alias) = &proj.alias {
             self.buffer.push_str(" AS ");
-            self.emit_ident(alias);
+            self.emit_alias(alias);
         }
         Ok(())
     }
@@ -2334,6 +2366,13 @@ impl CypherEmitter {
             self.emit_projection_item(arena, proj)?;
         }
 
+        let previous_projection_scope = std::mem::replace(
+            &mut self.projection_scope,
+            projections
+                .iter()
+                .filter_map(|item| projection_output_name(arena, item))
+                .collect(),
+        );
         if !order_by.is_empty() {
             self.buffer.push_str(" ORDER BY ");
             for (i, (order_expr, is_asc)) in order_by.iter().enumerate() {
@@ -2348,6 +2387,7 @@ impl CypherEmitter {
                 }
             }
         }
+        self.projection_scope = previous_projection_scope;
 
         if let Some(s) = skip {
             self.buffer.push_str(&format!(" SKIP {s}"));
@@ -2571,6 +2611,8 @@ impl CypherEmitter {
                     .iter()
                     .filter_map(|item| projection_output_name(arena, item)),
             );
+            let previous_projection_scope =
+                std::mem::replace(&mut self.projection_scope, projected_names.clone());
             let all_named = projections
                 .iter()
                 .all(|item| item.is_wildcard || projection_output_name(arena, item).is_some());
@@ -2669,7 +2711,7 @@ impl CypherEmitter {
                     self.buffer.push_str(" WITH ");
                     let escaped: Vec<String> = projected_names
                         .iter()
-                        .map(|name| self.ident_text(name))
+                        .map(|name| self.alias_text(name))
                         .collect();
                     self.buffer.push_str(&escaped.join(", "));
                 }
@@ -2704,7 +2746,7 @@ impl CypherEmitter {
                     self.buffer.push_str(" WITH ");
                     let escaped: Vec<String> = projected_names
                         .iter()
-                        .map(|name| self.ident_text(name))
+                        .map(|name| self.alias_text(name))
                         .collect();
                     self.buffer.push_str(&escaped.join(", "));
                     Some(FilterFallback::Combine {
@@ -2756,6 +2798,7 @@ impl CypherEmitter {
                     filter_fallback,
                 }
             };
+            self.projection_scope = previous_projection_scope;
             Ok(outcome)
         } else {
             Err(Error::AstInvariantViolation(format!(

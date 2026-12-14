@@ -2262,6 +2262,10 @@ impl SpecScope {
             return;
         }
         if !is_plain_identifier(name) {
+            if crate::emitters::is_dotted_identifier(name) {
+                self.names.insert(name.to_string());
+                return;
+            }
             self.valid_identifiers = false;
             return;
         }
@@ -4004,6 +4008,14 @@ fn validate_spec_scope_inner(
                         )?;
                     }
                     if let Some(variable) = array_string(sequence, 1) {
+                        if scope.contains(&variable) {
+                            return Err(make_spec_err(
+                                &entry_path.index(1),
+                                format!(
+                                    "LET cannot re-bind '{variable}': it is already bound in scope, and the openCypher lowering `WITH *, <expression> AS {variable}` duplicates an output column (Neo4j and FalkorDB silently replace the binding and Memgraph rejects it). Choose a new name"
+                                ),
+                            ));
+                        }
                         scope.bind(&variable);
                     }
                 }
