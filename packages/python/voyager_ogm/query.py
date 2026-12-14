@@ -6,12 +6,13 @@ graph queries (openCypher, SQL:2023 PGQ, ISO GQL) backed by a native Rust AST en
 
 from __future__ import annotations
 
+import datetime
 import functools
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from dataclasses import field as dc_field
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, Concatenate, Generic, ParamSpec, TypeVar, Union, cast
 
 from voyager_ogm._voyager_rs import NativeQueryBuilder, VoyagerError
 from voyager_ogm.expressions import (
@@ -46,6 +47,57 @@ from voyager_ogm.models import (
     _native_merge_key_fields,
 )
 
+if TYPE_CHECKING:
+    from decimal import Decimal
+    from uuid import UUID
+
+    from voyager_ogm.types import Duration, Point
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+_Self = TypeVar("_Self")
+
+# One positional or keyword argument of ``Query.call``. A procedure argument is
+# bound as a parameter, so it must be a value the driver can bind, not an
+# expression object: build the value in Python. ``Query.call`` accepts exactly
+# the Python values of the literal converter: ``bool``, ``int``, ``float``,
+# ``str``, ``None``, a ``list``/``tuple``/``dict`` of those, ``date``,
+# ``datetime``, ``time``, ``timedelta``, ``Decimal``, ``UUID``, ``Duration`` and
+# ``Point``. The containers are typed with the covariant ``Sequence`` and
+# ``Mapping`` so a ``list[int]``, ``tuple[str, ...]`` or ``dict[str, int]``
+# variable is accepted; ``Query.call`` converts a sequence to a ``list`` and a
+# mapping to a ``dict`` before the native call, while a ``str`` stays a scalar.
+# A named parameter has to come from Query Spec (``["param", name]``) because
+# ``param()`` is an expression, not a literal value.
+_ProcedureArg = Union[
+    int,
+    float,
+    str,
+    bool,
+    None,
+    Sequence[object],
+    Mapping[str, object],
+    datetime.date,
+    datetime.datetime,
+    datetime.time,
+    datetime.timedelta,
+    "Decimal",
+    "UUID",
+    "Duration",
+    "Point",
+]
+
+
+def _procedure_argument(value: object) -> object:
+    """Converts a covariant procedure argument to the container the native layer binds."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_procedure_argument(item) for item in value]
+    if isinstance(value, Mapping):
+        return {key: _procedure_argument(item) for key, item in value.items()}
+    return value
+
 
 def _supported_set_forms_message(clause: str = "set") -> str:
     return (
@@ -71,22 +123,27 @@ def _relationship_conflict_detail(rel: object) -> str:
     return "a Relationship model class or alias"
 
 
-class hybridmethod:  # noqa: N801
+class hybridmethod(Generic[_Self, _P, _R]):  # noqa: N801
     """Descriptor enabling a method to be called either on a class or on an instance.
 
     When called on a class (e.g. ``Query.match(...)``), it passes the class as the first argument.
     When called on an instance (e.g. ``q.match(...)``), it passes the instance as the first argument.
+
+    The first parameter is a type variable rather than ``Any`` so a decorated
+    method keeps its real signature for type checkers: ``Query.call`` is checked
+    as ``(procedure_name: str, *args, **kwargs) -> Query``.
     """
 
-    def __init__(self, func: Any) -> None:
+    def __init__(self, func: Callable[Concatenate[_Self, _P], _R]) -> None:
         self.func = func
         self.__doc__ = func.__doc__
         self.__name__ = getattr(func, "__name__", "hybridmethod")
 
-    def __get__(self, instance: Any, owner: Any) -> Any:
+    def __get__(self, instance: Query | None, owner: type[Query] | None = None) -> Callable[_P, _R]:
+        func = cast(Callable[..., _R], self.func)
         if instance is None:
-            return functools.partial(self.func, owner)
-        return functools.partial(self.func, instance)
+            return cast(Callable[_P, _R], functools.partial(func, owner))
+        return cast(Callable[_P, _R], functools.partial(func, instance))
 
 
 @dataclass(frozen=True)
@@ -1040,13 +1097,29 @@ class Query:
         return q
 
     @hybridmethod
-    def call(self: Any, procedure_name: str, *args: Any, **kwargs: Any) -> Query:
+    def call(
+        self: Query | type[Query],
+        procedure_name: str,
+        *args: _ProcedureArg,
+        **kwargs: _ProcedureArg,
+    ) -> Query:
         """Starts or appends a vendor procedure call (e.g. APOC or GDS).
 
+        The call joins the clause pipeline where it is written: a preceding
+        ``MATCH`` keeps its bindings and a following ``return_()``, ``with_()`` or
+        ``where()`` sees the yielded names. A call with no other clause compiles
+        to the standalone ``CALL`` statement it always did.
+
         Args:
-            procedure_name: Qualified procedure name (e.g. 'apoc.path.expandConfig').
-            *args: Positional literal arguments.
-            **kwargs: Named parameter key-value pairs.
+            procedure_name: Dotted procedure name (e.g. 'apoc.path.expandConfig' or
+                'db.labels'). Every segment is an identifier, so the name can never
+                carry statement text.
+            *args: Positional literal arguments. They are bound as parameters; an
+                expression object is not accepted here. A ``list``, ``tuple`` or
+                ``dict`` variable is accepted and bound as a list or dict; a
+                ``str`` stays a scalar.
+            **kwargs: Named parameter key-value pairs, appended after the positional
+                arguments in the order they are written.
 
         Returns:
             The Query instance initialized or chained with the procedure call.
@@ -1055,8 +1128,11 @@ class Query:
             q = self()
         else:
             q = self
-        arg_literals = list(args)
-        q._native.call_procedure(procedure_name, arg_literals, kwargs)
+        arg_literals: tuple[object, ...] = tuple(_procedure_argument(value) for value in args)
+        kwarg_values: dict[str, object] = {
+            key: _procedure_argument(value) for key, value in kwargs.items()
+        }
+        q._native.call_procedure(procedure_name, arg_literals, kwarg_values)
         return q
 
     @hybridmethod
@@ -1291,6 +1367,10 @@ class Query:
 
     def yield_(self, *yield_items: str) -> Query:
         """Yields columns from a procedure call.
+
+        Each item is a procedure output name, or ``'<name> AS <alias>'`` to
+        rename it. The yielded names (the alias when given) are the names later
+        clauses can read; an un-yielded name is not in scope.
 
         Args:
             *yield_items: Names of the procedure result columns to yield.
@@ -1763,11 +1843,15 @@ class Query:
             A Query Spec v1 document with ``spec_version`` and the current
             ``spec_revision`` at the root.
 
+        A standalone procedure call exports as a root ``"call"`` document; a
+        call inside a pipeline exports as a ``{"call": ...}`` pipeline item.
+
         Raises:
             VoyagerError: With code ``UNSUPPORTED_FEATURE`` when the query uses a
                 construct Query Spec v1 cannot represent without changing its
-                meaning (for example a procedure call), or ``INVALID_CLAUSE``
-                when the query has no clauses or cannot be built.
+                meaning, or with ``INVALID_CLAUSE`` when the query cannot be
+                built (for example a pipeline that ends in a procedure call).
+                Dialect limitations are reported by :meth:`compile`, not here.
         """
         return self._native.to_spec_dict()
 

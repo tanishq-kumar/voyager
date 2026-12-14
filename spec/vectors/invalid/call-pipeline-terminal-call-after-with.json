@@ -1,0 +1,29 @@
+{
+  "description": "A pipeline that ends in a procedure call after a WITH is rejected at the call, not at the WITH.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [[["node", "p", ["Person"]]]]
+        }
+      },
+      {
+        "with": {
+          "projections": [["expr", ["ident", "p"], "p"]]
+        }
+      },
+      {
+        "call": {
+          "name": "db.labels",
+          "yield": ["label"]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/2/call"
+  }
+}

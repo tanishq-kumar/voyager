@@ -1,0 +1,30 @@
+{
+  "description": "A root procedure call with no arguments and one yielded field.",
+  "spec": {
+    "spec_version": 1,
+    "call": {
+      "name": "db.labels",
+      "yield": ["label"]
+    }
+  },
+  "expected": {
+    "cypher": {
+      "statement": "CALL db.labels() YIELD label",
+      "parameters": {}
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ CALL db.labels() YIELD label $$) AS (\"result\" agtype)",
+      "parameters": {}
+    },
+    "iso_gql": {
+      "statement": "CALL db.labels() YIELD label",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

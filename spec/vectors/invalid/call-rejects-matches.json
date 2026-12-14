@@ -1,0 +1,20 @@
+{
+  "description": "A root procedure call cannot be combined with root matches.",
+  "spec": {
+    "spec_version": 1,
+    "call": {
+      "name": "db.labels",
+      "yield": ["label"]
+    },
+    "matches": [
+      {
+        "paths": [[["node", "p", ["Person"]]]]
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/matches"
+  }
+}

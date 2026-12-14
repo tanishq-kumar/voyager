@@ -420,6 +420,7 @@ enum Clause {
     WithWhere { index: usize, only_projected: bool },
     WithOrderBy { index: usize, only_projected: bool },
     Mutation,
+    ProcedureCall,
     Return,
     RootOrderBy { only_projected: bool },
 }
@@ -438,6 +439,10 @@ fn missing_variable(name: &str, clause: Clause, last_with: Option<usize>) -> Err
         }
         Clause::LinearFilter => {
             "linear FILTER statements can only read names bound before them; after a WITH, only the names that WITH projects remain in scope"
+                .to_string()
+        }
+        Clause::ProcedureCall => {
+            "a CALL argument can only read names bound by an earlier clause; call the procedure before the clause that binds them, or pass a literal or a parameter"
                 .to_string()
         }
         Clause::WithProjection { index } => format!(
@@ -858,6 +863,13 @@ pub(crate) fn collect_expression_identifiers(
                     }
                     _ => {}
                 },
+                QueryClause::ProcedureCall(handle) => {
+                    if let AstNode::ProcedureCall { arguments, .. } = arena.get(*handle)? {
+                        for &argument in arguments {
+                            walk(arena, argument, names, depth + 1)?;
+                        }
+                    }
+                }
                 QueryClause::Return(handle) => {
                     if let AstNode::ReturnClause {
                         projections,
@@ -1158,7 +1170,7 @@ impl ScopeValidator<'_> {
         let mut seen_load_csv = false;
         let mut seen_return = false;
 
-        for clause in clauses {
+        for (clause_index, clause) in clauses.iter().enumerate() {
             match clause {
                 QueryClause::LoadCsv(load_csv) => {
                     if seen_load_csv {
@@ -1323,6 +1335,41 @@ impl ScopeValidator<'_> {
                 }
                 QueryClause::Mutation(mutation) => {
                     self.validate_mutation(*mutation, &mut scope, last_with, depth)?;
+                }
+                QueryClause::ProcedureCall(call) => {
+                    let AstNode::ProcedureCall {
+                        arguments,
+                        yield_items,
+                        ..
+                    } = self.arena.get(*call)?
+                    else {
+                        continue;
+                    };
+                    // A call sees the bindings of every preceding clause, like
+                    // `CALL` in Neo4j, Memgraph and FalkorDB, and keeps them in
+                    // scope afterwards; the yielded names are added on top.
+                    for &argument in arguments {
+                        self.validate_expr(
+                            argument,
+                            &scope,
+                            Clause::ProcedureCall,
+                            last_with,
+                            depth + 1,
+                        )?;
+                    }
+                    for (yield_index, name) in crate::emitters::yield_item_output_names(yield_items)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if scope.contains(&name) {
+                            return Err(Error::InvalidClause(format!(
+                                "yield output name `{name}` at CALL clause {} yield item {} is already bound earlier in the query: each YIELD entry must bind a new name; rename it with `<field> AS <alias>`",
+                                clause_index + 1,
+                                yield_index + 1
+                            )));
+                        }
+                        scope.bind(&name);
+                    }
                 }
                 QueryClause::Return(return_clause) => {
                     if seen_return {
@@ -1781,6 +1828,14 @@ impl ScopeValidator<'_> {
             AstNode::MatchClause { .. } => {
                 let mut scope = parent.clone();
                 self.validate_match_clause(handle, &mut scope, depth + 1)
+            }
+            AstNode::ProcedureCall { arguments, .. } => {
+                // A standalone `CALL` root has no preceding clause, so its
+                // arguments can only be literals or parameters.
+                for &argument in arguments {
+                    self.validate_expr(argument, parent, Clause::ProcedureCall, None, depth + 1)?;
+                }
+                Ok(())
             }
             AstNode::NodePattern { .. }
             | AstNode::EdgePattern { .. }

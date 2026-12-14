@@ -1,0 +1,51 @@
+{
+  "description": "A procedure call followed by an explicit WITH * filter, the shape a WHERE written after CALL compiles to.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "call": {
+          "name": "db.labels",
+          "yield": ["label"]
+        }
+      },
+      {
+        "with": {
+          "projections": [["wildcard"]],
+          "where": ["bin", "neq", ["ident", "label"], ["lit", "Archived"]]
+        }
+      },
+      {
+        "return": {
+          "projections": [["expr", ["ident", "label"], null]]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "CALL db.labels() YIELD label WITH * WHERE label <> $__v0 RETURN label",
+      "parameters": {
+        "__v0": "Archived"
+      }
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ CALL db.labels() YIELD label WITH * WHERE label <> $__v0 RETURN label $$, %s) AS (\"label\" agtype)",
+      "parameters": {
+        "__v0": "Archived"
+      }
+    },
+    "iso_gql": {
+      "statement": "CALL db.labels() YIELD label WITH * WHERE label <> $__v0 RETURN label",
+      "parameters": {
+        "__v0": "Archived"
+      }
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

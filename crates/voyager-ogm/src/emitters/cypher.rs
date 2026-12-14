@@ -547,6 +547,46 @@ impl CypherEmitter {
         Ok(())
     }
 
+    /// Writes a `CALL <namespace>.<procedure>(<args>) [YIELD ...]` clause.
+    ///
+    /// Names, arguments and yield entries are validated by
+    /// [`validate_query_identifiers`] before this runs, so nothing unvalidated
+    /// reaches the statement text.
+    fn emit_procedure_call(&mut self, arena: &QueryAstArena, handle: NodeHandle) -> Result<()> {
+        let AstNode::ProcedureCall {
+            namespace,
+            procedure,
+            arguments,
+            yield_items,
+            ..
+        } = arena.get(handle)?
+        else {
+            return Err(Error::AstInvariantViolation(format!(
+                "expected a ProcedureCall clause, got {:?}",
+                arena.get(handle)?
+            )));
+        };
+        self.buffer.push_str("CALL ");
+        if let Some(namespace) = namespace {
+            self.buffer.push_str(namespace);
+            self.buffer.push('.');
+        }
+        self.buffer.push_str(procedure);
+        self.buffer.push('(');
+        for (index, &argument) in arguments.iter().enumerate() {
+            if index > 0 {
+                self.buffer.push_str(", ");
+            }
+            self.emit_expression(arena, argument, false)?;
+        }
+        self.buffer.push(')');
+        if !yield_items.is_empty() {
+            self.buffer.push_str(" YIELD ");
+            self.buffer.push_str(&yield_items.join(", "));
+        }
+        Ok(())
+    }
+
     /// Separates a read clause from a preceding mutation with an explicit `WITH`.
     fn emit_read_barrier(&mut self) {
         if !self.mutation_barrier {
@@ -2825,6 +2865,23 @@ impl AstVisitor for CypherEmitter {
                             self.bind_mutation_names(arena, mut_handle)?;
                             self.mutation_barrier = true;
                         }
+                        QueryClause::ProcedureCall(call_handle) => {
+                            self.emit_read_barrier();
+                            if has_emitted {
+                                self.buffer.push(' ');
+                            }
+                            has_emitted = true;
+                            can_attach_where = false;
+                            self.last_filter_fallback = None;
+                            self.emit_procedure_call(arena, call_handle)?;
+                            if let AstNode::ProcedureCall { yield_items, .. } =
+                                arena.get(call_handle)?
+                            {
+                                self.bind_names(crate::emitters::yield_item_output_names(
+                                    yield_items,
+                                ));
+                            }
+                        }
                         QueryClause::Return(ret_handle) => {
                             self.last_filter_fallback = None;
                             let ret_node = arena.get(ret_handle)?;
@@ -2852,6 +2909,16 @@ impl AstVisitor for CypherEmitter {
                             }
                         }
                     }
+                }
+
+                if columns.is_empty()
+                    && let Some(QueryClause::ProcedureCall(call_handle)) = clauses.last()
+                    && let AstNode::ProcedureCall { yield_items, .. } = arena.get(*call_handle)?
+                {
+                    columns = crate::emitters::yield_item_output_names(yield_items)
+                        .into_iter()
+                        .map(ColumnMeta::new)
+                        .collect();
                 }
 
                 let final_mode = if self.ignore_execution_mode {
@@ -2986,10 +3053,8 @@ impl AstVisitor for CypherEmitter {
             }
             AstNode::ProcedureCall {
                 execution_mode,
-                namespace,
-                procedure,
-                arguments,
                 yield_items,
+                ..
             } => {
                 if !self.ignore_execution_mode {
                     match execution_mode {
@@ -3003,30 +3068,7 @@ impl AstVisitor for CypherEmitter {
                     }
                 }
 
-                self.buffer.push_str("CALL ");
-                if let Some(ns) = namespace {
-                    self.buffer.push_str(ns);
-                    self.buffer.push('.');
-                }
-                self.buffer.push_str(procedure);
-                self.buffer.push('(');
-                for (i, &arg) in arguments.iter().enumerate() {
-                    if i > 0 {
-                        self.buffer.push_str(", ");
-                    }
-                    self.emit_expression(arena, arg, false)?;
-                }
-                self.buffer.push(')');
-
-                if !yield_items.is_empty() {
-                    self.buffer.push_str(" YIELD ");
-                    for (i, item) in yield_items.iter().enumerate() {
-                        if i > 0 {
-                            self.buffer.push_str(", ");
-                        }
-                        self.buffer.push_str(item);
-                    }
-                }
+                self.emit_procedure_call(arena, root)?;
 
                 let final_mode = if self.ignore_execution_mode {
                     ExecutionMode::Normal

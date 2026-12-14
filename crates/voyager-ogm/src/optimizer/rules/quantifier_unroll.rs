@@ -320,6 +320,9 @@ fn unroll_clause(
             Ok(())
         }
         QueryClause::Mutation(_) => unroll_mutation_clause(arena, handle, ctx),
+        // A procedure call has no path to unroll; its argument subqueries are
+        // rewritten by the clustering pass above.
+        QueryClause::ProcedureCall(_) => Ok(()),
     }
 }
 

@@ -1,0 +1,15 @@
+{
+  "description": "A yield entry is separated by single ASCII spaces; a newline between the field, AS and alias is refused.",
+  "spec": {
+    "spec_version": 1,
+    "call": {
+      "name": "db.labels",
+      "yield": ["label\nAS\nl"]
+    }
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/call/yield/0"
+  }
+}

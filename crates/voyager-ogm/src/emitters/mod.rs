@@ -611,17 +611,66 @@ fn validate_dotted_identifier(kind: &str, value: &str) -> Result<()> {
     }
 }
 
-fn validate_yield_item(value: &str) -> Result<()> {
-    let parts: Vec<&str> = value.split_whitespace().collect();
+/// Splits a yield entry into its field and optional alias.
+///
+/// The only accepted spellings are `<identifier>` and
+/// `<identifier> AS <identifier>` separated by single ASCII spaces. Tabs,
+/// newlines, extra spaces and surrounding whitespace are rejected so the entry
+/// is emitted exactly as documented instead of being copied verbatim.
+fn parse_yield_item(value: &str) -> Option<(&str, Option<&str>)> {
+    let parts: Vec<&str> = value.split(' ').collect();
     match parts.as_slice() {
-        [name] => validate_identifier("yield item", name),
-        [name, as_keyword, alias] if as_keyword.eq_ignore_ascii_case("AS") => {
-            validate_identifier("yield item", name)?;
+        [name] if !name.is_empty() => Some((name, None)),
+        [field, as_keyword, alias]
+            if !field.is_empty() && !alias.is_empty() && as_keyword.eq_ignore_ascii_case("AS") =>
+        {
+            Some((field, Some(alias)))
+        }
+        _ => None,
+    }
+}
+
+fn validate_yield_item(value: &str) -> Result<()> {
+    match parse_yield_item(value) {
+        Some((name, None)) => validate_identifier("yield item", name),
+        Some((field, Some(alias))) => {
+            validate_identifier("yield item", field)?;
             validate_identifier("yield alias", alias)
         }
-        _ => Err(Error::InvalidClause(format!(
-            "Invalid yield item {value:?}: expected '<identifier>' or '<identifier> AS <identifier>'"
+        None => Err(Error::InvalidClause(format!(
+            "Invalid yield item {value:?}: expected '<identifier>' or '<identifier> AS <identifier>' separated by single spaces"
         ))),
+    }
+}
+
+/// Returns the name a `yield_items` entry binds: the alias when the entry is
+/// `<identifier> AS <identifier>`, otherwise the procedure output field.
+///
+/// Returns `None` for an entry that is not a plain or aliased identifier; the
+/// emitters reject those before they reach statement text.
+pub(crate) fn yield_item_output_name(item: &str) -> Option<&str> {
+    parse_yield_item(item).map(|(field, alias)| alias.unwrap_or(field))
+}
+
+/// Returns the names a procedure call's `yield_items` bind into scope, in order.
+pub(crate) fn yield_item_output_names(yield_items: &[String]) -> Vec<String> {
+    yield_items
+        .iter()
+        .filter_map(|item| yield_item_output_name(item))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Returns `true` when `item` is `<identifier>` or `<identifier> AS <identifier>`.
+///
+/// The Query Spec consumer uses the same rule as [`validate_yield_item`] so a
+/// document is rejected with `INVALID_SPEC` before an emitter sees it.
+#[cfg(feature = "serde")]
+pub(crate) fn is_yield_item(item: &str) -> bool {
+    match parse_yield_item(item) {
+        Some((name, None)) => is_plain_identifier(name),
+        Some((field, Some(alias))) => is_plain_identifier(field) && is_plain_identifier(alias),
+        None => false,
     }
 }
 

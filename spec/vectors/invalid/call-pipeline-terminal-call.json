@@ -1,0 +1,24 @@
+{
+  "description": "A pipeline that ends in a procedure call after another clause needs a RETURN or a write clause.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [[["node", "p", ["Person"]]]]
+        }
+      },
+      {
+        "call": {
+          "name": "db.labels",
+          "yield": ["label"]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/1/call"
+  }
+}

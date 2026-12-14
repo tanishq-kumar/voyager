@@ -230,6 +230,9 @@ pub(crate) fn fold_all_expressions(
                     QueryClause::With(with_h) => {
                         fold_with_clause(arena, *with_h, ctx)?;
                     }
+                    QueryClause::ProcedureCall(call_h) => {
+                        fold_procedure_call_clause(arena, *call_h, ctx)?;
+                    }
                     QueryClause::Linear(_) | QueryClause::Mutation(_) | QueryClause::Return(_) => {}
                 }
             }
@@ -253,7 +256,8 @@ pub(crate) fn fold_all_expressions(
                     | QueryClause::Unwind(_)
                     | QueryClause::Match(_)
                     | QueryClause::Linear(_)
-                    | QueryClause::With(_) => {}
+                    | QueryClause::With(_)
+                    | QueryClause::ProcedureCall(_) => {}
                 }
             }
         }
@@ -353,6 +357,26 @@ fn fold_linear_clause(
         | AstNode::QueryStatement { .. }
         | AstNode::UnionStatement { .. } => {}
     }
+    Ok(())
+}
+
+/// Folds the argument expressions of one procedure call clause.
+fn fold_procedure_call_clause(
+    arena: &mut QueryAstArena,
+    call_handle: NodeHandle,
+    ctx: &mut OptimizerContext<'_>,
+) -> Result<()> {
+    let AstNode::ProcedureCall { arguments, .. } = arena.get(call_handle)?.clone() else {
+        return Ok(());
+    };
+    let mut folded = Vec::with_capacity(arguments.len());
+    for argument in arguments {
+        folded.push(fold_expression(arena, argument, ctx)?);
+    }
+    let AstNode::ProcedureCall { arguments, .. } = arena.get_mut(call_handle)? else {
+        return Ok(());
+    };
+    *arguments = folded;
     Ok(())
 }
 

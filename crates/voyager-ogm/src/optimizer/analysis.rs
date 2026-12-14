@@ -27,6 +27,7 @@ pub(crate) fn is_pushdown_barrier(clause: &QueryClause) -> bool {
         QueryClause::With(_)
         | QueryClause::Mutation(_)
         | QueryClause::Unwind(_)
+        | QueryClause::ProcedureCall(_)
         | QueryClause::LoadCsv(_) => true,
     }
 }
@@ -334,6 +335,23 @@ fn collect_statement_vars(
                                     .extend(crate::scope::collect_bound_path_names(arena, *path)?);
                             }
                             _ => {}
+                        }
+                    }
+                    QueryClause::ProcedureCall(call_h) => {
+                        let AstNode::ProcedureCall {
+                            arguments,
+                            yield_items,
+                            ..
+                        } = arena.get(*call_h)?
+                        else {
+                            continue;
+                        };
+                        for &argument in arguments {
+                            collect_expr_vars(arena, argument, used_vars)?;
+                        }
+                        for name in crate::emitters::yield_item_output_names(yield_items) {
+                            used_vars.insert(name.clone());
+                            scope_names.insert(name);
                         }
                     }
                     QueryClause::Return(ret_h) => {

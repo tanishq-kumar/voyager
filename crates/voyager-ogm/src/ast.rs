@@ -1409,6 +1409,8 @@ pub enum QueryClause {
     With(NodeHandle),
     /// Mutation clause handle (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`).
     Mutation(NodeHandle),
+    /// Procedure call handle (`CALL <proc>(args) YIELD ...`) inside a pipeline.
+    ProcedureCall(NodeHandle),
     /// Final `RETURN` projection handle.
     Return(NodeHandle),
 }
@@ -1424,6 +1426,7 @@ impl QueryClause {
             | Self::Linear(handle)
             | Self::With(handle)
             | Self::Mutation(handle)
+            | Self::ProcedureCall(handle)
             | Self::Return(handle) => handle,
         }
     }
@@ -1789,6 +1792,11 @@ impl AstNode {
     /// Iterates over all mutation handles in pipeline order.
     pub fn query_mutations(&self) -> impl Iterator<Item = NodeHandle> + '_ {
         self.query_clause_handles(|clause| matches!(clause, QueryClause::Mutation(_)))
+    }
+
+    /// Iterates over all procedure call handles in pipeline order.
+    pub fn query_procedure_calls(&self) -> impl Iterator<Item = NodeHandle> + '_ {
+        self.query_clause_handles(|clause| matches!(clause, QueryClause::ProcedureCall(_)))
     }
 
     /// Returns the handle of the first `RETURN` clause in this statement's

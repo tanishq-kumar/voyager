@@ -1,0 +1,51 @@
+{
+  "description": "A procedure call in the first UNION branch is accepted like any other branch position.",
+  "spec": {
+    "spec_version": 1,
+    "union": [
+      {
+        "pipeline": [
+          {
+            "call": {
+              "name": "db.labels",
+              "yield": ["label AS name"]
+            }
+          },
+          {
+            "return": {
+              "projections": [["expr", ["ident", "name"], null]]
+            }
+          }
+        ]
+      },
+      {
+        "matches": [
+          {
+            "paths": [[["node", "p", ["Person"]]]]
+          }
+        ],
+        "projections": [["field", "p", "name", "name"]]
+      }
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "CALL db.labels() YIELD label AS name RETURN name UNION MATCH (p:Person) RETURN p.name AS name",
+      "parameters": {}
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ CALL db.labels() YIELD label AS name RETURN name UNION MATCH (p:Person) RETURN p.name AS name $$) AS (\"name\" agtype)",
+      "parameters": {}
+    },
+    "iso_gql": {
+      "statement": "CALL db.labels() YIELD label AS name RETURN name UNION MATCH (p:Person) RETURN p.name AS name",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

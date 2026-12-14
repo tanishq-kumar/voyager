@@ -197,6 +197,13 @@ pub struct QueryBuilder {
     current_match_paths: Vec<NodeHandle>,
     pending_edge: Option<PendingEdge>,
     current_where_predicates: Vec<NodeHandle>,
+    /// Predicates written while a procedure call is the current clause.
+    ///
+    /// They filter that call's rows and are lowered to a linear filter before
+    /// the next clause starts, so a following mutation or call never sees them.
+    call_where_predicates: Vec<NodeHandle>,
+    /// True while `.where()` predicates still belong to the last procedure call.
+    call_clause_active: bool,
     current_on_create_set: Vec<NodeHandle>,
     current_on_match_set: Vec<NodeHandle>,
     current_set_items: Vec<NodeHandle>,
@@ -619,6 +626,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         let unwind = self.arena.alloc(AstNode::UnwindClause {
             expression: expr,
             alias: alias.into(),
@@ -637,6 +646,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         let expr = self.param(param_name);
         let unwind = self.arena.alloc(AstNode::UnwindClause {
             expression: expr,
@@ -657,6 +668,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         let url_expr = self.literal(url.into());
         let clause = self.arena.alloc(AstNode::LoadCsvClause {
             url: url_expr,
@@ -667,13 +680,32 @@ impl QueryBuilder {
         self
     }
 
-    /// Starts a database procedure call: `CALL <procedure_name>(<arguments>)`.
+    /// Starts a database procedure call: `CALL <procedure_name>(<arguments>) [YIELD ...]`.
+    ///
+    /// The name is one or more identifiers joined by single dots and every
+    /// argument is an expression handle. The call joins the ordered clause
+    /// pipeline at this point, so a preceding `MATCH` keeps its bindings and a
+    /// following `RETURN` or `WITH` sees the yielded names. When the call is the
+    /// only clause (and no RETURN or pagination modifier is pending), the
+    /// builder finishes with a standalone [`AstNode::ProcedureCall`] root and
+    /// emits the same text as before.
+    ///
+    /// A predicate written after the call filters that call only: it is
+    /// lowered to a linear filter before the next clause starts, so a following
+    /// `CREATE`, `MERGE`, `SET`, `DELETE`, `MATCH`, `UNWIND`, `WITH` or `CALL`
+    /// never absorbs it.
     pub fn call_procedure(
         &mut self,
         procedure_name: impl Into<String>,
         arguments: Vec<NodeHandle>,
     ) -> &mut Self {
+        if self.reject_clause_after_return("CALL") {
+            return self;
+        }
         self.flush_current_path();
+        self.clause_mode = None;
+        self.flush_call_where_predicates();
+        self.call_clause_active = true;
         let name_str: String = procedure_name.into();
         let (namespace, procedure) = if let Some(last_dot) = name_str.rfind('.') {
             (
@@ -691,11 +723,32 @@ impl QueryBuilder {
             yield_items: vec![],
         });
         self.procedure_call = Some(call_handle);
+        self.clauses.push(QueryClause::ProcedureCall(call_handle));
         self
     }
 
     /// Sets YIELD items for a procedure call: `YIELD col1, col2`.
+    ///
+    /// Each entry binds the procedure output field, or its alias in
+    /// `<field> AS <alias>`; repeating a bound name is rejected because the
+    /// engines reject the resulting duplicate variable declaration.
     pub fn yield_items(&mut self, items: Vec<String>) -> &mut Self {
+        if self.reject_clause_after_return("YIELD") {
+            return self;
+        }
+        let mut seen: Vec<&str> = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let Some(output) = crate::emitters::yield_item_output_name(item) else {
+                continue;
+            };
+            if seen.contains(&output) {
+                self.record_build_error(format!(
+                    "duplicate yield output name `{output}` at yield item {index}: each YIELD entry must bind a different name; rename one entry with `<field> AS <alias>`"
+                ));
+                return self;
+            }
+            seen.push(output);
+        }
         if let Some(Ok(AstNode::ProcedureCall { yield_items, .. })) =
             self.procedure_call.map(|h| self.arena.get_mut(h))
         {
@@ -760,6 +813,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         self.clause_mode = Some(ClauseMode::Match);
         self.is_optional_match = false;
         self.last_merged_variable = None;
@@ -772,6 +827,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         self.clause_mode = Some(ClauseMode::OptionalMatch);
         self.is_optional_match = true;
         self.last_merged_variable = None;
@@ -784,6 +841,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         self.clause_mode = Some(ClauseMode::Create);
         self.last_merged_variable = None;
         self
@@ -795,6 +854,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         self.clause_mode = Some(ClauseMode::Merge);
         self.last_merged_variable = None;
         self
@@ -1227,6 +1288,8 @@ impl QueryBuilder {
         if self.reject_clause_after_return("SET") {
             return self;
         }
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         let target = self.prop(var, prop);
         let item = self.arena.alloc(AstNode::SetItem {
             target,
@@ -1252,6 +1315,8 @@ impl QueryBuilder {
         if self.reject_clause_after_return("SET") {
             return self;
         }
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         let target = self.ident(var);
         let item = self.arena.alloc(AstNode::SetItem {
             target,
@@ -1268,6 +1333,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         let target_handles = targets.into_iter().map(|t| self.ident(t)).collect();
         let del = self.arena.alloc(AstNode::DeleteClause {
             detach: false,
@@ -1283,6 +1350,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         let target_handles = targets.into_iter().map(|t| self.ident(t)).collect();
         let del = self.arena.alloc(AstNode::DeleteClause {
             detach: true,
@@ -1302,6 +1371,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         let target = self.prop(var, prop);
         let rem = self.arena.alloc(AstNode::RemoveClause {
             items: vec![target],
@@ -1445,6 +1516,12 @@ impl QueryBuilder {
     ) -> &mut Self {
         if self.reject_clause_after_return("MATCH") {
             return self;
+        }
+        // `.call(...).where(...).node(...)` starts a new MATCH; the filter
+        // belongs to the call and must be emitted before this pattern.
+        if self.call_clause_active && self.current_path_start.is_none() {
+            self.flush_call_where_predicates();
+            self.call_clause_active = false;
         }
         if self.clause_mode == Some(ClauseMode::Merge) {
             if let Some(ref v) = variable {
@@ -2031,11 +2108,19 @@ impl QueryBuilder {
     // ========================================================
 
     /// Appends a WHERE predicate expression to the active match block.
+    ///
+    /// While the last clause is a procedure call the predicate filters that
+    /// call's rows instead; it is lowered to a linear filter before the next
+    /// clause starts.
     pub fn where_predicate(&mut self, predicate: NodeHandle) -> &mut Self {
         if self.reject_clause_after_return("WHERE") {
             return self;
         }
-        self.current_where_predicates.push(predicate);
+        if self.call_clause_active {
+            self.call_where_predicates.push(predicate);
+        } else {
+            self.current_where_predicates.push(predicate);
+        }
         self
     }
 
@@ -2209,6 +2294,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         self.clause_mode = Some(ClauseMode::With);
         self.last_merged_variable = None;
         self.projections.clear();
@@ -2233,6 +2320,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         let with_handle = self.arena.alloc(AstNode::WithClause {
             distinct,
             projections,
@@ -2253,6 +2342,8 @@ impl QueryBuilder {
     #[inline(always)]
     pub fn r#return(&mut self) -> &mut Self {
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         self.has_return = true;
         self
     }
@@ -2588,6 +2679,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         let let_h = self.arena.alloc(AstNode::LetClause {
             variable: variable.into(),
             expression,
@@ -2602,6 +2695,8 @@ impl QueryBuilder {
             return self;
         }
         self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
         let filter_h = self.arena.alloc(AstNode::FilterClause { predicate });
         self.clauses.push(QueryClause::Linear(filter_h));
         self
@@ -2808,6 +2903,65 @@ impl QueryBuilder {
         Ok(())
     }
 
+    /// Lowers the predicates written after a procedure call into one `FILTER`.
+    ///
+    /// In openCypher, `CALL p() YIELD x WHERE cond` filters the procedure rows
+    /// and can read the previous bindings, which is exactly the linear `FILTER`
+    /// the emitters lower to `WITH * WHERE cond` (`FILTER cond` on Cypher 25 and
+    /// ISO GQL). Every clause that can follow a call flushes these predicates
+    /// before it records itself, so they never move past a mutation, a second
+    /// call or a `MATCH` that binds a name the predicate cannot see yet.
+    fn flush_call_where_predicates(&mut self) {
+        if self.call_where_predicates.is_empty() {
+            return;
+        }
+        let predicates = std::mem::take(&mut self.call_where_predicates);
+        let root_predicate = if predicates.len() == 1 {
+            predicates[0]
+        } else {
+            let mut combined = predicates[0];
+            for &next_pred in &predicates[1..] {
+                combined = self.arena.alloc(AstNode::BinaryExpression {
+                    left: combined,
+                    op: BinaryOp::And,
+                    right: next_pred,
+                });
+            }
+            combined
+        };
+        let filter = self.arena.alloc(AstNode::FilterClause {
+            predicate: root_predicate,
+        });
+        self.clauses.push(QueryClause::Linear(filter));
+    }
+
+    /// Rejects a pagination or distinct modifier that a procedure-only query
+    /// has no `RETURN` or `WITH` to consume.
+    fn reject_dangling_call_modifiers(&self) -> Result<()> {
+        if self.procedure_call.is_none() || !self.projections.is_empty() {
+            return Ok(());
+        }
+        if self.has_return {
+            return Err(Error::InvalidClause(
+                "a .return_() with no projections cannot follow a procedure call: add a field, use .return_(\"*\"), or remove .return_()".to_string(),
+            ));
+        }
+        let modifier = if !self.order_bys.is_empty() {
+            "ORDER BY"
+        } else if self.skip.is_some() {
+            "SKIP"
+        } else if self.limit.is_some() {
+            "LIMIT"
+        } else if self.distinct {
+            "DISTINCT"
+        } else {
+            return Ok(());
+        };
+        Err(Error::InvalidClause(format!(
+            "{modifier} after a procedure call needs a RETURN or a WITH to consume it: add .return_(...) or a WITH projection after the call, or remove the {modifier} modifier"
+        )))
+    }
+
     /// Rejects a wildcard item that is not first or that carries an alias or
     /// an aggregation.
     ///
@@ -2891,7 +3045,29 @@ impl QueryBuilder {
             {
                 *execution_mode = self.execution_mode;
             }
-            return Ok((self.arena, proc_handle));
+            // A procedure call that is the whole query stays a standalone
+            // `ProcedureCall` root, so its compiled text and root node kind are
+            // unchanged.
+            if self.clauses.len() == 1
+                && matches!(self.clauses[0], QueryClause::ProcedureCall(handle) if handle == proc_handle)
+                && self.projections.is_empty()
+                && self.current_where_predicates.is_empty()
+                && self.call_where_predicates.is_empty()
+                && !self.has_return
+                && self.order_bys.is_empty()
+                && self.skip.is_none()
+                && self.limit.is_none()
+                && !self.distinct
+                && !self.union_started
+                && self.current_match_paths.is_empty()
+                && self.current_path_start.is_none()
+            {
+                self.clauses.clear();
+                if check_scope {
+                    crate::scope::validate_query_scope(&self.arena, proc_handle)?;
+                }
+                return Ok((self.arena, proc_handle));
+            }
         }
 
         let root_handle = if self.union_started {
@@ -2924,6 +3100,10 @@ impl QueryBuilder {
             return Err(Error::InvalidClause(err_msg));
         }
 
+        self.flush_call_where_predicates();
+        self.call_clause_active = false;
+        self.reject_dangling_call_modifiers()?;
+
         self.validate_wildcard_projections()?;
         self.validate_with_projection_aliases()?;
 
@@ -2949,11 +3129,30 @@ impl QueryBuilder {
                 QueryClause::Linear(_) => 3,
                 QueryClause::With(_) => 4,
                 QueryClause::Mutation(_) => 5,
-                QueryClause::Return(_) => 6,
+                // A procedure call ranks before RETURN so a future path that
+                // sorts clauses cannot move it after the projection that reads
+                // its yielded names. The fluent API keeps the caller's order.
+                QueryClause::ProcedureCall(_) => 6,
+                QueryClause::Return(_) => 7,
             });
         }
         if let Some(return_clause) = return_clause {
             clauses.push(QueryClause::Return(return_clause));
+        }
+
+        if self.procedure_call.is_some()
+            && let Some(call_index) = clauses
+                .iter()
+                .rposition(|clause| matches!(clause, QueryClause::ProcedureCall(_)))
+        {
+            let closed_after_call = clauses[call_index + 1..]
+                .iter()
+                .any(|clause| matches!(clause, QueryClause::Mutation(_) | QueryClause::Return(_)));
+            if !closed_after_call {
+                return Err(Error::InvalidClause(
+                    "a procedure call that is not the only clause needs a RETURN or a write clause after it: the Cypher engines reject a query that ends with CALL. Add .return_(...) or a CREATE/MERGE/SET/DELETE clause after the call".to_string(),
+                ));
+            }
         }
 
         Ok(self.arena.alloc(AstNode::QueryStatement {
@@ -2978,7 +3177,9 @@ impl QueryBuilder {
 
     /// Combines this query with `other` using `UNION` (deduplicated rows).
     ///
-    /// Every branch must return the same column names in the same order. Call
+    /// Every branch must return the same column names in the same order. A
+    /// branch may contain a procedure call, in any position, because each branch
+    /// is its own query part. Call
     /// [`Self::order_by`], [`Self::skip`] or [`Self::limit`] after the final
     /// `union` to apply them to the whole union; a later `union`/`union_all`
     /// call is rejected with [`Error::InvalidClause`]. A whole-union
@@ -2998,12 +3199,6 @@ impl QueryBuilder {
 
     fn union_with(&mut self, other: QueryBuilder, all: bool) -> &mut Self {
         if self.build_error.is_some() {
-            return self;
-        }
-        if self.procedure_call.is_some() {
-            self.record_build_error(
-                "a procedure call (CALL ...) cannot be combined with UNION; run the procedure call and the union as separate queries".to_string(),
-            );
             return self;
         }
         if self.union_started {
@@ -3381,6 +3576,9 @@ fn remap_query_clause(clause: QueryClause, offset: u32) -> QueryClause {
         QueryClause::Linear(handle) => QueryClause::Linear(remap_handle(handle, offset)),
         QueryClause::With(handle) => QueryClause::With(remap_handle(handle, offset)),
         QueryClause::Mutation(handle) => QueryClause::Mutation(remap_handle(handle, offset)),
+        QueryClause::ProcedureCall(handle) => {
+            QueryClause::ProcedureCall(remap_handle(handle, offset))
+        }
         QueryClause::Return(handle) => QueryClause::Return(remap_handle(handle, offset)),
     }
 }

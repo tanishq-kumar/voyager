@@ -52,3 +52,10 @@ bad_label_operand = label("A") | "B"  # expect-error
 bad_label_and = label("A") & "B"  # expect-error
 bad_label_not = ~"A"  # expect-error
 bad_label_name = label(1)  # expect-error
+
+bad_call_expression = Query.call("db.labels", p[Person.name])  # expect-error
+bad_call_aggregation = Query.call("db.labels", AggregationExpr("p", "age", "count"))  # expect-error
+bad_call_name = Query.call(1)  # expect-error
+bad_yield_item = Query.call("db.labels").yield_(1)  # expect-error
+bad_call_map_key = Query.call("db.labels", {1: "x"})  # expect-error
+bad_call_set = Query.call("db.labels", {1, 2})  # expect-error

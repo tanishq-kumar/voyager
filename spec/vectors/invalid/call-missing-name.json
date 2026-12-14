@@ -1,0 +1,14 @@
+{
+  "description": "A procedure call object requires 'name'.",
+  "spec": {
+    "spec_version": 1,
+    "call": {
+      "yield": ["label"]
+    }
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/call/name"
+  }
+}
