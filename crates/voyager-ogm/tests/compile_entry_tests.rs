@@ -206,3 +206,74 @@ fn compile_attaches_single_source_path_mode_warnings_and_falkordb_checks() {
     assert_eq!(from_arena.warnings.len(), 1);
     assert!(from_arena.warnings[0].contains("Dialect 'falkordb'"));
 }
+
+fn compile_hops(dialect: Dialect, min_hops: u32, max_hops: u32) -> voyager_ogm::CompiledQuery {
+    let mut builder = QueryBuilder::new();
+    builder
+        .r#match()
+        .node(Some("a"), vec!["Person"])
+        .to(vec!["KNOWS"], Some("k"))
+        .hops(min_hops, max_hops)
+        .node(Some("b"), vec!["Person"])
+        .r#return()
+        .field("a", "name", Some("a_name"));
+    compile(&builder, dialect, &CompileOptions::default()).unwrap()
+}
+
+#[test]
+fn duck_pgq_multi_hop_paths_warn_about_the_table_change_crash() {
+    for (min_hops, max_hops, quantifier) in [(1u32, 3u32, "{1,3}"), (2u32, 2u32, "{2,2}")] {
+        let compiled = compile_hops(Dialect::DuckPgq, min_hops, max_hops);
+        assert_eq!(
+            compiled.warnings.len(),
+            1,
+            "expected exactly one DuckPGQ warning: {:?}",
+            compiled.warnings
+        );
+        let warning = &compiled.warnings[0];
+        for expected in [
+            "duck_pgq",
+            quantifier,
+            "crash",
+            "Recreate the property graph",
+            "fresh connection",
+            "{1,1}",
+        ] {
+            assert!(
+                warning.contains(expected),
+                "warning must mention {expected:?}: {warning}"
+            );
+        }
+        assert!(
+            compiled.statement.contains(&format!("]->{quantifier} ")),
+            "the warning must not change the emitted quantifier: {}",
+            compiled.statement
+        );
+    }
+}
+
+#[test]
+fn duck_pgq_single_hop_and_other_dialects_do_not_warn_on_multi_hop_paths() {
+    let single_hop = compile_hops(Dialect::DuckPgq, 1, 1);
+    assert!(single_hop.warnings.is_empty(), "{:?}", single_hop.warnings);
+    assert!(
+        single_hop.statement.contains("]->{1,1} "),
+        "{}",
+        single_hop.statement
+    );
+
+    let zero_to_one = compile_hops(Dialect::DuckPgq, 0, 1);
+    assert!(
+        zero_to_one.warnings.is_empty(),
+        "a {{0,1}} quantifier cannot take more than one hop: {:?}",
+        zero_to_one.warnings
+    );
+
+    let cypher = compile_hops(Dialect::Cypher, 1, 3);
+    assert!(
+        cypher.warnings.is_empty(),
+        "the DuckPGQ warning must stay on duck_pgq: {:?}",
+        cypher.warnings
+    );
+    assert!(cypher.statement.contains("*1..3"), "{}", cypher.statement);
+}

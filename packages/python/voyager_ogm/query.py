@@ -1691,6 +1691,16 @@ class Query:
 
         Returns:
             The Query instance for fluent chaining.
+
+        Note:
+            On the ``duckpgq``/``duck_pgq`` dialect a bounded upper bound above
+            one hop adds a compile-time ``UserWarning`` when compilation
+            succeeds: DuckPGQ runs inside the DuckDB process and can abort it
+            after rows changed in the property graph's vertex or edge tables.
+            Recreate the property graph after writes and use a fresh connection,
+            or stay at a single hop. An unbounded upper bound (for example
+            ``hops(1, "unbounded")``) is refused with ``UNSUPPORTED_FEATURE``
+            instead.
         """
         if max_hops == "unbounded" or max_hops is None:
             max_val = None
