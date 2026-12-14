@@ -13,10 +13,12 @@ Systematically verifies 50+ granular scenario variations across all openCypher T
 from __future__ import annotations
 
 import math
-from typing import Any
+import os
+import uuid
+from typing import Any, NoReturn
 
 import pytest
-from conftest import get_test_host
+from conftest import get_test_host, is_port_open
 from voyager_ogm import (
     Field,
     Node,
@@ -29,16 +31,28 @@ from voyager_ogm import (
 )
 
 HOST = get_test_host()
+NEO4J_PORT = 7687
 
-try:
-    from neo4j import GraphDatabase
+#: Every seeded node carries this run's label, so scenario queries only see this
+#: module's graph and cleanup can delete exactly those nodes.
+RUN_LABEL = f"zz_b652_{uuid.uuid4().hex[:12]}"
+PERSON_LABEL = "Person"
+COMPANY_LABEL = "Company"
+PERSON_LABELS = f"{PERSON_LABEL}:{RUN_LABEL}"
+COMPANY_LABELS = f"{COMPANY_LABEL}:{RUN_LABEL}"
+GQL_PERSON_LABELS = f"{PERSON_LABEL}&{RUN_LABEL}"
 
-    test_driver = GraphDatabase.driver(f"bolt://{HOST}:7687", auth=("neo4j", "voyagerpass123"))
-    test_driver.verify_connectivity()
-    test_driver.close()
-    NEO4J_ONLINE = True
-except Exception:
-    NEO4J_ONLINE = False
+
+def _live_required() -> bool:
+    """Whether an unreachable live database must fail instead of skip."""
+    return os.environ.get("VOYAGER_LIVE_REQUIRED", "").strip().lower() in ("1", "true", "yes")
+
+
+def _skip_or_fail(message: str) -> NoReturn:
+    """Skips an unavailable live engine, or fails it under VOYAGER_LIVE_REQUIRED."""
+    if _live_required():
+        pytest.fail(message)
+    pytest.skip(message)
 
 
 def values_match(actual: Any, expected: Any) -> bool:
@@ -55,18 +69,18 @@ def values_match(actual: Any, expected: Any) -> bool:
 # ---------------------------------------------------------------------------
 
 
-@node(label="Person")
+@node(labels=[PERSON_LABEL, RUN_LABEL])
 class Person(Node):
-    """TCK Person entity."""
+    """TCK Person entity, scoped to this run's label."""
 
     name = Field()
     age = Field()
     city = Field()
 
 
-@node(label="Company")
+@node(labels=[COMPANY_LABEL, RUN_LABEL])
 class Company(Node):
-    """TCK Company entity."""
+    """TCK Company entity, scoped to this run's label."""
 
     name = Field()
 
@@ -91,18 +105,22 @@ class WorksAt(Relationship):
 
 
 def seed_tck_social_graph(session: Session) -> None:
-    """Seeds standard TCK social graph (Alice, Bob, Charlie, Dan, Acme)."""
-    seed_script = """
-    CREATE (a:Person {name: 'Alice', age: 38, city: 'London'})
-    CREATE (b:Person {name: 'Bob', age: 25, city: 'London'})
-    CREATE (c:Person {name: 'Charlie', age: 53, city: 'New York'})
-    CREATE (d:Person {name: 'Dan', age: 44, city: 'London'})
-    CREATE (acme:Company {name: 'Acme Corp'})
-    CREATE (a)-[:KNOWS {since: 1999}]->(b)
-    CREATE (b)-[:KNOWS {since: 2010}]->(c)
-    CREATE (c)-[:KNOWS {since: 2015}]->(d)
-    CREATE (a)-[:KNOWS {since: 2005}]->(c)
-    CREATE (a)-[:WORKS_AT {since: 2020}]->(acme)
+    """Seeds the standard TCK social graph (Alice, Bob, Charlie, Dan, Acme).
+
+    Every node carries :data:`RUN_LABEL` in addition to its TCK label, so the
+    fixture never has to read or delete nodes created by another suite.
+    """
+    seed_script = f"""
+    CREATE (a:{PERSON_LABELS} {{name: 'Alice', age: 38, city: 'London'}})
+    CREATE (b:{PERSON_LABELS} {{name: 'Bob', age: 25, city: 'London'}})
+    CREATE (c:{PERSON_LABELS} {{name: 'Charlie', age: 53, city: 'New York'}})
+    CREATE (d:{PERSON_LABELS} {{name: 'Dan', age: 44, city: 'London'}})
+    CREATE (acme:{COMPANY_LABELS} {{name: 'Acme Corp'}})
+    CREATE (a)-[:KNOWS {{since: 1999}}]->(b)
+    CREATE (b)-[:KNOWS {{since: 2010}}]->(c)
+    CREATE (c)-[:KNOWS {{since: 2015}}]->(d)
+    CREATE (a)-[:KNOWS {{since: 2005}}]->(c)
+    CREATE (a)-[:WORKS_AT {{since: 2020}}]->(acme)
     """
     clean_bg = " ".join(
         line for line in seed_script.splitlines() if not line.strip().startswith("//")
@@ -112,19 +130,33 @@ def seed_tck_social_graph(session: Session) -> None:
 
 @pytest.fixture(scope="module")
 def neo4j_session():
-    """Module-scoped persistent Neo4j session with pre-seeded TCK social graph."""
-    if not NEO4J_ONLINE:
-        yield None
-        return
+    """Module-scoped Neo4j session with a run-labelled TCK social graph.
 
-    driver = GraphDatabase.driver(f"bolt://{HOST}:7687", auth=("neo4j", "voyagerpass123"))
+    The fixture is only requested by ``live`` tests, so a ``-m "not live"`` run
+    never opens a socket or a database session.
+    """
+    if not is_port_open(HOST, NEO4J_PORT):
+        _skip_or_fail(f"Neo4j is not running on {HOST}:{NEO4J_PORT}")
+
+    try:
+        from neo4j import GraphDatabase
+    except ImportError as err:
+        _skip_or_fail(f"the neo4j driver is not installed: {err}")
+
+    driver = GraphDatabase.driver(f"bolt://{HOST}:{NEO4J_PORT}", auth=("neo4j", "voyagerpass123"))
+    try:
+        driver.verify_connectivity()
+    except Exception as err:
+        driver.close()
+        _skip_or_fail(f"Neo4j is not reachable on {HOST}:{NEO4J_PORT}: {err}")
+
     session = Session(bridge=driver, dialect="cypher")
     try:
-        session.execute("MATCH (n) DETACH DELETE n")
+        session.execute(f"MATCH (n:{RUN_LABEL}) DETACH DELETE n")
         seed_tck_social_graph(session)
         yield session
     finally:
-        session.execute("MATCH (n) DETACH DELETE n")
+        session.execute(f"MATCH (n:{RUN_LABEL}) DETACH DELETE n")
         driver.close()
 
 
@@ -138,23 +170,29 @@ def _reset():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.live
 @pytest.mark.parametrize(
     ("pred_builder", "expected_cypher_fragment", "expected_params", "expected_names"),
     [
-        (lambda p: (p.age == 38,), "(p:Person {age: $__v0})", {"__v0": 38}, ["Alice"]),
+        (
+            lambda p: (p.age == 38,),
+            f"(p:{PERSON_LABELS} {{age: $__v0}})",
+            {"__v0": 38},
+            ["Alice"],
+        ),
         (lambda p: (p.age > 40,), "p.age > $__v0", {"__v0": 40}, ["Charlie", "Dan"]),
         (lambda p: (p.age >= 44,), "p.age >= $__v0", {"__v0": 44}, ["Charlie", "Dan"]),
         (lambda p: (p.age < 30,), "p.age < $__v0", {"__v0": 30}, ["Bob"]),
         (lambda p: (p.age <= 38,), "p.age <= $__v0", {"__v0": 38}, ["Alice", "Bob"]),
         (
             lambda p: (p.city == "London",),
-            "(p:Person {city: $__v0})",
+            f"(p:{PERSON_LABELS} {{city: $__v0}})",
             {"__v0": "London"},
             ["Alice", "Bob", "Dan"],
         ),
         (
             lambda p: (p.city == "London", p.age > 30),
-            "(p:Person {city: $__v0}) WHERE p.age > $__v1",
+            f"(p:{PERSON_LABELS} {{city: $__v0}}) WHERE p.age > $__v1",
             {"__v0": "London", "__v1": 30},
             ["Alice", "Dan"],
         ),
@@ -210,6 +248,7 @@ def test_tck_match_and_where_permutations(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.live
 @pytest.mark.parametrize(
     (
         "direction",
@@ -226,8 +265,8 @@ def test_tck_match_and_where_permutations(
             1,
             1,
             "Alice",
-            "MATCH (a:Person {name: $__v0})-[r:KNOWS]->(b:Person)",
-            "MATCH (a:Person {name: $__v0})-[r:KNOWS]->(b:Person)",
+            f"MATCH (a:{PERSON_LABELS} {{name: $__v0}})-[r:KNOWS]->(b:{PERSON_LABELS})",
+            f"MATCH (a:{GQL_PERSON_LABELS} {{name: $__v0}})-[r:KNOWS]->(b:{GQL_PERSON_LABELS})",
             ["Bob", "Charlie"],
         ),
         (
@@ -235,8 +274,8 @@ def test_tck_match_and_where_permutations(
             1,
             1,
             "Charlie",
-            "MATCH (a:Person {name: $__v0})<-[r:KNOWS]-(b:Person)",
-            "MATCH (a:Person {name: $__v0})<-[r:KNOWS]-(b:Person)",
+            f"MATCH (a:{PERSON_LABELS} {{name: $__v0}})<-[r:KNOWS]-(b:{PERSON_LABELS})",
+            f"MATCH (a:{GQL_PERSON_LABELS} {{name: $__v0}})<-[r:KNOWS]-(b:{GQL_PERSON_LABELS})",
             ["Alice", "Bob"],
         ),
         (
@@ -244,8 +283,8 @@ def test_tck_match_and_where_permutations(
             1,
             1,
             "Bob",
-            "MATCH (a:Person {name: $__v0})-[r:KNOWS]-(b:Person)",
-            "MATCH (a:Person {name: $__v0})-[r:KNOWS]-(b:Person)",
+            f"MATCH (a:{PERSON_LABELS} {{name: $__v0}})-[r:KNOWS]-(b:{PERSON_LABELS})",
+            f"MATCH (a:{GQL_PERSON_LABELS} {{name: $__v0}})-[r:KNOWS]-(b:{GQL_PERSON_LABELS})",
             ["Alice", "Charlie"],
         ),
         (
@@ -254,7 +293,7 @@ def test_tck_match_and_where_permutations(
             2,
             "Alice",
             ":KNOWS*1..2]->",
-            ":KNOWS]->{1,2}(b:Person)",
+            f":KNOWS]->{{1,2}}(b:{GQL_PERSON_LABELS})",
             ["Bob", "Charlie", "Dan"],
         ),
         (
@@ -263,10 +302,18 @@ def test_tck_match_and_where_permutations(
             3,
             "Alice",
             ":KNOWS*1..3]->",
-            ":KNOWS]->{1,3}(b:Person)",
+            f":KNOWS]->{{1,3}}(b:{GQL_PERSON_LABELS})",
             ["Bob", "Charlie", "Dan"],
         ),
-        ("to", 2, 2, "Alice", ":KNOWS*2..2]->", ":KNOWS]->{2,2}(b:Person)", ["Charlie", "Dan"]),
+        (
+            "to",
+            2,
+            2,
+            "Alice",
+            ":KNOWS*2..2]->",
+            f":KNOWS]->{{2,2}}(b:{GQL_PERSON_LABELS})",
+            ["Charlie", "Dan"],
+        ),
     ],
     ids=[
         "outgoing_single_hop",
@@ -322,6 +369,7 @@ def test_tck_traversal_direction_and_hops_permutations(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.live
 @pytest.mark.parametrize(
     ("distinct", "order_col", "asc", "skip_n", "limit_n", "expected_values"),
     [
@@ -385,6 +433,7 @@ def test_tck_return_order_and_pagination_permutations(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.live
 @pytest.mark.parametrize(
     ("group_by", "expected_records"),
     [
@@ -428,13 +477,13 @@ def test_tck_aggregations_and_grouping_permutations(
         (
             "create_node",
             lambda: Query.create(Person.alias("p")),
-            "CREATE (p:Person)",
+            f"CREATE (p:{PERSON_LABELS})",
             {},
         ),
         (
             "create_path",
             lambda: Query.create(Person.alias("a")).to(Knows.alias("r")).node(Person.alias("b")),
-            "CREATE (a:Person)-[r:KNOWS]->(b:Person)",
+            f"CREATE (a:{PERSON_LABELS})-[r:KNOWS]->(b:{PERSON_LABELS})",
             {},
         ),
         (
@@ -444,7 +493,7 @@ def test_tck_aggregations_and_grouping_permutations(
                 .on_create_set(Person.alias("p").name == "Eva")
                 .on_match_set(Person.alias("p").age == 30)
             ),
-            "MERGE (p:Person) ON CREATE SET p.name = $__v0 ON MATCH SET p.age = $__v1",
+            f"MERGE (p:{PERSON_LABELS}) ON CREATE SET p.name = $__v0 ON MATCH SET p.age = $__v1",
             {"__v0": "Eva", "__v1": 30},
         ),
         (
@@ -454,7 +503,7 @@ def test_tck_aggregations_and_grouping_permutations(
                 .where(Person.alias("p").name == "Dan")
                 .set(Person.alias("p").age == 45, Person.alias("p").city == "Oxford")
             ),
-            "MATCH (p:Person {name: $__v0}) SET p.age = $__v1, p.city = $__v2",
+            f"MATCH (p:{PERSON_LABELS} {{name: $__v0}}) SET p.age = $__v1, p.city = $__v2",
             {"__v0": "Dan", "__v1": 45, "__v2": "Oxford"},
         ),
         (
@@ -464,7 +513,7 @@ def test_tck_aggregations_and_grouping_permutations(
                 .where(Person.alias("p").name == "Dan")
                 .remove(Person.alias("p").city)
             ),
-            "MATCH (p:Person {name: $__v0}) REMOVE p.city",
+            f"MATCH (p:{PERSON_LABELS} {{name: $__v0}}) REMOVE p.city",
             {"__v0": "Dan"},
         ),
         (
@@ -474,7 +523,7 @@ def test_tck_aggregations_and_grouping_permutations(
                 .where(Person.alias("p").age < 18)
                 .detach_delete(Person.alias("p"))
             ),
-            "MATCH (p:Person) WHERE p.age < $__v0 DETACH DELETE p",
+            f"MATCH (p:{PERSON_LABELS}) WHERE p.age < $__v0 DETACH DELETE p",
             {"__v0": 18},
         ),
     ],
@@ -510,26 +559,26 @@ def test_tck_mutation_and_dml_permutations(
     [
         (
             lambda: Query.unwind("batch", "row").create(Person.alias("p")),
-            "UNWIND $batch AS row CREATE (p:Person)",
+            f"UNWIND $batch AS row CREATE (p:{PERSON_LABELS})",
             {},
         ),
         (
             lambda: Query.unwind("payload_items", "item").create(Company.alias("c")),
-            "UNWIND $payload_items AS item CREATE (c:Company)",
+            f"UNWIND $payload_items AS item CREATE (c:{COMPANY_LABELS})",
             {},
         ),
         (
             lambda: Query.load_csv("file:///data.csv", with_headers=True, alias="row").create(
                 Person.alias("p")
             ),
-            "LOAD CSV WITH HEADERS FROM $__v0 AS row CREATE (p:Person)",
+            f"LOAD CSV WITH HEADERS FROM $__v0 AS row CREATE (p:{PERSON_LABELS})",
             {"__v0": "file:///data.csv"},
         ),
         (
             lambda: Query.load_csv("file:///raw.csv", with_headers=False, alias="line").create(
                 Person.alias("p")
             ),
-            "LOAD CSV FROM $__v0 AS line CREATE (p:Person)",
+            f"LOAD CSV FROM $__v0 AS line CREATE (p:{PERSON_LABELS})",
             {"__v0": "file:///raw.csv"},
         ),
         (
@@ -563,8 +612,9 @@ def test_tck_bulk_and_procedure_permutations(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.live
 def test_tck_optional_match_outer_join_null_semantics(neo4j_session: Session | None):
-    """TCK: MATCH (a:Person) OPTIONAL MATCH (a)-[r:WORKS_AT]->(c:Company) RETURN a.name, c.name."""
+    """TCK: scoped MATCH (a) OPTIONAL MATCH (a)-[r:WORKS_AT]->(c) RETURN a.name, c.name."""
     a = Person.alias("a")
     c = Company.alias("c")
     q = (
@@ -578,7 +628,8 @@ def test_tck_optional_match_outer_join_null_semantics(neo4j_session: Session | N
 
     cypher = q.compile(dialect="cypher")
     assert (
-        "MATCH (a:Person) OPTIONAL MATCH (a:Person)-[r:WORKS_AT]->(c:Company)" in cypher.statement
+        f"MATCH (a:{PERSON_LABELS}) OPTIONAL MATCH (a:{PERSON_LABELS})-[r:WORKS_AT]->"
+        f"(c:{COMPANY_LABELS})" in cypher.statement
     )
 
     if neo4j_session is not None:
