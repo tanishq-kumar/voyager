@@ -1,0 +1,29 @@
+{
+  "description": "A yield alias that is already bound by an earlier clause would redeclare a variable.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [[["node", "p", ["Person"]]]]
+        }
+      },
+      {
+        "call": {
+          "name": "db.labels",
+          "yield": ["label AS p"]
+        }
+      },
+      {
+        "return": {
+          "projections": [["expr", ["ident", "p"], null]]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/1/call/yield/0"
+  }
+}

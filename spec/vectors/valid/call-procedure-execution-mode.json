@@ -1,0 +1,31 @@
+{
+  "description": "A root procedure call compiled with EXPLAIN.",
+  "spec": {
+    "spec_version": 1,
+    "execution_mode": "explain",
+    "call": {
+      "name": "dbms.components",
+      "yield": ["name", "versions"]
+    }
+  },
+  "expected": {
+    "cypher": {
+      "statement": "EXPLAIN CALL dbms.components() YIELD name, versions",
+      "parameters": {}
+    },
+    "age": {
+      "statement": "EXPLAIN SELECT * FROM cypher('age_graph', $$ CALL dbms.components() YIELD name, versions $$) AS (\"result\" agtype)",
+      "parameters": {}
+    },
+    "iso_gql": {
+      "statement": "EXPLAIN CALL dbms.components() YIELD name, versions",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

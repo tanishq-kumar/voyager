@@ -1,0 +1,23 @@
+{
+  "description": "A root procedure call cannot be combined with a pipeline; put the call inside the pipeline.",
+  "spec": {
+    "spec_version": 1,
+    "call": {
+      "name": "db.labels",
+      "yield": ["label"]
+    },
+    "pipeline": [
+      {
+        "call": {
+          "name": "db.labels",
+          "yield": ["label"]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "description": "A yield entry cannot carry statement text.",
+  "spec": {
+    "spec_version": 1,
+    "call": {
+      "name": "db.labels",
+      "yield": ["label) RETURN 1 //"]
+    }
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/call/yield/0"
+  }
+}

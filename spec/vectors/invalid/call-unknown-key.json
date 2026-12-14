@@ -1,0 +1,15 @@
+{
+  "description": "The procedure call object key set is closed.",
+  "spec": {
+    "spec_version": 1,
+    "call": {
+      "name": "db.labels",
+      "args": []
+    }
+  },
+  "schema_valid": false,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/call/args"
+  }
+}

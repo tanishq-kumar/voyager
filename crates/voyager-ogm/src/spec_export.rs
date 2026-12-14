@@ -336,6 +336,9 @@ pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResul
             execution_mode,
             clauses,
         } => {
+            if let [QueryClause::ProcedureCall(call)] = clauses.as_slice() {
+                return export_call_query(arena, *execution_mode, *call);
+            }
             if clauses_are_canonical(arena, clauses) {
                 export_flat_query(arena, root_node)
             } else {
@@ -358,13 +361,72 @@ pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResul
             skip.clone(),
             limit.clone(),
         ),
-        AstNode::ProcedureCall { .. } => Err(unsupported(
-            "a procedure call (CALL ...), including vector and full-text search",
-        )),
+        AstNode::ProcedureCall { execution_mode, .. } => {
+            export_call_query(arena, *execution_mode, root)
+        }
         _ => Err(unsupported(
             "a query root that is not a complete query statement",
         )),
     }
+}
+
+/// Serialises one procedure call into a `#/$defs/ProcedureCallSpec` object.
+///
+/// The name is re-joined from the namespace and procedure the AST stores, and
+/// every argument keeps its own expression descriptor.
+fn export_procedure_call_spec(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+) -> SpecExportResult<SpecValue> {
+    let AstNode::ProcedureCall {
+        namespace,
+        procedure,
+        arguments,
+        yield_items,
+        ..
+    } = node(arena, handle)?
+    else {
+        return Err(unsupported(
+            "a procedure call clause that is not a procedure call node",
+        ));
+    };
+    let name = match namespace {
+        Some(namespace) => format!("{namespace}.{procedure}"),
+        None => procedure.clone(),
+    };
+    let arguments = arguments
+        .iter()
+        .map(|argument| export_expression(arena, *argument))
+        .collect::<SpecExportResult<Vec<_>>>()?;
+    Ok(SpecValue::Object(vec![
+        ("name".to_string(), text(name)),
+        ("arguments".to_string(), SpecValue::Array(arguments)),
+        (
+            "yield".to_string(),
+            SpecValue::Array(yield_items.iter().map(text).collect()),
+        ),
+    ]))
+}
+
+/// Serialises a statement whose only clause is a procedure call as a root
+/// `"call"` document, so it round-trips to the same statement.
+fn export_call_query(
+    arena: &QueryAstArena,
+    execution_mode: ExecutionMode,
+    handle: NodeHandle,
+) -> SpecExportResult<SpecValue> {
+    let mut members = spec_members();
+    members.push((
+        "call".to_string(),
+        export_procedure_call_spec(arena, handle)?,
+    ));
+    if execution_mode != ExecutionMode::Normal {
+        members.push((
+            "execution_mode".to_string(),
+            text(execution_mode_name(execution_mode)),
+        ));
+    }
+    Ok(SpecValue::Object(members))
 }
 
 fn spec_members() -> Vec<(String, SpecValue)> {
@@ -504,6 +566,12 @@ fn export_pipeline_query(
                     items.push(tagged_member("mutation", entry));
                 }
             }
+            QueryClause::ProcedureCall(handle) => {
+                items.push(tagged_member(
+                    "call",
+                    export_procedure_call_spec(arena, *handle)?,
+                ));
+            }
             QueryClause::Return(handle) => {
                 let members = export_return_members(arena, *handle)?;
                 items.push(tagged_member("return", SpecValue::Object(members)));
@@ -571,7 +639,12 @@ fn clause_rank(clause: &QueryClause) -> u8 {
         QueryClause::Linear(_) => 3,
         QueryClause::With(_) => 4,
         QueryClause::Mutation(_) => 5,
-        QueryClause::Return(_) => 6,
+        // A procedure call ranks before RETURN so a statement that contains one
+        // cannot be reordered after the projection that reads its yields. It is
+        // kept in the pipeline, so a call-bearing statement never exports through
+        // the flat keys.
+        QueryClause::ProcedureCall(_) => 6,
+        QueryClause::Return(_) => 7,
     }
 }
 
@@ -613,6 +686,7 @@ fn clauses_are_canonical(arena: &QueryAstArena, clauses: &[QueryClause]) -> bool
                     return false;
                 }
             }
+            QueryClause::ProcedureCall(_) => return false,
             _ => {}
         }
     }

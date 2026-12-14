@@ -110,12 +110,42 @@
           "type": ["array", "null"],
           "minItems": 2,
           "items": { "$ref": "#/$defs/QuerySpec" }
+        },
+        "call": {
+          "description": "A standalone procedure call: CALL name(arguments) [YIELD ...]. The call is the whole statement, so it cannot be combined with pipeline, union, union_all, or any legacy clause key; execution_mode is allowed. To run a call before or after other clauses, use a call item in pipeline. null means omitted.",
+          "oneOf": [
+            { "$ref": "#/$defs/ProcedureCallSpec" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProcedureCallSpec": {
+      "description": "One procedure call. name is one or more identifiers joined by single dots, arguments are expression positions (a literal is bound as a parameter, an identifier may only read an earlier binding), and yield holds entries of the form '<identifier>' or '<identifier> AS <identifier>' separated by single ASCII spaces (procedure output field, optionally renamed). The yielded names, the alias when given, are the names later clauses may read; a repeated output name, or one already bound by an earlier clause, is rejected. A call is allowed in any UNION branch. A pipeline whose last item is a call after another item needs a following return or mutation item.",
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "description": "Dotted procedure name, for example 'db.labels' or 'db.index.vector.queryNodes'.",
+          "type": "string",
+          "minLength": 1
+        },
+        "arguments": {
+          "description": "Procedure argument expressions. Missing or null means no arguments.",
+          "type": ["array", "null"],
+          "items": { "$ref": "#/$defs/Expression" }
+        },
+        "yield": {
+          "description": "YIELD entries: '<identifier>' or '<identifier> AS <identifier>' separated by single ASCII spaces. A tab, newline, doubled space or surrounding space is rejected. Missing or null means the call yields nothing.",
+          "type": ["array", "null"],
+          "items": { "type": "string", "minLength": 1 }
         }
       },
       "additionalProperties": false
     },
     "PipelineItem": {
-      "description": "One clause in an ordered pipeline, tagged by its single key: load_csv, unwind, match, linear, with, mutation, or return.",
+      "description": "One clause in an ordered pipeline, tagged by its single key: load_csv, unwind, match, linear, with, mutation, call, or return.",
       "oneOf": [
         {
           "type": "object",
@@ -151,6 +181,12 @@
           "type": "object",
           "required": ["mutation"],
           "properties": { "mutation": { "$ref": "#/$defs/MutationClause" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["call"],
+          "properties": { "call": { "$ref": "#/$defs/ProcedureCallSpec" } },
           "additionalProperties": false
         },
         {

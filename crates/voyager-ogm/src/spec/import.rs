@@ -2190,6 +2190,7 @@ enum ScopeClause {
     WithWhere { index: usize, only_projected: bool },
     WithOrderBy { index: usize, only_projected: bool },
     Mutation,
+    ProcedureCall,
     Return,
     RootOrderBy { only_projected: bool },
 }
@@ -2299,6 +2300,11 @@ fn missing_scope_var(
             } else {
                 message.push_str(": it is not bound by any preceding clause");
             }
+        }
+        ScopeClause::ProcedureCall => {
+            message.push_str(
+                ": a CALL argument can only read names bound by an earlier clause; pass a literal or a parameter, or move the CALL after the clause that binds it",
+            );
         }
         ScopeClause::Return => {
             if let Some(index) = last_with {
@@ -4439,6 +4445,7 @@ const ROOT_SPEC_KEYS: &[&str] = &[
     "pipeline",
     "union",
     "union_all",
+    "call",
     // Supported by the consumer and exercised by the round-trip suite, but not
     // yet listed in the v1 schema (schema completeness is tracked separately).
     "linear_clauses",
@@ -4453,6 +4460,134 @@ const MATCH_SPEC_KEYS: &[&str] = &[
     "paths",
     "where",
 ];
+
+const PROCEDURE_CALL_SPEC_KEYS: &[&str] = &["name", "arguments", "yield"];
+
+/// Builds one `#/$defs/ProcedureCallSpec` object into the builder.
+///
+/// `name` is required and must be one or more identifiers joined by single dots,
+/// so a document can never inject statement text through the procedure name; the
+/// same rule accepts every built-in and vendor procedure the fluent API accepted
+/// before. Each `yield` entry is `<identifier>` or `<identifier> AS <identifier>`.
+/// Arguments are ordinary expression positions, so they keep the usual parameter
+/// binding and depth rules.
+fn apply_procedure_call(
+    builder: &mut QueryBuilder,
+    value: &Value,
+    depth: usize,
+    path: &SpecPath,
+) -> Result<(), SpecError> {
+    let Some(dict) = value.as_object() else {
+        return Err(make_spec_err(
+            path,
+            format!(
+                "expected a procedure call object, got {}",
+                json_type_name(value)
+            ),
+        ));
+    };
+    reject_unknown_keys(dict, path, PROCEDURE_CALL_SPEC_KEYS, "procedure call")?;
+
+    let name_path = path.key("name");
+    let Some(name_item) = dict.get("name").filter(|item| !item.is_null()) else {
+        return Err(make_spec_err(
+            &name_path,
+            "missing required 'name' in procedure call.",
+        ));
+    };
+    let name = extract_string(name_item, &name_path, "a string procedure name")?;
+    if !crate::emitters::is_dotted_identifier(&name) {
+        return Err(make_spec_err(
+            &name_path,
+            format!(
+                "invalid procedure name {name:?}: a procedure name is one or more identifiers joined by single dots (for example 'db.labels' or 'apoc.coll.sum', using Unicode letters, digits and '_')"
+            ),
+        ));
+    }
+
+    let mut arguments = Vec::new();
+    if let Some(arguments_item) = present_value(dict, "arguments") {
+        let arguments_path = path.key("arguments");
+        let entries = expect_spec_array(
+            arguments_item,
+            &arguments_path,
+            "procedure call 'arguments'",
+        )?;
+        for (index, entry) in entries.iter().enumerate() {
+            arguments.push(value_to_node_handle(
+                builder,
+                entry,
+                depth,
+                &arguments_path.index(index),
+            )?);
+        }
+    }
+    builder.call_procedure(name, arguments);
+
+    let mut yield_items = Vec::new();
+    let mut yield_outputs: Vec<String> = Vec::new();
+    if let Some(yield_item) = present_value(dict, "yield") {
+        let yield_path = path.key("yield");
+        let entries = expect_spec_array(yield_item, &yield_path, "procedure call 'yield'")?;
+        for (index, entry) in entries.iter().enumerate() {
+            let entry_path = yield_path.index(index);
+            let item = extract_string(entry, &entry_path, "a string yield item")?;
+            if !crate::emitters::is_yield_item(&item) {
+                return Err(make_spec_err(
+                    &entry_path,
+                    format!(
+                        "invalid yield item {item:?}: expected '<identifier>' or '<identifier> AS <identifier>'"
+                    ),
+                ));
+            }
+            if let Some(output) = crate::emitters::yield_item_output_name(&item) {
+                if yield_outputs.iter().any(|seen| seen == output) {
+                    return Err(make_spec_err(
+                        &entry_path,
+                        format!(
+                            "duplicate yield output name `{output}`: each YIELD entry must bind a different name; rename one entry with '<field> AS <alias>'"
+                        ),
+                    ));
+                }
+                yield_outputs.push(output.to_string());
+            }
+            yield_items.push(item);
+        }
+    }
+    builder.yield_items(yield_items);
+    Ok(())
+}
+
+/// Validates the argument expressions of a root procedure call against an empty
+/// scope, so a document that reads an unbound name reports `INVALID_SPEC` with
+/// the argument's JSON Pointer.
+fn validate_root_procedure_call_scope(
+    value: &Value,
+    path: &SpecPath,
+    depth: usize,
+) -> Result<(), SpecError> {
+    let Some(dict) = value.as_object() else {
+        return Ok(());
+    };
+    let Some(arguments) = dict.get("arguments").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let scope = SpecScope::default();
+    let hints = ScopeHints::default();
+    let arguments_path = path.key("arguments");
+    for (index, argument) in arguments.iter().enumerate() {
+        validate_expr_scope(
+            argument,
+            &arguments_path.index(index),
+            &scope,
+            ScopeClause::ProcedureCall,
+            None,
+            &hints,
+            depth,
+        )?;
+    }
+    Ok(())
+}
 
 const WITH_SPEC_KEYS: &[&str] = &[
     "spec_version",
@@ -4721,7 +4856,9 @@ fn build_projection_item(
 // through `use super::*` with only the entry points exposed to this module.
 mod pipeline_helpers;
 
-use pipeline_helpers::{build_pipeline_or_union, present_value, validate_complete_spec_scope};
+use pipeline_helpers::{
+    apply_execution_mode, build_pipeline_or_union, present_value, validate_complete_spec_scope,
+};
 
 /// True when a union branch spec returns a wildcard at any depth: a flat
 /// `projections` list, a pipeline `return` item, or a nested union branch.
@@ -4800,6 +4937,42 @@ fn build_query_internal(
     }
 
     reject_unknown_keys(spec, path, ROOT_SPEC_KEYS, "top-level query spec")?;
+
+    if let Some(call_item) = present_value(spec, "call") {
+        const CALL_CONFLICTS: &[&str] = &[
+            "pipeline",
+            "union",
+            "union_all",
+            "load_csv",
+            "unwinds",
+            "matches",
+            "mutations",
+            "with_clauses",
+            "linear_clauses",
+            "projections",
+            "distinct",
+            "order_by",
+            "skip",
+            "limit",
+        ];
+        for key in CALL_CONFLICTS {
+            if present_value(spec, key).is_some() {
+                return Err(make_spec_err(
+                    &path.key(key),
+                    format!(
+                        "'call' cannot be combined with '{key}': a root call is the whole statement. Put the procedure call and the other clauses in an ordered pipeline instead, for example {{\"pipeline\": [{{\"call\": ...}}, {{\"return\": ...}}]}}"
+                    ),
+                ));
+            }
+        }
+        let call_path = path.key("call");
+        apply_procedure_call(builder, call_item, depth, &call_path)?;
+        validate_root_procedure_call_scope(call_item, &call_path, depth)?;
+        if let Some(mode) = present_value(spec, "execution_mode") {
+            apply_execution_mode(builder, mode, &path.key("execution_mode"))?;
+        }
+        return Ok(());
+    }
 
     if present_value(spec, "pipeline").is_some()
         || present_value(spec, "union").is_some()
@@ -5473,7 +5646,7 @@ fn build_query_internal(
     if !produced_clause {
         return Err(make_spec_err(
             path,
-            "empty query spec: expected at least one of 'load_csv', 'unwinds', 'matches', 'mutations', 'with_clauses', 'projections', or 'linear_clauses'.",
+            "empty query spec: expected at least one of 'call', 'load_csv', 'unwinds', 'matches', 'mutations', 'with_clauses', 'projections', or 'linear_clauses'.",
         ));
     }
 

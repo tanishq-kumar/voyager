@@ -63,6 +63,7 @@ pub(crate) fn prune_dead_variables(
                     | QueryClause::Linear(_)
                     | QueryClause::With(_)
                     | QueryClause::Mutation(_)
+                    | QueryClause::ProcedureCall(_)
                     | QueryClause::Return(_) => None,
                 })
                 .collect();

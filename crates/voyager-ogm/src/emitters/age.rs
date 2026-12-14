@@ -459,6 +459,9 @@ fn validate_age_node(
                     | QueryClause::Mutation(handle)
                     | QueryClause::With(handle)
                     | QueryClause::Return(handle) => validate_age_node(arena, *handle, visited)?,
+                    QueryClause::ProcedureCall(handle) => {
+                        validate_age_node(arena, *handle, visited)?
+                    }
                     QueryClause::Linear(_) => {}
                 }
             }

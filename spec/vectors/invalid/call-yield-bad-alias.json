@@ -1,0 +1,15 @@
+{
+  "description": "A yield entry is '<identifier>' or '<identifier> AS <identifier>'.",
+  "spec": {
+    "spec_version": 1,
+    "call": {
+      "name": "db.labels",
+      "yield": ["a AS b AS c"]
+    }
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/call/yield/0"
+  }
+}

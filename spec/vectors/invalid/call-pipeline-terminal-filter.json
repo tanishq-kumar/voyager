@@ -1,0 +1,22 @@
+{
+  "description": "A pipeline that lowers a procedure call filter and then ends without a RETURN or write clause is rejected at the call.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "call": {
+          "name": "db.labels",
+          "yield": ["label"]
+        }
+      },
+      {
+        "linear": ["filter", ["bin", "neq", ["ident", "label"], ["lit", "Archived"]]]
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/0/call"
+  }
+}

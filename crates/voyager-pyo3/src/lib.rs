@@ -3646,23 +3646,31 @@ impl PyQueryBuilder {
         self.filter_(predicate)
     }
 
-    #[pyo3(signature = (procedure_name, args=vec![], kwargs=std::collections::HashMap::new()))]
+    /// Records a procedure call.
+    ///
+    /// Keyword arguments are appended after the positional ones in Python
+    /// keyword order. A hash map would make the parameter numbering, and with it
+    /// the compiled parameter map, depend on hash iteration order.
+    #[pyo3(signature = (procedure_name, args=vec![], kwargs=None))]
     fn call_procedure(
         &mut self,
         procedure_name: String,
         args: Vec<Bound<'_, PyAny>>,
-        kwargs: std::collections::HashMap<String, Bound<'_, PyAny>>,
+        kwargs: Option<Bound<'_, PyDict>>,
     ) -> PyResult<()> {
-        let mut arg_handles = Vec::with_capacity(args.len() + kwargs.len());
+        let keyword_count = kwargs.as_ref().map_or(0, |kwargs| kwargs.len());
+        let mut arg_handles = Vec::with_capacity(args.len() + keyword_count);
         for arg in args {
             let lit = py_to_literal(&arg)?;
             let h = self.inner.literal(lit);
             arg_handles.push(h);
         }
-        for (_k, v) in kwargs {
-            let lit = py_to_literal(&v)?;
-            let h = self.inner.literal(lit);
-            arg_handles.push(h);
+        if let Some(kwargs) = kwargs {
+            for (_key, value) in kwargs.iter() {
+                let lit = py_to_literal(&value)?;
+                let h = self.inner.literal(lit);
+                arg_handles.push(h);
+            }
         }
         self.inner.call_procedure(procedure_name, arg_handles);
         Ok(())

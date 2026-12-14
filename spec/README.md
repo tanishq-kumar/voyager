@@ -128,11 +128,13 @@ Examples:
 
 At every optional key and optional array position, JSON `null` means the same as
 omitting the key. This covers root `spec_revision`, `load_csv`, `projections`,
-`distinct`, `order_by`, `skip`, `limit`, `pipeline`, `union`, `union_all` and
+`distinct`, `order_by`, `skip`, `limit`, `pipeline`, `union`, `union_all`,
+`call` and
 `execution_mode`; match
 `spec_revision`, `optional`, `path_mode`, `path_variable` and `where`;
 with-clause `spec_revision`, `distinct`, `where`, `order_by`, `skip` and
-`limit`; a pipeline `return` clause's `distinct`, `order_by`, `skip` and `limit`;
+`limit`; a procedure call's `arguments` and `yield`; a pipeline `return`
+clause's `distinct`, `order_by`, `skip` and `limit`;
 the optional node and edge path-step items; and
 the nullable expression positions (`case` operand and else branch, `list_comp`
 where and map expressions, and `pattern_comp` where). Required keys do not accept
@@ -178,11 +180,11 @@ q = Query.match(p).return_(p.name).skip(param("s")).limit(param("l"))
 
 The following are rejected:
 
-- Unknown object keys at the root, in a match clause, in a with clause, and in
-  an object-wrapped expression. The key sets are closed.
+- Unknown object keys at the root, in a match clause, in a with clause, in a
+  procedure call, and in an object-wrapped expression. The key sets are closed.
 - Wrong container types for `load_csv`, `unwinds`, `matches`, `paths`,
-  `mutations`, `with_clauses`, `projections`, `order_by`, `linear_clauses`, and
-  merge set lists.
+  `mutations`, `with_clauses`, `projections`, `order_by`, `linear_clauses`, a
+  procedure call's `arguments` and `yield`, and merge set lists.
 - Unknown or wrongly spelled enum values. `path_mode` (`trail`, `simple`,
   `acyclic`, `walk`, `none`), `execution_mode` (`normal`, `explain`, `profile`,
   `explain_and_profile`), edge `direction` (`outgoing`, `incoming`,
@@ -219,7 +221,7 @@ The following are rejected:
 - A `where` array whose first element is a scalar other than a string (for
   example `[1, 2, 3]`), which is neither one expression nor an array of
   expressions (see [`where`: one expression or a list](#where-one-expression-or-a-list-of-expressions)).
-- An **empty spec**: a document that has none of `load_csv`, `unwinds`,
+- An **empty spec**: a document that has none of `call`, `load_csv`, `unwinds`,
   `matches`, `mutations`, `with_clauses`, `projections`, or `linear_clauses`
   with content. `{"spec_version": 1}` and `{"spec_version": 1, "matches": []}`
   are both empty. Pagination and `execution_mode` alone do not make a spec
@@ -769,7 +771,7 @@ single-key tagged object, and clauses emit in list order:
 
 That document compiles to `MATCH (p:Person) WITH p MATCH (q:Person) RETURN
 p.name, q.name`. The tagged items are `load_csv`, `unwind`, `match`, `linear`,
-`with`, `mutation`, and `return`. `unwind` accepts either a parameter-name
+`with`, `mutation`, `call`, and `return`. `unwind` accepts either a parameter-name
 string or a full expression, so `{"unwind": [["prop", "p", "tags"], "tag"]}`
 compiles to `UNWIND p.tags AS tag`. The `return` item carries `projections` and
 the optional `distinct`, `order_by`, `skip`, and `limit`, and it must be the
@@ -828,6 +830,12 @@ key; the error names the offending key (for example `/union_all`, `/union`,
 `/pipeline`, or the legacy key). Fewer than two branches is rejected at the
 union key.
 
+A branch may be a pipeline that contains a procedure
+call, including the first branch: each branch is its own query part, so the
+call-in-branch rule does not depend on the branch position. The branch still
+has to end with a `RETURN`, and a pipeline that ends in `call` after another
+item is rejected at `/union/<i>/pipeline/<j>/call` like any other pipeline.
+
 A whole-union `order_by` may only name an output column: write
 `[["ident", name], direction]`. Any other expression, including the
 `[variable, property, direction]` form and a property expression such as
@@ -846,9 +854,91 @@ an outer SQL clause. On Apache AGE a parameterised whole-union `skip`/`limit`
 is `UNSUPPORTED_FEATURE`; use a literal row count. Multi-stage `pipeline`
 clauses remain `UNSUPPORTED_FEATURE` on SQL:PGQ and DuckPGQ.
 
+### Procedure calls (`call`)
+
+A procedure call is `CALL name(arguments) [YIELD ...]`. The `#/$defs/ProcedureCallSpec`
+object has three keys, and the object is closed:
+
+```json
+{
+  "spec_version": 1,
+  "pipeline": [
+    {"match": {"paths": [[["node", "p", ["Person"]]]]}},
+    {"call": {"name": "db.labels", "yield": ["label"]}},
+    {"return": {"projections": [["expr", ["ident", "label"], null]]}}
+  ]
+}
+```
+
+That document compiles to `MATCH (p:Person) CALL db.labels() YIELD label RETURN
+label`.
+
+- `name` (required) is one or more identifiers joined by single dots
+  (`db.labels`, `apoc.path.expandConfig`, `db.index.vector.queryNodes`), using
+  the same Unicode-letter/digit/`_` rule as every other identifier. Any other
+  character, a leading or trailing dot, and an empty name are `INVALID_SPEC` at
+  `/call/name` (or `/pipeline/<i>/call/name`), so a name can never carry
+  statement text.
+- `arguments` (default `[]`) is a list of expression descriptors, exactly the
+  expressions any other argument position accepts. A literal argument is bound
+  as a parameter, so `["lit", "idx"]` becomes `$__v0`; an `["ident", ...]`
+  argument may only read a name bound by an earlier clause (a root call has
+  none).
+- `yield` (default `[]`) is a list of `"<identifier>"` or
+  `"<identifier> AS <identifier>"` entries separated by single ASCII spaces
+  (the `AS` keyword is case-insensitive). Tabs, newlines, extra spaces and
+  surrounding whitespace are `INVALID_SPEC` at `/call/yield/<j>`. The yielded
+  name, the alias when given, is what later clauses can read; any other name is
+  `INVALID_SPEC` at the reference. A malformed entry is `INVALID_SPEC` at
+  `/call/yield/<j>`, and a repeated output name (the alias when given, otherwise
+  the field) or an output name already bound by an earlier clause is
+  `INVALID_SPEC` at that entry because the engines reject the duplicate variable
+  declaration; rename it with `<field> AS <alias>`.
+
+A root `"call"` is the whole statement and cannot be combined with `matches`,
+`pipeline`, `union`, `union_all`, or any legacy clause key; the error is
+`INVALID_SPEC` at the conflicting key. To run a call next to other clauses, put
+`{"call": ...}` in a `pipeline`. A pipeline whose last item is a `call` after
+another item needs a following `return` or `mutation` item; without one the
+document is `INVALID_SPEC` at `/pipeline/<i>/call`, because Neo4j, Memgraph and
+Apache AGE reject a query that ends with `CALL` (only FalkorDB would run it). A
+pipeline with a single `call` item is the standalone form and stays valid.
+`execution_mode` is allowed on a root call, so `{"call": ...}` with
+`"execution_mode": "explain"` compiles to `EXPLAIN CALL ...` on `cypher`,
+`cypher_25`, `falkordb`, and `iso_gql`.
+
+A procedure call keeps the bindings of the clauses before it and adds its
+yielded names, like `CALL` in Neo4j, Memgraph, and FalkorDB. It does not drop
+and re-project the earlier names the way a `WITH` does. A predicate written
+right after a call in the fluent API filters that call only and is emitted as
+the equivalent linear filter before the next clause starts, so a following
+mutation or call never runs unfiltered. The filter is `WITH * WHERE
+<predicate>` on `cypher`, `falkordb` and `age`, and `FILTER <predicate>` on
+`cypher_25` and `iso_gql`; write the same shape in a document with a `linear`
+filter item or an explicit `with` item, followed by a `return` or `mutation`
+item when the call is not the whole query.
+
+`Query.vector_search(...)` and `Query.fulltext_search(...)` lower to the same
+`AstNode::ProcedureCall`, so `Query.to_spec_dict()` exports them as a `call`
+document and the document round-trips to the identical statement and
+parameters.
+
+Engine support follows live probes. `cypher` (Neo4j and Memgraph), `cypher_25`
+(Neo4j 2026), `falkordb`, `iso_gql`, and `age` emit a standalone call and a call
+inside a pipeline that closes with a `return` or a write clause. Apache AGE
+keeps the call inside its `cypher(...)` wrapper and reads `CALL` as a
+PostgreSQL function call, so `CALL pg_catalog.pi() YIELD pi` runs while
+`CALL db.labels()` fails with `schema "db" does not exist`. `sql_pgq` and
+`duck_pgq` refuse every well-formed procedure call with `UNSUPPORTED_FEATURE`,
+because a SQL/PGQ `GRAPH_TABLE` has no procedure call at all; a malformed name
+or yield entry is reported as `INVALID_SPEC` before that refusal. Memgraph
+shares the `cypher` dialect, and its own procedures (for example
+`mg.procedures()`) are called the same way; a procedure that only Neo4j
+provides still compiles and then fails at runtime there.
+
 ### Filter after `WITH`
 
-`linear_clauses` is emitted before `with_clauses`, so a filter cannot read an
+The `linear_clauses` key is emitted before `with_clauses`, so a filter cannot read an
 alias that a later `WITH` defines. This document is rejected at
 `/linear_clauses/0/1/2/1`:
 

@@ -36,7 +36,7 @@ const UNION_FORBIDDEN_KEYS: &[&str] = &[
 ];
 
 const PIPELINE_ITEM_KEYS: &[&str] = &[
-    "load_csv", "unwind", "match", "linear", "with", "mutation", "return",
+    "load_csv", "unwind", "match", "linear", "with", "mutation", "call", "return",
 ];
 
 pub(super) fn present_value<'a>(dict: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
@@ -512,7 +512,7 @@ fn apply_linear_entry(
     Ok(())
 }
 
-fn apply_execution_mode(
+pub(super) fn apply_execution_mode(
     builder: &mut QueryBuilder,
     value: &Value,
     path: &SpecPath,
@@ -726,6 +726,10 @@ fn build_pipeline(
                 apply_mutation_entry(builder, value, depth, &value_path)?;
                 produced = true;
             }
+            "call" => {
+                apply_procedure_call(builder, value, depth, &value_path)?;
+                produced = true;
+            }
             "return" => {
                 apply_pipeline_return(builder, value, depth, &value_path)?;
                 produced = true;
@@ -739,6 +743,30 @@ fn build_pipeline(
             }
         }
     }
+    // A procedure call is not a complete query unless it is the only clause or
+    // a RETURN or write clause follows it. The engines reject a query that ends
+    // with CALL after other clauses (`Query cannot conclude with CALL`).
+    let last_call = items.iter().enumerate().rev().find_map(|(index, item)| {
+        item.as_object()
+            .filter(|dict| dict.contains_key("call"))
+            .map(|_| index)
+    });
+    if let Some(call_index) = last_call
+        && items.len() > 1
+    {
+        let closed_after_call = items[call_index + 1..].iter().any(|item| {
+            item.as_object()
+                .and_then(|dict| dict.keys().next())
+                .is_some_and(|tag| tag == "mutation" || tag == "return")
+        });
+        if !closed_after_call {
+            return Err(make_spec_err(
+                &path.index(call_index).key("call"),
+                "a procedure call that is not the only pipeline item needs a RETURN or a write clause after it: the engines reject a query that ends with CALL. Add a 'return' or 'mutation' item after the call",
+            ));
+        }
+    }
+
     // A statement that ends in WITH is not a complete query. Mutations and a
     // RETURN item close it, so only a WITH with neither after it is rejected.
     if let Some(with_index) = last_with {
@@ -1191,6 +1219,47 @@ fn validate_pipeline_scope(
                 validate_spec_scope_inner(
                     &clause, &item_path, &mut scope, depth, &keys, last_with,
                 )?;
+            }
+            "call" => {
+                let Some(call_dict) = value.as_object() else {
+                    continue;
+                };
+                if let Some(arguments) = call_dict.get("arguments").and_then(Value::as_array) {
+                    let arguments_path = item_path.key("call").key("arguments");
+                    for (argument_index, argument) in arguments.iter().enumerate() {
+                        if argument.is_null() {
+                            continue;
+                        }
+                        validate_expr_scope(
+                            argument,
+                            &arguments_path.index(argument_index),
+                            &scope,
+                            ScopeClause::ProcedureCall,
+                            last_with,
+                            &hints,
+                            depth,
+                        )?;
+                    }
+                }
+                if let Some(yields) = call_dict.get("yield").and_then(Value::as_array) {
+                    let yield_path = item_path.key("call").key("yield");
+                    for (yield_index, item) in yields.iter().enumerate() {
+                        let Some(entry) = item.as_str() else {
+                            continue;
+                        };
+                        if let Some(output) = crate::emitters::yield_item_output_name(entry) {
+                            if scope.contains(output) {
+                                return Err(make_spec_err(
+                                    &yield_path.index(yield_index),
+                                    format!(
+                                        "yield output name `{output}` is already bound earlier in the pipeline: each YIELD entry must bind a new name; rename it with '<field> AS <alias>'"
+                                    ),
+                                ));
+                            }
+                            scope.bind(output);
+                        }
+                    }
+                }
             }
             "with" => {
                 let keys = ScopeKeys::pipeline(index);

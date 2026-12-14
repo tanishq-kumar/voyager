@@ -7,7 +7,9 @@ collected by pytest; ``scripts/check_types.py`` runs the checkers over it.
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from voyager_ogm import (
     ANY_LABEL,
@@ -25,6 +27,7 @@ from voyager_ogm import (
     VectorProperty,
     alias,
     fn,
+    ident,
     label,
     map_,
     node,
@@ -200,3 +203,35 @@ if fetched is not None:
     fetched_name: str = fetched.name
 
 same_person: Person = p_ent
+
+# Procedure calls: literal arguments, pipeline chaining, and the standalone form.
+q_call_standalone = Query.call("db.labels").yield_("label")
+q_call_yield_alias = Query.call("db.labels").yield_("label AS l").return_("l")
+q_call_pipeline = (
+    Query.match("p", labels=["Person"]).call("db.labels").yield_("label").return_("p.name", "label")
+)
+q_call_kwargs = Query.call("db.index.fulltext.queryNodes", index="idx", query="hello")
+q_call_values = Query.call(
+    "apoc.coll.sum",
+    1,
+    2.5,
+    "text",
+    True,
+    None,
+    [1, 2],
+    (1, 2),
+    {"a": 1},
+    datetime.date(2026, 1, 1),
+    Decimal("1.5"),
+    UUID("00000000-0000-0000-0000-000000000000"),
+)
+q_call_point = Query.call("db.labels", Duration(seconds=3600))
+q_call_where = Query.call("db.labels").yield_("label").where(ident("label") != "x").return_("label")
+
+# A pre-typed container variable (not only a literal) must be accepted.
+call_nums: list[int] = [1, 2]
+call_emb: list[float] = [0.5, 0.25]
+call_cfg: dict[str, int] = {"k": 1}
+call_pair: tuple[int, int] = (1, 2)
+q_call_variables = Query.call("apoc.coll.sum", call_nums, call_emb, call_cfg, call_pair)
+q_call_kwarg_variable = Query.call("db.index.fulltext.queryNodes", index=call_cfg)

@@ -248,15 +248,54 @@ fn rejects_injection_in_load_csv_alias() {
 
 #[test]
 fn rejects_injection_in_procedure_name_and_yield_item() {
+    // Every dialect that emits or wraps a procedure call validates the procedure
+    // name and each yield entry before writing them into statement text. SQL:PGQ
+    // and DuckPGQ report the injected payload as an invalid identifier too.
     let mut builder = QueryBuilder::new();
     builder.call_procedure(FUNC_PAYLOAD, vec![]);
-    assert_all_dialects_reject(builder, "procedure name");
+    assert_procedure_call_dialects_reject(builder, "procedure name");
 
     let mut builder = QueryBuilder::new();
     builder
         .call_procedure("dbms.components", vec![])
         .yield_items(vec![FUNC_PAYLOAD.to_string()]);
-    assert_all_dialects_reject(builder, "yield item");
+    assert_procedure_call_dialects_reject(builder, "yield item");
+}
+
+fn assert_procedure_call_dialects_reject(builder: QueryBuilder, kind: &str) {
+    let (arena, root) = builder
+        .try_build()
+        .expect("builder should build before emission");
+
+    assert_invalid(
+        "cypher",
+        kind,
+        CypherEmitter::new().visit_query(&arena, root),
+    );
+    assert_invalid(
+        "falkordb",
+        kind,
+        CypherEmitter::new()
+            .for_falkordb()
+            .visit_query(&arena, root),
+    );
+    assert_invalid(
+        "iso_gql",
+        kind,
+        IsoGqlEmitter::new().visit_query(&arena, root),
+    );
+    // SQL:PGQ/DuckPGQ validate identifiers before refusing the call, so the
+    // injected payload is reported as an invalid identifier there.
+    assert_invalid(
+        "sql_pgq",
+        kind,
+        SqlPgqEmitter::new("graph_name").visit_query(&arena, root),
+    );
+    assert_invalid(
+        "age",
+        kind,
+        AgeEmitter::new("graph_name").visit_query(&arena, root),
+    );
 }
 
 #[test]

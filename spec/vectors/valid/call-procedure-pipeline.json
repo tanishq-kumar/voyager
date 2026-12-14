@@ -1,0 +1,47 @@
+{
+  "description": "A procedure call inside an ordered pipeline after MATCH, with a yielded name read by RETURN.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [[["node", "p", ["Person"]]]]
+        }
+      },
+      {
+        "call": {
+          "name": "db.labels",
+          "yield": ["label"]
+        }
+      },
+      {
+        "return": {
+          "projections": [
+            ["field", "p", "name", null],
+            ["expr", ["ident", "label"], null]
+          ]
+        }
+      }
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) CALL db.labels() YIELD label RETURN p.name, label",
+      "parameters": {}
+    },
+    "age": {
+      "statement": "SELECT * FROM cypher('age_graph', $$ MATCH (p:Person) CALL db.labels() YIELD label RETURN p.name, label $$) AS (\"name\" agtype, \"label\" agtype)",
+      "parameters": {}
+    },
+    "iso_gql": {
+      "statement": "MATCH (p:Person) CALL db.labels() YIELD label RETURN p.name, label",
+      "parameters": {}
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

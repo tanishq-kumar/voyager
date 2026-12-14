@@ -1,0 +1,15 @@
+{
+  "description": "A standalone procedure call has no preceding clause, so its argument cannot read a name.",
+  "spec": {
+    "spec_version": 1,
+    "call": {
+      "name": "db.labels",
+      "arguments": [["ident", "p"]]
+    }
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/call/arguments/0/1"
+  }
+}

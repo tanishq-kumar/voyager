@@ -358,12 +358,16 @@ def test_to_json_forwards_json_kwargs() -> None:
     assert text == json.dumps(query.to_spec_dict(), indent=2, sort_keys=True)
 
 
-def test_procedure_call_raises_unsupported_feature() -> None:
-    """Constructs Query Spec cannot express raise `UNSUPPORTED_FEATURE`."""
-    from voyager_ogm import VoyagerError
-
-    query = Query.call("apoc.path.expandConfig", 1)
-    with pytest.raises(VoyagerError) as exc_info:
-        query.to_spec_dict()
-    assert exc_info.value.code == "UNSUPPORTED_FEATURE"
-    assert "procedure call" in str(exc_info.value)
+def test_procedure_call_exports_as_call_document() -> None:
+    """A procedure call exports as a root `"call"` document and round-trips."""
+    query = Query.call("apoc.path.expandConfig", 1).yield_("path")
+    assert query.to_spec_dict() == {
+        "spec_version": 1,
+        "spec_revision": 1,
+        "call": {
+            "name": "apoc.path.expandConfig",
+            "arguments": [["lit", 1]],
+            "yield": ["path"],
+        },
+    }
+    assert query.compile("cypher").statement == "CALL apoc.path.expandConfig($__v0) YIELD path"

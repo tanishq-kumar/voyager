@@ -1,0 +1,24 @@
+{
+  "description": "Only the yielded name (the alias when given) is in scope after a procedure call.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "call": {
+          "name": "db.labels",
+          "yield": ["label AS l"]
+        }
+      },
+      {
+        "return": {
+          "projections": [["expr", ["ident", "label"], null]]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/1/return/projections/0/1/1"
+  }
+}

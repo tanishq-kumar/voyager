@@ -2461,6 +2461,13 @@ impl AstVisitor for SqlPgqEmitter {
             ));
         }
         if let AstNode::QueryStatement { execution_mode, .. } = root_node {
+            if root_node.query_procedure_calls().next().is_some() {
+                return Err(Error::UnsupportedFeature {
+                    dialect: self.dialect_name.clone(),
+                    feature: "procedure calls (CALL ... YIELD ...) - a SQL/PGQ GRAPH_TABLE has no procedure call; run the procedure on Neo4j, Memgraph or FalkorDB, or join against a table that holds its output"
+                        .to_string(),
+                });
+            }
             if root_node.query_mutations().next().is_some() {
                 return Err(Error::UnsupportedFeature {
                     dialect: self.dialect_name.clone(),
@@ -3009,6 +3016,12 @@ impl AstVisitor for SqlPgqEmitter {
                 },
                 columns,
             ))
+        } else if let AstNode::ProcedureCall { .. } = root_node {
+            Err(Error::UnsupportedFeature {
+                dialect: self.dialect_name.clone(),
+                feature: "procedure calls (CALL ... YIELD ...) - a SQL/PGQ GRAPH_TABLE has no procedure call; run the procedure on Neo4j, Memgraph or FalkorDB, or join against a table that holds its output"
+                    .to_string(),
+            })
         } else {
             Err(Error::AstInvariantViolation(format!(
                 "Invalid root AST node for SQL:PGQ: {}",

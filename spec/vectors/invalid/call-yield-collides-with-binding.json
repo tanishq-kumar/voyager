@@ -1,0 +1,29 @@
+{
+  "description": "A yield output name that is already bound by an earlier clause would redeclare a variable.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "match": {
+          "paths": [[["node", "label", ["Person"]]]]
+        }
+      },
+      {
+        "call": {
+          "name": "db.labels",
+          "yield": ["label"]
+        }
+      },
+      {
+        "return": {
+          "projections": [["expr", ["ident", "label"], null]]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/1/call/yield/0"
+  }
+}
