@@ -206,16 +206,28 @@ enum Commands {
     /// Run a raw query, Query Spec, or compiled query and stream the rows
     #[command(
         long_about = "Run a raw query, Query Spec, or compiled query and stream the rows\n\n\
-                      Choose exactly one input mode: a positional query string (or --file with \
-                      --params/--params-file), a Query Spec v1 document with --spec (compiled with \
-                      the project dialect), or the JSON emitted by `voyager compile -f json` with \
-                      --compiled. Text output defaults to a table; --format json, jsonl, and csv \
-                      stream rows as they arrive from Bolt and PostgreSQL, while FalkorDB buffers \
-                      the whole RESP reply in the driver. Stdout stops at the project row cap \
+                      Choose exactly one input mode: a positional query string (or --file), a \
+                      Query Spec v1 document with --spec (compiled with the project dialect), or \
+                      the JSON emitted by `voyager compile -f json` with --compiled. --params and \
+                      --params-file work with every input mode; with --spec and --compiled a caller \
+                      value is merged over the compiler's literal parameters, and any key in the \
+                      reserved `$__v<n>` namespace (any case) is refused. Text output defaults to a \
+                      table; --format json, jsonl, and csv stream rows as they arrive from Bolt and \
+                      PostgreSQL, while FalkorDB buffers the whole RESP reply in the driver. \
+                      Non-finite floats print as NaN, Infinity and -Infinity in table and CSV, and \
+                      as the Query Spec tag {\"$voyager_float\": \"NaN\"} in JSON and JSONL at every \
+                      nesting depth, except inside a PostgreSQL SQL/PGQ map where jsonb_build_object \
+                      turns the value into a JSON string such as \"NaN\". CSV text cells that begin \
+                      with =, +, -, @, a tab or a carriage return get a leading single quote so \
+                      spreadsheet tools do not evaluate that text cell as a formula; numeric and \
+                      temporal cells keep their sign and are not neutralised. Stdout stops at the \
+                      project row cap \
                       (default `[defaults] limit`, 100): JSON adds `\"truncated\": true`, while \
                       table, jsonl and csv print one `ROW_LIMIT_REACHED` warning to stderr. \
-                      --limit 0 or --all disables the cap, and -o writes a plain ASCII output \
-                      to a file atomically without a cap unless --limit is explicit. On error \
+                      --limit 0 or --all disables the cap, and a large --limit changes only the \
+                      output cap, not the wire fetch size, which stays clamped to a safe engine \
+                      maximum. -o writes a plain ASCII output to a file atomically without a cap \
+                      unless --limit is explicit. On error \
                       or Ctrl-C the -o target is not replaced and stdout JSON closes with \
                       `truncated: true` and `aborted: true`, while the single error object is \
                       written to stderr without being duplicated on stdout.\n\n\
@@ -247,7 +259,11 @@ enum Commands {
                       FalkorDB profile refuses raw --analyze (GRAPH.PROFILE has no read-only mode), and \
                       compiled input uses its mutation flags (unknown means mutating). Bolt mode `r` \
                       and PostgreSQL read-only transactions still reject hidden writes on the other \
-                      engines. FalkorDB uses GRAPH.EXPLAIN, and --analyze uses GRAPH.PROFILE.",
+                      engines. FalkorDB uses GRAPH.EXPLAIN, and --analyze uses GRAPH.PROFILE. With \
+                      --format json and jsonl, `plan` is always an array: a structured engine plan is one \
+                      plan object (Neo4j, PostgreSQL, Apache AGE, SQL/PGQ), Memgraph keeps its plan \
+                      lines as strings, and FalkorDB contributes its one text element; no plan \
+                      is [].",
         after_help = EXIT_HELP
     )]
     Explain(exec_cmd::ExplainArgs),
@@ -2178,9 +2194,47 @@ fn parameters_to_json(parameters: &HashMap<String, LiteralValue>) -> Result<Valu
         driver_params.into_iter().collect();
     let mut object = Map::new();
     for (name, value) in sorted {
-        object.insert(name, value.to_json_value());
+        object.insert(name, parameter_to_output_json(&value));
     }
     Ok(Value::Object(object))
+}
+
+/// Encodes a parameter for `compile -f json` using the Query Spec non-finite float
+/// sentinel (`{"$voyager_float": "NaN"}`) at every nesting depth. Emitters inline
+/// non-finite literals into the statement text, so compiled parameters are
+/// normally finite; the sentinel keeps any non-finite parameter encodable.
+fn parameter_to_output_json(value: &ParamValue) -> Value {
+    match value {
+        ParamValue::Float(number) if !number.is_finite() => {
+            json!({"$voyager_float": float_token(*number)})
+        }
+        ParamValue::List(items) => {
+            Value::Array(items.iter().map(parameter_to_output_json).collect())
+        }
+        ParamValue::Map(map) => {
+            let sorted: std::collections::BTreeMap<&str, &ParamValue> = map
+                .iter()
+                .map(|(name, item)| (name.as_str(), item))
+                .collect();
+            let mut object = Map::with_capacity(sorted.len());
+            for (name, item) in sorted {
+                object.insert(name.to_string(), parameter_to_output_json(item));
+            }
+            Value::Object(object)
+        }
+        ParamValue::Jsonb(inner) => parameter_to_output_json(inner),
+        other => other.to_json_value(),
+    }
+}
+
+fn float_token(number: f64) -> &'static str {
+    if number.is_nan() {
+        "NaN"
+    } else if number.is_sign_positive() {
+        "Infinity"
+    } else {
+        "-Infinity"
+    }
 }
 
 fn json_optional(value: &Option<String>) -> Value {
@@ -2201,6 +2255,31 @@ mod tests {
     use crate::error::{EXIT_DATA_OR_CHECK, EXIT_RUNTIME, EXIT_USAGE};
     use serde_json::json;
     use voyager_drivers::Auth;
+
+    #[test]
+    fn compiled_parameters_tag_non_finite_floats_at_every_depth() {
+        let value = ParamValue::List(vec![
+            ParamValue::Float(f64::NAN),
+            ParamValue::Map(HashMap::from([
+                ("inf".to_string(), ParamValue::Float(f64::INFINITY)),
+                ("ninf".to_string(), ParamValue::Float(f64::NEG_INFINITY)),
+            ])),
+        ]);
+        assert_eq!(
+            parameter_to_output_json(&value),
+            json!([
+                {"$voyager_float": "NaN"},
+                {
+                    "inf": {"$voyager_float": "Infinity"},
+                    "ninf": {"$voyager_float": "-Infinity"}
+                }
+            ])
+        );
+        assert_eq!(
+            parameter_to_output_json(&ParamValue::Float(1.5)),
+            json!(1.5)
+        );
+    }
 
     fn assert_subcommands_document_exit_codes(command: &clap::Command, path: &str) {
         for subcommand in command.get_subcommands() {

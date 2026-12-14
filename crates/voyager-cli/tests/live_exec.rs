@@ -865,6 +865,345 @@ fn live_exec_all_modes_pg19() {
     );
 }
 
+/// `--spec`/`--compiled` parameters, non-finite output, and a huge `--limit`
+/// are exercised against one live engine.
+const PARAM_SPEC: &str = r#"{
+  "spec_version": 1,
+  "matches": [],
+  "projections": [["expr", ["param", "p"], "v"]]
+}"#;
+
+const NON_FINITE_SPEC: &str = r#"{
+  "spec_version": 1,
+  "matches": [],
+  "projections": [
+    ["expr", ["lit", {"$voyager_float": "NaN"}], "nan"],
+    ["expr", ["list", [["lit", {"$voyager_float": "Infinity"}], ["lit", {"$voyager_float": "-Infinity"}]]], "xs"],
+    ["expr", ["map", [["nan", ["lit", {"$voyager_float": "NaN"}]]]], "m"]
+  ]
+}"#;
+
+fn live_params_and_values(engine: Engine, tag: &str, graph_suffix: &str) {
+    if engine.skip() {
+        assert!(
+            !live_required(),
+            "VOYAGER_LIVE_REQUIRED is set, but {} is not reachable on {}:{}",
+            engine.name,
+            engine.host,
+            engine.port
+        );
+        return;
+    }
+    let prefix = unique_prefix(tag);
+    let graph = format!("zz_b545_{graph_suffix}_g_{prefix}");
+    let table = format!("zz_b545_{graph_suffix}_t_{prefix}");
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let raw_uri = engine.raw_uri.clone();
+    let uri = if engine.dialect == "falkordb" {
+        format!("{}?graph={graph}", engine.raw_uri)
+    } else {
+        engine.raw_uri.clone()
+    };
+    let cleanup = EngineCleanup {
+        dir: dir.to_path_buf(),
+        raw_uri: raw_uri.clone(),
+        dialect: engine.dialect,
+        graph: graph.clone(),
+        label: "ZzB545Temp".to_string(),
+        table: table.clone(),
+        unique_table: format!("{table}_uq"),
+        armed: true,
+    };
+    if engine.dialect == "age" {
+        let output = run_cli(
+            dir,
+            &[
+                "exec",
+                "--uri",
+                &raw_uri,
+                &format!("SELECT create_graph('{graph}')"),
+            ],
+            &[],
+        );
+        assert!(output.status.success(), "create graph: {}", stderr(&output));
+    }
+    if engine.dialect == "falkordb" {
+        let output = run_cli(
+            dir,
+            &[
+                "exec",
+                "--uri",
+                &uri,
+                "CREATE (n:ZzB545Temp {id: 1}) RETURN n",
+            ],
+            &[],
+        );
+        assert!(output.status.success(), "create graph: {}", stderr(&output));
+    }
+    fs::write(dir.join("params.spec.json"), PARAM_SPEC).expect("write param spec");
+    fs::write(dir.join("nonfinite.spec.json"), NON_FINITE_SPEC).expect("write non-finite spec");
+
+    let graph_args = if matches!(engine.dialect, "age" | "sql_pgq" | "falkordb") {
+        vec!["--graph-name", graph.as_str()]
+    } else {
+        Vec::new()
+    };
+
+    // `--spec` with `--params` and a `--limit` far above the wire fetch size.
+    let mut args = vec!["exec", "--uri", uri.as_str(), "--dialect", engine.dialect];
+    args.extend(graph_args.iter().copied());
+    args.extend([
+        "--spec",
+        "params.spec.json",
+        "--params",
+        "{\"p\": 7}",
+        "--limit",
+        "3000000000",
+        "-f",
+        "json",
+    ]);
+    let spec_with_params = run_cli(dir, &args, &[]);
+    assert!(
+        spec_with_params.status.success(),
+        "spec+params: {}",
+        stderr(&spec_with_params)
+    );
+    let payload = json_stdout(&spec_with_params);
+    assert_eq!(payload["rows"][0]["v"], 7, "{payload}");
+    assert_eq!(payload["truncated"], false, "{payload}");
+
+    // Non-finite values from a compiled spec keep their identity in JSON.
+    let mut args = vec!["exec", "--uri", uri.as_str(), "--dialect", engine.dialect];
+    args.extend(graph_args.iter().copied());
+    args.extend(["--spec", "nonfinite.spec.json", "-f", "json"]);
+    let nonfinite = run_cli(dir, &args, &[]);
+    assert!(
+        nonfinite.status.success(),
+        "non-finite: {}",
+        stderr(&nonfinite)
+    );
+    let payload = json_stdout(&nonfinite);
+    assert_eq!(
+        payload["rows"][0]["nan"],
+        json!({"$voyager_float": "NaN"}),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["rows"][0]["xs"],
+        json!([
+            {"$voyager_float": "Infinity"},
+            {"$voyager_float": "-Infinity"}
+        ]),
+        "{payload}"
+    );
+    let map_nan = &payload["rows"][0]["m"]["nan"];
+    // PostgreSQL SQL/PGQ's jsonb_build_object normalises a non-finite float to
+    // the JSON string "NaN"; the Cypher family and Apache AGE keep the tag.
+    if engine.dialect == "sql_pgq" {
+        assert_eq!(map_nan, "NaN", "{payload}");
+    } else {
+        assert_eq!(map_nan, &json!({"$voyager_float": "NaN"}), "{payload}");
+    }
+
+    // `compile -f json` -> `exec --compiled`, with caller parameters merged.
+    let mut compile_args = vec![
+        "compile",
+        "params.spec.json",
+        "--dialect",
+        engine.dialect,
+        "-f",
+        "json",
+    ];
+    compile_args.extend(graph_args.iter().copied());
+    let compile = run_cli(dir, &compile_args, &[]);
+    assert!(compile.status.success(), "compile: {}", stderr(&compile));
+    let mut exec_args = vec![
+        "exec",
+        "--uri",
+        uri.as_str(),
+        "--compiled",
+        "-",
+        "--params",
+        "{\"p\": 9}",
+        "-f",
+        "json",
+    ];
+    if matches!(engine.dialect, "age" | "sql_pgq") {
+        exec_args.extend(["--graph-name", graph.as_str()]);
+    }
+    let compiled = run_with_stdin(dir, &exec_args, &compile.stdout, &[]);
+    assert!(compiled.status.success(), "compiled: {}", stderr(&compiled));
+    let payload = json_stdout(&compiled);
+    assert_eq!(payload["rows"][0]["v"], 9, "{payload}");
+
+    // The compiled non-finite statement keeps its value through `--compiled`.
+    let mut compile_args = vec![
+        "compile",
+        "nonfinite.spec.json",
+        "--dialect",
+        engine.dialect,
+        "-f",
+        "json",
+    ];
+    compile_args.extend(graph_args.iter().copied());
+    let compile = run_cli(dir, &compile_args, &[]);
+    assert!(
+        compile.status.success(),
+        "compile non-finite: {}",
+        stderr(&compile)
+    );
+    let mut exec_args = vec![
+        "exec",
+        "--uri",
+        uri.as_str(),
+        "--compiled",
+        "-",
+        "-f",
+        "json",
+    ];
+    if matches!(engine.dialect, "age" | "sql_pgq") {
+        exec_args.extend(["--graph-name", graph.as_str()]);
+    }
+    let compiled = run_with_stdin(dir, &exec_args, &compile.stdout, &[]);
+    assert!(
+        compiled.status.success(),
+        "compiled non-finite: {}",
+        stderr(&compiled)
+    );
+    let payload = json_stdout(&compiled);
+    assert_eq!(
+        payload["rows"][0]["nan"],
+        json!({"$voyager_float": "NaN"}),
+        "{payload}"
+    );
+    drop(cleanup);
+}
+
+#[test]
+fn live_params_and_values_neo4j() {
+    live_params_and_values(
+        Engine::new("Neo4j", 7687, "bolt", Some("neo4j"), "cypher"),
+        "neo",
+        "neo",
+    );
+}
+
+#[test]
+fn live_params_and_values_memgraph() {
+    live_params_and_values(
+        Engine::new("Memgraph", 7688, "bolt", None, "cypher"),
+        "mem",
+        "mem",
+    );
+}
+
+#[test]
+fn live_params_and_values_falkordb() {
+    live_params_and_values(
+        Engine::new("FalkorDB", 6379, "falkordb", None, "falkordb"),
+        "falk",
+        "falk",
+    );
+}
+
+#[test]
+fn live_params_and_values_age() {
+    live_params_and_values(
+        Engine::new("Apache AGE", 5455, "age", Some("postgres"), "age"),
+        "age",
+        "age",
+    );
+}
+
+#[test]
+fn live_params_and_values_pg19() {
+    live_params_and_values(
+        Engine::new(
+            "PostgreSQL 19",
+            5456,
+            "postgresql",
+            Some("postgres"),
+            "sql_pgq",
+        ),
+        "pg19",
+        "pg19",
+    );
+}
+
+/// PostgreSQL and Apache AGE accept non-ASCII `$name` placeholders, and an
+/// unbound placeholder is refused client-side before the server sees it.
+#[test]
+fn live_postgres_unicode_parameter_names_and_unbound_placeholder() {
+    let engines = [
+        Engine::new("Apache AGE", 5455, "age", Some("postgres"), "age"),
+        Engine::new(
+            "PostgreSQL 19",
+            5456,
+            "postgresql",
+            Some("postgres"),
+            "sql_pgq",
+        ),
+    ];
+    let temp = TempDir::new();
+    let dir = temp.path();
+    let mut checked = 0;
+    for engine in engines {
+        if engine.skip() {
+            continue;
+        }
+        checked += 1;
+        let unicode = run_cli(
+            dir,
+            &[
+                "exec",
+                "--uri",
+                &engine.raw_uri,
+                "--params",
+                "{\"hé\": \"ok\"}",
+                "-f",
+                "json",
+                "SELECT $hé::text AS v",
+            ],
+            &[],
+        );
+        assert!(
+            unicode.status.success(),
+            "{} unicode parameter: {}",
+            engine.name,
+            stderr(&unicode)
+        );
+        let payload = json_stdout(&unicode);
+        assert_eq!(payload["rows"][0]["v"], "ok", "{payload}");
+
+        let missing = run_cli(
+            dir,
+            &[
+                "exec",
+                "--uri",
+                &engine.raw_uri,
+                "--params",
+                "{}",
+                "-f",
+                "json",
+                "SELECT $missing::text AS v",
+            ],
+            &[],
+        );
+        assert!(!missing.status.success(), "unbound placeholder ran");
+        assert_eq!(missing.status.code(), Some(2), "{}", stderr(&missing));
+        let payload = json_stderr(&missing);
+        assert_eq!(payload["code"], "INVALID_INPUT", "{payload}");
+    }
+    assert!(
+        checked > 0 || !live_required(),
+        "VOYAGER_LIVE_REQUIRED is set but no PostgreSQL engine was reachable"
+    );
+    if checked == 0 {
+        eprintln!("[SKIP] no PostgreSQL/AGE engine was reachable");
+    }
+}
+
 /// A positional `-` must read the statement from stdin and really run it.
 ///
 /// Every reachable engine is exercised with a statement that needs no fixture, and each

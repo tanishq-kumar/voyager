@@ -291,9 +291,14 @@ A positional `-` reads the raw query from stdin, exactly like `--file -`, and
 `explain` accepts it too. Only one input may consume stdin, so `exec -
 --params-file -` is a usage error.
 
-`--params` and `--params-file` apply only to a raw query or `--file`; `--spec`
-and `--compiled` already carry their parameters. They are usage errors with
-`--spec` or `--compiled`.
+`--params` and `--params-file` work with every input mode. With `--spec` and
+`--compiled`, caller values are merged over the compiler's literal parameters
+(a spec's `["param", "name"]` is bound by `--params '{"name": value}'`). Any
+caller key in the reserved `$__v<n>` namespace (ASCII case-insensitive, so
+`__v0` and `__V0` alike) is refused with `INVALID_INPUT` (exit `2`) even when the
+compiled document does not use that name; rename the key. They are mutually
+exclusive with each other, and a file that reads stdin cannot share it with the
+query input.
 
 Connection resolution matches `introspect`: an explicit `--profile` / `-p`, then
 `VOYAGER_URI`, then project defaults in `voyager.toml`. `VOYAGER_PROFILE` and
@@ -323,6 +328,24 @@ Output formats:
 - `--format jsonl` writes one JSON object per row.
 - `--format csv` writes a header row followed by comma-separated values.
 
+Non-finite floats never become `null`: table and CSV print `NaN`, `Infinity`
+and `-Infinity`; JSON and JSONL use the Query Spec tag
+`{"$voyager_float": "NaN"}` (or `"Infinity"` / `"-Infinity"`) at every nesting
+depth, except a non-finite float inside a PostgreSQL SQL/PGQ map, where
+`jsonb_build_object` turns the value into a JSON string such as `"NaN"`.
+Emitters inline non-finite literals into the statement text, so `compile -f
+json` does not produce a tagged parameter for one; `exec --compiled` reads the
+tag in a compiled document's parameter map (for example a user-supplied or
+older compiled document) and restores the value. Dates and datetimes use ISO
+8601 expanded years for years outside `0000..=9999` (`-0001-01-01`,
+`0000-01-01`, `+10000-01-01`) when the driver decodes the date type (Neo4j,
+Memgraph, FalkorDB and Apache AGE); PostgreSQL SQL/PGQ returns BC and 5-digit
+dates as server text unchanged (for example `0001-01-01 BC` or `10000-01-01`).
+CSV text cells that begin with `=`, `+`, `-`, `@`, a tab or a carriage return
+get a leading single quote so a spreadsheet does not evaluate that text cell as
+a formula; numeric and temporal cells keep their sign by design and are not
+neutralised (for example `-5` and `-0001-01-01`).
+
 Rows stream as they arrive from Neo4j, Memgraph, PostgreSQL and Apache AGE;
 JSONL and CSV do not buffer the full result there. The FalkorDB driver parses a
 whole RESP reply before rows are written, so FalkorDB output is buffered in the
@@ -330,7 +353,10 @@ driver and `--limit` bounds the output (and the rows encoded into it) rather tha
 server memory. Stdout stops at `[defaults] limit` (100) rows by default: JSON
 sets `"truncated": true`, while table, JSONL and CSV print one coded
 `ROW_LIMIT_REACHED` warning to stderr. Use `--limit 0` or `--all` to read every
-row. `--limit <N>` sets an explicit cap. `--output <file>` / `-o` writes the same
+row. `--limit <N>` sets an explicit cap. The cap is separate from the wire fetch
+size: a large `--limit` reads further chunks at a clamped, engine-safe fetch size
+instead of asking the server for the whole cap at once, so any valid `--limit`
+works on every engine. `--output <file>` / `-o` writes the same
 format to a file atomically (sibling temporary file then rename), preserves the
 existing file's permissions, refuses a read-only target, writes a plain ASCII
 table, and is unlimited unless `--limit` is explicit. On an error or Ctrl-C the
@@ -375,9 +401,12 @@ Memgraph, PostgreSQL and Apache AGE. FalkorDB uses `GRAPH.EXPLAIN`, and
 `--analyze` uses `GRAPH.PROFILE`; `explain` honours `--timeout` and Ctrl-C on
 every engine.
 
-Text output prints the plan; `--format json` returns it under `plan` (structured
-where the engine provides structure) with `engine`, `protocol`, `mode`,
-`statement`, and the shared `warnings` array.
+Text output prints the plan; `--format json` and `--format jsonl` return it
+under `plan` with `engine`, `protocol`, `mode`, `statement`, and the shared
+`warnings` array. `plan` is always a JSON array: a structured engine plan is one
+plan object (Neo4j, PostgreSQL, Apache AGE, SQL/PGQ), Memgraph keeps its plan
+lines as strings, FalkorDB contributes its one text element, and an engine that
+returned no plan gives `[]`.
 
 ## `voyager shell`
 
