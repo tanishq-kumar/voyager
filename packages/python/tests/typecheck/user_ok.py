@@ -33,7 +33,7 @@ from voyager_ogm import (
     node,
     relationship,
 )
-from voyager_ogm.expressions import AggregationExpr, Expression
+from voyager_ogm.expressions import AggregationExpr, Expression, SubqueryExpr
 
 if TYPE_CHECKING:
     from typing import reveal_type
@@ -235,3 +235,24 @@ call_cfg: dict[str, int] = {"k": 1}
 call_pair: tuple[int, int] = (1, 2)
 q_call_variables = Query.call("apoc.coll.sum", call_nums, call_emb, call_cfg, call_pair)
 q_call_kwarg_variable = Query.call("db.index.fulltext.queryNodes", index=call_cfg)
+
+# COLLECT subquery expressions and anonymous CALL subquery clauses.
+collect_body: Query = Query.match("Post", variable="q").return_(title=ident("q.title"))
+collect_expr: SubqueryExpr = Query.collect_subquery(collect_body)
+collect_expr_fn: SubqueryExpr = fn.collect_subquery(collect_body)
+q_collect = Query.match_node("p", labels=["Person"]).return_(posts=collect_expr)
+q_collect_fn = Query.match_node("p", labels=["Person"]).return_(posts=collect_expr_fn)
+call_imports: list[str] = ["p"]
+call_batch: int = 100
+call_body: Query = Query().return_(next_age=ident("p.age"))
+q_call_sub = (
+    Query.match_node("p", labels=["Person"])
+    .call_subquery(call_body, import_vars=call_imports)
+    .return_("next_age")
+)
+unit_body: Query = Query.create().node(None, ["Event"])
+q_call_sub_tx = Query.call_subquery(
+    unit_body,
+    in_transactions=True,
+    batch_size=call_batch,
+)

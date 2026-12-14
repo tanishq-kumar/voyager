@@ -581,6 +581,174 @@ impl QueryBuilder {
         self.arena.alloc(AstNode::CountSubquery { subquery })
     }
 
+    /// Builds and imports a scalar list-collecting subquery expression:
+    /// `COLLECT { <subquery> }`.
+    ///
+    /// The subquery is built as an isolated fragment, so it may read names the
+    /// enclosing query binds. A body that breaks a finish-time rule records
+    /// [`Error::InvalidClause`] on this builder instead of panicking; scope
+    /// validation later rejects a body that does not return exactly one column
+    /// or that contains a mutation.
+    pub fn collect_subquery(&mut self, subquery: QueryBuilder) -> NodeHandle {
+        match subquery.try_build_unchecked() {
+            Ok((sub_arena, sub_handle)) => {
+                let sub_handle = self.import_subarena(sub_arena, sub_handle);
+                self.collect_subquery_handle(sub_handle)
+            }
+            Err(error) => {
+                self.record_build_error(error.to_string());
+                self.literal(LiteralValue::Null)
+            }
+        }
+    }
+
+    /// Allocates a `COLLECT { ... }` expression around an already imported subquery handle.
+    ///
+    /// An empty body records [`Error::InvalidClause`] on this builder and
+    /// returns a null literal placeholder.
+    pub fn collect_subquery_handle(&mut self, subquery: NodeHandle) -> NodeHandle {
+        if self.subquery_body_has_no_clauses(subquery) {
+            self.record_build_error(
+                "a COLLECT subquery body must contain at least one clause; build it with MATCH, UNWIND or another read clause and end it with a single RETURN projection".to_string(),
+            );
+            return self.literal(LiteralValue::Null);
+        }
+        self.arena.alloc(AstNode::CollectSubquery { subquery })
+    }
+
+    /// Appends an anonymous `CALL { [WITH imports] <subquery> }` clause.
+    pub fn call_subquery(
+        &mut self,
+        subquery: QueryBuilder,
+        import_variables: Vec<String>,
+    ) -> &mut Self {
+        match subquery.try_build_unchecked() {
+            Ok((sub_arena, sub_handle)) => {
+                let sub_handle = self.import_subarena(sub_arena, sub_handle);
+                self.call_subquery_handle(sub_handle, import_variables)
+            }
+            Err(error) => {
+                self.record_build_error(error.to_string());
+                self
+            }
+        }
+    }
+
+    /// Appends an anonymous `CALL { [WITH imports] <subquery> } IN TRANSACTIONS
+    /// [OF <batch_size> ROWS]` clause.
+    pub fn call_subquery_in_transactions(
+        &mut self,
+        subquery: QueryBuilder,
+        import_variables: Vec<String>,
+        batch_size: Option<u64>,
+    ) -> &mut Self {
+        match subquery.try_build_unchecked() {
+            Ok((sub_arena, sub_handle)) => {
+                let sub_handle = self.import_subarena(sub_arena, sub_handle);
+                self.call_subquery_in_transactions_handle(sub_handle, import_variables, batch_size)
+            }
+            Err(error) => {
+                self.record_build_error(error.to_string());
+                self
+            }
+        }
+    }
+
+    /// Appends a `CALL { [WITH imports] <subquery> }` clause around an already
+    /// imported subquery handle.
+    pub fn call_subquery_handle(
+        &mut self,
+        subquery: NodeHandle,
+        import_variables: Vec<String>,
+    ) -> &mut Self {
+        self.push_call_subquery(subquery, import_variables, false, None)
+    }
+
+    /// Appends a `CALL { ... } IN TRANSACTIONS [OF <batch_size> ROWS]` clause
+    /// around an already imported subquery handle.
+    pub fn call_subquery_in_transactions_handle(
+        &mut self,
+        subquery: NodeHandle,
+        import_variables: Vec<String>,
+        batch_size: Option<u64>,
+    ) -> &mut Self {
+        self.push_call_subquery(subquery, import_variables, true, batch_size)
+    }
+
+    fn push_call_subquery(
+        &mut self,
+        subquery: NodeHandle,
+        import_variables: Vec<String>,
+        in_transactions: bool,
+        batch_size: Option<u64>,
+    ) -> &mut Self {
+        if self.reject_clause_after_return("CALL") {
+            return self;
+        }
+        if self.subquery_body_has_no_clauses(subquery) {
+            self.record_build_error(
+                "a CALL subquery body must contain at least one clause; build it with MATCH, UNWIND or a write clause and end it with a RETURN or a write clause".to_string(),
+            );
+            return self;
+        }
+        if !in_transactions && batch_size.is_some() {
+            self.record_build_error(
+                "batch_size is only valid for CALL { ... } IN TRANSACTIONS; drop batch_size or set in_transactions=true".to_string(),
+            );
+            return self;
+        }
+        if in_transactions && batch_size == Some(0) {
+            self.record_build_error(
+                "IN TRANSACTIONS batch size must be a positive integer".to_string(),
+            );
+            return self;
+        }
+        if let Some(size) = batch_size
+            && size > i64::MAX as u64
+        {
+            self.record_build_error(format!(
+                "IN TRANSACTIONS batch size {size} does not fit in a signed 64-bit integer; use at most {}",
+                i64::MAX
+            ));
+            return self;
+        }
+        let mut seen: Vec<&str> = Vec::with_capacity(import_variables.len());
+        for name in &import_variables {
+            if let Err(error) = crate::emitters::validate_identifier("CALL subquery import", name) {
+                self.record_build_error(error.to_string());
+                return self;
+            }
+            if seen.contains(&name.as_str()) {
+                self.record_build_error(format!(
+                    "duplicate CALL subquery import `{name}`: each imported variable may appear only once"
+                ));
+                return self;
+            }
+            seen.push(name);
+        }
+        self.flush_current_path();
+        self.flush_call_where_predicates();
+        self.call_clause_active = true;
+        let call = self.arena.alloc(AstNode::CallSubquery {
+            subquery,
+            import_variables,
+            in_transactions,
+            batch_size,
+        });
+        self.clauses.push(QueryClause::CallSubquery(call));
+        self
+    }
+
+    /// Returns true when `subquery` is an empty query statement or union with no
+    /// clauses, which every engine rejects as a `CALL`/`COLLECT` body.
+    fn subquery_body_has_no_clauses(&self, subquery: NodeHandle) -> bool {
+        match self.arena.get(subquery) {
+            Ok(AstNode::QueryStatement { clauses, .. }) => clauses.is_empty(),
+            Ok(AstNode::UnionStatement { queries, .. }) => queries.is_empty(),
+            _ => false,
+        }
+    }
+
     /// Allocates a list literal of expression handles: `[expr1, expr2, ...]`.
     pub fn list_literal(&mut self, items: Vec<NodeHandle>) -> NodeHandle {
         self.arena.alloc(AstNode::ListLiteral(items))
@@ -3133,6 +3301,9 @@ impl QueryBuilder {
                 // sorts clauses cannot move it after the projection that reads
                 // its yielded names. The fluent API keeps the caller's order.
                 QueryClause::ProcedureCall(_) => 6,
+                // An anonymous CALL subquery is also a pipeline boundary and
+                // ranks before RETURN for the same reason.
+                QueryClause::CallSubquery(_) => 6,
                 QueryClause::Return(_) => 7,
             });
         }
@@ -3151,6 +3322,49 @@ impl QueryBuilder {
             if !closed_after_call {
                 return Err(Error::InvalidClause(
                     "a procedure call that is not the only clause needs a RETURN or a write clause after it: the Cypher engines reject a query that ends with CALL. Add .return_(...) or a CREATE/MERGE/SET/DELETE clause after the call".to_string(),
+                ));
+            }
+        }
+
+        // A returning CALL subquery cannot end the query; a unit (write-only)
+        // subquery can, because the engines accept `CALL () { CREATE ... }` as
+        // a complete statement.
+        if let Some(call_index) = clauses
+            .iter()
+            .rposition(|clause| matches!(clause, QueryClause::CallSubquery(_)))
+        {
+            let closed_after_call = clauses[call_index + 1..]
+                .iter()
+                .any(|clause| matches!(clause, QueryClause::Mutation(_) | QueryClause::Return(_)));
+            let QueryClause::CallSubquery(call_handle) = clauses[call_index] else {
+                unreachable!("guarded by rposition above")
+            };
+            let returns = match self.arena.get(call_handle)? {
+                AstNode::CallSubquery { subquery, .. } => match self.arena.get(*subquery)? {
+                    AstNode::QueryStatement { .. } => {
+                        self.arena.get(*subquery)?.query_return_clause().is_some()
+                    }
+                    AstNode::UnionStatement { .. } => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if returns && !closed_after_call {
+                return Err(Error::InvalidClause(
+                    "a CALL subquery that returns columns needs a RETURN or a write clause after it: the Cypher engines reject a query that ends with a returning CALL. Add .return_(...) or a CREATE/MERGE/SET/DELETE clause after the subquery, or make its body write-only".to_string(),
+                ));
+            }
+            // A unit (write-only) body may end the query, but a tail of only
+            // linear clauses (the WHERE flushed after the call, or LET/FILTER)
+            // leaves the statement ending in WITH/FILTER, which every Cypher
+            // engine rejects.
+            let linear_only_tail = !clauses[call_index + 1..].is_empty()
+                && clauses[call_index + 1..]
+                    .iter()
+                    .all(|clause| matches!(clause, QueryClause::Linear(_)));
+            if !returns && linear_only_tail {
+                return Err(Error::InvalidClause(
+                    "a unit CALL subquery followed only by a filter or LET needs a RETURN or a write clause after it: the Cypher engines reject a query that ends with WITH or FILTER. Add .return_(...) or a CREATE/MERGE/SET/DELETE clause after the subquery, or move the filter into the subquery body".to_string(),
                 ));
             }
         }
@@ -3179,7 +3393,9 @@ impl QueryBuilder {
     ///
     /// Every branch must return the same column names in the same order. A
     /// branch may contain a procedure call, in any position, because each branch
-    /// is its own query part. Call
+    /// is its own query part. Branch variable scope is validated when the whole
+    /// query is built, so a branch may read a variable imported by an enclosing
+    /// `CALL` subquery; call
     /// [`Self::order_by`], [`Self::skip`] or [`Self::limit`] after the final
     /// `union` to apply them to the whole union; a later `union`/`union_all`
     /// call is rejected with [`Error::InvalidClause`]. A whole-union
@@ -3198,6 +3414,11 @@ impl QueryBuilder {
     }
 
     fn union_with(&mut self, other: QueryBuilder, all: bool) -> &mut Self {
+        // Branch scope is validated when the whole query is built rather than
+        // when the branch is appended: a `CALL` subquery body may read its
+        // imported outer variables, which are only known once the body is
+        // attached to the call. `try_build`/`compile` still validate every
+        // branch against its enclosing scope.
         if self.build_error.is_some() {
             return self;
         }
@@ -3227,7 +3448,7 @@ impl QueryBuilder {
             }
         }
 
-        let (other_arena, other_root) = match other.finish(true) {
+        let (other_arena, other_root) = match other.finish(false) {
             Ok(result) => result,
             Err(error) => {
                 self.record_finish_error(error);
@@ -3278,6 +3499,16 @@ impl QueryBuilder {
     /// [`Self::try_build`] on the complete query to validate variable scope.
     pub fn build(self) -> (QueryAstArena, NodeHandle) {
         self.finish(false).expect("QueryBuilder::build failed")
+    }
+
+    /// Fallible counterpart of [`Self::build`] for embedded query fragments.
+    ///
+    /// Returns [`Error::InvalidClause`] instead of panicking when a fragment
+    /// breaks a structural rule. Like [`Self::build`], it skips the variable
+    /// scope check because a correlated body may read names the enclosing query
+    /// binds; use [`Self::try_build`] for a complete query.
+    pub fn try_build_unchecked(self) -> Result<(QueryAstArena, NodeHandle)> {
+        self.finish(false)
     }
 
     /// Compiles this query for `dialect` using [`crate::compile`].
@@ -3579,6 +3810,9 @@ fn remap_query_clause(clause: QueryClause, offset: u32) -> QueryClause {
         QueryClause::ProcedureCall(handle) => {
             QueryClause::ProcedureCall(remap_handle(handle, offset))
         }
+        QueryClause::CallSubquery(handle) => {
+            QueryClause::CallSubquery(remap_handle(handle, offset))
+        }
         QueryClause::Return(handle) => QueryClause::Return(remap_handle(handle, offset)),
     }
 }
@@ -3662,6 +3896,12 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
             *projection = remap_handle(*projection, offset);
         }
         AstNode::ExistsSubquery { subquery } | AstNode::CountSubquery { subquery } => {
+            *subquery = remap_handle(*subquery, offset);
+        }
+        AstNode::CollectSubquery { subquery } => {
+            *subquery = remap_handle(*subquery, offset);
+        }
+        AstNode::CallSubquery { subquery, .. } => {
             *subquery = remap_handle(*subquery, offset);
         }
         AstNode::ListLiteral(items) => {

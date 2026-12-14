@@ -64,6 +64,7 @@ pub(crate) fn prune_dead_variables(
                     | QueryClause::With(_)
                     | QueryClause::Mutation(_)
                     | QueryClause::ProcedureCall(_)
+                    | QueryClause::CallSubquery(_)
                     | QueryClause::Return(_) => None,
                 })
                 .collect();
@@ -88,6 +89,8 @@ pub(crate) fn prune_dead_variables(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
@@ -152,6 +155,8 @@ fn prune_path_variables(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
@@ -199,6 +204,8 @@ fn prune_path_variables(
             | AstNode::PatternComprehension { .. }
             | AstNode::ExistsSubquery { .. }
             | AstNode::CountSubquery { .. }
+            | AstNode::CollectSubquery { .. }
+            | AstNode::CallSubquery { .. }
             | AstNode::ListLiteral(_)
             | AstNode::MapLiteral(_)
             | AstNode::MapProjection { .. }

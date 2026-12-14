@@ -291,6 +291,16 @@ fn extract_u32(val: &Value, path: &SpecPath, expected: &str) -> Result<u32, Spec
     }
 }
 
+/// Extracts an unsigned 64-bit integer for a spec element.
+fn extract_u64(val: &Value, path: &SpecPath, expected: &str) -> Result<u64, SpecError> {
+    match val {
+        Value::Number(number) if number.is_i64() || number.is_u64() => number
+            .as_u64()
+            .ok_or_else(|| expected_error(val, path, expected)),
+        _ => Err(expected_error(val, path, expected)),
+    }
+}
+
 /// Validates an optional `spec_revision` against the supported v1 revision.
 ///
 /// A missing key (or `null`, which means omitted) is revision 1. The revision
@@ -758,6 +768,7 @@ fn is_known_expr_tag(tag: &str) -> bool {
             | "pattern_comp"
             | "exists"
             | "count"
+            | "collect_subquery"
             | "list"
             | "map"
             | "map_proj"
@@ -1391,6 +1402,87 @@ fn handle_count_tuple(
 }
 
 #[inline(never)]
+fn handle_collect_subquery_tuple(
+    builder: &mut QueryBuilder,
+    array: &[Value],
+    depth: usize,
+    path: &SpecPath,
+) -> Result<NodeHandle, SpecError> {
+    check_spec_arity_bounded(
+        array,
+        path,
+        "expression 'collect_subquery'",
+        2,
+        2,
+        "[collect_subquery, query_spec]",
+    )?;
+    if !array[1].is_object() {
+        return Err(make_spec_err(
+            &path.index(1),
+            "Invalid 'collect_subquery' payload: a COLLECT subquery must be a complete query spec object, not a path list or expression.",
+        ));
+    }
+    let payload_path = path.index(1);
+    if spec_query_has_mutation(&array[1]) {
+        return Err(make_spec_err(
+            &payload_path,
+            "COLLECT subqueries cannot contain mutations: a COLLECT subquery is a read-only expression, so move the write out of it or use a CALL subquery instead",
+        ));
+    }
+    if let Some(projections) = pipeline_helpers::spec_query_return_projections(&array[1])
+        && projections.len() != 1
+    {
+        return Err(make_spec_err(
+            &payload_path,
+            format!(
+                "COLLECT subquery must return exactly 1 column, got {}; end the subquery with a single RETURN projection",
+                projections.len()
+            ),
+        ));
+    }
+    let sub = build_subquery(builder, &array[1], depth + 1, &payload_path)?;
+    Ok(builder.collect_subquery_handle(sub))
+}
+
+/// True when a nested query spec contains a write clause at any depth.
+fn spec_query_has_mutation(spec: &Value) -> bool {
+    let Some(dict) = spec.as_object() else {
+        return false;
+    };
+    if dict
+        .get("mutations")
+        .and_then(Value::as_array)
+        .is_some_and(|mutations| !mutations.is_empty())
+    {
+        return true;
+    }
+    for key in ["union", "union_all"] {
+        if dict
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|branches| branches.iter().any(spec_query_has_mutation))
+        {
+            return true;
+        }
+    }
+    let Some(pipeline) = dict.get("pipeline").and_then(Value::as_array) else {
+        return false;
+    };
+    pipeline.iter().any(|item| {
+        let Some(item) = item.as_object() else {
+            return false;
+        };
+        if item.contains_key("mutation") {
+            return true;
+        }
+        item.get("call_subquery")
+            .and_then(|call| call.as_object())
+            .and_then(|call| call.get("query"))
+            .is_some_and(spec_query_has_mutation)
+    })
+}
+
+#[inline(never)]
 fn handle_list_literal_tuple(
     builder: &mut QueryBuilder,
     array: &[Value],
@@ -1725,6 +1817,7 @@ fn handle_expr_sequence(
         "pattern_comp" => handle_pattern_comp_tuple(builder, array, depth, path, allow_alias),
         "exists" => handle_exists_tuple(builder, array, depth, path),
         "count" => handle_count_tuple(builder, array, depth, path),
+        "collect_subquery" => handle_collect_subquery_tuple(builder, array, depth, path),
         "list" => handle_list_literal_tuple(builder, array, depth, path, allow_alias),
         "map" => handle_map_literal_tuple(builder, array, depth, path, allow_alias),
         "map_proj" => handle_map_projection_tuple(builder, array, depth, path, allow_alias),
@@ -4373,7 +4466,16 @@ fn validate_spec_scope(
     path: &SpecPath,
     depth: usize,
 ) -> Result<(), SpecError> {
-    let mut scope = SpecScope::default();
+    validate_spec_scope_with_scope(spec, path, depth, None)
+}
+
+fn validate_spec_scope_with_scope(
+    spec: &Map<String, Value>,
+    path: &SpecPath,
+    depth: usize,
+    initial_scope: Option<&SpecScope>,
+) -> Result<(), SpecError> {
+    let mut scope = initial_scope.cloned().unwrap_or_default();
     validate_spec_scope_inner(spec, path, &mut scope, depth, &ScopeKeys::default(), None)
 }
 
@@ -4395,11 +4497,31 @@ fn build_path(
         // SDK passes a Query here). An object-wrapped expression still goes
         // through the expression reader.
         let mut nested = QueryBuilder::new();
-        build_query_internal(&mut nested, dict, depth, path, false)?;
+        build_query_internal(&mut nested, dict, depth, path, false, None)?;
         let (nested_arena, nested_handle) = nested.build();
         Ok(builder.import_subarena(nested_arena, nested_handle))
     } else {
         value_to_node_handle(builder, spec, depth, path)
+    }
+}
+
+fn build_subquery_scoped(
+    builder: &mut QueryBuilder,
+    spec: &Value,
+    depth: usize,
+    path: &SpecPath,
+    initial_scope: &SpecScope,
+) -> Result<NodeHandle, SpecError> {
+    if let Some(dict) = spec.as_object() {
+        let mut nested = QueryBuilder::new();
+        build_query_internal(&mut nested, dict, depth, path, false, Some(initial_scope))?;
+        let (nested_arena, nested_handle) = nested.build();
+        Ok(builder.import_subarena(nested_arena, nested_handle))
+    } else {
+        Err(make_spec_err(
+            path,
+            "expected a complete query spec object for this subquery",
+        ))
     }
 }
 
@@ -4414,7 +4536,7 @@ fn build_subquery(
         // directly avoids a closure frame per nesting level, which matters for
         // the documented expression-depth limit.
         let mut nested = QueryBuilder::new();
-        build_query_internal(&mut nested, dict, depth, path, false)?;
+        build_query_internal(&mut nested, dict, depth, path, false, None)?;
         let (nested_arena, nested_handle) = nested.build();
         Ok(builder.import_subarena(nested_arena, nested_handle))
     } else if let Some(steps) = spec.as_array() {
@@ -4462,6 +4584,8 @@ const MATCH_SPEC_KEYS: &[&str] = &[
 ];
 
 const PROCEDURE_CALL_SPEC_KEYS: &[&str] = &["name", "arguments", "yield"];
+
+const CALL_SUBQUERY_SPEC_KEYS: &[&str] = &["query", "import", "in_transactions", "batch_size"];
 
 /// Builds one `#/$defs/ProcedureCallSpec` object into the builder.
 ///
@@ -4555,6 +4679,129 @@ fn apply_procedure_call(
         }
     }
     builder.yield_items(yield_items);
+    Ok(())
+}
+
+/// Builds one `{"call_subquery": {...}}` pipeline item.
+///
+/// `query` is required and must be a complete query spec object. `import`
+/// defaults to `[]`, `in_transactions` to `false`, and `batch_size` to null.
+/// A batch size is only valid with `in_transactions` and must be positive.
+fn apply_call_subquery(
+    builder: &mut QueryBuilder,
+    value: &Value,
+    depth: usize,
+    path: &SpecPath,
+) -> Result<(), SpecError> {
+    let Some(dict) = value.as_object() else {
+        return Err(make_spec_err(
+            path,
+            format!(
+                "expected a CALL subquery object, got {}",
+                json_type_name(value)
+            ),
+        ));
+    };
+    reject_unknown_keys(dict, path, CALL_SUBQUERY_SPEC_KEYS, "CALL subquery")?;
+
+    let query_path = path.key("query");
+    let Some(query) = dict.get("query").filter(|item| !item.is_null()) else {
+        return Err(make_spec_err(
+            &query_path,
+            "missing required 'query' in CALL subquery.",
+        ));
+    };
+    if !query.is_object() {
+        return Err(make_spec_err(
+            &query_path,
+            "Invalid CALL subquery 'query': expected a complete query spec object.",
+        ));
+    }
+
+    let mut import_variables = Vec::new();
+    if let Some(import_item) = present_value(dict, "import") {
+        let import_path = path.key("import");
+        let entries = expect_spec_array(import_item, &import_path, "CALL subquery 'import'")?;
+        let mut seen: Vec<String> = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            let entry_path = import_path.index(index);
+            let name = extract_string(entry, &entry_path, "a string imported variable name")?;
+            if !crate::emitters::is_plain_identifier(&name) {
+                return Err(make_spec_err(
+                    &entry_path,
+                    format!(
+                        "invalid CALL subquery import {name:?}: imported variables must be plain identifiers (a Unicode letter or '_' followed by Unicode letters, digits and '_')"
+                    ),
+                ));
+            }
+            if seen.iter().any(|previous| previous == &name) {
+                return Err(make_spec_err(
+                    &entry_path,
+                    format!(
+                        "duplicate CALL subquery import `{name}`: each imported variable may appear only once"
+                    ),
+                ));
+            }
+            seen.push(name.clone());
+            import_variables.push(name);
+        }
+    }
+
+    let in_transactions = match present_value(dict, "in_transactions") {
+        Some(item) => extract_bool(item, &path.key("in_transactions"), "a boolean")?,
+        None => false,
+    };
+    let batch_size = match present_value(dict, "batch_size") {
+        Some(item) => {
+            let batch_path = path.key("batch_size");
+            let size = extract_u64(item, &batch_path, "a positive integer batch size")?;
+            if size == 0 {
+                return Err(make_spec_err(
+                    &batch_path,
+                    "IN TRANSACTIONS batch size must be a positive integer.",
+                ));
+            }
+            if size > i64::MAX as u64 {
+                return Err(make_spec_err(
+                    &batch_path,
+                    format!(
+                        "IN TRANSACTIONS batch size does not fit in a signed 64-bit integer; use at most {}.",
+                        i64::MAX
+                    ),
+                ));
+            }
+            if !in_transactions {
+                return Err(make_spec_err(
+                    &batch_path,
+                    "batch_size is only valid when in_transactions is true.",
+                ));
+            }
+            Some(size)
+        }
+        None => None,
+    };
+
+    let mut inner_scope = SpecScope::default();
+    for name in &import_variables {
+        inner_scope.bind(name);
+    }
+    // Validate the body against the imported names here so a scope error keeps
+    // the nested JSON Pointer instead of surfacing at the document root when
+    // the whole AST is compiled.
+    if let Some(query_dict) = query.as_object() {
+        validate_complete_spec_scope_with_scope(
+            query_dict,
+            &query_path,
+            depth + 1,
+            Some(&inner_scope),
+        )?;
+    }
+    let sub = build_subquery_scoped(builder, query, depth + 1, &query_path, &inner_scope)?;
+    if in_transactions {
+        builder.call_subquery_in_transactions_handle(sub, import_variables, batch_size);
+    } else {
+        builder.call_subquery_handle(sub, import_variables);
+    }
     Ok(())
 }
 
@@ -4857,7 +5104,8 @@ fn build_projection_item(
 mod pipeline_helpers;
 
 use pipeline_helpers::{
-    apply_execution_mode, build_pipeline_or_union, present_value, validate_complete_spec_scope,
+    apply_execution_mode, build_pipeline_or_union, present_value,
+    validate_complete_spec_scope_with_scope,
 };
 
 /// True when a union branch spec returns a wildcard at any depth: a flat
@@ -4899,6 +5147,7 @@ fn build_query_internal(
     depth: usize,
     path: &SpecPath,
     require_version: bool,
+    parent_scope: Option<&SpecScope>,
 ) -> Result<(), SpecError> {
     // Spec Versioning & Compatibility Check:
     // Requires top-level "spec_version": 1 in accordance with the Query Spec
@@ -4994,9 +5243,9 @@ fn build_query_internal(
                 }
             }
         }
-        build_pipeline_or_union(builder, spec, depth, path)?;
+        build_pipeline_or_union(builder, spec, depth, path, parent_scope)?;
         if depth == 0 {
-            validate_complete_spec_scope(spec, path, depth)?;
+            validate_complete_spec_scope_with_scope(spec, path, depth, parent_scope)?;
         }
         return Ok(());
     }
@@ -5797,7 +6046,7 @@ pub fn build_query(spec: &Value) -> Result<QueryBuilder, SpecError> {
     };
     check_expression_depth(spec)?;
     let mut builder = QueryBuilder::new();
-    build_query_internal(&mut builder, dict, 0, &SpecPath::root(), true)?;
+    build_query_internal(&mut builder, dict, 0, &SpecPath::root(), true, None)?;
     Ok(builder)
 }
 
@@ -5819,7 +6068,7 @@ pub fn build_nested_query(spec: &Value) -> Result<QueryBuilder, SpecError> {
     };
     check_expression_depth(spec)?;
     let mut builder = QueryBuilder::new();
-    build_query_internal(&mut builder, dict, 0, &SpecPath::root(), false)?;
+    build_query_internal(&mut builder, dict, 0, &SpecPath::root(), false, None)?;
     Ok(builder)
 }
 

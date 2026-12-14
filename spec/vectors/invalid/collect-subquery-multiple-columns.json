@@ -1,0 +1,46 @@
+{
+  "description": "A COLLECT subquery must return exactly one column.",
+  "spec": {
+    "spec_version": 1,
+    "projections": [
+      [
+        "expr",
+        [
+          "collect_subquery",
+          {
+            "unwinds": [
+              [
+                "batch",
+                "x"
+              ]
+            ],
+            "projections": [
+              [
+                "expr",
+                [
+                  "ident",
+                  "x"
+                ],
+                "a"
+              ],
+              [
+                "expr",
+                [
+                  "ident",
+                  "x"
+                ],
+                "b"
+              ]
+            ]
+          }
+        ],
+        "c"
+      ]
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/projections/0/1/1"
+  }
+}

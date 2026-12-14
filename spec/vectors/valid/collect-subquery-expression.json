@@ -1,0 +1,64 @@
+{
+  "description": "COLLECT subquery expression returning one aliased column, with a parameter UNWIND inside the body.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "expr",
+        [
+          "collect_subquery",
+          {
+            "unwinds": [
+              [
+                "batch",
+                "x"
+              ]
+            ],
+            "projections": [
+              [
+                "field",
+                "x",
+                "name",
+                "n"
+              ]
+            ]
+          }
+        ],
+        "names"
+      ]
+    ]
+  },
+  "expected": {
+    "cypher": {
+      "statement": "MATCH (p:Person) RETURN COLLECT { UNWIND $batch AS x RETURN x.name AS n } AS names",
+      "parameters": {}
+    },
+    "age": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "iso_gql": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "sql_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    },
+    "duck_pgq": {
+      "error": "UNSUPPORTED_FEATURE"
+    }
+  }
+}

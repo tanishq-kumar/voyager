@@ -763,6 +763,17 @@ pub(crate) fn collect_expression_identifiers(
             AstNode::ExistsSubquery { subquery } | AstNode::CountSubquery { subquery } => {
                 walk(arena, *subquery, names, depth + 1)?;
             }
+            AstNode::CollectSubquery { subquery } => {
+                walk(arena, *subquery, names, depth + 1)?;
+            }
+            AstNode::CallSubquery {
+                subquery,
+                import_variables,
+                ..
+            } => {
+                names.extend(import_variables.iter().cloned());
+                walk(arena, *subquery, names, depth + 1)?;
+            }
             AstNode::MatchClause {
                 paths,
                 where_clause,
@@ -869,6 +880,9 @@ pub(crate) fn collect_expression_identifiers(
                             walk(arena, argument, names, depth + 1)?;
                         }
                     }
+                }
+                QueryClause::CallSubquery(handle) => {
+                    walk(arena, *handle, names, depth + 1)?;
                 }
                 QueryClause::Return(handle) => {
                     if let AstNode::ReturnClause {
@@ -1371,6 +1385,53 @@ impl ScopeValidator<'_> {
                         scope.bind(&name);
                     }
                 }
+                QueryClause::CallSubquery(call) => {
+                    let AstNode::CallSubquery {
+                        subquery,
+                        import_variables,
+                        in_transactions,
+                        batch_size,
+                    } = self.arena.get(*call)?
+                    else {
+                        continue;
+                    };
+                    if *batch_size == Some(0) {
+                        return Err(Error::InvalidClause(
+                            "IN TRANSACTIONS batch size must be a positive integer".to_string(),
+                        ));
+                    }
+                    if batch_size.is_some() && !*in_transactions {
+                        return Err(Error::InvalidClause(
+                            "batch_size is only valid for CALL { ... } IN TRANSACTIONS; drop batch_size or set in_transactions=true".to_string(),
+                        ));
+                    }
+                    let mut seen: Vec<&str> = Vec::with_capacity(import_variables.len());
+                    for (import_index, name) in import_variables.iter().enumerate() {
+                        if !scope.contains(name) {
+                            return Err(Error::InvalidClause(format!(
+                                "CALL subquery import `{name}` at clause {} import {} is not in scope: an imported variable must be bound by an earlier clause",
+                                clause_index + 1,
+                                import_index + 1
+                            )));
+                        }
+                        if seen.contains(&name.as_str()) {
+                            return Err(Error::InvalidClause(format!(
+                                "duplicate CALL subquery import `{name}`: each imported variable may appear only once"
+                            )));
+                        }
+                        seen.push(name);
+                    }
+                    let inner = self.call_subquery_scope(&scope, import_variables);
+                    let outputs = self.validate_call_subquery_body(*subquery, &inner, depth)?;
+                    for name in outputs {
+                        if scope.contains(&name) {
+                            return Err(Error::InvalidClause(format!(
+                                "CALL subquery output `{name}` is already bound in the outer scope: rename the subquery's RETURN alias so it does not shadow an outer variable"
+                            )));
+                        }
+                        scope.bind(&name);
+                    }
+                }
                 QueryClause::Return(return_clause) => {
                     if seen_return {
                         return Err(Error::AstInvariantViolation(
@@ -1635,6 +1696,141 @@ impl ScopeValidator<'_> {
             .iter()
             .map(|projection| union_output_name(self.arena, projection))
             .collect()
+    }
+
+    /// Builds the scope a `CALL` subquery body sees: only its explicitly
+    /// imported outer variables.
+    fn call_subquery_scope(&self, outer: &Scope, import_variables: &[String]) -> Scope {
+        let mut inner = Scope::empty(outer.valid_identifiers);
+        for name in import_variables {
+            inner.bind(name);
+        }
+        inner
+    }
+
+    /// Validates a `CALL` subquery body against its import-only scope and
+    /// returns the output names it binds for later clauses.
+    fn validate_call_subquery_body(
+        &self,
+        subquery: NodeHandle,
+        inner: &Scope,
+        depth: usize,
+    ) -> Result<Vec<String>> {
+        match self.arena.get(subquery)? {
+            AstNode::QueryStatement { .. } => {
+                self.validate_statement(subquery, inner, depth + 1)?;
+                self.call_subquery_output_names(subquery)
+            }
+            AstNode::UnionStatement { .. } => {
+                self.validate_union_statement(subquery, inner, depth + 1)
+            }
+            _ => Err(Error::InvalidClause(
+                "a CALL subquery body must be a complete query statement ending with RETURN or a mutation; build it with a MATCH/CREATE and a RETURN or write clause".to_string(),
+            )),
+        }
+    }
+
+    /// Returns the names a `CALL` subquery body binds into the outer scope.
+    ///
+    /// A unit subquery (no RETURN) binds nothing. Every RETURN projection must
+    /// be a variable/property projection or carry an alias, because the engines
+    /// reject an unaliased expression in `CALL { ... RETURN ... }`.
+    fn call_subquery_output_names(&self, subquery: NodeHandle) -> Result<Vec<String>> {
+        let Some(return_clause) = self.arena.get(subquery)?.query_return_clause() else {
+            // A unit subquery (write-only, no RETURN) binds no new names. That
+            // is also the only shape a terminal batched subquery can have.
+            return Ok(Vec::new());
+        };
+        let AstNode::ReturnClause { projections, .. } = self.arena.get(return_clause)? else {
+            return Err(Error::AstInvariantViolation(
+                "RETURN clause entry does not point at a ReturnClause".to_string(),
+            ));
+        };
+        let mut names = Vec::with_capacity(projections.len());
+        for (index, projection) in projections.iter().enumerate() {
+            if projection.is_wildcard {
+                return Err(Error::InvalidClause(format!(
+                    "CALL subquery RETURN * is not supported (projection {index}): name every output column explicitly so the outer scope can bind it"
+                )));
+            }
+            let name = projection_output_name(self.arena, projection).ok_or_else(|| {
+                Error::InvalidClause(format!(
+                    "CALL subquery RETURN projection {index} needs an alias: the engines require every expression in `CALL {{ ... RETURN ... }}` to be aliased with AS so the outer query can read it"
+                ))
+            })?;
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    /// Returns the output columns of a `COLLECT` subquery body.
+    fn subquery_output_columns(
+        &self,
+        subquery: NodeHandle,
+        scope: &Scope,
+        depth: usize,
+    ) -> Result<Vec<String>> {
+        match self.arena.get(subquery)? {
+            AstNode::QueryStatement { .. } => {
+                let Some(return_clause) = self.arena.get(subquery)?.query_return_clause() else {
+                    return Ok(Vec::new());
+                };
+                let AstNode::ReturnClause { projections, .. } = self.arena.get(return_clause)?
+                else {
+                    return Err(Error::AstInvariantViolation(
+                        "RETURN clause entry does not point at a ReturnClause".to_string(),
+                    ));
+                };
+                if projections.iter().any(|projection| projection.is_wildcard) {
+                    return Err(Error::InvalidClause(
+                        "COLLECT subquery cannot use RETURN *: project exactly one column by name"
+                            .to_string(),
+                    ));
+                }
+                Ok((0..projections.len())
+                    .map(|index| format!("column{index}"))
+                    .collect())
+            }
+            AstNode::UnionStatement { .. } => {
+                self.validate_union_statement(subquery, scope, depth + 1)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Returns whether a `COLLECT` subquery body contains a mutation.
+    fn subquery_contains_mutation(&self, handle: NodeHandle, depth: usize) -> Result<bool> {
+        if depth > MAX_SCOPE_DEPTH {
+            return Ok(false);
+        }
+        match self.arena.get(handle)? {
+            AstNode::QueryStatement { clauses, .. } => {
+                for clause in clauses {
+                    match clause {
+                        QueryClause::Mutation(_) => return Ok(true),
+                        QueryClause::CallSubquery(handle) => {
+                            if let AstNode::CallSubquery { subquery, .. } =
+                                self.arena.get(*handle)?
+                                && self.subquery_contains_mutation(*subquery, depth + 1)?
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(false)
+            }
+            AstNode::UnionStatement { queries, .. } => {
+                for &query in queries {
+                    if self.subquery_contains_mutation(query, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn validate_match_clause(
@@ -1954,6 +2150,22 @@ impl ScopeValidator<'_> {
             }
             AstNode::ExistsSubquery { subquery } | AstNode::CountSubquery { subquery } => {
                 self.validate_subquery_node(*subquery, scope, depth + 1)
+            }
+            AstNode::CollectSubquery { subquery } => {
+                if self.subquery_contains_mutation(*subquery, depth + 1)? {
+                    return Err(Error::InvalidClause(
+                        "COLLECT subqueries cannot contain mutations; a COLLECT subquery is a read-only expression, so move the write out of it or use a CALL subquery instead".to_string(),
+                    ));
+                }
+                self.validate_subquery_node(*subquery, scope, depth + 1)?;
+                let columns = self.subquery_output_columns(*subquery, scope, depth + 1)?;
+                if columns.len() != 1 {
+                    return Err(Error::InvalidClause(format!(
+                        "COLLECT subquery must return exactly 1 column, got {}; end the subquery with a single RETURN projection",
+                        columns.len()
+                    )));
+                }
+                Ok(())
             }
             AstNode::ListLiteral(items) => {
                 for &item in items {

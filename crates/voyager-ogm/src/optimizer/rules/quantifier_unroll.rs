@@ -100,6 +100,8 @@ fn unroll_statement(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
@@ -172,6 +174,8 @@ fn unroll_clause(
             | AstNode::PatternComprehension { .. }
             | AstNode::ExistsSubquery { .. }
             | AstNode::CountSubquery { .. }
+            | AstNode::CollectSubquery { .. }
+            | AstNode::CallSubquery { .. }
             | AstNode::ListLiteral(_)
             | AstNode::MapLiteral(_)
             | AstNode::MapProjection { .. }
@@ -323,6 +327,7 @@ fn unroll_clause(
         // A procedure call has no path to unroll; its argument subqueries are
         // rewritten by the clustering pass above.
         QueryClause::ProcedureCall(_) => Ok(()),
+        QueryClause::CallSubquery(_) => Ok(()),
     }
 }
 
@@ -401,6 +406,8 @@ fn unroll_mutation_clause(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
@@ -547,6 +554,8 @@ fn unroll_pattern(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }

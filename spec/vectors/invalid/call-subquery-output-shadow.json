@@ -1,0 +1,52 @@
+{
+  "description": "A CALL subquery output may not shadow an outer variable.",
+  "spec": {
+    "spec_version": 1,
+    "pipeline": [
+      {
+        "unwind": [
+          "batch",
+          "x"
+        ]
+      },
+      {
+        "call_subquery": {
+          "query": {
+            "projections": [
+              [
+                "expr",
+                [
+                  "ident",
+                  "x"
+                ],
+                "x"
+              ]
+            ]
+          },
+          "import": [
+            "x"
+          ]
+        }
+      },
+      {
+        "return": {
+          "projections": [
+            [
+              "expr",
+              [
+                "ident",
+                "x"
+              ],
+              null
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "schema_valid": true,
+  "expected": {
+    "error": "INVALID_SPEC",
+    "path": "/pipeline/1/call_subquery/query"
+  }
+}

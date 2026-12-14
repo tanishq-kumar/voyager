@@ -28,6 +28,7 @@ pub(crate) fn is_pushdown_barrier(clause: &QueryClause) -> bool {
         | QueryClause::Mutation(_)
         | QueryClause::Unwind(_)
         | QueryClause::ProcedureCall(_)
+        | QueryClause::CallSubquery(_)
         | QueryClause::LoadCsv(_) => true,
     }
 }
@@ -82,6 +83,8 @@ pub(crate) fn is_constant_expression(arena: &QueryAstArena, handle: NodeHandle) 
         | AstNode::MapProjection { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::PropertyAccess { .. }
         | AstNode::LabelPredicate { .. }
         | AstNode::Identifier(_)
@@ -244,6 +247,8 @@ fn collect_statement_vars(
                         | AstNode::PatternComprehension { .. }
                         | AstNode::ExistsSubquery { .. }
                         | AstNode::CountSubquery { .. }
+                        | AstNode::CollectSubquery { .. }
+                        | AstNode::CallSubquery { .. }
                         | AstNode::ListLiteral(_)
                         | AstNode::MapLiteral(_)
                         | AstNode::MapProjection { .. }
@@ -354,6 +359,37 @@ fn collect_statement_vars(
                             scope_names.insert(name);
                         }
                     }
+                    QueryClause::CallSubquery(call_h) => {
+                        let AstNode::CallSubquery {
+                            subquery,
+                            import_variables,
+                            ..
+                        } = arena.get(*call_h)?
+                        else {
+                            continue;
+                        };
+                        for name in import_variables {
+                            used_vars.insert(name.clone());
+                        }
+                        collect_statement_vars(
+                            arena,
+                            *subquery,
+                            used_vars,
+                            include_pattern_bindings,
+                        )?;
+                        if let Some(return_clause) = arena.get(*subquery)?.query_return_clause()
+                            && let AstNode::ReturnClause { projections, .. } =
+                                arena.get(return_clause)?
+                        {
+                            for projection in projections {
+                                if let Some(name) =
+                                    crate::scope::projection_output_name(arena, projection)
+                                {
+                                    scope_names.insert(name);
+                                }
+                            }
+                        }
+                    }
                     QueryClause::Return(ret_h) => {
                         let AstNode::ReturnClause {
                             projections,
@@ -395,6 +431,8 @@ fn collect_statement_vars(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
@@ -497,6 +535,8 @@ fn collect_mutation_vars(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
@@ -551,6 +591,8 @@ fn collect_set_item_vars(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
@@ -656,6 +698,17 @@ pub(crate) fn collect_expr_vars(
         AstNode::ExistsSubquery { subquery } | AstNode::CountSubquery { subquery } => {
             // A subquery body can be a statement, a match clause or a path, not
             // only an expression; recurse through the same exhaustive walk.
+            collect_expr_vars(arena, *subquery, used_vars)?;
+        }
+        AstNode::CollectSubquery { subquery } => {
+            collect_expr_vars(arena, *subquery, used_vars)?;
+        }
+        AstNode::CallSubquery {
+            subquery,
+            import_variables,
+            ..
+        } => {
+            used_vars.extend(import_variables.iter().cloned());
             collect_expr_vars(arena, *subquery, used_vars)?;
         }
         AstNode::ListLiteral(items) => {
@@ -778,6 +831,8 @@ fn collect_path_vars(
         | AstNode::PatternComprehension { .. }
         | AstNode::ExistsSubquery { .. }
         | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
         | AstNode::ListLiteral(_)
         | AstNode::MapLiteral(_)
         | AstNode::MapProjection { .. }
