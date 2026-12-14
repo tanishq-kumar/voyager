@@ -40,8 +40,9 @@ from voyager_ogm.errors import (
     format_diagnostic,
     wrap_driver_error,
 )
+from voyager_ogm.expressions import _format_timedelta_iso
 from voyager_ogm.ingestion import BulkIngestionPlan
-from voyager_ogm.types import Duration, Json, Point, to_iso_duration
+from voyager_ogm.types import Duration, Json, Point
 
 
 def _bulk_read_only_error() -> ReadOnlyViolation:
@@ -62,7 +63,9 @@ def _adapt_falkordb_value(val: Any) -> Any:
     if isinstance(val, (datetime.date, datetime.time, datetime.datetime)):
         return val.isoformat()
     if isinstance(val, datetime.timedelta):
-        return to_iso_duration(val)
+        # Share the driver encoder with the native save/bulk/ingest and typed
+        # literal paths so every FalkorDB write binds the same text.
+        return _format_timedelta_iso(val)
     if isinstance(val, Duration):
         return val.to_iso()
     if isinstance(val, Point):
