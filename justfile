@@ -514,6 +514,12 @@ bench-all name="":
 bench-save name="":
     uv run python scripts/save_benchmarks.py {{name}}
 
+# Benchmark Python result paths across engines, lanes, shapes, and row counts
+# Each run uses its own zz_b640_ suffix; pass --cleanup-stale to remove every zz_b640_ fixture
+# (only when no other run is active, because it also removes that run's fixtures).
+bench-results *args:
+    uv run --no-sync python benchmarks/result_paths_benchmark.py {{args}}
+
 # Full reset of target/ (dependencies are restored cheaply from the sccache cache)
 clean:
     cargo clean
