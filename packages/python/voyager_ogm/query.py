@@ -2294,6 +2294,8 @@ class Query:
 
         Raises:
             ValueError: If called with no assignments or invalid positional arguments.
+            VoyagerError: If the variable is already bound in scope; the
+                openCypher lowering would duplicate an output column.
 
         Example:
             >>> query.let_(fullName=p.firstName + " " + p.lastName)
@@ -2428,7 +2430,11 @@ class Query:
         """Sorts the query results by a field or expression.
 
         Args:
-            field: Field, expression, or property string to sort by.
+            field: Field, expression, or property string to sort by. After
+                ``union()``/``union_all()`` the field must name an output
+                column exactly, such as ``order_by("name")``; a dotted
+                column name such as ``order_by("a.b")`` is read as that
+                column when the union exposes one.
             ascending: If True sorts ascending; if False sorts descending.
 
         Returns:
@@ -2442,6 +2448,8 @@ class Query:
             nat = getattr(field, "_native_expr", None)
             expr_spec = field.to_spec() if nat is None else nat
             self._native.order_by_expr(expr_spec, ascending)
+        elif isinstance(field, str) and "." in field and self._native.has_union():
+            self._native.order_by(field, "", ascending)
         elif isinstance(field, str) and "." in field:
             var_prop = field.split(".", 1)
             self._native.order_by(var_prop[0], var_prop[1], ascending)

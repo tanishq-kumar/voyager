@@ -872,6 +872,21 @@ fn build_pipeline(
                 .is_some_and(|tag| tag == "mutation" || tag == "return")
         });
         if !closed {
+            let trailing_index = items.len() - 1;
+            let trailing_tag = items[trailing_index]
+                .as_object()
+                .and_then(|dict| dict.keys().next())
+                .map(String::as_str)
+                .unwrap_or("clause");
+            if trailing_index != with_index {
+                return Err(make_spec_err(
+                    &path.index(trailing_index),
+                    format!(
+                        "a query cannot end with a '{trailing_tag}' pipeline item; add a 'return' or a write ('mutation') item after it to close the statement. The last 'with' item at {} leaves no root projection, so the trailing '{trailing_tag}' item has nothing to project",
+                        path.index(with_index).pointer()
+                    ),
+                ));
+            }
             return Err(make_spec_err(
                 &path.index(with_index),
                 "a query ending in WITH needs root projections; add a non-empty root 'projections' list to close the statement with RETURN",
@@ -1193,6 +1208,28 @@ pub(super) fn build_pipeline_or_union(
                 return Err(make_spec_err(
                     &entry_path,
                     "whole-union ORDER BY may only reference an output column by name; write [[\"ident\", name], direction]",
+                ));
+            }
+            let name = entry
+                .as_array()
+                .and_then(|sequence| sequence.first())
+                .and_then(Value::as_array)
+                .and_then(|expression| expression.get(1))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let plain_name = !name.is_empty()
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|first| first == '_' || first.is_alphabetic())
+                && name.chars().all(|ch| ch == '_' || ch.is_alphanumeric());
+            if !plain_name && !output_names.iter().any(|column| column == name) {
+                return Err(make_spec_err(
+                    &entry_path,
+                    format!(
+                        "whole-union ORDER BY cannot read '{name}': it is not one of the union output columns ({}); order by an output column name",
+                        output_names.join(", ")
+                    ),
                 ));
             }
             validate_order_by_scope(

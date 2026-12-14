@@ -161,6 +161,8 @@ rejected.
 }
 ```
 
+Compiles on: `cypher`, `cypher_25`, `falkordb`, `iso_gql`, `age`, `sql_pgq`, `duck_pgq`.
+
 This compiles to `MATCH (p:Person) RETURN p.name AS ... ORDER BY p.name ASC
 SKIP $s LIMIT $l` in openCypher and Apache AGE, to `OFFSET $s LIMIT $l` in ISO
 GQL, and to `LIMIT $l OFFSET $s` in SQL:PGQ. The parameter remains a parameter
@@ -342,6 +344,8 @@ Python/Rust builder API.
 }
 ```
 
+Compiles on: `cypher`, `cypher_25`, `falkordb`. `LOAD CSV` is not supported on ISO GQL, Apache AGE, SQL:PGQ or DuckPGQ.
+
 ### ORDER BY entries
 
 `order_by` appears at the root and inside each `with_clauses[i]`. Every entry is one of two shapes:
@@ -400,6 +404,7 @@ exactly one key:
 
 ```json
 {
+  "spec_version": 1,
   "matches": [
     {
       "paths": [[
@@ -415,6 +420,8 @@ exactly one key:
   "projections": [["field", "n", "name", null]]
 }
 ```
+
+Compiles on: `cypher`, `cypher_25`, `iso_gql`.
 
 Every concrete name inside every nested expression follows the same identifier
 rule as a label, relationship type, property or alias: a Unicode letter or `_`
@@ -657,6 +664,37 @@ raise `VoyagerError` with code `INVALID_CLAUSE` and the message
 "aggregations are only valid in WITH/RETURN projections".
 `q.return_(count=p.id.count())` and `q.with_(count=p.id.count())` remain valid.
 
+A function-form aggregate (for example `["fn", "count", [expr]]`) is an
+ordinary expression rather than an `agg` projection item, but the Cypher-family
+dialects and ISO GQL also reject it in a `MATCH`/`OPTIONAL MATCH` `where` and in
+an `order_by` whose preceding `with`/`return` projection contains no aggregate
+(including when it is nested inside a map, `case`, list, function or
+arithmetic expression). The consumer reports `INVALID_SPEC` at the document
+root; the fluent builder reports `INVALID_CLAUSE`. Compute the aggregate in a
+`WITH` and filter or order by its alias, for example
+`WITH p, count(p) AS c WHERE c = 1 RETURN p.name` or
+`WITH p, count(p) AS c ORDER BY c RETURN p.name`. For this decision a projection
+counts as aggregating when an aggregate appears anywhere in its expression, and
+a `COUNT { }`, `EXISTS { }` or `COLLECT { }` subquery projection also counts as
+aggregating, so `RETURN count(p) + 1 AS c ORDER BY sum(p.age)`,
+`RETURN {c: count(p)} AS m ORDER BY sum(p.age)` and
+`RETURN COUNT { MATCH (q:Person) RETURN q.name } AS c ORDER BY count(p)` keep
+compiling. The ORDER BY scope rule itself is unchanged from the base release
+(only a typed or top-level aggregate projection collapses the visible names),
+so these wrapped and subquery projections compile to the same text as before.
+An aggregate in a `WITH` or `RETURN` projection, a `WITH ... WHERE` on an
+aggregate alias, and an `order_by` of a projected expression or alias keep
+compiling. The guard runs on the optimized query: a predicate the default
+optimizer folds away (for example `false AND count(p) = 1`) compiles, while the
+same raw predicate with optimization disabled is refused. The guard recognises
+this fixed, case-insensitive list of aggregate function names: `count`,
+`count_distinct`, `countdistinct`, `sum`, `avg`, `min`, `max`, `collect`,
+`collect_list`, `stdev`, `stdev_samp`, `stdev_pop`, `stdevp`, `percentile`,
+`percentile_cont`, `percentile_disc`, `percentilecont`, and `percentiledisc`.
+Namespaced or vendor aggregates outside that list (for example `apoc.agg.*`) are
+not detected by the guard and are passed through to the engine, which rejects a
+misplaced call at runtime.
+
 ### Linear clauses
 
 `linear_clauses` is an ordered list of clause entries emitted between the
@@ -667,7 +705,11 @@ raise `VoyagerError` with code `INVALID_CLAUSE` and the message
 | `["let", variable, expression]` | Bind `variable` to `expression` (`LET` in ISO GQL, a projected expression in openCypher-style output). |
 | `["filter", predicate]` | Filter the current rows by `predicate` (a bare `WHERE`/`FILTER`). |
 
-Neither entry accepts extra items.
+Neither entry accepts extra items. A `let` variable must be new: re-binding a
+name that is already in scope is rejected with `INVALID_SPEC` at the variable
+position (`/linear_clauses/<i>/1` or `/pipeline/<i>/linear/1`), because the
+openCypher lowering `WITH *, <expression> AS <variable>` would duplicate an
+output column that Neo4j and FalkorDB silently replace and Memgraph rejects.
 
 ---
 
@@ -772,6 +814,8 @@ single-key tagged object, and clauses emit in list order:
 }
 ```
 
+Compiles on: `cypher`, `cypher_25`, `falkordb`, `iso_gql`, `age`.
+
 That document compiles to `MATCH (p:Person) WITH p MATCH (q:Person) RETURN
 p.name, q.name`. The tagged items are `load_csv`, `unwind`, `match`, `linear`,
 `with`, `mutation`, `call`, `call_subquery`, and `return`. `unwind` accepts either a parameter-name
@@ -788,7 +832,10 @@ last item.
 rejected at `/pipeline`, an unknown or multi-key pipeline item is rejected
 at the item's own pointer, and a pipeline that ends in `with` without a
 mutation or `return` item after it is rejected at `/pipeline/<i>` with the same
-"a query ending in WITH needs root projections" message as the flat rule.
+"a query ending in WITH needs root projections" message as the flat rule. A
+pipeline whose last item is not a `with` but which follows an unclosed `with`
+(for example a `match` after a `with`) is rejected at the trailing item's
+`/pipeline/<i>` and the message names that item.
 Scope errors inside a pipeline carry a JSON Pointer below the offending item's
 `/pipeline/<i>` prefix.
 
@@ -847,6 +894,8 @@ Use top-level `union` or `union_all` with two or more nested Query Spec objects
 }
 ```
 
+Compiles on: `cypher_25`, `iso_gql`, `age`, `sql_pgq`, `duck_pgq`; openCypher and FalkorDB cannot order the combined UNION result.
+
 Whole-union `order_by`, `skip`, `limit`, and `execution_mode` stay on the union
 root; a flat branch carries its own `order_by`/`skip`/`limit` at the branch
 root, while a pipeline branch carries them on its `return` item. Every branch
@@ -868,10 +917,31 @@ has to end with a `RETURN`, and a pipeline that ends in `call` after another
 item is rejected at `/union/<i>/pipeline/<j>/call` like any other pipeline.
 
 A whole-union `order_by` may only name an output column: write
-`[["ident", name], direction]`. Any other expression, including the
-`[variable, property, direction]` form and a property expression such as
+`[["ident", name], direction]`. The name is compared to the output column name
+exactly, so `[["ident", "name.length"], direction]` is not the output column
+`name` and is rejected at `/order_by/<i>`; an output column whose alias is
+literally `a.b` matches `[["ident", "a.b"], direction]` and is accepted. Any
+other expression, including the `[variable, property, direction]` form and a
+property expression such as
 `[["prop", name, "length"], direction]`, is rejected at `/order_by/<i>`,
-because the combined result exposes only the output column names. A nested union branch
+because the combined result exposes only the output column names. A projection
+alias may be a dotted name such as `a.b`; it is accepted only as a bare
+reference, and emitters quote it as a single delimited identifier
+(backtick-quoted on the Cypher-family dialects and Apache AGE, double-quoted on
+ISO GQL, SQL:PGQ and DuckPGQ) in its declaration and in later
+`WITH`/`RETURN`/`order_by` references, for example
+``RETURN p.name AS `a.b` ORDER BY `a.b` `` or
+``WITH p.name AS `a.b` RETURN `a.b` ``. Using a dotted alias inside a non-bare
+expression (arithmetic, a function argument, a list or map, `CASE`, a comparison
+or another larger expression) is refused with `INVALID_CLAUSE` (builder) or
+`INVALID_SPEC` at the document root (spec), because Apache AGE and SQL:PGQ cannot
+resolve a quoted dotted output alias inside a projected expression; rename it
+with a plain alias or compute the expression in an earlier `WITH`. SQL:PGQ and
+DuckPGQ expose an unaliased property projection under
+the SQL column name (`name` for `p.name`), so a whole-union `order_by` on an
+unaliased property needs an explicit branch alias; `[ ["ident", "p.name"],
+direction ]` is rejected with `INVALID_SPEC` there. A
+nested union branch
 cannot carry its own `order_by`, `skip`, or `limit`; the outer union flattens
 its branches, so the error points at `/union/<i>` (or `/union_all/<i>`) and
 whole-union ordering and pagination belong on the root. A union branch also
@@ -900,6 +970,8 @@ object has three keys, and the object is closed:
   ]
 }
 ```
+
+Compiles on: `cypher`, `cypher_25`, `falkordb`, `iso_gql`, `age`; SQL:PGQ and DuckPGQ have no procedure calls.
 
 That document compiles to `MATCH (p:Person) CALL db.labels() YIELD label RETURN
 label`.
@@ -998,6 +1070,8 @@ the filter in the `WITH` that defines the alias:
   "projections": [["expr", ["ident", "n"], null]]
 }
 ```
+
+Compiles on: `cypher`, `cypher_25`, `falkordb`, `iso_gql`, `age`; SQL:PGQ and DuckPGQ do not support intermediate WITH pipelines.
 
 That compiles to `MATCH (p:Person) WITH p.name AS n WHERE n > $__v0 RETURN n`.
 
