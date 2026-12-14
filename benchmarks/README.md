@@ -1,8 +1,10 @@
 # Voyager OGM — Benchmark Suite
 
-This directory holds the benchmark scripts, the chart data, and the published captures. The figures below are the only performance numbers published by the project. They were captured before the v0.4.0 changes (native parameter binding, the MERGE-key policy, partial bulk MERGE, and the real-transaction/UnitOfWork rework), so they are historical reference points, not current performance.
+This directory holds the benchmark scripts, chart data, and published captures. This file documents the historical head-to-head, point-read, and driver captures below. Result-path numbers are published separately in [result_paths.md](result_paths.md) and are not repeated here. The head-to-head figures were captured before the v0.4.0 changes (native parameter binding, the MERGE-key policy, partial bulk MERGE, and the real-transaction/UnitOfWork rework), so they are historical reference points, not current performance.
 
 ## Published figures
+
+Result-path wall time, CPU time, peak RSS, `tracemalloc` peak, and rows/s are published in [result_paths.md](result_paths.md), with the capture settings and per-cell load averages.
 
 ### Hydration representation cost (10,000 rows)
 
@@ -27,9 +29,9 @@ Source: `crates/voyager-drivers/benches/bench_driver_vs_voyager_drivers.rs`. Cap
 
 ![High-concurrency point-read latency](assets/concurrency_latency.svg)
 
-### Not published
+### Not published here
 
-No memory/RSS chart or memory-per-node figure is published. The repository contains no script that measures process RSS, so those numbers were removed. Likewise, the official-driver throughput row and the p95 values had no committed source and were removed.
+No memory/RSS chart is committed in this file. The result-path harness does measure process RSS and `tracemalloc` per path and publishes those numbers in [result_paths.md](result_paths.md); that is a separate capture from the historical figures above. Likewise, the official-driver throughput row and the old p95 values had no committed source and were removed.
 
 ## Environment
 
@@ -51,6 +53,8 @@ The published captures have no committed hardware metadata: their CPU, RAM and O
 just up                      # start the compose stack; required by every live benchmark
 just bench-python            # offline Python benches (live modules skip without containers)
 just bench-ogm               # live Neo4j head-to-head; seeds BenchmarkPerson itself
+just bench-results           # compare Python result paths (dicts, mappings, scalars, stream, arrow, polars, hydration)
+just bench-results --cleanup-stale  # remove every zz_b640_ fixture (only when no other run is active)
 just bench                   # cargo bench --workspace; runs live Neo4j benches too, so needs `just up`
 just bench-save              # append pytest-benchmark rows to latest_summary.csv
 just bench-charts            # regenerate the SVGs from benchmark_summary.json
@@ -78,6 +82,7 @@ just bench-charts            # regenerate the SVGs from benchmark_summary.json
 | `benchmarks/live_profile_constant_folding.py` | Neo4j `PROFILE` dbHits, operator trees and interleaved latency | Other engines; client-side compilation cost | `uv run python benchmarks/live_profile_constant_folding.py` | Neo4j; seeds 10,000 nodes itself |
 | `benchmarks/profile_constant_folding.py` | Constant-folding compile cost, AST reduction and DuckDB execution on 500k rows | Live database or network behaviour | `uv run python benchmarks/profile_constant_folding.py` | Offline (`duckdb`) |
 | `benchmarks/profiler_waterfall_breakdown.py` | Per-phase CPU/network waterfall; live Neo4j and DuckDB workloads | Repeatable published numbers (writes a gitignored JSON) | `uv run python benchmarks/profiler_waterfall_breakdown.py` | Neo4j for live phases; DuckDB phases offline |
+| `benchmarks/result_paths_benchmark.py` | Result-path matrix across engines, lanes, shapes, and hydration (`result_paths.md`) | Not run in CI; requires live databases. `session.query(Model)` returns dicts today (marked placeholder) | `just bench-results` | Remote/local DBs for server engines; DuckPGQ offline |
 | `packages/python/benches/bench_compilation.py` | Voyager Python compile/emit cost vs in-file pure-Python builder stand-ins | Real GQLAlchemy or Neomodel libraries; execution | `just bench-python` | Offline |
 | `packages/python/benches/bench_head_to_head.py` | Live fetch, compilation, representation cost and end-to-end latency | Voyager's `execute_to_polars` path (uses `pl.DataFrame` directly) | `just bench-ogm` | Neo4j; seeds and deletes `BenchmarkPerson` itself |
 | `packages/python/benches/bench_hydration.py` | Synthetic stream → Arrow/Polars and pure-Python object construction | Live wire hydration | `just bench-python` | Offline |
@@ -96,3 +101,5 @@ just bench-charts            # regenerate the SVGs from benchmark_summary.json
 - The driver comparison pre-warms the Voyager pool but not `neo4rs`, and runs once; it is not a statistical benchmark.
 - `just bench-python` collects `bench_*.py` via an explicit `python_files` override; the global pytest pattern stays `test_*.py`.
 - Results JSON written by these scripts is gitignored by design. Only `benchmark_summary.json`, `latest_summary.csv` and the two SVGs are committed.
+- `benchmarks/result_paths_results.json` is also gitignored; published tables and the selection guide live in [result_paths.md](result_paths.md). Each run uses a per-run `zz_b640_` fixture suffix; `--cleanup-stale` removes every `zz_b640_` fixture on the selected engines, so do not run it while another benchmark run is active.
+- `just bench-results --no-wait-builds` skips the background `cargo`/`rustc`/`maturin` wait. The harness does not wait for `rust-analyzer`, which is normally long-lived.
