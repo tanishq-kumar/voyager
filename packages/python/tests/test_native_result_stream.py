@@ -169,8 +169,12 @@ class _BoltStreamStub:
         self,
         row_provider: Callable[[str], tuple[list[str], list[list[bytes]]]] | None = None,
         stall_on_pull_index: int | None = None,
+        server_agent: str = "Neo4j/5.26.0",
+        connection_id: str = "bolt-stub",
     ) -> None:
         self.counters = _StubCounters()
+        self.server_agent = server_agent
+        self.connection_id = connection_id
         self.row_provider = row_provider or self._default_rows
         self.stall_on_pull_index = stall_on_pull_index
         self.pull_stalled = threading.Event()
@@ -247,8 +251,8 @@ class _BoltStreamStub:
                                 [
                                     _ps_map(
                                         [
-                                            ("server", _ps_str("Neo4j/5.26.0")),
-                                            ("connection_id", _ps_str("bolt-stub")),
+                                            ("server", _ps_str(self.server_agent)),
+                                            ("connection_id", _ps_str(self.connection_id)),
                                         ]
                                     )
                                 ],
@@ -611,6 +615,50 @@ def test_pool_max_size_1_waits_or_times_out_and_succeeds_after_close() -> None:
             assert res == [{"n": 1}]
 
         asyncio.run(waiter_unblocks())
+    finally:
+        client.close()
+        stub.close()
+
+
+def test_native_transaction_read_only_option_rejects_mutations_on_unknown_product() -> None:
+    from voyager_ogm import ReadOnlyViolation
+
+    stub = _BoltStreamStub(server_agent="SomeDB/1.0")
+    client = NativeClient(stub.uri, min_idle=0, max_size=1, acquire_timeout=1.0)
+    try:
+        for lane in ("execute_sync", "execute_arrow_sync", "stream_sync"):
+            tx = client.begin_transaction_sync(read_only=True)
+            with pytest.raises(ReadOnlyViolation) as exc_info:
+                if lane == "execute_sync":
+                    tx.execute_sync("CREATE (n:ZzReadOnly)")
+                elif lane == "execute_arrow_sync":
+                    tx.execute_arrow_sync("CREATE (n:ZzReadOnly)")
+                else:
+                    tx.stream_sync("CREATE (n:ZzReadOnly)")
+            assert exc_info.value.code == "READ_ONLY_VIOLATION", lane
+            assert stub.counters.run_count == 0, f"{lane}: write must not be sent"
+            tx.rollback_sync()
+
+        tx = client.begin_transaction_sync(read_only=True)
+        assert tx.execute_sync("RETURN 1").to_dicts() == [{"n": 1}]
+        assert stub.counters.run_count == 1
+        tx.commit_sync()
+
+        async def run_async() -> None:
+            for lane in ("execute", "execute_arrow", "stream"):
+                atx = await client.begin_transaction(read_only=True)
+                with pytest.raises(ReadOnlyViolation) as exc_info:
+                    if lane == "execute":
+                        await atx.execute("CREATE (n:ZzReadOnly)")
+                    elif lane == "execute_arrow":
+                        await atx.execute_arrow("CREATE (n:ZzReadOnly)")
+                    else:
+                        await atx.stream("CREATE (n:ZzReadOnly)")
+                assert exc_info.value.code == "READ_ONLY_VIOLATION", lane
+                assert stub.counters.run_count == 1, f"{lane}: write must not be sent"
+                await atx.rollback()
+
+        asyncio.run(run_async())
     finally:
         client.close()
         stub.close()

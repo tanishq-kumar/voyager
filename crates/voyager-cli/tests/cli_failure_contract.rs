@@ -516,6 +516,70 @@ fn port_open(host: &str, port: u16) -> bool {
 }
 
 #[cfg(unix)]
+fn live_required() -> bool {
+    matches!(
+        std::env::var("VOYAGER_LIVE_REQUIRED")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+#[cfg(unix)]
+fn unique_prefix(tag: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or_default();
+    format!("{tag}{}x{nanos}", std::process::id())
+}
+
+#[cfg(unix)]
+fn falkordb_bolt_session_available(host: &str) -> Result<(), String> {
+    use voyager_drivers::{AsyncConnection, BoltConnection, ConnectionConfig};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut config = ConnectionConfig::from_uri(format!("bolt://{host}:7689"));
+    config.connect_timeout = std::time::Duration::from_secs(2);
+    runtime.block_on(async move {
+        let mut connection = BoltConnection::connect(&config)
+            .await
+            .map_err(|error| error.to_string())?;
+        let _ = connection.close().await;
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+fn require_falkordb_bolt_session(host: &str) -> bool {
+    if !port_open(host, 7689) {
+        let message = format!("FalkorDB Bolt is not reachable on {host}:7689");
+        assert!(
+            !live_required(),
+            "VOYAGER_LIVE_REQUIRED is set, refusing to skip: {message}"
+        );
+        eprintln!("[SKIP] {message}");
+        return false;
+    }
+    if let Err(error) = falkordb_bolt_session_available(host) {
+        let message =
+            format!("FalkorDB Bolt on {host}:7689 accepts TCP but not a Bolt session: {error}");
+        assert!(
+            !live_required(),
+            "VOYAGER_LIVE_REQUIRED is set, refusing to skip: {message}"
+        );
+        eprintln!("[SKIP] {message}");
+        return false;
+    }
+    true
+}
+
+#[cfg(unix)]
 #[test]
 fn live_doctor_reports_server_products() {
     let host = std::env::var("VOYAGER_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
@@ -528,6 +592,13 @@ fn live_doctor_reports_server_products() {
             "bolt",
         ),
         (7688, format!("bolt://{host}:7688"), "memgraph", "bolt"),
+        (7689, format!("bolt://{host}:7689"), "falkordb", "bolt"),
+        (
+            7691,
+            format!("bolt://neo4j:voyagerpass123@{host}:7691"),
+            "neo4j",
+            "bolt",
+        ),
         (6379, format!("redis://{host}:6379"), "falkordb", "redis"),
         (
             5455,
@@ -543,8 +614,16 @@ fn live_doctor_reports_server_products() {
         ),
     ];
     for (port, uri, engine, protocol) in cases {
+        if port == 7689 && !require_falkordb_bolt_session(&host) {
+            continue;
+        }
         if !port_open(&host, port) {
-            eprintln!("[SKIP] {host}:{port} is not reachable");
+            let message = format!("{host}:{port} is not reachable");
+            assert!(
+                !live_required() || !matches!(port, 7689 | 7691),
+                "VOYAGER_LIVE_REQUIRED is set, refusing to skip: {message}"
+            );
+            eprintln!("[SKIP] {message}");
             continue;
         }
         let output = run_in(dir.path(), &["doctor", "--uri", &uri, "-f", "json"], &[]);
@@ -552,7 +631,215 @@ fn live_doctor_reports_server_products() {
         let payload: Value = serde_json::from_str(&stdout(&output)).expect("doctor json");
         assert_eq!(payload["engine"], engine, "{uri}: {payload}");
         assert_eq!(payload["protocol"], protocol, "{uri}: {payload}");
+        if port == 7689 {
+            assert_eq!(
+                payload["server_version"], "Neo4j/5.13.0",
+                "{uri}: {payload}"
+            );
+        }
     }
+}
+
+#[cfg(unix)]
+async fn send_vendor_goodbye(host: &str) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn push_string(out: &mut Vec<u8>, value: &str) {
+        out.push(0x80 | value.len() as u8);
+        out.extend_from_slice(value.as_bytes());
+    }
+
+    fn push_message(out: &mut Vec<u8>, payload: &[u8]) {
+        let len = payload.len() as u16;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&0u16.to_be_bytes());
+    }
+
+    async fn read_frame(stream: &mut tokio::net::TcpStream) -> Result<(), String> {
+        let mut frame = Vec::new();
+        loop {
+            let mut len = [0u8; 2];
+            stream
+                .read_exact(&mut len)
+                .await
+                .map_err(|error| error.to_string())?;
+            let len = u16::from_be_bytes(len) as usize;
+            if len == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; len];
+            stream
+                .read_exact(&mut chunk)
+                .await
+                .map_err(|error| error.to_string())?;
+            frame.extend_from_slice(&chunk);
+        }
+        if frame.is_empty() {
+            return Err("empty Bolt frame".to_string());
+        }
+        Ok(())
+    }
+
+    let mut stream = tokio::net::TcpStream::connect((host, 7689))
+        .await
+        .map_err(|error| error.to_string())?;
+    // Propose Bolt 5.4..5.0 and 4.4..4.2, like the vendor driver.
+    let handshake = [
+        0x60, 0x60, 0xB0, 0x17, // magic preamble
+        0x00, 0x04, 0x04, 0x05, // v5.4 down to v5.0
+        0x00, 0x02, 0x04, 0x04, // v4.4 down to v4.2
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    stream
+        .write_all(&handshake)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut negotiated = [0u8; 4];
+    stream
+        .read_exact(&mut negotiated)
+        .await
+        .map_err(|error| error.to_string())?;
+    if negotiated != [0x00, 0x00, 0x04, 0x05] {
+        return Err(format!(
+            "unexpected Bolt version response: {negotiated:02x?}"
+        ));
+    }
+
+    // Bolt 5.3+ HELLO: struct(1, tag=0x01) {user_agent, bolt_agent}.
+    let mut hello = vec![0xB1, 0x01, 0xA2];
+    push_string(&mut hello, "user_agent");
+    push_string(&mut hello, "neo4j-python/6.1.0");
+    push_string(&mut hello, "bolt_agent");
+    hello.push(0xA3);
+    push_string(&mut hello, "product");
+    push_string(&mut hello, "neo4j-python/6.1.0");
+    push_string(&mut hello, "platform");
+    push_string(&mut hello, "Linux");
+    push_string(&mut hello, "language");
+    push_string(&mut hello, "Python");
+    let mut wire = Vec::new();
+    push_message(&mut wire, &hello);
+    stream
+        .write_all(&wire)
+        .await
+        .map_err(|error| error.to_string())?;
+    read_frame(&mut stream).await?;
+
+    // LOGON: struct(1, tag=0x6A) {scheme: none}.
+    let mut logon = vec![0xB1, 0x6A, 0xA1];
+    push_string(&mut logon, "scheme");
+    push_string(&mut logon, "none");
+    let mut wire = Vec::new();
+    push_message(&mut wire, &logon);
+    stream
+        .write_all(&wire)
+        .await
+        .map_err(|error| error.to_string())?;
+    read_frame(&mut stream).await?;
+
+    // GOODBYE: struct(0, tag=0x02).
+    let mut goodbye = Vec::new();
+    push_message(&mut goodbye, &[0xB0, 0x02]);
+    stream
+        .write_all(&goodbye)
+        .await
+        .map_err(|error| error.to_string())?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn live_exec_reports_falkordb_over_bolt_engine_after_vendor_goodbye() {
+    let host = std::env::var("VOYAGER_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    if !require_falkordb_bolt_session(&host) {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime
+        .block_on(send_vendor_goodbye(&host))
+        .expect("vendor GOODBYE handshake");
+    drop(runtime);
+    let dir = TempDir::new("exec-bolt-falkordb-after-goodbye");
+    let uri = format!("bolt://{host}:7689");
+    let label = unique_prefix("FkBoltBye_");
+    let mut builder = voyager_ogm::builder::QueryBuilder::new();
+    builder.match_node(Some("n"), vec![label]);
+    builder.return_wildcard();
+    let compiled = builder
+        .compile(
+            voyager_ogm::compile::Dialect::FalkorDb,
+            &voyager_ogm::compile::CompileOptions::default(),
+        )
+        .expect("compile");
+    let started = std::time::Instant::now();
+    let output = run_in(
+        dir.path(),
+        &[
+            "exec",
+            "--uri",
+            &uri,
+            "--dialect",
+            "falkordb",
+            "-f",
+            "json",
+            &compiled.statement,
+        ],
+        &[],
+    );
+    let elapsed = started.elapsed();
+    assert!(output.status.success(), "{uri}: {}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).expect("exec json");
+    assert_eq!(payload["engine"], "falkordb", "{uri}: {payload}");
+    assert_eq!(payload["protocol"], "bolt", "{uri}: {payload}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "unexpectedly slow exec after vendor GOODBYE: {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn live_exec_reports_falkordb_over_bolt_engine() {
+    let host = std::env::var("VOYAGER_TEST_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    if !require_falkordb_bolt_session(&host) {
+        return;
+    }
+    let dir = TempDir::new("exec-bolt-falkordb-label");
+    let uri = format!("bolt://{host}:7689");
+    let label = unique_prefix("FkBolt_");
+    let mut builder = voyager_ogm::builder::QueryBuilder::new();
+    builder.match_node(Some("n"), vec![label]);
+    builder.return_wildcard();
+    let compiled = builder
+        .compile(
+            voyager_ogm::compile::Dialect::FalkorDb,
+            &voyager_ogm::compile::CompileOptions::default(),
+        )
+        .expect("compile");
+    let output = run_in(
+        dir.path(),
+        &[
+            "exec",
+            "--uri",
+            &uri,
+            "--dialect",
+            "falkordb",
+            "-f",
+            "json",
+            &compiled.statement,
+        ],
+        &[],
+    );
+    assert!(output.status.success(), "{uri}: {}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).expect("exec json");
+    assert_eq!(payload["engine"], "falkordb", "{uri}: {payload}");
+    assert_eq!(payload["protocol"], "bolt", "{uri}: {payload}");
+    assert_eq!(payload["row_count"], 0, "{uri}: {payload}");
 }
 
 #[cfg(unix)]

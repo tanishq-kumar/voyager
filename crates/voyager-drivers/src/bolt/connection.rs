@@ -313,9 +313,14 @@ pub struct BoltConnection<S: AsyncRead + AsyncWrite + Unpin + Send + Sync = NetS
     is_valid: bool,
     is_tls: bool,
     in_transaction: bool,
+    /// The active explicit transaction was opened in read-only mode, including a
+    /// per-transaction `read_only` option on a writable connection.
+    tx_read_only: bool,
     /// A `RESET` was written after a failure and its `SUCCESS` is still unread.
     pending_reset: bool,
     server_agent: Option<String>,
+    /// Connection id reported by the Bolt `HELLO` response, when present.
+    server_connection_id: Option<String>,
     /// Last bookmark string received from the server.
     pub last_bookmark: Option<String>,
     /// Last execution metadata received from RUN and PULL responses.
@@ -456,8 +461,10 @@ impl BoltConnection<NetStream> {
             is_valid: true,
             is_tls,
             in_transaction: false,
+            tx_read_only: false,
             pending_reset: false,
             server_agent: None,
+            server_connection_id: None,
             last_bookmark: None,
             last_metadata: None,
             query_timeout: config.query_timeout,
@@ -480,10 +487,7 @@ impl BoltConnection<NetStream> {
 
             match resp {
                 BoltResponse::Success { metadata } => {
-                    if let Some(agent) = metadata.get("server").and_then(|v| v.as_str()) {
-                        conn.server_agent = Some(agent.to_string());
-                        debug!("Connected to Bolt server agent: {}", agent);
-                    }
+                    conn.record_server_metadata(&metadata);
                 }
                 BoltResponse::Failure { metadata } => {
                     let code = metadata
@@ -551,10 +555,7 @@ impl BoltConnection<NetStream> {
 
             match resp {
                 BoltResponse::Success { metadata } => {
-                    if let Some(agent) = metadata.get("server").and_then(|v| v.as_str()) {
-                        conn.server_agent = Some(agent.to_string());
-                        debug!("Connected to Bolt server agent: {}", agent);
-                    }
+                    conn.record_server_metadata(&metadata);
                     if let Some(applied) = metadata.get("patch_bolt").and_then(BoltValue::as_list)
                         && applied.iter().any(|v| v.as_str() == Some("utc"))
                     {
@@ -607,8 +608,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             is_valid: true,
             is_tls: false,
             in_transaction: false,
+            tx_read_only: false,
             pending_reset: false,
             server_agent: None,
+            server_connection_id: None,
             last_bookmark: None,
             last_metadata: None,
             query_timeout: None,
@@ -644,6 +647,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
     /// Returns the server agent string if reported by the database server.
     pub fn server_agent(&self) -> Option<&str> {
         self.server_agent.as_deref()
+    }
+
+    fn record_server_metadata(&mut self, metadata: &HashMap<String, BoltValue>) {
+        if let Some(agent) = metadata.get("server").and_then(|v| v.as_str()) {
+            self.server_agent = Some(agent.to_string());
+            debug!("Connected to Bolt server agent: {}", agent);
+        }
+        if let Some(connection_id) = metadata.get("connection_id").and_then(|v| v.as_str()) {
+            self.server_connection_id = Some(connection_id.to_string());
+        }
     }
 
     /// Returns the active query timeout.
@@ -885,6 +898,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 "Bolt connection is closed or broken".to_string(),
             ));
         }
+        self.check_read_only_mutation(query, self.read_only || self.tx_read_only)?;
 
         let mut extra = HashMap::new();
         if let Some(db) = database {
@@ -1066,6 +1080,57 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             .is_some_and(|a| a.to_ascii_lowercase().contains("memgraph"))
     }
 
+    fn is_falkordb(&self) -> bool {
+        server_product_and_version(
+            self.server_agent.as_deref(),
+            self.server_connection_id.as_deref(),
+        )
+        .0
+        .as_deref()
+        .is_some_and(|product| product.eq_ignore_ascii_case("FalkorDB"))
+    }
+
+    /// Only Neo4j and Memgraph positively enforce Bolt read mode. FalkorDB over
+    /// Bolt, an unrecognised product, and a missing or blank product need the
+    /// client-side mutation check instead of trusting server enforcement.
+    fn needs_client_read_only_check(&self) -> bool {
+        match server_product_and_version(
+            self.server_agent.as_deref(),
+            self.server_connection_id.as_deref(),
+        )
+        .0
+        .as_deref()
+        {
+            Some(product) => {
+                !(product.eq_ignore_ascii_case("Neo4j") || product.eq_ignore_ascii_case("Memgraph"))
+            }
+            None => true,
+        }
+    }
+
+    /// Rejects recognized mutations client-side when the server product does not
+    /// positively enforce Bolt read mode.
+    fn check_read_only_mutation(&self, query: &str, effective_ro: bool) -> Result<()> {
+        if !effective_ro || !self.needs_client_read_only_check() {
+            return Ok(());
+        }
+        let mutations = voyager_ogm::ast::classify_statement_mutations(query);
+        if mutations.contains_mutation {
+            let clause = mutations.mutation_clause.unwrap_or("mutation");
+            let message = if self.is_falkordb() {
+                format!(
+                    "FalkorDB over Bolt ignores Bolt read mode; mutating query ({clause}) is refused on a read-only connection"
+                )
+            } else {
+                format!(
+                    "read-only connection could not confirm server-enforced read mode; mutating query ({clause}) is refused client-side"
+                )
+            };
+            return Err(NetError::ReadOnlyViolation(message));
+        }
+        Ok(())
+    }
+
     fn engine_name(&self) -> &'static str {
         if self.is_memgraph() {
             "memgraph"
@@ -1221,6 +1286,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             Ok(Ok(true)) => {
                 self.pending_reset = false;
                 self.in_transaction = false;
+                self.tx_read_only = false;
                 self.tx_database = None;
                 self.is_valid = true;
                 if self.frame_buf.capacity() > MAX_RETAINED_WRITE_BUF_CAPACITY {
@@ -1229,6 +1295,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
             _ => {
                 self.pending_reset = false;
+                self.tx_read_only = false;
                 self.tx_database = None;
                 self.is_valid = false;
             }
@@ -1287,7 +1354,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             self.begin_tx_encoded_io(&mut wire_state, resolved_tx_db)
         );
         match outcome {
-            Ok(res) => res.map(|()| warnings),
+            Ok(Ok(())) => {
+                self.tx_read_only = effective_ro;
+                Ok(warnings)
+            }
+            Ok(Err(error)) => Err(error),
             Err(reason) => Err(self.recover_after_cancel(wire_state, reason).await),
         }
     }
@@ -1375,6 +1446,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match resp {
             BoltResponse::Success { .. } => {
                 self.in_transaction = true;
+                self.tx_read_only = self.read_only;
                 self.tx_database = database.or(self.database.as_deref()).map(str::to_string);
                 self.is_valid = true;
                 Ok(())
@@ -1413,6 +1485,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match resp {
             BoltResponse::Success { metadata } => {
                 self.in_transaction = false;
+                self.tx_read_only = false;
                 self.tx_database = None;
                 self.is_valid = true;
                 if let Some(BoltValue::String(bm)) = metadata.get("bookmark") {
@@ -1426,6 +1499,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
             BoltResponse::Failure { metadata } => {
                 self.in_transaction = false;
+                self.tx_read_only = false;
                 self.tx_database = None;
                 let code = metadata
                     .get("code")
@@ -1440,6 +1514,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
             other => {
                 self.in_transaction = false;
+                self.tx_read_only = false;
                 self.tx_database = None;
                 Err(NetError::ProtocolError(format!(
                     "Unexpected COMMIT response: {:?}",
@@ -1464,12 +1539,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match resp {
             BoltResponse::Success { .. } => {
                 self.in_transaction = false;
+                self.tx_read_only = false;
                 self.tx_database = None;
                 self.is_valid = true;
                 Ok(())
             }
             BoltResponse::Failure { metadata } => {
                 self.in_transaction = false;
+                self.tx_read_only = false;
                 self.tx_database = None;
                 let code = metadata
                     .get("code")
@@ -1484,6 +1561,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
             other => {
                 self.in_transaction = false;
+                self.tx_read_only = false;
                 self.tx_database = None;
                 Err(NetError::ProtocolError(format!(
                     "Unexpected ROLLBACK response: {:?}",
@@ -1503,10 +1581,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         options: &ExecuteOptions,
     ) -> Result<QueryResult> {
         let effective_ro = crate::engine::resolve_read_only_mode(
-            self.read_only,
+            self.read_only || self.tx_read_only,
             self.in_transaction,
             options.read_only,
         )?;
+        self.check_read_only_mutation(query, effective_ro)?;
         // Memgraph only enforces Bolt `mode: "r"` on explicit `BEGIN` transactions,
         // silently allowing writes on auto-commit `RUN` frames even with `mode: "r"`.
         if effective_ro && !self.in_transaction && self.is_memgraph() {
@@ -1817,6 +1896,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         self.send_request(&BoltRequest::Reset).await?;
         self.pending_reset = true;
         self.in_transaction = false;
+        self.tx_read_only = false;
         self.tx_database = None;
         self.is_valid = true;
         Ok(())
@@ -1838,6 +1918,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match resp {
             BoltResponse::Success { .. } => {
                 self.in_transaction = false;
+                self.tx_read_only = false;
                 self.tx_database = None;
                 Ok(())
             }
@@ -1874,6 +1955,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         match resp {
             BoltResponse::Success { .. } => {
                 self.in_transaction = false;
+                self.tx_read_only = false;
                 self.tx_database = None;
                 self.is_valid = true;
                 Ok(())
@@ -1919,10 +2001,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         let effective_timeout = options.timeout.or(self.query_timeout);
         let cancel = options.cancel.as_ref();
         let effective_ro = crate::engine::resolve_read_only_mode(
-            self.read_only,
+            self.read_only || self.tx_read_only,
             self.in_transaction,
             options.read_only,
         )?;
+        self.check_read_only_mutation(query, effective_ro)?;
         // Memgraph only enforces Bolt `mode: "r"` on explicit `BEGIN` transactions, so
         // wrap an auto-commit read-only stream in a read-only transaction that is
         // committed or rolled back when the stream closes.
@@ -2498,6 +2581,95 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
     }
 }
 
+/// Whether `value` is a canonical hyphenated UUID (36 characters, ASCII hex groups).
+///
+/// FalkorDB's Bolt listener reports a UUID connection id alongside a Neo4j
+/// compatibility agent, while Neo4j and Memgraph use `bolt-<n>` ids.
+fn is_uuid_connection_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, &byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+/// Whether `agent` is FalkorDB's Neo4j 5.13 compatibility agent.
+fn is_falkordb_compatibility_agent(agent: Option<&str>) -> bool {
+    let Some(raw) = agent else {
+        return false;
+    };
+    let Some((prefix, version)) = raw.trim().split_once('/') else {
+        return false;
+    };
+    prefix.trim().eq_ignore_ascii_case("neo4j")
+        && version
+            .trim()
+            .strip_prefix("5.13.")
+            .is_some_and(|patch| !patch.is_empty() && patch.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Resolves the server product and version from the Bolt handshake metadata.
+fn server_product_and_version(
+    agent: Option<&str>,
+    connection_id: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let agent_lower = agent.map(str::to_ascii_lowercase);
+    let agent_memgraph = agent_lower
+        .as_deref()
+        .is_some_and(|value| value.contains("memgraph"));
+    let agent_falkordb = agent_lower
+        .as_deref()
+        .is_some_and(|value| value.contains("falkor"));
+    if agent_memgraph {
+        // Memgraph reports e.g. "Neo4j/5.11.0 compatible graph database server - Memgraph"
+        // or "Memgraph/2.20.0"; avoid reporting the Neo4j compatibility string as Memgraph's version.
+        let ver = agent.and_then(|raw| {
+            raw.split_once('/').and_then(|(prefix, rest)| {
+                prefix
+                    .trim()
+                    .eq_ignore_ascii_case("memgraph")
+                    .then(|| rest.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+        });
+        return (Some("Memgraph".to_string()), ver);
+    }
+    if agent_falkordb {
+        let version = agent.and_then(|raw| {
+            raw.split_once('/')
+                .map(|(_, ver)| ver.trim().to_string())
+                .filter(|ver| !ver.is_empty())
+        });
+        return (Some("FalkorDB".to_string()), version);
+    }
+    if connection_id.is_some_and(is_uuid_connection_id) && is_falkordb_compatibility_agent(agent) {
+        // FalkorDB 4.x over Bolt reports the Neo4j 5.13 compatibility agent
+        // alongside a UUID connection id; its compatibility version is not a
+        // FalkorDB version. Any other agent is trusted as reported.
+        return (Some("FalkorDB".to_string()), None);
+    }
+    let (product, version) = match agent {
+        Some(raw) => match raw.split_once('/') {
+            Some((prod, ver)) => (
+                (!prod.trim().is_empty()).then(|| prod.trim().to_string()),
+                (!ver.trim().is_empty()).then(|| ver.trim().to_string()),
+            ),
+            None => (
+                (!raw.trim().is_empty()).then(|| raw.trim().to_string()),
+                None,
+            ),
+        },
+        None => (None, None),
+    };
+    (product, version)
+}
+
 #[async_trait]
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncConnection for BoltConnection<S> {
     async fn execute(
@@ -2710,31 +2882,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncConnection for BoltCo
     fn server_info(&self) -> ServerInfo {
         let protocol_version = Some(format!("{}.{}", self.version.major, self.version.minor));
         let agent = self.server_agent.clone();
-        let (product, version) = match agent.as_deref() {
-            Some(raw) if raw.to_ascii_lowercase().contains("memgraph") => {
-                // Memgraph reports e.g. "Neo4j/5.11.0 compatible graph database server - Memgraph"
-                // or "Memgraph/2.20.0"; avoid reporting the Neo4j compatibility string as Memgraph's version.
-                let ver = raw.split_once('/').and_then(|(prefix, rest)| {
-                    prefix
-                        .trim()
-                        .eq_ignore_ascii_case("memgraph")
-                        .then(|| rest.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                });
-                (Some("Memgraph".to_string()), ver)
-            }
-            Some(raw) => match raw.split_once('/') {
-                Some((prod, ver)) => (
-                    (!prod.trim().is_empty()).then(|| prod.trim().to_string()),
-                    (!ver.trim().is_empty()).then(|| ver.trim().to_string()),
-                ),
-                None => (
-                    (!raw.trim().is_empty()).then(|| raw.trim().to_string()),
-                    None,
-                ),
-            },
-            None => (None, None),
-        };
+        let (product, version) =
+            server_product_and_version(agent.as_deref(), self.server_connection_id.as_deref());
         ServerInfo {
             product,
             version,
@@ -2757,7 +2906,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncConnection for BoltCo
 
     async fn close(&mut self) -> Result<()> {
         if self.is_valid {
-            let _ = self.send_request(&BoltRequest::Goodbye).await;
+            // FalkorDB 4.x stops accepting new Bolt connections after GOODBYE;
+            // closing the socket directly lets the next client handshake.
+            if !self.is_falkordb() {
+                let _ = self.send_request(&BoltRequest::Goodbye).await;
+            }
             self.is_valid = false;
         }
         Ok(())
@@ -2876,5 +3029,156 @@ mod tests {
             "Accessor type READ and query type WRITE are misaligned!",
         );
         assert!(matches!(err_memgraph, NetError::ReadOnlyViolation(_)));
+    }
+
+    #[test]
+    fn server_product_detects_falkordb_from_a_uuid_connection_id() {
+        assert_eq!(
+            server_product_and_version(
+                Some("Neo4j/5.13.0"),
+                Some("b6f1f089-fc05-472f-a5c5-dccf08c26c8e")
+            ),
+            (Some("FalkorDB".to_string()), None)
+        );
+        assert_eq!(
+            server_product_and_version(Some("Neo4j/5.26.33"), Some("bolt-506341")),
+            (Some("Neo4j".to_string()), Some("5.26.33".to_string()))
+        );
+        assert_eq!(
+            server_product_and_version(Some("Neo4j/2026.04.0"), Some("bolt-153460")),
+            (Some("Neo4j".to_string()), Some("2026.04.0".to_string()))
+        );
+        assert_eq!(
+            server_product_and_version(
+                Some("Neo4j/v5.11.0 compatible graph database server - Memgraph"),
+                Some("bolt-1")
+            ),
+            (Some("Memgraph".to_string()), None)
+        );
+        assert_eq!(
+            server_product_and_version(Some("Memgraph/2.20.0"), Some("bolt-1")),
+            (Some("Memgraph".to_string()), Some("2.20.0".to_string()))
+        );
+        assert_eq!(
+            server_product_and_version(Some("FalkorDB/4.14.0"), Some("bolt-1")),
+            (Some("FalkorDB".to_string()), Some("4.14.0".to_string()))
+        );
+        assert_eq!(
+            server_product_and_version(
+                Some("Neo4j/5.13.1"),
+                Some("b6f1f089-fc05-472f-a5c5-dccf08c26c8e")
+            ),
+            (Some("FalkorDB".to_string()), None)
+        );
+        assert_eq!(
+            server_product_and_version(
+                Some("Neo4j/5.26.33"),
+                Some("b6f1f089-fc05-472f-a5c5-dccf08c26c8e")
+            ),
+            (Some("Neo4j".to_string()), Some("5.26.33".to_string()))
+        );
+        assert_eq!(
+            server_product_and_version(
+                Some("Neo4j/2026.04.0"),
+                Some("b6f1f089-fc05-472f-a5c5-dccf08c26c8e")
+            ),
+            (Some("Neo4j".to_string()), Some("2026.04.0".to_string()))
+        );
+        assert_eq!(
+            server_product_and_version(
+                Some("SomeDB/1.0"),
+                Some("b6f1f089-fc05-472f-a5c5-dccf08c26c8e")
+            ),
+            (Some("SomeDB".to_string()), Some("1.0".to_string()))
+        );
+        assert_eq!(
+            server_product_and_version(
+                Some("Neo4j/5.13.0"),
+                Some("b6f1f089-fc05-472f-a5c5-dccf08c26c8e")
+            ),
+            (Some("FalkorDB".to_string()), None)
+        );
+        assert_eq!(
+            server_product_and_version(Some("Neo4j/5.13.0"), Some("bolt-1")),
+            (Some("Neo4j".to_string()), Some("5.13.0".to_string()))
+        );
+    }
+
+    #[test]
+    fn falkordb_over_bolt_read_only_rejects_mutations_client_side() {
+        let (client_io, _server_io) = tokio::io::duplex(64);
+        let mut conn = BoltConnection::from_stream(client_io, BoltVersion { major: 5, minor: 4 });
+        conn.server_agent = Some("Neo4j/5.13.0".to_string());
+        conn.server_connection_id = Some("b6f1f089-fc05-472f-a5c5-dccf08c26c8e".to_string());
+        conn.read_only = true;
+        for statement in [
+            "CREATE (n:ZzReadOnly)",
+            "MERGE (n:ZzReadOnly)",
+            "MATCH (n:ZzReadOnly) SET n.x = 1",
+            "MATCH (n:ZzReadOnly) DELETE n",
+        ] {
+            let error = conn.check_read_only_mutation(statement, true).unwrap_err();
+            assert!(
+                matches!(error, NetError::ReadOnlyViolation(_)),
+                "{statement}: {error}"
+            );
+        }
+        for statement in [
+            "MATCH (n:ZzReadOnly) RETURN n",
+            "RETURN 1 AS x",
+            "CALL db.labels()",
+        ] {
+            conn.check_read_only_mutation(statement, true)
+                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+        }
+        conn.check_read_only_mutation("CREATE (n:ZzReadOnly)", false)
+            .expect("writable connection allows writes");
+        conn.server_agent = Some("Neo4j/5.26.33".to_string());
+        conn.server_connection_id = Some("b6f1f089-fc05-472f-a5c5-dccf08c26c8e".to_string());
+        conn.check_read_only_mutation("CREATE (n:ZzReadOnly)", true)
+            .expect("a trusted Neo4j agent keeps server-side read mode");
+        conn.server_agent = Some("Memgraph/2.20.0".to_string());
+        conn.server_connection_id = Some("bolt-1".to_string());
+        conn.check_read_only_mutation("CREATE (n:ZzReadOnly)", true)
+            .expect("a trusted Memgraph agent keeps server-side read mode");
+        for agent in [Some("SomeDB/1.0"), Some("SomeDB"), None, Some("")] {
+            conn.server_agent = agent.map(str::to_string);
+            conn.server_connection_id = Some("bolt-1".to_string());
+            for statement in [
+                "CREATE (n:ZzReadOnly)",
+                "MERGE (n:ZzReadOnly)",
+                "MATCH (n:ZzReadOnly) SET n.x = 1",
+                "MATCH (n:ZzReadOnly) DELETE n",
+            ] {
+                let error = conn.check_read_only_mutation(statement, true).unwrap_err();
+                assert!(
+                    matches!(error, NetError::ReadOnlyViolation(_)),
+                    "{agent:?} {statement}: {error}"
+                );
+                assert!(
+                    !error.to_string().contains("FalkorDB"),
+                    "{agent:?} {statement}: {error}"
+                );
+            }
+            conn.check_read_only_mutation("MATCH (n:ZzReadOnly) RETURN n", true)
+                .unwrap_or_else(|error| panic!("{agent:?}: {error}"));
+        }
+    }
+
+    #[test]
+    fn uuid_connection_id_requires_the_canonical_hyphenated_shape() {
+        assert!(is_uuid_connection_id(
+            "ca6988da-2f30-44d4-a140-331a199f0a0c"
+        ));
+        assert!(!is_uuid_connection_id("bolt-506341"));
+        assert!(!is_uuid_connection_id(
+            "ca6988da2f3044d4a140331a199f0a0c1234"
+        ));
+        assert!(!is_uuid_connection_id(
+            "ca6988da-2f30-44d4-a140-331a199f0a0g"
+        ));
+        assert!(!is_uuid_connection_id(
+            "ca6988da-2f30-44d4-a140-331a199f0a0"
+        ));
     }
 }

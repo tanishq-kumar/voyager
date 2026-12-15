@@ -633,6 +633,12 @@ class NativeClient:
     TLS is chosen by the URI: ``bolt+s://``, ``bolt+ssc://``, ``rediss://`` and PostgreSQL
     ``?sslmode=...``, with ``tls_ca_file`` (``sslrootcert``), ``tls_cert_file`` (``sslcert``),
     ``tls_key_file`` (``sslkey``) and ``tls_server_name`` query parameters.
+
+    A per-call ``read_only=True`` statement option, and a transaction opened with
+    ``begin_transaction_sync(read_only=True)`` or ``begin_transaction(read_only=True)`` on a
+    writable client, apply the client-side mutation check unless the server product is
+    positively recognised as Neo4j or Memgraph and Voyager opened the session or transaction
+    in that engine's enforced read mode.
     """
 
     def __init__(
@@ -756,7 +762,12 @@ class NativeClient:
     async def close_async(self) -> None: ...
 
 class NativeTransaction:
-    """Native explicit database transaction holding one pooled connection."""
+    """Native explicit database transaction holding one pooled connection.
+
+    Statements inside a transaction opened with ``read_only=True`` keep the client-side
+    mutation check on products that do not positively enforce Bolt read mode; recognised
+    Neo4j and Memgraph transactions opened in read mode rely on server enforcement.
+    """
 
     @property
     def state(self) -> str: ...

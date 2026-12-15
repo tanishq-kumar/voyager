@@ -15,6 +15,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use voyager_drivers::introspect::IntrospectOptions;
 use voyager_drivers::uri::ParsedUri;
+use voyager_drivers::{CompiledQueryDriverExt, ParamValue};
+use voyager_ogm::ast::LiteralValue;
+use voyager_ogm::builder::QueryBuilder;
+use voyager_ogm::compile::{CompileOptions, Dialect};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_voyager")
@@ -34,6 +38,18 @@ fn is_reachable(port: u16) -> bool {
         .any(|address| TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_ok())
 }
 
+fn live_required() -> bool {
+    matches!(
+        std::env::var("VOYAGER_LIVE_REQUIRED")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
 /// A name prefix unique to this test run.
 fn unique_prefix(tag: &str) -> String {
     let nanos = SystemTime::now()
@@ -45,6 +61,18 @@ fn unique_prefix(tag: &str) -> String {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn compile_falkordb(
+    build: impl FnOnce(&mut QueryBuilder),
+) -> (String, HashMap<String, ParamValue>) {
+    let mut builder = QueryBuilder::new();
+    build(&mut builder);
+    let compiled = builder
+        .compile(Dialect::FalkorDb, &CompileOptions::default())
+        .expect("compile");
+    let params = compiled.driver_params().expect("driver params");
+    (compiled.statement, params)
 }
 
 /// Runs `voyager introspect --format json` and parses stdout.
@@ -485,6 +513,110 @@ async fn live_introspect_falkordb() {
     assert_eq!(
         node(&cli, &movie)["properties"]["title"]["indexed"],
         true,
+        "{cli:#}"
+    );
+}
+
+#[tokio::test]
+async fn live_introspect_falkordb_over_bolt() {
+    use voyager_drivers::{AsyncConnection, BoltConnection, ConnectionConfig};
+
+    if !is_reachable(7689) {
+        let message = format!("Live FalkorDB Bolt is not reachable on {}:7689", host());
+        assert!(
+            !live_required(),
+            "VOYAGER_LIVE_REQUIRED is set, refusing to skip: {message}"
+        );
+        eprintln!("[SKIP] {message}");
+        return;
+    }
+    let unique = unique_prefix("FkBolt");
+    let person = format!("{unique}Person");
+    let knows = format!("{unique}Knows");
+    let prefix = unique;
+    let uri = format!("bolt://{}:7689", host());
+
+    let config = ConnectionConfig::from_uri(uri.clone());
+    let mut connection = match BoltConnection::connect(&config).await {
+        Ok(connection) => connection,
+        Err(error) => {
+            let message = format!(
+                "FalkorDB Bolt on {}:7689 accepts TCP but not a Bolt session: {error}",
+                host()
+            );
+            assert!(
+                !live_required(),
+                "VOYAGER_LIVE_REQUIRED is set, refusing to skip: {message}"
+            );
+            eprintln!("[SKIP] {message}");
+            return;
+        }
+    };
+    let (create_statement, create_params) = compile_falkordb(|builder| {
+        builder
+            .create()
+            .node_with_props(
+                Some("a"),
+                vec![person.clone()],
+                vec![
+                    ("email", LiteralValue::String("a".to_string())),
+                    ("name", LiteralValue::String("A".to_string())),
+                    ("age", LiteralValue::Int64(1)),
+                ],
+            )
+            .to_with_props(
+                vec![knows.clone()],
+                None::<String>,
+                vec![("since", 2020i64)],
+            )
+            .node_with_props(
+                Some("b"),
+                vec![person.clone()],
+                vec![
+                    ("email", LiteralValue::String("b".to_string())),
+                    ("name", LiteralValue::String("B".to_string())),
+                    ("age", LiteralValue::Int64(2)),
+                ],
+            );
+    });
+    connection
+        .execute(&create_statement, &create_params)
+        .await
+        .unwrap_or_else(|error| panic!("{create_statement}: {error}"));
+    let _ = connection.close().await;
+
+    let cli = cli_json(&["--uri", &uri], &[]);
+    let library = library_json(&uri).await;
+
+    let (cleanup_statement, cleanup_params) = compile_falkordb(|builder| {
+        builder.match_node(Some("n"), vec![person.clone()]);
+        builder.detach_delete(vec!["n"]);
+    });
+    let mut cleanup = BoltConnection::connect(&config).await.expect("reconnect");
+    cleanup
+        .execute(&cleanup_statement, &cleanup_params)
+        .await
+        .unwrap_or_else(|error| panic!("{cleanup_statement}: {error}"));
+    let _ = cleanup.close().await;
+
+    let raw_cli = cli.clone().expect("cli");
+    assert_eq!(raw_cli["source"]["protocol"], "bolt");
+    let cli = own(&raw_cli, &prefix);
+    let library = own(&library.expect("library"), &prefix);
+    assert_eq!(cli, library, "CLI JSON must equal the library result");
+    assert_eq!(cli["schema_version"], 1);
+    assert_eq!(cli["source"]["kind"], "observed");
+    assert_eq!(cli["source"]["engine"], "falkordb");
+    assert_eq!(cli["source"]["database"], Value::Null);
+    assert_eq!(cli["source"]["server_version"], Value::Null);
+    assert_eq!(cli["confidence"], "sampled");
+    let props = &node(&cli, &person)["properties"];
+    assert_eq!(props["email"]["type"], "STRING", "{cli:#}");
+    assert_eq!(props["name"]["type"], "STRING", "{cli:#}");
+    assert_eq!(props["age"]["type"], "INTEGER", "{cli:#}");
+    assert_eq!(
+        relationship(&cli, &knows)["properties"]["since"]["type"],
+        "INTEGER",
         "{cli:#}"
     );
 }

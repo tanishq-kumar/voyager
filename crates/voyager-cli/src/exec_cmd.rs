@@ -146,7 +146,7 @@ struct QueryInputArgs {
 /// Per-invocation guardrail flags shared by `exec`, `explain` and `shell`.
 #[derive(Args, Debug, Default, Clone, Copy)]
 pub(crate) struct GuardrailArgs {
-    /// Enforce wire-level read-only access (can only tighten a read-only profile)
+    /// Enforce read-only access (wire-level where supported, client-side mutation rejection on FalkorDB over Bolt and on any Bolt server whose product is not positively recognised as Neo4j or Memgraph; can only tighten a read-only profile)
     #[arg(long)]
     pub(crate) read_only: bool,
 
@@ -332,6 +332,14 @@ pub(crate) fn engine_product(
     }
 }
 
+fn is_connect_handshake_timeout(error: &voyager_drivers::NetError) -> bool {
+    matches!(
+        error,
+        voyager_drivers::NetError::Timeout(message)
+            if message.starts_with("Connection or handshake")
+    )
+}
+
 pub(crate) async fn run_exec(
     args: ExecArgs,
     env_file: Option<PathBuf>,
@@ -394,22 +402,6 @@ pub(crate) async fn run_exec(
         exec_options = exec_options.with_read_only(true);
     }
 
-    // Resolve the server product before streaming so the JSON document can name
-    // both the wire protocol and the detected engine.
-    let server_info = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(cancellation_failure("exec")),
-        info = client.server_info() => info.ok(),
-    };
-    let meta = ExecutionMeta {
-        engine: engine_product(
-            resolved.parsed.protocol,
-            connection_uses_age(&resolved),
-            server_info.as_ref(),
-        ),
-        protocol: protocol_label(resolved.parsed.protocol),
-    };
-
     // The output cap is not a wire fetch size: a large --limit keeps the same
     // safe pull size and reads further chunks. Drivers also clamp defensively.
     let fetch_size = cap
@@ -417,16 +409,48 @@ pub(crate) async fn run_exec(
         .filter(|cap| *cap > 0)
         .map(|rows| rows.min(voyager_drivers::MAX_STREAM_FETCH_SIZE))
         .unwrap_or(voyager_drivers::DEFAULT_STREAM_FETCH_SIZE);
+    let open_stream = async {
+        match client
+            .stream_with_options(
+                &input.statement,
+                &input.params,
+                StreamOptions::new(fetch_size),
+                &exec_options,
+            )
+            .await
+        {
+            // A connection that stalls during the Bolt handshake has not sent
+            // the statement yet; retry once on a fresh pooled connection.
+            Err(error) if is_connect_handshake_timeout(&error) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                client
+                    .stream_with_options(
+                        &input.statement,
+                        &input.params,
+                        StreamOptions::new(fetch_size),
+                        &exec_options,
+                    )
+                    .await
+            }
+            other => other,
+        }
+    };
     let mut stream = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(cancellation_failure("exec")),
-        stream = client.stream_with_options(
-            &input.statement,
-            &input.params,
-            StreamOptions::new(fetch_size),
-            &exec_options,
-        ) => stream
+        stream = open_stream => stream
             .map_err(|error| net_failure_with_statement("exec", error, &input.statement))?,
+    };
+    // Report the product from the connection that opened the statement stream,
+    // not from a separate pre-flight connection that can stall or fail.
+    let server_info = stream.server_info();
+    let meta = ExecutionMeta {
+        engine: engine_product(
+            resolved.parsed.protocol,
+            connection_uses_age(&resolved),
+            Some(&server_info),
+        ),
+        protocol: protocol_label(resolved.parsed.protocol),
     };
 
     let result = write_rows_with_meta(
@@ -868,7 +892,11 @@ fn governance_syntax(connection: &ResolvedConnection) -> GovernanceSyntax {
 /// is sent to an engine.
 ///
 /// Read-only profiles reject statements the lexical classifier recognizes as
-/// mutating (the server still enforces read-only mode for anything else).
+/// mutating. On other engines the server still enforces read-only mode for
+/// anything else; on FalkorDB over Bolt the driver also rejects recognized
+/// mutations client-side because the listener ignores Bolt read mode. Because
+/// the classifier is lexical, identifiers spelled like mutation keywords are
+/// refused too.
 /// Protected profiles classify the statement by the target engine's syntax and
 /// refuse destructive or unrecognized statements.
 pub(crate) fn enforce_raw_governance(
@@ -1759,14 +1787,31 @@ pub(crate) async fn explain_plan(
             explain_falkordb(connection, input, analyze, options).await
         }
         voyager_drivers::DatabaseProtocol::Bolt => {
+            if !analyze && explicit_falkordb_dialect(connection) {
+                return Err(falkordb_bolt_explain_unsupported());
+            }
+            let mut conn = connect_plan_connection(connection).await?;
+            let server_info = conn.server_info();
+            if !analyze && is_falkordb_server_info(&server_info) {
+                let _ = conn.close().await;
+                return Err(falkordb_bolt_explain_unsupported());
+            }
             let statement = format!(
                 "{} {}",
                 if analyze { "PROFILE" } else { "EXPLAIN" },
                 input.statement
             );
-            let (rows, summary_plan, server_info) =
-                execute_plan_rows(connection, &statement, &input.params, options, false, false)
-                    .await?;
+            let result = execute_plan_statement(
+                &mut *conn,
+                &statement,
+                &input.params,
+                options,
+                false,
+                false,
+            )
+            .await;
+            let _ = conn.close().await;
+            let (rows, summary_plan) = result?;
             let plan = if let Some(plan) = summary_plan {
                 serde_json::from_str(&plan).unwrap_or(Value::Null)
             } else {
@@ -1863,22 +1908,33 @@ fn is_explain_tx_control(tokens: &[voyager_ogm::migrations::SqlToken<'_>]) -> bo
     false
 }
 
-async fn execute_plan_rows(
+fn explicit_falkordb_dialect(connection: &ResolvedConnection) -> bool {
+    connection
+        .cfg
+        .effective
+        .dialect
+        .parse::<voyager_ogm::Dialect>()
+        .is_ok_and(|dialect| matches!(dialect, voyager_ogm::Dialect::FalkorDb))
+}
+
+fn is_falkordb_server_info(info: &ServerInfo) -> bool {
+    info.product
+        .as_deref()
+        .is_some_and(|product| product.eq_ignore_ascii_case("FalkorDB"))
+}
+
+fn falkordb_bolt_explain_unsupported() -> Failure {
+    Failure::new(
+        voyager_ogm::ErrorCode::UnsupportedFeature,
+        "FalkorDB over Bolt has no plan-only EXPLAIN; use the redis:// URI for GRAPH.EXPLAIN",
+    )
+    .with_command("explain")
+}
+
+async fn connect_plan_connection(
     connection: &ResolvedConnection,
-    statement: &str,
-    params: &HashMap<String, ParamValue>,
-    options: &ExecuteOptions,
-    rollback_after: bool,
-    single_statement_protocol: bool,
-) -> Result<
-    (
-        Vec<Vec<voyager_drivers::ResultValue>>,
-        Option<String>,
-        ServerInfo,
-    ),
-    Failure,
-> {
-    let mut conn = voyager_drivers::connect_any_with_options(
+) -> Result<Box<dyn AsyncConnection>, Failure> {
+    voyager_drivers::connect_any_with_options(
         &connection.parsed.raw,
         ConnectOptions {
             age: connection_uses_age(connection),
@@ -1888,10 +1944,18 @@ async fn execute_plan_rows(
         },
     )
     .await
-    .map_err(|error| net_failure("explain", error))?;
-    let server_info = conn.server_info();
+    .map_err(|error| net_failure("explain", error))
+}
+
+async fn execute_plan_statement(
+    conn: &mut dyn AsyncConnection,
+    statement: &str,
+    params: &HashMap<String, ParamValue>,
+    options: &ExecuteOptions,
+    rollback_after: bool,
+    single_statement_protocol: bool,
+) -> Result<(Vec<Vec<voyager_drivers::ResultValue>>, Option<String>), Failure> {
     if rollback_after && let Err(error) = conn.begin_transaction().await {
-        let _ = conn.close().await;
         return Err(net_failure("explain", error));
     }
     let exec_res = if single_statement_protocol {
@@ -1909,13 +1973,43 @@ async fn execute_plan_rows(
                 .result_rows
                 .map(|rows| (*rows).clone())
                 .unwrap_or_default();
-            (rows, plan, server_info)
+            (rows, plan)
         });
     if rollback_after {
         let _ = conn.rollback_transaction().await;
     }
-    let _ = conn.close().await;
     result
+}
+
+async fn execute_plan_rows(
+    connection: &ResolvedConnection,
+    statement: &str,
+    params: &HashMap<String, ParamValue>,
+    options: &ExecuteOptions,
+    rollback_after: bool,
+    single_statement_protocol: bool,
+) -> Result<
+    (
+        Vec<Vec<voyager_drivers::ResultValue>>,
+        Option<String>,
+        ServerInfo,
+    ),
+    Failure,
+> {
+    let mut conn = connect_plan_connection(connection).await?;
+    let server_info = conn.server_info();
+    let result = execute_plan_statement(
+        &mut *conn,
+        statement,
+        params,
+        options,
+        rollback_after,
+        single_statement_protocol,
+    )
+    .await;
+    let _ = conn.close().await;
+    let (rows, plan) = result?;
+    Ok((rows, plan, server_info))
 }
 
 fn plan_cells(row: Vec<voyager_drivers::ResultValue>) -> Vec<Value> {
@@ -2715,6 +2809,32 @@ mod tests {
     }
 
     #[test]
+    fn falkordb_bolt_explain_refusal_is_unsupported_feature() {
+        let error = falkordb_bolt_explain_unsupported();
+        assert_eq!(error.error_code, voyager_ogm::ErrorCode::UnsupportedFeature);
+        assert_eq!(
+            error.message,
+            "FalkorDB over Bolt has no plan-only EXPLAIN; use the redis:// URI for GRAPH.EXPLAIN"
+        );
+        let falkordb = connection_from_config(
+            "[profiles.p]\nuri = \"bolt://localhost\"\ndialect = \"falkordb\"\n",
+        );
+        assert!(explicit_falkordb_dialect(&falkordb));
+        let cypher = connection_from_config(
+            "[profiles.p]\nuri = \"bolt://localhost\"\ndialect = \"cypher\"\n",
+        );
+        assert!(!explicit_falkordb_dialect(&cypher));
+        assert!(is_falkordb_server_info(&ServerInfo {
+            product: Some("FalkorDB".to_string()),
+            ..Default::default()
+        }));
+        assert!(!is_falkordb_server_info(&ServerInfo {
+            product: Some("Neo4j".to_string()),
+            ..Default::default()
+        }));
+    }
+
+    #[test]
     fn compiled_analyze_governance_treats_unknown_mutation_as_mutating() {
         let connection =
             connection_from_config("[profiles.p]\nuri = \"bolt://localhost\"\nread_only = true\n");
@@ -3385,5 +3505,51 @@ mod tests {
             json!(["GRAPH.EXPLAIN text"])
         );
         assert_eq!(normalize_plan(Value::Null), json!([]));
+    }
+
+    #[test]
+    fn exec_retries_only_a_connect_handshake_timeout() {
+        let handshake = voyager_drivers::NetError::Timeout(
+            "Connection or handshake to Bolt server at host:7689 timed out after 10s".to_string(),
+        );
+        assert!(is_connect_handshake_timeout(&handshake));
+        let query =
+            voyager_drivers::NetError::Timeout("Query execution timed out after 10s".to_string());
+        assert!(!is_connect_handshake_timeout(&query));
+        let stream =
+            voyager_drivers::NetError::Timeout("Opening stream timed out after 10s".to_string());
+        assert!(!is_connect_handshake_timeout(&stream));
+        let other = voyager_drivers::NetError::ConnectionFailed(
+            "Connection or handshake failed".to_string(),
+        );
+        assert!(!is_connect_handshake_timeout(&other));
+    }
+
+    #[test]
+    fn exec_engine_label_uses_the_stream_server_product() {
+        let falkordb = ServerInfo {
+            product: Some("FalkorDB".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine_product(DatabaseProtocol::Bolt, false, Some(&falkordb)),
+            "falkordb"
+        );
+        let neo4j = ServerInfo {
+            product: Some("Neo4j".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine_product(DatabaseProtocol::Bolt, false, Some(&neo4j)),
+            "neo4j"
+        );
+        let unknown = ServerInfo {
+            product: Some("SomeDB".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine_product(DatabaseProtocol::Bolt, false, Some(&unknown)),
+            "neo4j"
+        );
     }
 }

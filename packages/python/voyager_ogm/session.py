@@ -3179,12 +3179,22 @@ class Session(_SessionBase):
             tx_metadata: Optional default transaction metadata mapping.
             bookmarks: Optional default causal consistency bookmarks.
             read_only: Reject mutating queries client-side and enforce read-only access at
-                the wire level (Bolt ``mode: "r"``, PostgreSQL read-only transactions,
-                FalkorDB ``GRAPH.RO_QUERY``). ``read_only`` is a guardrail, not a security
-                boundary: database-role permissions are the security boundary. Raw statement
-                strings are not keyword-scanned client-side; a backend that cannot enforce
-                read-only raises ``READ_ONLY_UNSUPPORTED`` at construction instead of running
-                writes.
+                the wire level (Bolt ``mode: "r"`` with an explicit read-only transaction
+                for Memgraph auto-commit statements and streams, PostgreSQL read-only
+                transactions, FalkorDB ``GRAPH.RO_QUERY`` over Redis). ``read_only`` is a
+                guardrail, not an authorization
+                boundary: database-role permissions are the authorization boundary. Raw statement
+                strings are not keyword-scanned client-side except on read-only Bolt
+                connections where the server product is not positively recognised as Neo4j
+                or Memgraph (including FalkorDB over Bolt and unrecognised or missing
+                products), on a native transaction opened with ``read_only=True`` on a
+                writable client, and on directly constructed read-only transactions, where
+                recognized mutations are refused with ``READ_ONLY_VIOLATION`` using the
+                same mutation classifier as the native driver; because that classifier is
+                lexical, identifiers spelled like mutation keywords (for example
+                ``n.create`` or ```Set```, including backticked spellings) are also refused.
+                A backend that cannot enforce read-only raises ``READ_ONLY_UNSUPPORTED`` at
+                construction instead of running writes.
             protected: Block destructive clauses (``DELETE``, ``DETACH DELETE``, ``REMOVE``,
                 known destructive procedures, and schema drops) unless
                 ``allow_destructive=True`` is also set. Raw statement strings are not
@@ -5116,12 +5126,22 @@ class AsyncSession(_SessionBase):
             tx_metadata: Optional default transaction metadata mapping.
             bookmarks: Optional default causal consistency bookmarks.
             read_only: Reject mutating queries client-side and enforce read-only access at
-                the wire level (Bolt ``mode: "r"``, PostgreSQL read-only transactions,
-                FalkorDB ``GRAPH.RO_QUERY``). ``read_only`` is a guardrail, not a security
-                boundary: database-role permissions are the security boundary. Raw statement
-                strings are not keyword-scanned client-side; a backend that cannot enforce
-                read-only raises ``READ_ONLY_UNSUPPORTED`` at construction instead of running
-                writes.
+                the wire level (Bolt ``mode: "r"`` with an explicit read-only transaction
+                for Memgraph auto-commit statements and streams, PostgreSQL read-only
+                transactions, FalkorDB ``GRAPH.RO_QUERY`` over Redis). ``read_only`` is a
+                guardrail, not an authorization
+                boundary: database-role permissions are the authorization boundary. Raw statement
+                strings are not keyword-scanned client-side except on read-only Bolt
+                connections where the server product is not positively recognised as Neo4j
+                or Memgraph (including FalkorDB over Bolt and unrecognised or missing
+                products), on a native transaction opened with ``read_only=True`` on a
+                writable client, and on directly constructed read-only transactions, where
+                recognized mutations are refused with ``READ_ONLY_VIOLATION`` using the
+                same mutation classifier as the native driver; because that classifier is
+                lexical, identifiers spelled like mutation keywords (for example
+                ``n.create`` or ```Set```, including backticked spellings) are also refused.
+                A backend that cannot enforce read-only raises ``READ_ONLY_UNSUPPORTED`` at
+                construction instead of running writes.
             protected: Block destructive clauses (``DELETE``, ``DETACH DELETE``, ``REMOVE``,
                 known destructive procedures, and schema drops) unless
                 ``allow_destructive=True`` is also set. Raw statement strings are not

@@ -360,6 +360,39 @@ def _neo4j_summary_to_voyager(summary: Any) -> QuerySummary | None:
     )
 
 
+def _is_canonical_uuid_connection_id(value: str | None) -> bool:
+    """Whether ``value`` is a canonical hyphenated UUID connection id."""
+    if value is None or len(value) != 36:
+        return False
+    hex_digits = "0123456789abcdefABCDEF"
+    return all(
+        char == "-" if index in (8, 13, 18, 23) else char in hex_digits
+        for index, char in enumerate(value)
+    )
+
+
+def _is_falkordb_compatibility_agent(agent: str | None) -> bool:
+    """Whether ``agent`` is FalkorDB's Neo4j 5.13 compatibility agent."""
+    if agent is None or "/" not in agent:
+        return False
+    prefix, version = agent.strip().split("/", 1)
+    if prefix.strip().lower() != "neo4j":
+        return False
+    version = version.strip()
+    patch = version.removeprefix("5.13.")
+    return version.startswith("5.13.") and bool(patch) and patch.isascii() and patch.isdigit()
+
+
+def _neo4j_server_connection_id(info: Any) -> str | None:
+    """Reads the HELLO ``connection_id`` recorded by the vendor ServerInfo."""
+    metadata = getattr(info, "_metadata", None)
+    if isinstance(metadata, Mapping):
+        connection_id = metadata.get("connection_id")
+        if isinstance(connection_id, str):
+            return connection_id
+    return None
+
+
 def _server_info_from_neo4j(info: Any) -> ServerInfo:
     """Maps a neo4j driver ServerInfo object into Voyager's ServerInfo."""
     if info is None:
@@ -373,6 +406,7 @@ def _server_info_from_neo4j(info: Any) -> ServerInfo:
         protocol_version = raw_proto
     else:
         protocol_version = None
+    connection_id = _neo4j_server_connection_id(info)
     product: str | None = None
     version: str | None = None
     if agent is not None:
@@ -382,6 +416,16 @@ def _server_info_from_neo4j(info: Any) -> ServerInfo:
                 prefix, rest = agent.split("/", 1)
                 if prefix.strip().lower() == "memgraph" and rest.strip():
                     version = rest.strip()
+        elif "falkor" in agent.lower():
+            product = "FalkorDB"
+            if "/" in agent:
+                _, rest = agent.split("/", 1)
+                if rest.strip():
+                    version = rest.strip()
+        elif _is_falkordb_compatibility_agent(agent) and _is_canonical_uuid_connection_id(
+            connection_id
+        ):
+            product = "FalkorDB"
         elif "/" in agent:
             prod, ver = agent.split("/", 1)
             product = prod.strip() or None
@@ -394,6 +438,75 @@ def _server_info_from_neo4j(info: Any) -> ServerInfo:
         protocol_version=protocol_version,
         agent=agent,
     )
+
+
+def _is_falkordb_server_info(info: ServerInfo) -> bool:
+    """Whether ``info`` reports the FalkorDB server product."""
+    product = info.product
+    return isinstance(product, str) and product.lower() == "falkordb"
+
+
+def _is_memgraph_server_info(info: ServerInfo) -> bool:
+    """Whether ``info`` reports the Memgraph server product."""
+    product = info.product
+    return isinstance(product, str) and product.lower() == "memgraph"
+
+
+def _bolt_read_only_client_check(info: ServerInfo) -> bool:
+    """Whether ``info`` needs the client-side read-only mutation check.
+
+    Only Neo4j and Memgraph enforce Bolt read mode. FalkorDB over Bolt, an
+    unrecognised product, and a missing or blank product fail closed instead of
+    assuming server enforcement.
+    """
+    product = info.product
+    if not isinstance(product, str):
+        return True
+    return product.strip().lower() not in ("neo4j", "memgraph")
+
+
+def _driver_server_info(driver: Any) -> ServerInfo:
+    """Reads ``ServerInfo`` from a Bolt driver that exposes ``get_server_info``."""
+    get_info = getattr(driver, "get_server_info", None)
+    if callable(get_info):
+        return _server_info_from_neo4j(get_info())
+    return ServerInfo()
+
+
+def _reject_bolt_read_only_mutation(
+    statement: str,
+    *,
+    client_side_check: bool,
+    product: str | None = None,
+) -> None:
+    """Rejects a recognized mutation when read-only enforcement is client-side."""
+    if not client_side_check:
+        return
+    from voyager_ogm._voyager_rs import classify_statement_mutations
+
+    info = classify_statement_mutations(statement)
+    if not bool(info.get("contains_mutation")):
+        return
+    raw_clause = info.get("mutation_clause")
+    clause = raw_clause if isinstance(raw_clause, str) and raw_clause else "mutation"
+    if isinstance(product, str) and product.lower() == "falkordb":
+        message = (
+            "FalkorDB over Bolt ignores Bolt read mode; "
+            f"mutating query ({clause}) is refused on a read-only connection"
+        )
+    else:
+        message = (
+            "read-only connection could not confirm server-enforced read mode; "
+            f"mutating query ({clause}) is refused client-side"
+        )
+    context: dict[str, Any] = {
+        "backend": "bridge",
+        "clause": clause,
+        "layer": "bridge",
+    }
+    if isinstance(product, str) and product.strip():
+        context["engine"] = product.lower()
+    raise ReadOnlyViolation(message, code="READ_ONLY_VIOLATION", context=context)
 
 
 def _bolt_bridge_result(
@@ -559,6 +672,16 @@ def _resolve_bolt_engine(engine: str | None = None, dialect: str | None = None) 
 class Neo4jBoltBridge:
     """Synchronous Neo4j / Memgraph Bolt protocol driver bridge.
 
+    On a read-only FalkorDB connection over Bolt, which ignores Bolt read mode,
+    on a read-only Bolt connection whose server product is not positively
+    recognised as Neo4j or Memgraph, and on a directly constructed read-only
+    transaction, recognized mutating statements are rejected client-side with
+    ``READ_ONLY_VIOLATION`` using the same lexical classifier as the native
+    driver; identifiers spelled like mutation keywords are also refused.
+    Memgraph read-only connections use an explicit read-only transaction for
+    auto-commit statements and streams; recognised Neo4j and Memgraph bridge
+    sessions rely on server-side read mode.
+
     Note:
         The synchronous ``neo4j`` Python driver has no cross-thread query
         cancellation hook. For mid-flight query cancellation across threads,
@@ -579,16 +702,43 @@ class Neo4jBoltBridge:
             driver: Neo4j driver instance.
             database: Optional target database name.
             engine: Optional Bolt engine name (``'neo4j'`` or ``'memgraph'``).
-            read_only: Use ``READ`` access mode on Bolt sessions.
+            read_only: Use ``READ`` access mode on Bolt sessions. On a FalkorDB
+                connection over Bolt, which ignores Bolt read mode, on a connection
+                whose server product is not positively recognised as Neo4j or
+                Memgraph, and on a directly constructed read-only transaction,
+                recognized mutating statements are refused client-side with
+                ``READ_ONLY_VIOLATION`` using the same lexical classifier as the
+                native driver; identifiers spelled like mutation keywords (for
+                example ``n.create`` or ````Set````, including backticked
+                spellings) are also refused. Reads still run. Memgraph uses an
+                explicit read-only transaction for auto-commit statements and
+                streams; recognised Neo4j and Memgraph bridge sessions rely on
+                server-side read mode.
         """
         self.driver = driver
         self.database = database
         self.engine = _resolve_bolt_engine(engine)
         self.read_only = bool(read_only)
+        self._read_only_policy_cache: tuple[str, bool, str | None] | None = None
 
     def _engine_name(self) -> str:
         """Returns `'memgraph'` for Memgraph Bolt bridges and `'neo4j'` otherwise."""
         return _resolve_bolt_engine(getattr(self, "engine", None), getattr(self, "dialect", None))
+
+    def _read_only_policy(self) -> tuple[str, bool, str | None]:
+        """Returns the effective engine, client-side check, and server product."""
+        engine = self._engine_name()
+        if not self.read_only:
+            return engine, False, None
+        cached = getattr(self, "_read_only_policy_cache", None)
+        if cached is not None:
+            return cached
+        info = self.server_info()
+        if engine != "memgraph" and _is_memgraph_server_info(info):
+            engine = "memgraph"
+        policy = (engine, _bolt_read_only_client_check(info), info.product)
+        self._read_only_policy_cache = policy
+        return policy
 
     def _bolt_option_policy(
         self,
@@ -597,8 +747,10 @@ class Neo4jBoltBridge:
         timeout: float | None = None,
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
+        engine: str | None = None,
     ) -> tuple[str | None, float | None, dict[str, Any] | None, tuple[str, ...] | None]:
-        engine = self._engine_name()
+        if engine is None:
+            engine = self._engine_name()
         if engine == "memgraph":
             return apply_bridge_options(
                 engine,
@@ -629,11 +781,16 @@ class Neo4jBoltBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Executes a Cypher statement over Neo4j Bolt session."""
+        engine, client_side_check, product = self._read_only_policy()
+        _reject_bolt_read_only_mutation(
+            statement, client_side_check=client_side_check, product=product
+        )
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            engine=engine,
         )
         effective_db = db if db is not None else self.database
         session_kwargs: dict[str, Any] = {}
@@ -644,7 +801,6 @@ class Neo4jBoltBridge:
         bms_config = _neo4j_bookmarks(bms)
         if bms_config is not None:
             session_kwargs["bookmarks"] = bms_config
-        engine = self._engine_name()
         with self.driver.session(**session_kwargs) as session:
             if self.read_only and engine == "memgraph":
                 # Memgraph ignores mode="r" on auto-commit RUN; explicit BEGIN enforces it.
@@ -687,12 +843,17 @@ class Neo4jBoltBridge:
         ``stream.summary`` once the stream is exhausted or closed. On Neo4j,
         ``timeout`` bounds the server-side transaction lifetime of the stream.
         """
-        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
+        engine, client_side_check, product = self._read_only_policy()
+        validate_pagination_parameters(statement, parameters, dialect=engine)
+        _reject_bolt_read_only_mutation(
+            statement, client_side_check=client_side_check, product=product
+        )
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            engine=engine,
         )
         fetch_size = max(1, int(fetch_size))
         effective_db = db if db is not None else self.database
@@ -706,7 +867,6 @@ class Neo4jBoltBridge:
             session_kwargs["bookmarks"] = bms_config
         session = self.driver.session(fetch_size=fetch_size, **session_kwargs)
         query_arg = _build_neo4j_query(statement, tx_metadata=meta, timeout=to)
-        engine = self._engine_name()
         read_only_tx = None
         if self.read_only and engine == "memgraph":
             # Memgraph ignores mode="r" on auto-commit RUN; explicit BEGIN enforces it.
@@ -926,21 +1086,25 @@ class Neo4jBoltBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> Neo4jBoltTransaction:
         """Begins an explicit Bolt transaction and leases one driver session."""
+        engine, client_side_check, _product = self._read_only_policy()
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            engine=engine,
         )
         effective_db = db if db is not None else self.database
         return Neo4jBoltTransaction(
             self.driver,
             effective_db,
-            engine=self._engine_name(),
+            engine=engine,
             timeout=to,
             tx_metadata=meta,
             bookmarks=bms,
             read_only=self.read_only,
+            falkordb_read_only=client_side_check,
+            _server_enforced_read_only=self.read_only and not client_side_check,
         )
 
     def close(self) -> None:
@@ -967,10 +1131,28 @@ class Neo4jBoltTransaction:
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         read_only: bool = False,
+        falkordb_read_only: bool = False,
+        _server_enforced_read_only: bool = False,
     ) -> None:
         self._engine = _resolve_bolt_engine(engine)
         self._database = database
         self._timeout = timeout
+        client_side_check = bool(falkordb_read_only)
+        product: str | None = None
+        if read_only or client_side_check:
+            info = _driver_server_info(driver)
+            if read_only and self._engine != "memgraph" and _is_memgraph_server_info(info):
+                self._engine = "memgraph"
+            product = info.product
+            if read_only:
+                if _server_enforced_read_only:
+                    client_side_check = client_side_check or _bolt_read_only_client_check(info)
+                else:
+                    # A directly constructed wrapper is caller-supplied, so the client
+                    # check always runs even when the server reports Neo4j or Memgraph.
+                    client_side_check = True
+        self._bolt_read_only = client_side_check
+        self._read_only_product = product
         session_kwargs: dict[str, Any] = {}
         if database:
             session_kwargs["database"] = database
@@ -1109,6 +1291,11 @@ class Neo4jBoltTransaction:
                 "Cannot execute query on inactive transaction", engine=self._engine_name()
             )
         self._ensure_no_open_stream()
+        _reject_bolt_read_only_mutation(
+            statement,
+            client_side_check=self._bolt_read_only,
+            product=self._read_only_product,
+        )
         validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
         self._reject_statement_options(
             database=database,
@@ -1190,6 +1377,11 @@ class Neo4jBoltTransaction:
             bookmarks=bookmarks,
         )
         engine = self._engine_name()
+        _reject_bolt_read_only_mutation(
+            statement,
+            client_side_check=self._bolt_read_only,
+            product=self._read_only_product,
+        )
         try:
             return _bolt_execute(self._tx.run, statement, parameters, engine=engine)
         except BaseException:
@@ -1267,16 +1459,28 @@ class Neo4jBoltTransaction:
                 batch_list = batches or []
                 total_batches = len(batch_list)
                 for b in batch_list:
+                    _reject_bolt_read_only_mutation(
+                        statement,
+                        client_side_check=self._bolt_read_only,
+                        product=self._read_only_product,
+                    )
                     total_records += len(b.get("batch", []))
                     self._tx.run(statement, _adapt_bolt_parameters(b))
             else:
                 statement = plan_or_statement.statement
                 for batch_item in plan_or_statement:
+                    _reject_bolt_read_only_mutation(
+                        batch_item.statement,
+                        client_side_check=self._bolt_read_only,
+                        product=self._read_only_product,
+                    )
                     total_batches += 1
                     total_records += len(batch_item.parameters.get("batch", []))
                     self._tx.run(
                         batch_item.statement, _adapt_bolt_parameters(batch_item.parameters)
                     )
+        except ReadOnlyViolation:
+            raise
         except BaseException:
             self._mark_failed()
             raise
@@ -1358,7 +1562,18 @@ class Neo4jBoltTransaction:
 
 
 class AsyncNeo4jBoltBridge:
-    """Asynchronous Neo4j / Memgraph Bolt protocol driver bridge."""
+    """Asynchronous Neo4j / Memgraph Bolt protocol driver bridge.
+
+    On a read-only FalkorDB connection over Bolt, which ignores Bolt read mode,
+    on a read-only Bolt connection whose server product is not positively
+    recognised as Neo4j or Memgraph, and on a directly constructed read-only
+    transaction, recognized mutating statements are rejected client-side with
+    ``READ_ONLY_VIOLATION`` using the same lexical classifier as the native
+    driver; identifiers spelled like mutation keywords are also refused.
+    Memgraph read-only connections use an explicit read-only transaction for
+    auto-commit statements and streams; recognised Neo4j and Memgraph bridge
+    sessions rely on server-side read mode.
+    """
 
     def __init__(
         self,
@@ -1374,16 +1589,43 @@ class AsyncNeo4jBoltBridge:
             driver: Async Neo4j driver instance.
             database: Optional target database name.
             engine: Optional Bolt engine name (``'neo4j'`` or ``'memgraph'``).
-            read_only: Use ``READ`` access mode on async Bolt sessions.
+            read_only: Use ``READ`` access mode on async Bolt sessions. On a
+                FalkorDB connection over Bolt, which ignores Bolt read mode, on a
+                connection whose server product is not positively recognised as
+                Neo4j or Memgraph, and on a directly constructed read-only
+                transaction, recognized mutating statements are refused
+                client-side with ``READ_ONLY_VIOLATION`` using the same lexical
+                classifier as the native driver; identifiers spelled like mutation
+                keywords (for example ``n.create`` or ````Set````, including
+                backticked spellings) are also refused. Reads still run. Memgraph
+                uses an explicit read-only transaction for auto-commit statements
+                and streams; recognised Neo4j and Memgraph bridge sessions rely on
+                server-side read mode.
         """
         self.driver = driver
         self.database = database
         self.engine = _resolve_bolt_engine(engine)
         self.read_only = bool(read_only)
+        self._read_only_policy_cache: tuple[str, bool, str | None] | None = None
 
     def _engine_name(self) -> str:
         """Returns `'memgraph'` for Memgraph Bolt bridges and `'neo4j'` otherwise."""
         return _resolve_bolt_engine(getattr(self, "engine", None), getattr(self, "dialect", None))
+
+    async def _read_only_policy(self) -> tuple[str, bool, str | None]:
+        """Returns the effective engine, client-side check, and server product."""
+        engine = self._engine_name()
+        if not self.read_only:
+            return engine, False, None
+        cached = getattr(self, "_read_only_policy_cache", None)
+        if cached is not None:
+            return cached
+        info = await self.server_info()
+        if engine != "memgraph" and _is_memgraph_server_info(info):
+            engine = "memgraph"
+        policy = (engine, _bolt_read_only_client_check(info), info.product)
+        self._read_only_policy_cache = policy
+        return policy
 
     def _bolt_option_policy(
         self,
@@ -1392,8 +1634,10 @@ class AsyncNeo4jBoltBridge:
         timeout: float | None = None,
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
+        engine: str | None = None,
     ) -> tuple[str | None, float | None, dict[str, Any] | None, tuple[str, ...] | None]:
-        engine = self._engine_name()
+        if engine is None:
+            engine = self._engine_name()
         if engine == "memgraph":
             return apply_bridge_options(
                 engine,
@@ -1424,11 +1668,16 @@ class AsyncNeo4jBoltBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Asynchronously executes Cypher statement over async Bolt session."""
+        engine, client_side_check, product = await self._read_only_policy()
+        _reject_bolt_read_only_mutation(
+            statement, client_side_check=client_side_check, product=product
+        )
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            engine=engine,
         )
         effective_db = db if db is not None else self.database
         session_kwargs: dict[str, Any] = {}
@@ -1439,7 +1688,6 @@ class AsyncNeo4jBoltBridge:
         bms_config = _neo4j_bookmarks(bms)
         if bms_config is not None:
             session_kwargs["bookmarks"] = bms_config
-        engine = self._engine_name()
         async with self.driver.session(**session_kwargs) as session:
             if self.read_only and engine == "memgraph":
                 async with await session.begin_transaction(
@@ -1480,12 +1728,17 @@ class AsyncNeo4jBoltBridge:
         Trailing ``ResultSummary`` metrics and notifications are attached to
         ``stream.summary`` once exhausted or closed.
         """
-        validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
+        engine, client_side_check, product = await self._read_only_policy()
+        validate_pagination_parameters(statement, parameters, dialect=engine)
+        _reject_bolt_read_only_mutation(
+            statement, client_side_check=client_side_check, product=product
+        )
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            engine=engine,
         )
         fetch_size = max(1, int(fetch_size))
         effective_db = db if db is not None else self.database
@@ -1499,7 +1752,6 @@ class AsyncNeo4jBoltBridge:
             session_kwargs["bookmarks"] = bms_config
         session = self.driver.session(fetch_size=fetch_size, **session_kwargs)
         query_arg = _build_neo4j_query(statement, tx_metadata=meta, timeout=to)
-        engine = self._engine_name()
         read_only_tx = None
         if self.read_only and engine == "memgraph":
             begin_kwargs = {} if to is None else {"timeout": float(to)}
@@ -1737,11 +1989,13 @@ class AsyncNeo4jBoltBridge:
         bookmarks: Sequence[str] | None = None,
     ) -> AsyncNeo4jBoltTransaction:
         """Begins an explicit async Bolt transaction and leases one driver session."""
+        engine, client_side_check, product = await self._read_only_policy()
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            engine=engine,
         )
         effective_db = db if db is not None else self.database
         session_kwargs: dict[str, Any] = {}
@@ -1770,9 +2024,11 @@ class AsyncNeo4jBoltBridge:
         return AsyncNeo4jBoltTransaction(
             session,
             tx,
-            engine=self._engine_name(),
+            engine=engine,
             database=effective_db,
             timeout=to,
+            falkordb_read_only=client_side_check,
+            server_product=product,
         )
 
     async def close(self) -> None:
@@ -1800,6 +2056,10 @@ class AsyncNeo4jBoltTransaction:
         engine: str | None = None,
         database: str | None = None,
         timeout: float | None = None,
+        read_only: bool = False,
+        falkordb_read_only: bool = False,
+        driver: Any = None,
+        server_product: str | None = None,
     ) -> None:
         """Initializes the transaction wrapper.
 
@@ -1809,15 +2069,47 @@ class AsyncNeo4jBoltTransaction:
             engine: Optional Bolt engine name (``'neo4j'`` or ``'memgraph'``).
             database: Database the transaction was begun against.
             timeout: Timeout the transaction was begun with.
+            read_only: Enforce the client-side read-only mutation check because
+                this directly constructed wrapper receives a caller-supplied session
+                and transaction that Voyager did not open in read mode. Applies
+                whatever the server product is; ``driver`` is only used to detect
+                Memgraph for the engine label and to report the product label.
+            falkordb_read_only: Reject recognized mutations client-side because
+                the transaction is read-only on FalkorDB over Bolt or the server
+                product is not positively recognised as Neo4j or Memgraph.
+            driver: Optional async Bolt driver used to detect the server product.
+            server_product: Optional already-detected server product label; kept
+                when ``driver`` is omitted or reports no product.
         """
         self._engine = _resolve_bolt_engine(engine)
         self._database = database
         self._timeout = timeout
+        self._read_only = bool(read_only)
+        self._driver = driver
+        self._bolt_read_only = bool(falkordb_read_only or read_only)
+        self._read_only_product = server_product
+        self._read_only_resolved = not self._read_only
         self._session = session
         self._tx = tx
         self._state = "ACTIVE"
         self._open_stream = False
         self._active_stream: Any = None
+
+    async def _resolve_read_only(self) -> None:
+        """Detects the server product before the first read-only statement."""
+        if self._read_only_resolved or not self._read_only:
+            return
+        info = ServerInfo()
+        if self._driver is not None:
+            get_info = getattr(self._driver, "get_server_info", None)
+            if callable(get_info):
+                info = _server_info_from_neo4j(await _await_if_needed(get_info()))
+        if self._engine != "memgraph" and _is_memgraph_server_info(info):
+            self._engine = "memgraph"
+        self._bolt_read_only = True
+        if info.product is not None:
+            self._read_only_product = info.product
+        self._read_only_resolved = True
 
     def _engine_name(self) -> str:
         """Returns `'memgraph'` for Memgraph transactions and `'neo4j'` otherwise."""
@@ -1943,6 +2235,12 @@ class AsyncNeo4jBoltTransaction:
                 "Cannot execute query on inactive transaction", engine=self._engine_name()
             )
         self._ensure_no_open_stream()
+        await self._resolve_read_only()
+        _reject_bolt_read_only_mutation(
+            statement,
+            client_side_check=self._bolt_read_only,
+            product=self._read_only_product,
+        )
         validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
         self._reject_statement_options(
             database=database,
@@ -2028,6 +2326,7 @@ class AsyncNeo4jBoltTransaction:
                 "Cannot execute query on inactive transaction", engine=self._engine_name()
             )
         self._ensure_no_open_stream()
+        await self._resolve_read_only()
         validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
         self._reject_statement_options(
             database=database,
@@ -2036,6 +2335,11 @@ class AsyncNeo4jBoltTransaction:
             bookmarks=bookmarks,
         )
         engine = self._engine_name()
+        _reject_bolt_read_only_mutation(
+            statement,
+            client_side_check=self._bolt_read_only,
+            product=self._read_only_product,
+        )
         try:
             return await _bolt_execute_async(self._tx.run, statement, parameters, engine=engine)
         except BaseException:
@@ -2102,6 +2406,7 @@ class AsyncNeo4jBoltTransaction:
                 "Cannot execute bulk plan on inactive transaction", engine=self._engine_name()
             )
         self._ensure_no_open_stream()
+        await self._resolve_read_only()
         start_time = time.perf_counter()
         statement = ""
         total_records = 0
@@ -2113,16 +2418,28 @@ class AsyncNeo4jBoltTransaction:
                 batch_list = batches or []
                 total_batches = len(batch_list)
                 for b in batch_list:
+                    _reject_bolt_read_only_mutation(
+                        statement,
+                        client_side_check=self._bolt_read_only,
+                        product=self._read_only_product,
+                    )
                     total_records += len(b.get("batch", []))
                     await self._tx.run(statement, _adapt_bolt_parameters(b))
             else:
                 statement = plan_or_statement.statement
                 for batch_item in plan_or_statement:
+                    _reject_bolt_read_only_mutation(
+                        batch_item.statement,
+                        client_side_check=self._bolt_read_only,
+                        product=self._read_only_product,
+                    )
                     total_batches += 1
                     total_records += len(batch_item.parameters.get("batch", []))
                     await self._tx.run(
                         batch_item.statement, _adapt_bolt_parameters(batch_item.parameters)
                     )
+        except ReadOnlyViolation:
+            raise
         except BaseException:
             self._mark_failed()
             raise

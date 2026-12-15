@@ -350,6 +350,7 @@ impl NativeClient {
         let (cursor, warnings) = conn
             .open_stream_with_options(query, params, &stream_options, &open_opts)
             .await?;
+        let server_info = conn.server_info();
         let leased = if cursor.is_server_streaming() {
             Some(conn)
         } else {
@@ -361,6 +362,7 @@ impl NativeClient {
             cursor,
             cancel_handle,
             warnings,
+            server_info,
         ))
     }
 

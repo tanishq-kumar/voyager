@@ -1,5 +1,5 @@
 //! Introspection for openCypher engines: Neo4j and Memgraph over Bolt, and
-//! FalkorDB over Redis.
+//! FalkorDB over Redis or Bolt.
 
 use async_trait::async_trait;
 
@@ -16,7 +16,6 @@ pub(crate) enum Flavor {
     Neo4j,
     #[cfg(feature = "bolt")]
     Memgraph,
-    #[cfg(feature = "redis")]
     FalkorDb,
 }
 
@@ -27,7 +26,6 @@ impl Flavor {
             Self::Neo4j => "neo4j",
             #[cfg(feature = "bolt")]
             Self::Memgraph => "memgraph",
-            #[cfg(feature = "redis")]
             Self::FalkorDb => "falkordb",
         }
     }
@@ -37,7 +35,6 @@ impl Flavor {
         match self {
             #[cfg(feature = "bolt")]
             Self::Neo4j | Self::Memgraph => "valueType",
-            #[cfg(feature = "redis")]
             Self::FalkorDb => "typeOf",
         }
     }
@@ -118,7 +115,6 @@ pub(crate) async fn collect(
                 .rows("CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType")
                 .await?,
         ),
-        #[cfg(feature = "redis")]
         Flavor::FalkorDb => (
             source.rows("CALL db.labels()").await?,
             source.rows("CALL db.relationshipTypes()").await?,
@@ -183,7 +179,6 @@ pub(crate) async fn collect(
                 builder.add_index_without_creating_labels(index);
             }
         }
-        #[cfg(feature = "redis")]
         Flavor::FalkorDb => {
             let constraint_rows = source
                 .rows(
@@ -290,6 +285,25 @@ mod bolt_source {
     }
 }
 
+/// Picks the introspection server version for a Bolt server product.
+#[cfg(feature = "bolt")]
+fn introspect_server_version(
+    flavor: Flavor,
+    product_version: Option<&str>,
+    agent: &str,
+) -> Option<String> {
+    match flavor {
+        Flavor::FalkorDb => product_version
+            .map(str::trim)
+            .filter(|version| !version.is_empty())
+            .map(str::to_string),
+        Flavor::Neo4j | Flavor::Memgraph => agent
+            .split_once('/')
+            .map(|(_, version)| version.to_string())
+            .filter(|version| !version.is_empty()),
+    }
+}
+
 /// Introspects a Neo4j or Memgraph database over Bolt.
 #[cfg(feature = "bolt")]
 pub(crate) async fn introspect_bolt(
@@ -305,24 +319,24 @@ pub(crate) async fn introspect_bolt(
     config.database = uri.database.clone();
     config.tls = uri.tls;
     let connection = BoltConnection::connect(&config).await?;
+    let info = connection.server_info();
+    let product = info.product.unwrap_or_default().to_ascii_lowercase();
     let agent = connection.server_agent().unwrap_or_default().to_string();
-    let flavor = if agent.to_ascii_lowercase().contains("memgraph") {
+    let flavor = if product.contains("memgraph") {
         Flavor::Memgraph
+    } else if product.contains("falkor") {
+        Flavor::FalkorDb
     } else {
         Flavor::Neo4j
     };
+    let mut server_version = introspect_server_version(flavor, info.version.as_deref(), &agent);
     let mut source = bolt_source::BoltSource {
         connection,
         database: match flavor {
-            Flavor::Neo4j => uri.database.clone(),
-            _ => None,
+            Flavor::Neo4j | Flavor::FalkorDb => uri.database.clone(),
+            Flavor::Memgraph => None,
         },
     };
-
-    let mut server_version = agent
-        .split_once('/')
-        .map(|(_, version)| version.to_string())
-        .filter(|version| !version.is_empty());
     let mut edition = None;
     match flavor {
         Flavor::Neo4j => {
@@ -338,13 +352,14 @@ pub(crate) async fn introspect_bolt(
                 }
             }
         }
-        _ => {
+        Flavor::Memgraph => {
             if let Ok(rows) = source.rows("SHOW VERSION").await {
                 if let Some(version) = rows.first().and_then(parse::first_string) {
                     server_version = Some(version);
                 }
             }
         }
+        Flavor::FalkorDb => {}
     }
 
     let mut builder = SchemaBuilder::new();
@@ -356,8 +371,8 @@ pub(crate) async fn introspect_bolt(
         server_version,
         edition,
         database: match flavor {
-            Flavor::Neo4j => uri.database.clone(),
-            _ => None,
+            Flavor::Neo4j | Flavor::FalkorDb => uri.database.clone(),
+            Flavor::Memgraph => None,
         },
         sample_size: options.sample_size,
     }))
@@ -469,6 +484,22 @@ mod tests {
             database: None,
             sample_size: 10,
         }
+    }
+
+    #[test]
+    fn introspect_falkordb_uses_an_explicit_agent_version() {
+        assert_eq!(
+            introspect_server_version(Flavor::FalkorDb, Some("4.14.0"), "FalkorDB/4.14.0"),
+            Some("4.14.0".to_string())
+        );
+        assert_eq!(
+            introspect_server_version(Flavor::FalkorDb, None, "Neo4j/5.13.0"),
+            None
+        );
+        assert_eq!(
+            introspect_server_version(Flavor::Neo4j, Some("5.26.33"), "Neo4j/5.26.33"),
+            Some("5.26.33".to_string())
+        );
     }
 
     #[test]

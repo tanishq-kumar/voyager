@@ -182,7 +182,8 @@ enum Commands {
                       --sample-size entities per label or relationship type, unless the engine \
                       declares them (PostgreSQL).\n\n\
                       Supported: Neo4j 5.13+ and Memgraph (bolt://), FalkorDB (redis:// or \
-                      falkordb://, graph from the URI), PostgreSQL SQL/PGQ (experimental: \
+                      falkordb://, graph from the URI; the opt-in 4.x Bolt listener is detected \
+                      from its handshake and reads the default graph), PostgreSQL SQL/PGQ (experimental: \
                       PostgreSQL 19 Beta 1-3 and 20 development builds) property graphs \
                       (postgresql://...?graph=<name>). Apache AGE, DuckDB, and PostgreSQL servers \
                       without SQL/PGQ exit with code 5.\n\n\
@@ -232,7 +233,11 @@ enum Commands {
                       `truncated: true` and `aborted: true`, while the single error object is \
                       written to stderr without being duplicated on stdout.\n\n\
                       A profile's read_only guardrail uses wire-level read-only access mode on \
-                      Neo4j, Memgraph, PostgreSQL, Apache AGE and FalkorDB; --read-only can only \
+                      Neo4j, Memgraph, PostgreSQL and Apache AGE, and GRAPH.RO_QUERY on Redis/FalkorDB; \
+                      over the FalkorDB Bolt listener, which ignores Bolt mode `r`, and on any Bolt \
+                      server whose product is not positively recognised as Neo4j or Memgraph \
+                      (including unrecognised or missing products), mutations are rejected \
+                      client-side before sending. --read-only can only \
                       tighten it. read_only is a guardrail, not a sandbox: use a least-privilege \
                       database role for isolation. protected profiles lex raw statements by the target engine's \
                       rules (SQL vs Cypher), refuse destructive clauses (including DELETE, DETACH \
@@ -256,10 +261,16 @@ enum Commands {
                       19 use EXPLAIN (FORMAT JSON), and --analyze uses EXPLAIN (ANALYZE, FORMAT JSON). \
                       Because ANALYZE executes the statement it fails closed: a raw statement on a \
                       protected profile is refused unless --allow-destructive is given, a read-only \
-                      FalkorDB profile refuses raw --analyze (GRAPH.PROFILE has no read-only mode), and \
-                      compiled input uses its mutation flags (unknown means mutating). Bolt mode `r` \
-                      and PostgreSQL read-only transactions still reject hidden writes on the other \
-                      engines. FalkorDB uses GRAPH.EXPLAIN, and --analyze uses GRAPH.PROFILE. With \
+                      FalkorDB profile over Redis refuses raw --analyze (GRAPH.PROFILE has no read-only \
+                      mode), and compiled input uses its mutation flags (unknown means mutating). Bolt \
+                      mode `r` and PostgreSQL read-only transactions still reject hidden writes on the \
+                      other engines; FalkorDB over Bolt ignores Bolt mode `r`, and any Bolt server whose \
+                      product is not positively recognised as Neo4j or Memgraph (including unrecognised \
+                      or missing products) cannot be trusted to enforce it, so their read-only \
+                      connections reject mutations client-side. FalkorDB over Redis uses GRAPH.EXPLAIN \
+                      and --analyze uses GRAPH.PROFILE. FalkorDB over Bolt has no plan-only EXPLAIN: \
+                      explain is refused with UNSUPPORTED_FEATURE unless --analyze is given, and \
+                      --analyze still runs under the analyze governance. With \
                       --format json and jsonl, `plan` is always an array: a structured engine plan is one \
                       plan object (Neo4j, PostgreSQL, Apache AGE, SQL/PGQ), Memgraph keeps its plan \
                       lines as strings, and FalkorDB contributes its one text element; no plan \
@@ -2642,6 +2653,47 @@ mod tests {
             failure.message.contains("ping failed:"),
             "{}",
             failure.message
+        );
+    }
+
+    fn normalized_help(help: &str) -> String {
+        help.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn exec_and_explain_help_document_unrecognised_bolt_products() {
+        let mut command = Cli::command();
+        let exec = command
+            .find_subcommand_mut("exec")
+            .expect("exec subcommand");
+        let exec_help = normalized_help(&exec.render_long_help().to_string());
+        assert!(
+            exec_help.contains("positively recognised as Neo4j or Memgraph"),
+            "exec --help must document the product recognition rule:\n{exec_help}"
+        );
+        assert!(
+            exec_help.contains("unrecognised or missing products"),
+            "exec --help must mention unrecognised or missing products:\n{exec_help}"
+        );
+        assert!(
+            exec_help.contains(
+                "client-side mutation rejection on FalkorDB over Bolt and on any Bolt server whose product is not positively recognised as Neo4j or Memgraph"
+            ),
+            "--read-only help must mention the product recognition rule:\n{exec_help}"
+        );
+
+        let mut command = Cli::command();
+        let explain = command
+            .find_subcommand_mut("explain")
+            .expect("explain subcommand");
+        let explain_help = normalized_help(&explain.render_long_help().to_string());
+        assert!(
+            explain_help.contains("positively recognised as Neo4j or Memgraph"),
+            "explain --help must document the product recognition rule:\n{explain_help}"
+        );
+        assert!(
+            explain_help.contains("unrecognised or missing products"),
+            "explain --help must mention unrecognised or missing products:\n{explain_help}"
         );
     }
 

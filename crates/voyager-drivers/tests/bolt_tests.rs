@@ -2308,3 +2308,174 @@ async fn test_bolt_execute_and_execute_with_mode_update_last_bookmark() {
 
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn test_bolt_stub_stream_server_info_uses_the_executing_connection() {
+    use voyager_drivers::{NativeClient, StreamOptions};
+
+    let stub = BoltStubServer::start().await.unwrap();
+    let client = NativeClient::new(
+        &stub.uri(),
+        Some(PoolConfig {
+            min_idle: 0,
+            max_size: 1,
+            ..PoolConfig::default()
+        }),
+    )
+    .unwrap();
+    let mut stream = client
+        .stream("RETURN 1 AS x", &HashMap::new(), StreamOptions::new(10))
+        .await
+        .unwrap();
+    let info = stream.server_info();
+    assert_eq!(info.product.as_deref(), Some("Neo4j"));
+    assert_eq!(info.agent.as_deref(), Some("Neo4j/5.15.0"));
+    assert_eq!(stub.connection_count(), 1);
+    assert_eq!(stub.hello_count(), 1);
+    let _ = stream.close().await;
+}
+
+#[tokio::test]
+async fn test_bolt_stub_unknown_product_read_only_rejects_mutations_client_side() {
+    use voyager_drivers::{ConnectOptions, NativeClient, NetError};
+
+    let stub = BoltStubServer::start_with_server("SomeDB/1.0", "bolt-17")
+        .await
+        .unwrap();
+    let client = NativeClient::new_with_options(
+        &stub.uri(),
+        Some(PoolConfig {
+            min_idle: 0,
+            max_size: 1,
+            ..PoolConfig::default()
+        }),
+        ConnectOptions {
+            read_only: true,
+            ..ConnectOptions::default()
+        },
+    )
+    .unwrap();
+    let error = client
+        .execute("CREATE (n:ZzReadOnly)", &HashMap::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, NetError::ReadOnlyViolation(_)),
+        "unexpected error: {error}"
+    );
+    assert!(
+        !error.to_string().contains("FalkorDB"),
+        "unknown product must not be labelled FalkorDB: {error}"
+    );
+    assert_eq!(stub.run_count(), 0);
+    let read = client
+        .execute("RETURN 1 AS x", &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(read.row_count(), 2);
+    assert_eq!(stub.run_count(), 1);
+}
+
+#[tokio::test]
+async fn test_bolt_stub_unknown_product_native_transaction_read_only_rejects_mutations() {
+    use voyager_drivers::{ExecuteOptions, NativeClient, NetError, StreamOptions};
+
+    let stub = BoltStubServer::start_with_server("SomeDB/1.0", "bolt-17")
+        .await
+        .unwrap();
+    let client = NativeClient::new(
+        &stub.uri(),
+        Some(PoolConfig::new().with_min_idle(0).with_max_size(1)),
+    )
+    .unwrap();
+    let options = ExecuteOptions::new().with_read_only(true);
+
+    for lane in ["execute_rows", "execute_arrow", "stream"] {
+        let mut tx = client
+            .begin_transaction_with_options(&options)
+            .await
+            .unwrap();
+        assert!(stub.begin_count() >= 1, "{lane}");
+        let error = match lane {
+            "execute_rows" => tx
+                .execute_rows("CREATE (n:ZzReadOnly)", &HashMap::new())
+                .await
+                .unwrap_err(),
+            "execute_arrow" => tx
+                .execute_arrow("CREATE (n:ZzReadOnly)", &HashMap::new())
+                .await
+                .unwrap_err(),
+            _ => match tx
+                .stream(
+                    "CREATE (n:ZzReadOnly)",
+                    &HashMap::new(),
+                    StreamOptions::default(),
+                )
+                .await
+            {
+                Ok(_) => panic!("{lane}: stream must fail"),
+                Err(error) => error,
+            },
+        };
+        assert!(
+            matches!(error, NetError::ReadOnlyViolation(_)),
+            "{lane}: unexpected error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("FalkorDB"),
+            "{lane}: unknown product must not be labelled FalkorDB: {error}"
+        );
+        assert_eq!(stub.run_count(), 0, "{lane}: write must not be sent");
+        tx.rollback().await.unwrap();
+    }
+
+    let mut tx = client
+        .begin_transaction_with_options(&options)
+        .await
+        .unwrap();
+    let read = tx
+        .execute_rows("RETURN 1 AS x", &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(read.row_count(), 2);
+    assert_eq!(stub.run_count(), 1);
+    tx.commit().await.unwrap();
+
+    let mut writable = client.begin_transaction().await.unwrap();
+    let write = writable
+        .execute_rows("CREATE (n:ZzReadOnly)", &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(write.row_count(), 2);
+    assert_eq!(stub.run_count(), 2);
+    writable.commit().await.unwrap();
+    client.close().await;
+}
+
+#[tokio::test]
+async fn test_bolt_stub_neo4j_read_only_keeps_server_side_mode() {
+    use voyager_drivers::{ConnectOptions, NativeClient};
+
+    let stub = BoltStubServer::start_with_server("Neo4j/5.15.0", "bolt-17")
+        .await
+        .unwrap();
+    let client = NativeClient::new_with_options(
+        &stub.uri(),
+        Some(PoolConfig {
+            min_idle: 0,
+            max_size: 1,
+            ..PoolConfig::default()
+        }),
+        ConnectOptions {
+            read_only: true,
+            ..ConnectOptions::default()
+        },
+    )
+    .unwrap();
+    let read = client
+        .execute("RETURN 1 AS create, 2 AS set", &HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(read.row_count(), 2);
+    assert_eq!(stub.run_count(), 1);
+}

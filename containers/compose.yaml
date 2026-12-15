@@ -101,15 +101,35 @@ services:
       timeout: 3s
       retries: 5
 
-  # FalkorDB Native Graph Engine (Low-Latency Cypher/GQL over Bolt)
+  # FalkorDB graph engine (Redis protocol on port 6379). FalkorDB 6.x serves only
+  # Redis and has no Bolt listener; use the opt-in `falkordb-bolt` service below
+  # for the FalkorDB-over-Bolt path.
   falkordb:
     image: docker.io/falkordb/falkordb:${FALKORDB_TAG:-6.0.4}
     container_name: voyager-falkordb
     ports:
       - "6379:6379"
-      - "7689:7687"
     volumes:
       - falkordb_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # FalkorDB over Bolt, for the FalkorDB-over-Bolt live tests only. FalkorDB 6.x
+  # ignores BOLT_PORT and serves only Redis, so the Bolt path is tested against
+  # this opt-in service pinned to FalkorDB 4.x, which still has the experimental
+  # Bolt listener. Start it with `--profile falkordb-bolt` (or name the service);
+  # a plain `up` does not start it.
+  falkordb-bolt:
+    image: docker.io/falkordb/falkordb:${FALKORDB_BOLT_TAG:-v4.14.0}
+    container_name: voyager-falkordb-bolt
+    profiles: ["falkordb-bolt"]
+    ports:
+      - "7689:7687"
+    environment:
+      FALKORDB_ARGS: "BOLT_PORT 7687"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
