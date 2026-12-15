@@ -187,12 +187,23 @@ def create_bridge(
             accepts a (username, password) tuple. Explicit auth overrides credentials present
             in the URI.
         graph_name: Optional graph name, validated as a safe identifier. For Apache AGE and
-            PostgreSQL it selects the AGE graph. For FalkorDB it selects one of the
-            server's named graphs; without it, the graph comes from the URI path
+            PostgreSQL it selects the AGE graph. For FalkorDB over Redis/RESP it selects one
+            of the server's named graphs; without it, the graph comes from the URI path
             (``redis://host:6379/<graph>``) or ``?graph=``, and otherwise defaults to
-            ``voyager_graph``, the native FalkorDB client's default.
+            ``voyager_graph``, the native FalkorDB client's default. Over the opt-in
+            FalkorDB 4.x Bolt listener the server exposes a single default graph, so a
+            ``bolt://`` connection cannot select a named graph through ``graph_name``.
         read_only: Enforce read-only access on the created bridge (Bolt READ access mode,
-            PostgreSQL read-only transactions, or FalkorDB ``GRAPH.RO_QUERY``).
+            PostgreSQL read-only transactions, or FalkorDB ``GRAPH.RO_QUERY``). Over the
+            opt-in FalkorDB 4.x Bolt listener, which ignores Bolt read mode, on a Bolt
+            bridge whose server product is not positively recognised as Neo4j or
+            Memgraph, on a native transaction opened with ``read_only=True`` on a
+            writable client, and on a directly constructed read-only transaction,
+            recognized mutations are refused client-side with ``READ_ONLY_VIOLATION``
+            using the same lexical classifier as the native driver; identifiers spelled
+            like mutation keywords are also refused. Reads still run. Memgraph Bolt
+            connections use an explicit read-only transaction for auto-commit statements
+            and streams.
 
     Returns:
         Configured database bridge adapter.

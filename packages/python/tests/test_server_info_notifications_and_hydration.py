@@ -404,6 +404,51 @@ def test_bridge_server_info_and_summary_mapping() -> None:
         agent="Neo4j/v5.11.0 compatible graph database server - Memgraph",
     )
 
+    # FalkorDB's Neo4j 5.13 compatibility agent with a UUID connection id.
+    compat_agent = "Neo4j/5.13.0"
+    uuid_connection_id = "b6f1f089-fc05-472f-a5c5-dccf08c26c8e"
+    fake_falkor_compat_drv = SimpleNamespace(
+        get_server_info=lambda: SimpleNamespace(
+            agent=compat_agent,
+            protocol_version=(5, 4),
+            _metadata={"server": compat_agent, "connection_id": uuid_connection_id},
+        )
+    )
+    assert Neo4jBoltBridge(fake_falkor_compat_drv).server_info() == ServerInfo(
+        product="FalkorDB",
+        version=None,
+        protocol_version="5.4",
+        agent=compat_agent,
+    )
+    fake_falkor_explicit_drv = SimpleNamespace(
+        get_server_info=lambda: SimpleNamespace(
+            agent="FalkorDB/4.14.0",
+            protocol_version=(5, 4),
+            _metadata={"server": "FalkorDB/4.14.0"},
+        )
+    )
+    assert Neo4jBoltBridge(fake_falkor_explicit_drv).server_info() == ServerInfo(
+        product="FalkorDB",
+        version="4.14.0",
+        protocol_version="5.4",
+        agent="FalkorDB/4.14.0",
+    )
+    for other_agent in ("Neo4j/5.26.33", "Neo4j/2026.04.0", "SomeDB/1.0"):
+        fake_other_drv = SimpleNamespace(
+            get_server_info=lambda agent=other_agent: SimpleNamespace(
+                agent=agent,
+                protocol_version=(5, 4),
+                _metadata={"server": agent, "connection_id": uuid_connection_id},
+            )
+        )
+        other_product = "Neo4j" if other_agent.startswith("Neo4j/") else "SomeDB"
+        assert Neo4jBoltBridge(fake_other_drv).server_info() == ServerInfo(
+            product=other_product,
+            version=other_agent.split("/", 1)[1],
+            protocol_version="5.4",
+            agent=other_agent,
+        )
+
     # 3. Fake PostgresBridge with add_notice_handler + server_info
     handlers: list[Any] = []
 

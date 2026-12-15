@@ -43,7 +43,8 @@
 //!   `SHOW INDEXES` (Neo4j) and `SHOW CONSTRAINT INFO` / `SHOW INDEX INFO`
 //!   (Memgraph); property types through `valueType()`.
 //! - FalkorDB: `db.labels()`, `db.relationshipTypes()`, `db.indexes()` and
-//!   `db.constraints()`; property types through `typeOf()`.
+//!   `db.constraints()`; property types through `typeOf()`. Redis exposes the
+//!   URI's graph; the opt-in 4.x Bolt listener exposes its single default graph.
 //! - PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) property graphs: the `pg_propgraph_*` catalogs,
 //!   with types, keys, `NOT NULL`, unique constraints and indexes read from the
 //!   element tables. Requires the graph name (`?graph=` in the URI).
@@ -570,9 +571,9 @@ pub(crate) fn unsupported(engine: &str, reason: &str) -> NetError {
 
 /// Connects to `uri` and reads its graph schema.
 ///
-/// Credentials come from `uri.auth`. Bolt connections choose Neo4j or Memgraph
-/// catalog queries from the server agent. Opens one connection and closes it
-/// before returning.
+/// Credentials come from `uri.auth`. Bolt connections choose Neo4j, Memgraph or
+/// FalkorDB catalog queries from the handshake product. Opens one connection and
+/// closes it before returning.
 ///
 /// # Errors
 ///

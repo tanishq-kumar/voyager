@@ -37,6 +37,12 @@ pub struct BoltStubServer {
 impl BoltStubServer {
     /// Starts a mock Bolt server on an ephemeral local port.
     pub async fn start() -> Result<Self> {
+        Self::start_with_server("Neo4j/5.15.0", "bolt-1").await
+    }
+
+    /// Starts a mock Bolt server that reports the given `server` and `connection_id`
+    /// fields in its HELLO response.
+    pub async fn start_with_server(server_agent: &str, connection_id: &str) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
             NetError::ConnectionFailed(format!("Failed to bind stub server: {}", e))
         })?;
@@ -56,6 +62,8 @@ impl BoltStubServer {
         let connection_count = Arc::new(AtomicUsize::new(0));
         let counters_clone = counters.clone();
         let connection_clone = connection_count.clone();
+        let server_agent = server_agent.to_string();
+        let connection_id = connection_id.to_string();
 
         let server_task = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
@@ -64,8 +72,12 @@ impl BoltStubServer {
                 // ACK, adding ~41 ms to every loopback test query.
                 let _ = socket.set_nodelay(true);
                 let conn_counters = counters_clone.clone();
+                let conn_agent = server_agent.clone();
+                let conn_id = connection_id.clone();
                 tokio::spawn(async move {
-                    let _ = Self::handle_connection(&mut socket, conn_counters).await;
+                    let _ =
+                        Self::handle_connection(&mut socket, conn_counters, &conn_agent, &conn_id)
+                            .await;
                 });
             }
         });
@@ -135,7 +147,12 @@ impl BoltStubServer {
         token.parse::<usize>().ok()
     }
 
-    async fn handle_connection(socket: &mut TcpStream, counters: StubCounters) -> Result<()> {
+    async fn handle_connection(
+        socket: &mut TcpStream,
+        counters: StubCounters,
+        server_agent: &str,
+        connection_id: &str,
+    ) -> Result<()> {
         // 1. Read 20-byte Handshake
         let mut handshake = [0u8; 20];
         socket
@@ -168,11 +185,11 @@ impl BoltStubServer {
         let mut hello_meta = HashMap::new();
         hello_meta.insert(
             "server".to_string(),
-            BoltValue::String("Neo4j/5.15.0".to_string()),
+            BoltValue::String(server_agent.to_string()),
         );
         hello_meta.insert(
             "connection_id".to_string(),
-            BoltValue::String("bolt-1".to_string()),
+            BoltValue::String(connection_id.to_string()),
         );
         Self::send_response(
             socket,

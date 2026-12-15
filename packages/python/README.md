@@ -181,15 +181,37 @@ In `execute_to_polars()` and `execute_to_arrow()`, entity columns contain the sa
 
 `Session(uri, read_only=True)` and `AsyncSession(uri, read_only=True)` reject
 mutating `Query` objects before any I/O and ask the server to reject raw writes
-(Neo4j/Memgraph read access mode, PostgreSQL/Apache AGE read-only transactions,
-FalkorDB `GRAPH.RO_QUERY`). A DuckDB file is opened in DuckDB's own read-only
-mode. When Voyager cannot enforce read-only for a backend or a caller-supplied
-handle, construction raises `READ_ONLY_UNSUPPORTED` instead of silently running
-writes; pass a URI or a handle that is already read-only.
+(Neo4j/Memgraph read access mode, with an explicit read-only `BEGIN`
+transaction for Memgraph auto-commit statements and streams over any Bolt URI,
+PostgreSQL/Apache AGE read-only transactions, FalkorDB `GRAPH.RO_QUERY` over
+Redis). Over the opt-in FalkorDB 4.x Bolt listener, which ignores Bolt read
+mode, on a read-only Bolt connection whose server product is not positively
+recognised as Neo4j or Memgraph (including unrecognised or missing products),
+and on a directly constructed read-only transaction fed a caller-supplied
+session or transaction, the native driver and the `Neo4jBoltBridge` /
+`AsyncNeo4jBoltBridge` reject statements the shared lexical mutation classifier
+recognizes as mutating client-side with `ReadOnlyViolation`
+(`READ_ONLY_VIOLATION`), covering execute, stream and transactions (sync and
+async, including a directly constructed
+`Neo4jBoltTransaction(driver, read_only=True)` or
+`AsyncNeo4jBoltTransaction(..., read_only=True)`); reads such as `MATCH` and
+`RETURN` still run. A native transaction opened with `read_only=True` on a
+writable client (`NativeClient.begin_transaction_sync`/`begin_transaction`, or
+the Rust `NativeClient::begin_transaction_with_options`) applies the same
+client-side check to every statement inside it unless the server product is
+positively recognised as Neo4j or Memgraph and Voyager opened the transaction
+in that engine's enforced read mode. Because the classifier is lexical, identifiers spelled like
+mutation keywords (for example `n.create`, `n.set`, `:Set`, `:Delete`, including
+backticked spellings) are also refused; use a `redis://` URI for server-side
+`GRAPH.RO_QUERY` if you need those identifiers. A DuckDB file is opened in
+DuckDB's own read-only mode. When Voyager cannot enforce read-only for a backend
+or a caller-supplied handle, construction raises `READ_ONLY_UNSUPPORTED` instead
+of silently running writes; pass a URI or a handle that is already read-only.
 
 `read_only` is a guardrail, not a security boundary. Database-role permissions
 are the security boundary. Raw statement strings are not keyword-scanned
-client-side, and a caller-supplied driver/bridge is never mutated.
+client-side on other backends, and a caller-supplied driver/bridge is never
+mutated.
 
 `protected=True` blocks destructive clauses, known destructive procedures, and
 SchemaManager drop helpers unless `allow_destructive=True` is also set.

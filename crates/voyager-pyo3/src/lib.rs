@@ -5453,6 +5453,10 @@ impl PyNativeClient {
     }
 
     /// Creates a `NativeClient` with wire-level read-only enforcement on every connection.
+    ///
+    /// On a product that does not positively enforce Bolt read mode (FalkorDB over
+    /// Bolt and any unrecognised or missing product), statements, streams and
+    /// transactions reject mutations client-side with `READ_ONLY_VIOLATION`.
     #[staticmethod]
     #[pyo3(signature = (uri, max_size=10, age=false, acquire_timeout=None))]
     fn connect_read_only(
@@ -5752,6 +5756,11 @@ impl PyNativeClient {
     }
 
     /// Synchronously leases one pooled connection and begins a native transaction.
+    ///
+    /// A `read_only=True` option on a writable client applies the client-side
+    /// mutation check to statements in this transaction on products that do not
+    /// positively enforce Bolt read mode; recognised Neo4j and Memgraph
+    /// transactions opened in read mode rely on server enforcement.
     #[pyo3(signature = (**options))]
     fn begin_transaction_sync<'py>(
         &self,
@@ -5774,6 +5783,11 @@ impl PyNativeClient {
     }
 
     /// Asynchronously leases one pooled connection and begins a native transaction.
+    ///
+    /// A `read_only=True` option on a writable client applies the client-side
+    /// mutation check to statements in this transaction on products that do not
+    /// positively enforce Bolt read mode; recognised Neo4j and Memgraph
+    /// transactions opened in read mode rely on server enforcement.
     #[pyo3(signature = (**options))]
     fn begin_transaction<'py>(
         &self,

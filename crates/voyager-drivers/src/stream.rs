@@ -8,7 +8,7 @@ use arrow_array::RecordBatch;
 #[cfg(feature = "bolt")]
 use crate::bolt::BoltStreamCursor;
 use crate::cancel::CancelHandle;
-use crate::engine::{AsyncConnection, DriverWarning, QueryResult, QuerySummary};
+use crate::engine::{AsyncConnection, DriverWarning, QueryResult, QuerySummary, ServerInfo};
 use crate::error::{NetError, Result};
 use crate::native_transaction::NativeTransaction;
 use crate::pool::PooledConnection;
@@ -307,6 +307,7 @@ pub struct ResultStream<C: AsyncConnection + 'static> {
     cursor: StreamCursor,
     cancel_handle: CancelHandle,
     warnings: Vec<DriverWarning>,
+    server_info: ServerInfo,
     closed: bool,
 }
 
@@ -317,12 +318,14 @@ impl<C: AsyncConnection + 'static> ResultStream<C> {
         cursor: StreamCursor,
         cancel_handle: CancelHandle,
         warnings: Vec<DriverWarning>,
+        server_info: ServerInfo,
     ) -> Self {
         Self {
             conn,
             cursor,
             cancel_handle,
             warnings,
+            server_info,
             closed: false,
         }
     }
@@ -334,8 +337,14 @@ impl<C: AsyncConnection + 'static> ResultStream<C> {
             cursor: StreamCursor::Buffered(cursor),
             cancel_handle: CancelHandle::new(),
             warnings: Vec::new(),
+            server_info: ServerInfo::default(),
             closed: false,
         }
+    }
+
+    /// Returns the server metadata from the connection that opened this stream.
+    pub fn server_info(&self) -> ServerInfo {
+        self.server_info.clone()
     }
 
     /// Returns a linked [`CancelHandle`] that aborts this stream mid-flight.

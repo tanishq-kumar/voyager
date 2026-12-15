@@ -163,6 +163,34 @@ dialect. `doctor` adds `protocol_detail` with the negotiated version, and
 `protocol`; its nested `plan`, `drift`, and `diff` documents also use
 `engine_target`.
 
+FalkorDB 6.x serves only the Redis protocol on port 6379 and has no Bolt
+listener. The FalkorDB-over-Bolt path is tested against the opt-in
+`falkordb-bolt` service in `containers/compose.yaml` (FalkorDB 4.14.0, started
+with `--profile falkordb-bolt`, host port 7689). A bare `bolt://` connection to
+that service reports `engine: falkordb` with `protocol: bolt`: the driver
+detects it from the Bolt handshake (FalkorDB reports the `Neo4j/5.13.x`
+compatibility agent together with a UUID connection id), so `doctor`, `exec`,
+`explain`, `introspect` and `shell` select FalkorDB rather than Neo4j. An
+explicit FalkorDB agent is also recognised, while any other agent keeps its
+reported product even when its connection id is a UUID. An explicit
+`--dialect falkordb` or `--dialect memgraph` wins over the detected shell preset,
+while the protocol-inferred dialect for a bare `bolt://` URI stays `cypher`; pass
+`--dialect falkordb` when compiling for a FalkorDB Bolt server. `doctor` reports
+the raw compatibility agent (for example `Neo4j/5.13.0`) as `server_version`
+for this path because the server exposes no FalkorDB version over Bolt.
+
+FalkorDB over Bolt ignores Bolt `mode: "r"` and has no plan-only `EXPLAIN`:
+`explain` on a FalkorDB-over-Bolt connection (detected, or an explicit
+`--dialect falkordb` on a `bolt://` URI) is refused with `UNSUPPORTED_FEATURE`
+unless `--analyze` is given, and a read-only connection rejects mutating
+statements client-side with `READ_ONLY_VIOLATION` before sending them. A Bolt
+connection whose server product is not positively recognised as Neo4j or
+Memgraph (including unrecognised or missing products) applies the same
+client-side rejection. The classifier is lexical, so identifiers spelled like
+mutation keywords (for example `n.create`, `n.set`, `:Set`, `:Delete`, including
+backticked spellings) are also refused; use a `redis://` URI for server-side
+`GRAPH.RO_QUERY` if you need those identifiers.
+
 The resolver applies one precedence order:
 
 1. CLI flag (`--uri`, `--database`, `--graph-name`, `--dialect`, `--username`,
@@ -304,7 +332,14 @@ Connection resolution matches `introspect`: an explicit `--profile` / `-p`, then
 `VOYAGER_URI`, then project defaults in `voyager.toml`. `VOYAGER_PROFILE` and
 `[project] default_profile` work without `--profile` or `--uri`. A profile with
 `read_only = true` opens a wire-level read-only connection on Neo4j, Memgraph,
-PostgreSQL, Apache AGE and FalkorDB, so writes are rejected by the server. Pass
+PostgreSQL and Apache AGE, and uses `GRAPH.RO_QUERY` on Redis/FalkorDB, so writes
+are rejected by the server. Over the FalkorDB 4.x Bolt listener, which ignores
+Bolt `mode: "r"`, and on a Bolt connection whose server product is not positively
+recognised as Neo4j or Memgraph (including unrecognised or missing products), a
+read-only connection rejects mutating statements client-side with
+`READ_ONLY_VIOLATION` before sending them; because the classifier is lexical,
+identifiers spelled like mutation keywords (for example `n.create`, `n.set`,
+`:Set`, `:Delete`, including backticked spellings) are also refused. Pass
 `--read-only` to tighten a writable profile; it never loosens one. `read_only` is a guardrail, not a sandbox: use a least-privilege database role for
 isolation. On PostgreSQL, `COPY ... TO STDOUT` and `COPY ... FROM STDIN` streaming are
 unsupported and refused client-side on every connection with `UNSUPPORTED_FEATURE`
@@ -393,13 +428,19 @@ Apache AGE and PostgreSQL 19 use `EXPLAIN (FORMAT JSON)`, and `--analyze` uses
 refused on a read-only profile unless the statement is read-only, and a
 protected profile refuses destructive statements. A raw statement (positional or
 `--file`) with `--analyze` fails closed: a protected profile blocks it unless
-`--allow-destructive` is given, and a read-only FalkorDB profile refuses it
-because `GRAPH.PROFILE` has no read-only server-side mode (use `--compiled` with
-verified non-mutating metadata instead). Bolt `mode: "r"` and the PostgreSQL
-read-only transaction still reject writes hidden inside `--analyze` on Neo4j,
-Memgraph, PostgreSQL and Apache AGE. FalkorDB uses `GRAPH.EXPLAIN`, and
-`--analyze` uses `GRAPH.PROFILE`; `explain` honours `--timeout` and Ctrl-C on
-every engine.
+`--allow-destructive` is given, and a read-only FalkorDB profile over Redis
+refuses it because `GRAPH.PROFILE` has no read-only server-side mode (use
+`--compiled` with verified non-mutating metadata instead). Bolt `mode: "r"` and
+the PostgreSQL read-only transaction still reject writes hidden inside
+`--analyze` on Neo4j, Memgraph, PostgreSQL and Apache AGE; FalkorDB over Bolt
+ignores Bolt `mode: "r"`, and any Bolt server whose product is not positively
+recognised as Neo4j or Memgraph (including unrecognised or missing products)
+cannot be trusted to enforce it, so their read-only connections reject
+mutations client-side. FalkorDB over Redis uses `GRAPH.EXPLAIN`, and `--analyze` uses
+`GRAPH.PROFILE`. FalkorDB over Bolt has no plan-only `EXPLAIN`: `explain`
+without `--analyze` is refused with `UNSUPPORTED_FEATURE` and exits `5` (use the
+Redis URI for `GRAPH.EXPLAIN`); with `--analyze` it runs under the analyze
+governance above. `explain` honours `--timeout` and Ctrl-C on every engine.
 
 Text output prints the plan; `--format json` and `--format jsonl` return it
 under `plan` with `engine`, `protocol`, `mode`, `statement`, and the shared
@@ -667,7 +708,9 @@ trivial round trip), and reports:
 - the engine product and the wire protocol, including the negotiated Bolt or
   RESP version (`protocol_detail` in JSON);
 - the server version when the driver exposes it (Bolt server agent,
-  PostgreSQL `server_version`, or Redis/FalkorDB version);
+  PostgreSQL `server_version`, or Redis/FalkorDB version). On the FalkorDB 4.x
+  Bolt listener this is the raw Neo4j compatibility agent, for example
+  `Neo4j/5.13.0`, while `engine` is `falkordb`;
 - the resolved dialect (`cypher`, `falkordb`, `age`, `sql_pgq`, ...);
 - the ping round-trip latency in milliseconds.
 
@@ -750,7 +793,7 @@ How properties are filled in:
 | :--- | :--- |
 | Neo4j 5.13+ | `db.labels()`, `db.relationshipTypes()`, `SHOW CONSTRAINTS`, `SHOW INDEXES`, `valueType()` |
 | Memgraph | `SHOW CONSTRAINT INFO`, `SHOW INDEX INFO`, `valueType()`; labels from `SHOW NODE_LABELS INFO` when schema metadata is enabled, else a label scan |
-| FalkorDB | `db.labels()`, `db.relationshipTypes()`, `db.indexes()`, `db.constraints()`, `typeOf()` for the URI's graph |
+| FalkorDB | `db.labels()`, `db.relationshipTypes()`, `db.indexes()`, `db.constraints()`, `typeOf()` (over Redis for the URI's graph; over the opt-in 4.x Bolt listener the same catalogs read the server's default graph) |
 | PostgreSQL SQL/PGQ (PostgreSQL 19 Beta 1-3 and 20 development builds only; 19 GA shipped without it) | `pg_propgraph_*` catalogs plus the element tables' keys, `NOT NULL`, unique constraints and indexes; needs `?graph=<name>` |
 | Apache AGE, DuckDB | not supported (exit `5`) |
 
