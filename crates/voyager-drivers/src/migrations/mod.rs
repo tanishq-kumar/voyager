@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument as _;
 use tracing::instrument::WithSubscriber as _;
 use url::Url;
+use voyager_lex::{DialectConfig, LexErrorKind, Lexer, TokenKind};
 use voyager_ogm::Error;
 use voyager_ogm::migrations::{
     CompileMigrationOptions, DriftReport, MIGRATION_LOCK_LABEL, MIGRATION_NODE_LABEL,
@@ -274,19 +275,23 @@ fn is_english_contraction(chars: &[char], i: usize) -> bool {
         }
 }
 
-fn dollar_quote_tag_end(chars: &[char], start: usize) -> Option<usize> {
-    if chars.get(start) != Some(&'$') {
+fn unterminated_dollar_tag_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'$') {
         return None;
     }
-    let len = chars.len();
-    if start + 1 < len && chars[start + 1] == '$' {
-        return Some(start + 2);
+    if bytes.get(1) == Some(&b'$') {
+        return Some(2);
     }
-    let end = (start + 2..len).find(|&i| chars[i] == '$')?;
-    let tag: String = chars[start..=end].iter().collect();
+    let (end, _) = bytes
+        .iter()
+        .enumerate()
+        .skip(2)
+        .find(|(_, b)| **b == b'$')?;
+    let tag = &text[..=end];
     // Delegate tag recognition to the shared PostgreSQL lexer so non-ASCII tags
     // (`$é$`, `$täg$`) are accepted exactly as PostgreSQL accepts them.
-    voyager_lex::is_pg_dollar_tag(&tag).then_some(end + 1)
+    voyager_lex::is_pg_dollar_tag(tag).then_some(end + 1)
 }
 
 const SQL_IDENTIFIER_SHAPE_KEYWORDS: &[&str] = &[
@@ -328,6 +333,449 @@ fn is_allowlisted_sql_identifier_position(chars: &[char], quote_idx: usize) -> b
     SQL_IDENTIFIER_SHAPE_KEYWORDS.contains(&word.as_str())
 }
 
+fn prefixed_literal_extension(
+    text: &str,
+    token_start: usize,
+    token_text: &str,
+    kind: TokenKind,
+    dialect: DialectConfig,
+) -> Option<(usize, bool)> {
+    if !matches!(
+        kind,
+        TokenKind::UnicodeStringLit | TokenKind::BitStringLit | TokenKind::HexStringLit
+    ) {
+        return None;
+    }
+    let quote_idx = token_text.find('\'')?;
+    let opening_abs = token_start + quote_idx;
+    let mut plain_dialect = dialect;
+    plain_dialect.sql_prefixed_literals = false;
+    let tok = Lexer::new(&text[opening_abs..], plain_dialect).next_token()?;
+    let extended_end = opening_abs + tok.span.end as usize;
+    let closed = match tok.kind {
+        TokenKind::StringLit => true,
+        TokenKind::Error(LexErrorKind::UnterminatedString) => false,
+        _ => return None,
+    };
+    if extended_end > token_start + token_text.len() {
+        Some((extended_end, closed))
+    } else {
+        None
+    }
+}
+
+fn split_comment_token(token_text: &str, kind: TokenKind) -> (&str, &str, &str) {
+    if matches!(kind, TokenKind::LineComment) {
+        let marker = token_text.get(..2).unwrap_or(token_text);
+        (marker, &token_text[marker.len()..], "")
+    } else if token_text.len() >= 4 && token_text.ends_with("*/") {
+        ("/*", &token_text[2..token_text.len() - 2], "*/")
+    } else {
+        let body = token_text.get(2..).unwrap_or("");
+        (token_text.get(..2).unwrap_or(""), body, "")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MaskEdit {
+    start: usize,
+    end: usize,
+}
+
+fn push_mask_edit(edits: &mut Vec<MaskEdit>, start: usize, end: usize) {
+    if start <= end {
+        edits.push(MaskEdit { start, end });
+    }
+}
+
+fn render_mask_edits(line: &str, edits: &[MaskEdit]) -> String {
+    if edits.is_empty() {
+        return line.to_string();
+    }
+    let mut ranges: Vec<(usize, usize)> = edits
+        .iter()
+        .filter(|edit| edit.end > edit.start)
+        .map(|edit| (edit.start, edit.end))
+        .collect();
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    let mut inserts: Vec<usize> = edits
+        .iter()
+        .filter(|edit| edit.start == edit.end)
+        .map(|edit| edit.start)
+        .collect();
+    inserts.sort_unstable();
+    inserts.dedup();
+    inserts.retain(|&point| {
+        !merged
+            .iter()
+            .any(|&(start, end)| point >= start && point <= end)
+    });
+
+    let mut out = String::with_capacity(line.len());
+    let mut cursor = 0usize;
+    let mut range_idx = 0usize;
+    let mut insert_idx = 0usize;
+    while range_idx < merged.len() || insert_idx < inserts.len() {
+        let next_range = merged
+            .get(range_idx)
+            .map(|&(start, _)| start)
+            .unwrap_or(usize::MAX);
+        let next_insert = inserts.get(insert_idx).copied().unwrap_or(usize::MAX);
+        let pos = next_range.min(next_insert);
+        if pos > cursor {
+            out.push_str(&line[cursor..pos]);
+            cursor = pos;
+        }
+        while insert_idx < inserts.len() && inserts[insert_idx] == pos {
+            out.push_str("***");
+            insert_idx += 1;
+        }
+        while range_idx < merged.len() && merged[range_idx].0 == pos {
+            out.push_str("***");
+            cursor = merged[range_idx].1;
+            range_idx += 1;
+        }
+    }
+    if cursor < line.len() {
+        out.push_str(&line[cursor..]);
+    }
+    out
+}
+
+fn sql_redaction_dialect(mut dialect: DialectConfig) -> DialectConfig {
+    // Mask `$tag$`/`$$` glued to an unquoted identifier, matching the previous
+    // hand-written `$` scanner.
+    dialect.dollar_in_ident_cont = false;
+    dialect
+}
+
+#[derive(Clone, Copy)]
+struct RedactContext<'a> {
+    line_chars: &'a [char],
+    dialect: DialectConfig,
+    is_sql: bool,
+    in_comment: bool,
+}
+
+struct FragView {
+    base_byte: usize,
+}
+
+struct TokenSite<'a> {
+    view: &'a FragView,
+    start: usize,
+    text: &'a str,
+    char_start: usize,
+    kind: TokenKind,
+}
+
+fn quoted_ident_inner_has_dollar(inner: &[char]) -> bool {
+    (0..inner.len()).any(|k| dollar_quote_tag_end(inner, k).is_some())
+}
+
+fn quoted_ident_inner_has_single_literal(inner: &[char]) -> bool {
+    inner.first() == Some(&'\'')
+        || inner
+            .iter()
+            .enumerate()
+            .filter(|(k, c)| **c == '\'' && !is_english_contraction(inner, *k))
+            .count()
+            >= 2
+}
+
+fn collect_quoted_ident_edits(
+    site: &TokenSite<'_>,
+    closed: bool,
+    ctx: &RedactContext<'_>,
+    edits: &mut Vec<MaskEdit>,
+) {
+    let token_text = site.text;
+    let quote_idx = token_text.find('"').unwrap_or(0);
+    let open_abs = site.view.base_byte + site.start + quote_idx;
+    let token_end_abs = site.view.base_byte + site.start + token_text.len();
+    if !closed || token_text.len() < quote_idx + 2 {
+        push_mask_edit(edits, open_abs + 1, token_end_abs);
+        return;
+    }
+    if ctx.is_sql && !ctx.in_comment {
+        let quote_char_idx = site.char_start + token_text[..quote_idx].chars().count();
+        let inner: Vec<char> = token_text[quote_idx + 1..token_text.len() - 1]
+            .chars()
+            .collect();
+        if is_allowlisted_sql_identifier_position(ctx.line_chars, quote_char_idx)
+            && !quoted_ident_inner_has_dollar(&inner)
+            && !quoted_ident_inner_has_single_literal(&inner)
+        {
+            return;
+        }
+    }
+    push_mask_edit(edits, open_abs + 1, token_end_abs - 1);
+}
+
+fn collect_token_edits(
+    site: &TokenSite<'_>,
+    ctx: &RedactContext<'_>,
+    active_dollar_tag: &mut Option<String>,
+    edits: &mut Vec<MaskEdit>,
+) {
+    let token_text = site.text;
+    let kind = site.kind;
+    let token_start_abs = site.view.base_byte + site.start;
+    let token_end_abs = token_start_abs + token_text.len();
+    if !ctx.is_sql {
+        match kind {
+            TokenKind::StringLit => {
+                let quote = if token_text.starts_with('"') {
+                    '"'
+                } else {
+                    '\''
+                };
+                let quote_idx = token_text.find(quote).unwrap_or(0);
+                let open_abs = token_start_abs + quote_idx;
+                let inner_end = if token_text.len() >= quote_idx + 2 {
+                    token_end_abs - 1
+                } else {
+                    token_end_abs
+                };
+                push_mask_edit(edits, open_abs + 1, inner_end);
+            }
+            TokenKind::Error(LexErrorKind::UnterminatedString) => {
+                let quote = if token_text.starts_with('"') {
+                    '"'
+                } else {
+                    '\''
+                };
+                let quote_idx = token_text.find(quote).unwrap_or(0);
+                let open_abs = token_start_abs + quote_idx;
+                push_mask_edit(edits, open_abs + 1, token_end_abs);
+            }
+            _ => {}
+        }
+        return;
+    }
+    match kind {
+        TokenKind::StringLit
+        | TokenKind::EscapeStringLit
+        | TokenKind::UnicodeStringLit
+        | TokenKind::BitStringLit
+        | TokenKind::HexStringLit
+        | TokenKind::NationalStringLit => {
+            let quote_idx = token_text.find('\'').unwrap_or(0);
+            let open_abs = token_start_abs + quote_idx;
+            let inner_end = if token_text.len() >= quote_idx + 2 {
+                token_end_abs - 1
+            } else {
+                token_end_abs
+            };
+            push_mask_edit(edits, open_abs + 1, inner_end);
+        }
+        TokenKind::Error(LexErrorKind::UnterminatedString) => {
+            let quote_idx = token_text.find('\'').unwrap_or(0);
+            let open_abs = token_start_abs + quote_idx;
+            push_mask_edit(edits, open_abs + 1, token_end_abs);
+        }
+        TokenKind::DollarStringLit { tag_len } => {
+            let tag_len = tag_len as usize;
+            if tag_len > 0 && token_text.len() >= 2 * tag_len {
+                push_mask_edit(edits, token_start_abs + tag_len, token_end_abs - tag_len);
+            }
+        }
+        TokenKind::Error(LexErrorKind::UnterminatedDollarQuote) => {
+            let tag_len = unterminated_dollar_tag_len(token_text).unwrap_or(1);
+            let open = token_text.get(..tag_len).unwrap_or("$");
+            *active_dollar_tag = Some(open.to_string());
+            push_mask_edit(edits, token_start_abs + tag_len, token_end_abs);
+        }
+        TokenKind::QuotedIdent => collect_quoted_ident_edits(site, true, ctx, edits),
+        TokenKind::Error(LexErrorKind::UnterminatedQuotedIdent) => {
+            collect_quoted_ident_edits(site, false, ctx, edits)
+        }
+        _ => {}
+    }
+}
+
+fn redact_fragment_edits(
+    frag: &str,
+    base_byte: usize,
+    base_char: usize,
+    ctx: &RedactContext<'_>,
+    active_dollar_tag: &mut Option<String>,
+    edits: &mut Vec<MaskEdit>,
+) {
+    let view = FragView { base_byte };
+    let mut pos = 0usize;
+    'outer: while pos < frag.len() {
+        let mut lexer = Lexer::new(&frag[pos..], ctx.dialect);
+        while let Some(tok) = lexer.next_token() {
+            let start = pos + tok.span.start as usize;
+            let end = pos + tok.span.end as usize;
+            let token_text = &frag[start..end];
+            let token_char_start = base_char + frag[..start].chars().count();
+            if matches!(
+                tok.kind,
+                TokenKind::StringLit | TokenKind::Error(LexErrorKind::UnterminatedString)
+            ) && token_text.starts_with('\'')
+                && is_english_contraction(ctx.line_chars, token_char_start)
+            {
+                pos = start + 1;
+                continue 'outer;
+            }
+            if let Some((extended_end, closed)) =
+                prefixed_literal_extension(frag, start, token_text, tok.kind, ctx.dialect)
+            {
+                let quote_idx = token_text.find('\'').unwrap_or(0);
+                let open_quote_abs = base_byte + start + quote_idx;
+                let extended_end_abs = base_byte + extended_end;
+                let mask_end = if closed {
+                    extended_end_abs.saturating_sub(1)
+                } else {
+                    extended_end_abs
+                };
+                push_mask_edit(edits, open_quote_abs + 1, mask_end);
+                pos = extended_end;
+                continue 'outer;
+            }
+            match tok.kind {
+                TokenKind::LineComment
+                | TokenKind::BlockComment { .. }
+                | TokenKind::Error(LexErrorKind::UnterminatedBlockComment) => {
+                    let (marker, inner, _suffix) = split_comment_token(token_text, tok.kind);
+                    let inner_rel_start = start + marker.len();
+                    let inner_base_byte = base_byte + inner_rel_start;
+                    let inner_base_char = base_char + frag[..inner_rel_start].chars().count();
+                    let inner_ctx = RedactContext {
+                        in_comment: true,
+                        ..*ctx
+                    };
+                    redact_fragment_edits(
+                        inner,
+                        inner_base_byte,
+                        inner_base_char,
+                        &inner_ctx,
+                        active_dollar_tag,
+                        edits,
+                    );
+                    if active_dollar_tag.is_some() {
+                        // A dollar quote opened inside the comment consumes the rest of
+                        // the line until its closing tag.
+                        if ctx.is_sql {
+                            let cont_rel_start = end;
+                            let cont_base_byte = base_byte + cont_rel_start;
+                            let cont_base_char = base_char + frag[..cont_rel_start].chars().count();
+                            redact_sql_continuation_edits(
+                                &frag[cont_rel_start..],
+                                cont_base_byte,
+                                cont_base_char,
+                                &inner_ctx,
+                                active_dollar_tag,
+                                edits,
+                            );
+                        }
+                        break 'outer;
+                    }
+                }
+                _ => {
+                    let site = TokenSite {
+                        view: &view,
+                        start,
+                        text: token_text,
+                        char_start: token_char_start,
+                        kind: tok.kind,
+                    };
+                    collect_token_edits(&site, ctx, active_dollar_tag, edits);
+                    if active_dollar_tag.is_some() {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        break 'outer;
+    }
+}
+
+fn redact_sql_continuation_edits(
+    line: &str,
+    base_byte: usize,
+    base_char: usize,
+    ctx: &RedactContext<'_>,
+    active_dollar_tag: &mut Option<String>,
+    edits: &mut Vec<MaskEdit>,
+) {
+    let Some(tag) = active_dollar_tag.clone() else {
+        redact_fragment_edits(line, base_byte, base_char, ctx, active_dollar_tag, edits);
+        return;
+    };
+    let combined = format!("{tag}{line}");
+    let mut lexer = Lexer::new(&combined, ctx.dialect);
+    if let Some(tok) = lexer.next_token()
+        && tok.span.start == 0
+        && matches!(tok.kind, TokenKind::DollarStringLit { .. })
+    {
+        let end = tok.span.end as usize;
+        let tag_len = tag.len();
+        if end >= 2 * tag_len {
+            let closing_start = end - 2 * tag_len;
+            let remainder_start = end - tag_len;
+            if remainder_start <= line.len() && closing_start <= remainder_start {
+                if closing_start > 0 {
+                    push_mask_edit(edits, base_byte, base_byte + closing_start);
+                }
+                *active_dollar_tag = None;
+                let remainder_base_byte = base_byte + remainder_start;
+                let remainder_base_char = base_char + line[..remainder_start].chars().count();
+                redact_fragment_edits(
+                    &line[remainder_start..],
+                    remainder_base_byte,
+                    remainder_base_char,
+                    ctx,
+                    active_dollar_tag,
+                    edits,
+                );
+                return;
+            }
+        }
+    }
+    if !line.is_empty() {
+        push_mask_edit(edits, base_byte, base_byte + line.len());
+    }
+}
+
+#[derive(Default)]
+struct SqlLexLineState {
+    scs_off: Option<String>,
+    scs_on: Option<String>,
+}
+
+fn dollar_quote_tag_end(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'$') {
+        return None;
+    }
+    let len = chars.len();
+    if start + 1 < len && chars[start + 1] == '$' {
+        return Some(start + 2);
+    }
+    let end = (start + 2..len).find(|&i| chars[i] == '$')?;
+    let tag: String = chars[start..=end].iter().collect();
+    // Delegate tag recognition to the shared PostgreSQL lexer so non-ASCII tags
+    // (`$é$`, `$täg$`) are accepted exactly as PostgreSQL accepts them.
+    voyager_lex::is_pg_dollar_tag(&tag).then_some(end + 1)
+}
+
+// First stage: the previous hand-written redaction pipeline, kept equivalent to the previous
+// release so its output (call it O) is exactly what callers saw before this change. The second
+// stage masks additional lexer-visible literal spans in O and never restores anything, so every
+// character visible in the final output is visible in O: nothing the previous pipeline masked
+// can reappear.
 fn redact_sql_span(
     chars: &[char],
     active_dollar_tag: &mut Option<Vec<char>>,
@@ -624,26 +1072,7 @@ fn redact_cypher_literals_on_line(line: &str) -> String {
     out
 }
 
-fn looks_like_sql_error(raw: &str) -> bool {
-    let upper = raw.to_ascii_uppercase();
-    upper.contains("SQLSTATE ")
-        || upper.contains("\nDETAIL:")
-        || upper.starts_with("DETAIL:")
-        || upper.contains("\nHINT:")
-        || upper.starts_with("HINT:")
-        || upper.contains("\nLINE ")
-        || upper.starts_with("LINE ")
-        || upper.contains("\nQUERY:")
-        || upper.contains("\nCONTEXT:")
-        || upper.starts_with("ERROR: RELATION ")
-        || upper.starts_with("ERROR: SYNTAX ERROR")
-        || raw.contains("$$")
-}
-
-/// Redacts statement fragments, PostgreSQL `LINE n:`/`QUERY:`/`CONTEXT:` snippets, `Detail:`/`Hint:`
-/// values, and dialect-appropriate string literals while preserving identifiers, parameter names,
-/// and error codes/SQLSTATEs.
-pub fn redact_statement_fragments_for_dialect(raw: &str, is_sql: bool) -> String {
+fn redact_statement_fragments_stage1_for_dialect(raw: &str, is_sql: bool) -> String {
     let cred_safe = redact_connection_credentials(raw);
     let mut kept = Vec::new();
     let mut active_dollar_tag: Option<Vec<char>> = None;
@@ -683,6 +1112,181 @@ pub fn redact_statement_fragments_for_dialect(raw: &str, is_sql: bool) -> String
         "Database statement execution failed (details redacted)".to_string()
     } else {
         kept.join("\n")
+    }
+}
+
+fn trailing_sqlstate_range(line: &str) -> Option<(usize, usize)> {
+    let trimmed = line.trim_end();
+    let end = trimmed.len();
+    if end < 16 {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let start = end - 16;
+    let candidate = &bytes[start..end];
+    if candidate[0] != b'(' || candidate[15] != b')' {
+        return None;
+    }
+    if !candidate[1..9].eq_ignore_ascii_case(b"SQLSTATE") || candidate[9] != b' ' {
+        return None;
+    }
+    if !candidate[10..15]
+        .iter()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn subtract_protected_ranges(edits: &mut Vec<MaskEdit>, protected: &[(usize, usize)]) {
+    if protected.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(edits.len());
+    for edit in edits.drain(..) {
+        if edit.start == edit.end {
+            let inside = protected
+                .iter()
+                .any(|&(start, end)| edit.start >= start && edit.start < end);
+            if !inside {
+                out.push(edit);
+            }
+            continue;
+        }
+        let mut pieces = vec![(edit.start, edit.end)];
+        for &(protect_start, protect_end) in protected {
+            if protect_end <= edit.start || protect_start >= edit.end {
+                continue;
+            }
+            let mut next = Vec::new();
+            for (piece_start, piece_end) in pieces {
+                if protect_end <= piece_start || protect_start >= piece_end {
+                    next.push((piece_start, piece_end));
+                } else {
+                    if protect_start > piece_start {
+                        next.push((piece_start, protect_start));
+                    }
+                    if protect_end < piece_end {
+                        next.push((protect_end, piece_end));
+                    }
+                }
+            }
+            pieces = next;
+        }
+        for (start, end) in pieces {
+            if end > start {
+                out.push(MaskEdit { start, end });
+            }
+        }
+    }
+    *edits = out;
+}
+
+// Second stage: run the shared lexer over the first-stage output O and mask additional literal
+// spans still visible there. It only replaces spans with `***` (never restores text), so the
+// final output is a subset of the characters visible in O. Closed allowlisted quoted identifiers
+// outside comments and a trailing `(SQLSTATE XXXXX)` are left untouched because the first stage
+// deliberately kept them; everything else a lexer literal span covers is masked.
+fn mask_sql_literals_on_line(line: &str, state: &mut SqlLexLineState) -> String {
+    let line_chars: Vec<char> = line.chars().collect();
+    let dialects = [
+        sql_redaction_dialect(DialectConfig::SQL_POSTGRES_SCS_OFF),
+        sql_redaction_dialect(DialectConfig::SQL_POSTGRES),
+    ];
+    let mut edits = Vec::new();
+    for (dialect, active) in dialects
+        .into_iter()
+        .zip([&mut state.scs_off, &mut state.scs_on])
+    {
+        let ctx = RedactContext {
+            line_chars: &line_chars,
+            dialect,
+            is_sql: true,
+            in_comment: false,
+        };
+        if active.is_some() {
+            redact_sql_continuation_edits(line, 0, 0, &ctx, active, &mut edits);
+        } else {
+            redact_fragment_edits(line, 0, 0, &ctx, active, &mut edits);
+        }
+    }
+    if let Some(range) = trailing_sqlstate_range(line) {
+        subtract_protected_ranges(&mut edits, &[range]);
+    }
+    render_mask_edits(line, &edits)
+}
+
+fn mask_cypher_literals_on_line(line: &str) -> String {
+    let line_chars: Vec<char> = line.chars().collect();
+    let ctx = RedactContext {
+        line_chars: &line_chars,
+        dialect: DialectConfig::CYPHER_NEO4J,
+        is_sql: false,
+        in_comment: false,
+    };
+    let mut active_dollar_tag = None;
+    let mut edits = Vec::new();
+    redact_fragment_edits(line, 0, 0, &ctx, &mut active_dollar_tag, &mut edits);
+    if let Some(range) = trailing_sqlstate_range(line) {
+        subtract_protected_ranges(&mut edits, &[range]);
+    }
+    render_mask_edits(line, &edits)
+}
+
+fn looks_like_sql_error(raw: &str) -> bool {
+    let upper = raw.to_ascii_uppercase();
+    upper.contains("SQLSTATE ")
+        || upper.contains("\nDETAIL:")
+        || upper.starts_with("DETAIL:")
+        || upper.contains("\nHINT:")
+        || upper.starts_with("HINT:")
+        || upper.contains("\nLINE ")
+        || upper.starts_with("LINE ")
+        || upper.contains("\nQUERY:")
+        || upper.contains("\nCONTEXT:")
+        || upper.starts_with("ERROR: RELATION ")
+        || upper.starts_with("ERROR: SYNTAX ERROR")
+        || raw.contains("$$")
+}
+
+/// Redacts statement fragments, PostgreSQL `LINE n:`/`QUERY:`/`CONTEXT:` snippets,
+/// `Detail:`/`Hint:` tuples, and dialect-appropriate string literals. Literal interiors are
+/// replaced with `***`.
+///
+/// Redaction has two stages. The first stage runs the previous hand-written scanners verbatim:
+/// PostgreSQL strings, dollar quotes, quoted identifiers, comments handled as plain text, and
+/// `Detail:`/`Hint:` value tuples; Cypher quotes and backtick identifiers. Its output (call it
+/// O) is the same text callers saw before the lexer pass existed. The second stage runs the
+/// shared lexer over O with the SQL `standard_conforming_strings` off and on parses (including
+/// comments) or the Cypher parse, and masks additional literal spans that are still visible in O.
+/// The second stage only replaces spans with `***` and never restores text, so every character
+/// visible in the final output was visible in O: nothing the first stage masked can reappear.
+///
+/// Because the lexer runs on O rather than the raw message, it can only add masking where a
+/// literal span remained visible after the first stage; it cannot recover quote pairing that the
+/// first stage rewrote (for example `ERROR: invalid value 'a\' b 'secret' (SQLSTATE 22P02)` still
+/// leaves `secret` visible, as before). A closed quoted identifier in an allowlisted SQL position
+/// outside comments stays verbatim when it contains no dollar tag and no single-quote literal,
+/// matching what the first stage kept; an unterminated allowlisted quoted identifier is masked
+/// to the end of the line, and a trailing `(SQLSTATE XXXXX)` (five uppercase letters or digits at
+/// the end of a line, with optional trailing whitespace) is left unmasked by the lexer pass.
+/// Error codes outside masked spans, Cypher backtick identifiers, and parameter names are kept.
+pub fn redact_statement_fragments_for_dialect(raw: &str, is_sql: bool) -> String {
+    let first_stage = redact_statement_fragments_stage1_for_dialect(raw, is_sql);
+    if is_sql {
+        let mut state = SqlLexLineState::default();
+        first_stage
+            .lines()
+            .map(|line| mask_sql_literals_on_line(line, &mut state))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        first_stage
+            .lines()
+            .map(mask_cypher_literals_on_line)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -3986,6 +4590,67 @@ mod tests {
     use std::sync::Mutex;
     use voyager_ogm::ErrorCode;
 
+    #[cfg(test)]
+    mod redaction_stage1_oracle_tests {
+        use crate::migrations::{
+            looks_like_sql_error as migration_looks_like_sql_error,
+            redact_statement_fragments_stage1_for_dialect,
+        };
+
+        mod voyager_drivers {
+            pub mod redact {
+                pub use crate::redact::redact_connection_credentials;
+            }
+        }
+
+        include!("../../tests/support/migration_redaction_legacy.rs");
+        include!("../../tests/migration_redaction_probes.inc");
+        include!("../../tests/support/migration_redaction_review2_probes.inc");
+        include!("../../tests/support/migration_redaction_review3_probes.inc");
+
+        #[test]
+        fn stage1_matches_legacy_oracle_for_all_probes() {
+            let mut probes = probe_set();
+            probes.extend(review2_probe_set());
+            probes.extend(review3_probe_set());
+            assert!(!probes.is_empty());
+            for probe in &probes {
+                let _ = (probe.secrets, probe.keeps);
+                let production =
+                    redact_statement_fragments_stage1_for_dialect(probe.input, probe.is_sql);
+                let oracle = redact_statement_fragments_for_dialect(probe.input, probe.is_sql);
+                assert_eq!(
+                    production, oracle,
+                    "probe {} [{}]",
+                    probe.name, probe.surface
+                );
+                let production_auto = redact_statement_fragments_stage1_for_dialect(
+                    probe.input,
+                    migration_looks_like_sql_error(probe.input),
+                );
+                let oracle_auto = redact_statement_fragments(probe.input);
+                assert_eq!(
+                    production_auto, oracle_auto,
+                    "auto probe {} [{}]",
+                    probe.name, probe.surface
+                );
+            }
+            for probe in &mask_probe_set() {
+                let _ = (
+                    probe.name,
+                    probe.is_sql,
+                    probe.input,
+                    probe.must_mask,
+                    probe.keeps,
+                );
+                let production =
+                    redact_statement_fragments_stage1_for_dialect(probe.input, probe.is_sql);
+                let oracle = redact_statement_fragments_for_dialect(probe.input, probe.is_sql);
+                assert_eq!(production, oracle, "mask probe {}", probe.name);
+            }
+        }
+    }
+
     #[test]
     fn backend_dialect_pg_table_prefixes_public_only_on_age() {
         assert_eq!(
@@ -5589,6 +6254,96 @@ mod tests {
         let redacted = redact_statement_fragments_for_dialect(unterminated, true);
         assert!(!redacted.contains("SECRET_TAIL"), "{redacted}");
         assert!(redacted.contains("$é$***"), "{redacted}");
+    }
+
+    #[test]
+    fn sql_redaction_uses_lexer_tokens_for_prefixed_literals_and_comments() {
+        let escaped = "ERROR: invalid value E'SECRET_E\\'STILL_E' (SQLSTATE 22P02)";
+        let redacted = redact_statement_fragments_for_dialect(escaped, true);
+        assert!(!redacted.contains("SECRET_E"), "{redacted}");
+        assert!(!redacted.contains("STILL_E"), "{redacted}");
+        assert!(redacted.contains("E'***'"), "{redacted}");
+
+        let unicode = "ERROR: invalid value U&'SECRET_U' UESCAPE '!' (SQLSTATE 22P02)";
+        let redacted = redact_statement_fragments_for_dialect(unicode, true);
+        assert!(!redacted.contains("SECRET_U"), "{redacted}");
+        assert!(redacted.contains("U&'***'"), "{redacted}");
+        assert!(redacted.contains("UESCAPE '***'"), "{redacted}");
+
+        let unicode_backslash = "ERROR: invalid value U&'SECRET_UB\\'STILL_UB' (SQLSTATE 22P02)";
+        let redacted = redact_statement_fragments_for_dialect(unicode_backslash, true);
+        assert!(!redacted.contains("SECRET_UB"), "{redacted}");
+        assert!(!redacted.contains("STILL_UB"), "{redacted}");
+
+        let comments = "ERROR: /* outer /* 'SECRET_C' */ still 'SECRET_C2' */ (SQLSTATE 42601)";
+        let redacted = redact_statement_fragments_for_dialect(comments, true);
+        assert!(!redacted.contains("SECRET_C"), "{redacted}");
+        assert!(!redacted.contains("SECRET_C2"), "{redacted}");
+        assert!(redacted.contains("SQLSTATE 42601"), "{redacted}");
+
+        let line_comment = "ERROR: -- don't 'SECRET_LC' (SQLSTATE 42601)";
+        let redacted = redact_statement_fragments_for_dialect(line_comment, true);
+        assert!(!redacted.contains("SECRET_LC"), "{redacted}");
+        assert!(redacted.contains("don't"), "{redacted}");
+
+        let ident = "ERROR: relation \"SECRET_DOLLAR$tag$x\" does not exist (SQLSTATE 42P01)";
+        let redacted = redact_statement_fragments_for_dialect(ident, true);
+        assert!(!redacted.contains("SECRET_DOLLAR"), "{redacted}");
+        assert!(
+            redacted.contains("relation \"***\" does not exist"),
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn sql_redaction_tracks_multiline_dollar_quotes_and_detail_tuples() {
+        let multiline =
+            "ERROR: syntax error at $tag$SECRET_ML\nSECRET_ML2$tag$ 'SECRET_TAIL' (SQLSTATE 42601)";
+        let redacted = redact_statement_fragments_for_dialect(multiline, true);
+        assert!(!redacted.contains("SECRET_ML"), "{redacted}");
+        assert!(!redacted.contains("SECRET_ML2"), "{redacted}");
+        assert!(!redacted.contains("SECRET_TAIL"), "{redacted}");
+        assert!(redacted.contains("$tag$"), "{redacted}");
+        assert!(redacted.contains("SQLSTATE 42601"), "{redacted}");
+
+        let detail = "ERROR: duplicate key value violates unique constraint \"uq_email\" (SQLSTATE 23505)\nDETAIL:  Key (email)=(SECRET_DETAIL@example.com) already exists.";
+        let redacted = redact_statement_fragments_for_dialect(detail, true);
+        assert!(!redacted.contains("SECRET_DETAIL"), "{redacted}");
+        assert!(redacted.contains("Key (email)=(***)"), "{redacted}");
+    }
+
+    #[test]
+    fn cypher_redaction_uses_lexer_tokens_for_escapes_backticks_and_comments() {
+        let escaped = "Invalid input: 'SECRET_CY\\'STILL_CY' and \"SECRET_DQ\\\"STILL_DQ\"";
+        let redacted = redact_statement_fragments_for_dialect(escaped, false);
+        assert!(!redacted.contains("SECRET_CY"), "{redacted}");
+        assert!(!redacted.contains("STILL_CY"), "{redacted}");
+        assert!(!redacted.contains("SECRET_DQ"), "{redacted}");
+        assert!(!redacted.contains("STILL_DQ"), "{redacted}");
+
+        let backtick = "Invalid label `ZzLabel``Quote` in query with 'SECRET_BT'";
+        let redacted = redact_statement_fragments_for_dialect(backtick, false);
+        assert!(redacted.contains("`ZzLabel``Quote`"), "{redacted}");
+        assert!(!redacted.contains("SECRET_BT"), "{redacted}");
+
+        let line_comment = "Syntax error // don't 'SECRET_CC' at line 1";
+        let redacted = redact_statement_fragments_for_dialect(line_comment, false);
+        assert!(!redacted.contains("SECRET_CC"), "{redacted}");
+        assert!(redacted.contains("//"), "{redacted}");
+        assert!(redacted.contains("don't"), "{redacted}");
+
+        let block_comment = "Syntax error /* 'SECRET_BC' */ at line 1";
+        let redacted = redact_statement_fragments_for_dialect(block_comment, false);
+        assert!(!redacted.contains("SECRET_BC"), "{redacted}");
+        assert!(
+            redacted.contains("/*") && redacted.contains("*/"),
+            "{redacted}"
+        );
+
+        let param = "MATCH (n) WHERE n.id = $user_id AND n.email = 'SECRET_PARAM' RETURN n";
+        let redacted = redact_statement_fragments_for_dialect(param, false);
+        assert!(redacted.contains("$user_id"), "{redacted}");
+        assert!(!redacted.contains("SECRET_PARAM"), "{redacted}");
     }
 
     #[test]
