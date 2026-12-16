@@ -28,10 +28,12 @@ pub enum ErrorCode {
     ///
     /// - **Cause (`engine`):** The AST contains a feature (such as an `EXISTS` subquery on
     ///   FalkorDB or a Cypher graph-introspection function on SQL/PGQ) that cannot be represented
-    ///   in the target dialect.
+    ///   in the target dialect, or an engine-target guard found a literal the target engine
+    ///   rejects (such as a zoned time or a duration outside Memgraph's day/time grammar on
+    ///   Memgraph).
     /// - **Engines:** All.
-    /// - **Fix:** Rewrite the query using portable constructs supported by the target dialect, or
-    ///   compile for a dialect that implements the feature.
+    /// - **Fix:** Rewrite the query using portable constructs supported by the target dialect or
+    ///   engine, or compile for a dialect or engine target that implements the feature.
     ///
     /// ```rust,ignore
     /// // Replace unbounded hops on SQL/PGQ with an explicit upper bound:

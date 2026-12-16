@@ -1276,6 +1276,10 @@ class AsyncTransaction:
     ) -> AsyncResultStream:
         """Opens a lazy pull-based stream on this async transaction's connection.
 
+        A ``Query`` containing a Memgraph-guarded literal defers compilation to
+        the stream's async opener so the server product is detected on the
+        caller's event loop before the statement is compiled.
+
         Args:
             query_or_statement: Query, CompiledQuery, or raw statement string.
             parameters: Query parameters for a raw statement.
@@ -1297,34 +1301,88 @@ class AsyncTransaction:
             database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
         )
         effective_timeout = to if to is not None else self._effective_timeout
-        stmt, params, _ = self._session._prepare_statement(query_or_statement, parameters)
-        ensure_pgq = self._session._is_postgres_sql_pgq_query(query_or_statement)
+        session = self._session
+        probe_check = getattr(session, "_needs_async_engine_probe", None)
+        defer_engine_probe = (
+            bool(probe_check(query_or_statement)) if callable(probe_check) else False
+        )
         start_time: list[float] = [0.0]
+        stmt: str = query_or_statement if isinstance(query_or_statement, str) else ""
+        params: dict[str, object] = dict(parameters) if parameters else {}
+        ensure_pgq = False
+        if not defer_engine_probe:
+            stmt, params, _ = session._prepare_statement(query_or_statement, parameters)
+            ensure_pgq = session._is_postgres_sql_pgq_query(query_or_statement)
 
         async def _before() -> None:
             start_time[0] = time.perf_counter()
-            await self._session._run_before_hooks_async(stmt, params)
+            await session._run_before_hooks_async(stmt, params)
 
         async def _after(rows: int) -> None:
-            await self._session._run_after_hooks_async(
+            await session._run_after_hooks_async(
                 stmt,
-                self._session._hook_result_for_batch(stmt, params, int(rows)),
+                session._hook_result_for_batch(stmt, params, int(rows)),
                 (time.perf_counter() - start_time[0]) * 1000.0,
             )
 
-        return self._stream_prepared(
-            stmt,
-            params,
-            fetch_size=fetch_size,
+        if not defer_engine_probe:
+            return self._stream_prepared(
+                stmt,
+                params,
+                fetch_size=fetch_size,
+                as_format=as_format,
+                database=db,
+                timeout=effective_timeout,
+                tx_metadata=meta,
+                bookmarks=bms,
+                ensure_pgq=ensure_pgq,
+                before_hook=_before,
+                after_hook=_after,
+            )
+
+        stream_holder: list[AsyncResultStream] = []
+
+        async def opener() -> object:
+            nonlocal ensure_pgq, params, stmt
+            await session._ensure_compile_engine_probed(query_or_statement)
+            stmt, params, _ = session._prepare_statement(query_or_statement, parameters)
+            ensure_pgq = session._is_postgres_sql_pgq_query(query_or_statement)
+            self._ensure_can_execute()
+            if stream_holder:
+                stream_holder[0]._statement = stmt
+            await _before()
+            return await session._open_async_tx_stream_source(
+                self,
+                stmt,
+                params,
+                fetch_size=fetch_size,
+                database=db,
+                timeout=effective_timeout,
+                tx_metadata=meta,
+                bookmarks=bms,
+                ensure_pgq=ensure_pgq,
+            )
+
+        stream = AsyncResultStream(
+            opener,
+            statement=stmt,
+            dialect=session.dialect,
             as_format=as_format,
-            database=db,
-            timeout=effective_timeout,
-            tx_metadata=meta,
-            bookmarks=bms,
-            ensure_pgq=ensure_pgq,
-            before_hook=_before,
-            after_hook=_after,
+            on_open=session._begin_stream,
+            on_release=session._end_stream,
+            on_error=(
+                session._record_native_failure
+                if self.backend == "native"
+                and getattr(session, "_requested_backend", "auto") == "auto"
+                else None
+            ),
+            on_finish=_after,
         )
+        stream_holder.append(stream)
+        track = getattr(session, "_track_stream", None)
+        if callable(track):
+            track(stream)
+        return stream
 
     def _stream_prepared(
         self,

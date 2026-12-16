@@ -240,6 +240,19 @@ stdin also exits `2`.
 
 Dialects are `cypher` (default), `cypher_25`, `falkordb`, `age`, `iso_gql`, `sql_pgq` and `duck_pgq`.
 
+`--engine <ENGINE>` selects an engine profile for engine-specific compile
+guards (`postgres19`, `duckpgq`, `age`, `neo4j_community`, `neo4j_enterprise`,
+`memgraph`, `falkordb`). With `--engine memgraph` and `--dialect cypher`, a zoned
+time literal, an offset-less `localtime` outside `HH:MM:SS`/exactly 3 fractional
+digits/exactly 6 fractional digits, and a duration outside Memgraph's accepted
+grammar (optional day plus ordered hour/minute/second components, no
+year/month/week component, no fractional day with a time part, fraction only on
+the last time component) are refused with `UNSUPPORTED_FEATURE` naming Memgraph
+and the literal kind; leaving `--engine` unset keeps dialect output
+byte-identical. An unknown engine name is `INVALID_INPUT` (exit `2`). `exec` and
+`explain` accept the same flag for `--spec` input and, over a Bolt connection,
+detect Memgraph from the server product when the flag is omitted.
+
 ### `--format text` (default)
 
 Prints only the statement to stdout, so the output can be piped to a database
@@ -319,7 +332,10 @@ A positional `-` reads the raw query from stdin, exactly like `--file -`, and
 `explain` accepts it too. Only one input may consume stdin, so `exec -
 --params-file -` is a usage error.
 
-`--params` and `--params-file` work with every input mode. With `--spec` and
+`--engine <ENGINE>` selects the compile engine profile for `--spec` input; when
+it is omitted on a Bolt connection, a detected Memgraph server product applies
+the Memgraph temporal guards before the statement opens. `--params` and
+`--params-file` work with every input mode. With `--spec` and
 `--compiled`, caller values are merged over the compiler's literal parameters
 (a spec's `["param", "name"]` is bound by `--params '{"name": value}'`). Any
 caller key in the reserved `$__v<n>` namespace (ASCII case-insensitive, so
@@ -440,7 +456,10 @@ mutations client-side. FalkorDB over Redis uses `GRAPH.EXPLAIN`, and `--analyze`
 `GRAPH.PROFILE`. FalkorDB over Bolt has no plan-only `EXPLAIN`: `explain`
 without `--analyze` is refused with `UNSUPPORTED_FEATURE` and exits `5` (use the
 Redis URI for `GRAPH.EXPLAIN`); with `--analyze` it runs under the analyze
-governance above. `explain` honours `--timeout` and Ctrl-C on every engine.
+governance above. `explain` honours `--timeout` and Ctrl-C on every engine. `--engine <ENGINE>`
+selects the compile engine profile for `--spec` input; when omitted on a Bolt
+connection, a detected Memgraph server product applies the Memgraph temporal
+guards to the compiled spec.
 
 Text output prints the plan; `--format json` and `--format jsonl` return it
 under `plan` with `engine`, `protocol`, `mode`, `statement`, and the shared

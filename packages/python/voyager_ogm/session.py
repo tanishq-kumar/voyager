@@ -116,6 +116,12 @@ _EMBEDDED_URI_SCHEMES: frozenset[str] = frozenset({"mock", "duckdb", "relate", "
 _NATIVE_KEY_VALUE_GRAPH_SCHEMES: frozenset[str] = frozenset(
     {"falkordb", "falkordbs", "redis", "rediss", "valkey", "valkeys"}
 )
+_CYPHER_COMPILE_DIALECTS: frozenset[str] = frozenset({"cypher", "opencypher", "neo4j", "memgraph"})
+
+
+def _server_product_is_memgraph(product: object) -> bool:
+    """Returns whether a detected server product name identifies Memgraph."""
+    return isinstance(product, str) and product.strip().lower() == "memgraph"
 
 
 def _uri_scheme(uri: str) -> str | None:
@@ -1170,6 +1176,10 @@ class _SessionBase:
         )
 
         self._bridge: Any = None
+        self._bridge_is_placeholder: bool = False
+        self._server_product: str | None = None
+        self._server_product_probed: bool = False
+        self._last_probe_error: str | None = None
 
         # Check if bridge was passed directly as a NativeClient instance or test double
         is_native_candidate = (
@@ -1196,7 +1206,9 @@ class _SessionBase:
             self._native_client = bridge
             # A caller-supplied native client keeps a mock bridge so health and
             # explicit fallback checks still work, matching previous behaviour.
+            # It is a plumbing placeholder, never a server-product source.
             self._bridge = AsyncMockBridge() if is_async else MockBridge()
+            self._bridge_is_placeholder = True
         elif (
             self._requested_backend in ("native", "auto")
             and isinstance(bridge, str)
@@ -1211,6 +1223,7 @@ class _SessionBase:
                 except Exception:
                     pass
                 self._bridge = AsyncMockBridge() if is_async else MockBridge()
+                self._bridge_is_placeholder = self._native_client is not None
             else:
                 native_init_err: RuntimeError | None = None
                 try:
@@ -2697,6 +2710,308 @@ class _SessionBase:
                 plans.append((model_cls, nodes, plan))
         return plans
 
+    def _compiles_as_cypher(self, dialect: str | None) -> bool:
+        """Returns whether the dialect name compiles through the Cypher emitter."""
+        return isinstance(dialect, str) and dialect.strip().lower() in _CYPHER_COMPILE_DIALECTS
+
+    def _remember_server_info(self, info: object) -> None:
+        """Records a positively identified server product from server metadata."""
+        if not isinstance(info, ServerInfo):
+            return
+        product = getattr(info, "product", None)
+        if not isinstance(product, str) or not product.strip():
+            return
+        self._server_product = product
+        self._server_product_probed = True
+        self._last_probe_error = None
+
+    def _remember_server_info_from(self, source: object) -> None:
+        """Caches server metadata exposed by an already-opened result stream or transaction."""
+        info = getattr(source, "server_info", None)
+        if info is None:
+            return
+        if callable(info):
+            try:
+                info = info()
+            except Exception:
+                return
+        self._remember_server_info(info)
+
+    def _adopt_known_server_product(self) -> None:
+        """Uses product metadata already known without opening a connection."""
+        if self._server_product_probed:
+            return
+        if not self._bridge_is_placeholder:
+            cache = getattr(self._bridge, "_read_only_policy_cache", None)
+            if (
+                isinstance(cache, tuple)
+                and len(cache) >= 3
+                and isinstance(cache[2], str)
+                and cache[2].strip()
+            ):
+                self._server_product = cache[2]
+                self._server_product_probed = True
+                self._last_probe_error = None
+                return
+            bridge_engine = getattr(self._bridge, "engine", None)
+            if isinstance(bridge_engine, str) and bridge_engine.strip().lower() == "memgraph":
+                self._server_product = "Memgraph"
+                self._server_product_probed = True
+                self._last_probe_error = None
+                return
+        if self._uri_scheme is not None and self._uri_scheme.startswith("memgraph"):
+            self._server_product = "Memgraph"
+            self._server_product_probed = True
+            self._last_probe_error = None
+            return
+        active = self._active_transaction
+        if active is not None:
+            driver_tx = getattr(active, "_driver_tx", None)
+            if driver_tx is not None:
+                self._remember_server_info_from(driver_tx)
+                if self._server_product_probed:
+                    return
+                for attr in ("_read_only_product", "server_product"):
+                    product = getattr(driver_tx, attr, None)
+                    if isinstance(product, str) and product.strip():
+                        self._server_product = product
+                        self._server_product_probed = True
+                        self._last_probe_error = None
+                        return
+
+    def _active_probe_routes(self) -> tuple[bool, bool]:
+        """Returns whether native and bridge probes may acquire a connection now."""
+        active = self._active_transaction
+        if active is None:
+            return True, True
+        route = getattr(active, "_route", None)
+        if route == "native":
+            return False, False
+        return route == "bridge", route != "native"
+
+    def _probe_server_product_sync(self) -> None:
+        """Records the server product without latching probe failures."""
+        if self._server_product_probed:
+            return
+        self._adopt_known_server_product()
+        if self._server_product_probed:
+            return
+        allow_native, allow_bridge = self._active_probe_routes()
+        info: object = None
+        probe_error: str | None = None
+        if (
+            allow_native
+            and self._native_client is not None
+            and self._requested_backend in ("native", "auto")
+            and self._circuit_router.should_route_native()
+        ):
+            try:
+                info_fn = getattr(self._native_client, "server_info_sync", None)
+                if callable(info_fn):
+                    res = info_fn()
+                    if isinstance(res, ServerInfo):
+                        info = res
+            except Exception as exc:
+                probe_error = type(exc).__name__
+                info = None
+        if (
+            info is None
+            and allow_bridge
+            and self._bridge is not None
+            and not self._bridge_is_placeholder
+        ):
+            try:
+                info_fn = getattr(self._bridge, "server_info", None)
+                if callable(info_fn):
+                    res = info_fn()
+                    if inspect.isawaitable(res):
+                        close = getattr(res, "close", None)
+                        if callable(close):
+                            close()
+                        res = None
+                    if isinstance(res, ServerInfo):
+                        info = res
+            except Exception as exc:
+                probe_error = type(exc).__name__
+                info = None
+        if info is not None:
+            self._remember_server_info(info)
+        if not self._server_product_probed:
+            self._last_probe_error = probe_error or "server metadata did not report a product"
+
+    async def _probe_server_product_async(self) -> None:
+        """Records the server product without latching probe failures."""
+        if self._server_product_probed:
+            return
+        self._adopt_known_server_product()
+        if self._server_product_probed:
+            return
+        allow_native, allow_bridge = self._active_probe_routes()
+        info: object = None
+        probe_error: str | None = None
+        if (
+            allow_native
+            and self._native_client is not None
+            and self._requested_backend in ("native", "auto")
+            and self._circuit_router.should_route_native()
+        ):
+            try:
+                info_fn = getattr(self._native_client, "server_info", None)
+                if callable(info_fn):
+                    res = info_fn()
+                    if inspect.isawaitable(res):
+                        res = await cast(Awaitable[object], res)
+                    if isinstance(res, ServerInfo):
+                        info = res
+            except Exception as exc:
+                probe_error = type(exc).__name__
+                info = None
+        if (
+            info is None
+            and allow_bridge
+            and self._bridge is not None
+            and not self._bridge_is_placeholder
+        ):
+            try:
+                info_fn = getattr(self._bridge, "server_info", None)
+                if callable(info_fn):
+                    res = info_fn()
+                    if inspect.isawaitable(res):
+                        res = await cast(Awaitable[object], res)
+                    if isinstance(res, ServerInfo):
+                        info = res
+            except Exception as exc:
+                probe_error = type(exc).__name__
+                info = None
+        if info is not None:
+            self._remember_server_info(info)
+        if not self._server_product_probed:
+            self._last_probe_error = probe_error or "server metadata did not report a product"
+
+    def _engine_product_unknown_error(self) -> VoyagerError:
+        """Returns a fail-closed error when a guarded literal's engine target is unknown."""
+        detail = self._last_probe_error
+        reason = f" ({detail})" if detail else ""
+        return VoyagerError(
+            "cannot verify a Memgraph-guarded temporal literal because the server product is "
+            "unknown; pass engine= explicitly (for example Query.compile(..., "
+            "engine='memgraph') or the CLI --engine flag) or check server_info() and retry"
+            f"{reason}",
+            code="UNSUPPORTED_FEATURE",
+            context={"layer": "compile", "reason": "product_unknown"},
+        )
+
+    def _query_needs_engine_guard(
+        self,
+        query: Query,
+        target_dialect: str | None,
+        *,
+        optimize: bool,
+        optimization_level: str,
+    ) -> bool:
+        """Returns whether compiling ``query`` for Memgraph would raise a literal guard.
+
+        Runs the native guard inspection, which emits no statement text and no
+        Python warnings, so a caller can choose the engine for one real compile.
+        """
+        if not self._compiles_as_cypher(target_dialect):
+            return False
+        return bool(
+            query._native.engine_guard_refuses(
+                dialect=target_dialect or "cypher",
+                graph_name=self._graph_name,
+                optimize=optimize,
+                optimization_level=optimization_level,
+                engine="memgraph",
+            )
+        )
+
+    def _query_compile_settings(self, query: Query) -> tuple[bool, str]:
+        """Returns the effective optimize flag and level for a Query."""
+        opt = query._optimize if query._optimize is not None else self._optimize
+        lvl = (
+            query._optimization_level
+            if query._optimization_level is not None
+            else self._optimization_level
+        )
+        return opt, lvl
+
+    def _compile_query_for_engine(
+        self,
+        query: Query,
+        target_dialect: str | None,
+        *,
+        optimize: bool,
+        optimization_level: str,
+        dry_run: bool,
+    ) -> CompiledQuery:
+        """Compiles a Query with the detected engine, probing only when a guard literal is present."""
+        dialect = target_dialect or "cypher"
+
+        def compile_with(engine: str | None) -> CompiledQuery:
+            return query.compile(
+                dialect=dialect,
+                graph_name=self._graph_name,
+                optimize=optimize,
+                optimization_level=optimization_level,
+                engine=engine,
+            )
+
+        if not self._compiles_as_cypher(target_dialect):
+            return compile_with(None)
+        self._adopt_known_server_product()
+        if self._server_product_probed:
+            engine = "memgraph" if _server_product_is_memgraph(self._server_product) else None
+            return compile_with(engine)
+        if dry_run:
+            return compile_with(None)
+        if not self._query_needs_engine_guard(
+            query,
+            target_dialect,
+            optimize=optimize,
+            optimization_level=optimization_level,
+        ):
+            return compile_with(None)
+        if self._is_async:
+            raise self._engine_product_unknown_error()
+        self._probe_server_product_sync()
+        if not self._server_product_probed:
+            raise self._engine_product_unknown_error()
+        if _server_product_is_memgraph(self._server_product):
+            return compile_with("memgraph")
+        return compile_with(None)
+
+    def _needs_async_engine_probe(self, query_or_statement: Query | CompiledQuery | str) -> bool:
+        """Returns whether a sync call on an async session must await product detection."""
+        if self._server_product_probed or not isinstance(query_or_statement, Query):
+            return False
+        self._adopt_known_server_product()
+        if self._server_product_probed:
+            return False
+        opt, lvl = self._query_compile_settings(query_or_statement)
+        return self._query_needs_engine_guard(
+            query_or_statement, self._dialect, optimize=opt, optimization_level=lvl
+        )
+
+    async def _ensure_compile_engine_probed(
+        self, query_or_statement: Query | CompiledQuery | str, *, dry_run: bool = False
+    ) -> None:
+        """Probes the server product before an async Query compile when a guard literal is present."""
+        if dry_run or self._server_product_probed:
+            return
+        self._adopt_known_server_product()
+        if self._server_product_probed:
+            return
+        if not isinstance(query_or_statement, Query) or not self._compiles_as_cypher(self._dialect):
+            return
+        opt, lvl = self._query_compile_settings(query_or_statement)
+        if self._query_needs_engine_guard(
+            query_or_statement, self._dialect, optimize=opt, optimization_level=lvl
+        ):
+            await self._probe_server_product_async()
+            if not self._server_product_probed:
+                raise self._engine_product_unknown_error()
+
     def _merge_parameters(
         self,
         compiled_params: dict[str, Any],
@@ -2712,12 +3027,14 @@ class _SessionBase:
         *,
         enforce_governance: bool = True,
         read_only: bool | None = None,
+        dry_run: bool = False,
     ) -> tuple[str, dict[str, Any], Query | CompiledQuery | None]:
         stmt, params, q_obj, _ = self._prepare_execution(
             query_or_statement,
             parameters,
             enforce_governance=enforce_governance,
             read_only=read_only,
+            dry_run=dry_run,
         )
         return stmt, params, q_obj
 
@@ -2728,6 +3045,7 @@ class _SessionBase:
         *,
         enforce_governance: bool = True,
         read_only: bool | None = None,
+        dry_run: bool = False,
     ) -> tuple[str, dict[str, Any], Query | CompiledQuery | None, tuple[str, ...] | None]:
         if enforce_governance:
             self._check_query_governance(query_or_statement, read_only=read_only)
@@ -2762,11 +3080,12 @@ class _SessionBase:
                 "sql",
             ):
                 target_dialect = "duckpgq"
-            compiled = query_or_statement.compile(
-                dialect=target_dialect,
-                graph_name=self._graph_name,
+            compiled = self._compile_query_for_engine(
+                query_or_statement,
+                target_dialect,
                 optimize=opt,
                 optimization_level=lvl,
+                dry_run=dry_run,
             )
             stmt = compiled.statement
             params = self._merge_parameters(compiled.parameters, parameters)
@@ -3148,7 +3467,12 @@ class Session(_SessionBase):
                 ('cypher', 'cypher_25', 'falkordb', 'iso_gql', 'sql_pgq', 'duck_pgq', 'age', 'apache_age').
                 If None, defaults to global config setting. Note: ``cypher_25`` statements
                 assume a Cypher-25-default database (new Neo4j 2026.02+ databases); callers
-                targeting a Cypher-5-default database must prepend ``CYPHER 25 ``.
+                targeting a Cypher-5-default database must prepend ``CYPHER 25 ``. A session whose
+                detected server product is Memgraph compiles its Cypher ``Query`` objects with
+                ``engine="memgraph"``, refusing time shapes and durations outside Memgraph's
+                accepted grammar with ``UNSUPPORTED_FEATURE``; Neo4j and FalkorDB sessions never
+                set it. A guarded literal whose server product is still unknown fails closed with
+                ``UNSUPPORTED_FEATURE`` asking for an explicit ``engine=`` instead of sending.
             enable_identity_map: [Experimental] Opt-in flag to enable the hybrid Active Record & Data Mapper
                 Identity Map. When True, entities registered in this session are tracked via
                 weak references, enabling coalesced single-batch UNWIND flushes (eliminating N+1
@@ -3416,7 +3740,7 @@ class Session(_SessionBase):
     ) -> ExecutionResult:
         """Executes a query directly on the given synchronous transaction."""
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
-            query_or_statement, parameters, enforce_governance=True
+            query_or_statement, parameters, enforce_governance=True, dry_run=dry_run
         )
         if not dry_run and self._is_postgres_sql_pgq_query(query_or_statement):
             self._ensure_tx_pgq_support_sync(tx)
@@ -3527,7 +3851,11 @@ class Session(_SessionBase):
             timeout: Optional execution timeout in seconds for this call.
             tx_metadata: Optional metadata dictionary for this call.
             bookmarks: Optional causal bookmarks waited upon by this call.
-            dry_run: Compile and validate parameters without performing network I/O.
+            dry_run: Compile and validate parameters without performing network I/O. The
+                engine-target guard applies only when an engine was already detected on
+                this session (for example by ``server_info()``) or supplied explicitly;
+                a fresh ``dry_run`` never probes the server. Non-dry-run guarded literals
+                fail closed when the product is unknown instead of sending.
             read_only: Optional per-call read-only override on the native backend. It can
                 only make this call stricter; ``False`` does not weaken a read-only session.
 
@@ -3535,7 +3863,11 @@ class Session(_SessionBase):
             ExecutionResult containing rows, SQLAlchemy mappings/scalars access, and graph entity extraction.
         """
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
-            query_or_statement, parameters, enforce_governance=True, read_only=read_only
+            query_or_statement,
+            parameters,
+            enforce_governance=True,
+            read_only=read_only,
+            dry_run=dry_run,
         )
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
@@ -4264,6 +4596,7 @@ class Session(_SessionBase):
                 if should_reraise:
                     raise
             else:
+                self._remember_server_info_from(native_stream)
                 self._record_native_success()
                 has_explicit_timeout = to is not None
 
@@ -4386,21 +4719,27 @@ class Session(_SessionBase):
             and self._requested_backend in ("native", "auto")
             and self._circuit_router.should_route_native()
         ):
-            try:
-                return self._native_client.server_info_sync()
-            except Exception as exc:
-                deferred_err, should_reraise = self._handle_native_exception(
-                    exc, operation="server_info"
-                )
-                if should_reraise:
-                    raise
-                if deferred_err is not None and self._bridge is None:
-                    raise deferred_err from deferred_err.__cause__
-        if self._bridge is not None:
+            info_fn = getattr(self._native_client, "server_info_sync", None)
+            if callable(info_fn):
+                try:
+                    info = info_fn()
+                    if isinstance(info, ServerInfo):
+                        self._remember_server_info(info)
+                        return info
+                except Exception as exc:
+                    deferred_err, should_reraise = self._handle_native_exception(
+                        exc, operation="server_info"
+                    )
+                    if should_reraise:
+                        raise
+                    if deferred_err is not None and self._bridge is None:
+                        raise deferred_err from deferred_err.__cause__
+        if self._bridge is not None and not self._bridge_is_placeholder:
             info_fn = getattr(self._bridge, "server_info", None)
             if callable(info_fn):
                 res = info_fn()
                 if isinstance(res, ServerInfo):
+                    self._remember_server_info(res)
                     return res
         return ServerInfo()
 
@@ -5097,7 +5436,12 @@ class AsyncSession(_SessionBase):
                 ('cypher', 'cypher_25', 'falkordb', 'iso_gql', 'sql_pgq', 'duck_pgq', 'age', 'apache_age').
                 If None, defaults to global config setting. Note: ``cypher_25`` statements
                 assume a Cypher-25-default database (new Neo4j 2026.02+ databases); callers
-                targeting a Cypher-5-default database must prepend ``CYPHER 25 ``.
+                targeting a Cypher-5-default database must prepend ``CYPHER 25 ``. A session whose
+                detected server product is Memgraph compiles its Cypher ``Query`` objects with
+                ``engine="memgraph"``, refusing time shapes and durations outside Memgraph's
+                accepted grammar with ``UNSUPPORTED_FEATURE``; Neo4j and FalkorDB sessions never
+                set it. A guarded literal whose server product is still unknown fails closed with
+                ``UNSUPPORTED_FEATURE`` asking for an explicit ``engine=`` instead of sending.
             enable_identity_map: [Experimental] Opt-in flag to enable the hybrid Active Record & Data Mapper
                 Identity Map with weak references and vectorized batch flushes.
             optimize: Enable/disable AST query optimization, or specify level ('standard', 'aggressive', 'none', True, False).
@@ -5299,8 +5643,9 @@ class AsyncSession(_SessionBase):
         dry_run: bool = False,
     ) -> ExecutionResult:
         """Executes a query directly on the given asynchronous transaction."""
+        await self._ensure_compile_engine_probed(query_or_statement, dry_run=dry_run)
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
-            query_or_statement, parameters, enforce_governance=True
+            query_or_statement, parameters, enforce_governance=True, dry_run=dry_run
         )
         if not dry_run and self._is_postgres_sql_pgq_query(query_or_statement):
             await self._ensure_tx_pgq_support(tx)
@@ -5345,6 +5690,7 @@ class AsyncSession(_SessionBase):
         bookmarks: tuple[str, ...] | None = None,
     ) -> pl.DataFrame:
         """Executes a query directly on the given async transaction and returns Polars."""
+        await self._ensure_compile_engine_probed(query_or_statement)
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
         if self._is_postgres_sql_pgq_query(query_or_statement):
             await self._ensure_tx_pgq_support(tx)
@@ -5372,6 +5718,7 @@ class AsyncSession(_SessionBase):
         bookmarks: tuple[str, ...] | None = None,
     ) -> pa.Table:
         """Executes a query directly on the given async transaction and returns Arrow."""
+        await self._ensure_compile_engine_probed(query_or_statement)
         stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
         if self._is_postgres_sql_pgq_query(query_or_statement):
             await self._ensure_tx_pgq_support(tx)
@@ -5386,6 +5733,59 @@ class AsyncSession(_SessionBase):
             bookmarks=bookmarks,
         )
         return await self._finish_columnar_hooks_async(stmt, params, result, start_time)
+
+    async def _open_async_tx_stream_source(
+        self,
+        tx: AsyncTransaction,
+        statement: str,
+        parameters: dict[str, object] | None,
+        *,
+        fetch_size: int,
+        database: str | None,
+        timeout: float | None,
+        tx_metadata: Mapping[str, object] | None,
+        bookmarks: Sequence[str] | None,
+        ensure_pgq: bool,
+    ) -> object:
+        """Opens the raw stream source for an already-prepared async transaction statement."""
+        if ensure_pgq:
+            await self._ensure_tx_pgq_support(tx)
+        opt_kwargs: dict[str, object] = {}
+        if database is not None:
+            opt_kwargs["database"] = database
+        if timeout is not None:
+            opt_kwargs["timeout"] = timeout
+        if tx_metadata is not None:
+            opt_kwargs["tx_metadata"] = dict(tx_metadata)
+        if bookmarks is not None:
+            opt_kwargs["bookmarks"] = list(bookmarks)
+        if tx.backend == "native":
+            driver_tx = tx._driver_tx
+            return await (
+                driver_tx.stream(statement, parameters, fetch_size, **opt_kwargs)
+                if opt_kwargs
+                else driver_tx.stream(statement, parameters, fetch_size)
+            )
+        stream_fn = getattr(tx._driver_tx, "stream", None)
+        if not callable(stream_fn):
+            raise NotImplementedError(
+                f"{type(tx._driver_tx).__name__} does not support streaming; "
+                "use a native backend, DuckDB, PostgreSQL/AGE, or Neo4j/Memgraph"
+            )
+        return await tx._acall_bridge_tx(
+            lambda: call_with_supported_options(
+                stream_fn,
+                statement,
+                parameters,
+                fetch_size,
+                engine=_bridge_engine_name(getattr(self, "_bridge", tx._driver_tx)),
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+                in_transaction=True,
+            )
+        )
 
     async def execute(
         self,
@@ -5408,15 +5808,24 @@ class AsyncSession(_SessionBase):
             timeout: Optional execution timeout in seconds for this call.
             tx_metadata: Optional metadata dictionary for this call.
             bookmarks: Optional causal bookmarks waited upon by this call.
-            dry_run: Compile and validate parameters without performing network I/O.
+            dry_run: Compile and validate parameters without performing network I/O. The
+                engine-target guard applies only when an engine was already detected on
+                this session (for example by ``await server_info()``) or supplied
+                explicitly; a fresh ``dry_run`` never probes the server. Non-dry-run guarded
+                literals fail closed when the product is unknown instead of sending.
             read_only: Optional per-call read-only override on the native backend. It can
                 only make this call stricter; ``False`` does not weaken a read-only session.
 
         Returns:
             ExecutionResult containing rows, SQLAlchemy mappings/scalars access, and graph entity extraction.
         """
+        await self._ensure_compile_engine_probed(query_or_statement, dry_run=dry_run)
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
-            query_or_statement, parameters, enforce_governance=True, read_only=read_only
+            query_or_statement,
+            parameters,
+            enforce_governance=True,
+            read_only=read_only,
+            dry_run=dry_run,
         )
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
@@ -5618,6 +6027,7 @@ class AsyncSession(_SessionBase):
 
         async def _run() -> pl.DataFrame:
             with with_caller_location(caller):
+                await self._ensure_compile_engine_probed(query_or_statement)
                 stmt, params, _ = self._prepare_statement(
                     query_or_statement, parameters, read_only=read_only
                 )
@@ -5669,6 +6079,7 @@ class AsyncSession(_SessionBase):
 
         async def _run() -> pl.DataFrame:
             with with_caller_location(caller):
+                await self._ensure_compile_engine_probed(query_or_statement)
                 stmt, params, _ = self._prepare_statement(
                     query_or_statement, parameters, read_only=read_only
                 )
@@ -5816,6 +6227,7 @@ class AsyncSession(_SessionBase):
         ``read_only=True`` can only tighten this call; it is rejected inside a
         read-write transaction and requires the native backend.
         """
+        await self._ensure_compile_engine_probed(query_or_statement)
         stmt, params, _ = self._prepare_statement(
             query_or_statement, parameters, read_only=read_only
         )
@@ -5860,6 +6272,7 @@ class AsyncSession(_SessionBase):
         Returns:
             PyArrow Table containing the result records.
         """
+        await self._ensure_compile_engine_probed(query_or_statement)
         stmt, params, _ = self._prepare_statement(
             query_or_statement, parameters, read_only=read_only
         )
@@ -6042,6 +6455,10 @@ class AsyncSession(_SessionBase):
                 session; ``True`` requires the native backend and is rejected inside
                 an existing transaction.
 
+        A ``Query`` containing a guarded literal probes the server product by
+        awaiting on the stream opener's event loop before compiling any
+        statement, so a ``stream()`` call never blocks on network I/O.
+
         Returns:
             A lazy :class:`~voyager_ogm.stream.AsyncResultStream` of batches.
 
@@ -6051,10 +6468,17 @@ class AsyncSession(_SessionBase):
         if fetch_size < 1:
             raise ValueError("fetch_size must be at least 1")
         _validate_stream_format(as_format)
-        stmt, params, _ = self._prepare_statement(
-            query_or_statement, parameters, read_only=read_only
-        )
-        ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
+        active = self._active_transaction
+        defer_engine_probe = self._needs_async_engine_probe(query_or_statement)
+        if defer_engine_probe:
+            stmt = query_or_statement if isinstance(query_or_statement, str) else ""
+            params: dict[str, object] = dict(parameters) if parameters else {}
+            ensure_pgq = False
+        else:
+            stmt, params, _ = self._prepare_statement(
+                query_or_statement, parameters, read_only=read_only
+            )
+            ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
             raise VoyagerError(
@@ -6082,7 +6506,6 @@ class AsyncSession(_SessionBase):
             start_time = time.perf_counter()
             await self._run_before_hooks_async(stmt, params)
 
-        active = self._active_transaction
         if active is not None:
             if per_call_read_only:
                 raise ReadOnlyViolation(
@@ -6097,19 +6520,60 @@ class AsyncSession(_SessionBase):
                 bookmarks=bookmarks,
             )
             eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
-            return active._stream_prepared(
-                stmt,
-                params,
-                fetch_size=fetch_size,
+            if not defer_engine_probe:
+                return active._stream_prepared(
+                    stmt,
+                    params,
+                    fetch_size=fetch_size,
+                    as_format=as_format,
+                    database=db,
+                    timeout=eff_to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                    ensure_pgq=ensure_pgq,
+                    before_hook=_on_stream_before,
+                    after_hook=_on_stream_finish,
+                )
+            active_stream_holder: list[AsyncResultStream] = []
+
+            async def active_tx_opener() -> object:
+                nonlocal ensure_pgq, params, stmt
+                await self._ensure_compile_engine_probed(query_or_statement)
+                stmt, params, _ = self._prepare_statement(
+                    query_or_statement, parameters, read_only=read_only
+                )
+                ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
+                if active_stream_holder:
+                    active_stream_holder[0]._statement = stmt
+                await _on_stream_before()
+                return await self._open_async_tx_stream_source(
+                    active,
+                    stmt,
+                    params,
+                    fetch_size=fetch_size,
+                    database=db,
+                    timeout=eff_to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                    ensure_pgq=ensure_pgq,
+                )
+
+            stream = AsyncResultStream(
+                active_tx_opener,
+                statement=stmt,
+                dialect=self._dialect,
                 as_format=as_format,
-                database=db,
-                timeout=eff_to,
-                tx_metadata=meta,
-                bookmarks=bms,
-                ensure_pgq=ensure_pgq,
-                before_hook=_on_stream_before,
-                after_hook=_on_stream_finish,
+                on_open=self._begin_stream,
+                on_release=self._end_stream,
+                on_error=(
+                    self._record_native_failure
+                    if active.backend == "native" and self._requested_backend == "auto"
+                    else None
+                ),
+                on_finish=_on_stream_finish,
             )
+            active_stream_holder.append(stream)
+            return self._track_stream(stream)
 
         db, to, meta, bms = self._resolve_call_options(
             database=database,
@@ -6120,9 +6584,18 @@ class AsyncSession(_SessionBase):
 
         opened_native = False
         open_cancel = self._new_native_cancel()
+        stream_holder: list[AsyncResultStream] = []
 
         async def opener() -> Any:
-            nonlocal opened_native, start_time
+            nonlocal ensure_pgq, opened_native, params, start_time, stmt
+            if defer_engine_probe:
+                await self._ensure_compile_engine_probed(query_or_statement)
+                stmt, params, _ = self._prepare_statement(
+                    query_or_statement, parameters, read_only=read_only
+                )
+                ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
+                if stream_holder:
+                    stream_holder[0]._statement = stmt
             await self._run_before_hooks_async(stmt, params)
             start_time = time.perf_counter()
             should_try_native = (
@@ -6160,6 +6633,7 @@ class AsyncSession(_SessionBase):
                     if should_reraise:
                         raise
                 else:
+                    self._remember_server_info_from(native_stream)
                     opened_native = True
                     self._record_native_success()
                     return native_stream
@@ -6227,6 +6701,7 @@ class AsyncSession(_SessionBase):
             on_cancel=_on_stream_cancel,
             on_finish=_on_stream_finish,
         )
+        stream_holder.append(stream)
         return self._track_stream(stream)
 
     async def ping(self) -> bool:
@@ -6294,24 +6769,31 @@ class AsyncSession(_SessionBase):
             and self._requested_backend in ("native", "auto")
             and self._circuit_router.should_route_native()
         ):
-            try:
-                res = await self._native_client.server_info()
-                return res
-            except Exception as exc:
-                deferred_err, should_reraise = self._handle_native_exception(
-                    exc, operation="server_info"
-                )
-                if should_reraise:
-                    raise
-                if deferred_err is not None and self._bridge is None:
-                    raise deferred_err from deferred_err.__cause__
-        if self._bridge is not None:
+            info_fn = getattr(self._native_client, "server_info", None)
+            if callable(info_fn):
+                try:
+                    res = info_fn()
+                    if inspect.isawaitable(res):
+                        res = await cast(Awaitable[object], res)
+                    if isinstance(res, ServerInfo):
+                        self._remember_server_info(res)
+                        return res
+                except Exception as exc:
+                    deferred_err, should_reraise = self._handle_native_exception(
+                        exc, operation="server_info"
+                    )
+                    if should_reraise:
+                        raise
+                    if deferred_err is not None and self._bridge is None:
+                        raise deferred_err from deferred_err.__cause__
+        if self._bridge is not None and not self._bridge_is_placeholder:
             info_fn = getattr(self._bridge, "server_info", None)
             if callable(info_fn):
                 res = info_fn()
                 if inspect.isawaitable(res):
                     res = await res
                 if isinstance(res, ServerInfo):
+                    self._remember_server_info(res)
                     return res
         return ServerInfo()
 

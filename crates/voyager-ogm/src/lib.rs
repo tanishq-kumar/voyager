@@ -31,6 +31,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod emitters;
 pub mod error;
+mod guards;
 #[cfg(feature = "serde")]
 pub mod migrations;
 pub mod optimizer;
@@ -56,6 +57,7 @@ pub use builder::QueryBuilder;
 pub use cache::{CacheMetrics, CompiledQueryCache, global_query_cache};
 pub use compile::{
     CompileInput, CompileOptions, DEFAULT_PGQ_GRAPH, Dialect, compile, compile_with_report,
+    engine_guard_refuses,
 };
 pub use emitters::{
     AgeEmitter, CypherEmitter, DEFAULT_AGE_GRAPH, DEFAULT_FALKORDB_GRAPH, IsoGqlEmitter,

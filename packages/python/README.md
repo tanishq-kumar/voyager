@@ -139,7 +139,36 @@ print(pgq.statement)
 # 3. Compile to ISO GQL
 gql = query.compile("iso_gql")
 print(gql.statement)
+
+# 4. Target an engine profile for engine-specific compile guards
+#    (for example Memgraph refuses time shapes and durations outside its grammar)
+memgraph = query.compile("cypher", engine="memgraph")
+print(memgraph.statement)
 ```
+
+`Query.compile(..., engine=...)` accepts `postgres19`, `duckpgq`, `age`,
+`neo4j_community`, `neo4j_enterprise`, `memgraph`, and `falkordb`. `Session` and
+`AsyncSession` detect a Memgraph server product automatically on sync/async
+execute, stream, columnar and transaction paths (including guarded-literal
+streams inside an active transaction) and apply the Memgraph guards to their
+compiled `Query` objects; Neo4j and FalkorDB sessions never set the engine, and
+an explicit `compile(engine=...)` wins over detection. With `engine="memgraph"`
+and the `cypher` dialect, a zoned `datetime.time` raises `UNSUPPORTED_FEATURE`
+because Memgraph has no `time()` function; an offset-less `localtime` is allowed
+only for `HH:MM:SS`, exactly 3 fractional digits, or exactly 6 fractional
+digits. A `Duration` is checked against the exact emitted text: optional day
+plus ordered hour/minute/second components, no year/month/week component, no
+fractional day combined with a time part, and a fraction only on the last time
+component; all-zero durations rewritten to `PT0S`, fractional day alone
+(`P1.5D`), fractional time with an integer day (`P1DT0.5H`), and large values
+still compile. Ordinary queries without a guarded literal do not probe the
+server product; native streams cache the handshake `server_info` property,
+async paths await detection before compiling, a failed probe is not latched and
+retries on the next guarded query, and if the product is still unknown when a
+guarded literal must be sent the call fails closed with `UNSUPPORTED_FEATURE`
+asking for an explicit `engine=` instead of sending. `dry_run=True` never
+performs I/O. Leaving `engine` unset keeps emitted text and parameters
+unchanged.
 
 ## Query Result Entities
 
@@ -216,7 +245,9 @@ mutated.
 `protected=True` blocks destructive clauses, known destructive procedures, and
 SchemaManager drop helpers unless `allow_destructive=True` is also set.
 `dry_run=True` still runs these governance checks without network I/O and
-reports `validated=False` for raw strings that were not parsed. `add_hook(...)`
+reports `validated=False` for raw strings that were not parsed. The engine
+guard applies on a dry run only when an engine was explicitly selected or
+already detected on the session; a fresh dry run never probes the server. `add_hook(...)`
 can veto every execution path, including streams, columnar exports, and bulk
 batches, through `before_execute`.
 

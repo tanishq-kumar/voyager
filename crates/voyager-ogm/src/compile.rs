@@ -15,6 +15,7 @@ use crate::emitters::{
 };
 use crate::error::{Error, Result};
 use crate::optimizer::{AstOptimizer, OptimizationLevel, OptimizationReport, OptimizerRule};
+use crate::schema_diff::EngineTarget;
 use crate::visitor::{AstVisitor, CompiledQuery};
 
 /// Default property graph name used by SQL:2023 PGQ and DuckPGQ when none is configured.
@@ -174,6 +175,18 @@ pub struct CompileOptions {
     /// no [`OptimizationReport`] entry.
     #[cfg_attr(feature = "serde", serde(default))]
     pub disabled_rules: Vec<OptimizerRule>,
+    /// Optional target database engine profile for engine-specific compile guards.
+    ///
+    /// Defaults to `None`, which keeps dialect emission byte-identical. When set to
+    /// [`EngineTarget::Memgraph`] with [`Dialect::Cypher`], the compiler refuses a
+    /// zoned time literal, a `localtime()` literal outside the accepted HH:MM:SS,
+    /// three-fractional-digit, or six-fractional-digit shapes, and a duration outside
+    /// the accepted day/hour/minute/second grammar with `UNSUPPORTED_FEATURE` because
+    /// Memgraph rejects them at runtime. The guard walks the whole optimized AST
+    /// iteratively and only refuses; it never changes emitted text for a supported
+    /// query.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub engine: Option<EngineTarget>,
 }
 
 impl Default for CompileOptions {
@@ -183,6 +196,7 @@ impl Default for CompileOptions {
             optimization_level: OptimizationLevel::Standard,
             collect_optimization_report: false,
             disabled_rules: Vec::new(),
+            engine: None,
         }
     }
 }
@@ -228,6 +242,12 @@ impl CompileOptions {
         if !self.disabled_rules.contains(&rule) {
             self.disabled_rules.push(rule);
         }
+        self
+    }
+
+    /// Sets the target database engine profile for engine-specific compile guards.
+    pub fn with_engine(mut self, engine: EngineTarget) -> Self {
+        self.engine = Some(engine);
         self
     }
 }
@@ -480,37 +500,28 @@ impl CompileFailure {
     }
 }
 
-/// Internal compilation entry point that preserves pre-failure warnings for callers
-/// such as `spec::compile` and the Python bindings, plus the applied optimizer passes.
-pub(crate) fn compile_with_warnings_and_report(
-    query: impl CompileInput,
+fn prepare_optimized_ast(
+    arena: &mut QueryAstArena,
+    root: NodeHandle,
     dialect: &Dialect,
     options: &CompileOptions,
-) -> std::result::Result<(CompiledQuery, OptimizationReport), CompileFailure> {
-    let peeked_path_mode = query.peek_path_mode();
-    let (mut arena, mut root) = query.into_arena().map_err(|error| {
-        let pre_warnings = dialect.warnings_for_path_mode(peeked_path_mode.as_deref());
-        CompileFailure::new(error, &pre_warnings)
-    })?;
-    let mut warnings = warnings_for_query_path_modes(dialect, &arena, root);
-
-    let report = if options.optimization_level != OptimizationLevel::None {
+) -> Result<(NodeHandle, OptimizationReport)> {
+    let (root, report) = if options.optimization_level != OptimizationLevel::None {
         let optimizer = if options.collect_optimization_report {
             AstOptimizer::new(options.optimization_level)
         } else {
             AstOptimizer::without_report(options.optimization_level)
         }
         .with_disabled_rules(options.disabled_rules.iter().copied());
-        let (optimized_root, report) = optimizer
-            .optimize_with_report(&mut arena, root)
-            .map_err(|error| CompileFailure::new(error, &warnings))?;
-        root = optimized_root;
-        report
+        optimizer.optimize_with_report(arena, root)?
     } else {
-        OptimizationReport {
-            level: OptimizationLevel::None,
-            changes: Vec::new(),
-        }
+        (
+            root,
+            OptimizationReport {
+                level: OptimizationLevel::None,
+                changes: Vec::new(),
+            },
+        )
     };
 
     if matches!(
@@ -521,7 +532,30 @@ pub(crate) fn compile_with_warnings_and_report(
             | Dialect::IsoGql
             | Dialect::Age { .. }
     ) {
-        crate::scope::validate_aggregate_positions(&arena, root)
+        crate::scope::validate_aggregate_positions(arena, root)?;
+    }
+    Ok((root, report))
+}
+
+/// Internal compilation entry point that preserves pre-failure warnings for callers
+/// such as `spec::compile` and the Python bindings, plus the applied optimizer passes.
+pub(crate) fn compile_with_warnings_and_report(
+    query: impl CompileInput,
+    dialect: &Dialect,
+    options: &CompileOptions,
+) -> std::result::Result<(CompiledQuery, OptimizationReport), CompileFailure> {
+    let peeked_path_mode = query.peek_path_mode();
+    let (mut arena, root) = query.into_arena().map_err(|error| {
+        let pre_warnings = dialect.warnings_for_path_mode(peeked_path_mode.as_deref());
+        CompileFailure::new(error, &pre_warnings)
+    })?;
+    let mut warnings = warnings_for_query_path_modes(dialect, &arena, root);
+
+    let (root, report) = prepare_optimized_ast(&mut arena, root, dialect, options)
+        .map_err(|error| CompileFailure::new(error, &warnings))?;
+
+    if let Some(engine) = options.engine {
+        crate::guards::validate(engine, dialect, &arena, root)
             .map_err(|error| CompileFailure::new(error, &warnings))?;
     }
 
@@ -616,6 +650,29 @@ pub fn compile(
     options: &CompileOptions,
 ) -> Result<CompiledQuery> {
     compile_with_warnings(query, &dialect, options).map_err(|failure| failure.error)
+}
+
+/// Returns whether the engine guard for `options.engine` would refuse `query`.
+///
+/// Prepares and optimizes the AST with the same steps as [`compile`] and runs
+/// the engine guard table, without emitting statement text or collecting dialect
+/// warnings. Returns `false` when no engine is set or when preparation fails
+/// before the guard stage.
+pub fn engine_guard_refuses(
+    query: impl CompileInput,
+    dialect: &Dialect,
+    options: &CompileOptions,
+) -> bool {
+    let Some(engine) = options.engine else {
+        return false;
+    };
+    let Ok((mut arena, root)) = query.into_arena() else {
+        return false;
+    };
+    let Ok((root, _)) = prepare_optimized_ast(&mut arena, root, dialect, options) else {
+        return false;
+    };
+    crate::guards::validate(engine, dialect, &arena, root).is_err()
 }
 
 /// Compiles a query into `dialect` and returns both the [`CompiledQuery`] and an [`OptimizationReport`].

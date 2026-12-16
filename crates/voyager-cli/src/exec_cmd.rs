@@ -24,6 +24,7 @@ use voyager_ogm::ast::{
     ExecutionMode, GovernanceSyntax, LiteralValue, classify_statement_governance_for_syntax,
     classify_statement_mutations,
 };
+use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::spec::SpecCompileOptions;
 
 use crate::OutputFormat;
@@ -54,6 +55,10 @@ pub(crate) struct ExecArgs {
     guardrails: GuardrailArgs,
     #[command(flatten)]
     output: ExecOutputArgs,
+
+    /// Engine profile used when compiling `--spec` input (or detected from the connection when omitted)
+    #[arg(long, value_name = "ENGINE")]
+    engine: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -96,6 +101,9 @@ pub(crate) struct ExplainArgs {
     connection: ConnectionArgs,
     #[command(flatten)]
     guardrails: GuardrailArgs,
+    /// Engine profile used when compiling `--spec` input (or detected from the connection when omitted)
+    #[arg(long, value_name = "ENGINE")]
+    engine: Option<String>,
     /// Print the plan with PROFILE / EXPLAIN ANALYZE / GRAPH.PROFILE (executes the statement)
     #[arg(long)]
     analyze: bool,
@@ -352,8 +360,14 @@ pub(crate) async fn run_exec(
             OutputFormat::Json => QueryFormat::Json,
             OutputFormat::Text => QueryFormat::Table,
         });
+    let explicit_engine = args
+        .engine
+        .as_deref()
+        .map(|raw| parse_engine_target("exec", raw))
+        .transpose()?;
     let resolved = resolve_connection("exec", &args.connection, &args.guardrails, env_file, out)?;
-    let input = resolve_input("exec", &args.input, &resolved.cfg, out)?;
+    let (input, parsed_spec) =
+        resolve_input_with_spec("exec", &args.input, &resolved.cfg, out, explicit_engine)?;
     enforce_exec_governance(&resolved, &input)?;
     if resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::DuckDb {
         return Err(Failure::new(
@@ -391,6 +405,24 @@ pub(crate) async fn run_exec(
         },
     )
     .map_err(|error| net_failure("exec", error))?;
+
+    if needs_spec_engine_detection(&resolved, explicit_engine, parsed_spec.as_ref()) {
+        let info = match client.server_info().await {
+            Ok(info) => info,
+            Err(error) => {
+                let _ = client.close().await;
+                return Err(net_failure("exec", error));
+            }
+        };
+        if let Some(engine) = memgraph_engine_from_info(&resolved, &info)
+            && let Some(parsed_spec) = parsed_spec.as_ref()
+            && let Err(failure) =
+                validate_spec_for_detected_engine(parsed_spec, &resolved.cfg, out, engine)
+        {
+            let _ = client.close().await;
+            return Err(failure);
+        }
+    }
 
     let cancel = CancelHandle::new();
     let _active = ActiveCancelGuard::install(cancel.clone());
@@ -477,9 +509,15 @@ pub(crate) async fn run_explain(
         OutputFormat::Json => QueryFormat::Json,
         OutputFormat::Text => QueryFormat::Table,
     });
+    let explicit_engine = args
+        .engine
+        .as_deref()
+        .map(|raw| parse_engine_target("explain", raw))
+        .transpose()?;
     let resolved =
         resolve_connection("explain", &args.connection, &args.guardrails, env_file, out)?;
-    let input = resolve_input("explain", &args.input, &resolved.cfg, out)?;
+    let (input, parsed_spec) =
+        resolve_input_with_spec("explain", &args.input, &resolved.cfg, out, explicit_engine)?;
     enforce_analyze_governance(&resolved, "explain", &input, args.analyze)?;
 
     let timeout = args.timeout.as_deref().map(parse_duration).transpose()?;
@@ -498,7 +536,15 @@ pub(crate) async fn run_explain(
     let plan_result = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(cancellation_failure("explain")),
-        result = explain_plan(&resolved, &input, args.analyze, &options) => result?,
+        result = explain_plan_with_spec(
+            &resolved,
+            &input,
+            args.analyze,
+            &options,
+            explicit_engine,
+            parsed_spec.as_ref(),
+            out,
+        ) => result?,
     };
     let plan = normalize_plan(plan_result.plan);
     let mut payload = Map::new();
@@ -607,12 +653,23 @@ pub(crate) fn resolve_connection(
     })
 }
 
+#[cfg(test)]
 fn resolve_input(
     command: &str,
     input: &QueryInputArgs,
     cfg: &voyager_ogm::config::ResolvedVoyagerConfig,
     out: &OutputWriter,
 ) -> Result<ResolvedInput, Failure> {
+    resolve_input_with_spec(command, input, cfg, out, None).map(|(resolved, _)| resolved)
+}
+
+fn resolve_input_with_spec(
+    command: &str,
+    input: &QueryInputArgs,
+    cfg: &voyager_ogm::config::ResolvedVoyagerConfig,
+    out: &OutputWriter,
+    engine: Option<EngineTarget>,
+) -> Result<(ResolvedInput, Option<crate::ParsedSpecInput>), Failure> {
     let mut stdin_consumed = false;
 
     if let Some(query) = &input.query {
@@ -628,18 +685,24 @@ fn resolve_input(
                 ));
             }
             let params = read_user_params(input, &mut stdin_consumed)?;
-            return Ok(ResolvedInput {
-                statement: text,
-                params,
-                compiled: None,
-            });
+            return Ok((
+                ResolvedInput {
+                    statement: text,
+                    params,
+                    compiled: None,
+                },
+                None,
+            ));
         }
         let params = read_user_params(input, &mut stdin_consumed)?;
-        return Ok(ResolvedInput {
-            statement: query.clone(),
-            params,
-            compiled: None,
-        });
+        return Ok((
+            ResolvedInput {
+                statement: query.clone(),
+                params,
+                compiled: None,
+            },
+            None,
+        ));
     }
     if let Some(file) = &input.file {
         if file == "-" {
@@ -652,11 +715,14 @@ fn resolve_input(
             ));
         }
         let params = read_user_params(input, &mut stdin_consumed)?;
-        return Ok(ResolvedInput {
-            statement: text,
-            params,
-            compiled: None,
-        });
+        return Ok((
+            ResolvedInput {
+                statement: text,
+                params,
+                compiled: None,
+            },
+            None,
+        ));
     }
     if let Some(spec) = &input.spec {
         if spec == "-" {
@@ -668,9 +734,11 @@ fn resolve_input(
                 "the Query Spec input is empty; pass a document or a file path",
             ));
         }
-        if let Err(error) = cfg.effective.dialect.parse::<voyager_ogm::Dialect>() {
-            return Err(usage_error(error.to_string()).with_command(command));
-        }
+        let dialect = cfg
+            .effective
+            .dialect
+            .parse::<voyager_ogm::Dialect>()
+            .map_err(|error| usage_error(error.to_string()).with_command(command))?;
         let parsed = crate::parse_spec_input(&text)?;
         let options = SpecCompileOptions {
             graph_name: cfg.effective.graph_name.clone(),
@@ -678,11 +746,23 @@ fn resolve_input(
             optimization_level: cfg.effective.optimization_level.clone(),
             use_cache: false,
         };
-        let result = voyager_ogm::spec::compile(&parsed.spec, &cfg.effective.dialect, &options)
-            .map_err(|error| {
-                crate::print_warnings(error.warnings(), out);
-                Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
-            })?;
+        let result = match engine {
+            Some(engine) => crate::compile_spec_value_with_engine(
+                &parsed.spec,
+                &dialect,
+                options.graph_name.clone(),
+                options.optimize,
+                &options.optimization_level,
+                false,
+                engine,
+            )
+            .map(|(result, _)| result),
+            None => voyager_ogm::spec::compile(&parsed.spec, &cfg.effective.dialect, &options),
+        }
+        .map_err(|error| {
+            crate::print_warnings(error.warnings(), out);
+            Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
+        })?;
         crate::print_warnings(&result.warnings, out);
         let compiled = result.compiled;
         let mut params = compiled
@@ -690,11 +770,14 @@ fn resolve_input(
             .map_err(|error| net_failure(command, error))?;
         let user = read_user_params(input, &mut stdin_consumed)?;
         merge_user_params(command, &mut params, user)?;
-        return Ok(ResolvedInput {
-            statement: compiled.statement.clone(),
-            params,
-            compiled: Some(compiled),
-        });
+        return Ok((
+            ResolvedInput {
+                statement: compiled.statement.clone(),
+                params,
+                compiled: Some(compiled),
+            },
+            Some(parsed),
+        ));
     }
     if let Some(path) = &input.compiled {
         if path == "-" {
@@ -715,15 +798,84 @@ fn resolve_input(
             .map_err(|error| net_failure(command, error))?;
         let user = read_user_params(input, &mut stdin_consumed)?;
         merge_user_params(command, &mut params, user)?;
-        return Ok(ResolvedInput {
-            statement: compiled.statement.clone(),
-            params,
-            compiled: Some(compiled),
-        });
+        return Ok((
+            ResolvedInput {
+                statement: compiled.statement.clone(),
+                params,
+                compiled: Some(compiled),
+            },
+            None,
+        ));
     }
     Err(usage_error(
         "no input; pass a query, --file, --spec, or --compiled",
     ))
+}
+
+fn needs_spec_engine_detection(
+    connection: &ResolvedConnection,
+    explicit_engine: Option<EngineTarget>,
+    parsed_spec: Option<&crate::ParsedSpecInput>,
+) -> bool {
+    explicit_engine.is_none()
+        && parsed_spec.is_some()
+        && connection.parsed.protocol == DatabaseProtocol::Bolt
+        && connection
+            .cfg
+            .effective
+            .dialect
+            .parse::<voyager_ogm::Dialect>()
+            .is_ok_and(|dialect| matches!(dialect, voyager_ogm::Dialect::Cypher))
+}
+
+fn memgraph_engine_from_info(
+    connection: &ResolvedConnection,
+    info: &ServerInfo,
+) -> Option<EngineTarget> {
+    if engine_product(
+        connection.parsed.protocol,
+        connection_uses_age(connection),
+        Some(info),
+    ) == "memgraph"
+    {
+        Some(EngineTarget::Memgraph)
+    } else {
+        None
+    }
+}
+
+fn validate_spec_for_detected_engine(
+    parsed: &crate::ParsedSpecInput,
+    cfg: &voyager_ogm::config::ResolvedVoyagerConfig,
+    out: &OutputWriter,
+    engine: EngineTarget,
+) -> Result<(), Failure> {
+    let dialect = cfg
+        .effective
+        .dialect
+        .parse::<voyager_ogm::Dialect>()
+        .map_err(|error| usage_error(error.to_string()))?;
+    let options = SpecCompileOptions {
+        graph_name: cfg.effective.graph_name.clone(),
+        optimize: cfg.effective.optimize,
+        optimization_level: cfg.effective.optimization_level.clone(),
+        use_cache: false,
+    };
+    crate::compile_spec_value_with_engine(
+        &parsed.spec,
+        &dialect,
+        options.graph_name,
+        options.optimize,
+        &options.optimization_level,
+        false,
+        engine,
+    )
+    .map(|(result, _)| result)
+    .map_err(|error| {
+        crate::print_warnings(error.warnings(), out);
+        Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
+    })?;
+    Ok(())
 }
 
 fn read_user_params(
@@ -1697,6 +1849,19 @@ pub(crate) fn write_sink(sink: &mut RowSink, text: &str) -> Result<(), Failure> 
         .map_err(|error| sink_error(sink, error))
 }
 
+pub(crate) fn parse_engine_target(command: &str, raw: &str) -> Result<EngineTarget, Failure> {
+    EngineTarget::parse(raw, None).map_err(|_| {
+        Failure::new(
+            voyager_ogm::ErrorCode::InvalidInput,
+            format!(
+                "unknown engine '{raw}'; choose from: postgres19, duckpgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb"
+            ),
+        )
+        .with_command(command)
+        .with_context("engine", Value::String(raw.to_string()))
+    })
+}
+
 pub(crate) fn parse_duration(raw: &str) -> Result<Duration, Failure> {
     let raw = raw.trim();
     let split = raw
@@ -1776,11 +1941,39 @@ pub(crate) struct ExplainResult {
     pub(crate) server_info: ServerInfo,
 }
 
+#[cfg(feature = "shell")]
 pub(crate) async fn explain_plan(
     connection: &ResolvedConnection,
     input: &ResolvedInput,
     analyze: bool,
     options: &ExecuteOptions,
+) -> Result<ExplainResult, Failure> {
+    explain_plan_inner(connection, input, analyze, options, None).await
+}
+
+async fn explain_plan_with_spec(
+    connection: &ResolvedConnection,
+    input: &ResolvedInput,
+    analyze: bool,
+    options: &ExecuteOptions,
+    explicit_engine: Option<EngineTarget>,
+    parsed_spec: Option<&crate::ParsedSpecInput>,
+    out: &OutputWriter,
+) -> Result<ExplainResult, Failure> {
+    let spec_detection = if needs_spec_engine_detection(connection, explicit_engine, parsed_spec) {
+        parsed_spec.map(|parsed| (parsed, out))
+    } else {
+        None
+    };
+    explain_plan_inner(connection, input, analyze, options, spec_detection).await
+}
+
+async fn explain_plan_inner(
+    connection: &ResolvedConnection,
+    input: &ResolvedInput,
+    analyze: bool,
+    options: &ExecuteOptions,
+    spec_detection: Option<(&crate::ParsedSpecInput, &OutputWriter)>,
 ) -> Result<ExplainResult, Failure> {
     match connection.parsed.protocol {
         voyager_drivers::DatabaseProtocol::Redis => {
@@ -1792,6 +1985,14 @@ pub(crate) async fn explain_plan(
             }
             let mut conn = connect_plan_connection(connection).await?;
             let server_info = conn.server_info();
+            if let Some((parsed_spec, out)) = spec_detection
+                && let Some(engine) = memgraph_engine_from_info(connection, &server_info)
+                && let Err(failure) =
+                    validate_spec_for_detected_engine(parsed_spec, &connection.cfg, out, engine)
+            {
+                let _ = conn.close().await;
+                return Err(failure);
+            }
             if !analyze && is_falkordb_server_info(&server_info) {
                 let _ = conn.close().await;
                 return Err(falkordb_bolt_explain_unsupported());
