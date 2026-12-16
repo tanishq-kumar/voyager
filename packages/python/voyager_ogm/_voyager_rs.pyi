@@ -213,8 +213,13 @@ class NativeQueryBuilder:
         graph_name: str | None = None,
         optimize: bool = True,
         optimization_level: str = "standard",
+        engine: str | None = None,
     ) -> dict[str, Any]:
         """Compiles this builder and returns ``statement`` and ``parameters``.
+
+        ``engine`` optionally names a target engine profile (for example
+        ``"memgraph"``) for engine-specific compile guards; leaving it ``None``
+        emits the same text as before.
 
         The ``statement`` text keeps the target dialect's own placeholder style:
         Apache AGE text carries one outer ``%s`` for the agtype parameter map and
@@ -224,6 +229,20 @@ class NativeQueryBuilder:
         parameters are bound, doubles the literal ``%`` and rewrites the
         placeholders for a raw psycopg cursor; with no parameters it returns the
         text unchanged and ``None``.
+        """
+        ...
+    def engine_guard_refuses(
+        self,
+        dialect: str = "cypher",
+        graph_name: str | None = None,
+        optimize: bool = True,
+        optimization_level: str = "standard",
+        engine: str | None = None,
+    ) -> bool:
+        """Reports whether an engine guard would refuse this builder before compiling.
+
+        Uses the same dialect, optimization settings and engine name as ``compile``
+        but emits no statement text and no Python warnings.
         """
         ...
     def extract_topology(self) -> dict[str, Any]: ...
@@ -585,6 +604,8 @@ class NativeResultStream:
     @property
     def is_consumed(self) -> bool: ...
     @property
+    def server_info(self) -> ServerInfo: ...
+    @property
     def cancel_handle(self) -> CancelHandle: ...
     def cancel(self) -> bool: ...
     @property
@@ -779,6 +800,8 @@ class NativeTransaction:
     def has_open_stream(self) -> bool: ...
     @property
     def last_bookmark(self) -> str | None: ...
+    @property
+    def server_info(self) -> ServerInfo: ...
     def cancel(self) -> bool: ...
     def ensure_pgq_support_sync(self) -> None: ...
     async def ensure_pgq_support(self) -> None: ...

@@ -248,6 +248,10 @@ enum Commands {
                       procedure, inspect the body of an AGE cypher() call, and block destructive \
                       or metadata-less compiled statements; other function calls inside a read are \
                       not inspected, so protected is a guardrail, not a sandbox.\n\n\
+                      --engine <name> selects the engine profile used to compile --spec input for \
+                      engine-specific guards (postgres19, duckpgq, age, neo4j_community, \
+                      neo4j_enterprise, memgraph, falkordb); when omitted on a Bolt connection, \
+                      exec detects the server product and targets Memgraph automatically.\n\n\
                       --timeout bounds the query, and Ctrl-C cancels it and exits 130.",
         after_help = EXIT_HELP
     )]
@@ -274,7 +278,9 @@ enum Commands {
                       --format json and jsonl, `plan` is always an array: a structured engine plan is one \
                       plan object (Neo4j, PostgreSQL, Apache AGE, SQL/PGQ), Memgraph keeps its plan \
                       lines as strings, and FalkorDB contributes its one text element; no plan \
-                      is [].",
+                      is []. --engine <name> selects the engine profile used to compile --spec \
+                      input for engine-specific guards; when omitted on a Bolt connection, explain \
+                      detects the server product and targets Memgraph automatically.",
         after_help = EXIT_HELP
     )]
     Explain(exec_cmd::ExplainArgs),
@@ -307,7 +313,12 @@ enum Commands {
                       ({\"spec\": ...}) from a file or `-` for stdin. Text format prints only the \
                       statement to stdout (use --show-params to print parameters to stderr); JSON \
                       format prints `statement`, `parameters`, `columns`, optional `warnings`, and \
-                      `envelope_unwrapped` when an envelope was unwrapped.",
+                      `envelope_unwrapped` when an envelope was unwrapped. --engine <name> sets \
+                      an engine profile for engine-specific compile guards (for example memgraph \
+                      refuses zoned time literals, offset-less localtime shapes outside HH:MM:SS, \
+                      exactly 3 or 6 fractional digits, and durations outside its optional day plus \
+                      ordered hour/minute/second grammar with UNSUPPORTED_FEATURE); leaving it \
+                      unset keeps dialect emission unchanged.",
         after_help = EXIT_HELP
     )]
     Compile {
@@ -333,6 +344,10 @@ enum Commands {
         /// Graph name used by the SQL/PGQ and Apache AGE emitters
         #[arg(long)]
         graph_name: Option<String>,
+
+        /// Target engine profile for engine-specific compile guards (postgres19, duckpgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb)
+        #[arg(long, value_name = "ENGINE")]
+        engine: Option<String>,
 
         /// Run the AST optimiser at `standard`, overriding `[defaults] optimization_level`
         #[arg(long, conflicts_with_all = ["no_optimize", "optimization_level"])]
@@ -835,6 +850,7 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
             show_params,
             explain_optimizations,
             graph_name,
+            engine,
             optimize,
             no_optimize,
             optimization_level,
@@ -846,6 +862,7 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
                 show_params,
                 explain_optimizations,
                 graph_name,
+                engine,
                 optimize_flag: if optimize {
                     Some(true)
                 } else if no_optimize {
@@ -911,6 +928,7 @@ struct CompileRequest {
     show_params: bool,
     explain_optimizations: bool,
     graph_name: Option<String>,
+    engine: Option<String>,
     optimize_flag: Option<bool>,
     optimization_level: Option<String>,
     env_file: Option<PathBuf>,
@@ -1028,6 +1046,11 @@ fn emit_optimizations_text(
 }
 
 fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
+    let engine = req
+        .engine
+        .as_deref()
+        .map(|raw| exec_cmd::parse_engine_target("compile", raw))
+        .transpose()?;
     let cli_single_or_multi = req.dialect.clone();
     let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
         env_file: req.env_file,
@@ -1060,30 +1083,54 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
 
     if dialects.len() == 1 {
         let parsed_dialect = dialects[0].clone();
-        let (result, report) =
-            if explain_optimizations {
-                compile_with_report(&parsed.spec, parsed_dialect.canonical_name(), &options)
-                    .map_err(|error| {
-                        print_warnings(error.warnings(), out);
-                        Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
-                            .with_context(
-                                "dialect",
-                                Value::String(parsed_dialect.canonical_name().to_string()),
-                            )
-                    })?
+        let (result, report) = if explain_optimizations {
+            if let Some(engine) = engine {
+                compile_spec_value_with_engine(
+                    &parsed.spec,
+                    &parsed_dialect,
+                    options.graph_name.clone(),
+                    options.optimize,
+                    &options.optimization_level,
+                    true,
+                    engine,
+                )
             } else {
-                let res = compile(&parsed.spec, parsed_dialect.canonical_name(), &options)
-                    .map_err(|error| {
-                        print_warnings(error.warnings(), out);
-                        Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
-                            .with_context(
-                                "dialect",
-                                Value::String(parsed_dialect.canonical_name().to_string()),
-                            )
-                    })?;
-                let empty_report = voyager_ogm::OptimizationReport::default();
-                (res, empty_report)
-            };
+                compile_with_report(&parsed.spec, parsed_dialect.canonical_name(), &options)
+            }
+            .map_err(|error| {
+                print_warnings(error.warnings(), out);
+                Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
+                    .with_context(
+                        "dialect",
+                        Value::String(parsed_dialect.canonical_name().to_string()),
+                    )
+            })?
+        } else {
+            let res = if let Some(engine) = engine {
+                compile_spec_value_with_engine(
+                    &parsed.spec,
+                    &parsed_dialect,
+                    options.graph_name.clone(),
+                    options.optimize,
+                    &options.optimization_level,
+                    false,
+                    engine,
+                )
+                .map(|(result, _)| result)
+            } else {
+                compile(&parsed.spec, parsed_dialect.canonical_name(), &options)
+            }
+            .map_err(|error| {
+                print_warnings(error.warnings(), out);
+                Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
+                    .with_context(
+                        "dialect",
+                        Value::String(parsed_dialect.canonical_name().to_string()),
+                    )
+            })?;
+            let empty_report = voyager_ogm::OptimizationReport::default();
+            (res, empty_report)
+        };
 
         print_warnings(&result.warnings, out);
         match format {
@@ -1113,7 +1160,24 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
 
     let mut multi_results = Vec::with_capacity(dialects.len());
     for parsed_dialect in &dialects {
-        let (result, report) = if explain_optimizations {
+        let (result, report) = if let Some(engine) = engine {
+            compile_spec_value_with_engine(
+                &parsed.spec,
+                parsed_dialect,
+                options.graph_name.clone(),
+                options.optimize,
+                &options.optimization_level,
+                explain_optimizations,
+                engine,
+            )
+            .map(|(result, report)| {
+                if explain_optimizations {
+                    (result, report)
+                } else {
+                    (result, voyager_ogm::OptimizationReport::default())
+                }
+            })
+        } else if explain_optimizations {
             compile_with_report(&parsed.spec, parsed_dialect.canonical_name(), &options)
         } else {
             compile(&parsed.spec, parsed_dialect.canonical_name(), &options)
@@ -1169,6 +1233,57 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
         }
     }
     Ok(())
+}
+
+fn compile_spec_value_with_engine(
+    spec: &Value,
+    dialect: &Dialect,
+    graph_name: Option<String>,
+    optimize: bool,
+    optimization_level: &str,
+    collect_report: bool,
+    engine: voyager_ogm::schema_diff::EngineTarget,
+) -> Result<
+    (
+        voyager_ogm::spec::SpecCompileResult,
+        voyager_ogm::OptimizationReport,
+    ),
+    voyager_ogm::spec::SpecError,
+> {
+    let level = if optimize {
+        voyager_ogm::OptimizationLevel::from_str_opt(optimization_level)
+    } else {
+        voyager_ogm::OptimizationLevel::None
+    };
+    let builder = build_query(spec)?;
+    let mut options = voyager_ogm::CompileOptions::default()
+        .with_optimization_level(level)
+        .with_optimization_report(collect_report)
+        .with_engine(engine);
+    if let Some(graph_name) = graph_name {
+        options = options.with_graph_name(graph_name);
+    }
+    let map_error = |error: voyager_ogm::Error| {
+        voyager_ogm::spec::SpecError::new(error.code(), Some(String::new()), error.to_string())
+    };
+    if collect_report {
+        let (compiled, report) =
+            voyager_ogm::compile_with_report(builder, dialect.clone(), &options)
+                .map_err(map_error)?;
+        let warnings = compiled.warnings.clone();
+        Ok((
+            voyager_ogm::spec::SpecCompileResult { compiled, warnings },
+            report,
+        ))
+    } else {
+        let compiled =
+            voyager_ogm::compile(builder, dialect.clone(), &options).map_err(map_error)?;
+        let warnings = compiled.warnings.clone();
+        Ok((
+            voyager_ogm::spec::SpecCompileResult { compiled, warnings },
+            voyager_ogm::OptimizationReport::default(),
+        ))
+    }
 }
 
 fn validate_builder(builder: voyager_ogm::builder::QueryBuilder) -> Result<(), Failure> {

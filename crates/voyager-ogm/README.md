@@ -197,6 +197,20 @@ More runnable examples live in [`crates/voyager-ogm/examples`](https://github.co
 | ISO GQL (ISO/IEC 39075:2024) | `IsoGqlEmitter::new()` | Standard GQL engines |
 | Apache AGE | `AgeEmitter::new("age_graph")` | Cypher-in-SQL on PostgreSQL |
 
+`CompileOptions` carries an optional `engine: Option<EngineTarget>` (set it with
+`CompileOptions::with_engine`). `None` keeps dialect emission byte-identical;
+`EngineTarget::Memgraph` with `Dialect::Cypher` refuses, with
+`UNSUPPORTED_FEATURE` on the optimized AST, a zoned time literal (Memgraph has
+no `time()` function), an offset-less `localtime()` literal outside
+`HH:MM:SS`/exactly 3 fractional digits/exactly 6 fractional digits, and a
+duration outside the exact emitted grammar: optional day plus ordered
+hour/minute/second components, no year/month/week component, no fractional day
+combined with a time part, and a fraction only on the last time component.
+All-zero durations the emitter rewrites to `PT0S` and accepted day/time shapes
+such as `P1.5D`, `P1DT0.5H` and large values stay allowed. The walker is
+iterative with no depth cutoff, so deeply nested expressions are still
+checked. Other engines and dialects are unchanged.
+
 DDL helpers for schema, constraints, indexes, vector, and full-text indexes are exported from the crate root.
 
 ## Related projects

@@ -3806,16 +3806,21 @@ impl PyQueryBuilder {
         spec_value_to_py(py, &spec)
     }
 
-    #[pyo3(signature = (dialect="cypher", graph_name=None, optimize=true, optimization_level="standard"))]
+    #[pyo3(signature = (dialect="cypher", graph_name=None, optimize=true, optimization_level="standard", engine=None))]
     fn compile<'py>(
         &self,
         dialect: &str,
         graph_name: Option<String>,
         optimize: bool,
         optimization_level: &str,
+        engine: Option<&str>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let parsed_dialect: Dialect = dialect.parse().map_err(errors::core_err_to_py)?;
+        let parsed_engine = match engine {
+            Some(name) => Some(EngineTarget::parse(name, None).map_err(errors::core_err_to_py)?),
+            None => None,
+        };
 
         let parsed_level = errors::optimization_level_from_python(optimization_level)?;
         let opt_level = if optimize {
@@ -3826,6 +3831,9 @@ impl PyQueryBuilder {
         let mut options = CompileOptions::default().with_optimization_level(opt_level);
         if let Some(graph_name) = graph_name {
             options = options.with_graph_name(graph_name);
+        }
+        if let Some(engine) = parsed_engine {
+            options = options.with_engine(engine);
         }
 
         let compiled = match voyager_ogm::compile(&self.inner, parsed_dialect.clone(), &options) {
@@ -3845,6 +3853,45 @@ impl PyQueryBuilder {
         }
 
         compiled_query_to_py_dict(py, &compiled)
+    }
+
+    /// Reports whether an engine guard would refuse this builder before compiling.
+    ///
+    /// Uses the same dialect, optimization settings and engine name as `compile`
+    /// but emits no statement text and no Python warnings, so callers can decide
+    /// which engine to compile with in a single real compile.
+    #[pyo3(signature = (dialect="cypher", graph_name=None, optimize=true, optimization_level="standard", engine=None))]
+    fn engine_guard_refuses(
+        &self,
+        dialect: &str,
+        graph_name: Option<String>,
+        optimize: bool,
+        optimization_level: &str,
+        engine: Option<&str>,
+    ) -> PyResult<bool> {
+        let parsed_dialect: Dialect = dialect.parse().map_err(errors::core_err_to_py)?;
+        let parsed_engine = match engine {
+            Some(name) => Some(EngineTarget::parse(name, None).map_err(errors::core_err_to_py)?),
+            None => None,
+        };
+        let parsed_level = errors::optimization_level_from_python(optimization_level)?;
+        let opt_level = if optimize {
+            parsed_level
+        } else {
+            OptimizationLevel::None
+        };
+        let mut options = CompileOptions::default().with_optimization_level(opt_level);
+        if let Some(graph_name) = graph_name {
+            options = options.with_graph_name(graph_name);
+        }
+        if let Some(engine) = parsed_engine {
+            options = options.with_engine(engine);
+        }
+        Ok(voyager_ogm::engine_guard_refuses(
+            &self.inner,
+            &parsed_dialect,
+            &options,
+        ))
     }
 
     /// Extracts native graph topology (nodes and edges) directly from the AST arena.
@@ -5770,6 +5817,12 @@ impl PyNativeClient {
         ensure_same_process(self.creator_pid, "NativeClient")?;
         let exec_opts = execute_options_from_kwargs(options)?;
         let client = self.client.clone();
+        let server_info = py.detach(|| {
+            get_tokio_runtime().block_on(async {
+                let info_client = client.clone();
+                info_client.server_info().await.unwrap_or_default()
+            })
+        });
         let mut tx = py
             .detach(|| {
                 get_tokio_runtime().block_on(async move {
@@ -5779,7 +5832,7 @@ impl PyNativeClient {
             .map_err(net_err_to_py)?;
         let warnings = tx.take_warnings();
         emit_driver_warnings(py, &warnings)?;
-        Ok(PyNativeTransaction::from_handle(tx))
+        Ok(PyNativeTransaction::from_handle(tx, server_info))
     }
 
     /// Asynchronously leases one pooled connection and begins a native transaction.
@@ -5798,6 +5851,7 @@ impl PyNativeClient {
         let exec_opts = execute_options_from_kwargs(options)?;
         let client = self.client.clone();
         tokio_future_into_py(py, async move {
+            let server_info = client.server_info().await.unwrap_or_default();
             let mut tx = client
                 .begin_transaction_with_options(&exec_opts)
                 .await
@@ -5806,7 +5860,7 @@ impl PyNativeClient {
             if !warnings.is_empty() {
                 Python::attach(|py| emit_driver_warnings(py, &warnings))?;
             }
-            Ok(PyNativeTransaction::from_handle(tx))
+            Ok(PyNativeTransaction::from_handle(tx, server_info))
         })
     }
 
@@ -5898,10 +5952,11 @@ pub struct PyNativeTransaction {
     last_bookmark: Arc<parking_lot::Mutex<Option<String>>>,
     active_cancel: Arc<parking_lot::Mutex<Option<voyager_drivers::CancelHandle>>>,
     creator_pid: u32,
+    server_info: voyager_drivers::ServerInfo,
 }
 
 impl PyNativeTransaction {
-    fn from_handle(tx: NativeTransactionHandle) -> Self {
+    fn from_handle(tx: NativeTransactionHandle, server_info: voyager_drivers::ServerInfo) -> Self {
         let supports_savepoints = tx.supports_savepoints();
         let last_bookmark = tx.last_bookmark().map(str::to_string);
         Self {
@@ -5911,6 +5966,7 @@ impl PyNativeTransaction {
             last_bookmark: Arc::new(parking_lot::Mutex::new(last_bookmark)),
             active_cancel: Arc::new(parking_lot::Mutex::new(None)),
             creator_pid: std::process::id(),
+            server_info,
         }
     }
 
@@ -5993,6 +6049,12 @@ impl PyNativeTransaction {
             .lock()
             .as_ref()
             .is_some_and(|tx| tx.has_open_stream())
+    }
+
+    /// Server metadata from the connection leased by this transaction, when available.
+    #[getter]
+    fn server_info(&self) -> PyServerInfo {
+        PyServerInfo::from(self.server_info.clone())
     }
 
     /// Most recent causal consistency bookmark observed on this transaction, if any.
@@ -7050,6 +7112,7 @@ pub struct PyNativeResultStream {
     locked_arrow_schema: Arc<parking_lot::Mutex<Option<Arc<arrow_schema::Schema>>>>,
     cancel_handle: voyager_drivers::CancelHandle,
     creator_pid: u32,
+    server_info: voyager_drivers::ServerInfo,
 }
 
 impl PyNativeResultStream {
@@ -7062,6 +7125,7 @@ impl PyNativeResultStream {
         let is_server_streaming = stream.is_server_streaming();
         let summary = stream.summary().clone();
         let cancel_handle = stream.cancel_handle();
+        let server_info = stream.server_info();
         Self {
             inner: Arc::new(parking_lot::Mutex::new(Some(
                 NativeStreamOwner::Standalone(stream),
@@ -7076,6 +7140,7 @@ impl PyNativeResultStream {
             locked_arrow_schema: Arc::new(parking_lot::Mutex::new(None)),
             cancel_handle,
             creator_pid: std::process::id(),
+            server_info,
         }
     }
 
@@ -7110,6 +7175,7 @@ impl PyNativeResultStream {
             locked_arrow_schema: Arc::new(parking_lot::Mutex::new(None)),
             cancel_handle,
             creator_pid: std::process::id(),
+            server_info: voyager_drivers::ServerInfo::default(),
         }
     }
 
@@ -7177,6 +7243,12 @@ impl PyNativeResultStream {
     #[getter]
     fn is_consumed(&self) -> bool {
         self.consumed.load(Ordering::SeqCst)
+    }
+
+    /// Server metadata from the connection that opened this stream, when available.
+    #[getter]
+    fn server_info(&self) -> PyServerInfo {
+        PyServerInfo::from(self.server_info.clone())
     }
 
     /// Cooperative `CancelHandle` bound to this stream.

@@ -2610,6 +2610,7 @@ class Query:
         graph_name: str | None = None,
         optimize: bool | None = None,
         optimization_level: str | None = None,
+        engine: str | None = None,
     ) -> CompiledQuery:
         """Compiles the AST query into a parameterized dialect query statement.
 
@@ -2623,12 +2624,23 @@ class Query:
                 ``graph_name``).
             optimize: Optional override to enable/disable AST optimization.
             optimization_level: Optional override for optimization level ('none', 'standard', 'aggressive').
+            engine: Optional target engine profile name ('postgres19', 'duckpgq',
+                'age', 'neo4j_community', 'neo4j_enterprise', 'memgraph',
+                'falkordb') for engine-specific compile guards. With
+                ``engine="memgraph"`` and the ``cypher`` dialect, a zoned time
+                literal, an offset-less ``localtime`` outside ``HH:MM:SS``/exactly
+                3 fractional digits/exactly 6 fractional digits, and a duration
+                outside Memgraph's accepted day/time grammar raise
+                ``UNSUPPORTED_FEATURE`` at compile time. ``None`` (the default)
+                keeps dialect emission unchanged.
 
         Returns:
             CompiledQuery containing the parameterized statement and parameter map.
 
         Raises:
             ValueError: If the requested dialect is unsupported or graph_name is invalid.
+            VoyagerError: With code ``UNSUPPORTED_FEATURE`` when an engine guard
+                refuses a construct that the target engine rejects.
 
         Example:
             >>> compiled = query.compile("cypher", optimize=True)
@@ -2660,6 +2672,7 @@ class Query:
             graph_name,
             optimize=opt,
             optimization_level=opt_level,
+            engine=engine,
         )
         raw_cols = res.get("columns", [])
         cols = [ColumnMeta(name=c["name"], alias=c.get("alias")) for c in raw_cols]
