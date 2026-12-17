@@ -189,7 +189,10 @@ Memgraph (including unrecognised or missing products) applies the same
 client-side rejection. The classifier is lexical, so identifiers spelled like
 mutation keywords (for example `n.create`, `n.set`, `:Set`, `:Delete`, including
 backticked spellings) are also refused; use a `redis://` URI for server-side
-`GRAPH.RO_QUERY` if you need those identifiers.
+`GRAPH.RO_QUERY` if you need those identifiers. FalkorDB over Bolt also
+ignores `ROLLBACK`, so `shell` `:begin` (and any other explicit transaction)
+is refused with `UNSUPPORTED_FEATURE` (exit `5`) and the message
+`FalkorDB does not support transactions over Bolt: Bolt ROLLBACK is not honoured; use auto-commit statements or a redis:// URI`; auto-commit statements and `voyager migrate` (which already uses the graph-engine single-write path) keep working.
 
 The resolver applies one precedence order:
 

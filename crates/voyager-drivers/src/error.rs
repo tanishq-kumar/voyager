@@ -161,6 +161,10 @@ pub enum NetError {
     #[error("Unsupported option: {0}")]
     UnsupportedOption(String),
 
+    /// The target engine does not support the requested operation.
+    #[error("{0}")]
+    UnsupportedFeature(String),
+
     /// Write or schema-mutating operation rejected in read-only mode.
     #[error("Read-only violation: {0}")]
     ReadOnlyViolation(String),
@@ -343,6 +347,7 @@ impl NetError {
             Self::ArrowError(_) => voyager_ogm::ErrorCode::ArrowError,
             Self::Cancelled(_) => voyager_ogm::ErrorCode::Cancelled,
             Self::UnsupportedOption(_) => voyager_ogm::ErrorCode::UnsupportedOption,
+            Self::UnsupportedFeature(_) => voyager_ogm::ErrorCode::UnsupportedFeature,
             Self::ReadOnlyViolation(_) => voyager_ogm::ErrorCode::ReadOnlyViolation,
             Self::UnterminatedQueryText(_) => voyager_ogm::ErrorCode::UnterminatedQueryText,
             Self::InvalidParameterName(_) => voyager_ogm::ErrorCode::InvalidInput,

@@ -13,7 +13,7 @@ import uuid
 
 import pytest
 from conftest import get_test_host
-from voyager_ogm import NativeClient, Query, ReadOnlyViolation, col, fn, lit
+from voyager_ogm import NativeClient, Query, ReadOnlyViolation, VoyagerError, col, fn, lit
 
 pytestmark = pytest.mark.live
 
@@ -84,6 +84,14 @@ def test_live_native_sync_transaction_read_only_option_rejects_writes(
     client = NativeClient(uri, min_idle=1, max_size=2)
     try:
         assert _count(client, label, dialect) == 0
+        if name == "falkordb-bolt":
+            with pytest.raises(VoyagerError) as exc_info:
+                client.begin_transaction_sync(read_only=True)
+            assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+            assert "ROLLBACK" in str(exc_info.value)
+            client.execute_sync(statement, parameters)
+            assert _count(client, label, dialect) == 1
+            return
 
         tx = client.begin_transaction_sync(read_only=True)
         assert tx.execute_sync(read_statement, read_parameters).to_dicts() == [{"x": 1}]
@@ -130,6 +138,14 @@ async def test_live_native_async_transaction_read_only_option_rejects_writes(
     client = NativeClient(uri, min_idle=1, max_size=2)
     try:
         assert await _async_count(client, label, dialect) == 0
+        if name == "falkordb-bolt":
+            with pytest.raises(VoyagerError) as exc_info:
+                await client.begin_transaction(read_only=True)
+            assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+            assert "ROLLBACK" in str(exc_info.value)
+            await client.execute(statement, parameters)
+            assert await _async_count(client, label, dialect) == 1
+            return
 
         tx = await client.begin_transaction(read_only=True)
         assert (await tx.execute(read_statement, read_parameters)).to_dicts() == [{"x": 1}]

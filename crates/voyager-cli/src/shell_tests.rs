@@ -1994,6 +1994,22 @@ async fn live_shell_bare_bolt_falkordb_uses_the_handshake_product_preset() {
     assert_ok(&reply, "FalkorDB product-preset query");
     assert!(reply.stdout.contains("\"x\":42"), "{}", reply.stdout);
     assert!(!reply.stdout.contains("\"y\""), "{}", reply.stdout);
+    let begin = submit(&mut session, ":begin").await;
+    assert!(
+        !begin.stderr.is_empty() && begin.stdout.is_empty(),
+        "FalkorDB over Bolt :begin must report an error, got {begin:?}"
+    );
+    assert!(
+        begin.stderr.contains("UNSUPPORTED_FEATURE"),
+        "{}",
+        begin.stderr
+    );
+    assert!(begin.stderr.contains("Bolt"), "{}", begin.stderr);
+    assert!(begin.stderr.contains("ROLLBACK"), "{}", begin.stderr);
+    assert!(
+        session.tx.is_none(),
+        "no transaction may be open after refusal"
+    );
     session.shutdown().await;
 }
 

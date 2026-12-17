@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import inspect
 import time
@@ -32,7 +33,14 @@ from voyager_ogm.codecs import (
     zoneinfo_key,
 )
 from voyager_ogm.entities import convert_driver_value
-from voyager_ogm.errors import ReadOnlyViolation, _transaction_error, wrap_driver_error
+from voyager_ogm.errors import (
+    ReadOnlyViolation,
+    VoyagerError,
+    VoyagerRuntimeError,
+    _transaction_error,
+    emit_driver_option_ignored_warning,
+    wrap_driver_error,
+)
 from voyager_ogm.ingestion import BulkIngestionPlan
 from voyager_ogm.types import Duration, Json
 
@@ -446,6 +454,21 @@ def _is_falkordb_server_info(info: ServerInfo) -> bool:
     return isinstance(product, str) and product.lower() == "falkordb"
 
 
+_FALKORDB_BOLT_TX_MESSAGE = (
+    "FalkorDB does not support transactions over Bolt: Bolt ROLLBACK is not honoured; "
+    "use auto-commit statements or a redis:// URI"
+)
+
+
+def _falkordb_bolt_transaction_error() -> VoyagerRuntimeError:
+    """Builds the coded error for explicit transactions on FalkorDB over Bolt."""
+    return VoyagerRuntimeError(
+        _FALKORDB_BOLT_TX_MESSAGE,
+        code="UNSUPPORTED_FEATURE",
+        context={"engine": "falkordb", "backend": "bridge"},
+    )
+
+
 def _is_memgraph_server_info(info: ServerInfo) -> bool:
     """Whether ``info`` reports the Memgraph server product."""
     product = info.product
@@ -470,6 +493,101 @@ def _driver_server_info(driver: Any) -> ServerInfo:
     get_info = getattr(driver, "get_server_info", None)
     if callable(get_info):
         return _server_info_from_neo4j(get_info())
+    return ServerInfo()
+
+
+def _bolt_pool_connections(driver: object) -> list[object]:
+    """Returns pooled Bolt connections from a vendor driver when exposed."""
+    pool = getattr(driver, "_pool", None)
+    connections = getattr(pool, "connections", None)
+    if not isinstance(connections, dict):
+        return []
+    result: list[object] = []
+    for bucket in list(connections.values()):
+        try:
+            items = list(bucket)
+        except TypeError:
+            continue
+        result.extend(items)
+    return result
+
+
+def _driver_is_falkordb_bolt(driver: object, cached_info: ServerInfo | None) -> bool:
+    """Whether a driver's cached or pooled server metadata reports FalkorDB."""
+    if cached_info is not None and _is_falkordb_server_info(cached_info):
+        return True
+    for connection in _bolt_pool_connections(driver):
+        raw_info = getattr(connection, "server_info", None)
+        if raw_info is None:
+            continue
+        try:
+            info = _server_info_from_neo4j(raw_info)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if _is_falkordb_server_info(info):
+            return True
+    return False
+
+
+def _needs_falkordb_bolt_policy(
+    *,
+    read_only: bool,
+    configured_database: str | None,
+    database: str | None,
+    timeout: float | None,
+    tx_metadata: Mapping[str, object] | None,
+    bookmarks: Sequence[str] | None,
+) -> bool:
+    """Whether FalkorDB-over-Bolt detection affects this call's session or options."""
+    return bool(
+        read_only
+        or configured_database is not None
+        or database is not None
+        or timeout is not None
+        or tx_metadata is not None
+        or bookmarks is not None
+    )
+
+
+def _kill_bolt_pool_connections(driver: object) -> None:
+    """Closes pooled Bolt sockets without sending ``GOODBYE``.
+
+    FalkorDB's 4.x Bolt listener stops accepting new connections after a
+    ``GOODBYE`` frame. Killing the pooled connections first makes the vendor
+    driver's normal close path find them already closed, so it sends no
+    ``GOODBYE``; the driver still clears its pool and closes normally.
+    """
+    for connection in _bolt_pool_connections(driver):
+        kill = getattr(connection, "kill", None)
+        if callable(kill):
+            try:
+                kill()
+            except OSError:
+                continue
+            continue
+        socket_obj = getattr(connection, "socket", None)
+        close = getattr(socket_obj, "close", None)
+        if callable(close):
+            try:
+                result = close()
+            except OSError:
+                continue
+            if inspect.iscoroutine(result):
+                # An async socket wrapper cannot be closed synchronously here; drop the
+                # unawaited coroutine and leave the connection to the driver's own close.
+                result.close()
+
+
+def _raw_async_bolt_server_info(session: Any, tx: Any) -> ServerInfo:
+    """Reads HELLO metadata cached on a caller-supplied async transaction connection."""
+    for owner in (tx, session):
+        connection = getattr(owner, "_connection", None)
+        if connection is None:
+            continue
+        raw_info = getattr(connection, "server_info", None)
+        metadata = getattr(raw_info, "_metadata", None)
+        if isinstance(metadata, Mapping) and isinstance(metadata.get("server"), str):
+            return _server_info_from_neo4j(raw_info)
     return ServerInfo()
 
 
@@ -660,6 +778,45 @@ async def _bolt_execute_async(
         raise
 
 
+async def _discard_async_bolt_session(session: Any) -> None:
+    """Cancels and closes a vendor async session after a client-side timeout."""
+    cancel_fn = getattr(session, "cancel", None)
+    if callable(cancel_fn):
+        try:
+            cancel_fn()
+        except Exception:
+            pass
+    close_fn = getattr(session, "close", None)
+    if callable(close_fn):
+        try:
+            await _await_if_needed(close_fn())
+        except Exception:
+            pass
+
+
+def _bolt_client_timeout_error(exc: BaseException, timeout: float) -> VoyagerError:
+    """Builds the coded TIMEOUT error for a client-side FalkorDB-over-Bolt deadline."""
+    return wrap_driver_error(
+        exc,
+        code="TIMEOUT",
+        message=f"Query execution timed out after {timeout:g}s on FalkorDB over Bolt",
+        engine="falkordb",
+        backend="bridge",
+    )
+
+
+def _warn_sync_falkordb_timeout_ignored() -> None:
+    """Warns that the synchronous Bolt bridge cannot enforce timeout on FalkorDB over Bolt."""
+    emit_driver_option_ignored_warning(
+        "timeout",
+        "falkordb",
+        reason=(
+            "FalkorDB over Bolt does not accept wire tx_timeout and the synchronous "
+            "Bolt bridge cannot enforce a client-side deadline"
+        ),
+    )
+
+
 def _resolve_bolt_engine(engine: str | None = None, dialect: str | None = None) -> str:
     """Resolves `'memgraph'` vs `'neo4j'` from an explicit engine or dialect name."""
     if isinstance(engine, str) and engine.lower() == "memgraph":
@@ -679,8 +836,11 @@ class Neo4jBoltBridge:
     ``READ_ONLY_VIOLATION`` using the same lexical classifier as the native
     driver; identifiers spelled like mutation keywords are also refused.
     Memgraph read-only connections use an explicit read-only transaction for
-    auto-commit statements and streams; recognised Neo4j and Memgraph bridge
-    sessions rely on server-side read mode.
+    auto-commit statements and streams, except on a server detected as FalkorDB
+    over Bolt, where no Bolt transaction is opened and auto-commit with the
+    client-side read-only check is used whatever the configured engine or read
+    mode; recognised Neo4j and Memgraph bridge sessions rely on server-side read
+    mode.
 
     Note:
         The synchronous ``neo4j`` Python driver has no cross-thread query
@@ -720,10 +880,21 @@ class Neo4jBoltBridge:
         self.engine = _resolve_bolt_engine(engine)
         self.read_only = bool(read_only)
         self._read_only_policy_cache: tuple[str, bool, str | None] | None = None
+        self._server_info_cache: ServerInfo | None = None
 
     def _engine_name(self) -> str:
         """Returns `'memgraph'` for Memgraph Bolt bridges and `'neo4j'` otherwise."""
         return _resolve_bolt_engine(getattr(self, "engine", None), getattr(self, "dialect", None))
+
+    def _cached_server_info(self) -> ServerInfo:
+        """Returns the driver's server info, querying the driver only once."""
+        if self._server_info_cache is None:
+            self._server_info_cache = self.server_info()
+        return self._server_info_cache
+
+    def _is_falkordb_bolt(self) -> bool:
+        """Whether the connected peer is FalkorDB over Bolt."""
+        return _is_falkordb_server_info(self._cached_server_info())
 
     def _read_only_policy(self) -> tuple[str, bool, str | None]:
         """Returns the effective engine, client-side check, and server product."""
@@ -733,7 +904,7 @@ class Neo4jBoltBridge:
         cached = getattr(self, "_read_only_policy_cache", None)
         if cached is not None:
             return cached
-        info = self.server_info()
+        info = self._cached_server_info()
         if engine != "memgraph" and _is_memgraph_server_info(info):
             engine = "memgraph"
         policy = (engine, _bolt_read_only_client_check(info), info.product)
@@ -780,7 +951,18 @@ class Neo4jBoltBridge:
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Executes a Cypher statement over Neo4j Bolt session."""
+        """Executes a Cypher statement over Neo4j Bolt session.
+
+        On FalkorDB over Bolt the vendor query/session receives no RUN extras
+        (database, timeout, metadata, bookmarks, or read mode) because FalkorDB
+        4.x serves non-empty extra maps from separate server state. When
+        configured with ``engine="memgraph"``, Memgraph option validation still
+        rejects per-call ``bookmarks`` and any ``database`` other than
+        ``memgraph`` with ``UNSUPPORTED_OPTION`` before the remaining options are
+        dropped. The synchronous vendor driver has no safe client-side per-call
+        timeout hook over Bolt, so ``timeout`` is ignored with a
+        ``DRIVER_OPTION_IGNORED`` warning on this path.
+        """
         engine, client_side_check, product = self._read_only_policy()
         _reject_bolt_read_only_mutation(
             statement, client_side_check=client_side_check, product=product
@@ -792,17 +974,33 @@ class Neo4jBoltBridge:
             bookmarks=bookmarks,
             engine=engine,
         )
+        is_falkordb = (
+            self._is_falkordb_bolt()
+            if _needs_falkordb_bolt_policy(
+                read_only=self.read_only,
+                configured_database=self.database,
+                database=db,
+                timeout=to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
+            else False
+        )
+        if is_falkordb:
+            if to is not None:
+                _warn_sync_falkordb_timeout_ignored()
+            db, to, meta, bms = None, None, None, None
         effective_db = db if db is not None else self.database
         session_kwargs: dict[str, Any] = {}
-        if effective_db:
+        if effective_db and not is_falkordb:
             session_kwargs["database"] = effective_db
-        if self.read_only:
+        if self.read_only and not is_falkordb:
             session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
         bms_config = _neo4j_bookmarks(bms)
-        if bms_config is not None:
+        if bms_config is not None and not is_falkordb:
             session_kwargs["bookmarks"] = bms_config
         with self.driver.session(**session_kwargs) as session:
-            if self.read_only and engine == "memgraph":
+            if self.read_only and engine == "memgraph" and not is_falkordb:
                 # Memgraph ignores mode="r" on auto-commit RUN; explicit BEGIN enforces it.
                 with session.begin_transaction(
                     **({} if to is None else {"timeout": float(to)})
@@ -842,6 +1040,12 @@ class Neo4jBoltBridge:
         Trailing ``ResultSummary`` metrics and notifications are attached to
         ``stream.summary`` once the stream is exhausted or closed. On Neo4j,
         ``timeout`` bounds the server-side transaction lifetime of the stream.
+        On FalkorDB over Bolt no RUN extras are sent, so ``database``, ``timeout``,
+        ``tx_metadata``, ``bookmarks`` and read mode are not forwarded (with
+        ``engine="memgraph"``, Memgraph option validation rejects per-call
+        ``bookmarks`` and any ``database`` other than ``memgraph`` with
+        ``UNSUPPORTED_OPTION`` before the remaining options are dropped); a
+        supplied ``timeout`` is ignored with a ``DRIVER_OPTION_IGNORED`` warning.
         """
         engine, client_side_check, product = self._read_only_policy()
         validate_pagination_parameters(statement, parameters, dialect=engine)
@@ -855,20 +1059,36 @@ class Neo4jBoltBridge:
             bookmarks=bookmarks,
             engine=engine,
         )
+        is_falkordb = (
+            self._is_falkordb_bolt()
+            if _needs_falkordb_bolt_policy(
+                read_only=self.read_only,
+                configured_database=self.database,
+                database=db,
+                timeout=to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
+            else False
+        )
+        if is_falkordb:
+            if to is not None:
+                _warn_sync_falkordb_timeout_ignored()
+            db, to, meta, bms = None, None, None, None
         fetch_size = max(1, int(fetch_size))
         effective_db = db if db is not None else self.database
         session_kwargs: dict[str, Any] = {}
-        if effective_db:
+        if effective_db and not is_falkordb:
             session_kwargs["database"] = effective_db
-        if self.read_only:
+        if self.read_only and not is_falkordb:
             session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
         bms_config = _neo4j_bookmarks(bms)
-        if bms_config is not None:
+        if bms_config is not None and not is_falkordb:
             session_kwargs["bookmarks"] = bms_config
         session = self.driver.session(fetch_size=fetch_size, **session_kwargs)
         query_arg = _build_neo4j_query(statement, tx_metadata=meta, timeout=to)
         read_only_tx = None
-        if self.read_only and engine == "memgraph":
+        if self.read_only and engine == "memgraph" and not is_falkordb:
             # Memgraph ignores mode="r" on auto-commit RUN; explicit BEGIN enforces it.
             begin_kwargs = {} if to is None else {"timeout": float(to)}
             try:
@@ -1028,8 +1248,11 @@ class Neo4jBoltBridge:
         statement = ""
         total_records = 0
         total_batches = 0
-        session_kwargs: dict[str, Any] = {"database": self.database} if self.database else {}
-        if self.read_only:
+        is_falkordb = self._is_falkordb_bolt() if self.database is not None else False
+        session_kwargs: dict[str, object] = (
+            {"database": self.database} if self.database and not is_falkordb else {}
+        )
+        if self.read_only and not is_falkordb:
             session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
 
         with self.driver.session(**session_kwargs) as session:
@@ -1085,7 +1308,13 @@ class Neo4jBoltBridge:
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
     ) -> Neo4jBoltTransaction:
-        """Begins an explicit Bolt transaction and leases one driver session."""
+        """Begins an explicit Bolt transaction and leases one driver session.
+
+        Raises ``UNSUPPORTED_FEATURE`` when the server is FalkorDB over Bolt,
+        because its Bolt listener does not honour ``ROLLBACK``.
+        """
+        if self._is_falkordb_bolt():
+            raise _falkordb_bolt_transaction_error()
         engine, client_side_check, _product = self._read_only_policy()
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
@@ -1108,13 +1337,24 @@ class Neo4jBoltBridge:
         )
 
     def close(self) -> None:
-        """Closes the underlying driver."""
+        """Closes the underlying driver.
+
+        On a FalkorDB-over-Bolt server the pooled connections are killed before
+        the vendor driver closes, so the 4.x Bolt listener does not receive a
+        ``GOODBYE`` frame that stops it accepting new connections.
+        """
         if hasattr(self.driver, "close"):
+            if _driver_is_falkordb_bolt(self.driver, self._server_info_cache):
+                _kill_bolt_pool_connections(self.driver)
             self.driver.close()
 
 
 class Neo4jBoltTransaction:
-    """Explicit Bolt transaction holding one Neo4j/Memgraph driver session."""
+    """Explicit Bolt transaction holding one Neo4j/Memgraph driver session.
+
+    Construction raises ``UNSUPPORTED_FEATURE`` for FalkorDB over Bolt, whose
+    Bolt listener does not honour ``ROLLBACK``.
+    """
 
     _savepoint_error_message = (
         "Neo4j/Memgraph Bolt transactions do not support savepoints; "
@@ -1134,16 +1374,17 @@ class Neo4jBoltTransaction:
         falkordb_read_only: bool = False,
         _server_enforced_read_only: bool = False,
     ) -> None:
+        info = _driver_server_info(driver)
+        if _is_falkordb_server_info(info):
+            raise _falkordb_bolt_transaction_error()
         self._engine = _resolve_bolt_engine(engine)
         self._database = database
         self._timeout = timeout
         client_side_check = bool(falkordb_read_only)
-        product: str | None = None
+        product: str | None = info.product
         if read_only or client_side_check:
-            info = _driver_server_info(driver)
             if read_only and self._engine != "memgraph" and _is_memgraph_server_info(info):
                 self._engine = "memgraph"
-            product = info.product
             if read_only:
                 if _server_enforced_read_only:
                     client_side_check = client_side_check or _bolt_read_only_client_check(info)
@@ -1571,8 +1812,11 @@ class AsyncNeo4jBoltBridge:
     ``READ_ONLY_VIOLATION`` using the same lexical classifier as the native
     driver; identifiers spelled like mutation keywords are also refused.
     Memgraph read-only connections use an explicit read-only transaction for
-    auto-commit statements and streams; recognised Neo4j and Memgraph bridge
-    sessions rely on server-side read mode.
+    auto-commit statements and streams, except on a server detected as FalkorDB
+    over Bolt, where no Bolt transaction is opened and auto-commit with the
+    client-side read-only check is used whatever the configured engine or read
+    mode; recognised Neo4j and Memgraph bridge sessions rely on server-side read
+    mode.
     """
 
     def __init__(
@@ -1607,10 +1851,21 @@ class AsyncNeo4jBoltBridge:
         self.engine = _resolve_bolt_engine(engine)
         self.read_only = bool(read_only)
         self._read_only_policy_cache: tuple[str, bool, str | None] | None = None
+        self._server_info_cache: ServerInfo | None = None
 
     def _engine_name(self) -> str:
         """Returns `'memgraph'` for Memgraph Bolt bridges and `'neo4j'` otherwise."""
         return _resolve_bolt_engine(getattr(self, "engine", None), getattr(self, "dialect", None))
+
+    async def _cached_server_info(self) -> ServerInfo:
+        """Returns the driver's server info, querying the driver only once."""
+        if self._server_info_cache is None:
+            self._server_info_cache = await self.server_info()
+        return self._server_info_cache
+
+    async def _is_falkordb_bolt(self) -> bool:
+        """Whether the connected peer is FalkorDB over Bolt."""
+        return _is_falkordb_server_info(await self._cached_server_info())
 
     async def _read_only_policy(self) -> tuple[str, bool, str | None]:
         """Returns the effective engine, client-side check, and server product."""
@@ -1620,7 +1875,7 @@ class AsyncNeo4jBoltBridge:
         cached = getattr(self, "_read_only_policy_cache", None)
         if cached is not None:
             return cached
-        info = await self.server_info()
+        info = await self._cached_server_info()
         if engine != "memgraph" and _is_memgraph_server_info(info):
             engine = "memgraph"
         policy = (engine, _bolt_read_only_client_check(info), info.product)
@@ -1667,7 +1922,18 @@ class AsyncNeo4jBoltBridge:
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Asynchronously executes Cypher statement over async Bolt session."""
+        """Asynchronously executes Cypher statement over async Bolt session.
+
+        On FalkorDB over Bolt the vendor query/session receives no RUN extras
+        (database, timeout, metadata, bookmarks, or read mode) because FalkorDB
+        4.x serves non-empty extra maps from separate server state. When
+        configured with ``engine="memgraph"``, Memgraph option validation still
+        rejects per-call ``bookmarks`` and any ``database`` other than
+        ``memgraph`` with ``UNSUPPORTED_OPTION`` before the remaining options are
+        dropped. A per-call ``timeout`` is enforced client-side with
+        ``asyncio.wait_for`` and raises ``TIMEOUT`` after cancelling and
+        discarding the vendor session.
+        """
         engine, client_side_check, product = await self._read_only_policy()
         _reject_bolt_read_only_mutation(
             statement, client_side_check=client_side_check, product=product
@@ -1679,17 +1945,32 @@ class AsyncNeo4jBoltBridge:
             bookmarks=bookmarks,
             engine=engine,
         )
+        is_falkordb = (
+            await self._is_falkordb_bolt()
+            if _needs_falkordb_bolt_policy(
+                read_only=self.read_only,
+                configured_database=self.database,
+                database=db,
+                timeout=to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
+            else False
+        )
+        requested_timeout = to
+        if is_falkordb:
+            db, to, meta, bms = None, None, None, None
         effective_db = db if db is not None else self.database
         session_kwargs: dict[str, Any] = {}
-        if effective_db:
+        if effective_db and not is_falkordb:
             session_kwargs["database"] = effective_db
-        if self.read_only:
+        if self.read_only and not is_falkordb:
             session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
         bms_config = _neo4j_bookmarks(bms)
-        if bms_config is not None:
+        if bms_config is not None and not is_falkordb:
             session_kwargs["bookmarks"] = bms_config
         async with self.driver.session(**session_kwargs) as session:
-            if self.read_only and engine == "memgraph":
+            if self.read_only and engine == "memgraph" and not is_falkordb:
                 async with await session.begin_transaction(
                     **({} if to is None else {"timeout": float(to)})
                 ) as tx:
@@ -1703,6 +1984,22 @@ class AsyncNeo4jBoltBridge:
                     )
                     await tx.commit()
                     return res
+            if is_falkordb and requested_timeout is not None:
+                try:
+                    return await asyncio.wait_for(
+                        _bolt_execute_async(
+                            session.run,
+                            statement,
+                            parameters,
+                            tx_metadata=meta,
+                            timeout=to,
+                            engine=engine,
+                        ),
+                        timeout=requested_timeout,
+                    )
+                except TimeoutError as exc:
+                    await _discard_async_bolt_session(session)
+                    raise _bolt_client_timeout_error(exc, requested_timeout) from exc
             return await _bolt_execute_async(
                 session.run,
                 statement,
@@ -1726,7 +2023,14 @@ class AsyncNeo4jBoltBridge:
         """Opens a pull-based server-side Bolt stream on an async driver session.
 
         Trailing ``ResultSummary`` metrics and notifications are attached to
-        ``stream.summary`` once exhausted or closed.
+        ``stream.summary`` once exhausted or closed. On FalkorDB over Bolt no RUN
+        extras are sent, so ``database``, ``timeout``, ``tx_metadata``,
+        ``bookmarks`` and read mode are not forwarded (with ``engine="memgraph"``,
+        Memgraph option validation rejects per-call ``bookmarks`` and any
+        ``database`` other than ``memgraph`` with ``UNSUPPORTED_OPTION`` before
+        the remaining options are dropped); a supplied ``timeout`` bounds opening
+        the stream and each chunk pull client-side and raises ``TIMEOUT`` after
+        cancelling and discarding the vendor session.
         """
         engine, client_side_check, product = await self._read_only_policy()
         validate_pagination_parameters(statement, parameters, dialect=engine)
@@ -1740,20 +2044,35 @@ class AsyncNeo4jBoltBridge:
             bookmarks=bookmarks,
             engine=engine,
         )
+        is_falkordb = (
+            await self._is_falkordb_bolt()
+            if _needs_falkordb_bolt_policy(
+                read_only=self.read_only,
+                configured_database=self.database,
+                database=db,
+                timeout=to,
+                tx_metadata=meta,
+                bookmarks=bms,
+            )
+            else False
+        )
+        requested_timeout = to
+        if is_falkordb:
+            db, to, meta, bms = None, None, None, None
         fetch_size = max(1, int(fetch_size))
         effective_db = db if db is not None else self.database
         session_kwargs: dict[str, Any] = {}
-        if effective_db:
+        if effective_db and not is_falkordb:
             session_kwargs["database"] = effective_db
-        if self.read_only:
+        if self.read_only and not is_falkordb:
             session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
         bms_config = _neo4j_bookmarks(bms)
-        if bms_config is not None:
+        if bms_config is not None and not is_falkordb:
             session_kwargs["bookmarks"] = bms_config
         session = self.driver.session(fetch_size=fetch_size, **session_kwargs)
         query_arg = _build_neo4j_query(statement, tx_metadata=meta, timeout=to)
         read_only_tx = None
-        if self.read_only and engine == "memgraph":
+        if self.read_only and engine == "memgraph" and not is_falkordb:
             begin_kwargs = {} if to is None else {"timeout": float(to)}
             try:
                 read_only_tx = await _await_if_needed(session.begin_transaction(**begin_kwargs))
@@ -1778,12 +2097,27 @@ class AsyncNeo4jBoltBridge:
                     ) from exc
                 raise
         else:
-            try:
-                result = await _await_if_needed(
+
+            async def _open_result() -> tuple[Any, Any]:
+                open_result = await _await_if_needed(
                     session.run(query_arg, _adapt_bolt_parameters(parameters or {}))
                 )
-                keys = await _await_if_needed(result.keys()) if hasattr(result, "keys") else ()
+                open_keys = (
+                    await _await_if_needed(open_result.keys())
+                    if hasattr(open_result, "keys")
+                    else ()
+                )
+                return open_result, open_keys
+
+            try:
+                if is_falkordb and requested_timeout is not None:
+                    result, keys = await asyncio.wait_for(_open_result(), timeout=requested_timeout)
+                else:
+                    result, keys = await _open_result()
             except BaseException as exc:
+                if is_falkordb and requested_timeout is not None and isinstance(exc, TimeoutError):
+                    await _discard_async_bolt_session(session)
+                    raise _bolt_client_timeout_error(exc, requested_timeout) from exc
                 await _await_if_needed(session.close())
                 if _is_bolt_read_only_exception(exc):
                     raise wrap_driver_error(
@@ -1798,6 +2132,7 @@ class AsyncNeo4jBoltBridge:
         columns = tuple(str(key) for key in keys)
         finished_ok = [False]
         consumed_summary = [False]
+        discarded = [False]
 
         async def _finish_read_only_tx(commit: bool) -> None:
             if read_only_tx is None or finished_ok[0]:
@@ -1820,23 +2155,50 @@ class AsyncNeo4jBoltBridge:
                 summary_raw = await _await_if_needed(consume_fn())
                 stream_obj._set_summary(_neo4j_summary_to_voyager(summary_raw))
 
-        async def _chunks() -> Any:
+        raw_iterator = result.__aiter__() if hasattr(result, "__aiter__") else None
+        record_list: list[Any] | None = None
+        record_index = 0
+
+        async def _next_raw_record() -> tuple[bool, Any]:
+            nonlocal record_list, record_index
+            if raw_iterator is not None:
+                try:
+                    return True, await raw_iterator.__anext__()
+                except StopAsyncIteration:
+                    return False, None
+            if record_list is None:
+                record_list = list(await _await_if_needed(result.data()))
+            if record_index >= len(record_list):
+                return False, None
+            item = record_list[record_index]
+            record_index += 1
+            return True, item
+
+        async def _fill_chunk() -> list[dict[str, Any]]:
             buffer: list[dict[str, Any]] = []
+            while len(buffer) < fetch_size:
+                found, raw_record = await _next_raw_record()
+                if not found:
+                    break
+                buffer.append(_normalize_bolt_record(raw_record))
+            return buffer
+
+        async def _chunks() -> Any:
             try:
-                if hasattr(result, "__aiter__"):
-                    async for record in result:
-                        buffer.append(_normalize_bolt_record(record))
-                        if len(buffer) >= fetch_size:
-                            yield BridgeStreamChunk(buffer, columns=columns)
-                            buffer = []
-                else:
-                    records = await _await_if_needed(result.data())
-                    for record in records:
-                        buffer.append(_normalize_bolt_record(record))
-                        if len(buffer) >= fetch_size:
-                            yield BridgeStreamChunk(buffer, columns=columns)
-                            buffer = []
-                if buffer:
+                while True:
+                    if is_falkordb and requested_timeout is not None:
+                        try:
+                            buffer = await asyncio.wait_for(
+                                _fill_chunk(), timeout=requested_timeout
+                            )
+                        except TimeoutError as exc:
+                            discarded[0] = True
+                            await _discard_async_bolt_session(session)
+                            raise _bolt_client_timeout_error(exc, requested_timeout) from exc
+                    else:
+                        buffer = await _fill_chunk()
+                    if not buffer:
+                        break
                     yield BridgeStreamChunk(buffer, columns=columns)
                 await _capture_summary()
                 await _finish_read_only_tx(True)
@@ -1850,10 +2212,12 @@ class AsyncNeo4jBoltBridge:
 
         async def _close() -> None:
             try:
-                await _capture_summary()
-                await _finish_read_only_tx(True)
+                if not discarded[0]:
+                    await _capture_summary()
+                    await _finish_read_only_tx(True)
             finally:
-                await _await_if_needed(session.close())
+                if not discarded[0]:
+                    await _await_if_needed(session.close())
 
         stream_obj = AsyncBridgeStream(
             _chunks(),
@@ -1927,8 +2291,11 @@ class AsyncNeo4jBoltBridge:
         statement = ""
         total_records = 0
         total_batches = 0
-        session_kwargs: dict[str, Any] = {"database": self.database} if self.database else {}
-        if self.read_only:
+        is_falkordb = await self._is_falkordb_bolt() if self.database is not None else False
+        session_kwargs: dict[str, object] = (
+            {"database": self.database} if self.database and not is_falkordb else {}
+        )
+        if self.read_only and not is_falkordb:
             session_kwargs["default_access_mode"] = _neo4j_read_access_mode()
 
         async with self.driver.session(**session_kwargs) as session:
@@ -1988,7 +2355,13 @@ class AsyncNeo4jBoltBridge:
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
     ) -> AsyncNeo4jBoltTransaction:
-        """Begins an explicit async Bolt transaction and leases one driver session."""
+        """Begins an explicit async Bolt transaction and leases one driver session.
+
+        Raises ``UNSUPPORTED_FEATURE`` when the server is FalkorDB over Bolt,
+        because its Bolt listener does not honour ``ROLLBACK``.
+        """
+        if await self._is_falkordb_bolt():
+            raise _falkordb_bolt_transaction_error()
         engine, client_side_check, product = await self._read_only_policy()
         db, to, meta, bms = self._bolt_option_policy(
             database=database,
@@ -2032,8 +2405,15 @@ class AsyncNeo4jBoltBridge:
         )
 
     async def close(self) -> None:
-        """Closes the underlying async driver."""
+        """Closes the underlying async driver.
+
+        On a FalkorDB-over-Bolt server the pooled connections are killed before
+        the vendor driver closes, so the 4.x Bolt listener does not receive a
+        ``GOODBYE`` frame that stops it accepting new connections.
+        """
         if hasattr(self.driver, "close"):
+            if _driver_is_falkordb_bolt(self.driver, self._server_info_cache):
+                _kill_bolt_pool_connections(self.driver)
             if inspect.iscoroutinefunction(self.driver.close):
                 await self.driver.close()
             else:
@@ -2041,7 +2421,18 @@ class AsyncNeo4jBoltBridge:
 
 
 class AsyncNeo4jBoltTransaction:
-    """Explicit async Bolt transaction holding one driver session."""
+    """Explicit async Bolt transaction holding one driver session.
+
+    Construction raises ``UNSUPPORTED_FEATURE`` for FalkorDB over Bolt when the
+    product is supplied through ``server_product``, read synchronously from the
+    driver, or present in the caller-supplied raw transaction's connection
+    metadata, because its Bolt listener does not honour ``ROLLBACK``. A directly
+    constructed wrapper receives a raw transaction the caller may already have
+    opened with Bolt ``BEGIN``; the construction refusal does not undo that
+    caller-sent ``BEGIN``. When the product can only be read asynchronously from
+    the driver, the wrapper refuses before its first statement, ``commit()`` or
+    ``rollback()``.
+    """
 
     _savepoint_error_message = (
         "Neo4j/Memgraph Bolt transactions do not support savepoints; "
@@ -2081,23 +2472,61 @@ class AsyncNeo4jBoltTransaction:
             server_product: Optional already-detected server product label; kept
                 when ``driver`` is omitted or reports no product.
         """
+        explicit_product = (
+            server_product.strip()
+            if isinstance(server_product, str) and server_product.strip()
+            else None
+        )
+        if explicit_product is not None and explicit_product.lower() == "falkordb":
+            raise _falkordb_bolt_transaction_error()
+        info = ServerInfo()
+        checked = explicit_product is not None
+        if driver is not None:
+            get_info = getattr(driver, "get_server_info", None)
+            if callable(get_info) and not inspect.iscoroutinefunction(get_info):
+                info = _server_info_from_neo4j(get_info())
+                if _is_falkordb_server_info(info):
+                    raise _falkordb_bolt_transaction_error()
+                if explicit_product is None and info.product is not None:
+                    explicit_product = info.product
+                checked = True
+        raw_info = _raw_async_bolt_server_info(session, tx)
+        if _is_falkordb_server_info(raw_info):
+            raise _falkordb_bolt_transaction_error()
+        if not checked and (raw_info.product is not None or raw_info.agent is not None):
+            info = raw_info
+            if explicit_product is None and info.product is not None:
+                explicit_product = info.product
+            checked = True
         self._engine = _resolve_bolt_engine(engine)
+        if (
+            (read_only or falkordb_read_only)
+            and self._engine != "memgraph"
+            and _is_memgraph_server_info(info)
+        ):
+            self._engine = "memgraph"
         self._database = database
         self._timeout = timeout
         self._read_only = bool(read_only)
         self._driver = driver
         self._bolt_read_only = bool(falkordb_read_only or read_only)
-        self._read_only_product = server_product
+        self._read_only_product = explicit_product
         self._read_only_resolved = not self._read_only
+        self._falkordb_checked = checked
         self._session = session
         self._tx = tx
         self._state = "ACTIVE"
         self._open_stream = False
         self._active_stream: Any = None
 
-    async def _resolve_read_only(self) -> None:
-        """Detects the server product before the first read-only statement."""
-        if self._read_only_resolved or not self._read_only:
+    async def _ensure_not_falkordb_bolt(self) -> None:
+        """Refuses FalkorDB over Bolt, whose Bolt listener ignores ``ROLLBACK``."""
+        if self._falkordb_checked:
+            if (
+                isinstance(self._read_only_product, str)
+                and self._read_only_product.lower() == "falkordb"
+            ):
+                raise _falkordb_bolt_transaction_error()
             return
         info = ServerInfo()
         if self._driver is not None:
@@ -2106,9 +2535,18 @@ class AsyncNeo4jBoltTransaction:
                 info = _server_info_from_neo4j(await _await_if_needed(get_info()))
         if self._engine != "memgraph" and _is_memgraph_server_info(info):
             self._engine = "memgraph"
-        self._bolt_read_only = True
         if info.product is not None:
             self._read_only_product = info.product
+        self._falkordb_checked = True
+        if _is_falkordb_server_info(info):
+            raise _falkordb_bolt_transaction_error()
+
+    async def _resolve_read_only(self) -> None:
+        """Detects the server product before the first read-only statement."""
+        if self._read_only_resolved or not self._read_only:
+            return
+        await self._ensure_not_falkordb_bolt()
+        self._bolt_read_only = True
         self._read_only_resolved = True
 
     def _engine_name(self) -> str:
@@ -2236,6 +2674,7 @@ class AsyncNeo4jBoltTransaction:
             )
         self._ensure_no_open_stream()
         await self._resolve_read_only()
+        await self._ensure_not_falkordb_bolt()
         _reject_bolt_read_only_mutation(
             statement,
             client_side_check=self._bolt_read_only,
@@ -2327,6 +2766,7 @@ class AsyncNeo4jBoltTransaction:
             )
         self._ensure_no_open_stream()
         await self._resolve_read_only()
+        await self._ensure_not_falkordb_bolt()
         validate_pagination_parameters(statement, parameters, dialect=self._engine_name())
         self._reject_statement_options(
             database=database,
@@ -2407,6 +2847,7 @@ class AsyncNeo4jBoltTransaction:
             )
         self._ensure_no_open_stream()
         await self._resolve_read_only()
+        await self._ensure_not_falkordb_bolt()
         start_time = time.perf_counter()
         statement = ""
         total_records = 0
@@ -2452,7 +2893,11 @@ class AsyncNeo4jBoltTransaction:
         )
 
     async def commit(self) -> None:
-        """Commits the transaction and closes the driver session."""
+        """Commits the transaction and closes the driver session.
+
+        Raises ``UNSUPPORTED_FEATURE`` if the server product is FalkorDB over Bolt.
+        """
+        await self._ensure_not_falkordb_bolt()
         self._ensure_no_open_stream()
         if self._state == "FAILED":
             raise _transaction_error(
@@ -2473,7 +2918,11 @@ class AsyncNeo4jBoltTransaction:
             await self._close_session()
 
     async def rollback(self) -> None:
-        """Rolls the transaction back and closes the driver session."""
+        """Rolls the transaction back and closes the driver session.
+
+        Raises ``UNSUPPORTED_FEATURE`` if the server product is FalkorDB over Bolt.
+        """
+        await self._ensure_not_falkordb_bolt()
         if self._state not in ("ACTIVE", "FAILED"):
             raise _transaction_error(
                 "Cannot rollback inactive transaction", engine=self._engine_name()

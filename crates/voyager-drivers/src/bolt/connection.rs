@@ -900,31 +900,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         }
         self.check_read_only_mutation(query, self.read_only || self.tx_read_only)?;
 
+        let include_extra = self.allows_bolt_extra();
         let mut extra = HashMap::new();
-        if let Some(db) = database {
-            extra.insert("db".to_string(), BoltValue::String(db.to_string()));
-        }
-        if let Some(meta) = tx_meta {
-            extra.insert("tx_metadata".to_string(), BoltValue::Map(meta));
+        if include_extra {
+            if let Some(db) = database {
+                extra.insert("db".to_string(), BoltValue::String(db.to_string()));
+            }
+            if let Some(meta) = tx_meta {
+                extra.insert("tx_metadata".to_string(), BoltValue::Map(meta));
+            }
         }
         let effective_timeout = match timeout_ms {
             Some(timeout) if timeout > 0 => {
-                extra.insert("tx_timeout".to_string(), BoltValue::Integer(timeout));
+                if include_extra {
+                    extra.insert("tx_timeout".to_string(), BoltValue::Integer(timeout));
+                }
                 Some(Duration::from_millis(timeout as u64))
             }
             _ => {
                 if let Some(to) = self.query_timeout {
-                    extra.insert(
-                        "tx_timeout".to_string(),
-                        BoltValue::Integer(to.as_millis() as i64),
-                    );
+                    if include_extra {
+                        extra.insert(
+                            "tx_timeout".to_string(),
+                            BoltValue::Integer(to.as_millis() as i64),
+                        );
+                    }
                     Some(to)
                 } else {
                     None
                 }
             }
         };
-        if let Some(bms) = bookmarks {
+        if include_extra && let Some(bms) = bookmarks {
             let bm_vals: Vec<BoltValue> = bms.into_iter().map(BoltValue::String).collect();
             extra.insert("bookmarks".to_string(), BoltValue::List(bm_vals));
         }
@@ -1088,6 +1095,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         .0
         .as_deref()
         .is_some_and(|product| product.eq_ignore_ascii_case("FalkorDB"))
+    }
+
+    /// Returns `true` when this connection sends Bolt `RUN`/`BEGIN` extra maps.
+    ///
+    /// FalkorDB 4.x over Bolt serves queries with an empty extra map from the
+    /// default graph, while a non-empty extra map (for example a `tx_timeout`)
+    /// reads and writes separate graph state that explicit transactions never
+    /// see. Keep the extra map empty on detected FalkorDB-over-Bolt connections;
+    /// query timeouts and read-only enforcement stay client-side.
+    fn allows_bolt_extra(&self) -> bool {
+        !self.is_falkordb()
+    }
+
+    /// Refuses explicit transactions on FalkorDB over Bolt, which ignores
+    /// `ROLLBACK`.
+    fn ensure_bolt_transaction_supported(&self) -> Result<()> {
+        if self.is_falkordb() {
+            return Err(falkordb_bolt_transaction_error());
+        }
+        Ok(())
     }
 
     /// Only Neo4j and Memgraph positively enforce Bolt read mode. FalkorDB over
@@ -1315,6 +1342,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 "Bolt connection is closed or broken".to_string(),
             ));
         }
+        self.ensure_bolt_transaction_supported()?;
 
         let effective_timeout = options.timeout.or(self.query_timeout);
         let cancel = options.cancel.as_ref();
@@ -1331,12 +1359,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         let resolved_tx_db = db.map(str::to_string);
         let tx_timeout_ms = effective_timeout.and_then(ExecuteOptions::duration_to_ms_ceil);
         let effective_ro = self.read_only || options.read_only == Some(true);
-        let extra = BoltRunExtra {
-            db,
-            tx_timeout_ms,
-            tx_metadata: options.tx_metadata.as_ref(),
-            bookmarks: options.bookmarks.as_deref(),
-            mode: effective_ro.then_some("r"),
+        let extra = if self.allows_bolt_extra() {
+            BoltRunExtra {
+                db,
+                tx_timeout_ms,
+                tx_metadata: options.tx_metadata.as_ref(),
+                bookmarks: options.bookmarks.as_deref(),
+                mode: effective_ro.then_some("r"),
+            }
+        } else {
+            BoltRunExtra::default()
         };
 
         clear_reusable_buf(&mut self.write_buf, 256);
@@ -1409,6 +1441,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
     }
 
     /// Begins an explicit transaction block with optional configuration (bookmarks, metadata, timeout).
+    ///
+    /// `timeout_ms` (or the connection's `query_timeout` when `timeout_ms` is
+    /// absent or non-positive) also bounds the `BEGIN` request/response wait
+    /// client-side: a stalled server returns `NetError::Timeout` and marks the
+    /// connection invalid. This method is refused before sending `BEGIN` on a
+    /// connection detected as FalkorDB over Bolt.
     pub async fn begin_tx_with_options(
         &mut self,
         database: Option<&str>,
@@ -1421,28 +1459,51 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 "Bolt connection is closed or broken".to_string(),
             ));
         }
+        self.ensure_bolt_transaction_supported()?;
 
         let mut extra = HashMap::new();
-        if let Some(db) = database {
-            extra.insert("db".to_string(), BoltValue::String(db.to_string()));
+        if self.allows_bolt_extra() {
+            if let Some(db) = database {
+                extra.insert("db".to_string(), BoltValue::String(db.to_string()));
+            }
+            if let Some(meta) = tx_meta {
+                extra.insert("tx_metadata".to_string(), BoltValue::Map(meta));
+            }
+            if let Some(timeout) = timeout_ms {
+                extra.insert("tx_timeout".to_string(), BoltValue::Integer(timeout));
+            }
+            if let Some(bms) = bookmarks {
+                let bm_vals: Vec<BoltValue> = bms.into_iter().map(BoltValue::String).collect();
+                extra.insert("bookmarks".to_string(), BoltValue::List(bm_vals));
+            }
+            if self.read_only {
+                extra.insert("mode".to_string(), BoltValue::String("r".to_string()));
+            }
         }
-        if let Some(meta) = tx_meta {
-            extra.insert("tx_metadata".to_string(), BoltValue::Map(meta));
-        }
-        if let Some(timeout) = timeout_ms {
-            extra.insert("tx_timeout".to_string(), BoltValue::Integer(timeout));
-        }
-        if let Some(bms) = bookmarks {
-            let bm_vals: Vec<BoltValue> = bms.into_iter().map(BoltValue::String).collect();
-            extra.insert("bookmarks".to_string(), BoltValue::List(bm_vals));
-        }
-        if self.read_only {
-            extra.insert("mode".to_string(), BoltValue::String("r".to_string()));
-        }
-        self.is_valid = false;
-        self.send_request(&BoltRequest::Begin { extra }).await?;
-        self.consume_pending_reset().await?;
-        let resp = self.receive_response().await?;
+        let effective_timeout = timeout_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| Duration::from_millis(ms as u64))
+            .or(self.query_timeout);
+        let begin = async {
+            self.is_valid = false;
+            self.send_request(&BoltRequest::Begin { extra }).await?;
+            self.consume_pending_reset().await?;
+            self.receive_response().await
+        };
+        let resp = if let Some(to) = effective_timeout {
+            match timeout(to, begin).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    self.is_valid = false;
+                    return Err(NetError::Timeout(format!(
+                        "Bolt transaction begin timed out after {:?}",
+                        to
+                    )));
+                }
+            }
+        } else {
+            begin.await?
+        };
         match resp {
             BoltResponse::Success { .. } => {
                 self.in_transaction = true;
@@ -1477,6 +1538,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 "Bolt connection is closed or broken".to_string(),
             ));
         }
+        self.ensure_bolt_transaction_supported()?;
 
         self.is_valid = false;
         self.send_request(&BoltRequest::Commit).await?;
@@ -1531,6 +1593,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 "Bolt connection is closed or broken".to_string(),
             ));
         }
+        self.ensure_bolt_transaction_supported()?;
 
         self.is_valid = false;
         self.send_request(&BoltRequest::Rollback).await?;
@@ -1660,12 +1723,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         };
         let effective_ro =
             !self.in_transaction && (self.read_only || options.read_only == Some(true));
-        let extra = BoltRunExtra {
-            db,
-            tx_timeout_ms,
-            tx_metadata,
-            bookmarks,
-            mode: effective_ro.then_some("r"),
+        let extra = if self.allows_bolt_extra() {
+            BoltRunExtra {
+                db,
+                tx_timeout_ms,
+                tx_metadata,
+                bookmarks,
+                mode: effective_ro.then_some("r"),
+            }
+        } else {
+            BoltRunExtra::default()
         };
 
         // 1. Pipeline RUN + PULL in reused buffers (zero intermediate HashMap/BoltValue/String allocs)
@@ -2040,12 +2107,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             None
         };
         let run_read_only = !self.in_transaction && effective_ro;
-        let extra = BoltRunExtra {
-            db,
-            tx_timeout_ms,
-            tx_metadata,
-            bookmarks,
-            mode: run_read_only.then_some("r"),
+        let extra = if self.allows_bolt_extra() {
+            BoltRunExtra {
+                db,
+                tx_timeout_ms,
+                tx_metadata,
+                bookmarks,
+                mode: run_read_only.then_some("r"),
+            }
+        } else {
+            BoltRunExtra::default()
         };
 
         clear_reusable_buf(&mut self.write_buf, 1024);
@@ -2579,6 +2650,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
         }
     }
+}
+
+/// Error explaining why explicit transactions are refused on FalkorDB over Bolt.
+fn falkordb_bolt_transaction_error() -> NetError {
+    NetError::UnsupportedFeature(
+        "FalkorDB does not support transactions over Bolt: Bolt ROLLBACK is not honoured; use auto-commit statements or a redis:// URI"
+            .to_string(),
+    )
 }
 
 /// Whether `value` is a canonical hyphenated UUID (36 characters, ASCII hex groups).
@@ -3180,5 +3259,476 @@ mod tests {
         assert!(!is_uuid_connection_id(
             "ca6988da-2f30-44d4-a140-331a199f0a0"
         ));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ExtraCaptureKind {
+        Execute,
+        Stream,
+        BeginOptions,
+        BeginLegacy,
+        Raw,
+    }
+
+    fn success_frame(metadata: HashMap<String, BoltValue>) -> Vec<u8> {
+        let value = BoltValue::Structure {
+            tag: 0x70,
+            fields: vec![BoltValue::Map(metadata)],
+        };
+        let mut payload = BytesMut::new();
+        crate::bolt::packstream::PackStream::encode(&value, &mut payload);
+        let mut wire = BytesMut::new();
+        encode_chunks(&payload, &mut wire);
+        wire.to_vec()
+    }
+
+    async fn capture_extra(
+        agent: Option<&str>,
+        connection_id: Option<&str>,
+        database: Option<&str>,
+        read_only: bool,
+        query_timeout: Option<Duration>,
+        kind: ExtraCaptureKind,
+        options: ExecuteOptions,
+    ) -> HashMap<String, BoltValue> {
+        use crate::bolt::packstream::PackStream;
+        use crate::bolt::stream::read_message_frame;
+        use tokio::io::AsyncWriteExt;
+
+        let (client_io, mut server_io) = tokio::io::duplex(65536);
+        let needs_pull = !matches!(
+            kind,
+            ExtraCaptureKind::BeginOptions | ExtraCaptureKind::BeginLegacy
+        );
+        let server = tokio::spawn(async move {
+            let mut first = read_message_frame(&mut server_io).await.unwrap();
+            let first_value = PackStream::decode(&mut first).unwrap();
+            let extra = match first_value {
+                BoltValue::Structure { tag: 0x10, fields } => match &fields[2] {
+                    BoltValue::Map(map) => map.clone(),
+                    other => panic!("expected RUN extra map, got {other:?}"),
+                },
+                BoltValue::Structure { tag: 0x11, fields } => match &fields[0] {
+                    BoltValue::Map(map) => map.clone(),
+                    other => panic!("expected BEGIN extra map, got {other:?}"),
+                },
+                other => panic!("expected RUN or BEGIN frame, got {other:?}"),
+            };
+            let mut wire = Vec::new();
+            if needs_pull {
+                let _pull = read_message_frame(&mut server_io).await.unwrap();
+                let fields = HashMap::from([(
+                    "fields".to_string(),
+                    BoltValue::List(vec![BoltValue::String("x".to_string())]),
+                )]);
+                wire.extend_from_slice(&success_frame(fields));
+                wire.extend_from_slice(&success_frame(HashMap::new()));
+            } else {
+                wire.extend_from_slice(&success_frame(HashMap::new()));
+            }
+            server_io.write_all(&wire).await.unwrap();
+            server_io.flush().await.unwrap();
+            extra
+        });
+
+        let mut conn = BoltConnection::from_stream(client_io, BoltVersion { major: 5, minor: 4 });
+        conn.server_agent = agent.map(str::to_string);
+        conn.server_connection_id = connection_id.map(str::to_string);
+        conn.database = database.map(str::to_string);
+        conn.read_only = read_only;
+        conn.query_timeout = query_timeout;
+        let op_result: Result<()> = match kind {
+            ExtraCaptureKind::Execute => conn
+                .execute_with_options(
+                    "RETURN 1 AS x",
+                    &HashMap::new(),
+                    ResultMode::Arrow,
+                    &options,
+                )
+                .await
+                .map(|_| ()),
+            ExtraCaptureKind::Stream => conn
+                .open_stream_with_options(
+                    "RETURN 1 AS x",
+                    &HashMap::new(),
+                    &StreamOptions::new(10),
+                    &options,
+                )
+                .await
+                .map(|_| ()),
+            ExtraCaptureKind::BeginOptions => conn
+                .begin_transaction_with_options(&options)
+                .await
+                .map(|_| ()),
+            ExtraCaptureKind::BeginLegacy => {
+                let mut meta = HashMap::new();
+                meta.insert("k".to_string(), BoltValue::String("v".to_string()));
+                conn.begin_tx_with_options(
+                    Some("legacy-db"),
+                    Some(meta),
+                    Some(5000),
+                    Some(vec!["bm-legacy".to_string()]),
+                )
+                .await
+            }
+            ExtraCaptureKind::Raw => {
+                let mut meta = HashMap::new();
+                meta.insert("k".to_string(), BoltValue::String("v".to_string()));
+                conn.execute_raw_records_with_options(
+                    "RETURN 1 AS x",
+                    &HashMap::new(),
+                    Some("raw-db"),
+                    Some(meta),
+                    Some(5000),
+                    Some(vec!["bm-raw".to_string()]),
+                )
+                .await
+                .map(|_| ())
+            }
+        };
+        let extra = server.await.unwrap();
+        op_result.unwrap_or_else(|error| panic!("{agent:?} {kind:?}: {error}"));
+        extra
+    }
+
+    fn full_execute_options() -> ExecuteOptions {
+        let mut meta = HashMap::new();
+        meta.insert("k".to_string(), ParamValue::Json(serde_json::json!("v")));
+        ExecuteOptions {
+            database: Some("memgraph".to_string()),
+            timeout: Some(Duration::from_secs(5)),
+            tx_metadata: Some(meta),
+            bookmarks: Some(vec!["bm-1".to_string()]),
+            cancel: None,
+            read_only: Some(true),
+        }
+    }
+
+    #[tokio::test]
+    async fn falkordb_over_bolt_omits_run_and_begin_extra_maps() {
+        let options = full_execute_options();
+        for (agent, connection_id) in [
+            (
+                Some("Neo4j/5.13.0"),
+                Some("b6f1f089-fc05-472f-a5c5-dccf08c26c8e"),
+            ),
+            (Some("FalkorDB/4.14.0"), Some("bolt-1")),
+        ] {
+            for kind in [ExtraCaptureKind::Execute, ExtraCaptureKind::Stream] {
+                let extra = capture_extra(
+                    agent,
+                    connection_id,
+                    Some("conn-db"),
+                    true,
+                    Some(Duration::from_secs(30)),
+                    kind,
+                    options.clone(),
+                )
+                .await;
+                assert!(extra.is_empty(), "{agent:?} {kind:?}: {extra:?}");
+            }
+            let raw = capture_extra(
+                agent,
+                connection_id,
+                Some("conn-db"),
+                true,
+                Some(Duration::from_secs(30)),
+                ExtraCaptureKind::Raw,
+                ExecuteOptions::default(),
+            )
+            .await;
+            assert!(raw.is_empty(), "{agent:?}: {raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn falkordb_over_bolt_refuses_transactions_before_sending_begin() {
+        use crate::bolt::stream::read_message_frame;
+
+        for (agent, connection_id) in [
+            ("Neo4j/5.13.0", "b6f1f089-fc05-472f-a5c5-dccf08c26c8e"),
+            ("FalkorDB/4.14.0", "bolt-1"),
+        ] {
+            let (client_io, mut server_io) = tokio::io::duplex(4096);
+            let mut conn =
+                BoltConnection::from_stream(client_io, BoltVersion { major: 5, minor: 4 });
+            conn.server_agent = Some(agent.to_string());
+            conn.server_connection_id = Some(connection_id.to_string());
+
+            let errors = [
+                conn.begin_tx(Some("db")).await.unwrap_err(),
+                conn.begin_tx_with_options(Some("db"), None, Some(50), None)
+                    .await
+                    .unwrap_err(),
+                conn.begin_transaction_with_options(&ExecuteOptions::default())
+                    .await
+                    .unwrap_err(),
+                conn.commit_tx().await.unwrap_err(),
+                conn.rollback_tx().await.unwrap_err(),
+            ];
+            for err in errors {
+                assert!(
+                    matches!(err, NetError::UnsupportedFeature(_)),
+                    "{agent}: {err:?}"
+                );
+                assert_eq!(err.code(), voyager_ogm::ErrorCode::UnsupportedFeature);
+                let msg = err.to_string();
+                assert!(msg.contains("Bolt"), "{agent}: {msg}");
+                assert!(msg.contains("ROLLBACK"), "{agent}: {msg}");
+            }
+            let frame = timeout(
+                Duration::from_millis(50),
+                read_message_frame(&mut server_io),
+            )
+            .await;
+            assert!(frame.is_err(), "{agent}: no Bolt frame may be sent");
+        }
+    }
+
+    #[tokio::test]
+    async fn begin_tx_with_options_applies_client_deadline_when_server_stalls() {
+        use crate::bolt::stream::read_message_frame;
+
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let _ = read_message_frame(&mut server_io).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let mut conn = BoltConnection::from_stream(client_io, BoltVersion { major: 5, minor: 4 });
+        conn.server_agent = Some("Neo4j/5.26.33".to_string());
+        let started = std::time::Instant::now();
+        let err = conn
+            .begin_tx_with_options(Some("db"), None, Some(50), None)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        server.abort();
+
+        assert!(matches!(err, NetError::Timeout(_)), "{err:?}");
+        assert!(elapsed < Duration::from_secs(1), "elapsed: {elapsed:?}");
+        assert!(!conn.is_valid());
+    }
+
+    #[tokio::test]
+    async fn neo4j_and_memgraph_bolt_extra_maps_are_unchanged() {
+        let options = full_execute_options();
+
+        // Neo4j keeps database, timeout, metadata, bookmarks and mode on RUN/BEGIN.
+        for kind in [
+            ExtraCaptureKind::Execute,
+            ExtraCaptureKind::Stream,
+            ExtraCaptureKind::BeginOptions,
+        ] {
+            let extra = capture_extra(
+                Some("Neo4j/5.26.33"),
+                Some("bolt-123"),
+                Some("conn-db"),
+                false,
+                Some(Duration::from_secs(30)),
+                kind,
+                options.clone(),
+            )
+            .await;
+            assert_eq!(
+                extra.get("db"),
+                Some(&BoltValue::String("memgraph".to_string())),
+                "{kind:?}: {extra:?}"
+            );
+            assert_eq!(
+                extra.get("tx_timeout"),
+                Some(&BoltValue::Integer(5000)),
+                "{kind:?}: {extra:?}"
+            );
+            assert_eq!(
+                extra.get("mode"),
+                Some(&BoltValue::String("r".to_string())),
+                "{kind:?}: {extra:?}"
+            );
+            assert_eq!(
+                extra.get("bookmarks"),
+                Some(&BoltValue::List(vec![BoltValue::String(
+                    "bm-1".to_string()
+                )])),
+                "{kind:?}: {extra:?}"
+            );
+            match extra.get("tx_metadata") {
+                Some(BoltValue::Map(meta)) => assert_eq!(
+                    meta.get("k"),
+                    Some(&BoltValue::String("v".to_string())),
+                    "{kind:?}"
+                ),
+                other => panic!("{kind:?}: tx_metadata {other:?}"),
+            }
+            assert_eq!(extra.len(), 5, "{kind:?}: {extra:?}");
+        }
+
+        // Memgraph auto-commit does not accept bookmarks and does not wrap
+        // writable statements; its RUN keeps database, timeout and metadata.
+        let mut memgraph_options = options.clone();
+        memgraph_options.bookmarks = None;
+        memgraph_options.read_only = Some(false);
+        for kind in [ExtraCaptureKind::Execute, ExtraCaptureKind::Stream] {
+            let extra = capture_extra(
+                Some("Memgraph/2.20.0"),
+                Some("bolt-1"),
+                Some("conn-db"),
+                false,
+                Some(Duration::from_secs(30)),
+                kind,
+                memgraph_options.clone(),
+            )
+            .await;
+            assert_eq!(
+                extra.get("db"),
+                Some(&BoltValue::String("memgraph".to_string())),
+                "{kind:?}: {extra:?}"
+            );
+            assert_eq!(
+                extra.get("tx_timeout"),
+                Some(&BoltValue::Integer(5000)),
+                "{kind:?}: {extra:?}"
+            );
+            match extra.get("tx_metadata") {
+                Some(BoltValue::Map(meta)) => assert_eq!(
+                    meta.get("k"),
+                    Some(&BoltValue::String("v".to_string())),
+                    "{kind:?}"
+                ),
+                other => panic!("{kind:?}: tx_metadata {other:?}"),
+            }
+            assert_eq!(extra.get("mode"), None, "{kind:?}: {extra:?}");
+            assert_eq!(extra.get("bookmarks"), None, "{kind:?}: {extra:?}");
+            assert_eq!(extra.len(), 3, "{kind:?}: {extra:?}");
+        }
+        memgraph_options.read_only = Some(true);
+        let begin = capture_extra(
+            Some("Memgraph/2.20.0"),
+            Some("bolt-1"),
+            Some("conn-db"),
+            false,
+            Some(Duration::from_secs(30)),
+            ExtraCaptureKind::BeginOptions,
+            memgraph_options,
+        )
+        .await;
+        assert_eq!(
+            begin.get("mode"),
+            Some(&BoltValue::String("r".to_string())),
+            "{begin:?}"
+        );
+        assert_eq!(begin.len(), 4, "{begin:?}");
+
+        for (agent, connection_id) in [
+            (Some("Neo4j/5.26.33"), Some("bolt-123")),
+            (Some("Memgraph/2.20.0"), Some("bolt-1")),
+        ] {
+            let begin_legacy = capture_extra(
+                agent,
+                connection_id,
+                Some("conn-db"),
+                true,
+                Some(Duration::from_secs(30)),
+                ExtraCaptureKind::BeginLegacy,
+                ExecuteOptions::default(),
+            )
+            .await;
+            assert_eq!(
+                begin_legacy.get("db"),
+                Some(&BoltValue::String("legacy-db".to_string())),
+                "{agent:?}: {begin_legacy:?}"
+            );
+            assert_eq!(
+                begin_legacy.get("tx_timeout"),
+                Some(&BoltValue::Integer(5000)),
+                "{agent:?}: {begin_legacy:?}"
+            );
+            assert_eq!(
+                begin_legacy.get("mode"),
+                Some(&BoltValue::String("r".to_string())),
+                "{agent:?}: {begin_legacy:?}"
+            );
+            assert_eq!(
+                begin_legacy.get("bookmarks"),
+                Some(&BoltValue::List(vec![BoltValue::String(
+                    "bm-legacy".to_string()
+                )])),
+                "{agent:?}: {begin_legacy:?}"
+            );
+            assert_eq!(begin_legacy.len(), 5, "{agent:?}: {begin_legacy:?}");
+
+            let raw = capture_extra(
+                agent,
+                connection_id,
+                Some("conn-db"),
+                true,
+                Some(Duration::from_secs(30)),
+                ExtraCaptureKind::Raw,
+                ExecuteOptions::default(),
+            )
+            .await;
+            assert_eq!(
+                raw.get("db"),
+                Some(&BoltValue::String("raw-db".to_string())),
+                "{agent:?}: {raw:?}"
+            );
+            assert_eq!(
+                raw.get("tx_timeout"),
+                Some(&BoltValue::Integer(5000)),
+                "{agent:?}: {raw:?}"
+            );
+            assert_eq!(
+                raw.get("bookmarks"),
+                Some(&BoltValue::List(vec![BoltValue::String(
+                    "bm-raw".to_string()
+                )])),
+                "{agent:?}: {raw:?}"
+            );
+            assert_eq!(raw.len(), 4, "{agent:?}: {raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bolt_close_sends_goodbye_only_off_falkordb() {
+        use crate::bolt::packstream::PackStream;
+        use crate::bolt::stream::read_message_frame;
+
+        for (agent, connection_id, expect_goodbye) in [
+            ("Neo4j/5.26.33", "bolt-123", true),
+            ("Memgraph/2.20.0", "bolt-1", true),
+            (
+                "Neo4j/5.13.0",
+                "b6f1f089-fc05-472f-a5c5-dccf08c26c8e",
+                false,
+            ),
+        ] {
+            let (client_io, mut server_io) = tokio::io::duplex(1024);
+            let mut conn =
+                BoltConnection::from_stream(client_io, BoltVersion { major: 5, minor: 4 });
+            conn.server_agent = Some(agent.to_string());
+            conn.server_connection_id = Some(connection_id.to_string());
+            conn.close().await.unwrap();
+            let frame = tokio::time::timeout(
+                Duration::from_millis(100),
+                read_message_frame(&mut server_io),
+            )
+            .await;
+            if expect_goodbye {
+                let mut frame = frame.expect("expected GOODBYE").unwrap();
+                let decoded = PackStream::decode(&mut frame).unwrap();
+                assert_eq!(
+                    decoded,
+                    BoltValue::Structure {
+                        tag: 0x02,
+                        fields: Vec::new()
+                    },
+                    "{agent}"
+                );
+            } else {
+                assert!(
+                    frame.is_err(),
+                    "{agent}: FalkorDB over Bolt must not receive GOODBYE"
+                );
+            }
+        }
     }
 }

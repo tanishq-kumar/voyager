@@ -24,16 +24,20 @@ pub enum ErrorCode {
     /// let compiled = query.compile("cypher")?;
     /// ```
     UnsupportedDialect,
-    /// The target dialect does not support a query construct or function used in this query.
+    /// The target dialect does not support a query construct or function, or the connected engine
+    /// does not support the requested operation.
     ///
     /// - **Cause (`engine`):** The AST contains a feature (such as an `EXISTS` subquery on
     ///   FalkorDB or a Cypher graph-introspection function on SQL/PGQ) that cannot be represented
-    ///   in the target dialect, or an engine-target guard found a literal the target engine
-    ///   rejects (such as a zoned time or a duration outside Memgraph's day/time grammar on
-    ///   Memgraph).
+    ///   in the target dialect, an engine-target guard found a literal the target engine rejects
+    ///   (such as a zoned time or a duration outside Memgraph's day/time grammar on Memgraph), or
+    ///   a connection-level operation is unsupported on the connected server, such as explicit
+    ///   transactions or plan-only `EXPLAIN` on FalkorDB over Bolt or `COPY` streaming on
+    ///   PostgreSQL.
     /// - **Engines:** All.
     /// - **Fix:** Rewrite the query using portable constructs supported by the target dialect or
-    ///   engine, or compile for a dialect or engine target that implements the feature.
+    ///   engine, compile for a dialect or engine target that implements the feature, or use a
+    ///   supported connection-level operation such as auto-commit statements on FalkorDB over Bolt.
     ///
     /// ```rust,ignore
     /// // Replace unbounded hops on SQL/PGQ with an explicit upper bound:

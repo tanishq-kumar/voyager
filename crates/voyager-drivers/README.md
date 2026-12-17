@@ -72,6 +72,8 @@ For a single connection with credentials, use `ConnectionConfig::from_uri(uri).w
 
 `duckdb://` is recognized as an embedded URI, but this crate is a TCP driver layer and rejects it; embedded DuckDB/DuckPGQ execution lives in Voyager's Python package (`DuckDbBridge`), not here.
 
+On a connection detected as FalkorDB over Bolt, auto-commit `RUN` frames send an empty extra map and explicit transactions are refused with `NetError::UnsupportedFeature` (`UNSUPPORTED_FEATURE`) before any `BEGIN` is sent, because the 4.x Bolt listener does not honour `ROLLBACK`. Use auto-commit statements or the `redis://` URI semantics, which also have no rollback. On Neo4j and Memgraph, legacy `begin_tx_with_options` also applies its `timeout_ms`/`query_timeout` deadline client-side and returns `NetError::Timeout` when the server stalls before replying to `BEGIN`.
+
 ## TLS
 
 With the `tls` feature (on by default) every protocol can connect over TLS. The scheme or a

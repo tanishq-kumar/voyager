@@ -70,7 +70,7 @@ Meta-commands:
   :format [table|json|jsonl|csv]
                           show or set the result format
   :params [<json>|clear]  show, set or clear query parameters
-  :begin                  open an explicit transaction
+  :begin                  open an explicit transaction (FalkorDB over Bolt refuses)
   :commit                 commit the open transaction
   :rollback               roll back the open transaction
   :compile <file|json>    compile a Query Spec document to the current dialect
