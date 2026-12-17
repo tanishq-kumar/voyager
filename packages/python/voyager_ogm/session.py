@@ -16,7 +16,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVar, cast, overload
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from voyager_ogm._arrow_builder import AgeColumnHint, records_to_arrow
@@ -67,7 +67,7 @@ from voyager_ogm.errors import (
     with_caller_location,
     wrap_driver_error,
 )
-from voyager_ogm.expressions import ParamExpr
+from voyager_ogm.expressions import Expression, ParamExpr, WildcardExpr
 from voyager_ogm.ingestion import (
     BulkIngestionPlan,
     create_bulk_create_plan,
@@ -78,7 +78,7 @@ from voyager_ogm.ingestion import (
     create_parquet_ingest_plan,
     create_parquet_rel_ingest_plan,
 )
-from voyager_ogm.models import _require_write_key_field
+from voyager_ogm.models import AliasProxy, Node, _require_write_key_field
 from voyager_ogm.query import CompiledQuery, Query
 from voyager_ogm.stream import (
     DEFAULT_STREAM_FETCH_SIZE,
@@ -110,6 +110,20 @@ _SUPPORTS_CANCEL_CACHE: dict[tuple[type[Any], str], bool] = {}
 
 
 _ModelT = TypeVar("_ModelT")
+_NodeT = TypeVar("_NodeT", bound=Node)
+_AliasT = TypeVar("_AliasT")
+_RowT = TypeVar("_RowT")
+_QueryProjectionItem = (
+    Expression
+    | WildcardExpr
+    | str
+    | int
+    | float
+    | bool
+    | None
+    | tuple[object, ...]
+    | Sequence[object]
+)
 
 
 _EMBEDDED_URI_SCHEMES: frozenset[str] = frozenset({"mock", "duckdb", "relate", "relatedb"})
@@ -3317,39 +3331,197 @@ class _SessionBase:
         )
 
 
-class _BoundQueryBase(Generic[_T_Session]):
+def _model_bound_query(
+    model_cls: type[Node],
+) -> tuple[Query, type[Node], tuple[tuple[str, str], ...]]:
+    """Builds a MATCH for a Node model class, projected at execution time."""
+    from voyager_ogm.query import Query
+    from voyager_ogm.relationships import _projection_columns
+
+    alias = model_cls.__name__.lower()
+    proxy = model_cls.alias(alias)
+    return Query.match(proxy), model_cls, _projection_columns(model_cls)
+
+
+def _model_identity_key_field(model_cls: type[Node]) -> str | None:
+    """Returns the primary key or ``id`` fallback used for model-read identity."""
+    from voyager_ogm.models import _db_property_name, get_primary_key_field
+
+    primary_key = get_primary_key_field(model_cls)
+    if primary_key is not None:
+        return primary_key
+    schema = getattr(model_cls, "_schema_fields", {})
+    for attr, field_desc in schema.items():
+        if attr == "id" or _db_property_name(field_desc, attr) == "id":
+            return "id"
+    return None
+
+
+def _hydrate_bound_model_rows(
+    session: _SessionBase,
+    model_cls: type[Node],
+    columns: tuple[tuple[str, str], ...],
+    records: Sequence[object],
+) -> list[Node]:
+    """Hydrates projected model rows through ``Node.from_graph_node``.
+
+    On Cypher-family dialects (Neo4j, Memgraph, FalkorDB, Apache AGE, Relate)
+    a projected ``None`` means the graph node has no such property, so the
+    column is omitted from the property map and declared field defaults apply.
+    On SQL/PGQ and DuckPGQ dialects a SQL ``NULL`` column is an explicit value
+    and is passed as ``None`` to ``Node.from_graph_node``, which preserves an
+    explicit ``None`` (including over a default on a nullable field). Projected
+    values are handed to ``Node.from_graph_node`` exactly as
+    ``Session.execute`` returned them. Required-field validation, including a
+    null declared primary key, is left to ``Node.from_graph_node``. An existing
+    identity-mapped instance with the same key is returned unchanged; otherwise
+    the new instance is registered clean when the identity map is enabled.
+    Models without a primary key or ``id`` property, rows with a ``None`` key
+    value (such as a nullable ``id`` fallback), and rows read with the identity
+    map disabled are attached without registration.
+    """
+    from voyager_ogm.entities import GraphNode
+
+    dialect = str(getattr(session, "dialect", "") or "").strip().lower()
+    explicit_sql_nulls = dialect in {
+        "sql_pgq",
+        "pgq",
+        "sql",
+        "postgres",
+        "postgresql",
+        "postgres19",
+        "postgresql19",
+        "duckdb",
+        "duckpgq",
+        "duck_pgq",
+    }
+    labels = set(getattr(model_cls, "__labels__", ()) or (model_cls.__name__,))
+    key_field = _model_identity_key_field(model_cls)
+    identity_enabled = bool(getattr(session, "identity_map_enabled", False))
+    identity_map = getattr(session, "_identity_map", None) if identity_enabled else None
+    context = f"Cannot hydrate {model_cls.__name__} from session.query()"
+    hydrated: list[Node] = []
+    for record in records:
+        if not isinstance(record, Mapping):
+            raise VoyagerError(
+                f"{context}: expected each row to be a mapping, got {type(record).__name__}.",
+                code="SCHEMA_ERROR",
+            )
+        lowered = {str(key).lower(): key for key in record if isinstance(key, str)}
+        raw: dict[str, Any] = {}
+        for attr, _prop_name in columns:
+            column = attr if attr in record else lowered.get(attr.lower())
+            if column is None:
+                available = ", ".join(sorted(str(key) for key in record)) or "<none>"
+                raise VoyagerError(
+                    f"{context}: record has no '{attr}' column (available columns: {available}).",
+                    code="SCHEMA_ERROR",
+                )
+            raw[attr] = record[column]
+        if explicit_sql_nulls:
+            properties = dict(raw)
+        else:
+            properties = {attr: value for attr, value in raw.items() if value is not None}
+        instance = model_cls.from_graph_node(GraphNode(labels=labels, properties=properties))
+        if hasattr(instance, "clear_dirty"):
+            instance.clear_dirty()
+        key_value = instance.get(key_field) if key_field is not None else None
+        if identity_enabled and identity_map is not None and key_value is not None:
+            existing = identity_map.get((model_cls, key_value))
+            if existing is not None:
+                attach = getattr(existing, "_attach_session", None)
+                if callable(attach):
+                    attach(session)
+                hydrated.append(existing)
+                continue
+            registered = session.register(instance, key_field=key_field, is_clean=True)
+            attach = getattr(registered, "_attach_session", None)
+            if callable(attach):
+                attach(session)
+            hydrated.append(registered)
+        else:
+            attach = getattr(instance, "_attach_session", None)
+            if callable(attach):
+                attach(session)
+            hydrated.append(instance)
+    return hydrated
+
+
+class _BoundQueryBase(Generic[_T_Session, _RowT]):
     """Base query builder bound to an active database session for chaining."""
 
-    def __init__(self, session: _T_Session, target_or_query: Any) -> None:
+    def __init__(self, session: _T_Session, target_or_query: object) -> None:
         self._session = session
+        self._model_cls: type[Node] | None = None
+        self._model_columns: tuple[tuple[str, str], ...] = ()
+        self._root_alias: str | None = None
         from voyager_ogm.query import Query
 
         if isinstance(target_or_query, Query):
             self._query = target_or_query
+        elif isinstance(target_or_query, type) and issubclass(target_or_query, Node):
+            query, model_cls, columns = _model_bound_query(target_or_query)
+            self._query = query
+            self._model_cls = model_cls
+            self._model_columns = columns
+            self._root_alias = model_cls.__name__.lower()
         elif isinstance(target_or_query, type):
             var = target_or_query.__name__.lower()
             inst = target_or_query(var)
             self._query = Query.match(inst).return_(var)
         else:
-            self._query = Query.match(target_or_query)
+            self._query = Query.match(cast(Node, target_or_query))
 
     @property
-    def query(self) -> Any:
-        """The underlying Query builder instance."""
-        return self._query
+    def query(self) -> Query:
+        """The underlying Query builder instance with any model projection applied."""
+        return self._materialize_query()
 
-    def _spawn(self, query: Any) -> Self:
+    def _materialize_query(self) -> Query:
+        if self._model_cls is None:
+            return self._query
+        assert self._root_alias is not None
+        projected = self._query.clone()
+        if not self._model_columns:
+            projected.return_(self._root_alias)
+            return projected
+        projected._native.return_()
+        for attr, prop_name in self._model_columns:
+            projected._native.field(self._root_alias, prop_name, attr)
+        return projected
+
+    def _spawn(self, query: Query) -> Self:
         """Spawns a new bound query instance of the same type."""
-        return self.__class__(self._session, query)
+        spawned = self.__class__(self._session, query)
+        spawned._model_cls = self._model_cls
+        spawned._model_columns = self._model_columns
+        spawned._root_alias = self._root_alias
+        return spawned
 
-    def where(self, *predicates: Any) -> Self:
+    def _bind_model_item(self, item: object) -> object:
+        if self._model_cls is None or self._root_alias is None:
+            return item
+        from voyager_ogm.relationships import _bind_predicate
+
+        return _bind_predicate(item, self._model_cls, self._root_alias, self._query)
+
+    def _hydrate_records(self, records: Sequence[object]) -> list[_RowT]:
+        if self._model_cls is None:
+            return cast(list[_RowT], list(records))
+        return cast(
+            list[_RowT],
+            _hydrate_bound_model_rows(
+                cast(_SessionBase, self._session),
+                self._model_cls,
+                self._model_columns,
+                records,
+            ),
+        )
+
+    def where(self, *predicates: Expression | bool) -> Self:
         """Appends WHERE filter predicates to the query."""
-        new_q = self._query.where(*predicates)
-        return self._spawn(new_q)
-
-    def return_(self, *items: Any) -> Self:
-        """Specifies projection RETURN items."""
-        new_q = self._query.return_(*items)
+        bound = tuple(self._bind_model_item(predicate) for predicate in predicates)
+        new_q = self._query.where(*bound)
         return self._spawn(new_q)
 
     def limit(self, limit: int | ParamExpr) -> Self:
@@ -3362,18 +3534,59 @@ class _BoundQueryBase(Generic[_T_Session]):
         new_q = self._query.skip(skip)
         return self._spawn(new_q)
 
-    def order_by(self, *items: Any) -> Self:
-        """Orders the result set by the specified expressions."""
-        new_q = self._query.order_by(*items)
+    def order_by(
+        self, field: Expression | str | tuple[object, ...], ascending: bool = True
+    ) -> Self:
+        """Orders the result set by a field or expression.
+
+        Args:
+            field: Field, expression, or property string to sort by.
+            ascending: If True sorts ascending; if False sorts descending.
+        """
+        new_q = self._query.order_by(self._bind_model_item(field), ascending)
         return self._spawn(new_q)
 
 
-class BoundQuery(_BoundQueryBase["Session"]):
+def _apply_return_items(
+    query: Query,
+    items: Sequence[_QueryProjectionItem],
+    aliased_fields: Mapping[str, _QueryProjectionItem],
+    *,
+    distinct: bool = False,
+) -> Query:
+    """Replaces a query's RETURN projection with explicit fields and aliases."""
+    query._native.return_()
+    if distinct:
+        query._native.distinct()
+    for item in items:
+        query._project_field(item, None)
+    for alias, item in aliased_fields.items():
+        query._project_field(item, alias)
+    return query
+
+
+class BoundQuery(_BoundQueryBase["Session", _RowT]):
     """Fluent query builder bound to an active database session for direct execution and export."""
+
+    def return_(
+        self,
+        *items: _QueryProjectionItem,
+        distinct: bool = False,
+        **aliased_fields: _QueryProjectionItem,
+    ) -> BoundQuery[dict[str, object]]:
+        """Specifies RETURN items, switching a model query back to dictionary rows.
+
+        Explicitly alias projections (for example ``return_(name=Model.name)``)
+        when the same result-column keys are needed on every dialect; unaliased
+        projections keep each dialect's native column names. ``distinct`` matches
+        ``Query.return_(..., distinct=True)``.
+        """
+        new_q = _apply_return_items(self._query, items, aliased_fields, distinct=distinct)
+        return BoundQuery(self._session, new_q)
 
     def execute(self) -> ExecutionResult:
         """Executes the query synchronously against the session."""
-        return self._session.execute(self._query)
+        return self._session.execute(self._materialize_query())
 
     def to_networkx(self, **kwargs: Any) -> Any:
         """Executes the query and exports the graph directly into NetworkX."""
@@ -3387,24 +3600,43 @@ class BoundQuery(_BoundQueryBase["Session"]):
         """Executes the query and exports records into an Apache Arrow Table."""
         return self.execute().to_arrow()
 
-    def all(self) -> list[dict[str, Any]]:
-        """Executes the query and returns all records as dictionaries."""
-        return self.execute().all()
+    def all(self) -> list[_RowT]:
+        """Executes the query and returns all records, hydrated as models for a model query."""
+        return self._hydrate_records(self.execute().all())
 
-    def first(self) -> dict[str, Any] | None:
-        """Executes the query and returns the first record dictionary, or None."""
-        return self.execute().first()
+    def first(self) -> _RowT | None:
+        """Executes the query and returns the first record or model instance, or None."""
+        record = self.execute().first()
+        if record is None:
+            return None
+        return self._hydrate_records([record])[0]
 
-    def __iter__(self) -> Iterator[dict[str, Any]]:
-        return iter(self.execute())
+    def __iter__(self) -> Iterator[_RowT]:
+        return iter(self.all())
 
 
-class AsyncBoundQuery(_BoundQueryBase["AsyncSession"]):
+class AsyncBoundQuery(_BoundQueryBase["AsyncSession", _RowT]):
     """Fluent query builder bound to an active async database session."""
+
+    def return_(
+        self,
+        *items: _QueryProjectionItem,
+        distinct: bool = False,
+        **aliased_fields: _QueryProjectionItem,
+    ) -> AsyncBoundQuery[dict[str, object]]:
+        """Specifies RETURN items, switching a model query back to dictionary rows.
+
+        Explicitly alias projections (for example ``return_(name=Model.name)``)
+        when the same result-column keys are needed on every dialect; unaliased
+        projections keep each dialect's native column names. ``distinct`` matches
+        ``Query.return_(..., distinct=True)``.
+        """
+        new_q = _apply_return_items(self._query, items, aliased_fields, distinct=distinct)
+        return AsyncBoundQuery(self._session, new_q)
 
     async def execute(self) -> ExecutionResult:
         """Executes the query asynchronously against the session."""
-        return await self._session.execute(self._query)
+        return await self._session.execute(self._materialize_query())
 
     async def to_networkx(self, **kwargs: Any) -> Any:
         """Executes the query and exports the graph directly into NetworkX."""
@@ -3421,15 +3653,18 @@ class AsyncBoundQuery(_BoundQueryBase["AsyncSession"]):
         res = await self.execute()
         return res.to_arrow()
 
-    async def all(self) -> list[dict[str, Any]]:
-        """Executes the query and returns all records as dictionaries."""
+    async def all(self) -> list[_RowT]:
+        """Executes the query and returns all records, hydrated as models for a model query."""
         res = await self.execute()
-        return res.all()
+        return self._hydrate_records(res.all())
 
-    async def first(self) -> dict[str, Any] | None:
-        """Executes the query and returns the first record dictionary, or None."""
+    async def first(self) -> _RowT | None:
+        """Executes the query and returns the first record or model instance, or None."""
         res = await self.execute()
-        return res.first()
+        record = res.first()
+        if record is None:
+            return None
+        return self._hydrate_records([record])[0]
 
 
 class Session(_SessionBase):
@@ -3685,11 +3920,50 @@ class Session(_SessionBase):
         """Active database bridge."""
         return self._require_bridge("session.bridge")
 
-    def query(self, target_or_query: Any) -> BoundQuery:
+    @overload
+    def query(self, target_or_query: type[_NodeT]) -> BoundQuery[_NodeT]: ...
+
+    @overload
+    def query(
+        self,
+        target_or_query: Query | Node | AliasProxy[_AliasT],
+    ) -> BoundQuery[dict[str, object]]: ...
+
+    @overload
+    def query(self, target_or_query: str | None) -> BoundQuery[dict[str, object]]: ...
+
+    def query(
+        self,
+        target_or_query: type[_NodeT] | Query | Node | AliasProxy[_AliasT] | str | None,
+    ) -> BoundQuery[_NodeT] | BoundQuery[dict[str, object]]:
         """Creates a fluent query bound to this session for direct execution and export.
 
+        Passing a ``Node`` model class projects its declared scalar columns and
+        returns model instances from ``.all()``, ``.first()`` and iteration,
+        hydrated through ``Node.from_graph_node`` on the projected property map.
+        On Cypher-family dialects (Neo4j, Memgraph, FalkorDB, Apache AGE,
+        Relate) a projected ``None`` is an absent graph property and is omitted
+        so declared defaults apply; on SQL/PGQ and DuckPGQ dialects a SQL
+        ``NULL`` column is an explicit value passed as ``None`` and preserved
+        by ``Node.from_graph_node`` (including over a nullable field default).
+        With the identity map enabled, a keyed instance already in the map is
+        returned unchanged with its pending edits preserved; otherwise the new
+        instance is registered clean. A model with no primary key and no
+        ``id`` property, or a row whose identity key is null, hydrates without
+        identity-map registration, and with
+        ``enable_identity_map=False`` read results are attached but not
+        registered. A model with no declared scalar fields still returns model
+        instances, one per matched row, on dialects that accept whole-entity
+        ``RETURN``; ``sql_pgq`` and ``duck_pgq`` raise the coded
+        ``UNSUPPORTED_FEATURE`` projection error. Passing a ``Query``, model
+        instance, alias proxy, variable name or ``None`` keeps dictionary rows;
+        ``.return_(...)`` on a model query switches back to dictionary rows, and
+        an explicitly aliased projection (for example
+        ``return_(name=Model.name)``) keeps the same result-column names on
+        every dialect.
+
         Args:
-            target_or_query: Model class, model instance, Path, or Query builder.
+            target_or_query: Model class, model instance, alias proxy, variable name, None, or Query builder.
 
         Returns:
             BoundQuery builder with .where(), .return_(), .to_networkx(), and .execute() methods.
@@ -5591,11 +5865,50 @@ class AsyncSession(_SessionBase):
         """Active async database bridge."""
         return self._require_bridge("session.bridge")
 
-    def query(self, target_or_query: Any) -> AsyncBoundQuery:
+    @overload
+    def query(self, target_or_query: type[_NodeT]) -> AsyncBoundQuery[_NodeT]: ...
+
+    @overload
+    def query(
+        self,
+        target_or_query: Query | Node | AliasProxy[_AliasT],
+    ) -> AsyncBoundQuery[dict[str, object]]: ...
+
+    @overload
+    def query(self, target_or_query: str | None) -> AsyncBoundQuery[dict[str, object]]: ...
+
+    def query(
+        self,
+        target_or_query: type[_NodeT] | Query | Node | AliasProxy[_AliasT] | str | None,
+    ) -> AsyncBoundQuery[_NodeT] | AsyncBoundQuery[dict[str, object]]:
         """Creates a fluent async query bound to this session for direct execution and export.
 
+        Passing a ``Node`` model class projects its declared scalar columns and
+        returns model instances from ``.all()`` and ``.first()``, hydrated
+        through ``Node.from_graph_node`` on the projected property map. On
+        Cypher-family dialects (Neo4j, Memgraph, FalkorDB, Apache AGE, Relate)
+        a projected ``None`` is an absent graph property and is omitted so
+        declared defaults apply; on SQL/PGQ and DuckPGQ dialects a SQL ``NULL``
+        column is an explicit value passed as ``None`` and preserved by
+        ``Node.from_graph_node`` (including over a nullable field default).
+        With the identity map enabled, a keyed instance already in the map is
+        returned unchanged with its pending edits preserved; otherwise the new
+        instance is registered clean. A model with no primary key and no ``id``
+        property, or a row whose identity key is null, hydrates without
+        identity-map registration, and with
+        ``enable_identity_map=False`` read results are attached but not
+        registered. A model with no declared scalar fields still returns model
+        instances, one per matched row, on dialects that accept whole-entity
+        ``RETURN``; ``sql_pgq`` and ``duck_pgq`` raise the coded
+        ``UNSUPPORTED_FEATURE`` projection error. Passing a ``Query``, model
+        instance, alias proxy, variable name or ``None`` keeps dictionary rows;
+        ``.return_(...)`` on a model query switches back to dictionary rows, and
+        an explicitly aliased projection (for example
+        ``return_(name=Model.name)``) keeps the same result-column names on
+        every dialect.
+
         Args:
-            target_or_query: Model class, model instance, Path, or Query builder.
+            target_or_query: Model class, model instance, alias proxy, variable name, None, or Query builder.
 
         Returns:
             AsyncBoundQuery builder with .where(), .return_(), .to_networkx(), and .execute() methods.

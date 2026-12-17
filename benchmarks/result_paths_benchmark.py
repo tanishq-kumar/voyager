@@ -12,8 +12,8 @@ Compares Voyager OGM's Python result paths on identical queries and datasets:
   8. Typed model hydration with ``enable_identity_map=True`` vs ``False``:
      - ``rel_hydrate_idmap_on`` / ``rel_hydrate_idmap_off`` via ``RelationshipManager.filter()``
      - ``from_graph_node_idmap_on`` / ``from_graph_node_idmap_off`` via ``Node.from_graph_node()``
-     - ``query_model_placeholder`` (clearly marked placeholder until ``session.query(Model)``
-       hydrates model instances directly)
+     - ``query_model_idmap_on`` / ``query_model_idmap_off`` via ``session.query(Model).all()``
+       projecting declared scalar columns and hydrating model instances
 
 Every measurement runs in an isolated worker subprocess so peak RSS deltas
 (``ru_maxrss`` and ``VmRSS``) are uncontaminated by earlier paths. Memory metrics
@@ -85,6 +85,8 @@ ALL_PATHS: tuple[str, ...] = (
     "rel_hydrate_idmap_off",
     "from_graph_node_idmap_on",
     "from_graph_node_idmap_off",
+    "query_model_idmap_on",
+    "query_model_idmap_off",
 )
 
 CORE_ENGINES: tuple[str, ...] = ("neo4j", "pg19", "duckpgq")
@@ -1657,6 +1659,35 @@ def _execute_path_once(
             "get_lookup_ns": get_lookup_ns_per_call,
         }
 
+    if path in ("query_model_idmap_on", "query_model_idmap_off"):
+        t0 = time.perf_counter()
+        c0 = time.process_time()
+        models = session.query(ZzB640Item).where(ZzB640Item.item_id < row_count).all()
+        t3 = time.perf_counter()
+        c3 = time.process_time()
+        if len(models) != row_count:
+            raise RuntimeError(f"Expected {row_count} hydrated models, got {len(models)}")
+        if models and not isinstance(models[0], ZzB640Item):
+            raise TypeError(
+                f"session.query(Model) returned {type(models[0]).__name__}, expected ZzB640Item"
+            )
+        probe_count = min(200, row_count)
+        g0 = time.perf_counter_ns()
+        for k in range(probe_count):
+            _ = session.get(ZzB640Item, k)
+        g1 = time.perf_counter_ns()
+        return {
+            "wall_s": t3 - t0,
+            "cpu_s": c3 - c0,
+            "decode_wall_s": None,
+            "decode_cpu_s": None,
+            "construct_wall_s": None,
+            "construct_cpu_s": None,
+            "result": models,
+            "split_mode": "session_query_model",
+            "get_lookup_ns": (g1 - g0) / max(1, probe_count),
+        }
+
     raise ValueError(f"Unsupported path: {path!r}")
 
 
@@ -1966,6 +1997,11 @@ def _cell_skip_reason(
             return "from_graph_node is measured on the nested shape only"
         if row_count > max_hydrated_rows:
             return f"row count {row_count} exceeds --max-hydrated-rows {max_hydrated_rows}"
+    if path in ("query_model_idmap_on", "query_model_idmap_off"):
+        if shape != "narrow":
+            return "session.query(Model) hydration is measured on the narrow shape only"
+        if row_count > max_hydrated_rows:
+            return f"row count {row_count} exceeds --max-hydrated-rows {max_hydrated_rows}"
     if path == "scalars" and shape == "nested":
         return "nested's first column is a graph entity or traversal id, not a scalar"
     if shape == "nested" and row_count > max_nested_rows:
@@ -2214,18 +2250,6 @@ def main(argv: list[str] | None = None) -> int:
     results: list[dict[str, object]] = []
     cleanup_checks: list[dict[str, object]] = []
 
-    placeholders = [
-        {
-            "path": "query_model_placeholder",
-            "status": "not_implemented",
-            "reason": (
-                "session.query(Model).all() currently returns list[dict] rather than hydrated "
-                "Model instances; typed model hydration is measured via "
-                "RelationshipManager.filter() and Node.from_graph_node() instead."
-            ),
-        }
-    ]
-
     duck_tmp_dir = Path(tempfile.mkdtemp(prefix="zz_b640_duck_"))
     payload = {
         "metadata": env_meta,
@@ -2233,7 +2257,6 @@ def main(argv: list[str] | None = None) -> int:
             k: asdict(engine_config(k, ctx)) for k in engines if k in ENGINE_CONFIGS
         },
         "ping_baselines": pings,
-        "placeholders": placeholders,
         "results": results,
         "cleanup_checks": cleanup_checks,
     }
