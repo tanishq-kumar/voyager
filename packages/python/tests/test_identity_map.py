@@ -80,6 +80,53 @@ class TestIdentityMapBasics:
         assert p1.get("name") == "Alice Smith"
         assert p1.get("age") == 31
 
+    def test_register_is_clean_returns_mapped_instance_with_pending_edits(self) -> None:
+        """Registering a clean instance with an already-mapped key keeps existing edits and values."""
+        bridge = MockBridge()
+        session = Session(bridge=bridge, dialect="cypher", enable_identity_map=True)
+
+        tracked = Person(id="p1", name="Alice", age=30)
+        session.register(tracked, is_clean=True)
+        tracked.name = "Edited"
+        tracked.age = 31
+
+        incoming = Person(id="p1", name="Other", age=99)
+        returned = session.register(incoming, is_clean=True)
+
+        assert returned is tracked
+        assert tracked.name == "Edited"
+        assert tracked.age == 31
+        assert tracked.dirty_fields == {"name": "Edited", "age": 31}
+
+        session.flush()
+        statement, parameters = bridge.executed_queries[-1]
+        assert ".name = row.name" in statement
+        assert ".age = row.age" in statement
+        batch = parameters["batch"]
+        assert len(batch) == 1
+        assert batch[0]["id"] == "p1"
+        assert batch[0]["name"] == "Edited"
+        assert batch[0]["age"] == 31
+        assert tracked.dirty_fields == {}
+
+    def test_register_merge_still_copies_incoming_dirty_fields(self) -> None:
+        """is_clean=False keeps copying incoming dirty fields onto the tracked instance."""
+        session = Session(enable_identity_map=True)
+
+        tracked = Person(id="p1", name="Alice", age=30)
+        session.register(tracked, is_clean=True)
+        tracked.name = "Edited"
+
+        incoming = Person(id="p1", name="Other", age=99)
+        returned = session.register(incoming)
+
+        assert returned is tracked
+        assert tracked.name == "Other"
+        assert tracked.age == 99
+        assert tracked.dirty_fields == incoming.dirty_fields
+        assert tracked.dirty_fields["name"] == "Other"
+        assert tracked.dirty_fields["age"] == 99
+
 
 class TestBatchCoalescingFlush:
     """Verifies that flush coalesces N dirty nodes into 1 vectorized UNWIND batch."""
