@@ -161,6 +161,11 @@ pub struct ServerInfo {
     pub product: Option<String>,
     /// Server version string (for example `"5.26.33"`, `"19.0"`, `"4.4.0"`).
     pub version: Option<String>,
+    /// FalkorDB graph module version reported by a RESP connection whose
+    /// product is FalkorDB, when available (for example `"6.0.4"`). This is
+    /// never the Redis or Valkey server version, which stays in [`version`](Self::version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_version: Option<String>,
     /// Negotiated wire protocol version (for example `"5.4"`, `"3.0"`, `"RESP3"`).
     pub protocol_version: Option<String>,
     /// Raw server agent or banner string reported during handshake, when available.

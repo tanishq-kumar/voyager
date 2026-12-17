@@ -146,29 +146,66 @@ memgraph = query.compile("cypher", engine="memgraph")
 print(memgraph.statement)
 ```
 
-`Query.compile(..., engine=...)` accepts `postgres19`, `duckpgq`, `age`,
-`neo4j_community`, `neo4j_enterprise`, `memgraph`, and `falkordb`. `Session` and
-`AsyncSession` detect a Memgraph server product automatically on sync/async
-execute, stream, columnar and transaction paths (including guarded-literal
-streams inside an active transaction) and apply the Memgraph guards to their
-compiled `Query` objects; Neo4j and FalkorDB sessions never set the engine, and
-an explicit `compile(engine=...)` wins over detection. With `engine="memgraph"`
-and the `cypher` dialect, a zoned `datetime.time` raises `UNSUPPORTED_FEATURE`
-because Memgraph has no `time()` function; an offset-less `localtime` is allowed
-only for `HH:MM:SS`, exactly 3 fractional digits, or exactly 6 fractional
-digits. A `Duration` is checked against the exact emitted text: optional day
-plus ordered hour/minute/second components, no year/month/week component, no
-fractional day combined with a time part, and a fraction only on the last time
-component; all-zero durations rewritten to `PT0S`, fractional day alone
-(`P1.5D`), fractional time with an integer day (`P1DT0.5H`), and large values
-still compile. Ordinary queries without a guarded literal do not probe the
-server product; native streams cache the handshake `server_info` property,
-async paths await detection before compiling, a failed probe is not latched and
-retries on the next guarded query, and if the product is still unknown when a
-guarded literal must be sent the call fails closed with `UNSUPPORTED_FEATURE`
-asking for an explicit `engine=` instead of sending. `dry_run=True` never
-performs I/O. Leaving `engine` unset keeps emitted text and parameters
-unchanged.
+`Query.compile(..., engine=...)` and `compile_query_from_spec(..., engine=...)`
+accept `postgres19`, `duckpgq`, `age`, `neo4j_community`, `neo4j_enterprise`,
+`memgraph`, and `falkordb`; `engine_version=` optionally supplies the server
+version for version-gated FalkorDB guards (`compile_query_from_spec` takes
+`engine=` and `engine_version=` as keyword-only arguments). `Session` and
+`AsyncSession` detect Memgraph and FalkorDB server products automatically on
+sync/async execute, stream, columnar and transaction paths (including
+guarded-literal streams inside an active transaction) and apply the matching
+engine guards to their Cypher-family `Query` objects (including `cypher_25` and
+the dialect aliases, parsed through the Rust dialect set); Neo4j sessions never
+set an engine, and an explicit `compile(engine=...)` wins over detection.
+FalkorDB is targeted when the URI scheme is `falkordb://`, `falkordbs://`,
+`falkor://`, `redis://`, `rediss://`, `valkey://` or `valkeys://` (including
+namespace-prefixed forms), the session dialect is `falkordb`/`falkor`, the
+server product is FalkorDB, or the server product is plain Redis/Valkey (treated
+as FalkorDB with an unknown version unless `module_version` is known). On
+FalkorDB over Redis, `ServerInfo.module_version` is the FalkorDB graph module
+version (for example `"6.0.4"` from module `ver` `60004`), read from the HELLO
+module list or `MODULE LIST` for every accepted FalkorDB URI form
+(`falkordb://`, `falkordbs://`, and the namespace-prefixed forms), while
+`ServerInfo.version` keeps its previous Redis/Valkey server version
+(`"8.10.2"`). The Python bridge reads `MODULE LIST` on each guarded statement
+without caching, so a pool reconnect or failover is revalidated, and a failed
+lookup is retried on the next guarded statement; the native client caches the
+version per physical connection and resets it on reconnect. If the module
+version is unavailable (for example an ACL error), it is `None` and the guard
+fails closed; over Bolt there is no reliable FalkorDB module version, so the
+4.x compatibility agent reports `module_version=None` and the guard fails
+closed. `ServerInfo.to_dict()` and `repr()` include `module_version` only when
+it is present.
+With `engine="memgraph"` and the `cypher` dialect, a zoned `datetime.time`
+raises `UNSUPPORTED_FEATURE` because Memgraph has no `time()` function; an
+offset-less `localtime` is allowed only for `HH:MM:SS`, exactly 3 fractional
+digits, or exactly 6 fractional digits. A `Duration` is checked against the
+exact emitted text: optional day plus ordered hour/minute/second components, no
+year/month/week component, no fractional day combined with a time part, and a
+fraction only on the last time component; all-zero durations rewritten to
+`PT0S`, fractional day alone (`P1.5D`), fractional time with an integer day
+(`P1DT0.5H`), and large values still compile. With `engine="falkordb"` and a
+Cypher-family dialect, a `UNION`/`UNION ALL` anywhere inside a `CALL { ... }`
+subquery (including nested bodies and the Cypher 25 `CALL () { ... }` form)
+raises `UNSUPPORTED_FEATURE` naming FalkorDB, the minimum fixed version `4.22.6`
+and how to override (pass a known fixed `engine_version` only if you have
+verified your server) when `engine_version` names an affected C-engine release
+before 4.22.6 (4.x releases before 4.22.6 and earlier lines), or is missing,
+unparseable or unknown (including 5.x and 7.x or later); `4.22.6 <= v < 5.0.0`
+and 6.x releases (`6.0.0 <= v < 7.0.0`, the Rust engine) are allowed when
+`engine_version` names them, and 5.x, 7.x or later fail closed. The guard applies
+only to queries Voyager compiles (`Query` objects, `Query.compile`,
+`compile_query_from_spec` with `engine=`, and CLI `--spec`): raw statement strings
+and precompiled `CompiledQuery` objects passed to `Session.execute()`,
+`AsyncSession.execute()`, transactions, streams or `NativeClient` are sent as
+written and are not AST-inspected. Ordinary queries without a guarded
+literal or shape do not probe the server product; native streams cache the
+handshake `server_info` property, async paths await detection before compiling,
+a failed probe is not latched and retries on the next guarded query, and if the
+product is still unknown when a guarded literal or shape must be sent the call
+fails closed with `UNSUPPORTED_FEATURE` asking for an explicit `engine=` instead
+of sending. `dry_run=True` never performs I/O. Leaving `engine` unset keeps
+emitted text and parameters unchanged.
 
 ## Query Result Entities
 

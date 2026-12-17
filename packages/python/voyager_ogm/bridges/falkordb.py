@@ -155,6 +155,62 @@ def _adapt_falkordb_parameters(params: dict[str, Any]) -> dict[str, Any]:
     return {k: _adapt_falkordb_value(v) for k, v in params.items()}
 
 
+def _decode_text(value: object) -> str | None:
+    """Decodes a RESP/module metadata key or value to text when possible."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="ignore")
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _parse_falkordb_module_version(value: object) -> str | None:
+    """Decodes the FalkorDB graph module ``ver`` (major*10000 + minor*100 + patch)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        raw = str(value)
+    else:
+        text = _decode_text(value)
+        if text is None:
+            return None
+        raw = text.strip()
+    if len(raw) < 5 or not raw.isascii() or not raw.isdigit():
+        return None
+    packed = int(raw)
+    return f"{packed // 10000}.{(packed // 100) % 100}.{packed % 100}"
+
+
+def _falkordb_module_version_from_list(modules: object) -> str | None:
+    """Extracts the graph module version from a MODULE LIST reply."""
+    if not isinstance(modules, Sequence) or isinstance(modules, (str, bytes)):
+        return None
+    for entry in modules:
+        name: object = None
+        ver: object = None
+        if isinstance(entry, Mapping):
+            for key, value in entry.items():
+                key_text = _decode_text(key)
+                if key_text == "name":
+                    name = value
+                elif key_text == "ver":
+                    ver = value
+        elif isinstance(entry, Sequence) and not isinstance(entry, (str, bytes)):
+            items = list(entry)
+            for index in range(0, len(items) - 1, 2):
+                key_text = _decode_text(items[index])
+                if key_text == "name":
+                    name = items[index + 1]
+                elif key_text == "ver":
+                    ver = items[index + 1]
+        else:
+            continue
+        name_text = _decode_text(name)
+        if name_text is not None and name_text.strip().lower() == "graph":
+            return _parse_falkordb_module_version(ver)
+    return None
+
+
 def _parse_falkordb_constraint_command(
     statement: str,
 ) -> tuple[str, str, str, str, str, tuple[str, ...]] | None:
@@ -709,8 +765,33 @@ class FalkorDBBridge:
         except Exception:
             return False
 
+    def _read_falkordb_module_version(self) -> str | None:
+        """Reads the FalkorDB graph module version from the current connection.
+
+        The lookup is not cached: each call reads ``MODULE LIST`` (or the
+        connection's ``execute_command`` fallback) so a pool reconnect or
+        failover is revalidated. A failed or empty lookup returns ``None`` and
+        the guard fails closed; the next ``server_info()`` retries.
+        """
+        client = getattr(self, "client", None)
+        conn = getattr(client, "connection", None) if client is not None else None
+        target = conn if conn is not None else client
+        modules: object = None
+        if target is not None:
+            module_list = getattr(target, "module_list", None)
+            try:
+                if callable(module_list):
+                    modules = module_list()
+                else:
+                    execute = getattr(target, "execute_command", None)
+                    if callable(execute):
+                        modules = execute("MODULE", "LIST")
+            except Exception:
+                modules = None
+        return _falkordb_module_version_from_list(modules)
+
     def server_info(self) -> ServerInfo:
-        """Returns FalkorDB server product, version, and RESP protocol metadata."""
+        """Returns FalkorDB product, Redis version, graph module version, and RESP protocol."""
         client = getattr(self, "client", None)
         conn = getattr(client, "connection", None) if client is not None else None
         version: str | None = None
@@ -738,6 +819,7 @@ class FalkorDBBridge:
         return ServerInfo(
             product="FalkorDB",
             version=version,
+            module_version=self._read_falkordb_module_version(),
             protocol_version=protocol_version,
             agent=None,
         )

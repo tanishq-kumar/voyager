@@ -1291,6 +1291,8 @@ fn test_optimizer_aggressive_keeps_variables_used_in_bare_path_subquery() {
         optimize: true,
         optimization_level: "aggressive".to_string(),
         use_cache: false,
+        engine: None,
+        engine_version: None,
     };
     let (compiled, report) = compile_with_report(&spec, "cypher", &options).unwrap();
 

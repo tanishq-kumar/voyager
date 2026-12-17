@@ -174,6 +174,7 @@ impl AsyncConnection for MockConnection {
         ServerInfo {
             product: Some("Mock".to_string()),
             version: None,
+            module_version: None,
             protocol_version: None,
             agent: None,
         }

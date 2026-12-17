@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVa
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from voyager_ogm._arrow_builder import AgeColumnHint, records_to_arrow
+from voyager_ogm._voyager_rs import dialect_is_cypher_family as _dialect_is_cypher_family
+from voyager_ogm._voyager_rs import dialect_is_falkordb as _dialect_is_falkordb
 from voyager_ogm.bridge import (
     AsyncDatabaseBridge,
     AsyncDuckDbBridge,
@@ -130,12 +132,21 @@ _EMBEDDED_URI_SCHEMES: frozenset[str] = frozenset({"mock", "duckdb", "relate", "
 _NATIVE_KEY_VALUE_GRAPH_SCHEMES: frozenset[str] = frozenset(
     {"falkordb", "falkordbs", "redis", "rediss", "valkey", "valkeys"}
 )
-_CYPHER_COMPILE_DIALECTS: frozenset[str] = frozenset({"cypher", "opencypher", "neo4j", "memgraph"})
 
 
 def _server_product_is_memgraph(product: object) -> bool:
     """Returns whether a detected server product name identifies Memgraph."""
     return isinstance(product, str) and product.strip().lower() == "memgraph"
+
+
+def _server_product_is_falkordb(product: object) -> bool:
+    """Returns whether a detected server product name identifies FalkorDB."""
+    return isinstance(product, str) and product.strip().lower() == "falkordb"
+
+
+def _server_product_is_redis_or_valkey(product: object) -> bool:
+    """Returns whether a server product name is plain Redis or Valkey."""
+    return isinstance(product, str) and product.strip().lower() in ("redis", "valkey")
 
 
 def _uri_scheme(uri: str) -> str | None:
@@ -1192,6 +1203,8 @@ class _SessionBase:
         self._bridge: Any = None
         self._bridge_is_placeholder: bool = False
         self._server_product: str | None = None
+        self._server_version: str | None = None
+        self._server_module_version: str | None = None
         self._server_product_probed: bool = False
         self._last_probe_error: str | None = None
 
@@ -2728,17 +2741,23 @@ class _SessionBase:
         return plans
 
     def _compiles_as_cypher(self, dialect: str | None) -> bool:
-        """Returns whether the dialect name compiles through the Cypher emitter."""
-        return isinstance(dialect, str) and dialect.strip().lower() in _CYPHER_COMPILE_DIALECTS
+        """Returns whether the dialect name parses as a Cypher-family dialect."""
+        return isinstance(dialect, str) and _dialect_is_cypher_family(dialect)
 
     def _remember_server_info(self, info: object) -> None:
-        """Records a positively identified server product from server metadata."""
+        """Records a positively identified server product and version from server metadata."""
         if not isinstance(info, ServerInfo):
             return
         product = getattr(info, "product", None)
         if not isinstance(product, str) or not product.strip():
             return
+        version = getattr(info, "version", None)
+        module_version = getattr(info, "module_version", None)
         self._server_product = product
+        self._server_version = version if isinstance(version, str) and version.strip() else None
+        self._server_module_version = (
+            module_version if isinstance(module_version, str) and module_version.strip() else None
+        )
         self._server_product_probed = True
         self._last_probe_error = None
 
@@ -2767,6 +2786,8 @@ class _SessionBase:
                 and cache[2].strip()
             ):
                 self._server_product = cache[2]
+                self._server_version = None
+                self._server_module_version = None
                 self._server_product_probed = True
                 self._last_probe_error = None
                 return
@@ -2778,11 +2799,15 @@ class _SessionBase:
             bridge_engine = getattr(self._bridge, "engine", None)
             if isinstance(bridge_engine, str) and bridge_engine.strip().lower() == "memgraph":
                 self._server_product = "Memgraph"
+                self._server_version = None
+                self._server_module_version = None
                 self._server_product_probed = True
                 self._last_probe_error = None
                 return
         if self._uri_scheme is not None and self._uri_scheme.startswith("memgraph"):
             self._server_product = "Memgraph"
+            self._server_version = None
+            self._server_module_version = None
             self._server_product_probed = True
             self._last_probe_error = None
             return
@@ -2797,9 +2822,33 @@ class _SessionBase:
                     product = getattr(driver_tx, attr, None)
                     if isinstance(product, str) and product.strip():
                         self._server_product = product
+                        self._server_version = None
+                        self._server_module_version = None
                         self._server_product_probed = True
                         self._last_probe_error = None
                         return
+
+    def _targets_falkordb(self) -> bool:
+        """Returns whether this session targets, or may target, FalkorDB.
+
+        FalkorDB is selected from any of: the URI scheme (including plain
+        Redis/Valkey schemes), the session dialect (FalkorDB/Falkor), a detected
+        FalkorDB server product, or a detected Redis/Valkey server product.
+        """
+        if self._uri_scheme in _FALKOR_URI_SCHEMES:
+            return True
+        if isinstance(self._dialect, str) and _dialect_is_falkordb(self._dialect):
+            return True
+        if _server_product_is_falkordb(self._server_product):
+            return True
+        if _server_product_is_redis_or_valkey(self._server_product):
+            return True
+        if not self._bridge_is_placeholder:
+            bridge = self._bridge
+            bridge_dialect = getattr(bridge, "dialect", None) if bridge is not None else None
+            if isinstance(bridge_dialect, str) and _dialect_is_falkordb(bridge_dialect):
+                return True
+        return False
 
     def _active_probe_routes(self) -> tuple[bool, bool]:
         """Returns whether native and bridge probes may acquire a connection now."""
@@ -2811,14 +2860,29 @@ class _SessionBase:
             return False, False
         return route == "bridge", route != "native"
 
-    def _probe_server_product_sync(self) -> None:
-        """Records the server product without latching probe failures."""
-        if self._server_product_probed:
-            return
-        self._adopt_known_server_product()
-        if self._server_product_probed:
-            return
-        allow_native, allow_bridge = self._active_probe_routes()
+    def _probe_server_product_sync(self, *, refresh: bool = False) -> None:
+        """Records the server product without latching probe failures.
+
+        With ``refresh=True`` the module version is re-read from the current
+        connection even when the product was already probed; a failed refresh
+        clears the cached module version so the guard fails closed.
+        """
+        if refresh:
+            allow_native, allow_bridge = self._active_probe_routes()
+            if not allow_native and not allow_bridge:
+                active = self._active_transaction
+                driver_tx = getattr(active, "_driver_tx", None) if active is not None else None
+                if driver_tx is not None:
+                    self._remember_server_info_from(driver_tx)
+                return
+            self._server_module_version = None
+        else:
+            if self._server_product_probed:
+                return
+            self._adopt_known_server_product()
+            if self._server_product_probed:
+                return
+            allow_native, allow_bridge = self._active_probe_routes()
         info: object = None
         probe_error: str | None = None
         if (
@@ -2858,17 +2922,36 @@ class _SessionBase:
                 info = None
         if info is not None:
             self._remember_server_info(info)
+        if refresh:
+            if info is None:
+                self._server_module_version = None
+            return
         if not self._server_product_probed:
             self._last_probe_error = probe_error or "server metadata did not report a product"
 
-    async def _probe_server_product_async(self) -> None:
-        """Records the server product without latching probe failures."""
-        if self._server_product_probed:
-            return
-        self._adopt_known_server_product()
-        if self._server_product_probed:
-            return
-        allow_native, allow_bridge = self._active_probe_routes()
+    async def _probe_server_product_async(self, *, refresh: bool = False) -> None:
+        """Records the server product without latching probe failures.
+
+        With ``refresh=True`` the module version is re-read from the current
+        connection even when the product was already probed; a failed refresh
+        clears the cached module version so the guard fails closed.
+        """
+        if refresh:
+            allow_native, allow_bridge = self._active_probe_routes()
+            if not allow_native and not allow_bridge:
+                active = self._active_transaction
+                driver_tx = getattr(active, "_driver_tx", None) if active is not None else None
+                if driver_tx is not None:
+                    self._remember_server_info_from(driver_tx)
+                return
+            self._server_module_version = None
+        else:
+            if self._server_product_probed:
+                return
+            self._adopt_known_server_product()
+            if self._server_product_probed:
+                return
+            allow_native, allow_bridge = self._active_probe_routes()
         info: object = None
         probe_error: str | None = None
         if (
@@ -2907,17 +2990,22 @@ class _SessionBase:
                 info = None
         if info is not None:
             self._remember_server_info(info)
+        if refresh:
+            if info is None:
+                self._server_module_version = None
+            return
         if not self._server_product_probed:
             self._last_probe_error = probe_error or "server metadata did not report a product"
 
     def _engine_product_unknown_error(self) -> VoyagerError:
-        """Returns a fail-closed error when a guarded literal's engine target is unknown."""
+        """Returns a fail-closed error when an engine-guarded query's server product is unknown."""
         detail = self._last_probe_error
         reason = f" ({detail})" if detail else ""
         return VoyagerError(
-            "cannot verify a Memgraph-guarded temporal literal because the server product is "
-            "unknown; pass engine= explicitly (for example Query.compile(..., "
-            "engine='memgraph') or the CLI --engine flag) or check server_info() and retry"
+            "cannot verify an engine-guarded query because the server product is unknown; "
+            "pass engine= explicitly (for example Query.compile(..., engine='neo4j_community'), "
+            "engine='memgraph', or engine='falkordb', engine_version='4.24.0'), pass a "
+            "precompiled CompiledQuery or the CLI --engine flag, or check server_info() and retry"
             f"{reason}",
             code="UNSUPPORTED_FEATURE",
             context={"layer": "compile", "reason": "product_unknown"},
@@ -2931,21 +3019,26 @@ class _SessionBase:
         optimize: bool,
         optimization_level: str,
     ) -> bool:
-        """Returns whether compiling ``query`` for Memgraph would raise a literal guard.
+        """Returns whether compiling ``query`` for a detected engine would raise a guard.
 
-        Runs the native guard inspection, which emits no statement text and no
-        Python warnings, so a caller can choose the engine for one real compile.
+        Runs the native guard inspection for both engine targets, which emits no
+        statement text and no Python warnings, so a caller can choose the engine
+        for one real compile. The FalkorDB inspection uses an unknown version so a
+        version-gated construct still triggers the product probe.
         """
         if not self._compiles_as_cypher(target_dialect):
             return False
-        return bool(
-            query._native.engine_guard_refuses(
-                dialect=target_dialect or "cypher",
-                graph_name=self._graph_name,
-                optimize=optimize,
-                optimization_level=optimization_level,
-                engine="memgraph",
+        return any(
+            bool(
+                query._native.engine_guard_refuses(
+                    dialect=target_dialect or "cypher",
+                    graph_name=self._graph_name,
+                    optimize=optimize,
+                    optimization_level=optimization_level,
+                    engine=engine,
+                )
             )
+            for engine in ("memgraph", "falkordb")
         )
 
     def _query_compile_settings(self, query: Query) -> tuple[bool, str]:
@@ -2967,72 +3060,95 @@ class _SessionBase:
         optimization_level: str,
         dry_run: bool,
     ) -> CompiledQuery:
-        """Compiles a Query with the detected engine, probing only when a guard literal is present."""
+        """Compiles a Query with the detected engine, probing only when a guard applies."""
         dialect = target_dialect or "cypher"
 
-        def compile_with(engine: str | None) -> CompiledQuery:
+        def compile_with(engine: str | None, engine_version: str | None = None) -> CompiledQuery:
             return query.compile(
                 dialect=dialect,
                 graph_name=self._graph_name,
                 optimize=optimize,
                 optimization_level=optimization_level,
                 engine=engine,
+                engine_version=engine_version,
             )
+
+        def compile_detected() -> CompiledQuery:
+            if self._targets_falkordb():
+                return compile_with("falkordb", self._server_module_version)
+            if _server_product_is_memgraph(self._server_product):
+                return compile_with("memgraph")
+            return compile_with(None)
+
+        def compile_unprobed() -> CompiledQuery:
+            if self._targets_falkordb():
+                return compile_with("falkordb", self._server_module_version)
+            return compile_with(None)
 
         if not self._compiles_as_cypher(target_dialect):
             return compile_with(None)
         self._adopt_known_server_product()
-        if self._server_product_probed:
-            engine = "memgraph" if _server_product_is_memgraph(self._server_product) else None
-            return compile_with(engine)
-        if dry_run:
-            return compile_with(None)
-        if not self._query_needs_engine_guard(
+        needs_guard = self._query_needs_engine_guard(
             query,
             target_dialect,
             optimize=optimize,
             optimization_level=optimization_level,
-        ):
-            return compile_with(None)
+        )
+        if self._server_product_probed:
+            if needs_guard and self._targets_falkordb() and not dry_run and not self._is_async:
+                self._probe_server_product_sync(refresh=True)
+            return compile_detected()
+        if dry_run or not needs_guard:
+            return compile_unprobed()
         if self._is_async:
+            if self._targets_falkordb():
+                return compile_with("falkordb", self._server_module_version)
             raise self._engine_product_unknown_error()
         self._probe_server_product_sync()
-        if not self._server_product_probed:
-            raise self._engine_product_unknown_error()
-        if _server_product_is_memgraph(self._server_product):
-            return compile_with("memgraph")
-        return compile_with(None)
+        if self._server_product_probed:
+            return compile_detected()
+        if self._targets_falkordb():
+            return compile_with("falkordb", self._server_module_version)
+        raise self._engine_product_unknown_error()
 
     def _needs_async_engine_probe(self, query_or_statement: Query | CompiledQuery | str) -> bool:
-        """Returns whether a sync call on an async session must await product detection."""
-        if self._server_product_probed or not isinstance(query_or_statement, Query):
+        """Returns whether an async session must await product detection or a version refresh."""
+        if not isinstance(query_or_statement, Query):
             return False
-        self._adopt_known_server_product()
-        if self._server_product_probed:
+        if not self._compiles_as_cypher(self._dialect):
             return False
         opt, lvl = self._query_compile_settings(query_or_statement)
-        return self._query_needs_engine_guard(
+        if not self._query_needs_engine_guard(
             query_or_statement, self._dialect, optimize=opt, optimization_level=lvl
-        )
+        ):
+            return False
+        if not self._server_product_probed:
+            self._adopt_known_server_product()
+            if not self._server_product_probed:
+                return True
+        return self._targets_falkordb()
 
     async def _ensure_compile_engine_probed(
         self, query_or_statement: Query | CompiledQuery | str, *, dry_run: bool = False
     ) -> None:
-        """Probes the server product before an async Query compile when a guard literal is present."""
-        if dry_run or self._server_product_probed:
-            return
-        self._adopt_known_server_product()
-        if self._server_product_probed:
-            return
+        """Probes or refreshes the server product/module version when a guard applies."""
         if not isinstance(query_or_statement, Query) or not self._compiles_as_cypher(self._dialect):
             return
+        self._adopt_known_server_product()
         opt, lvl = self._query_compile_settings(query_or_statement)
-        if self._query_needs_engine_guard(
+        if not self._query_needs_engine_guard(
             query_or_statement, self._dialect, optimize=opt, optimization_level=lvl
         ):
-            await self._probe_server_product_async()
-            if not self._server_product_probed:
-                raise self._engine_product_unknown_error()
+            return
+        if self._server_product_probed:
+            if not dry_run and self._targets_falkordb():
+                await self._probe_server_product_async(refresh=True)
+            return
+        if dry_run:
+            return
+        await self._probe_server_product_async()
+        if not self._server_product_probed and not self._targets_falkordb():
+            raise self._engine_product_unknown_error()
 
     def _merge_parameters(
         self,
@@ -3713,8 +3829,20 @@ class Session(_SessionBase):
                 targeting a Cypher-5-default database must prepend ``CYPHER 25 ``. A session whose
                 detected server product is Memgraph compiles its Cypher ``Query`` objects with
                 ``engine="memgraph"``, refusing time shapes and durations outside Memgraph's
-                accepted grammar with ``UNSUPPORTED_FEATURE``; Neo4j and FalkorDB sessions never
-                set it. A guarded literal whose server product is still unknown fails closed with
+                accepted grammar with ``UNSUPPORTED_FEATURE``. A session targeting FalkorDB (its
+                URI scheme, session dialect ``falkordb``/``falkor``, detected FalkorDB product, or
+                detected Redis/Valkey product) compiles its Cypher-family ``Query`` objects
+                (including ``cypher_25`` and aliases) with ``engine="falkordb"`` and the FalkorDB
+                graph module version read for that connection (``ServerInfo.module_version``, e.g.
+                ``6.0.4``; ``ServerInfo.version`` keeps the Redis/Valkey version), re-reading it for
+                each guarded shape on Python bridges and per physical connection on native, and
+                refusing a ``UNION`` inside a ``CALL { ... }`` subquery on affected, unknown, 5.x,
+                7.x or later, or missing versions (4.22.6 or later on the 4.x line and 6.x releases
+                are fixed). A plain Redis/Valkey product is treated as FalkorDB with an unknown
+                version unless ``module_version`` is known. Neo4j sessions never set an engine.
+                These guards inspect only ``Query`` objects compiled here; raw statement strings and
+                precompiled ``CompiledQuery`` objects are sent as written and are not AST-inspected.
+                A guarded literal whose server product is still unknown fails closed with
                 ``UNSUPPORTED_FEATURE`` asking for an explicit ``engine=`` instead of sending.
             enable_identity_map: [Experimental] Opt-in flag to enable the hybrid Active Record & Data Mapper
                 Identity Map. When True, entities registered in this session are tracked via
@@ -4128,6 +4256,10 @@ class Session(_SessionBase):
 
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw query statement string.
+                Engine guards (Memgraph temporal literals and the FalkorDB
+                UNION-in-CALL guard) inspect only ``Query`` objects compiled here;
+                raw statement strings and precompiled ``CompiledQuery`` objects are
+                sent as written and are not AST-inspected.
             parameters: Query parameters dictionary (if statement is a string).
             database: Optional target database override for this execution.
             timeout: Optional execution timeout in seconds for this call.
@@ -4348,7 +4480,7 @@ class Session(_SessionBase):
         ``read_only=True`` can only tighten this call; it is rejected inside a
         read-write transaction and requires the native backend.
         """
-        stmt, params, _ = self._prepare_statement(
+        stmt, params, q_obj, _ = self._prepare_execution(
             query_or_statement, parameters, read_only=read_only
         )
         start_time = time.perf_counter()
@@ -4361,6 +4493,7 @@ class Session(_SessionBase):
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
             read_only=read_only,
+            _prepared=(stmt, params, q_obj),
         )
         return self._finish_columnar_hooks_sync(stmt, params, result, start_time)
 
@@ -4374,6 +4507,7 @@ class Session(_SessionBase):
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         read_only: bool | None = None,
+        _prepared: tuple[str, dict[str, Any], Query | CompiledQuery | None] | None = None,
     ) -> pl.DataFrame:
         """Executes a query and streams results directly into a Polars DataFrame.
 
@@ -4392,9 +4526,12 @@ class Session(_SessionBase):
         Returns:
             Columnar Polars DataFrame containing the result records.
         """
-        stmt, params, _ = self._prepare_statement(
-            query_or_statement, parameters, read_only=read_only
-        )
+        if _prepared is not None:
+            stmt, params, _ = _prepared
+        else:
+            stmt, params, _ = self._prepare_statement(
+                query_or_statement, parameters, read_only=read_only
+            )
         ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
@@ -4538,7 +4675,7 @@ class Session(_SessionBase):
         ``read_only=True`` can only tighten this call; it is rejected inside a
         read-write transaction and requires the native backend.
         """
-        stmt, params, _ = self._prepare_statement(
+        stmt, params, q_obj, _ = self._prepare_execution(
             query_or_statement, parameters, read_only=read_only
         )
         start_time = time.perf_counter()
@@ -4551,6 +4688,7 @@ class Session(_SessionBase):
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
             read_only=read_only,
+            _prepared=(stmt, params, q_obj),
         )
         return self._finish_columnar_hooks_sync(stmt, params, result, start_time)
 
@@ -4564,6 +4702,7 @@ class Session(_SessionBase):
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         read_only: bool | None = None,
+        _prepared: tuple[str, dict[str, Any], Query | CompiledQuery | None] | None = None,
     ) -> pa.Table:
         """Executes a query and exports results directly into an Apache Arrow Table.
 
@@ -4582,9 +4721,12 @@ class Session(_SessionBase):
         Returns:
             PyArrow Table containing the result records.
         """
-        stmt, params, _ = self._prepare_statement(
-            query_or_statement, parameters, read_only=read_only
-        )
+        if _prepared is not None:
+            stmt, params, q_obj = _prepared
+        else:
+            stmt, params, q_obj = self._prepare_statement(
+                query_or_statement, parameters, read_only=read_only
+            )
         ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
@@ -5721,8 +5863,20 @@ class AsyncSession(_SessionBase):
                 targeting a Cypher-5-default database must prepend ``CYPHER 25 ``. A session whose
                 detected server product is Memgraph compiles its Cypher ``Query`` objects with
                 ``engine="memgraph"``, refusing time shapes and durations outside Memgraph's
-                accepted grammar with ``UNSUPPORTED_FEATURE``; Neo4j and FalkorDB sessions never
-                set it. A guarded literal whose server product is still unknown fails closed with
+                accepted grammar with ``UNSUPPORTED_FEATURE``. A session targeting FalkorDB (its
+                URI scheme, session dialect ``falkordb``/``falkor``, detected FalkorDB product, or
+                detected Redis/Valkey product) compiles its Cypher-family ``Query`` objects
+                (including ``cypher_25`` and aliases) with ``engine="falkordb"`` and the FalkorDB
+                graph module version read for that connection (``ServerInfo.module_version``, e.g.
+                ``6.0.4``; ``ServerInfo.version`` keeps the Redis/Valkey version), re-reading it for
+                each guarded shape on Python bridges and per physical connection on native, and
+                refusing a ``UNION`` inside a ``CALL { ... }`` subquery on affected, unknown, 5.x,
+                7.x or later, or missing versions (4.22.6 or later on the 4.x line and 6.x releases
+                are fixed). A plain Redis/Valkey product is treated as FalkorDB with an unknown
+                version unless ``module_version`` is known. Neo4j sessions never set an engine.
+                These guards inspect only ``Query`` objects compiled here; raw statement strings and
+                precompiled ``CompiledQuery`` objects are sent as written and are not AST-inspected.
+                A guarded literal whose server product is still unknown fails closed with
                 ``UNSUPPORTED_FEATURE`` asking for an explicit ``engine=`` instead of sending.
             enable_identity_map: [Experimental] Opt-in flag to enable the hybrid Active Record & Data Mapper
                 Identity Map with weak references and vectorized batch flushes.
@@ -6124,6 +6278,10 @@ class AsyncSession(_SessionBase):
 
         Args:
             query_or_statement: Voyager Query, CompiledQuery, or raw query statement string.
+                Engine guards (Memgraph temporal literals and the FalkorDB
+                UNION-in-CALL guard) inspect only ``Query`` objects compiled here;
+                raw statement strings and precompiled ``CompiledQuery`` objects are
+                sent as written and are not AST-inspected.
             parameters: Query parameters dictionary (if statement is a string).
             database: Optional target database override for this execution.
             timeout: Optional execution timeout in seconds for this call.
@@ -6349,7 +6507,7 @@ class AsyncSession(_SessionBase):
         async def _run() -> pl.DataFrame:
             with with_caller_location(caller):
                 await self._ensure_compile_engine_probed(query_or_statement)
-                stmt, params, _ = self._prepare_statement(
+                stmt, params, q_obj, _ = self._prepare_execution(
                     query_or_statement, parameters, read_only=read_only
                 )
                 start_time = time.perf_counter()
@@ -6362,6 +6520,7 @@ class AsyncSession(_SessionBase):
                     tx_metadata=tx_metadata,
                     bookmarks=bookmarks,
                     read_only=read_only,
+                    _prepared=(stmt, params, q_obj),
                 )
                 return await self._finish_columnar_hooks_async(stmt, params, result, start_time)
 
@@ -6378,6 +6537,7 @@ class AsyncSession(_SessionBase):
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         read_only: bool | None = None,
+        _prepared: tuple[str, dict[str, Any], Query | CompiledQuery | None] | None = None,
     ) -> Coroutine[Any, Any, pl.DataFrame]:
         """Asynchronously executes a query and streams results into a Polars DataFrame.
 
@@ -6400,10 +6560,13 @@ class AsyncSession(_SessionBase):
 
         async def _run() -> pl.DataFrame:
             with with_caller_location(caller):
-                await self._ensure_compile_engine_probed(query_or_statement)
-                stmt, params, _ = self._prepare_statement(
-                    query_or_statement, parameters, read_only=read_only
-                )
+                if _prepared is not None:
+                    stmt, params, _ = _prepared
+                else:
+                    await self._ensure_compile_engine_probed(query_or_statement)
+                    stmt, params, _ = self._prepare_statement(
+                        query_or_statement, parameters, read_only=read_only
+                    )
                 ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
                 per_call_read_only = read_only is True and not self._read_only
                 if per_call_read_only and self._native_client is None:
@@ -6549,7 +6712,7 @@ class AsyncSession(_SessionBase):
         read-write transaction and requires the native backend.
         """
         await self._ensure_compile_engine_probed(query_or_statement)
-        stmt, params, _ = self._prepare_statement(
+        stmt, params, q_obj, _ = self._prepare_execution(
             query_or_statement, parameters, read_only=read_only
         )
         start_time = time.perf_counter()
@@ -6562,6 +6725,7 @@ class AsyncSession(_SessionBase):
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
             read_only=read_only,
+            _prepared=(stmt, params, q_obj),
         )
         return await self._finish_columnar_hooks_async(stmt, params, result, start_time)
 
@@ -6575,6 +6739,7 @@ class AsyncSession(_SessionBase):
         tx_metadata: Mapping[str, Any] | None = None,
         bookmarks: Sequence[str] | None = None,
         read_only: bool | None = None,
+        _prepared: tuple[str, dict[str, Any], Query | CompiledQuery | None] | None = None,
     ) -> pa.Table:
         """Asynchronously executes a query and exports results directly into an Apache Arrow Table.
 
@@ -6593,10 +6758,13 @@ class AsyncSession(_SessionBase):
         Returns:
             PyArrow Table containing the result records.
         """
-        await self._ensure_compile_engine_probed(query_or_statement)
-        stmt, params, _ = self._prepare_statement(
-            query_or_statement, parameters, read_only=read_only
-        )
+        if _prepared is not None:
+            stmt, params, q_obj = _prepared
+        else:
+            await self._ensure_compile_engine_probed(query_or_statement)
+            stmt, params, q_obj = self._prepare_statement(
+                query_or_statement, parameters, read_only=read_only
+            )
         ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:

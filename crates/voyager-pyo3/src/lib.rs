@@ -3806,53 +3806,61 @@ impl PyQueryBuilder {
         spec_value_to_py(py, &spec)
     }
 
-    #[pyo3(signature = (dialect="cypher", graph_name=None, optimize=true, optimization_level="standard", engine=None))]
-    fn compile<'py>(
+    #[pyo3(signature = (dialect="cypher", graph_name=None, optimize=true, optimization_level="standard", engine=None, engine_version=None))]
+    fn compile(
         &self,
         dialect: &str,
         graph_name: Option<String>,
         optimize: bool,
         optimization_level: &str,
         engine: Option<&str>,
-        py: Python<'py>,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let parsed_dialect: Dialect = dialect.parse().map_err(errors::core_err_to_py)?;
-        let parsed_engine = match engine {
-            Some(name) => Some(EngineTarget::parse(name, None).map_err(errors::core_err_to_py)?),
-            None => None,
-        };
-
-        let parsed_level = errors::optimization_level_from_python(optimization_level)?;
-        let opt_level = if optimize {
-            parsed_level
-        } else {
-            OptimizationLevel::None
-        };
-        let mut options = CompileOptions::default().with_optimization_level(opt_level);
-        if let Some(graph_name) = graph_name {
-            options = options.with_graph_name(graph_name);
-        }
-        if let Some(engine) = parsed_engine {
-            options = options.with_engine(engine);
-        }
-
-        let compiled = match voyager_ogm::compile(&self.inner, parsed_dialect.clone(), &options) {
-            Ok(compiled) => compiled,
-            Err(e) => {
-                for warning in
-                    parsed_dialect.warnings_for_path_mode(self.inner.get_path_mode().as_deref())
-                {
-                    errors::emit_user_warning(py, &warning)?;
+        engine_version: Option<&str>,
+    ) -> PyResult<Py<PyDict>> {
+        Python::attach(|py| {
+            let parsed_dialect: Dialect = dialect.parse().map_err(errors::core_err_to_py)?;
+            let parsed_engine = match engine {
+                Some(name) => {
+                    Some(EngineTarget::parse(name, None).map_err(errors::core_err_to_py)?)
                 }
-                return Err(errors::core_err_to_py(e));
+                None => None,
+            };
+
+            let parsed_level = errors::optimization_level_from_python(optimization_level)?;
+            let opt_level = if optimize {
+                parsed_level
+            } else {
+                OptimizationLevel::None
+            };
+            let mut options = CompileOptions::default().with_optimization_level(opt_level);
+            if let Some(graph_name) = graph_name {
+                options = options.with_graph_name(graph_name);
             }
-        };
+            if let Some(engine) = parsed_engine {
+                options = options.with_engine(engine);
+            }
+            if let Some(version) = engine_version {
+                options = options.with_engine_version(version);
+            }
 
-        for warning in &compiled.warnings {
-            errors::emit_user_warning(py, warning)?;
-        }
+            let compiled = match voyager_ogm::compile(&self.inner, parsed_dialect.clone(), &options)
+            {
+                Ok(compiled) => compiled,
+                Err(e) => {
+                    for warning in
+                        parsed_dialect.warnings_for_path_mode(self.inner.get_path_mode().as_deref())
+                    {
+                        errors::emit_user_warning(py, &warning)?;
+                    }
+                    return Err(errors::core_err_to_py(e));
+                }
+            };
 
-        compiled_query_to_py_dict(py, &compiled)
+            for warning in &compiled.warnings {
+                errors::emit_user_warning(py, warning)?;
+            }
+
+            compiled_query_to_py_dict(py, &compiled).map(Bound::unbind)
+        })
     }
 
     /// Reports whether an engine guard would refuse this builder before compiling.
@@ -3860,7 +3868,7 @@ impl PyQueryBuilder {
     /// Uses the same dialect, optimization settings and engine name as `compile`
     /// but emits no statement text and no Python warnings, so callers can decide
     /// which engine to compile with in a single real compile.
-    #[pyo3(signature = (dialect="cypher", graph_name=None, optimize=true, optimization_level="standard", engine=None))]
+    #[pyo3(signature = (dialect="cypher", graph_name=None, optimize=true, optimization_level="standard", engine=None, engine_version=None))]
     fn engine_guard_refuses(
         &self,
         dialect: &str,
@@ -3868,6 +3876,7 @@ impl PyQueryBuilder {
         optimize: bool,
         optimization_level: &str,
         engine: Option<&str>,
+        engine_version: Option<&str>,
     ) -> PyResult<bool> {
         let parsed_dialect: Dialect = dialect.parse().map_err(errors::core_err_to_py)?;
         let parsed_engine = match engine {
@@ -3886,6 +3895,9 @@ impl PyQueryBuilder {
         }
         if let Some(engine) = parsed_engine {
             options = options.with_engine(engine);
+        }
+        if let Some(version) = engine_version {
+            options = options.with_engine_version(version);
         }
         Ok(voyager_ogm::engine_guard_refuses(
             &self.inner,
@@ -4256,31 +4268,71 @@ fn generate_synthetic_stream(count: usize) -> PyResult<PyArrowStream> {
 /// object (the 4th node item and the 7th edge item) whose values are
 /// expressions; omitted, `null` and `{}` mean no properties. Error messages use
 /// JSON type names (`string`, `number`, `array`, ...) rather than Python type
-/// reprs.
+/// reprs. `engine` and `engine_version` select the engine profile and server
+/// version for engine-specific compile guards (for example `engine="falkordb"`
+/// with `engine_version="6.0.4"`); leaving them unset keeps dialect emission
+/// unchanged.
 #[pyfunction]
-#[pyo3(signature = (spec, dialect="cypher", graph_name=None, optimize=true, optimization_level="standard", use_cache=true))]
-fn compile_query_from_spec<'py>(
-    py: Python<'py>,
-    spec: &Bound<'py, PyAny>,
+#[pyo3(signature = (spec, dialect="cypher", graph_name=None, optimize=true, optimization_level="standard", use_cache=true, **kwargs))]
+fn compile_query_from_spec(
+    spec: &Bound<'_, PyAny>,
     dialect: &str,
     graph_name: Option<String>,
     optimize: bool,
     optimization_level: &str,
     use_cache: bool,
-) -> PyResult<Bound<'py, PyDict>> {
+    kwargs: Option<Bound<'_, PyDict>>,
+) -> PyResult<Py<PyDict>> {
+    let mut engine: Option<String> = None;
+    let mut engine_version: Option<String> = None;
+    if let Some(dict) = kwargs {
+        for (key, value) in dict.iter() {
+            match key.extract::<&str>()? {
+                "engine" => engine = value.extract::<Option<String>>()?,
+                "engine_version" => engine_version = value.extract::<Option<String>>()?,
+                other => {
+                    return Err(PyTypeError::new_err(format!(
+                        "compile_query_from_spec() got an unexpected keyword argument '{other}'"
+                    )));
+                }
+            }
+        }
+    }
     let spec = py_spec_to_json_value(spec)?;
     errors::optimization_level_from_python(optimization_level)?;
+    let parsed_engine = match engine.as_deref() {
+        Some(name) => Some(EngineTarget::parse(name, None).map_err(errors::core_err_to_py)?),
+        None => None,
+    };
     let options = voyager_ogm::spec::SpecCompileOptions {
         graph_name,
         optimize,
         optimization_level: optimization_level.to_string(),
         use_cache,
+        engine: parsed_engine,
+        engine_version,
     };
     let result = voyager_ogm::spec::compile(&spec, dialect, &options).map_err(spec_error_to_py)?;
-    for warning in &result.warnings {
-        emit_user_warning(py, warning)?;
-    }
-    compiled_query_to_py_dict(py, &result.compiled)
+    Python::attach(|py| {
+        for warning in &result.warnings {
+            emit_user_warning(py, warning)?;
+        }
+        compiled_query_to_py_dict(py, &result.compiled).map(Bound::unbind)
+    })
+}
+
+/// Returns whether a dialect name parses as a Cypher-family dialect.
+#[pyfunction]
+fn dialect_is_cypher_family(dialect: &str) -> bool {
+    dialect
+        .parse::<Dialect>()
+        .is_ok_and(|parsed| parsed.is_cypher_family())
+}
+
+/// Returns whether a dialect name parses as the FalkorDB dialect.
+#[pyfunction]
+fn dialect_is_falkordb(dialect: &str) -> bool {
+    matches!(dialect.parse::<Dialect>(), Ok(Dialect::FalkorDb))
 }
 
 /// Returns telemetry metrics for the global compiled query cache.
@@ -4875,6 +4927,8 @@ pub struct PyServerInfo {
     #[pyo3(get)]
     version: Option<String>,
     #[pyo3(get)]
+    module_version: Option<String>,
+    #[pyo3(get)]
     protocol_version: Option<String>,
     #[pyo3(get)]
     agent: Option<String>,
@@ -4885,6 +4939,7 @@ impl From<voyager_drivers::ServerInfo> for PyServerInfo {
         Self {
             product: info.product,
             version: info.version,
+            module_version: info.module_version,
             protocol_version: info.protocol_version,
             agent: info.agent,
         }
@@ -4894,16 +4949,18 @@ impl From<voyager_drivers::ServerInfo> for PyServerInfo {
 #[pymethods]
 impl PyServerInfo {
     #[new]
-    #[pyo3(signature = (product=None, version=None, protocol_version=None, agent=None))]
+    #[pyo3(signature = (product=None, version=None, protocol_version=None, agent=None, module_version=None))]
     fn new(
         product: Option<String>,
         version: Option<String>,
         protocol_version: Option<String>,
         agent: Option<String>,
+        module_version: Option<String>,
     ) -> Self {
         Self {
             product,
             version,
+            module_version,
             protocol_version,
             agent,
         }
@@ -4914,6 +4971,9 @@ impl PyServerInfo {
         let dict = PyDict::new(py);
         dict.set_item("product", &self.product)?;
         dict.set_item("version", &self.version)?;
+        if self.module_version.is_some() {
+            dict.set_item("module_version", &self.module_version)?;
+        }
         dict.set_item("protocol_version", &self.protocol_version)?;
         dict.set_item("agent", &self.agent)?;
         Ok(dict)
@@ -4924,10 +4984,16 @@ impl PyServerInfo {
     }
 
     fn __repr__(&self) -> String {
+        let module_version = self
+            .module_version
+            .as_deref()
+            .map(|value| format!(", module_version={}", fmt_opt_str(Some(value))))
+            .unwrap_or_default();
         format!(
-            "ServerInfo(product={}, version={}, protocol_version={}, agent={})",
+            "ServerInfo(product={}, version={}{}, protocol_version={}, agent={})",
             fmt_opt_str(self.product.as_deref()),
             fmt_opt_str(self.version.as_deref()),
+            module_version,
             fmt_opt_str(self.protocol_version.as_deref()),
             fmt_opt_str(self.agent.as_deref()),
         )
@@ -10903,6 +10969,8 @@ fn _voyager_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(enable_migration_logging, m)?)?;
     m.add_function(wrap_pyfunction!(generate_synthetic_stream, m)?)?;
     m.add_function(wrap_pyfunction!(compile_query_from_spec, m)?)?;
+    m.add_function(wrap_pyfunction!(dialect_is_cypher_family, m)?)?;
+    m.add_function(wrap_pyfunction!(dialect_is_falkordb, m)?)?;
     m.add_function(wrap_pyfunction!(extract_topology_from_query, m)?)?;
     m.add_function(wrap_pyfunction!(classify_statement_mutations, m)?)?;
     m.add_function(wrap_pyfunction!(validate_query_against_schema, m)?)?;

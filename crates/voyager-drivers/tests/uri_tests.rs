@@ -157,6 +157,37 @@ fn test_parse_optional_prefixes() {
 }
 
 #[test]
+fn test_targets_falkordb_covers_schemes_and_documented_prefixes() {
+    let prefixes = [
+        "",
+        "voyager:",
+        "voyager+native:",
+        "voyager+bridge:",
+        "voyager-drivers:",
+        "vn:",
+        "voy:",
+    ];
+    for prefix in prefixes {
+        for scheme in ["falkordb", "falkordbs"] {
+            let raw = format!("{prefix}{scheme}://localhost:6379/g");
+            let uri = ParsedUri::parse(&raw).expect("parse FalkorDB URI");
+            assert!(uri.targets_falkordb(), "{raw}");
+        }
+    }
+    for raw in [
+        "redis://localhost:6379/g",
+        "rediss://localhost:6379/g",
+        "valkey://localhost:6379/g",
+        "valkeys://localhost:6379/g",
+        "bolt://localhost:7687",
+        "postgresql://postgres@localhost:5432/db",
+    ] {
+        let uri = ParsedUri::parse(raw).expect("parse URI");
+        assert!(!uri.targets_falkordb(), "{raw}");
+    }
+}
+
+#[test]
 fn test_postgres_graph_params_do_not_override_database() {
     // Apache AGE selects a graph inside the connected catalog; ?graph= / ?graph_name=
     // must not become the PostgreSQL database in the startup message.
