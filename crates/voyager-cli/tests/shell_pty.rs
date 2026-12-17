@@ -1,0 +1,821 @@
+//! PTY tests for the interactive shell editor (multiline, paste, hints and cursor).
+
+#![cfg(all(unix, feature = "shell"))]
+
+use std::io::{Read as _, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
+use voyager_drivers::BoltStubServer;
+
+const EXPECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_voyager")
+}
+
+struct StubRuntime {
+    stub: BoltStubServer,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl StubRuntime {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build stub runtime");
+        let stub = runtime
+            .block_on(BoltStubServer::start())
+            .expect("start Bolt stub server");
+        Self {
+            stub,
+            _runtime: runtime,
+        }
+    }
+
+    fn uri(&self) -> String {
+        format!("bolt://neo4j:test@{}", self.stub.addr())
+    }
+
+    fn run_count(&self) -> usize {
+        self.stub.run_count()
+    }
+
+    fn rollback_count(&self) -> usize {
+        self.stub.rollback_count()
+    }
+}
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("shell-pty-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create shell pty scratch dir");
+    dir
+}
+
+struct PtyShell {
+    child: Box<dyn Child + Send + Sync>,
+    writer: Box<dyn Write + Send>,
+    rx: Receiver<Vec<u8>>,
+    reader: Option<JoinHandle<Vec<u8>>>,
+    seen: Vec<u8>,
+    dsr_answered: usize,
+    data_dir: PathBuf,
+    scratch: PathBuf,
+}
+
+impl PtyShell {
+    fn spawn(
+        stub: &StubRuntime,
+        name: &str,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Self {
+        Self::spawn_with_term(stub, name, Some("xterm-256color"), extra_args, extra_env)
+    }
+
+    fn spawn_with_term(
+        stub: &StubRuntime,
+        name: &str,
+        term: Option<&str>,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Self {
+        let scratch = scratch_dir(name);
+        let home = scratch.join("home");
+        let data = scratch.join("data");
+        std::fs::create_dir_all(&home).expect("create home");
+        std::fs::create_dir_all(&data).expect("create data");
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 40,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let mut command = CommandBuilder::new(bin());
+        command.arg("shell");
+        command.arg("--uri");
+        command.arg(stub.uri());
+        for arg in extra_args {
+            command.arg(arg);
+        }
+        let home_text = home.to_string_lossy().to_string();
+        let data_text = data.to_string_lossy().to_string();
+        command.env("HOME", home_text.as_str());
+        command.env("XDG_CONFIG_HOME", home_text.as_str());
+        command.env("XDG_DATA_HOME", data_text.as_str());
+        match term {
+            Some(term) => {
+                command.env("TERM", term);
+            }
+            None => {
+                command.env_remove("TERM");
+            }
+        }
+        command.env_remove("NO_COLOR");
+        command.env_remove("CI");
+        command.env_remove("DISPLAY");
+        command.env_remove("WAYLAND_DISPLAY");
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+
+        let child = pair.slave.spawn_command(command).expect("spawn shell");
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().expect("pty reader");
+        let writer = pair.master.take_writer().expect("pty writer");
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let handle = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let chunk = buffer[..read].to_vec();
+                        bytes.extend_from_slice(&chunk);
+                        if tx.send(chunk).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            bytes
+        });
+
+        let mut shell = Self {
+            child,
+            writer,
+            rx,
+            reader: Some(handle),
+            seen: Vec::new(),
+            dsr_answered: 0,
+            data_dir: data,
+            scratch,
+        };
+        assert!(
+            shell.wait_for_text_sequence_since(0, &[b"voyager[", b"> "], EXPECT_TIMEOUT),
+            "shell did not show a prompt: {}",
+            shell.output()
+        );
+        shell
+    }
+
+    fn output(&self) -> String {
+        String::from_utf8_lossy(&self.seen).into_owned()
+    }
+
+    fn pump(&mut self, timeout: Duration) -> bool {
+        match self.rx.recv_timeout(timeout) {
+            Ok(chunk) => {
+                self.seen.extend_from_slice(&chunk);
+                let total_dsr = self
+                    .seen
+                    .windows(4)
+                    .filter(|window| *window == b"\x1b[6n")
+                    .count();
+                while self.dsr_answered < total_dsr {
+                    let _ = self.writer.write_all(b"\x1b[2;1R");
+                    self.dsr_answered += 1;
+                }
+                let _ = self.writer.flush();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn write_input(&mut self, data: &[u8]) {
+        self.writer.write_all(data).expect("write to shell pty");
+        self.writer.flush().expect("flush shell pty");
+    }
+
+    fn wait_for_text_all_since(
+        &mut self,
+        mark: usize,
+        needles: &[&[u8]],
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let plain = strip_escape_sequences(&self.seen[mark..]);
+            if needles
+                .iter()
+                .all(|needle| plain.windows(needle.len()).any(|window| window == *needle))
+            {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait = (deadline - now).min(Duration::from_millis(50));
+            let _ = self.pump(wait);
+        }
+    }
+
+    fn wait_for_text_sequence_since(
+        &mut self,
+        mark: usize,
+        needles: &[&[u8]],
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let plain = strip_escape_sequences(&self.seen[mark..]);
+            let mut rest = plain.as_slice();
+            let mut matched = true;
+            for needle in needles {
+                if let Some(position) = rest
+                    .windows(needle.len())
+                    .position(|window| window == *needle)
+                {
+                    rest = &rest[position + needle.len()..];
+                } else {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait = (deadline - now).min(Duration::from_millis(50));
+            let _ = self.pump(wait);
+        }
+    }
+
+    fn send_expect_all(&mut self, data: &[u8], needles: &[&[u8]], timeout: Duration) -> Vec<u8> {
+        let mark = self.seen.len();
+        self.write_input(data);
+        assert!(
+            self.wait_for_text_all_since(mark, needles, timeout),
+            "timed out waiting for {needles:?}; output: {}",
+            self.output()
+        );
+        self.seen[mark..].to_vec()
+    }
+
+    fn send_expect(&mut self, data: &[u8], needle: &[u8], timeout: Duration) -> Vec<u8> {
+        self.send_expect_all(data, &[needle], timeout)
+    }
+
+    fn send_expect_sequence(
+        &mut self,
+        data: &[u8],
+        needles: &[&[u8]],
+        timeout: Duration,
+    ) -> Vec<u8> {
+        let mark = self.seen.len();
+        self.write_input(data);
+        assert!(
+            self.wait_for_text_sequence_since(mark, needles, timeout),
+            "timed out waiting for {needles:?}; output: {}",
+            self.output()
+        );
+        self.seen[mark..].to_vec()
+    }
+
+    fn submit(&mut self, data: &[u8], expected: &[u8]) -> Vec<u8> {
+        let mark = self.seen.len();
+        self.write_input(data);
+        assert!(
+            self.wait_for_text_sequence_since(mark, &[expected, b"voyager["], EXPECT_TIMEOUT),
+            "timed out waiting for {:?} and the next prompt; output: {}",
+            String::from_utf8_lossy(expected),
+            self.output()
+        );
+        self.seen[mark..].to_vec()
+    }
+
+    fn finish(mut self, input: &[u8], timeout: Duration) -> (bool, String, String) {
+        self.write_input(input);
+        let deadline = Instant::now() + timeout;
+        let mut exit = None;
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                exit = Some(status);
+                break;
+            }
+            let _ = self.pump(Duration::from_millis(50));
+        }
+        let exited_cleanly = exit.as_ref().is_some_and(|status| status.success());
+        if exit.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        while let Ok(chunk) = self.rx.try_recv() {
+            self.seen.extend_from_slice(&chunk);
+        }
+        let text = self.output();
+        let history = history_text(&self.data_dir);
+        let scratch = self.scratch.clone();
+        drop(self);
+        let _ = std::fs::remove_dir_all(&scratch);
+        (exited_cleanly, text, history)
+    }
+
+    fn quit(self) -> (String, String) {
+        let (clean, text, history) = self.finish(b":quit\r", EXPECT_TIMEOUT);
+        assert!(clean, "shell did not quit cleanly: {text}");
+        (text, history)
+    }
+}
+
+fn strip_escape_sequences(bytes: &[u8]) -> Vec<u8> {
+    let mut stripped = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0x1b {
+            if index + 1 < bytes.len() && bytes[index + 1] == b'[' {
+                let mut end = index + 2;
+                while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) {
+                    end += 1;
+                }
+                index = (end + 1).min(bytes.len());
+                continue;
+            }
+            if index + 1 < bytes.len() && bytes[index + 1] == b']' {
+                let mut end = index + 2;
+                while end < bytes.len() {
+                    if bytes[end] == 0x07 {
+                        end += 1;
+                        break;
+                    }
+                    if bytes[end] == 0x1b && end + 1 < bytes.len() && bytes[end + 1] == b'\\' {
+                        end += 2;
+                        break;
+                    }
+                    end += 1;
+                }
+                index = end;
+                continue;
+            }
+            index += 1;
+            let mut end = index;
+            while end < bytes.len() && (0x20..=0x2f).contains(&bytes[end]) {
+                end += 1;
+            }
+            if end < bytes.len() && (0x30..=0x7e).contains(&bytes[end]) {
+                index = end + 1;
+            }
+            continue;
+        }
+        if bytes[index] != b'\r' {
+            stripped.push(bytes[index]);
+        }
+        index += 1;
+    }
+    stripped
+}
+
+fn plain_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(&strip_escape_sequences(bytes)).into_owned()
+}
+
+fn history_text(data_dir: &Path) -> String {
+    let dir = data_dir.join("voyager");
+    let mut files = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
+        .into_iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn has_sgr_hint_dim(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|window| window == b"\x1b[2m")
+}
+
+fn has_sgr_bright_white(bytes: &[u8]) -> bool {
+    bytes.windows(5).any(|window| window == b"\x1b[97m")
+}
+
+fn has_non_reset_sgr(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index + 2 < bytes.len() {
+        if bytes[index] == 0x1b && bytes[index + 1] == b'[' {
+            let mut end = index + 2;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_digit() || matches!(bytes[end], b';' | b':' | b'?'))
+            {
+                end += 1;
+            }
+            if end < bytes.len() && bytes[end] == b'm' {
+                let params = &bytes[index + 2..end];
+                if params.iter().any(|byte| !matches!(*byte, b'0' | b';')) {
+                    return true;
+                }
+                index = end + 1;
+                continue;
+            }
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
+#[test]
+fn pty_inline_left_edits_ascii_and_multibyte() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "inline", &[], &[]);
+
+    shell.send_expect(b"RETURN 10;", b"RETURN 10;", EXPECT_TIMEOUT);
+    shell.send_expect(b"\x1b[D\x1b[D2", b"RETURN 120;", EXPECT_TIMEOUT);
+    shell.submit(b"\r", b"Alice");
+
+    shell.send_expect(
+        "RETURN 'café';".as_bytes(),
+        "RETURN 'café';".as_bytes(),
+        EXPECT_TIMEOUT,
+    );
+    shell.send_expect(
+        b"\x1b[D\x1b[D\x1b[D2",
+        "RETURN 'caf2é';".as_bytes(),
+        EXPECT_TIMEOUT,
+    );
+    shell.submit(b"\r", b"Alice");
+
+    let history = shell.quit().1;
+    assert!(
+        history.contains("RETURN 120;\n"),
+        "ASCII edit was not saved: {history:?}"
+    );
+    assert!(
+        history.contains("RETURN 'caf2é';\n"),
+        "multibyte edit was not saved: {history:?}"
+    );
+}
+
+#[test]
+fn pty_multiline_continuation_and_up_edit_line_one() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "multiline", &[], &[]);
+    let runs_before = stub.run_count();
+
+    shell.send_expect(b"RETURN 2 +", b"RETURN 2 +", EXPECT_TIMEOUT);
+    let continuation = shell.send_expect(b"\r", b"                     ... ", EXPECT_TIMEOUT);
+    let text = String::from_utf8_lossy(&continuation);
+    assert!(
+        text.contains("                     ... "),
+        "continuation indicator was not aligned under the primary prompt: {}",
+        shell.output()
+    );
+    assert_eq!(
+        text.matches("voyager[").count(),
+        1,
+        "primary prompt was repeated: {}",
+        shell.output()
+    );
+    assert_eq!(
+        stub.run_count(),
+        runs_before,
+        "Enter on an incomplete statement executed it"
+    );
+
+    shell.send_expect(b"1", b"... 1", EXPECT_TIMEOUT);
+    shell.send_expect_all(
+        b"\x1b[A\x05 3\x1b[B\x05;",
+        &[b"RETURN 2 + 3", b"1;"],
+        EXPECT_TIMEOUT,
+    );
+    assert_eq!(
+        stub.run_count(),
+        runs_before,
+        "typing the terminator executed the statement before Enter"
+    );
+    shell.submit(b"\r", b"Alice");
+    assert_eq!(stub.run_count(), runs_before + 1);
+
+    let history = shell.quit().1;
+    assert!(
+        history.contains("RETURN 2 + 3<\\n>1;"),
+        "multiline history entry is missing the line-1 edit: {history:?}"
+    );
+    assert_eq!(
+        history.matches("<\\n>").count(),
+        1,
+        "multiline statement was split into several entries: {history:?}"
+    );
+}
+
+#[test]
+fn pty_bracketed_multiline_paste_runs_only_on_submit_and_keeps_all_lines() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "paste", &[], &[]);
+    assert!(
+        shell.seen.windows(8).any(|window| window == b"\x1b[?2004h"),
+        "bracketed paste was not enabled at startup: {}",
+        shell.output()
+    );
+    assert!(
+        shell.seen.windows(6).any(|window| window == b"\x1b]133;"),
+        "OSC 133 click markers were not enabled at startup: {}",
+        shell.output()
+    );
+    let runs_before = stub.run_count();
+
+    let pasted = shell.send_expect_all(
+        b"\x1b[200~RETURN\n42;\x1b[201~",
+        &[b"RETURN", b"42;", b"                     ... "],
+        EXPECT_TIMEOUT,
+    );
+    assert_eq!(
+        stub.run_count(),
+        runs_before,
+        "paste executed before submit"
+    );
+    let pasted_text = plain_text(&pasted);
+    assert!(
+        pasted_text.contains("RETURN") && pasted_text.contains("42;"),
+        "pasted lines were lost: {}",
+        shell.output()
+    );
+    assert!(
+        pasted_text.contains("                     ... "),
+        "pasted multiline text did not show a continuation prompt: {}",
+        shell.output()
+    );
+
+    shell.submit(b"\r", b"Alice");
+    assert_eq!(stub.run_count(), runs_before + 1);
+    let history = shell.quit().1;
+    assert!(
+        history.contains("RETURN<\\n>42;"),
+        "pasted multiline statement lost a line: {history:?}"
+    );
+}
+
+#[test]
+fn pty_history_hint_is_dim_and_not_bright_white() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "hint", &[], &[]);
+    shell.submit(b"RETURN 'hint value';\r", b"Alice");
+
+    let hinted = shell.send_expect(b"RETURN 'h", b"int value';", EXPECT_TIMEOUT);
+    assert!(
+        has_sgr_hint_dim(&hinted),
+        "history hint is not dimmed: {}",
+        shell.output()
+    );
+    assert!(
+        !has_sgr_bright_white(&hinted),
+        "history hint used bright white: {}",
+        shell.output()
+    );
+    let hinted_text = plain_text(&hinted);
+    assert!(
+        hinted_text.contains("int value';"),
+        "history hint did not appear: {}",
+        shell.output()
+    );
+
+    let cleared =
+        shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    assert!(
+        String::from_utf8_lossy(&cleared).contains("input cleared"),
+        "Ctrl-C did not clear the input: {}",
+        shell.output()
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_ctrl_c_clears_the_whole_multiline_buffer() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "ctrlc", &[], &[]);
+    let runs_before = stub.run_count();
+
+    shell.send_expect(b"RETURN", b"RETURN", EXPECT_TIMEOUT);
+    shell.send_expect(b"\r", b"                     ... ", EXPECT_TIMEOUT);
+    shell.send_expect(b"1 +", b"... 1 +", EXPECT_TIMEOUT);
+    let cleared =
+        shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    assert!(
+        String::from_utf8_lossy(&cleared).contains("input cleared"),
+        "Ctrl-C did not clear the multiline input: {}",
+        shell.output()
+    );
+    assert_eq!(
+        stub.run_count(),
+        runs_before,
+        "Ctrl-C executed the cleared multiline statement"
+    );
+
+    shell.submit(b"RETURN 5;\r", b"Alice");
+    assert_eq!(stub.run_count(), runs_before + 1);
+    let history = shell.quit().1;
+    assert_eq!(
+        history, "RETURN 5;\n",
+        "Ctrl-C left buffered multiline input behind: {history:?}"
+    );
+}
+
+#[test]
+fn pty_completion_menu_left_right_close_and_move_cursor() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "menu", &[], &[]);
+
+    shell.send_expect(b":p", b":p", EXPECT_TIMEOUT);
+    let menu = shell.send_expect_all(b"\t", &[b"rofile", b"arams"], EXPECT_TIMEOUT);
+    let menu_text = plain_text(&menu);
+    assert!(
+        menu_text.contains("rofile") && menu_text.contains("arams"),
+        "completion menu did not open: {}",
+        shell.output()
+    );
+    shell.send_expect(b"\x1b[Cx", b":px", EXPECT_TIMEOUT);
+    let output = shell.submit(b"\r", b"unknown meta-command `:px`");
+    assert!(
+        plain_text(&output).contains("unknown meta-command `:px`"),
+        "Right did not close the menu and stay in the buffer: {}",
+        shell.output()
+    );
+
+    shell.send_expect(b":p", b":p", EXPECT_TIMEOUT);
+    shell.send_expect_all(b"\t", &[b"rofile", b"arams"], EXPECT_TIMEOUT);
+    shell.send_expect(b"\x1b[Dx", b":xp", EXPECT_TIMEOUT);
+    let output = shell.submit(b"\r", b"unknown meta-command `:xp`");
+    assert!(
+        plain_text(&output).contains("unknown meta-command `:xp`"),
+        "Left did not close the menu and move the cursor in the buffer: {}",
+        shell.output()
+    );
+    shell.quit();
+}
+
+fn assert_color_disabled(name: &str, args: &[&str], env: &[(&str, &str)]) {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, name, args, env);
+    shell.submit(b"RETURN 'hint value';\r", b"Alice");
+    let hinted = shell.send_expect(b"RETURN 'h", b"int value';", EXPECT_TIMEOUT);
+    assert!(
+        !has_sgr_hint_dim(&hinted) && !has_sgr_bright_white(&hinted),
+        "hint emitted colour with colour disabled: {}",
+        shell.output()
+    );
+    assert!(
+        !has_non_reset_sgr(&shell.seen),
+        "SGR colour was emitted with colour disabled: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_color_never_and_no_color_each_emit_no_color_sgr() {
+    assert_color_disabled("color-never", &["--color", "never"], &[]);
+    assert_color_disabled("no-color", &[], &[("NO_COLOR", "1")]);
+}
+
+fn assert_dumb_term(name: &str, term: Option<&str>) {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn_with_term(&stub, name, term, &[], &[]);
+    assert!(
+        !shell.seen.windows(8).any(|window| window == b"\x1b[?2004h"),
+        "bracketed paste was enabled for TERM {term:?}: {}",
+        shell.output()
+    );
+    assert!(
+        !shell.seen.windows(6).any(|window| window == b"\x1b]133;"),
+        "OSC 133 click markers were enabled for TERM {term:?}: {}",
+        shell.output()
+    );
+    shell.submit(b"RETURN 7;\r", b"Alice");
+    assert!(
+        !shell.seen.windows(8).any(|window| window == b"\x1b[?2004h"),
+        "bracketed paste was enabled for TERM {term:?}: {}",
+        shell.output()
+    );
+    assert!(
+        !shell.seen.windows(6).any(|window| window == b"\x1b]133;"),
+        "OSC 133 click markers were enabled for TERM {term:?}: {}",
+        shell.output()
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_dumb_and_unset_term_omit_bracketed_paste_and_osc133() {
+    assert_dumb_term("term-dumb", Some("dumb"));
+    assert_dumb_term("term-unset", None);
+}
+
+#[test]
+fn pty_ctrl_d_on_empty_prompt_exits_and_rolls_back_transaction() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "ctrld-exit", &[], &[]);
+    let runs_before = stub.run_count();
+    shell.submit(b":begin\r", b"transaction: open");
+    assert_eq!(stub.stub.begin_count(), 1, "BEGIN frame was not sent");
+
+    let (clean, text, _history) = shell.finish(b"\x04", EXPECT_TIMEOUT);
+    assert!(
+        clean,
+        "Ctrl-D on an empty prompt did not exit cleanly: {text}"
+    );
+    assert!(
+        text.ends_with('\n'),
+        "Ctrl-D exit did not terminate the prompt line with a newline: {text:?}"
+    );
+    let plain = plain_text(text.as_bytes());
+    assert!(
+        plain
+            .lines()
+            .any(|line| line == "warning: rolling back the open transaction"),
+        "Ctrl-D did not print the rollback warning on its own line: {plain:?}"
+    );
+    assert_eq!(stub.run_count(), runs_before, "Ctrl-D executed a statement");
+    assert_eq!(
+        stub.rollback_count(),
+        1,
+        "Ctrl-D exit did not send a Bolt ROLLBACK frame"
+    );
+}
+
+#[test]
+fn pty_ctrl_d_keeps_unfinished_buffer_then_ctrl_c_and_ctrl_d_exit() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "ctrld-buffer", &[], &[]);
+    let runs_before = stub.run_count();
+
+    shell.send_expect(b"RETURN", b"RETURN", EXPECT_TIMEOUT);
+    shell.send_expect(b"\r", b"                     ... ", EXPECT_TIMEOUT);
+
+    let after_ctrl_d = shell.send_expect(b"\x041", b"... 1", EXPECT_TIMEOUT);
+    assert!(
+        plain_text(&after_ctrl_d).contains("... 1"),
+        "Ctrl-D did not leave the unfinished buffer intact: {}",
+        shell.output()
+    );
+    assert_eq!(
+        stub.run_count(),
+        runs_before,
+        "Ctrl-D executed the unfinished statement"
+    );
+
+    let cleared =
+        shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    assert!(
+        String::from_utf8_lossy(&cleared).contains("input cleared"),
+        "Ctrl-C did not clear the unfinished buffer: {}",
+        shell.output()
+    );
+    let (clean, text, _history) = shell.finish(b"\x04", EXPECT_TIMEOUT);
+    assert!(clean, "Ctrl-D after Ctrl-C did not exit cleanly: {text}");
+    assert_eq!(
+        stub.run_count(),
+        runs_before,
+        "clearing the buffer executed a statement"
+    );
+}
+
+#[test]
+fn pty_ctrl_d_deletes_mid_line_char() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "ctrld-edit", &[], &[]);
+
+    shell.send_expect(b"RETURN 1a;", b"RETURN 1a;", EXPECT_TIMEOUT);
+    let after_delete = shell.send_expect(b"\x1b[D\x1b[D\x04", b"RETURN 1;", EXPECT_TIMEOUT);
+    assert!(
+        plain_text(&after_delete).contains("RETURN 1;"),
+        "Ctrl-D before the end of the line did not delete the character under the cursor: {}",
+        shell.output()
+    );
+    shell.send_expect(b"2", b"RETURN 12;", EXPECT_TIMEOUT);
+    shell.submit(b"\r", b"Alice");
+
+    let history = shell.quit().1;
+    assert_eq!(
+        history, "RETURN 12;\n",
+        "edited statement was not saved exactly: {history:?}"
+    );
+}

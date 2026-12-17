@@ -23,6 +23,7 @@ struct StubCounters {
     discard_count: Arc<AtomicUsize>,
     begin_count: Arc<AtomicUsize>,
     commit_count: Arc<AtomicUsize>,
+    rollback_count: Arc<AtomicUsize>,
     hello_count: Arc<AtomicUsize>,
 }
 
@@ -57,6 +58,7 @@ impl BoltStubServer {
             discard_count: Arc::new(AtomicUsize::new(0)),
             begin_count: Arc::new(AtomicUsize::new(0)),
             commit_count: Arc::new(AtomicUsize::new(0)),
+            rollback_count: Arc::new(AtomicUsize::new(0)),
             hello_count: Arc::new(AtomicUsize::new(0)),
         };
         let connection_count = Arc::new(AtomicUsize::new(0));
@@ -118,6 +120,11 @@ impl BoltStubServer {
     /// Returns the total number of Bolt `COMMIT` messages received by this stub server.
     pub fn commit_count(&self) -> usize {
         self.counters.commit_count.load(Ordering::SeqCst)
+    }
+
+    /// Returns the total number of Bolt `ROLLBACK` messages received by this stub server.
+    pub fn rollback_count(&self) -> usize {
+        self.counters.rollback_count.load(Ordering::SeqCst)
     }
 
     /// Returns the total number of TCP connections accepted by this stub server.
@@ -272,6 +279,7 @@ impl BoltStubServer {
                     }
                     0x13 => {
                         // ROLLBACK request
+                        counters.rollback_count.fetch_add(1, Ordering::SeqCst);
                         in_transaction = false;
                         active_qid = None;
                         first_pull_pending = false;

@@ -46,7 +46,7 @@ reedline = { version = "=0.48.0", optional = true }
 nu-ansi-term = { version = "0.50", optional = true }
 
 [dev-dependencies]
-voyager-drivers = { workspace = true, features = ["test-utils"] }
+voyager-drivers = { workspace = true, features = ["test-utils", "testkit"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 portable-pty = "0.9"

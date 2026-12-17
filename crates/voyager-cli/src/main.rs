@@ -289,11 +289,19 @@ enum Commands {
     #[command(
         long_about = "Start an interactive multi-engine REPL with history, highlighting and schema autocomplete\n\n\
                       Connects with the same URI, profile and credential flags as exec, then reads \
-                      statements until a line ends with `;` outside strings and comments (multiline \
-                      editing otherwise). Ctrl-C cancels a running query or clears the prompt, and \
-                      Ctrl-D exits. History is stored per profile under the platform data directory \
-                      (never in the project), with mode 0600, and lines that look like they contain \
-                      credentials are not recorded.\n\n\
+                      statements until a line ends with `;` outside strings and comments; otherwise \
+                      the whole statement stays in one multiline buffer with a `...` continuation \
+                      prompt, earlier lines stay editable with the arrow keys (Up/Down recall history \
+                      only from the first or last line of the statement), and on terminals that \
+                      support bracketed paste (TERM set and not `dumb`) pasted multiline text runs \
+                      only when submitted while copy and paste use the terminal's own shortcuts. \
+                      Ctrl-C cancels a running query or clears the current input; Ctrl-D exits on an \
+                      empty prompt and deletes the character under the cursor when text remains, so \
+                      because an unfinished statement stays in the editor, press Ctrl-C to discard \
+                      it, then Ctrl-D. History is stored per profile under the platform data \
+                      directory (never in the project), with mode 0600, each statement is stored as \
+                      one entry, and statements that look like they contain credentials are not \
+                      recorded.\n\n\
                       Meta-commands: :schema :labels :rels :indexes :profile :format :params \
                       :begin :commit :rollback :compile :explain :timing :limit :export :refresh \
                       :help :quit. Run :help inside the shell for usage. Schema autocomplete uses \
