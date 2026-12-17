@@ -14,8 +14,21 @@ import time
 import uuid
 
 import pytest
-from conftest import get_test_host
-from voyager_ogm import AsyncSession, Query, ReadOnlyViolation, Session, col, fn, lit
+from conftest import (
+    close_vendor_bolt_driver_without_goodbye,
+    close_vendor_bolt_driver_without_goodbye_async,
+    get_test_host,
+)
+from voyager_ogm import (
+    AsyncSession,
+    Query,
+    ReadOnlyViolation,
+    Session,
+    VoyagerError,
+    col,
+    fn,
+    lit,
+)
 from voyager_ogm.bridge import AsyncNeo4jBoltTransaction, Neo4jBoltTransaction
 
 pytestmark = pytest.mark.live
@@ -100,6 +113,18 @@ def test_live_sync_direct_transaction_read_only_rejects_writes(
     _require_port(port, name)
     import neo4j
 
+    if name == "falkordb-bolt":
+        driver = neo4j.GraphDatabase.driver(f"bolt://{HOST}:{port}", auth=auth)
+        try:
+            with pytest.raises(VoyagerError) as exc_info:
+                Neo4jBoltTransaction(driver, read_only=True)
+            assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+            assert "Bolt" in str(exc_info.value)
+            assert "ROLLBACK" in str(exc_info.value)
+        finally:
+            close_vendor_bolt_driver_without_goodbye(driver)
+        return
+
     label = f"zz_b630_SyncTx_{uuid.uuid4().hex[:8]}"
     create = Query.create().node("n", labels=[label])
     delete = Query.match("n", labels=[label]).delete("n")
@@ -144,6 +169,30 @@ async def test_live_async_direct_transaction_read_only_rejects_writes(
 ) -> None:
     _require_port(port, name)
     import neo4j
+
+    if name == "falkordb-bolt":
+        driver = neo4j.AsyncGraphDatabase.driver(f"bolt://{HOST}:{port}", auth=auth)
+        session = driver.session(default_access_mode=neo4j.WRITE_ACCESS)
+        raw_tx = None
+        try:
+            raw_tx = await session.begin_transaction()
+            with pytest.raises(VoyagerError) as exc_info:
+                AsyncNeo4jBoltTransaction(
+                    session,
+                    raw_tx,
+                    read_only=True,
+                    driver=driver,
+                    server_product="FalkorDB",
+                )
+            assert exc_info.value.code == "UNSUPPORTED_FEATURE"
+            assert "Bolt" in str(exc_info.value)
+            assert "ROLLBACK" in str(exc_info.value)
+        finally:
+            if raw_tx is not None:
+                await raw_tx.rollback()
+            await session.close()
+            await close_vendor_bolt_driver_without_goodbye_async(driver)
+        return
 
     label = f"zz_b630_AsyncTx_{uuid.uuid4().hex[:8]}"
     create = Query.create().node("n", labels=[label])

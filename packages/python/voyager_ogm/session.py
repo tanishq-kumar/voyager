@@ -2753,6 +2753,11 @@ class _SessionBase:
                 self._server_product_probed = True
                 self._last_probe_error = None
                 return
+            cached_info = getattr(self._bridge, "_server_info_cache", None)
+            if isinstance(cached_info, ServerInfo):
+                self._remember_server_info(cached_info)
+                if self._server_product_probed:
+                    return
             bridge_engine = getattr(self._bridge, "engine", None)
             if isinstance(bridge_engine, str) and bridge_engine.strip().lower() == "memgraph":
                 self._server_product = "Memgraph"

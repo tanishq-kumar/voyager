@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import socket
 
@@ -27,6 +28,56 @@ def is_port_open(host: str, port: int, timeout: float = 0.5) -> bool:
             return True
     except OSError:
         return False
+
+
+def close_vendor_bolt_driver_without_goodbye(driver: object) -> None:
+    """Closes a vendor Bolt driver without sending ``GOODBYE``.
+
+    FalkorDB's 4.x Bolt listener stops accepting new connections after a
+    ``GOODBYE`` frame, so live tests kill pooled connections before closing.
+    """
+    pool = getattr(driver, "_pool", None)
+    connections = getattr(pool, "connections", None)
+    if isinstance(connections, dict):
+        for bucket in list(connections.values()):
+            try:
+                items = list(bucket)
+            except TypeError:
+                continue
+            for connection in items:
+                kill = getattr(connection, "kill", None)
+                if callable(kill):
+                    try:
+                        kill()
+                    except OSError:
+                        continue
+    close = getattr(driver, "close", None)
+    if callable(close):
+        close()
+
+
+async def close_vendor_bolt_driver_without_goodbye_async(driver: object) -> None:
+    """Asynchronously closes a vendor Bolt driver without sending ``GOODBYE``."""
+    pool = getattr(driver, "_pool", None)
+    connections = getattr(pool, "connections", None)
+    if isinstance(connections, dict):
+        for bucket in list(connections.values()):
+            try:
+                items = list(bucket)
+            except TypeError:
+                continue
+            for connection in items:
+                kill = getattr(connection, "kill", None)
+                if callable(kill):
+                    try:
+                        kill()
+                    except OSError:
+                        continue
+    close = getattr(driver, "close", None)
+    if callable(close):
+        close_result = close()
+        if inspect.isawaitable(close_result):
+            await close_result
 
 
 def neo4j_edition(driver) -> str:
