@@ -2610,6 +2610,7 @@ impl AsyncConnection for PostgresConnection {
         ServerInfo {
             product: Some(product.to_string()),
             version,
+            module_version: None,
             protocol_version: Some("3.0".to_string()),
             agent: None,
         }

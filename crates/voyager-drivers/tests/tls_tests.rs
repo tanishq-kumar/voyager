@@ -732,6 +732,65 @@ mod tls_enabled {
         );
     }
 
+    #[tokio::test]
+    async fn redis_falkordb_tls_and_prefixed_uris_read_module_list_fallback() {
+        let pki = pki();
+        let ca = url_path(&pki.ca_file);
+        let acceptor = acceptor(&pki, false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let module_commands = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&module_commands);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let Ok(mut stream) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let mut first = true;
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        let text = String::from_utf8_lossy(&buf[..n]).to_ascii_uppercase();
+                        let reply: &[u8] = if first {
+                            b"%3\r\n$6\r\nserver\r\n$5\r\nredis\r\n$7\r\nversion\r\n$6\r\n8.10.2\r\n$5\r\nproto\r\n:3\r\n"
+                        } else if text.contains("MODULE") {
+                            recorded.lock().push("MODULE LIST".to_string());
+                            b"*1\r\n%2\r\n$4\r\nname\r\n$5\r\ngraph\r\n$3\r\nver\r\n:60004\r\n"
+                        } else {
+                            b"+OK\r\n"
+                        };
+                        first = false;
+                        if stream.write_all(reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        for prefix in ["", "voyager:", "voyager+native:", "vn:", "voyager-drivers:"] {
+            module_commands.lock().clear();
+            let uri = format!("{prefix}falkordbs://localhost:{port}/zz_g?tls_ca_file={ca}");
+            let mut conn = redis(uri.clone())
+                .await
+                .unwrap_or_else(|error| panic!("{uri}: {error}"));
+            let info = AsyncConnection::server_info(&conn);
+            assert_eq!(info.product.as_deref(), Some("FalkorDB"), "{uri}");
+            assert_eq!(info.module_version.as_deref(), Some("6.0.4"), "{uri}");
+            assert_eq!(info.version.as_deref(), Some("8.10.2"), "{uri}");
+            assert!(
+                !module_commands.lock().is_empty(),
+                "{uri}: MODULE LIST was not sent"
+            );
+            let _ = conn.close().await;
+        }
+    }
+
     // ---------------------------------------------------------------------------
     // PostgreSQL sslmode
     // ---------------------------------------------------------------------------

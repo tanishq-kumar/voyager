@@ -2966,6 +2966,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncConnection for BoltCo
         ServerInfo {
             product,
             version,
+            module_version: None,
             protocol_version,
             agent,
         }

@@ -27,6 +27,7 @@ from voyager_ogm import (
     Session,
     VectorProperty,
     alias,
+    compile_query_from_spec,
     fn,
     ident,
     label,
@@ -293,6 +294,13 @@ q_call_sub = (
     Query.match_node("p", labels=["Person"])
     .call_subquery(call_body, import_vars=call_imports)
     .return_("next_age")
+)
+
+spec_compiled = compile_query_from_spec(
+    {"spec_version": 1, "spec_revision": 1},
+    "falkordb",
+    engine="falkordb",
+    engine_version="6.0.4",
 )
 unit_body: Query = Query.create().node(None, ["Event"])
 q_call_sub_tx = Query.call_subquery(

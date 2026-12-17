@@ -44,6 +44,7 @@ use crate::cache::global_query_cache;
 use crate::compile::{CompileOptions, Dialect, compile_with_warnings};
 use crate::error::ErrorCode;
 use crate::optimizer::OptimizationLevel;
+use crate::schema_diff::EngineTarget;
 use crate::scope::projection_column_name;
 use crate::spec::{SPEC_REVISION, SPEC_VERSION};
 use crate::visitor::CompiledQuery;
@@ -146,6 +147,10 @@ pub struct SpecCompileOptions {
     pub optimization_level: String,
     /// Whether to reuse the global compiled-query cache.
     pub use_cache: bool,
+    /// Optional target engine profile for engine-specific compile guards.
+    pub engine: Option<EngineTarget>,
+    /// Optional server version used by version-gated engine guards.
+    pub engine_version: Option<String>,
 }
 
 impl Default for SpecCompileOptions {
@@ -155,6 +160,8 @@ impl Default for SpecCompileOptions {
             optimize: true,
             optimization_level: "standard".to_string(),
             use_cache: true,
+            engine: None,
+            engine_version: None,
         }
     }
 }
@@ -6185,11 +6192,16 @@ pub fn compile(
 
     let cache_key = if options.use_cache {
         Some(format!(
-            "{}:{}:{}:{:?}",
+            "{}:{}:{}:{:?}:{}:{}",
             parsed_dialect.canonical_name(),
             options.graph_name.as_deref().unwrap_or(""),
             serde_json::to_string(spec).unwrap_or_default(),
-            optimization_level
+            optimization_level,
+            options
+                .engine
+                .map(|engine| engine.as_str())
+                .unwrap_or_default(),
+            options.engine_version.as_deref().unwrap_or("")
         ))
     } else {
         None
@@ -6209,6 +6221,8 @@ pub fn compile(
     let compile_options = CompileOptions {
         graph_name: options.graph_name.clone(),
         optimization_level,
+        engine: options.engine,
+        engine_version: options.engine_version.clone(),
         ..CompileOptions::default()
     };
 
@@ -6247,6 +6261,8 @@ pub fn compile_with_report(
         graph_name: options.graph_name.clone(),
         optimization_level,
         collect_optimization_report: true,
+        engine: options.engine,
+        engine_version: options.engine_version.clone(),
         ..CompileOptions::default()
     };
 

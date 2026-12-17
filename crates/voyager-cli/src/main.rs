@@ -251,8 +251,15 @@ enum Commands {
                       not inspected, so protected is a guardrail, not a sandbox.\n\n\
                       --engine <name> selects the engine profile used to compile --spec input for \
                       engine-specific guards (postgres19, duckpgq, age, neo4j_community, \
-                      neo4j_enterprise, memgraph, falkordb); when omitted on a Bolt connection, \
-                      exec detects the server product and targets Memgraph automatically.\n\n\
+                      neo4j_enterprise, memgraph, falkordb); when omitted on a Bolt or Redis \
+                      connection, exec detects the server product and targets Memgraph or \
+                      FalkorDB automatically and passes the detected server version. With \
+                      --engine falkordb and no --engine-version, exec still connects and passes the \
+                      version detected from the connection. --engine-version <x.y.z> supplies an \
+                      explicit server version for version-gated guards in MAJOR.MINOR.PATCH digits \
+                      with optional leading v (requires --engine; invalid formats exit 2). The \
+                      engine guards inspect only --spec input compiled by Voyager: raw --query/\
+                      --file text and --compiled input are sent as written and are not inspected.\n\n\
                       --timeout bounds the query, and Ctrl-C cancels it and exits 130.",
         after_help = EXIT_HELP
     )]
@@ -280,8 +287,15 @@ enum Commands {
                       plan object (Neo4j, PostgreSQL, Apache AGE, SQL/PGQ), Memgraph keeps its plan \
                       lines as strings, and FalkorDB contributes its one text element; no plan \
                       is []. --engine <name> selects the engine profile used to compile --spec \
-                      input for engine-specific guards; when omitted on a Bolt connection, explain \
-                      detects the server product and targets Memgraph automatically.",
+                      input for engine-specific guards; when omitted on a Bolt or Redis connection, \
+                      explain detects the server product and targets Memgraph or FalkorDB \
+                      automatically and passes the detected server version. With --engine falkordb \
+                      and no --engine-version, explain still connects and passes the version detected \
+                      from the connection; --engine-version <x.y.z> supplies an explicit version \
+                      in MAJOR.MINOR.PATCH digits with optional leading v (requires --engine; \
+                      invalid formats exit 2). The engine guards inspect only --spec input compiled by \
+                      Voyager: raw --query/--file text and --compiled input are sent as written and \
+                      are not inspected.",
         after_help = EXIT_HELP
     )]
     Explain(exec_cmd::ExplainArgs),
@@ -305,9 +319,11 @@ enum Commands {
                       recorded.\n\n\
                       Meta-commands: :schema :labels :rels :indexes :profile :format :params \
                       :begin :commit :rollback :compile :explain :timing :limit :export :refresh \
-                      :help :quit. Run :help inside the shell for usage. Schema autocomplete uses \
-                      catalog introspection with sample_size = 0 on connect and on :refresh, so it \
-                      never scans graph data.\n\n\
+                      :help :quit. Run :help inside the shell for usage. :compile applies the \
+                      connected engine guards (detected Memgraph/FalkorDB product and FalkorDB \
+                      graph module version) like exec --spec. Schema autocomplete uses catalog \
+                      introspection with sample_size = 0 on connect and on :refresh, so it never \
+                      scans graph data.\n\n\
                       Shell requires an interactive terminal; with piped stdin or stdout it fails \
                       immediately with a usage error pointing at `voyager exec`. A build without the \
                       shell Cargo feature keeps the subcommand but reports that support is missing.",
@@ -326,8 +342,14 @@ enum Commands {
                       an engine profile for engine-specific compile guards (for example memgraph \
                       refuses zoned time literals, offset-less localtime shapes outside HH:MM:SS, \
                       exactly 3 or 6 fractional digits, and durations outside its optional day plus \
-                      ordered hour/minute/second grammar with UNSUPPORTED_FEATURE); leaving it \
-                      unset keeps dialect emission unchanged.",
+                      ordered hour/minute/second grammar with UNSUPPORTED_FEATURE; falkordb refuses \
+                      a UNION inside a CALL { ... } subquery with UNSUPPORTED_FEATURE unless \
+                      --engine-version names a fixed release such as 4.24.0 or 6.0.4, and refuses \
+                      it without --engine-version because offline compilation has no server version); \
+                      --engine-version <x.y.z> supplies the server version for version-gated guards \
+                      in MAJOR.MINOR.PATCH digits with optional leading v and requires --engine \
+                      (an invalid format exits 2); leaving --engine unset keeps dialect emission \
+                      unchanged.",
         after_help = EXIT_HELP
     )]
     Compile {
@@ -357,6 +379,10 @@ enum Commands {
         /// Target engine profile for engine-specific compile guards (postgres19, duckpgq, age, neo4j_community, neo4j_enterprise, memgraph, falkordb)
         #[arg(long, value_name = "ENGINE")]
         engine: Option<String>,
+
+        /// Server version for version-gated engine guards in MAJOR.MINOR.PATCH digits with optional leading v (for example 4.24.0 or v6.0.4); requires --engine
+        #[arg(long, value_name = "VERSION", requires = "engine")]
+        engine_version: Option<String>,
 
         /// Run the AST optimiser at `standard`, overriding `[defaults] optimization_level`
         #[arg(long, conflicts_with_all = ["no_optimize", "optimization_level"])]
@@ -860,6 +886,7 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
             explain_optimizations,
             graph_name,
             engine,
+            engine_version,
             optimize,
             no_optimize,
             optimization_level,
@@ -872,6 +899,7 @@ async fn run(cli: Cli, out: &OutputWriter) -> Result<(), Failure> {
                 explain_optimizations,
                 graph_name,
                 engine,
+                engine_version,
                 optimize_flag: if optimize {
                     Some(true)
                 } else if no_optimize {
@@ -938,6 +966,7 @@ struct CompileRequest {
     explain_optimizations: bool,
     graph_name: Option<String>,
     engine: Option<String>,
+    engine_version: Option<String>,
     optimize_flag: Option<bool>,
     optimization_level: Option<String>,
     env_file: Option<PathBuf>,
@@ -1060,6 +1089,10 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
         .as_deref()
         .map(|raw| exec_cmd::parse_engine_target("compile", raw))
         .transpose()?;
+    let engine_version = req.engine_version;
+    if let Some(version) = engine_version.as_deref() {
+        exec_cmd::validate_engine_version_arg("compile", version)?;
+    }
     let cli_single_or_multi = req.dialect.clone();
     let cfg = voyager_ogm::config::load_project_config(&voyager_ogm::config::ConfigLoadOptions {
         env_file: req.env_file,
@@ -1088,6 +1121,7 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
         optimize,
         optimization_level,
         use_cache: !explain_optimizations,
+        ..SpecCompileOptions::default()
     };
 
     if dialects.len() == 1 {
@@ -1101,7 +1135,10 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
                     options.optimize,
                     &options.optimization_level,
                     true,
-                    engine,
+                    EngineSelection {
+                        engine,
+                        version: engine_version.as_deref(),
+                    },
                 )
             } else {
                 compile_with_report(&parsed.spec, parsed_dialect.canonical_name(), &options)
@@ -1123,7 +1160,10 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
                     options.optimize,
                     &options.optimization_level,
                     false,
-                    engine,
+                    EngineSelection {
+                        engine,
+                        version: engine_version.as_deref(),
+                    },
                 )
                 .map(|(result, _)| result)
             } else {
@@ -1177,7 +1217,10 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
                 options.optimize,
                 &options.optimization_level,
                 explain_optimizations,
-                engine,
+                EngineSelection {
+                    engine,
+                    version: engine_version.as_deref(),
+                },
             )
             .map(|(result, report)| {
                 if explain_optimizations {
@@ -1244,6 +1287,11 @@ fn run_compile(req: CompileRequest, out: &OutputWriter) -> Result<(), Failure> {
     Ok(())
 }
 
+pub(crate) struct EngineSelection<'a> {
+    pub(crate) engine: voyager_ogm::schema_diff::EngineTarget,
+    pub(crate) version: Option<&'a str>,
+}
+
 fn compile_spec_value_with_engine(
     spec: &Value,
     dialect: &Dialect,
@@ -1251,7 +1299,7 @@ fn compile_spec_value_with_engine(
     optimize: bool,
     optimization_level: &str,
     collect_report: bool,
-    engine: voyager_ogm::schema_diff::EngineTarget,
+    engine: EngineSelection<'_>,
 ) -> Result<
     (
         voyager_ogm::spec::SpecCompileResult,
@@ -1259,39 +1307,20 @@ fn compile_spec_value_with_engine(
     ),
     voyager_ogm::spec::SpecError,
 > {
-    let level = if optimize {
-        voyager_ogm::OptimizationLevel::from_str_opt(optimization_level)
-    } else {
-        voyager_ogm::OptimizationLevel::None
+    let options = SpecCompileOptions {
+        graph_name,
+        optimize,
+        optimization_level: optimization_level.to_string(),
+        use_cache: false,
+        engine: Some(engine.engine),
+        engine_version: engine.version.map(str::to_string),
     };
-    let builder = build_query(spec)?;
-    let mut options = voyager_ogm::CompileOptions::default()
-        .with_optimization_level(level)
-        .with_optimization_report(collect_report)
-        .with_engine(engine);
-    if let Some(graph_name) = graph_name {
-        options = options.with_graph_name(graph_name);
-    }
-    let map_error = |error: voyager_ogm::Error| {
-        voyager_ogm::spec::SpecError::new(error.code(), Some(String::new()), error.to_string())
-    };
+    let dialect_name = dialect.canonical_name();
     if collect_report {
-        let (compiled, report) =
-            voyager_ogm::compile_with_report(builder, dialect.clone(), &options)
-                .map_err(map_error)?;
-        let warnings = compiled.warnings.clone();
-        Ok((
-            voyager_ogm::spec::SpecCompileResult { compiled, warnings },
-            report,
-        ))
+        compile_with_report(spec, dialect_name, &options)
     } else {
-        let compiled =
-            voyager_ogm::compile(builder, dialect.clone(), &options).map_err(map_error)?;
-        let warnings = compiled.warnings.clone();
-        Ok((
-            voyager_ogm::spec::SpecCompileResult { compiled, warnings },
-            voyager_ogm::OptimizationReport::default(),
-        ))
+        compile(spec, dialect_name, &options)
+            .map(|result| (result, voyager_ogm::OptimizationReport::default()))
     }
 }
 
@@ -1955,6 +1984,7 @@ struct ProbeReport {
     /// Negotiated protocol detail (for example `Bolt v5.26`).
     protocol_detail: String,
     server_version: Option<String>,
+    module_version: Option<String>,
     latency: Duration,
     pgq_supported: Option<bool>,
     /// Non-fatal findings printed as `warning:` lines; the connection itself is healthy.
@@ -2108,6 +2138,7 @@ async fn build_generic_probe_report(
         DatabaseProtocol::DuckDb => "DuckDB".to_string(),
     };
     let server_version = info.agent.or(info.version);
+    let module_version = info.module_version;
     let latency = measure_ping(connection).await?;
     let _ = connection.close().await;
 
@@ -2116,6 +2147,7 @@ async fn build_generic_probe_report(
         protocol: exec_cmd::protocol_label(parsed.protocol),
         protocol_detail,
         server_version,
+        module_version,
         latency,
         pgq_supported,
         warnings,
@@ -2174,6 +2206,9 @@ fn print_connection_report(
         if let Some(pgq) = report.pgq_supported {
             payload["pgq_supported"] = Value::Bool(pgq);
         }
+        if let Some(module_version) = &report.module_version {
+            payload["module_version"] = Value::String(module_version.clone());
+        }
         out.json(&payload);
         return;
     }
@@ -2201,6 +2236,9 @@ fn print_connection_report(
             .clone()
             .unwrap_or_else(|| "unavailable".to_string()),
     ));
+    if let Some(module_version) = &report.module_version {
+        rows.push(("module version", module_version.clone()));
+    }
     rows.push(("dialect", target.effective_dialect.clone()));
     if let Some(pgq) = report.pgq_supported {
         rows.push((

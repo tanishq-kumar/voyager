@@ -59,6 +59,9 @@ pub(crate) struct ExecArgs {
     /// Engine profile used when compiling `--spec` input (or detected from the connection when omitted)
     #[arg(long, value_name = "ENGINE")]
     engine: Option<String>,
+    /// Server version for version-gated engine guards in MAJOR.MINOR.PATCH digits with optional leading v (for example 4.24.0 or v6.0.4); requires --engine
+    #[arg(long, value_name = "VERSION", requires = "engine")]
+    engine_version: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -104,6 +107,9 @@ pub(crate) struct ExplainArgs {
     /// Engine profile used when compiling `--spec` input (or detected from the connection when omitted)
     #[arg(long, value_name = "ENGINE")]
     engine: Option<String>,
+    /// Server version for version-gated engine guards in MAJOR.MINOR.PATCH digits with optional leading v (for example 4.24.0 or v6.0.4); requires --engine
+    #[arg(long, value_name = "VERSION", requires = "engine")]
+    engine_version: Option<String>,
     /// Print the plan with PROFILE / EXPLAIN ANALYZE / GRAPH.PROFILE (executes the statement)
     #[arg(long)]
     analyze: bool,
@@ -365,9 +371,24 @@ pub(crate) async fn run_exec(
         .as_deref()
         .map(|raw| parse_engine_target("exec", raw))
         .transpose()?;
+    let explicit_engine_version = args.engine_version.as_deref();
+    if let Some(version) = explicit_engine_version {
+        validate_engine_version_arg("exec", version)?;
+    }
     let resolved = resolve_connection("exec", &args.connection, &args.guardrails, env_file, out)?;
-    let (input, parsed_spec) =
-        resolve_input_with_spec("exec", &args.input, &resolved.cfg, out, explicit_engine)?;
+    let can_detect_version = matches!(
+        resolved.parsed.protocol,
+        DatabaseProtocol::Bolt | DatabaseProtocol::Redis
+    );
+    let (input, parsed_spec) = resolve_input_with_spec(
+        "exec",
+        &args.input,
+        &resolved.cfg,
+        out,
+        explicit_engine,
+        explicit_engine_version,
+        can_detect_version,
+    )?;
     enforce_exec_governance(&resolved, &input)?;
     if resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::DuckDb {
         return Err(Failure::new(
@@ -406,7 +427,12 @@ pub(crate) async fn run_exec(
     )
     .map_err(|error| net_failure("exec", error))?;
 
-    if needs_spec_engine_detection(&resolved, explicit_engine, parsed_spec.as_ref()) {
+    if needs_spec_engine_detection(
+        &resolved,
+        explicit_engine,
+        explicit_engine_version,
+        parsed_spec.as_ref(),
+    ) {
         let info = match client.server_info().await {
             Ok(info) => info,
             Err(error) => {
@@ -414,10 +440,16 @@ pub(crate) async fn run_exec(
                 return Err(net_failure("exec", error));
             }
         };
-        if let Some(engine) = memgraph_engine_from_info(&resolved, &info)
-            && let Some(parsed_spec) = parsed_spec.as_ref()
-            && let Err(failure) =
-                validate_spec_for_detected_engine(parsed_spec, &resolved.cfg, out, engine)
+        if let Some(parsed_spec) = parsed_spec.as_ref()
+            && let Err(failure) = validate_post_connect_spec(
+                "exec",
+                &resolved,
+                parsed_spec,
+                out,
+                explicit_engine,
+                explicit_engine_version,
+                PostConnectServerInfo::known(&info),
+            )
         {
             let _ = client.close().await;
             return Err(failure);
@@ -514,10 +546,25 @@ pub(crate) async fn run_explain(
         .as_deref()
         .map(|raw| parse_engine_target("explain", raw))
         .transpose()?;
+    let explicit_engine_version = args.engine_version.as_deref();
+    if let Some(version) = explicit_engine_version {
+        validate_engine_version_arg("explain", version)?;
+    }
     let resolved =
         resolve_connection("explain", &args.connection, &args.guardrails, env_file, out)?;
-    let (input, parsed_spec) =
-        resolve_input_with_spec("explain", &args.input, &resolved.cfg, out, explicit_engine)?;
+    let can_detect_version = matches!(
+        resolved.parsed.protocol,
+        DatabaseProtocol::Bolt | DatabaseProtocol::Redis
+    );
+    let (input, parsed_spec) = resolve_input_with_spec(
+        "explain",
+        &args.input,
+        &resolved.cfg,
+        out,
+        explicit_engine,
+        explicit_engine_version,
+        can_detect_version,
+    )?;
     enforce_analyze_governance(&resolved, "explain", &input, args.analyze)?;
 
     let timeout = args.timeout.as_deref().map(parse_duration).transpose()?;
@@ -533,6 +580,21 @@ pub(crate) async fn run_explain(
         options = options.with_read_only(true);
     }
 
+    let spec_check = if needs_spec_engine_detection(
+        &resolved,
+        explicit_engine,
+        explicit_engine_version,
+        parsed_spec.as_ref(),
+    ) {
+        parsed_spec.as_ref().map(|parsed| SpecEngineCheck {
+            parsed,
+            out,
+            explicit_engine,
+            explicit_engine_version,
+        })
+    } else {
+        None
+    };
     let plan_result = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(cancellation_failure("explain")),
@@ -541,9 +603,7 @@ pub(crate) async fn run_explain(
             &input,
             args.analyze,
             &options,
-            explicit_engine,
-            parsed_spec.as_ref(),
-            out,
+            spec_check,
         ) => result?,
     };
     let plan = normalize_plan(plan_result.plan);
@@ -660,7 +720,8 @@ fn resolve_input(
     cfg: &voyager_ogm::config::ResolvedVoyagerConfig,
     out: &OutputWriter,
 ) -> Result<ResolvedInput, Failure> {
-    resolve_input_with_spec(command, input, cfg, out, None).map(|(resolved, _)| resolved)
+    resolve_input_with_spec(command, input, cfg, out, None, None, false)
+        .map(|(resolved, _)| resolved)
 }
 
 fn resolve_input_with_spec(
@@ -669,6 +730,8 @@ fn resolve_input_with_spec(
     cfg: &voyager_ogm::config::ResolvedVoyagerConfig,
     out: &OutputWriter,
     engine: Option<EngineTarget>,
+    engine_version: Option<&str>,
+    can_detect_version: bool,
 ) -> Result<(ResolvedInput, Option<crate::ParsedSpecInput>), Failure> {
     let mut stdin_consumed = false;
 
@@ -740,26 +803,24 @@ fn resolve_input_with_spec(
             .parse::<voyager_ogm::Dialect>()
             .map_err(|error| usage_error(error.to_string()).with_command(command))?;
         let parsed = crate::parse_spec_input(&text)?;
+        let defer_falkordb_version = can_detect_version
+            && matches!(engine, Some(EngineTarget::FalkorDb))
+            && engine_version.is_none();
+        let (compile_engine, compile_engine_version) = if defer_falkordb_version {
+            (None, None)
+        } else {
+            (engine, engine_version)
+        };
         let options = SpecCompileOptions {
             graph_name: cfg.effective.graph_name.clone(),
             optimize: cfg.effective.optimize,
             optimization_level: cfg.effective.optimization_level.clone(),
             use_cache: false,
+            engine: compile_engine,
+            engine_version: compile_engine_version.map(str::to_string),
         };
-        let result = match engine {
-            Some(engine) => crate::compile_spec_value_with_engine(
-                &parsed.spec,
-                &dialect,
-                options.graph_name.clone(),
-                options.optimize,
-                &options.optimization_level,
-                false,
-                engine,
-            )
-            .map(|(result, _)| result),
-            None => voyager_ogm::spec::compile(&parsed.spec, &cfg.effective.dialect, &options),
-        }
-        .map_err(|error| {
+        let result = voyager_ogm::spec::compile(&parsed.spec, dialect.canonical_name(), &options)
+            .map_err(|error| {
             crate::print_warnings(error.warnings(), out);
             Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
         })?;
@@ -815,33 +876,221 @@ fn resolve_input_with_spec(
 fn needs_spec_engine_detection(
     connection: &ResolvedConnection,
     explicit_engine: Option<EngineTarget>,
+    explicit_engine_version: Option<&str>,
     parsed_spec: Option<&crate::ParsedSpecInput>,
 ) -> bool {
-    explicit_engine.is_none()
+    let detect_for_explicit_falkordb = matches!(
+        (explicit_engine, explicit_engine_version),
+        (Some(EngineTarget::FalkorDb), None)
+    );
+    (explicit_engine.is_none() || detect_for_explicit_falkordb)
         && parsed_spec.is_some()
-        && connection.parsed.protocol == DatabaseProtocol::Bolt
+        && matches!(
+            connection.parsed.protocol,
+            DatabaseProtocol::Bolt | DatabaseProtocol::Redis
+        )
         && connection
             .cfg
             .effective
             .dialect
             .parse::<voyager_ogm::Dialect>()
-            .is_ok_and(|dialect| matches!(dialect, voyager_ogm::Dialect::Cypher))
+            .is_ok_and(|dialect| {
+                matches!(
+                    dialect,
+                    voyager_ogm::Dialect::Cypher
+                        | voyager_ogm::Dialect::Cypher25
+                        | voyager_ogm::Dialect::FalkorDb
+                )
+            })
 }
 
-fn memgraph_engine_from_info(
-    connection: &ResolvedConnection,
-    info: &ServerInfo,
-) -> Option<EngineTarget> {
-    if engine_product(
-        connection.parsed.protocol,
-        connection_uses_age(connection),
-        Some(info),
-    ) == "memgraph"
-    {
-        Some(EngineTarget::Memgraph)
-    } else {
-        None
+fn recognized_bolt_product(info: &ServerInfo) -> Option<&'static str> {
+    let product = info.product.as_deref()?.trim().to_ascii_lowercase();
+    if product.is_empty() {
+        return None;
     }
+    if product.contains("neo4j") {
+        return Some("neo4j");
+    }
+    if product.contains("memgraph") {
+        return Some("memgraph");
+    }
+    if product.contains("falkor") {
+        return Some("falkordb");
+    }
+    None
+}
+
+fn spec_needs_engine_guard(
+    parsed: &crate::ParsedSpecInput,
+    cfg: &voyager_ogm::config::ResolvedVoyagerConfig,
+) -> bool {
+    let Ok(dialect) = cfg.effective.dialect.parse::<voyager_ogm::Dialect>() else {
+        return false;
+    };
+    if !dialect.is_cypher_family() {
+        return false;
+    }
+    let base = SpecCompileOptions {
+        graph_name: cfg.effective.graph_name.clone(),
+        optimize: cfg.effective.optimize,
+        optimization_level: cfg.effective.optimization_level.clone(),
+        use_cache: false,
+        engine: None,
+        engine_version: None,
+    };
+    if voyager_ogm::spec::compile(&parsed.spec, dialect.canonical_name(), &base).is_err() {
+        return false;
+    }
+    [EngineTarget::Memgraph, EngineTarget::FalkorDb]
+        .into_iter()
+        .any(|engine| {
+            let guarded = SpecCompileOptions {
+                engine: Some(engine),
+                ..base.clone()
+            };
+            matches!(
+                voyager_ogm::spec::compile(&parsed.spec, dialect.canonical_name(), &guarded),
+                Err(error) if error.code() == voyager_ogm::ErrorCode::UnsupportedFeature
+            )
+        })
+}
+
+fn product_unknown_failure(command: &str, detail: Option<&str>) -> Failure {
+    let message = match detail.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(detail) => format!(
+            "cannot verify an engine-guarded query because the server product is unknown ({detail})"
+        ),
+        None => "cannot verify an engine-guarded query because the server product is unknown"
+            .to_string(),
+    };
+    Failure::new(voyager_ogm::ErrorCode::UnsupportedFeature, message)
+        .with_command(command)
+        .with_context("layer", Value::String("compile".to_string()))
+        .with_context("reason", Value::String("product_unknown".to_string()))
+        .with_hint(
+            "pass --engine explicitly (for example --engine neo4j_community, --engine memgraph, or --engine falkordb --engine-version 4.24.0), or check server_info() and retry",
+        )
+}
+
+fn falkordb_version_from_info(
+    connection: &ResolvedConnection,
+    info: Option<&ServerInfo>,
+) -> Option<String> {
+    info.filter(|info| {
+        engine_product(
+            connection.parsed.protocol,
+            connection_uses_age(connection),
+            Some(info),
+        ) == "falkordb"
+    })
+    .and_then(|info| info.module_version.clone())
+}
+
+#[derive(Copy, Clone)]
+pub(crate) struct PostConnectServerInfo<'a> {
+    pub(crate) info: Option<&'a ServerInfo>,
+    pub(crate) error: Option<&'a str>,
+}
+
+impl<'a> PostConnectServerInfo<'a> {
+    pub(crate) fn known(info: &'a ServerInfo) -> Self {
+        Self {
+            info: Some(info),
+            error: None,
+        }
+    }
+}
+
+pub(crate) fn resolve_post_connect_spec_engine(
+    command: &str,
+    connection: &ResolvedConnection,
+    parsed: &crate::ParsedSpecInput,
+    explicit_engine: Option<EngineTarget>,
+    explicit_engine_version: Option<&str>,
+    server_info: PostConnectServerInfo<'_>,
+) -> Result<Option<(EngineTarget, Option<String>)>, Failure> {
+    let info = server_info.info;
+    let info_error = server_info.error;
+    if matches!(
+        (explicit_engine, explicit_engine_version),
+        (Some(EngineTarget::FalkorDb), None)
+    ) {
+        return Ok(Some((
+            EngineTarget::FalkorDb,
+            falkordb_version_from_info(connection, info),
+        )));
+    }
+    if explicit_engine.is_some() {
+        return Ok(None);
+    }
+    match connection.parsed.protocol {
+        DatabaseProtocol::Redis => Ok(Some((
+            EngineTarget::FalkorDb,
+            info.and_then(|info| info.module_version.clone()),
+        ))),
+        DatabaseProtocol::Bolt => {
+            if let Some(recognized) = info.and_then(recognized_bolt_product) {
+                return Ok(match recognized {
+                    "memgraph" => Some((EngineTarget::Memgraph, None)),
+                    "falkordb" => Some((
+                        EngineTarget::FalkorDb,
+                        info.and_then(|info| info.module_version.clone()),
+                    )),
+                    _ => None,
+                });
+            }
+            if explicit_falkordb_dialect(connection) {
+                return Ok(Some((EngineTarget::FalkorDb, None)));
+            }
+            if spec_needs_engine_guard(parsed, &connection.cfg) {
+                let detail = info_error
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        info.and_then(|info| info.product.as_deref())
+                            .map(str::trim)
+                            .filter(|product| !product.is_empty())
+                            .map(|product| {
+                                format!("server metadata reported unrecognised product '{product}'")
+                            })
+                    })
+                    .unwrap_or_else(|| "server metadata did not report a product".to_string());
+                return Err(product_unknown_failure(command, Some(&detail)));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn validate_post_connect_spec(
+    command: &str,
+    connection: &ResolvedConnection,
+    parsed: &crate::ParsedSpecInput,
+    out: &OutputWriter,
+    explicit_engine: Option<EngineTarget>,
+    explicit_engine_version: Option<&str>,
+    server_info: PostConnectServerInfo<'_>,
+) -> Result<(), Failure> {
+    if let Some((engine, engine_version)) = resolve_post_connect_spec_engine(
+        command,
+        connection,
+        parsed,
+        explicit_engine,
+        explicit_engine_version,
+        server_info,
+    )? {
+        validate_spec_for_detected_engine(
+            parsed,
+            &connection.cfg,
+            out,
+            engine,
+            engine_version.as_deref(),
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_spec_for_detected_engine(
@@ -849,6 +1098,7 @@ fn validate_spec_for_detected_engine(
     cfg: &voyager_ogm::config::ResolvedVoyagerConfig,
     out: &OutputWriter,
     engine: EngineTarget,
+    engine_version: Option<&str>,
 ) -> Result<(), Failure> {
     let dialect = cfg
         .effective
@@ -860,21 +1110,15 @@ fn validate_spec_for_detected_engine(
         optimize: cfg.effective.optimize,
         optimization_level: cfg.effective.optimization_level.clone(),
         use_cache: false,
+        engine: Some(engine),
+        engine_version: engine_version.map(str::to_string),
     };
-    crate::compile_spec_value_with_engine(
-        &parsed.spec,
-        &dialect,
-        options.graph_name,
-        options.optimize,
-        &options.optimization_level,
-        false,
-        engine,
-    )
-    .map(|(result, _)| result)
-    .map_err(|error| {
-        crate::print_warnings(error.warnings(), out);
-        Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
-    })?;
+    voyager_ogm::spec::compile(&parsed.spec, dialect.canonical_name(), &options)
+        .map(|_| ())
+        .map_err(|error| {
+            crate::print_warnings(error.warnings(), out);
+            Failure::invalid_with_hint(&error, parsed.missing_version_and_envelope)
+        })?;
     Ok(())
 }
 
@@ -1862,6 +2106,34 @@ pub(crate) fn parse_engine_target(command: &str, raw: &str) -> Result<EngineTarg
     })
 }
 
+/// Validates `--engine-version` as `MAJOR.MINOR.PATCH` ASCII digits with an optional
+/// leading `v`, regardless of which engine profile was selected.
+pub(crate) fn validate_engine_version_arg(command: &str, raw: &str) -> Result<(), Failure> {
+    let digits = raw
+        .strip_prefix('v')
+        .or_else(|| raw.strip_prefix('V'))
+        .unwrap_or(raw);
+    let mut parts = digits.split('.');
+    let valid = matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(major), Some(minor), Some(patch), None)
+            if [major, minor, patch]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    );
+    if valid {
+        return Ok(());
+    }
+    Err(Failure::new(
+        voyager_ogm::ErrorCode::InvalidInput,
+        format!(
+            "invalid --engine-version '{raw}': expected MAJOR.MINOR.PATCH with digits and an optional leading 'v' (for example 4.24.0 or v6.0.4)"
+        ),
+    )
+    .with_command(command)
+    .with_context("engine_version", Value::String(raw.to_string())))
+}
+
 pub(crate) fn parse_duration(raw: &str) -> Result<Duration, Failure> {
     let raw = raw.trim();
     let split = raw
@@ -1941,6 +2213,13 @@ pub(crate) struct ExplainResult {
     pub(crate) server_info: ServerInfo,
 }
 
+struct SpecEngineCheck<'a> {
+    parsed: &'a crate::ParsedSpecInput,
+    out: &'a OutputWriter,
+    explicit_engine: Option<EngineTarget>,
+    explicit_engine_version: Option<&'a str>,
+}
+
 #[cfg(feature = "shell")]
 pub(crate) async fn explain_plan(
     connection: &ResolvedConnection,
@@ -1956,16 +2235,9 @@ async fn explain_plan_with_spec(
     input: &ResolvedInput,
     analyze: bool,
     options: &ExecuteOptions,
-    explicit_engine: Option<EngineTarget>,
-    parsed_spec: Option<&crate::ParsedSpecInput>,
-    out: &OutputWriter,
+    spec_check: Option<SpecEngineCheck<'_>>,
 ) -> Result<ExplainResult, Failure> {
-    let spec_detection = if needs_spec_engine_detection(connection, explicit_engine, parsed_spec) {
-        parsed_spec.map(|parsed| (parsed, out))
-    } else {
-        None
-    };
-    explain_plan_inner(connection, input, analyze, options, spec_detection).await
+    explain_plan_inner(connection, input, analyze, options, spec_check).await
 }
 
 async fn explain_plan_inner(
@@ -1973,11 +2245,11 @@ async fn explain_plan_inner(
     input: &ResolvedInput,
     analyze: bool,
     options: &ExecuteOptions,
-    spec_detection: Option<(&crate::ParsedSpecInput, &OutputWriter)>,
+    spec_check: Option<SpecEngineCheck<'_>>,
 ) -> Result<ExplainResult, Failure> {
     match connection.parsed.protocol {
         voyager_drivers::DatabaseProtocol::Redis => {
-            explain_falkordb(connection, input, analyze, options).await
+            explain_falkordb(connection, input, analyze, options, spec_check).await
         }
         voyager_drivers::DatabaseProtocol::Bolt => {
             if !analyze && explicit_falkordb_dialect(connection) {
@@ -1985,10 +2257,16 @@ async fn explain_plan_inner(
             }
             let mut conn = connect_plan_connection(connection).await?;
             let server_info = conn.server_info();
-            if let Some((parsed_spec, out)) = spec_detection
-                && let Some(engine) = memgraph_engine_from_info(connection, &server_info)
-                && let Err(failure) =
-                    validate_spec_for_detected_engine(parsed_spec, &connection.cfg, out, engine)
+            if let Some(check) = spec_check
+                && let Err(failure) = validate_post_connect_spec(
+                    "explain",
+                    connection,
+                    check.parsed,
+                    check.out,
+                    check.explicit_engine,
+                    check.explicit_engine_version,
+                    PostConnectServerInfo::known(&server_info),
+                )
             {
                 let _ = conn.close().await;
                 return Err(failure);
@@ -2255,11 +2533,26 @@ async fn explain_falkordb(
     input: &ResolvedInput,
     analyze: bool,
     options: &ExecuteOptions,
+    spec_check: Option<SpecEngineCheck<'_>>,
 ) -> Result<ExplainResult, Failure> {
     let mut conn = voyager_drivers::RedisConnection::connect(&connection.parsed)
         .await
         .map_err(|error| net_failure("explain", error))?;
     let server_info = voyager_drivers::AsyncConnection::server_info(&conn);
+    if let Some(check) = spec_check
+        && let Err(failure) = validate_post_connect_spec(
+            "explain",
+            connection,
+            check.parsed,
+            check.out,
+            check.explicit_engine,
+            check.explicit_engine_version,
+            PostConnectServerInfo::known(&server_info),
+        )
+    {
+        let _ = conn.close().await;
+        return Err(failure);
+    }
     // GRAPH.PROFILE executes the statement and has no read-only server-side mode.
     // The CLI governance only lets a read-only profile reach this path for compiled
     // input whose metadata proves it is non-mutating; EXPLAIN itself is read-only.
@@ -2296,6 +2589,7 @@ async fn explain_falkordb(
     _input: &ResolvedInput,
     _analyze: bool,
     _options: &ExecuteOptions,
+    _spec_check: Option<SpecEngineCheck<'_>>,
 ) -> Result<ExplainResult, Failure> {
     Err(Failure::new(
         voyager_ogm::ErrorCode::UnsupportedFeature,
@@ -3033,6 +3327,113 @@ mod tests {
             product: Some("Neo4j".to_string()),
             ..Default::default()
         }));
+    }
+
+    #[test]
+    fn post_connect_spec_engine_uses_detected_version_for_explicit_falkordb() {
+        let union_spec = crate::parse_spec_input(
+            r#"{"spec_version":1,"pipeline":[{"call_subquery":{"query":{"spec_version":1,"union_all":[{"spec_version":1,"projections":[["expr",["lit",1],"v"]]},{"spec_version":1,"projections":[["expr",["lit",2],"v"]]}]},"import":[],"in_transactions":false,"batch_size":null}},{"return":{"projections":[["expr",["ident","v"],null]]}}]}"#,
+        )
+        .expect("parse union spec");
+        let redis = connection_from_config(
+            "[profiles.p]\nuri = \"redis://localhost\"\ndialect = \"falkordb\"\n",
+        );
+        let falkor_info = ServerInfo {
+            product: Some("FalkorDB".to_string()),
+            version: Some("8.10.2".to_string()),
+            module_version: Some("6.0.4".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_post_connect_spec_engine(
+                "exec",
+                &redis,
+                &union_spec,
+                Some(EngineTarget::FalkorDb),
+                None,
+                PostConnectServerInfo::known(&falkor_info),
+            )
+            .expect("explicit falkordb on redis"),
+            Some((EngineTarget::FalkorDb, Some("6.0.4".to_string())))
+        );
+        assert_eq!(
+            resolve_post_connect_spec_engine(
+                "exec",
+                &redis,
+                &union_spec,
+                Some(EngineTarget::FalkorDb),
+                Some("4.24.0"),
+                PostConnectServerInfo::known(&falkor_info),
+            )
+            .expect("explicit falkordb with version"),
+            None
+        );
+        let bolt = connection_from_config(
+            "[profiles.p]\nuri = \"bolt://localhost\"\ndialect = \"falkordb\"\n",
+        );
+        let unknown_version = ServerInfo {
+            product: Some("FalkorDB".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_post_connect_spec_engine(
+                "exec",
+                &bolt,
+                &union_spec,
+                Some(EngineTarget::FalkorDb),
+                None,
+                PostConnectServerInfo::known(&unknown_version),
+            )
+            .expect("explicit falkordb on bolt"),
+            Some((EngineTarget::FalkorDb, None))
+        );
+        let neo4j_info = ServerInfo {
+            product: Some("Neo4j".to_string()),
+            version: Some("5.26.0".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_post_connect_spec_engine(
+                "exec",
+                &bolt,
+                &union_spec,
+                Some(EngineTarget::FalkorDb),
+                None,
+                PostConnectServerInfo::known(&neo4j_info),
+            )
+            .expect("explicit falkordb over neo4j info"),
+            Some((EngineTarget::FalkorDb, None))
+        );
+        assert_eq!(
+            resolve_post_connect_spec_engine(
+                "exec",
+                &bolt,
+                &union_spec,
+                None,
+                None,
+                PostConnectServerInfo::known(&neo4j_info),
+            )
+            .expect("known neo4j product"),
+            None
+        );
+        let cypher_bolt = connection_from_config(
+            "[profiles.p]\nuri = \"bolt://localhost\"\ndialect = \"cypher\"\n",
+        );
+        let missing_product = ServerInfo::default();
+        let err = resolve_post_connect_spec_engine(
+            "exec",
+            &cypher_bolt,
+            &union_spec,
+            None,
+            None,
+            PostConnectServerInfo::known(&missing_product),
+        )
+        .expect_err("unknown Bolt product must fail closed on guarded spec");
+        assert_eq!(err.error_code, voyager_ogm::ErrorCode::UnsupportedFeature);
+        assert_eq!(
+            err.context.get("reason").and_then(Value::as_str),
+            Some("product_unknown")
+        );
     }
 
     #[test]

@@ -6,7 +6,18 @@ mypy and ty. ``scripts/check_types.py`` verifies each marker.
 
 from __future__ import annotations
 
-from voyager_ogm import STAR, Field, Mapped, Node, Query, Session, VectorProperty, fn, label
+from voyager_ogm import (
+    STAR,
+    Field,
+    Mapped,
+    Node,
+    Query,
+    Session,
+    VectorProperty,
+    compile_query_from_spec,
+    fn,
+    label,
+)
 from voyager_ogm.expressions import AggregationExpr, Expression
 
 
@@ -62,6 +73,7 @@ bad_call_set = Query.call("db.labels", {1, 2})  # expect-error
 bad_collect_subquery = Query.collect_subquery("not a query")  # expect-error
 bad_fn_collect_subquery = fn.collect_subquery(1)  # expect-error
 bad_call_subquery = Query.call_subquery("not a query")  # expect-error
+bad_spec_pos = compile_query_from_spec({}, "f", None, True, "s", True, "x")  # expect-error
 bad_imports = Query.call_subquery(Query().return_(v=1), import_vars=[1])  # expect-error
 bad_batch = Query.call_subquery(Query(), batch_size="10")  # expect-error
 

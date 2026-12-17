@@ -198,7 +198,14 @@ More runnable examples live in [`crates/voyager-ogm/examples`](https://github.co
 | Apache AGE | `AgeEmitter::new("age_graph")` | Cypher-in-SQL on PostgreSQL |
 
 `CompileOptions` carries an optional `engine: Option<EngineTarget>` (set it with
-`CompileOptions::with_engine`). `None` keeps dialect emission byte-identical;
+`CompileOptions::with_engine`) and an optional `engine_version: Option<String>`
+(set it with `CompileOptions::with_engine_version`) for version-gated guards.
+`SpecCompileOptions` (used by `voyager_ogm::spec::compile` and
+`compile_with_report`) carries the same `engine` and `engine_version` fields, so
+Query Spec documents are guarded through the public Rust API too; its cache key
+includes both values. The guards run on the AST that Voyager compiles; raw
+statement text is never inspected. `None` for the engine keeps dialect emission
+byte-identical;
 `EngineTarget::Memgraph` with `Dialect::Cypher` refuses, with
 `UNSUPPORTED_FEATURE` on the optimized AST, a zoned time literal (Memgraph has
 no `time()` function), an offset-less `localtime()` literal outside
@@ -207,9 +214,19 @@ duration outside the exact emitted grammar: optional day plus ordered
 hour/minute/second components, no year/month/week component, no fractional day
 combined with a time part, and a fraction only on the last time component.
 All-zero durations the emitter rewrites to `PT0S` and accepted day/time shapes
-such as `P1.5D`, `P1DT0.5H` and large values stay allowed. The walker is
-iterative with no depth cutoff, so deeply nested expressions are still
-checked. Other engines and dialects are unchanged.
+such as `P1.5D`, `P1DT0.5H` and large values stay allowed.
+`EngineTarget::FalkorDb` with `Dialect::Cypher`, `Dialect::Cypher25` or
+`Dialect::FalkorDb` refuses a `UNION` or `UNION ALL` anywhere inside a
+`CALL { ... }` subquery (including nested `CALL` bodies and the Cypher 25
+`CALL () { ... }` form) with `UNSUPPORTED_FEATURE` naming FalkorDB, the minimum
+fixed version `4.22.6` and the `engine_version` override hint when
+`engine_version` is absent, unparseable or unknown (including 5.x and 7.x or
+later), or names an affected C-engine release before 4.22.6 (4.x releases before
+4.22.6 and earlier lines). Versions `4.22.6 <= v < 5.0.0` and 6.x releases
+(`6.0.0 <= v < 7.0.0`, the Rust engine) allow the shape unchanged; 5.x and 7.x
+or later fail closed. Both walkers are iterative with no depth cutoff, so deeply
+nested expressions and subqueries are still checked. Other engines and dialects
+are unchanged.
 
 DDL helpers for schema, constraints, indexes, vector, and full-text indexes are exported from the crate root.
 

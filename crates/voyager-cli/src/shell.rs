@@ -32,11 +32,11 @@ use voyager_ogm::spec::SpecCompileOptions;
 
 use crate::Failure;
 use crate::exec_cmd::{
-    ActiveCancelGuard, QueryFormat, ResolvedConnection, ResolvedInput, RowSink, ShellArgs,
-    cell_text, connect_database, connection_uses_age, enforce_analyze_governance,
-    enforce_raw_governance, engine_label, explain_plan, io_failure, net_failure,
-    net_failure_with_statement, parse_duration, plan_rows, render_buffered_rows,
-    resolve_connection, usage_error, write_sink,
+    ActiveCancelGuard, PostConnectServerInfo, QueryFormat, ResolvedConnection, ResolvedInput,
+    RowSink, ShellArgs, cell_text, connect_database, connection_uses_age,
+    enforce_analyze_governance, enforce_raw_governance, engine_label, explain_plan, io_failure,
+    net_failure, net_failure_with_statement, parse_duration, plan_rows, render_buffered_rows,
+    resolve_connection, resolve_post_connect_spec_engine, usage_error, write_sink,
 };
 use crate::output::OutputWriter;
 
@@ -74,7 +74,7 @@ Meta-commands:
   :begin                  open an explicit transaction (FalkorDB over Bolt refuses)
   :commit                 commit the open transaction
   :rollback               roll back the open transaction
-  :compile <file|json>    compile a Query Spec document to the current dialect
+  :compile <file|json>    compile a Query Spec document to the current dialect using detected engine guards
   :explain [--analyze] [query]
                           explain the query (the last statement by default)
   :timing [on|off]        show or toggle per-query timing
@@ -1063,6 +1063,8 @@ fn create_history(path: &Path) -> io::Result<FileBackedHistory> {
 pub(crate) struct ShellSession {
     resolved: ResolvedConnection,
     client: NativeClient,
+    server_info: Option<voyager_drivers::ServerInfo>,
+    server_info_error: Option<String>,
     tx: Option<NativeTransaction<Box<dyn voyager_drivers::AsyncConnection>>>,
     format: QueryFormat,
     limit: Option<u64>,
@@ -1104,16 +1106,18 @@ impl ShellSession {
             .ping()
             .await
             .map_err(|error| net_failure("shell", error))?;
-        let server_product = if resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::Bolt
-        {
-            client
-                .server_info()
-                .await
-                .ok()
-                .and_then(|info| info.product)
+        let (server_info, server_info_error) = if matches!(
+            resolved.parsed.protocol,
+            voyager_drivers::DatabaseProtocol::Bolt | voyager_drivers::DatabaseProtocol::Redis
+        ) {
+            match client.server_info().await {
+                Ok(info) => (Some(info), None),
+                Err(error) => (None, Some(error.to_string())),
+            }
         } else {
-            None
+            (None, None)
         };
+        let server_product = server_info.as_ref().and_then(|info| info.product.clone());
         let standard_conforming_strings =
             if resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::Postgres {
                 read_client_standard_conforming_strings(&client)
@@ -1137,6 +1141,8 @@ impl ShellSession {
         let mut session = Self {
             resolved,
             client,
+            server_info,
+            server_info_error,
             tx: None,
             format: args.initial_format(),
             limit,
@@ -1702,11 +1708,31 @@ impl ShellSession {
                     .with_command("shell"),
             );
         }
+        let detected = match resolve_post_connect_spec_engine(
+            "shell",
+            &self.resolved,
+            &parsed,
+            None,
+            None,
+            PostConnectServerInfo {
+                info: self.server_info.as_ref(),
+                error: self.server_info_error.as_deref(),
+            },
+        ) {
+            Ok(detected) => detected,
+            Err(failure) => return ShellReply::error(&failure),
+        };
+        let (engine, engine_version) = match detected {
+            Some((engine, version)) => (Some(engine), version),
+            None => (None, None),
+        };
         let options = SpecCompileOptions {
             graph_name: self.resolved.cfg.effective.graph_name.clone(),
             optimize: self.resolved.cfg.effective.optimize,
             optimization_level: self.resolved.cfg.effective.optimization_level.clone(),
             use_cache: false,
+            engine,
+            engine_version,
         };
         match voyager_ogm::spec::compile(
             &parsed.spec,

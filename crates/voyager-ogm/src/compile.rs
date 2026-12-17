@@ -182,11 +182,24 @@ pub struct CompileOptions {
     /// zoned time literal, a `localtime()` literal outside the accepted HH:MM:SS,
     /// three-fractional-digit, or six-fractional-digit shapes, and a duration outside
     /// the accepted day/hour/minute/second grammar with `UNSUPPORTED_FEATURE` because
-    /// Memgraph rejects them at runtime. The guard walks the whole optimized AST
-    /// iteratively and only refuses; it never changes emitted text for a supported
+    /// Memgraph rejects them at runtime. When set to [`EngineTarget::FalkorDb`] with
+    /// a Cypher-family dialect, the compiler refuses a `UNION`/`UNION ALL` anywhere
+    /// inside a `CALL { ... }` subquery with `UNSUPPORTED_FEATURE` unless
+    /// `engine_version` names a fixed release (4.22.6 or later on the 4.x line, or
+    /// a 6.x release, 6.0.0 <= v < 7.0.0); 5.x, 7.x or later, and an unknown or
+    /// missing version fail closed. The guards walk the whole optimized AST
+    /// iteratively and only refuse; they never change emitted text for a supported
     /// query.
     #[cfg_attr(feature = "serde", serde(default))]
     pub engine: Option<EngineTarget>,
+    /// Server version of the target engine, when known.
+    ///
+    /// Used by version-gated engine guards such as [`EngineTarget::FalkorDb`].
+    /// Leaving it `None` fails closed for those guards: a guarded construct is
+    /// refused rather than emitted for a server whose version is unknown. Ignored
+    /// by guards that do not depend on a server version.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub engine_version: Option<String>,
 }
 
 impl Default for CompileOptions {
@@ -197,6 +210,7 @@ impl Default for CompileOptions {
             collect_optimization_report: false,
             disabled_rules: Vec::new(),
             engine: None,
+            engine_version: None,
         }
     }
 }
@@ -248,6 +262,12 @@ impl CompileOptions {
     /// Sets the target database engine profile for engine-specific compile guards.
     pub fn with_engine(mut self, engine: EngineTarget) -> Self {
         self.engine = Some(engine);
+        self
+    }
+
+    /// Sets the target server version used by version-gated engine guards.
+    pub fn with_engine_version(mut self, version: impl Into<String>) -> Self {
+        self.engine_version = Some(version.into());
         self
     }
 }
@@ -555,8 +575,14 @@ pub(crate) fn compile_with_warnings_and_report(
         .map_err(|error| CompileFailure::new(error, &warnings))?;
 
     if let Some(engine) = options.engine {
-        crate::guards::validate(engine, dialect, &arena, root)
-            .map_err(|error| CompileFailure::new(error, &warnings))?;
+        crate::guards::validate(
+            engine,
+            options.engine_version.as_deref(),
+            dialect,
+            &arena,
+            root,
+        )
+        .map_err(|error| CompileFailure::new(error, &warnings))?;
     }
 
     let mut compiled = match dialect {
@@ -672,7 +698,14 @@ pub fn engine_guard_refuses(
     let Ok((root, _)) = prepare_optimized_ast(&mut arena, root, dialect, options) else {
         return false;
     };
-    crate::guards::validate(engine, dialect, &arena, root).is_err()
+    crate::guards::validate(
+        engine,
+        options.engine_version.as_deref(),
+        dialect,
+        &arena,
+        root,
+    )
+    .is_err()
 }
 
 /// Compiles a query into `dialect` and returns both the [`CompiledQuery`] and an [`OptimizationReport`].

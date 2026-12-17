@@ -251,10 +251,28 @@ digits/exactly 6 fractional digits, and a duration outside Memgraph's accepted
 grammar (optional day plus ordered hour/minute/second components, no
 year/month/week component, no fractional day with a time part, fraction only on
 the last time component) are refused with `UNSUPPORTED_FEATURE` naming Memgraph
-and the literal kind; leaving `--engine` unset keeps dialect output
+and the literal kind. With `--engine falkordb`, a `UNION`/`UNION ALL` anywhere
+inside a `CALL { ... }` subquery (including nested bodies and the Cypher 25
+`CALL () { ... }` form) is refused with `UNSUPPORTED_FEATURE` naming FalkorDB,
+the minimum fixed version `4.22.6` and how to override (pass a known fixed
+version only if you have verified your server) when the server version is an
+affected C-engine release before 4.22.6 or is missing, unparseable, 5.x, 7.x or
+later, or otherwise unknown; `4.22.6 <= v < 5.0.0` on the 4.x line and 6.x
+releases (`6.0.0 <= v < 7.0.0`, the Rust engine) are allowed when the version is
+known, while 5.x and 7.x or later fail closed. Offline `compile` has no server
+version, so that shape fails closed unless `--engine-version` names a fixed
+release (for example `--engine falkordb --engine-version 6.0.4`).
+`--engine-version <VERSION>` requires `--engine`, must be `MAJOR.MINOR.PATCH`
+ASCII digits with an optional leading `v` (an invalid format is `INVALID_INPUT`,
+exit `2`, with a clear error), and supplies the server version for version-gated
+guards; it is accepted with any `--engine` and ignored by guards that do not
+depend on a server version. Leaving `--engine` unset keeps dialect output
 byte-identical. An unknown engine name is `INVALID_INPUT` (exit `2`). `exec` and
-`explain` accept the same flag for `--spec` input and, over a Bolt connection,
-detect Memgraph from the server product when the flag is omitted.
+`explain` accept the same flags for `--spec` input and, over a Bolt or Redis
+connection, detect Memgraph or FalkorDB from the server product and pass the
+reported FalkorDB graph module version when `--engine` is omitted. With
+`--engine falkordb` and no `--engine-version`, they still connect and pass the
+version detected from the connection instead of refusing before connecting.
 
 ### `--format text` (default)
 
@@ -336,8 +354,22 @@ A positional `-` reads the raw query from stdin, exactly like `--file -`, and
 --params-file -` is a usage error.
 
 `--engine <ENGINE>` selects the compile engine profile for `--spec` input; when
-it is omitted on a Bolt connection, a detected Memgraph server product applies
-the Memgraph temporal guards before the statement opens. `--params` and
+it is omitted on a Bolt or Redis connection, a detected Memgraph or FalkorDB
+server product applies the matching compile guards before the statement opens,
+with the detected server version passed to the FalkorDB guard. With
+`--engine falkordb` and no `--engine-version`, `exec` still connects and uses the
+server version detected from the connection. `--engine-version <VERSION>`
+supplies an explicit server version for version-gated guards, must be
+`MAJOR.MINOR.PATCH` digits with an optional leading `v` (invalid formats exit
+`2`), and requires `--engine`. On FalkorDB over Redis, the detected version is
+the FalkorDB graph module version (for example `6.0.4` from module `ver`
+`60004`) for every accepted FalkorDB URI form (`falkordb://`, `falkordbs://`,
+and the namespace-prefixed forms), not the Redis or Valkey server version, which
+stays in `ServerInfo.version` while the module version is
+`ServerInfo.module_version`; if the module version is unavailable the guard
+fails closed. The engine guards inspect only `--spec` input compiled by Voyager:
+raw `--query`/`--file` text and `--compiled` input are sent as written and are
+not AST-inspected. `--params` and
 `--params-file` work with every input mode. With `--spec` and
 `--compiled`, caller values are merged over the compiler's literal parameters
 (a spec's `["param", "name"]` is bound by `--params '{"name": value}'`). Any
@@ -460,9 +492,16 @@ mutations client-side. FalkorDB over Redis uses `GRAPH.EXPLAIN`, and `--analyze`
 without `--analyze` is refused with `UNSUPPORTED_FEATURE` and exits `5` (use the
 Redis URI for `GRAPH.EXPLAIN`); with `--analyze` it runs under the analyze
 governance above. `explain` honours `--timeout` and Ctrl-C on every engine. `--engine <ENGINE>`
-selects the compile engine profile for `--spec` input; when omitted on a Bolt
-connection, a detected Memgraph server product applies the Memgraph temporal
-guards to the compiled spec.
+selects the compile engine profile for `--spec` input; when omitted on a Bolt or
+Redis connection, a detected Memgraph or FalkorDB server product applies the
+matching compile guards to the compiled spec with the detected server version.
+With `--engine falkordb` and no `--engine-version`, `explain` still connects and
+passes the version detected from the connection (the FalkorDB graph module
+version on Redis); `--engine-version <VERSION>` supplies an explicit version in
+`MAJOR.MINOR.PATCH` digits with an optional leading `v` (invalid formats exit
+`2`) and requires `--engine`. The guards inspect only `--spec` input compiled by
+Voyager; raw `--query`/`--file` text and `--compiled` input are sent as written
+and are not AST-inspected.
 
 Text output prints the plan; `--format json` and `--format jsonl` return it
 under `plan` with `engine`, `protocol`, `mode`, `statement`, and the shared
@@ -526,7 +565,7 @@ terminal.
 | `:begin` | open an explicit transaction (coded error where the engine cannot) |
 | `:commit` | commit the open transaction |
 | `:rollback` | roll back the open transaction |
-| `:compile <file\|json>` | compile a Query Spec document to the current dialect |
+| `:compile <file\|json>` | compile a Query Spec document to the current dialect using the connected engine guards (detected Memgraph/FalkorDB product and FalkorDB graph module version, like `exec --spec`) |
 | `:explain [--analyze] [query]` | explain a query or the last statement, with the same fail-closed `--analyze` governance as `explain` |
 | `:timing [on\|off]` | show or toggle per-query timing |
 | `:limit [<n>\|0]` | show or set the row cap (`0` disables it) |
@@ -543,9 +582,14 @@ commit fails, the shell attempts a rollback and says whether the transaction was
 discarded, so a later `:rollback` does not silently target a transaction that is
 already gone. Meta-commands that take no argument reject trailing text with a
 usage error, and `:explain` only treats a whole `--analyze` token as the flag.
-Warnings are scoped to the result that produced them. Schema autocomplete reads
-labels, relationship types and property keys with catalog introspection at
-`sample_size = 0`, on connect and on `:refresh`, so it never scans graph data.
+Warnings are scoped to the result that produced them. `:compile` applies the same
+connected-engine guards as `exec --spec`: on a Bolt or Redis connection it
+passes the detected Memgraph or FalkorDB engine and the detected FalkorDB graph
+module version to the Query Spec compiler, so a guarded shape on an affected or
+unknown FalkorDB connection is refused before anything is sent. Schema
+autocomplete reads labels, relationship types and property keys with catalog
+introspection at `sample_size = 0`, on connect and on `:refresh`, so it never
+scans graph data.
 Cypher and SQL keywords are highlighted according to the profile dialect; no SGR
 colour sequences are emitted when color is disabled (`NO_COLOR`, `CI` or
 `--color never`).
@@ -748,7 +792,10 @@ trivial round trip), and reports:
 - the server version when the driver exposes it (Bolt server agent,
   PostgreSQL `server_version`, or Redis/FalkorDB version). On the FalkorDB 4.x
   Bolt listener this is the raw Neo4j compatibility agent, for example
-  `Neo4j/5.13.0`, while `engine` is `falkordb`;
+  `Neo4j/5.13.0`, while `engine` is `falkordb`; on FalkorDB over Redis this
+  stays the Redis/Valkey server version and `doctor` adds a `module version`
+  text row and `module_version` JSON key when the FalkorDB graph module version
+  is available (for example `6.0.4`);
 - the resolved dialect (`cypher`, `falkordb`, `age`, `sql_pgq`, ...);
 - the ping round-trip latency in milliseconds.
 

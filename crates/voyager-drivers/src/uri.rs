@@ -123,7 +123,7 @@ impl ParsedUri {
     ///   - `voyager+bridge:bolt://...` (explicit Python driver bridge hint)
     ///   - `vn:bolt://...` / `voy:bolt://...` (shorthands for voyager-drivers, native engine)
     pub fn parse(raw_uri: &str) -> Result<Self> {
-        let mut trimmed = raw_uri.trim();
+        let trimmed = raw_uri.trim();
         if trimmed.is_empty() {
             return Err(NetError::InvalidUri(
                 "Connection URI cannot be empty".to_string(),
@@ -131,25 +131,8 @@ impl ParsedUri {
         }
 
         // Handle optional JDBC/SQLAlchemy-style namespace prefix
-        let mut backend_hint = None;
-        if let Some(rest) = trimmed.strip_prefix("voyager+native:") {
-            backend_hint = Some("native".to_string());
-            trimmed = rest.trim();
-        } else if let Some(rest) = trimmed.strip_prefix("voyager+bridge:") {
-            backend_hint = Some("bridge".to_string());
-            trimmed = rest.trim();
-        } else if let Some(rest) = trimmed.strip_prefix("voyager:") {
-            trimmed = rest.trim();
-        } else if let Some(rest) = trimmed
-            .strip_prefix("vn:")
-            .or_else(|| trimmed.strip_prefix("voy:"))
-        {
-            backend_hint = Some("native".to_string());
-            trimmed = rest.trim();
-        } else if let Some(rest) = trimmed.strip_prefix("voyager-drivers:") {
-            backend_hint = Some("native".to_string());
-            trimmed = rest.trim();
-        }
+        let (trimmed, backend_hint) = strip_uri_prefix(trimmed);
+        let backend_hint = backend_hint.map(str::to_string);
 
         // Handle duckdb in-memory path or file path
         if trimmed.starts_with("duckdb://") || trimmed == "duckdb" {
@@ -306,6 +289,19 @@ impl ParsedUri {
         }
     }
 
+    /// Returns whether the URI explicitly names FalkorDB through the
+    /// `falkordb://` or `falkordbs://` scheme, optionally behind a documented
+    /// Voyager namespace prefix (for example `voyager:falkordb://` or
+    /// `voyager+native:falkordbs://`). Plain `redis://`/`rediss://` and
+    /// `valkey://` URIs return `false`.
+    pub fn targets_falkordb(&self) -> bool {
+        let (trimmed, _) = strip_uri_prefix(self.raw.trim());
+        let Some((scheme, _)) = trimmed.split_once("://") else {
+            return false;
+        };
+        scheme.eq_ignore_ascii_case("falkordb") || scheme.eq_ignore_ascii_case("falkordbs")
+    }
+
     /// Whether this PostgreSQL URI explicitly targets Apache AGE: an `age://`, `age+s://`,
     /// or `age+ssc://` scheme (optionally behind a `voyager:`-style prefix), `?age`, or
     /// `?dialect=age`.
@@ -325,6 +321,26 @@ impl ParsedUri {
                 key.eq_ignore_ascii_case("age")
                     || (key.eq_ignore_ascii_case("dialect") && value.eq_ignore_ascii_case("age"))
             })
+    }
+}
+
+/// Strips a documented Voyager namespace prefix and reports the backend hint it implies.
+fn strip_uri_prefix(trimmed: &str) -> (&str, Option<&'static str>) {
+    if let Some(rest) = trimmed.strip_prefix("voyager+native:") {
+        (rest.trim(), Some("native"))
+    } else if let Some(rest) = trimmed.strip_prefix("voyager+bridge:") {
+        (rest.trim(), Some("bridge"))
+    } else if let Some(rest) = trimmed.strip_prefix("voyager-drivers:") {
+        (rest.trim(), Some("native"))
+    } else if let Some(rest) = trimmed.strip_prefix("voyager:") {
+        (rest.trim(), None)
+    } else if let Some(rest) = trimmed
+        .strip_prefix("vn:")
+        .or_else(|| trimmed.strip_prefix("voy:"))
+    {
+        (rest.trim(), Some("native"))
+    } else {
+        (trimmed, None)
     }
 }
 

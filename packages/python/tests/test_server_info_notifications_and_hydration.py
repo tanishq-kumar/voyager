@@ -512,6 +512,7 @@ def test_bridge_server_info_and_summary_mapping() -> None:
         select_graph=lambda _name: fake_falkor_graph,
         connection=SimpleNamespace(
             info=lambda _section: {"redis_version": "8.10.2"},
+            module_list=lambda: [{"name": "graph", "ver": 60004}],
             connection_pool=SimpleNamespace(connection_kwargs={"protocol": 3}),
         ),
     )
@@ -519,6 +520,7 @@ def test_bridge_server_info_and_summary_mapping() -> None:
     assert falkor_sess.server_info() == ServerInfo(
         product="FalkorDB",
         version="8.10.2",
+        module_version="6.0.4",
         protocol_version="RESP3",
         agent=None,
     )
@@ -554,12 +556,16 @@ async def test_async_session_server_info_across_bridges() -> None:
         select_graph=lambda _name: fake_falkor_graph,
         connection=SimpleNamespace(
             info=lambda _section: {"redis_version": "8.10.2"},
+            module_list=lambda: [{"name": "graph", "ver": 60004}],
             connection_pool=SimpleNamespace(connection_kwargs={"protocol": 3}),
         ),
     )
     async_falkor = AsyncSession(bridge=AsyncFalkorDBBridge(fake_falkor_client, graph_name="zz_g"))
     assert await async_falkor.server_info() == ServerInfo(
-        product="FalkorDB", version="8.10.2", protocol_version="RESP3"
+        product="FalkorDB",
+        version="8.10.2",
+        module_version="6.0.4",
+        protocol_version="RESP3",
     )
 
 
@@ -689,3 +695,38 @@ def test_bridge_stream_captures_summary_notifications_and_logs_once(
             assert len(pg_stream.summary.notifications) == 1
             assert pg_stream.summary.notifications[0].description == "zz_drv525 stream notice"
     assert sum("zz_drv525 stream notice" in rec.message for rec in caplog.records) == 1
+
+
+def test_server_info_repr_and_to_dict_omit_absent_module_version() -> None:
+    plain = ServerInfo(
+        product="Memgraph",
+        version="2.20.0",
+        protocol_version="5.4",
+        agent="Memgraph/2.20.0",
+    )
+    assert repr(plain) == (
+        'ServerInfo(product="Memgraph", version="2.20.0", protocol_version="5.4", '
+        'agent="Memgraph/2.20.0")'
+    )
+    assert plain.to_dict() == {
+        "product": "Memgraph",
+        "version": "2.20.0",
+        "protocol_version": "5.4",
+        "agent": "Memgraph/2.20.0",
+    }
+
+    falkor = ServerInfo(
+        product="FalkorDB",
+        version="8.10.2",
+        module_version="6.0.4",
+        protocol_version="RESP3",
+        agent=None,
+    )
+    assert 'module_version="6.0.4"' in repr(falkor)
+    assert falkor.to_dict() == {
+        "product": "FalkorDB",
+        "version": "8.10.2",
+        "module_version": "6.0.4",
+        "protocol_version": "RESP3",
+        "agent": None,
+    }

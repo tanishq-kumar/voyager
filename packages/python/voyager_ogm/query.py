@@ -2629,6 +2629,7 @@ class Query:
         optimize: bool | None = None,
         optimization_level: str | None = None,
         engine: str | None = None,
+        engine_version: str | None = None,
     ) -> CompiledQuery:
         """Compiles the AST query into a parameterized dialect query statement.
 
@@ -2649,8 +2650,22 @@ class Query:
                 literal, an offset-less ``localtime`` outside ``HH:MM:SS``/exactly
                 3 fractional digits/exactly 6 fractional digits, and a duration
                 outside Memgraph's accepted day/time grammar raise
-                ``UNSUPPORTED_FEATURE`` at compile time. ``None`` (the default)
-                keeps dialect emission unchanged.
+                ``UNSUPPORTED_FEATURE`` at compile time. With
+                ``engine="falkordb"``, a ``UNION``/``UNION ALL`` inside a
+                ``CALL { ... }`` subquery raises ``UNSUPPORTED_FEATURE`` unless
+                ``engine_version`` names a fixed FalkorDB release (4.22.6 or later
+                on the 4.x line, or 6.x in 6.0.0 <= v < 7.0.0); an affected,
+                missing, unparseable, 5.x, 7.x or later, or otherwise unknown
+                version fails closed, and the error says to pass a known fixed
+                ``engine_version`` only if the server has been verified.
+                The guard runs only when Voyager compiles a ``Query``; raw
+                statement strings and precompiled ``CompiledQuery`` objects sent
+                to a session are sent as written and are not AST-inspected.
+                ``None`` (the default) keeps dialect emission unchanged.
+            engine_version: Optional server version for version-gated engine
+                guards, for example ``"4.22.6"``, ``"4.24.0"``, ``"6.0.4"`` or
+                packed ``"42206"`` for FalkorDB. Ignored by guards that do not depend on
+                the server version.
 
         Returns:
             CompiledQuery containing the parameterized statement and parameter map.
@@ -2691,6 +2706,7 @@ class Query:
             optimize=opt,
             optimization_level=opt_level,
             engine=engine,
+            engine_version=engine_version,
         )
         raw_cols = res.get("columns", [])
         cols = [ColumnMeta(name=c["name"], alias=c.get("alias")) for c in raw_cols]

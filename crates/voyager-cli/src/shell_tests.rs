@@ -3,6 +3,28 @@ use crate::OutputFormat;
 use crate::output::{ColorChoice, OutputSettings};
 use reedline::{HistoryItem, SearchDirection, SearchQuery, ValidationResult};
 use voyager_drivers::{AsyncConnection as _, ResultValue};
+use voyager_ogm::ast::LiteralValue;
+use voyager_ogm::builder::QueryBuilder;
+
+fn call_union_spec_json() -> String {
+    fn branch(value: i64) -> QueryBuilder {
+        let mut builder = QueryBuilder::new();
+        let literal = builder.literal(LiteralValue::Int64(value));
+        builder.r#return().select_expr(literal, Some("v"));
+        builder
+    }
+
+    let mut body = branch(1);
+    body.union_all(branch(2));
+    let mut query = QueryBuilder::new();
+    query.call_subquery(body, Vec::new());
+    query.r#return().field("v", "", None::<&str>);
+    let (arena, root) = query.build();
+    voyager_ogm::spec_export::spec_from_ast(&arena, root)
+        .expect("export union-in-call query spec")
+        .to_json_value()
+        .to_string()
+}
 
 fn test_out() -> OutputWriter {
     OutputWriter::new(OutputSettings::resolve(
@@ -2186,7 +2208,36 @@ async fn live_shell_bare_bolt_falkordb_uses_the_handshake_product_preset() {
         session.tx.is_none(),
         "no transaction may be open after refusal"
     );
+    let spec = call_union_spec_json();
+    let compile = submit(&mut session, &format!(":compile {spec}")).await;
+    assert!(
+        compile.stdout.is_empty() && compile.stderr.contains("UNSUPPORTED_FEATURE"),
+        "FalkorDB over Bolt :compile must refuse the gated shape without sending it: {compile:?}"
+    );
     session.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_shell_compile_uses_connected_falkordb_module_version() {
+    if !reachable(6379) {
+        eprintln!("[SKIP] FalkorDB is not reachable on {}:6379", live_host());
+        return;
+    }
+    let graph = unique("zz_feat611_shellcompile");
+    let uri = format!("redis://{}:6379/{graph}", live_host());
+    let _guard = lock_live_shell().await;
+    let mut session = live_session_with_dialect(&uri, Some("falkordb")).await;
+    let spec = call_union_spec_json();
+    let compile = submit(&mut session, &format!(":compile {spec}")).await;
+    assert_ok(&compile, ":compile union-in-call");
+    assert!(compile.stdout.contains("UNION"), "{}", compile.stdout);
+    session.shutdown().await;
+    let parsed = ParsedUri::parse(&uri).expect("parse redis uri");
+    if let Ok(mut conn) = voyager_drivers::redis::RedisConnection::connect(&parsed).await {
+        let graph_name = conn.default_graph().to_string();
+        let _ = conn.graph_delete(&graph_name).await;
+        let _ = conn.close().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2222,4 +2273,77 @@ async fn live_shell_ctrl_c_cancels_a_slow_neo4j_query() {
         reply
     );
     session.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_compile_bolt_unknown_product_and_server_info_error_fail_closed() {
+    let guarded = call_union_spec_json();
+    let plain = serde_json::json!({
+        "spec_version": 1,
+        "spec_revision": 1,
+        "matches": [{"paths": [[["node", "n", ["Person"]]]]}],
+        "projections": [["field", "n", "name", null]]
+    })
+    .to_string();
+
+    // 1. Bolt stub reporting product=None fails closed for a guarded shape and compiles plain specs.
+    let unknown_stub = voyager_drivers::BoltStubServer::start_with_server("", "bolt-1")
+        .await
+        .expect("start unknown-product Bolt stub");
+    let mut unknown_session = live_session(&unknown_stub.uri()).await;
+    let refused = submit(&mut unknown_session, &format!(":compile {guarded}")).await;
+    assert!(refused.stdout.is_empty(), "{refused:?}");
+    assert!(
+        refused.stderr.contains("UNSUPPORTED_FEATURE"),
+        "{refused:?}"
+    );
+    assert!(
+        refused.stderr.contains("server product is unknown"),
+        "{refused:?}"
+    );
+    assert!(refused.stderr.contains("--engine"), "{refused:?}");
+    let allowed_plain = submit(&mut unknown_session, &format!(":compile {plain}")).await;
+    assert_ok(&allowed_plain, ":compile plain spec on unknown Bolt");
+    assert!(allowed_plain.stdout.contains("MATCH"), "{allowed_plain:?}");
+    unknown_session.shutdown().await;
+
+    // 2. Startup server_info error kept on ShellSession treats product as unknown and fails closed.
+    let neo4j_stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Neo4j Bolt stub");
+    let mut session = live_session(&neo4j_stub.uri()).await;
+
+    // Known Neo4j compiles guarded shape cleanly.
+    let neo4j_compile = submit(&mut session, &format!(":compile {guarded}")).await;
+    assert_ok(&neo4j_compile, ":compile union-in-call on known Neo4j");
+    assert!(neo4j_compile.stdout.contains("UNION"), "{neo4j_compile:?}");
+
+    // Simulated startup server_info() failure fails closed and preserves error detail.
+    session.server_info = None;
+    session.server_info_error = Some("simulated server_info failure".to_string());
+    let err_compile = submit(&mut session, &format!(":compile {guarded}")).await;
+    assert!(err_compile.stdout.is_empty(), "{err_compile:?}");
+    assert!(
+        err_compile.stderr.contains("UNSUPPORTED_FEATURE"),
+        "{err_compile:?}"
+    );
+    assert!(
+        err_compile.stderr.contains("simulated server_info failure"),
+        "{err_compile:?}"
+    );
+    assert!(err_compile.stderr.contains("--engine"), "{err_compile:?}");
+    session.shutdown().await;
+
+    // 3. Explicit falkordb dialect with missing server_info targets FalkorDB guard.
+    let mut fk_session = live_session_with_dialect(&neo4j_stub.uri(), Some("falkordb")).await;
+    fk_session.server_info = None;
+    fk_session.server_info_error = Some("simulated server_info failure".to_string());
+    let fk_compile = submit(&mut fk_session, &format!(":compile {guarded}")).await;
+    assert!(fk_compile.stdout.is_empty(), "{fk_compile:?}");
+    assert!(
+        fk_compile.stderr.contains("UNSUPPORTED_FEATURE"),
+        "{fk_compile:?}"
+    );
+    assert!(fk_compile.stderr.contains("4.22.6"), "{fk_compile:?}");
+    fk_session.shutdown().await;
 }

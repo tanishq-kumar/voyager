@@ -35,12 +35,50 @@ async fn test_live_falkordb_handshake_and_resp3() {
     assert!(conn.is_valid());
     assert!(conn.is_resp3(), "Expected FalkorDB to negotiate RESP3");
     assert!(!conn.server_info().is_empty());
+    let server_info = AsyncConnection::server_info(&conn);
+    assert_eq!(server_info.product.as_deref(), Some("FalkorDB"));
+    assert_eq!(server_info.module_version.as_deref(), Some("6.0.4"));
+    assert!(
+        server_info.version.is_some(),
+        "Redis server version must stay available: {server_info:?}"
+    );
+    assert_ne!(server_info.version, server_info.module_version);
 
     // Verify ping works over the negotiated connection
     conn.ping().await.expect("PING probe failed");
 
     conn.close().await.expect("Failed to close connection");
     assert!(!conn.is_valid());
+}
+
+#[tokio::test]
+async fn test_live_falkordb_prefixed_uri_forms_report_module_version() {
+    if !is_falkordb_online().await {
+        eprintln!("[SKIP] Live FalkorDB container is not reachable on 127.0.0.1:6379");
+        return;
+    }
+
+    for prefix in [
+        "voyager:falkordb://",
+        "voyager+native:falkordb://",
+        "vn:falkordb://",
+        "voyager-drivers:falkordb://",
+    ] {
+        let raw = format!("{prefix}127.0.0.1:6379/zz_feat611_prefixed");
+        let uri = ParsedUri::parse(&raw).unwrap_or_else(|error| panic!("{prefix}: {error}"));
+        assert!(uri.targets_falkordb(), "{prefix}");
+        let mut conn = RedisConnection::connect(&uri)
+            .await
+            .unwrap_or_else(|error| panic!("{prefix}: {error}"));
+        let info = AsyncConnection::server_info(&conn);
+        assert_eq!(info.product.as_deref(), Some("FalkorDB"), "{prefix}");
+        assert_eq!(info.module_version.as_deref(), Some("6.0.4"), "{prefix}");
+        assert!(
+            info.version.is_some() && info.version != info.module_version,
+            "{prefix}: {info:?}"
+        );
+        conn.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

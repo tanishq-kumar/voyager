@@ -241,6 +241,22 @@ impl RedisConnection {
             }
         }
 
+        // 4. For a FalkorDB URI (`falkordb://`, `falkordbs://`, or a documented
+        // namespace-prefixed form) whose HELLO reply carried no graph module entry,
+        // read MODULE LIST once and cache it alongside the handshake map.
+        // Other connections make no extra round trip.
+        let has_graph_module = self
+            .server_info
+            .get("modules")
+            .is_some_and(|modules| falkordb_module_info(modules).0);
+        if self.uri.targets_falkordb() && !has_graph_module {
+            write_command(&mut self.stream, &["MODULE", "LIST"]).await?;
+            let resp = read_resp_value(&mut self.stream, &mut self.buffer).await?;
+            if matches!(resp, RespValue::Array(_)) {
+                self.server_info.insert("modules".to_string(), resp);
+            }
+        }
+
         Ok(())
     }
 
@@ -672,6 +688,54 @@ pub(crate) fn falkordb_transaction_error() -> NetError {
         "FalkorDB does not support transactions: Redis MULTI/EXEC cannot provide rollback or read-your-writes"
             .to_string(),
     )
+}
+
+/// Parses the FalkorDB graph module `ver` integer (`major * 10000 + minor * 100 + patch`)
+/// into a dotted version string (`60004` -> `"6.0.4"`, `41400` -> `"4.14.0"`).
+fn parse_falkordb_module_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 5 || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let packed: u64 = trimmed.parse().ok()?;
+    let major = packed / 10_000;
+    let minor = (packed / 100) % 100;
+    let patch = packed % 100;
+    Some(format!("{major}.{minor}.{patch}"))
+}
+
+/// Extracts `(has_graph_module, raw_graph_module_ver)` from a RESP module list.
+fn falkordb_module_info(modules: &RespValue) -> (bool, Option<String>) {
+    let RespValue::Array(Some(modules)) = modules else {
+        return (false, None);
+    };
+    for item in modules {
+        let pairs: Vec<(&RespValue, &RespValue)> = match item {
+            RespValue::Map(pairs) => pairs.iter().map(|(k, v)| (k, v)).collect(),
+            RespValue::Array(Some(items)) => items
+                .chunks(2)
+                .filter_map(|chunk| (chunk.len() == 2).then_some((&chunk[0], &chunk[1])))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut is_graph = false;
+        let mut ver_str: Option<String> = None;
+        for (key_value, value) in pairs {
+            let key = key_value.to_string_lossy();
+            if key == "name" && value.to_string_lossy() == "graph" {
+                is_graph = true;
+            } else if key == "ver" {
+                let text = value.to_string_lossy();
+                if !text.is_empty() {
+                    ver_str = Some(text);
+                }
+            }
+        }
+        if is_graph {
+            return (true, ver_str);
+        }
+    }
+    (false, None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1240,38 +1304,14 @@ impl AsyncConnection for RedisConnection {
 
     fn server_info(&self) -> ServerInfo {
         let protocol_version = Some(if self.is_resp3 { "RESP3" } else { "RESP2" }.to_string());
-        let mut falkor_module_ver: Option<String> = None;
-        let mut has_graph_module = false;
-        if let Some(RespValue::Array(Some(modules))) = self.server_info.get("modules") {
-            for item in modules {
-                let pairs: Vec<(&RespValue, &RespValue)> = match item {
-                    RespValue::Map(p) => p.iter().map(|(k, v)| (k, v)).collect(),
-                    RespValue::Array(Some(items)) => items
-                        .chunks(2)
-                        .filter_map(|c| (c.len() == 2).then_some((&c[0], &c[1])))
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                let mut is_graph = false;
-                let mut ver_str: Option<String> = None;
-                for (k, v) in pairs {
-                    let key = k.to_string_lossy();
-                    if key == "name" && v.to_string_lossy() == "graph" {
-                        is_graph = true;
-                    } else if key == "ver" {
-                        let s = v.to_string_lossy();
-                        if !s.is_empty() {
-                            ver_str = Some(s);
-                        }
-                    }
-                }
-                if is_graph {
-                    has_graph_module = true;
-                    falkor_module_ver = ver_str;
-                    break;
-                }
-            }
-        }
+        let (has_graph_module, falkor_module_ver) = self
+            .server_info
+            .get("modules")
+            .map(falkordb_module_info)
+            .unwrap_or((false, None));
+        let module_version = falkor_module_ver
+            .as_deref()
+            .and_then(parse_falkordb_module_version);
         let raw_version = [
             "falkor_version",
             "version",
@@ -1281,18 +1321,16 @@ impl AsyncConnection for RedisConnection {
         .iter()
         .find_map(|key| self.server_info.get(*key))
         .map(RespValue::to_string_lossy)
-        .filter(|v| !v.is_empty())
+        .filter(|value| !value.is_empty())
         .or(falkor_module_ver);
         let server_name = self
             .server_info
             .get("server")
             .map(RespValue::to_string_lossy)
             .filter(|s| !s.is_empty());
-        let raw_lower = self.uri.raw.to_ascii_lowercase();
         let product = if has_graph_module
             || self.server_info.contains_key("falkor_version")
-            || raw_lower.starts_with("falkordb://")
-            || raw_lower.starts_with("falkordbs://")
+            || self.uri.targets_falkordb()
         {
             Some("FalkorDB".to_string())
         } else {
@@ -1305,6 +1343,7 @@ impl AsyncConnection for RedisConnection {
         ServerInfo {
             product,
             version: raw_version,
+            module_version,
             protocol_version,
             agent: None,
         }
@@ -1413,7 +1452,212 @@ mod tests {
         let info = AsyncConnection::server_info(&conn);
         assert_eq!(info.product.as_deref(), Some("FalkorDB"));
         assert_eq!(info.version.as_deref(), Some("8.10.2"));
+        assert_eq!(info.module_version.as_deref(), Some("6.0.4"));
         assert_eq!(info.protocol_version.as_deref(), Some("RESP3"));
+    }
+
+    #[test]
+    fn falkordb_module_version_parses_packed_integer() {
+        assert_eq!(
+            parse_falkordb_module_version("60004").as_deref(),
+            Some("6.0.4")
+        );
+        assert_eq!(
+            parse_falkordb_module_version("41400").as_deref(),
+            Some("4.14.0")
+        );
+        assert_eq!(
+            parse_falkordb_module_version("42206").as_deref(),
+            Some("4.22.6")
+        );
+        assert_eq!(
+            parse_falkordb_module_version("40000").as_deref(),
+            Some("4.0.0")
+        );
+        for garbage in ["", "garbage", "4.14.0", "1234", "-60004", "60004x", "null"] {
+            assert_eq!(parse_falkordb_module_version(garbage), None, "{garbage}");
+        }
+    }
+
+    #[tokio::test]
+    async fn server_info_falkordb_unknown_module_version_never_uses_redis_version() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _server = listener.accept().await.unwrap().0;
+
+        let std_client = client.into_std().unwrap();
+        let probe = std_client.try_clone().unwrap();
+        let stream = tokio::net::TcpStream::from_std(std_client).unwrap();
+        let mut server_info = HashMap::new();
+        server_info.insert(
+            "version".to_string(),
+            RespValue::BulkString(Some(b"8.10.2".to_vec())),
+        );
+        server_info.insert(
+            "modules".to_string(),
+            RespValue::Array(Some(vec![RespValue::Map(vec![(
+                RespValue::BulkString(Some(b"name".to_vec())),
+                RespValue::BulkString(Some(b"graph".to_vec())),
+            )])])),
+        );
+        let conn = RedisConnection {
+            stream: NetStream::Plain(stream),
+            socket_probe: Some(probe),
+            buffer: BytesMut::new(),
+            uri: ParsedUri::parse(&format!("redis://127.0.0.1:{}", addr.port())).unwrap(),
+            is_valid: true,
+            is_resp3: true,
+            in_transaction: false,
+            default_graph: "voyager_graph".to_string(),
+            server_info,
+            query_timeout: None,
+            graph_schemas: HashMap::new(),
+            read_only: false,
+        };
+        let info = AsyncConnection::server_info(&conn);
+        assert_eq!(info.product.as_deref(), Some("FalkorDB"));
+        assert_eq!(info.version.as_deref(), Some("8.10.2"));
+        assert_eq!(info.module_version, None);
+    }
+
+    fn falkordb_module_list_reply() -> RespValue {
+        RespValue::Array(Some(vec![RespValue::Map(vec![
+            (
+                RespValue::SimpleString("name".to_string()),
+                RespValue::SimpleString("graph".to_string()),
+            ),
+            (
+                RespValue::SimpleString("ver".to_string()),
+                RespValue::Integer(60004),
+            ),
+        ])]))
+    }
+
+    async fn spawn_handshake_stub(
+        module_reply: RespValue,
+    ) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&commands);
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = BytesMut::new();
+            loop {
+                let Ok(command) = read_resp_value(&mut stream, &mut buffer).await else {
+                    break;
+                };
+                let args: Vec<String> = match &command {
+                    RespValue::Array(Some(items)) => {
+                        items.iter().map(RespValue::to_string_lossy).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                recorded.lock().unwrap().push(args.join(" "));
+                let head = args.first().map(String::as_str).unwrap_or_default();
+                let reply = if head.eq_ignore_ascii_case("HELLO") {
+                    RespValue::Map(vec![
+                        (
+                            RespValue::SimpleString("server".to_string()),
+                            RespValue::SimpleString("redis".to_string()),
+                        ),
+                        (
+                            RespValue::SimpleString("version".to_string()),
+                            RespValue::SimpleString("8.10.2".to_string()),
+                        ),
+                        (
+                            RespValue::SimpleString("proto".to_string()),
+                            RespValue::Integer(3),
+                        ),
+                    ])
+                } else if head.eq_ignore_ascii_case("MODULE") {
+                    module_reply.clone()
+                } else {
+                    RespValue::SimpleString("OK".to_string())
+                };
+                let mut out = BytesMut::new();
+                reply.encode(&mut out);
+                if stream.write_all(&out).await.is_err() {
+                    break;
+                }
+                if head.eq_ignore_ascii_case("QUIT") {
+                    break;
+                }
+            }
+        });
+        (port, commands)
+    }
+
+    #[tokio::test]
+    async fn falkordb_uri_forms_read_module_list_when_hello_has_no_modules() {
+        let forms = [
+            "falkordb://127.0.0.1:{port}/zz_g",
+            "voyager:falkordb://127.0.0.1:{port}/zz_g",
+            "voyager+native:falkordb://127.0.0.1:{port}/zz_g",
+            "voyager+bridge:falkordb://127.0.0.1:{port}/zz_g",
+            "vn:falkordb://127.0.0.1:{port}/zz_g",
+            "voy:falkordb://127.0.0.1:{port}/zz_g",
+            "voyager-drivers:falkordb://127.0.0.1:{port}/zz_g",
+        ];
+        for template in forms {
+            let (port, commands) = spawn_handshake_stub(falkordb_module_list_reply()).await;
+            let raw = template.replace("{port}", &port.to_string());
+            let uri = ParsedUri::parse(&raw).unwrap_or_else(|e| panic!("{template}: {e}"));
+            assert!(uri.targets_falkordb(), "{template}");
+            let mut conn = RedisConnection::connect(&uri)
+                .await
+                .unwrap_or_else(|e| panic!("{template}: {e}"));
+            let info = AsyncConnection::server_info(&conn);
+            assert_eq!(info.product.as_deref(), Some("FalkorDB"), "{template}");
+            assert_eq!(info.version.as_deref(), Some("8.10.2"), "{template}");
+            assert_eq!(info.module_version.as_deref(), Some("6.0.4"), "{template}");
+            let recorded = commands.lock().unwrap().clone();
+            assert!(
+                recorded
+                    .iter()
+                    .any(|command| command.eq_ignore_ascii_case("MODULE LIST")),
+                "{template}: {recorded:?}"
+            );
+            conn.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn falkordb_module_list_error_leaves_module_version_unknown() {
+        let (port, _) = spawn_handshake_stub(RespValue::Error(
+            "NOPERM this user has no permissions to run the 'module_list' command".to_string(),
+        ))
+        .await;
+        let uri = ParsedUri::parse(&format!("voyager:falkordb://127.0.0.1:{port}/zz_g")).unwrap();
+        let conn = RedisConnection::connect(&uri).await.unwrap();
+        let info = AsyncConnection::server_info(&conn);
+        assert_eq!(info.product.as_deref(), Some("FalkorDB"));
+        assert_eq!(info.version.as_deref(), Some("8.10.2"));
+        assert_eq!(info.module_version, None);
+    }
+
+    #[tokio::test]
+    async fn plain_redis_uri_makes_no_extra_module_list_round_trip() {
+        let (port, commands) = spawn_handshake_stub(falkordb_module_list_reply()).await;
+        let uri = ParsedUri::parse(&format!("redis://127.0.0.1:{port}/zz_g")).unwrap();
+        assert!(!uri.targets_falkordb());
+        let conn = RedisConnection::connect(&uri).await.unwrap();
+        let info = AsyncConnection::server_info(&conn);
+        assert_eq!(info.product.as_deref(), Some("Redis"));
+        assert_eq!(info.version.as_deref(), Some("8.10.2"));
+        assert_eq!(info.module_version, None);
+        let recorded = commands.lock().unwrap().clone();
+        assert!(
+            !recorded
+                .iter()
+                .any(|command| command.eq_ignore_ascii_case("MODULE LIST")),
+            "{recorded:?}"
+        );
     }
 
     #[tokio::test]

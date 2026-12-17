@@ -214,12 +214,17 @@ class NativeQueryBuilder:
         optimize: bool = True,
         optimization_level: str = "standard",
         engine: str | None = None,
+        engine_version: str | None = None,
     ) -> dict[str, Any]:
         """Compiles this builder and returns ``statement`` and ``parameters``.
 
         ``engine`` optionally names a target engine profile (for example
-        ``"memgraph"``) for engine-specific compile guards; leaving it ``None``
-        emits the same text as before.
+        ``"memgraph"`` or ``"falkordb"``) for engine-specific compile guards;
+        ``engine_version`` supplies the server version for version-gated guards
+        (FalkorDB fixed releases are 4.22.6 or later on the 4.x line and 6.x
+        releases in 6.0.0 <= v < 7.0.0; 5.x, 7.x or later, missing and
+        unparseable versions fail closed). Leaving them ``None`` emits the same
+        text as before.
 
         The ``statement`` text keeps the target dialect's own placeholder style:
         Apache AGE text carries one outer ``%s`` for the agtype parameter map and
@@ -238,11 +243,13 @@ class NativeQueryBuilder:
         optimize: bool = True,
         optimization_level: str = "standard",
         engine: str | None = None,
+        engine_version: str | None = None,
     ) -> bool:
         """Reports whether an engine guard would refuse this builder before compiling.
 
-        Uses the same dialect, optimization settings and engine name as ``compile``
-        but emits no statement text and no Python warnings.
+        Uses the same dialect, optimization settings, engine name and engine
+        version as ``compile`` but emits no statement text and no Python
+        warnings.
         """
         ...
     def extract_topology(self) -> dict[str, Any]: ...
@@ -466,7 +473,13 @@ class DuckDbStatementInfo:
     def param_spans(self) -> list[tuple[int, int, int, int, str, str]]: ...
 
 class ServerInfo:
-    """Server product, version, and negotiated wire protocol metadata."""
+    """Server product, version, and negotiated wire protocol metadata.
+
+    For FalkorDB over Redis, ``version`` keeps the Redis/Valkey server version
+    (for example ``"8.10.2"``) and ``module_version`` reports the FalkorDB graph
+    module version (for example ``"6.0.4"``), when available. ``to_dict()`` and
+    ``repr()`` include ``module_version`` only when it is not ``None``.
+    """
 
     def __init__(
         self,
@@ -474,11 +487,14 @@ class ServerInfo:
         version: str | None = None,
         protocol_version: str | None = None,
         agent: str | None = None,
+        module_version: str | None = None,
     ) -> None: ...
     @property
     def product(self) -> str | None: ...
     @property
     def version(self) -> str | None: ...
+    @property
+    def module_version(self) -> str | None: ...
     @property
     def protocol_version(self) -> str | None: ...
     @property
@@ -969,6 +985,14 @@ def pg_has_multiple_statements(
 def duckdb_analyze_statement(statement: str) -> DuckDbStatementInfo: ...
 def duckdb_has_multiple_statements(statement: str) -> bool: ...
 def find_pagination_parameters(statement: str, dialect: str = "sql_postgres") -> list[str]: ...
+def dialect_is_cypher_family(dialect: str) -> bool:
+    """Returns whether ``dialect`` parses as a Cypher-family dialect."""
+    ...
+
+def dialect_is_falkordb(dialect: str) -> bool:
+    """Returns whether ``dialect`` parses as the FalkorDB dialect."""
+    ...
+
 def version() -> str: ...
 def format_timedelta_iso(days: int, seconds: int, microseconds: int) -> str: ...
 def pgq_unavailable_guidance(server_version: str | None = None) -> str: ...
@@ -1027,6 +1051,9 @@ def compile_query_from_spec(
     optimize: bool = True,
     optimization_level: str = "standard",
     use_cache: bool = True,
+    *,
+    engine: str | None = None,
+    engine_version: str | None = None,
 ) -> dict[str, Any]:
     """Compile a Query Spec v1 document to a dialect statement.
 
@@ -1066,6 +1093,16 @@ def compile_query_from_spec(
     emission failures also raise :class:`VoyagerError` (``INVALID_SPEC`` at the
     document root, or the core ``UNSUPPORTED_FEATURE`` / ``UNSUPPORTED_DIALECT``
     code) with AST node kinds named rather than Rust debug dumps.
+
+    ``engine`` and ``engine_version`` are keyword-only and select the engine
+    profile and server version for engine-specific compile guards (for example
+    ``engine="falkordb"`` and ``engine_version="6.0.4"``). FalkorDB fixed
+    releases are 4.22.6 or later on the 4.x line and 6.x releases in
+    6.0.0 <= v < 7.0.0; 5.x, 7.x or later, missing and unparseable versions fail
+    closed. Leaving them unset keeps dialect emission unchanged. The FalkorDB
+    ``UNION``-in-``CALL`` guard runs only on queries compiled by Voyager: raw
+    statement strings and precompiled ``CompiledQuery`` objects are sent as
+    written and are not AST-inspected.
     """
     ...
 
