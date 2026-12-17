@@ -2587,7 +2587,14 @@ class Query:
         """Enables rule-based AST query optimization.
 
         Hoists single-node equality filters into inline pattern property maps
-        (`(p:Person {city: $__v0})`), simplifies boolean expressions, and prunes
+        (`(p:Person {city: $__v0})`), pushes a conjunction of typed comparison,
+        literal-list `IN` and node-label atoms from a pure pass-through `WITH`
+        into its preceding `MATCH` when no target `WHERE` remains after the
+        earlier predicate-pushdown pass (a single-node equality hoisted into an
+        inline property map is allowed; any target `WHERE` still present blocks
+        the push, and any `CALL` subquery or procedure `CALL` (with or without `YIELD`) before
+        the target `MATCH` makes the rule refuse; relationship property
+        comparisons stay allowed), simplifies boolean expressions, and prunes
         unreferenced intermediate variables.
 
         Args:

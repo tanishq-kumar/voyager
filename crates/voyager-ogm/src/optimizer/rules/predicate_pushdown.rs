@@ -182,7 +182,7 @@ fn optimize_match_clause(
 }
 
 /// Recursively flattens binary `AND` conjunctions into a flat slice of handles.
-fn collect_conjuncts(
+pub(crate) fn collect_conjuncts(
     arena: &QueryAstArena,
     handle: NodeHandle,
     conjuncts: &mut Vec<NodeHandle>,
@@ -395,7 +395,7 @@ fn extract_predicate_property_name(
 }
 
 /// Reconstructs a binary `AND` expression tree wrapped in a `WhereClause` from a slice of conjunct handles.
-fn build_conjunction_tree(
+pub(crate) fn build_conjunction_tree(
     arena: &mut QueryAstArena,
     conjuncts: &[NodeHandle],
 ) -> Option<NodeHandle> {
