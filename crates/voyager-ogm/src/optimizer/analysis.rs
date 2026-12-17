@@ -2,8 +2,6 @@
 //!
 //! Scope and purity questions are answered here so predicate pushdown, constant
 //! folding and dead-variable pruning cannot drift apart:
-//! - [`is_pushdown_barrier`] classifies every [`QueryClause`] as a predicate barrier
-//!   or a pass-through clause.
 //! - [`is_constant_expression`] decides whether a value can be hoisted.
 //! - [`collect_used_variables`] walks statements, clauses, patterns, expressions and
 //!   subquery bodies and records every variable name a query reads.
@@ -15,23 +13,6 @@ use std::collections::HashSet;
 
 use crate::ast::{AstNode, NodeHandle, QueryAstArena, QueryClause};
 use crate::error::Result;
-
-/// Returns whether a clause stops predicates from moving across it.
-///
-/// `MATCH` and the linear `LET`/`FILTER` statements are transparent; `WITH`,
-/// mutations, `UNWIND`, `LOAD CSV` and (once added) procedure or subquery calls
-/// start a new scope or evaluate rows, so earlier predicates cannot move past them.
-pub(crate) fn is_pushdown_barrier(clause: &QueryClause) -> bool {
-    match clause {
-        QueryClause::Match(_) | QueryClause::Linear(_) | QueryClause::Return(_) => false,
-        QueryClause::With(_)
-        | QueryClause::Mutation(_)
-        | QueryClause::Unwind(_)
-        | QueryClause::ProcedureCall(_)
-        | QueryClause::CallSubquery(_)
-        | QueryClause::LoadCsv(_) => true,
-    }
-}
 
 /// Returns true if the expression is structurally constant and deterministic:
 /// literals, parameters, and function or operator nodes whose arguments are all

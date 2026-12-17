@@ -5,8 +5,9 @@
 //!    comprehensions.
 //! 2. [`quantifier_unroll`] clears anonymous `*1..1` bounds so the edge emits as a
 //!    plain single hop.
-//! 3. [`predicate_pushdown`] hoists single-node equality predicates across
-//!    transparent clauses.
+//! 3. [`predicate_pushdown`] hoists single-node equality predicates within the
+//!    `MATCH` clause that owns the `WHERE`, only for variables no earlier clause
+//!    binds (never into an earlier clause).
 //! 4. [`with_predicate_pushdown`] moves a conjunction of typed comparison,
 //!    literal-list `IN` and node-label atoms (relationship property
 //!    comparisons stay allowed) from a pure pass-through `WITH`
@@ -14,7 +15,13 @@
 //!    predicate pushdown) when every projection is a bare variable, every
 //!    conjunct is eligible, and no `CALL` subquery or procedure `CALL` (with or without `YIELD`)
 //!    precedes the target `MATCH` in the same query part.
-//! 5. [`dead_var_pruning`] removes unreferenced internal aliases in aggressive mode.
+//! 5. [`edge_predicate_pushdown`] hoists a single-hop edge property equality into
+//!    the inline edge pattern when the value is an inline non-null scalar literal.
+//! 6. [`subquery_predicate_pushdown`] hoists a single-node equality into an inline
+//!    node pattern inside eligible `EXISTS`/`COUNT` subquery bodies, for inline
+//!    non-null scalar literals and bodies whose every bound or mentioned name is
+//!    fresh for the whole statement.
+//! 7. [`dead_var_pruning`] removes unreferenced internal aliases in aggressive mode.
 //!
 //! Every pass implements [`RewriteRule`] and the ordered list returned by
 //! [`default_rules`] is the single place that decides their sequence. A rule that is
@@ -29,8 +36,10 @@ use crate::optimizer::context::OptimizerContext;
 
 pub(crate) mod constant_folding;
 pub(crate) mod dead_var_pruning;
+pub(crate) mod edge_predicate_pushdown;
 pub(crate) mod predicate_pushdown;
 pub(crate) mod quantifier_unroll;
+pub(crate) mod subquery_predicate_pushdown;
 pub(crate) mod with_predicate_pushdown;
 
 /// One optimizer pass that can be enabled or disabled as a unit.
@@ -58,16 +67,22 @@ const PREDICATE_PUSHDOWN: predicate_pushdown::PredicatePushdownRule =
     predicate_pushdown::PredicatePushdownRule;
 const WITH_PREDICATE_PUSHDOWN: with_predicate_pushdown::WithPredicatePushdownRule =
     with_predicate_pushdown::WithPredicatePushdownRule;
+const EDGE_PREDICATE_PUSHDOWN: edge_predicate_pushdown::EdgePredicatePushdownRule =
+    edge_predicate_pushdown::EdgePredicatePushdownRule;
+const SUBQUERY_PREDICATE_PUSHDOWN: subquery_predicate_pushdown::SubqueryPredicatePushdownRule =
+    subquery_predicate_pushdown::SubqueryPredicatePushdownRule;
 const DEAD_VAR_PRUNING: dead_var_pruning::DeadVariablePruningRule =
     dead_var_pruning::DeadVariablePruningRule;
 
 /// Returns the rule pipeline in its fixed execution order.
-pub(crate) fn default_rules() -> [&'static dyn RewriteRule; 5] {
+pub(crate) fn default_rules() -> [&'static dyn RewriteRule; 7] {
     [
         &CONSTANT_FOLDING,
         &QUANTIFIER_UNROLL,
         &PREDICATE_PUSHDOWN,
         &WITH_PREDICATE_PUSHDOWN,
+        &EDGE_PREDICATE_PUSHDOWN,
+        &SUBQUERY_PREDICATE_PUSHDOWN,
         &DEAD_VAR_PRUNING,
     ]
 }

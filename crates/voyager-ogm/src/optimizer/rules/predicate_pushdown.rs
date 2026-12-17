@@ -2,8 +2,14 @@
 //!
 //! Single-node equality filters are hoisted from a `WHERE` clause into inline node
 //! property patterns (`(p:Person {city: $__v0})`) so an engine can use an index seek
-//! before traversing the path. Clause boundaries are decided by
-//! [`super::analysis::is_pushdown_barrier`].
+//! before traversing the path.
+//!
+//! Scope rule: the predicate may move only within the `MATCH` clause that directly
+//! owns the `WHERE`, never into an earlier clause or across an `OPTIONAL MATCH`.
+//! If the target node variable was bound by an earlier clause, or an earlier clause
+//! kind cannot be reasoned about, the rewrite is refused fail-closed.
+
+use std::collections::HashSet;
 
 use crate::ast::{AstNode, BinaryOp, LiteralValue, NodeHandle, QueryAstArena, QueryClause};
 use crate::error::Result;
@@ -42,51 +48,227 @@ pub(crate) fn optimize_statement(
     root: NodeHandle,
     ctx: &mut OptimizerContext<'_>,
 ) -> Result<()> {
-    let root_node = arena.get(root)?.clone();
-    if let AstNode::UnionStatement { queries, .. } = root_node {
-        for query in queries {
-            optimize_statement(arena, query, ctx)?;
+    match arena.get(root)?.clone() {
+        AstNode::UnionStatement { queries, .. } => {
+            for query in queries {
+                optimize_statement(arena, query, ctx)?;
+            }
+            Ok(())
         }
+        AstNode::QueryStatement { clauses, .. } => optimize_clauses(arena, &clauses, ctx),
+        AstNode::NodePattern { .. }
+        | AstNode::EdgePattern { .. }
+        | AstNode::PathChain { .. }
+        | AstNode::BinaryExpression { .. }
+        | AstNode::UnaryExpression { .. }
+        | AstNode::FunctionCall { .. }
+        | AstNode::CaseExpression { .. }
+        | AstNode::ListComprehension { .. }
+        | AstNode::PatternComprehension { .. }
+        | AstNode::ExistsSubquery { .. }
+        | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
+        | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
+        | AstNode::PropertyAccess { .. }
+        | AstNode::LabelPredicate { .. }
+        | AstNode::Literal(_)
+        | AstNode::Identifier(_)
+        | AstNode::Parameter(_)
+        | AstNode::UnwindClause { .. }
+        | AstNode::WhereClause { .. }
+        | AstNode::MatchClause { .. }
+        | AstNode::ReturnClause { .. }
+        | AstNode::ProcedureCall { .. }
+        | AstNode::CreateClause { .. }
+        | AstNode::MergeClause { .. }
+        | AstNode::SetClause { .. }
+        | AstNode::SetItem { .. }
+        | AstNode::SetLabels { .. }
+        | AstNode::DeleteClause { .. }
+        | AstNode::RemoveClause { .. }
+        | AstNode::LoadCsvClause { .. }
+        | AstNode::WithClause { .. }
+        | AstNode::LetClause { .. }
+        | AstNode::FilterClause { .. } => Ok(()),
+    }
+}
+
+fn optimize_clauses(
+    arena: &mut QueryAstArena,
+    clauses: &[QueryClause],
+    ctx: &mut OptimizerContext<'_>,
+) -> Result<()> {
+    let mut earlier_bindings: HashSet<String> = HashSet::new();
+    let mut earlier_unknown = false;
+    for clause in clauses {
+        if let QueryClause::Match(match_handle) = clause {
+            optimize_match_clause(
+                arena,
+                *match_handle,
+                &earlier_bindings,
+                earlier_unknown,
+                ctx,
+            )?;
+        }
+        observe_clause_bindings(arena, clause, &mut earlier_bindings, &mut earlier_unknown)?;
+    }
+    Ok(())
+}
+
+fn observe_clause_bindings(
+    arena: &QueryAstArena,
+    clause: &QueryClause,
+    earlier_bindings: &mut HashSet<String>,
+    earlier_unknown: &mut bool,
+) -> Result<()> {
+    if *earlier_unknown {
         return Ok(());
     }
-    let clauses = {
-        let root_node = arena.get(root)?;
-        if let AstNode::QueryStatement { clauses, .. } = root_node {
-            clauses.clone()
-        } else {
-            Vec::new()
+    if matches!(clause, QueryClause::CallSubquery(_)) {
+        *earlier_unknown = true;
+        return Ok(());
+    }
+    let handle = clause.handle();
+    match arena.get(handle)? {
+        AstNode::MatchClause { paths, .. } => {
+            if !matches!(clause, QueryClause::Match(_)) {
+                *earlier_unknown = true;
+                return Ok(());
+            }
+            for path in paths {
+                earlier_bindings.extend(crate::scope::collect_bound_path_names(arena, *path)?);
+            }
         }
-    };
-
-    let mut candidate_matches: Vec<NodeHandle> = Vec::new();
-    for clause in &clauses {
-        if let QueryClause::Match(match_handle) = clause {
-            candidate_matches.push(*match_handle);
-            optimize_match_clause(arena, *match_handle, &candidate_matches, ctx)?;
-        } else if analysis::is_pushdown_barrier(clause) {
-            candidate_matches.clear();
+        AstNode::LetClause { variable, .. } => {
+            if !matches!(clause, QueryClause::Linear(_)) {
+                *earlier_unknown = true;
+                return Ok(());
+            }
+            earlier_bindings.insert(variable.clone());
+        }
+        AstNode::FilterClause { .. } => {
+            if !matches!(clause, QueryClause::Linear(_)) {
+                *earlier_unknown = true;
+            }
+        }
+        AstNode::WithClause { projections, .. } => {
+            if !matches!(clause, QueryClause::With(_)) {
+                *earlier_unknown = true;
+                return Ok(());
+            }
+            for item in projections {
+                if item.is_wildcard {
+                    continue;
+                }
+                match crate::scope::projection_output_name(arena, item) {
+                    Some(name) => {
+                        earlier_bindings.insert(name);
+                    }
+                    None => {
+                        *earlier_unknown = true;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        AstNode::UnwindClause { alias, .. } => {
+            if !matches!(clause, QueryClause::Unwind(_)) {
+                *earlier_unknown = true;
+                return Ok(());
+            }
+            earlier_bindings.insert(alias.clone());
+        }
+        AstNode::LoadCsvClause { alias, .. } => {
+            if !matches!(clause, QueryClause::LoadCsv(_)) {
+                *earlier_unknown = true;
+                return Ok(());
+            }
+            earlier_bindings.insert(alias.clone());
+        }
+        AstNode::CreateClause { paths } => {
+            if !matches!(clause, QueryClause::Mutation(_)) {
+                *earlier_unknown = true;
+                return Ok(());
+            }
+            for path in paths {
+                earlier_bindings.extend(crate::scope::collect_bound_path_names(arena, *path)?);
+            }
+        }
+        AstNode::MergeClause { path, .. } => {
+            if !matches!(clause, QueryClause::Mutation(_)) {
+                *earlier_unknown = true;
+                return Ok(());
+            }
+            earlier_bindings.extend(crate::scope::collect_bound_path_names(arena, *path)?);
+        }
+        AstNode::SetClause { .. } | AstNode::DeleteClause { .. } | AstNode::RemoveClause { .. } => {
+            if !matches!(clause, QueryClause::Mutation(_)) {
+                *earlier_unknown = true;
+            }
+        }
+        AstNode::ProcedureCall { yield_items, .. } => {
+            if !matches!(clause, QueryClause::ProcedureCall(_)) {
+                *earlier_unknown = true;
+                return Ok(());
+            }
+            earlier_bindings.extend(crate::emitters::yield_item_output_names(yield_items));
+        }
+        AstNode::ReturnClause { .. } => {
+            if !matches!(clause, QueryClause::Return(_)) {
+                *earlier_unknown = true;
+            }
+        }
+        AstNode::NodePattern { .. }
+        | AstNode::EdgePattern { .. }
+        | AstNode::PathChain { .. }
+        | AstNode::BinaryExpression { .. }
+        | AstNode::UnaryExpression { .. }
+        | AstNode::FunctionCall { .. }
+        | AstNode::CaseExpression { .. }
+        | AstNode::ListComprehension { .. }
+        | AstNode::PatternComprehension { .. }
+        | AstNode::ExistsSubquery { .. }
+        | AstNode::CountSubquery { .. }
+        | AstNode::CollectSubquery { .. }
+        | AstNode::CallSubquery { .. }
+        | AstNode::ListLiteral(_)
+        | AstNode::MapLiteral(_)
+        | AstNode::MapProjection { .. }
+        | AstNode::PropertyAccess { .. }
+        | AstNode::LabelPredicate { .. }
+        | AstNode::Literal(_)
+        | AstNode::Identifier(_)
+        | AstNode::Parameter(_)
+        | AstNode::WhereClause { .. }
+        | AstNode::SetItem { .. }
+        | AstNode::SetLabels { .. }
+        | AstNode::QueryStatement { .. }
+        | AstNode::UnionStatement { .. } => {
+            *earlier_unknown = true;
         }
     }
-
     Ok(())
 }
 
 fn optimize_match_clause(
     arena: &mut QueryAstArena,
     match_handle: NodeHandle,
-    candidate_matches: &[NodeHandle],
+    earlier_bindings: &HashSet<String>,
+    earlier_unknown: bool,
     ctx: &mut OptimizerContext<'_>,
 ) -> Result<()> {
-    let (paths, where_clause, is_optional) = {
+    let (paths, where_clause) = {
         let match_node = arena.get(match_handle)?;
         if let AstNode::MatchClause {
             paths,
             where_clause,
-            optional,
             ..
         } = match_node
         {
-            (paths.clone(), *where_clause, *optional)
+            (paths.clone(), *where_clause)
         } else {
             return Ok(());
         }
@@ -100,46 +282,17 @@ fn optimize_match_clause(
 
         for &conjunct_handle in &conjuncts {
             if let Some(target_var) = extract_single_node_equality_var(arena, conjunct_handle)? {
-                // 1. Try to hoist this equality into a matching node pattern in this match clause
                 let mut hoisted = false;
-                for &path_handle in &paths {
-                    if hoist_predicate_to_path(arena, path_handle, &target_var, conjunct_handle)? {
-                        hoisted = true;
-                        break;
-                    }
-                }
-
-                // 2. If not found in current match clause and this is NOT an OPTIONAL MATCH,
-                // check preceding non-optional match clauses in the query statement
-                if !hoisted && !is_optional {
-                    for &prev_match_h in candidate_matches.iter().rev().skip(1) {
-                        let (prev_paths, prev_optional) = {
-                            let prev_node = arena.get(prev_match_h)?;
-                            if let AstNode::MatchClause {
-                                paths, optional, ..
-                            } = prev_node
-                            {
-                                (paths.clone(), *optional)
-                            } else {
-                                (Vec::new(), true)
-                            }
-                        };
-
-                        if !prev_optional {
-                            for &prev_path in &prev_paths {
-                                if hoist_predicate_to_path(
-                                    arena,
-                                    prev_path,
-                                    &target_var,
-                                    conjunct_handle,
-                                )? {
-                                    hoisted = true;
-                                    break;
-                                }
-                            }
-                            if hoisted {
-                                break;
-                            }
+                if !earlier_unknown && !earlier_bindings.contains(&target_var) {
+                    for &path_handle in &paths {
+                        if hoist_predicate_to_path(
+                            arena,
+                            path_handle,
+                            &target_var,
+                            conjunct_handle,
+                        )? {
+                            hoisted = true;
+                            break;
                         }
                     }
                 }
@@ -254,8 +407,42 @@ fn resolve_variable_name(arena: &QueryAstArena, handle: NodeHandle) -> Result<Op
     Ok(None)
 }
 
+/// Returns the `(variable, property)` pair of a property access on a plain
+/// non-wildcard identifier with a non-empty property name.
+pub(crate) fn property_access_identifier(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+) -> Result<Option<(String, String)>> {
+    let AstNode::PropertyAccess { target, property } = arena.get(handle)? else {
+        return Ok(None);
+    };
+    if property.is_empty() || property == "*" {
+        return Ok(None);
+    }
+    match arena.get(*target)? {
+        AstNode::Identifier(name) if !name.is_empty() && name != "*" => {
+            Ok(Some((name.clone(), property.clone())))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Returns whether `handle` is an inline non-null scalar literal accepted by the
+/// edge and subquery pushdown rules.
+pub(crate) fn is_inline_scalar_literal(arena: &QueryAstArena, handle: NodeHandle) -> Result<bool> {
+    Ok(matches!(
+        arena.get(handle)?,
+        AstNode::Literal(LiteralValue::Int64(_))
+            | AstNode::Literal(LiteralValue::String(_))
+            | AstNode::Literal(LiteralValue::Bool(_))
+    ) || matches!(
+        arena.get(handle)?,
+        AstNode::Literal(LiteralValue::Float64(value)) if value.is_finite()
+    ))
+}
+
 /// Hoists a predicate into a node pattern with the given variable name in a path.
-fn hoist_predicate_to_path(
+pub(crate) fn hoist_predicate_to_path(
     arena: &mut QueryAstArena,
     path_handle: NodeHandle,
     target_var: &str,
@@ -374,7 +561,7 @@ fn hoist_predicate_to_path(
     Ok(false)
 }
 
-fn extract_predicate_property_name(
+pub(crate) fn extract_predicate_property_name(
     arena: &QueryAstArena,
     pred_handle: NodeHandle,
 ) -> Result<Option<String>> {

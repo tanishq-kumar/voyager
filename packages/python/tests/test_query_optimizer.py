@@ -111,7 +111,7 @@ def test_sql_pgq_rejects_mutations():
 
 
 def test_optimizer_branching_patterns_pushdown():
-    """Verify pushdown across branching multi-match query patterns."""
+    """Verify pushdown stays within the MATCH that owns the WHERE."""
     p = Person.alias("p")
     w = WorksAt.alias("w")
     c = Company.alias("c")
@@ -135,12 +135,14 @@ def test_optimizer_branching_patterns_pushdown():
     )
 
     compiled = query.compile("cypher")
-    # All three single-node equalities are hoisted into their respective node patterns
-    assert "city: $" in compiled.statement
-    assert "(c:Company {name: $" in compiled.statement
+    # Only p2 is bound by the MATCH that owns the WHERE; p and c are bound earlier.
     assert "(p2:Person {city: $" in compiled.statement
+    assert "(p:Person {city: $" not in compiled.statement
+    assert "(c:Company {name: $" not in compiled.statement
+    assert "p.city = $" in compiled.statement
+    assert "c.name = $" in compiled.statement
     # Range inequality is safely kept in WHERE clause
-    assert "WHERE p.age >= $" in compiled.statement
+    assert "p.age >= $" in compiled.statement
 
 
 def test_optimizer_with_functions_and_rich_expressions():
@@ -191,12 +193,12 @@ def test_optimizer_anti_optimizations_and_safety_guards():
     q1 = (
         Query.match(p1)
         .match(p2)
-        .where(p1.city == p2.city, p1.name == "Alice")
+        .where(p1.city == p2.city, p2.name == "Alice")
         .return_(p1.name, p2.name)
         .optimize()
     )
     compiled1 = q1.compile("cypher")
-    assert "(p1:Person {name: $__v0})" in compiled1.statement
+    assert "(p2:Person {name: $__v0})" in compiled1.statement
     assert "WHERE p1.city = p2.city" in compiled1.statement
     assert "{city: p2.city}" not in compiled1.statement
 
