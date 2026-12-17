@@ -183,8 +183,9 @@ enum Commands {
                       declares them (PostgreSQL).\n\n\
                       Supported: Neo4j 5.13+ and Memgraph (bolt://), FalkorDB (redis:// or \
                       falkordb://, graph from the URI; the opt-in 4.x Bolt listener is detected \
-                      from its handshake and reads the default graph), PostgreSQL SQL/PGQ (experimental: \
-                      PostgreSQL 19 Beta 1-3 and 20 development builds) property graphs \
+                      from its handshake and reads the default graph), PostgreSQL SQL/PGQ \
+                      (experimental; no released PostgreSQL version has SQL/PGQ; tested against \
+                      a PostgreSQL 19 Beta 1-3 build) property graphs \
                       (postgresql://...?graph=<name>). Apache AGE, DuckDB, and PostgreSQL servers \
                       without SQL/PGQ exit with code 5.\n\n\
                       Credentials work as for doctor: URI userinfo or --username, and \

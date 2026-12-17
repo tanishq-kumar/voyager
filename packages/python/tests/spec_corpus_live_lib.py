@@ -1194,7 +1194,7 @@ class AgeEngine(BaseEngine):
 
 
 class PG19Engine(BaseEngine):
-    """PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) loaded into plain tables in a dedicated schema."""
+    """PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build) loaded into plain tables in a dedicated schema."""
 
     name = "pg19"
 

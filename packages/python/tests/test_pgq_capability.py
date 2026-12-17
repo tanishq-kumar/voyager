@@ -176,7 +176,8 @@ def test_postgres_bridge_probes_pgq_once_and_caches_unsupported() -> None:
     err = exc_info.value
     assert err.code == "POSTGRES_PGQ_UNAVAILABLE"
     assert "DuckPGQ" in str(err)
-    assert "19 Beta 1-3" in str(err)
+    assert "no released PostgreSQL version has SQL/PGQ" in str(err)
+    assert "PostgreSQL 19 Beta 1-3 build" in str(err)
 
     # Cached result avoids re-probing on the second sql_pgq execution attempt.
     probe_count_after_first = sum(

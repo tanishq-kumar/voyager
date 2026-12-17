@@ -141,7 +141,7 @@ The default features are `bolt`, `postgres`, `redis`, and `arrow`:
 | Feature | Default | Enables |
 | :--- | :--- | :--- |
 | `bolt` | yes | Bolt client (Neo4j, Memgraph) |
-| `postgres` | yes | PostgreSQL wire client (Apache AGE, PostgreSQL SQL/PGQ: PostgreSQL 19 Beta 1-3 and 20 development builds only; 19 GA shipped without SQL/PGQ) |
+| `postgres` | yes | PostgreSQL wire client (Apache AGE, PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)) |
 | `redis` | yes | Redis RESP2/RESP3 client (FalkorDB) |
 | `arrow` | yes | Arrow result batches (`rows_to_record_batch`) |
 | `testkit` | no | Mock engine and `BoltStubServer` for tests |
@@ -251,7 +251,7 @@ latency. Passwords come from `--password-env` or the URI userinfo, never from
 the command line.
 
 `introspect` prints a live database's graph schema (Neo4j, Memgraph, FalkorDB
-and PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) property graphs) as text, or with `--format json` in the shape
+and PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build) property graphs) as text, or with `--format json` in the shape
 of `export_schema`:
 
 ```bash
@@ -299,7 +299,7 @@ For local development setup (building the Python extension from source, test dat
 Define models with Python type annotations and build queries once. Voyager compiles the abstract syntax tree (AST) into the exact dialect required by your database:
 
 - **openCypher**: Neo4j, Memgraph, FalkorDB, AWS Neptune.
-- **SQL:2023 PGQ (`GRAPH_TABLE`)**: **DuckPGQ is the only generally available SQL/PGQ target today**; PostgreSQL SQL/PGQ works only on PostgreSQL 19 Beta 1-3 and 20 development builds (19 GA shipped without it).
+- **SQL:2023 PGQ (`GRAPH_TABLE`)**: DuckPGQ (the DuckDB extension) is the generally available SQL/PGQ target Voyager supports today; other databases such as Oracle Database 23ai ship SQL/PGQ (`GRAPH_TABLE`) but are not Voyager targets yet. PostgreSQL SQL/PGQ (`sql_pgq`) stays experimental and is tested against a PostgreSQL 19 Beta 1-3 build; no released PostgreSQL version has SQL/PGQ (it was reverted before PostgreSQL 19 GA and removed from master, and the PostgreSQL 20 development branch has no SQL/PGQ grammar).
 - **ISO GQL (ISO/IEC 39075:2024)**: The official international graph query standard.
 
 **Example:** [Multi-dialect compilation](https://github.com/tanishq-kumar/voyager/blob/main/examples/python/08_multi_dialect_compilation.py) and [enterprise dialects & multi-label DDL](https://github.com/tanishq-kumar/voyager/blob/main/examples/python/09_enterprise_dialects.py).
@@ -347,7 +347,7 @@ print(cypher.statement)
 # RETURN p.name, p.age, c.name AS company_name
 # ORDER BY p.name ASC LIMIT 10
 
-# 2. Compile to SQL:2023 PGQ (DuckDB DuckPGQ; PostgreSQL SQL/PGQ experimental on 19 Beta 1-3 / 20 dev)
+# 2. Compile to SQL:2023 PGQ (DuckDB DuckPGQ; PostgreSQL SQL/PGQ experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)
 pgq = query.compile("sql_pgq", graph_name="corp_graph")
 print(pgq.statement)
 
@@ -510,7 +510,7 @@ Models are registered under a module-qualified identity (`package.module.Model`)
 
 `Field(description="...")` and a model-level `__description__` record documentation on schema entities. They are metadata only: generated DDL and compiled queries are unchanged, and `NativeSchemaRegistry.to_json()` snapshots include a `description` key only where one was set (fields and models without one have no `description` key). A subclass does not inherit its parent's `__description__` (field descriptions travel with the inherited `Field` objects). `examples/python/13_schema_ddl_and_indexes.py` prints a snapshot showing both cases.
 
-`export_schema([Person, Movie, ActedIn])` returns the declared models as a JSON-serialisable dict (labels, relationship types and endpoints, property types, flags, defaults, descriptions and `Field` value constraints), and `Person.to_json_schema()` emits a JSON Schema draft 2020-12 document for one model. `introspect_schema("bolt://localhost:7687")` reads the same structure from a live database (Neo4j, Memgraph, FalkorDB, PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) property graphs), so the two can be compared.
+`export_schema([Person, Movie, ActedIn])` returns the declared models as a JSON-serialisable dict (labels, relationship types and endpoints, property types, flags, defaults, descriptions and `Field` value constraints), and `Person.to_json_schema()` emits a JSON Schema draft 2020-12 document for one model. `introspect_schema("bolt://localhost:7687")` reads the same structure from a live database (Neo4j, Memgraph, FalkorDB, PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build) property graphs), so the two can be compared.
 
 ---
 
@@ -523,9 +523,9 @@ Voyager is verified against 6 database backends:
 | **Neo4j**            | openCypher / Cypher 25                                  | Bolt Protocol            |
 | **Memgraph**         | openCypher                                              | Bolt Protocol            |
 | **Apache AGE**       | Cypher-in-SQL                                           | PostgreSQL Wire Protocol |
-| **DuckDB & DuckPGQ** | SQL:2023 PGQ (`GRAPH_TABLE`) — **only generally available SQL/PGQ target today** | In-Memory / Arrow FFI    |
+| **DuckDB & DuckPGQ** | SQL:2023 PGQ (`GRAPH_TABLE`) — **generally available SQL/PGQ target Voyager supports today** | In-Memory / Arrow FFI    |
 | **FalkorDB**         | openCypher                                              | Redis RESP / Bolt        |
-| **PostgreSQL**       | Relational / Recursive SQL (14–19)<br>SQL:2023 PGQ (PostgreSQL 19 Beta 1-3 and 20 development builds only; PostgreSQL 19 GA shipped without SQL/PGQ) | PostgreSQL Wire Protocol |
+| **PostgreSQL**       | Relational / Recursive SQL (14–19)<br>SQL:2023 PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build) | PostgreSQL Wire Protocol |
 
 Cypher compatibility per engine:
 
@@ -541,7 +541,7 @@ Memgraph shares the `cypher` dialect. Python `Query.compile(dialect, engine="mem
 
 The `cypher` dialect keeps emitting the openCypher subset every engine accepts. `cypher_25` emits the Cypher 25 form of constructs that have one: label predicates use `IS LABELED`, linear `LetClause`/`FilterClause` statements emit native `LET var = expr` and `FILTER pred`, path modes emit `ACYCLIC`, `DIFFERENT RELATIONSHIPS` (`trail`), and bounded `REPEATABLE ELEMENTS` (`walk`, keeping the omission warning on unbounded patterns and `simple`), and the GQL function aliases Neo4j 2026.04 accepts (`path_length`, `collect_list`, `duration_between`, `ceiling`, `ln`, `percentile_cont`, `percentile_disc`, `stdev_samp`, `stdev_pop`, `lower`, `upper`, `char_length`, `character_length`, plus `local_datetime`/`local_time`/`zoned_datetime`/`zoned_time` when called with arguments) keep their GQL spelling. Zero-argument calls to `local_datetime()`, `local_time()`, `zoned_datetime()`, and `zoned_time()` are rewritten to `localdatetime()`, `localtime()`, `datetime()`, and `time()` because Neo4j 2026.04 defines only 1- and 2-argument overloads for the GQL names, and `cardinality` is rewritten to `size` (Neo4j added `cardinality()` in 2026.07). Emitted `cypher_25` statements assume a Cypher-25-default database (new Neo4j 2026.02+ databases) and need Neo4j 2026.04 or later (`IS LABELED`); callers running against Cypher-5-default databases (such as Neo4j 2025.06–2026.01 or upgraded 2026.02+ instances) must prepend `CYPHER 25 `. GQL function aliases that openCypher lacks (`ceiling`, `ln`, `local_time`, `local_datetime`, `zoned_time`, `zoned_datetime`, `duration_between`, `collect_list`, `percentile_cont`, `percentile_disc`, `stdev_samp`, `stdev_pop`) are rejected on `cypher` with `UNSUPPORTED_FEATURE` and a hint to compile with `cypher_25`.
 
-> **SQL/PGQ target availability:** DuckPGQ (`duckdb://`, `duck_pgq`) is the only generally available SQL/PGQ target today. PostgreSQL SQL/PGQ (`sql_pgq`) works only on PostgreSQL 19 Beta 1-3 and PostgreSQL 20 development builds (PostgreSQL 19 GA shipped without it). Voyager probes server catalog support (`pg_catalog.pg_propgraph_element`) rather than checking version numbers: `voyager doctor` emits a coded warning (`POSTGRES_PGQ_UNSUPPORTED`) and `Session.execute()` raises `POSTGRES_PGQ_UNAVAILABLE` when you execute a compiled `sql_pgq` query against a PostgreSQL server without SQL/PGQ. Raw SQL strings passed to `Session.execute()` are not capability-checked, because plain text carries no dialect metadata; compile the query with `dialect="sql_pgq"` to get the coded error.
+> **SQL/PGQ target availability:** DuckPGQ (the DuckDB extension) is the generally available SQL/PGQ target Voyager supports today. Other databases such as Oracle Database 23ai ship SQL/PGQ (`GRAPH_TABLE`) but are not Voyager targets yet. PostgreSQL SQL/PGQ (`sql_pgq`) stays experimental and is tested against a PostgreSQL 19 Beta 1-3 build (`postgres:19beta3`): no released PostgreSQL version has SQL/PGQ, because the feature was reverted before PostgreSQL 19 GA and removed from master, and the PostgreSQL 20 development branch has no SQL/PGQ grammar. Voyager probes server catalog support (`pg_catalog.pg_propgraph_element`) rather than checking version numbers: `voyager doctor` emits a coded warning (`POSTGRES_PGQ_UNSUPPORTED`) and `Session.execute()` raises `POSTGRES_PGQ_UNAVAILABLE` when you execute a compiled `sql_pgq` query against a PostgreSQL server without SQL/PGQ. Raw SQL strings passed to `Session.execute()` are not capability-checked, because plain text carries no dialect metadata; compile the query with `dialect="sql_pgq"` to get the coded error.
 
 > **DuckPGQ variable-length paths:** DuckPGQ runs inside the host DuckDB process, so a variable-length path that can take more than one hop with an explicit upper bound (`{1,3}`, `{2,2}`, `{0,3}`) can abort that process with a memory-corruption error after rows are inserted, updated, or deleted in the property graph's vertex or edge tables since the graph was created. Voyager still emits the statement, but adds a warning to the Rust `CompiledQuery.warnings` list and raises the matching Python `UserWarning` when compilation succeeds. Unbounded upper bounds (`{1,}`, `hops(1, "unbounded")`) are refused at compile time with `UNSUPPORTED_FEATURE`, and a failed compilation emits no multi-hop warning. Recreate the property graph after writes and run the query on a fresh connection, or use a single-hop quantifier (`{1,1}`). Voyager's product paths (introspection, liveness probes, CLI, and bridge auto-load) never issue the multi-hop form on DuckPGQ; the repository's own live and conformance tests run bounded `{1,2}`, `{1,3}` and `{2,2}` paths on graphs with no writes after `CREATE PROPERTY GRAPH`.
 

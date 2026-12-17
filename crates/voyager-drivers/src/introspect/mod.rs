@@ -45,7 +45,7 @@
 //! - FalkorDB: `db.labels()`, `db.relationshipTypes()`, `db.indexes()` and
 //!   `db.constraints()`; property types through `typeOf()`. Redis exposes the
 //!   URI's graph; the opt-in 4.x Bolt listener exposes its single default graph.
-//! - PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) property graphs: the `pg_propgraph_*` catalogs,
+//! - PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build) property graphs: the `pg_propgraph_*` catalogs,
 //!   with types, keys, `NOT NULL`, unique constraints and indexes read from the
 //!   element tables. Requires the graph name (`?graph=` in the URI).
 //! - Apache AGE and DuckDB return an `UNSUPPORTED_FEATURE` error.

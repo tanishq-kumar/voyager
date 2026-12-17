@@ -31,7 +31,7 @@ use crate::schema_ir::{
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum EngineTarget {
-    /// PostgreSQL 19+ SQL/PGQ.
+    /// PostgreSQL SQL/PGQ engine profile (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build).
     Postgres19,
     /// DuckDB with DuckPGQ.
     #[cfg_attr(feature = "serde", serde(rename = "duckpgq", alias = "duck_pgq"))]

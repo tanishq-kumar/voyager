@@ -4,7 +4,7 @@ Teaches:
     - Multi-label node entity definitions (`@node(label=["Person", "Engineer"])`)
     - Dialect name cheat-sheet:
         * `"cypher"`: openCypher 9 / Cypher 25 (Neo4j, Memgraph, FalkorDB)
-        * `"sql_pgq"`: SQL:2023 Property Graph Queries (`GRAPH_TABLE`) (DuckDB/DuckPGQ; PostgreSQL SQL/PGQ experimental on 19 Beta 1-3 / 20 dev)
+        * `"sql_pgq"`: SQL:2023 Property Graph Queries (`GRAPH_TABLE`) (DuckDB/DuckPGQ; PostgreSQL SQL/PGQ experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)
         * `"iso_gql"`: ISO/IEC 39075:2024 Graph Query Language (ISO GQL standard)
         * `"age"`: Apache AGE Cypher-in-SQL extension for PostgreSQL
     - How multi-labels compile differently: `:Person:Engineer` (Cypher) vs `Person&Engineer` (GQL),
@@ -82,7 +82,7 @@ def main() -> None:
     print(f"    {cypher.statement}")
     print(f"    Parameters: {cypher.parameters}\n")
 
-    # 2. Compile to SQL:2023 PGQ (DuckDB/DuckPGQ; PostgreSQL SQL/PGQ experimental on 19 Beta 1-3 / 20 dev).
+    # 2. Compile to SQL:2023 PGQ (DuckDB/DuckPGQ; PostgreSQL SQL/PGQ experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build).
     # The same traversal is rebuilt from the single-label model; using `query`
     # here raises UnsupportedFeature because `:Person:Engineer` is a label
     # conjunction that a GRAPH_TABLE node pattern cannot express.

@@ -1,7 +1,7 @@
 """Regression tests for SQL/PGQ ``IN`` lists (#303) and ``XOR`` (#304).
 
 SQL:2023 PGQ emitted `x IN [$__v0, $__v1]` for a literal list, `x IN $__v0` for a
-list parameter and `a XOR b` for XOR. PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) rejects all three. These
+list parameter and `a XOR b` for XOR. PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build) rejects all three. These
 tests cover the emitted SQL on SQL/PGQ and DuckPGQ, DuckPGQ execution, and live
 PostgreSQL 19 Beta 3 execution for the literal, parameter, negated, empty and NULL
 cases, plus the XOR three-valued result.

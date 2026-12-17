@@ -1,4 +1,4 @@
-//! Introspection of PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds) property graphs.
+//! Introspection of PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build) property graphs.
 //!
 //! Labels, properties and their declared types, and edge endpoints come from
 //! the `pg_propgraph_*` catalogs. Constraint and index facts come from the
@@ -491,7 +491,7 @@ pub fn no_pgq_support_message(server_version: Option<&str>) -> String {
 /// Formats actionable guidance for PostgreSQL servers without SQL/PGQ support.
 pub fn pgq_unavailable_guidance(server_version: Option<&str>) -> String {
     format!(
-        "{}; use DuckPGQ (the only generally available SQL/PGQ target) or a PostgreSQL 19 Beta 1-3 or 20 development build",
+        "{}; no released PostgreSQL version has SQL/PGQ: use DuckPGQ (the generally available SQL/PGQ target Voyager supports today) or connect to a PostgreSQL 19 Beta 1-3 build for the experimental `sql_pgq` dialect",
         no_pgq_support_message(server_version)
     )
 }
@@ -875,6 +875,25 @@ mod tests {
             no_pgq_support_message(Some("   ")),
             "this PostgreSQL server has no SQL/PGQ support"
         );
+    }
+
+    #[test]
+    fn pgq_unavailable_guidance_names_duckpgq_and_postgres19_beta() {
+        let msg = pgq_unavailable_guidance(Some("19.0"));
+        assert!(
+            msg.contains("PostgreSQL 19.0 has no SQL/PGQ support"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("no released PostgreSQL version has SQL/PGQ"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("generally available SQL/PGQ target Voyager supports today"),
+            "{msg}"
+        );
+        assert!(msg.contains("PostgreSQL 19 Beta 1-3 build"), "{msg}");
+        assert!(!msg.contains("20 development"), "{msg}");
     }
 
     #[test]

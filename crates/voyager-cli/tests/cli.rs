@@ -923,13 +923,14 @@ mod pg_stub_tests {
             "{err}"
         );
         assert!(
-            err.contains("DuckPGQ (the only generally available SQL/PGQ target)"),
+            err.contains("generally available SQL/PGQ target Voyager supports today"),
             "{err}"
         );
         assert!(
-            err.contains("PostgreSQL 19 Beta 1-3 or 20 development build"),
+            err.contains("no released PostgreSQL version has SQL/PGQ"),
             "{err}"
         );
+        assert!(err.contains("PostgreSQL 19 Beta 1-3 build"), "{err}");
 
         let (addr, handle) = spawn_pg_without_pgq("19.0");
         let introspect = run(&[

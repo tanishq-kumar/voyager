@@ -509,7 +509,7 @@ fn ensure_inner_column(
 /// Target dialect flavor for SQL:PGQ query emission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SqlPgqFlavor {
-    /// PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds; uses `'{}'` for empty array literal).
+    /// PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build; uses `'{}'` for empty array literal).
     #[default]
     Postgres,
     /// DuckDB DuckPGQ implementation (uses `[]` for empty list literal).

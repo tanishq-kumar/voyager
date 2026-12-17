@@ -103,7 +103,7 @@ def main() -> None:
     print()
 
     # -----------------------------------------------------------------------
-    # Part 4: SQL:2023 PGQ (DuckDB DuckPGQ; PostgreSQL SQL/PGQ experimental on 19 Beta 1-3 / 20 dev)
+    # Part 4: SQL:2023 PGQ (DuckDB DuckPGQ; PostgreSQL SQL/PGQ experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)
     # -----------------------------------------------------------------------
     print("[4] SQL:2023 PGQ Property Graph Catalog DDL:")
     print("-" * 50)

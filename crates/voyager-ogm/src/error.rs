@@ -658,15 +658,19 @@ pub enum ErrorCode {
     DestructiveOperationBlocked,
     /// Cannot execute a SQL/PGQ query because the PostgreSQL server has no SQL/PGQ support.
     ///
-    /// - **Cause (`engine`):** The PostgreSQL server does not expose SQL/PGQ catalogs
-    ///   (only PostgreSQL 19 Beta 1-3 and 20 development builds support it; DuckPGQ is the
-    ///   only generally available SQL/PGQ target today).
+    /// - **Cause (`engine`):** The PostgreSQL server does not expose SQL/PGQ catalogs.
+    ///   No released PostgreSQL version has SQL/PGQ (it was reverted before PostgreSQL 19 GA
+    ///   and removed from master, and the PostgreSQL 20 development branch has no SQL/PGQ
+    ///   grammar); the `sql_pgq` dialect stays experimental and is tested against a
+    ///   PostgreSQL 19 Beta 1-3 build. DuckDB with DuckPGQ is the generally available SQL/PGQ
+    ///   target Voyager supports today, while other databases such as Oracle Database 23ai
+    ///   ship SQL/PGQ (`GRAPH_TABLE`) but are not Voyager targets yet.
     /// - **Engines:** PostgreSQL.
     /// - **Fix:** Use DuckDB with DuckPGQ (`duck_pgq`), Apache AGE (`age://`), or a
-    ///   PostgreSQL 19 Beta 1-3 / 20 development build.
+    ///   PostgreSQL 19 Beta 1-3 build for the experimental `sql_pgq` dialect.
     ///
     /// ```text
-    /// Use DuckDB with DuckPGQ or a PostgreSQL 19 Beta 1-3 / 20 development build.
+    /// Use DuckDB with DuckPGQ, Apache AGE, or a PostgreSQL 19 Beta 1-3 build.
     /// ```
     PostgresPgqUnavailable,
     /// The Query Spec JSON document is not canonically formatted (`voyager fmt --check`).
