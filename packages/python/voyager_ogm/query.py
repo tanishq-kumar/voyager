@@ -2586,16 +2586,27 @@ class Query:
     def optimize(self, level: str = "standard") -> Query:
         """Enables rule-based AST query optimization.
 
-        Hoists single-node equality filters into inline pattern property maps
-        (`(p:Person {city: $__v0})`), pushes a conjunction of typed comparison,
-        literal-list `IN` and node-label atoms from a pure pass-through `WITH`
+        Hoists single-node equality filters into inline node pattern property
+        maps (`(p:Person {city: $__v0})`) only within the `MATCH` that owns the
+        `WHERE` and when the variable is bound there (not by an earlier clause
+        and not after a clause the rule cannot reason about), moves a
+        single-hop relationship property equality with an inline non-null
+        scalar literal into the edge pattern (`-[r:KNOWS {since: $__v0}]->`) only
+        within the `MATCH` that owns the `WHERE`, and applies the same single-node equality pushdown inside
+        eligible `EXISTS { ... }` and `COUNT { ... }` bodies whose every bound or
+        mentioned name is fresh for the whole statement (not bound, projected,
+        aliased or mentioned anywhere else in the statement, including other
+        clauses, subqueries and UNION branches). It also pushes a conjunction of
+        typed comparison, literal-list `IN` and node-label atoms from a pure
+        pass-through `WITH`
         into its preceding `MATCH` when no target `WHERE` remains after the
         earlier predicate-pushdown pass (a single-node equality hoisted into an
         inline property map is allowed; any target `WHERE` still present blocks
         the push, and any `CALL` subquery or procedure `CALL` (with or without `YIELD`) before
         the target `MATCH` makes the rule refuse; relationship property
         comparisons stay allowed), simplifies boolean expressions, and prunes
-        unreferenced intermediate variables.
+        unreferenced intermediate variables. Python exposes only the optimization
+        level, not per-rule toggles; use ``level='none'`` to disable all rules.
 
         Args:
             level: Optimization level ('none', 'standard', 'aggressive'). Defaults to 'standard'.

@@ -3,8 +3,10 @@
 //! Provides multi-level rule-based optimizations over [`QueryAstArena`]:
 //! - **Constant Folding**: Pre-evaluates arithmetic expressions (`10 + 20` -> `30`), float operations, relational comparisons (`10 > 5` -> `true`), boolean identities, and nested partial reassociation (`(x + 10) + 20` -> `x + 30`) at compile time.
 //! - **Anonymous Single-Hop Unrolling**: Clears `*1..1` bounds on anonymous edges that have no path variable, so they emit as plain hops instead of variable-length expansions.
-//! - **Predicate Pushdown**: Hoists single-node equality filters from `WHERE` clauses into inline node property patterns (`(p:Person {city: $__v0})`) to enable database index seeks before path traversal.
+//! - **Predicate Pushdown**: Hoists single-node equality filters from `WHERE` clauses into inline node property patterns (`(p:Person {city: $__v0})`) to enable database index seeks before path traversal. A predicate moves only within the `MATCH` clause that owns the `WHERE`, never into an earlier clause or across an `OPTIONAL MATCH`; a variable bound by an earlier clause or an earlier clause kind the rule cannot reason about refuses the rewrite fail-closed.
 //! - **Pass-through `WITH` Pushdown**: Moves a conjunction of typed comparison, literal-list `IN` and node-label atoms (relationship property comparisons stay allowed) from a pure pass-through `WITH` into its immediately preceding `MATCH` that has no remaining `WHERE` of its own after predicate pushdown, only when every projection is a bare variable, every `WHERE` conjunct matches the positive atom grammar, and no `CALL` subquery or procedure `CALL` (with or without `YIELD`) precedes the target `MATCH` in the same query part.
+//! - **Edge Property Pushdown**: Hoists a single-hop edge property equality with an inline non-null scalar literal into the inline edge pattern (`-[r:TYPE {prop: $__v0}]->`) only within the `MATCH` that owns the `WHERE`, refusing an edge bound by an earlier clause.
+//! - **Subquery Predicate Pushdown**: Hoists a single-node equality with an inline non-null scalar literal into an inline node pattern inside an eligible `EXISTS { ... }` or `COUNT { ... }` body, only when every name the body binds or mentions is fresh for the whole statement (not bound, projected, aliased or mentioned anywhere else in the statement, including other clauses, subqueries and `UNION` branches).
 //! - **Boolean Simplification**: Flattens conjunction chains (`AND`) and strips redundant boolean constants.
 //! - **Dead Variable Pruning**: In aggressive mode, eliminates unreferenced intermediate internal aliases.
 //!
@@ -34,8 +36,9 @@ pub enum OptimizationLevel {
     /// No optimization passes applied. The AST is preserved exactly as constructed.
     None,
     /// Standard rule-based optimizations (constant folding, anonymous `*1..1`
-    /// unrolling, predicate pushdown, pass-through `WITH` pushdown, boolean
-    /// simplification).
+    /// unrolling, predicate pushdown, pass-through `WITH` pushdown, edge
+    /// property pushdown, `EXISTS`/`COUNT` subquery predicate pushdown,
+    /// boolean simplification).
     #[default]
     Standard,
     /// Aggressive optimizations (Standard passes + Dead variable pruning).
@@ -66,10 +69,14 @@ pub enum OptimizerRule {
     ConstantFolding,
     /// Clears `*1..1` bounds on anonymous edges in paths without a path variable.
     QuantifierUnrollSingleHop,
-    /// Hoists single-node equality predicates into inline node properties.
+    /// Hoists single-node equality predicates into inline node properties only within the `MATCH` that owns the `WHERE`; refuses a target bound by an earlier clause or an earlier clause kind the rule cannot reason about.
     PredicatePushdown,
     /// Moves typed comparison, literal-list `IN` and node-label atoms from a pure pass-through `WITH` into its preceding `MATCH` (which must have no remaining `WHERE` after predicate pushdown) when every projection is a bare variable, every conjunct is eligible, and no `CALL` subquery or procedure `CALL` (with or without `YIELD`) precedes the target `MATCH` in the same query part.
     WithPredicatePushdown,
+    /// Hoists a single-hop edge property equality predicate into the edge pattern (`-[r:TYPE {prop: value}]->`) when the edge has no quantifier, is bound by the same `MATCH` that owns the `WHERE` and not by an earlier clause, the value is an inline non-null scalar literal, and the property key is not already present.
+    EdgePredicatePushdown,
+    /// Hoists a single-node equality predicate into an inline node property pattern inside an eligible `EXISTS { ... }` or `COUNT { ... }` subquery body, only for inline non-null scalar literals and bodies whose every bound or mentioned name is fresh for the whole statement (not used anywhere else in the statement, including other clauses, subqueries and `UNION` branches).
+    SubqueryPredicatePushdown,
     /// Removes unreferenced internal aliases at [`OptimizationLevel::Aggressive`].
     DeadVariablePruning,
 }
@@ -161,9 +168,10 @@ impl AstOptimizer {
         let disabled: HashSet<OptimizerRule> = self.disabled_rules.iter().copied().collect();
         let mut ctx = OptimizerContext::new(self.collect_changes, &disabled, &mut report.changes);
 
-        // The registry keeps the historical order and level gating of the passes:
-        // folding, then anonymous single-hop unrolling, then pushdown, then
-        // pass-through WITH pushdown, then aggressive-only pruning.
+        // The registry keeps the fixed order and level gating of the passes:
+        // folding, anonymous single-hop unrolling, node pushdown, pass-through
+        // WITH pushdown, edge property pushdown, subquery predicate pushdown,
+        // then aggressive-only pruning.
         for rule in rules::default_rules() {
             if !ctx.is_enabled(rule.id()) || !rules::level_satisfies(self.level, rule.min_level()) {
                 continue;

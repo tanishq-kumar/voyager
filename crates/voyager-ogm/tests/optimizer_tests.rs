@@ -124,15 +124,16 @@ fn test_optimizer_branching_patterns_pushdown() {
     let mut cypher = CypherEmitter::new();
     let res = cypher.visit_query(&arena, root).unwrap();
 
-    // Verify property equalities are hoisted into their respective node patterns across branches
+    // Only the equality for d, bound by the MATCH that owns the WHERE, is hoisted;
+    // p and m are bound by the earlier MATCH and stay in WHERE.
     assert!(
-        res.statement.contains("city: $"),
-        "Expected p.city hoisted, got: {}",
+        !res.statement.contains("(p:Person {city: $"),
+        "p.city is bound by an earlier MATCH, got: {}",
         res.statement
     );
     assert!(
-        res.statement.contains("(m:Movie {released: $"),
-        "Expected m.released hoisted, got: {}",
+        !res.statement.contains("(m:Movie {released: $"),
+        "m.released is bound by an earlier MATCH, got: {}",
         res.statement
     );
     assert!(
@@ -140,9 +141,14 @@ fn test_optimizer_branching_patterns_pushdown() {
         "Expected d.genre hoisted, got: {}",
         res.statement
     );
+    assert!(
+        res.statement.contains("p.city = $") && res.statement.contains("m.released = $"),
+        "Expected p.city and m.released to remain in WHERE, got: {}",
+        res.statement
+    );
     // Range inequality remains in WHERE
     assert!(
-        res.statement.contains("WHERE p.age > $"),
+        res.statement.contains("p.age > $"),
         "Expected p.age > $ in WHERE, got: {}",
         res.statement
     );
@@ -227,7 +233,7 @@ fn test_optimizer_anti_optimizations_and_edge_cases() {
     let p2_city = builder.prop("p2", "city");
     let cross_eq = builder.binary_expr(p1_city, BinaryOp::Eq, p2_city);
     builder.where_expr(cross_eq);
-    builder.where_eq("p1", "country", "UK");
+    builder.where_eq("p2", "country", "UK");
     builder.field("p1", "name", Some("name1"));
     builder.field("p2", "name", Some("name2"));
 
@@ -238,10 +244,10 @@ fn test_optimizer_anti_optimizations_and_edge_cases() {
     let mut cypher = CypherEmitter::new();
     let res = cypher.visit_query(&arena, root).unwrap();
 
-    // p1.country is a constant and should be hoisted
+    // p2.country is a constant on a variable bound by the MATCH that owns the WHERE
     assert!(
-        res.statement.contains("(p1:Person {country: $__v0})"),
-        "Expected p1.country hoisted, got: {}",
+        res.statement.contains("(p2:Person {country: $__v0})"),
+        "Expected p2.country hoisted, got: {}",
         res.statement
     );
 
