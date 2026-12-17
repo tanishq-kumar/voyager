@@ -15,6 +15,7 @@ from voyager_ogm import (
     ANY_LABEL,
     STAR,
     AstExpr,
+    AsyncSession,
     BoundField,
     Duration,
     Field,
@@ -44,6 +45,10 @@ class Person(Node):
     age: Mapped[int] = Field(default=0, ge=0)
     bio: Mapped[str | None] = Field(default=None)
     tags: Mapped[list[str]] = Field(default_factory=list)
+
+
+class EmptyPerson(Node):
+    pass
 
 
 class WorksAt(Relationship, type_name="WORKS_AT"):
@@ -201,6 +206,45 @@ fetched = session.get(Person, "Alice")
 if fetched is not None:
     fetched_age: int = fetched.age
     fetched_name: str = fetched.name
+
+model_people: list[Person] = (
+    session.query(Person).where(Person.age >= 18).order_by(Person.name).all()
+)
+model_person: Person | None = session.query(Person).first()
+model_iterated: list[Person] = list(session.query(Person))
+model_return_rows: list[dict[str, object]] = session.query(Person).return_(Person.name).all()
+alias_proxy_rows: list[dict[str, object]] = session.query(p).all()
+str_query_rows: list[dict[str, object]] = session.query("p").all()
+none_query_rows: list[dict[str, object]] = session.query(None).all()
+model_empty_rows: list[EmptyPerson] = session.query(EmptyPerson).all()
+
+if TYPE_CHECKING:
+    reveal_type(session.query(Person))
+    reveal_type(session.query(p))
+    reveal_type(session.query("p"))
+    reveal_type(session.query(None))
+    reveal_type(session.query(Query.match(p)))
+    reveal_type(session.query(Person).query)
+    reveal_type(session.query(Person).return_(Person.name))
+
+async_session = AsyncSession(dialect="cypher")
+
+
+async def _async_model_query_types() -> None:
+    people: list[Person] = await async_session.query(Person).all()
+    person: Person | None = await async_session.query(Person).first()
+    raw_rows: list[dict[str, object]] = await async_session.query(Person).return_(Person.name).all()
+    str_rows: list[dict[str, object]] = await async_session.query("p").all()
+    none_rows: list[dict[str, object]] = await async_session.query(None).all()
+    reveal_type(async_session.query(Person))
+    reveal_type(async_session.query("p"))
+    reveal_type(async_session.query(None))
+    assert people is not None
+    assert person is None or isinstance(person, Person)
+    assert raw_rows is not None
+    assert str_rows is not None
+    assert none_rows is not None
+
 
 same_person: Person = p_ent
 

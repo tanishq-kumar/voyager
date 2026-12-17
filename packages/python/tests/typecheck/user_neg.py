@@ -6,7 +6,7 @@ mypy and ty. ``scripts/check_types.py`` verifies each marker.
 
 from __future__ import annotations
 
-from voyager_ogm import STAR, Field, Mapped, Node, Query, VectorProperty, fn, label
+from voyager_ogm import STAR, Field, Mapped, Node, Query, Session, VectorProperty, fn, label
 from voyager_ogm.expressions import AggregationExpr, Expression
 
 
@@ -64,3 +64,13 @@ bad_fn_collect_subquery = fn.collect_subquery(1)  # expect-error
 bad_call_subquery = Query.call_subquery("not a query")  # expect-error
 bad_imports = Query.call_subquery(Query().return_(v=1), import_vars=[1])  # expect-error
 bad_batch = Query.call_subquery(Query(), batch_size="10")  # expect-error
+
+session = Session(dialect="cypher")
+bad_model_rows_type: list[dict[str, object]] = session.query(Person).all()  # expect-error
+bad_model_first_type: Person = session.query(Person).first()  # expect-error
+bad_return: list[Person] = session.query(Person).return_(Person.name).all()  # expect-error
+bad_str_query_rows: list[Person] = session.query("p").all()  # expect-error
+bad_none_query_rows: list[Person] = session.query(None).all()  # expect-error
+bad_query_target_rows: list[Person] = session.query(q_ok).all()  # expect-error
+bad_alias_proxy_rows: list[Person] = session.query(p).all()  # expect-error
+bad_query_property_rows: list[dict[str, object]] = session.query(Person).query  # expect-error
