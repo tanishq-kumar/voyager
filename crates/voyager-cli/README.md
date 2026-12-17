@@ -482,14 +482,28 @@ voyager shell --uri bolt://neo4j@example:7687 --password-env NEO4J_PASSWORD
 ```
 
 Statements are submitted when a line ends with `;` outside strings and comments;
-otherwise the shell keeps reading lines for multiline editing. Submit one
-top-level statement at a time: a buffer containing several statements is
-rejected with `EXECUTION_ERROR` instead of being split or merged. Raw statements
-run the same protected and read-only governance as `exec` before execution,
-including inside transactions, and `:explain --analyze` keeps the fail-closed
-check described for `voyager explain`. Tab opens the completion menu; for example
-`:he<Tab>` completes to `:help`. Ctrl-C cancels a running query and returns to the
-prompt, Ctrl-C at the prompt clears the current input, and Ctrl-D exits. `shell`
+otherwise the editor keeps the whole statement in one multiline buffer, shows a
+`...` continuation prompt aligned under the primary prompt, and lets you edit
+earlier lines with the arrow keys. On terminals that support bracketed paste
+(`TERM` set and not `dumb`), pasted text, including multiple lines, is inserted
+as text and runs only when you submit it; otherwise a pasted newline is treated
+as Enter. Submit one top-level statement at a time: a buffer
+containing several statements is rejected with `EXECUTION_ERROR` instead of being
+split or merged. Raw statements run the same protected and read-only governance
+as `exec` before execution, including inside transactions, and
+`:explain --analyze` keeps the fail-closed check described for `voyager explain`.
+Tab opens the completion menu; for example `:he<Tab>` on an empty prompt completes to
+`:help` (meta-command completion applies only when no statement is pending).
+Up/Down move between the lines of an unfinished statement and recall history
+only from its first or last line, and Ctrl-L redraws the whole statement.
+Left/Right close an open completion menu and move the cursor in the buffer.
+Copy and paste use the terminal's own copy/paste shortcuts. History hints are
+dimmed. Ctrl-C cancels a running query and returns to the prompt, and Ctrl-C at
+the prompt clears the whole current input. Ctrl-D exits on an empty prompt and
+deletes the character under the cursor when text remains; because an unfinished
+statement stays in the editor, press Ctrl-C to discard it, then Ctrl-D. Bracketed
+paste and click-to-cursor markers are emitted only when `TERM` is set and not
+`dumb`. `shell`
 requires an interactive stdin and stdout: when either is piped it fails
 immediately with a usage error (exit `2`) that points at `voyager exec` for
 scripted work. With `-f json`, startup failures render as the canonical JSON
@@ -532,15 +546,17 @@ usage error, and `:explain` only treats a whole `--analyze` token as the flag.
 Warnings are scoped to the result that produced them. Schema autocomplete reads
 labels, relationship types and property keys with catalog introspection at
 `sample_size = 0`, on connect and on `:refresh`, so it never scans graph data.
-Cypher and SQL keywords are highlighted according to the profile dialect; no ANSI
-escapes are emitted when color is disabled (`NO_COLOR`, `CI` or `--color never`).
+Cypher and SQL keywords are highlighted according to the profile dialect; no SGR
+colour sequences are emitted when color is disabled (`NO_COLOR`, `CI` or
+`--color never`).
 
 History is stored per profile and project root under the platform data directory
 (`$XDG_DATA_HOME/voyager` or `~/.local/share/voyager` on Linux and macOS,
 `%APPDATA%\voyager` on Windows), never inside the project. The history file is
-created with mode `0600`. Lines that look like they contain credentials are not
-recorded: a URI with userinfo, an assignment to a credential-looking key, or a
-`:params` document whose keys look secret. `:quit` and `:exit` are not recorded.
+created with mode `0600`. Multiline statements are stored as one entry. Statements
+that look like they contain credentials are not recorded: a URI with userinfo, an
+assignment to a credential-looking key, or a `:params` document whose keys look
+secret. `:quit` and `:exit` are not recorded.
 
 The REPL is built with the default-on `shell` Cargo feature (reedline). Build
 with `--no-default-features` for a minimal binary; the `shell` subcommand stays

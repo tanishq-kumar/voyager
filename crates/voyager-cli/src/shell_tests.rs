@@ -1,6 +1,7 @@
 use super::*;
 use crate::OutputFormat;
 use crate::output::{ColorChoice, OutputSettings};
+use reedline::{HistoryItem, SearchDirection, SearchQuery, ValidationResult};
 use voyager_drivers::{AsyncConnection as _, ResultValue};
 
 fn test_out() -> OutputWriter {
@@ -526,6 +527,159 @@ fn unterminated_constructs_are_never_complete() {
     }
 }
 
+fn validator_complete(dialect: DialectConfig, text: &str) -> bool {
+    let validator = StatementValidator::new(session_dialect(dialect));
+    matches!(validator.validate(text), ValidationResult::Complete)
+}
+
+#[test]
+fn statement_validator_submits_empty_meta_and_complete_statements() {
+    let cypher = DialectConfig::CYPHER_NEO4J;
+    assert!(validator_complete(cypher, ""));
+    assert!(validator_complete(cypher, "   \n\t"));
+    assert!(validator_complete(cypher, ":help"));
+    assert!(validator_complete(cypher, "  :begin"));
+    assert!(validator_complete(cypher, ":nope"));
+    assert!(validator_complete(cypher, "RETURN 1;"));
+    assert!(validator_complete(cypher, "MATCH (n)\nRETURN n;"));
+    assert!(!validator_complete(cypher, "RETURN 1"));
+    assert!(!validator_complete(cypher, "MATCH (n)\nRETURN n"));
+    assert!(!validator_complete(cypher, "RETURN 1\n"));
+}
+
+#[test]
+fn statement_validator_keeps_strings_comments_and_quotes_open() {
+    let cypher = DialectConfig::CYPHER_NEO4J;
+    for text in [
+        "RETURN 'unterminated",
+        "RETURN \"unterminated",
+        "RETURN `unterminated",
+        "RETURN /* unterminated",
+        "RETURN ';'",
+        "RETURN 'a; b'",
+        "RETURN // ; comment",
+    ] {
+        assert!(!validator_complete(cypher, text), "{text}");
+    }
+    assert!(validator_complete(cypher, "RETURN ';';"));
+    assert!(validator_complete(cypher, "RETURN 1; // trailing"));
+
+    let sql = DialectConfig::SQL_POSTGRES;
+    for text in [
+        "SELECT 'unterminated",
+        "SELECT \"unterminated",
+        "SELECT $$unterminated",
+        "SELECT /* unterminated",
+        "SELECT ';'",
+        "SELECT $$a; b$$",
+        "SELECT 1 -- ; still a comment",
+    ] {
+        assert!(!validator_complete(sql, text), "{text}");
+    }
+    assert!(validator_complete(sql, "SELECT ';';"));
+    assert!(validator_complete(sql, "SELECT 1; -- trailing"));
+}
+
+#[test]
+fn statement_validator_follows_each_dialect_lexical_rules() {
+    for cypher in [
+        DialectConfig::CYPHER_NEO4J,
+        DialectConfig::CYPHER_MEMGRAPH,
+        DialectConfig::CYPHER_FALKORDB,
+    ] {
+        assert!(
+            validator_complete(cypher, "MATCH (a)--(b) RETURN a;"),
+            "{cypher:?}"
+        );
+        assert!(
+            !validator_complete(cypher, "RETURN 1 // ; still a comment"),
+            "{cypher:?}"
+        );
+        assert!(
+            validator_complete(cypher, "RETURN 1 /* a /* b */ ;"),
+            "{cypher:?}"
+        );
+    }
+    let gql = DialectConfig::ISO_GQL;
+    assert!(!validator_complete(gql, "MATCH (a)--(b) RETURN a;"));
+    assert!(!validator_complete(gql, "RETURN 1 // ; still a comment"));
+    assert!(!validator_complete(gql, "RETURN 1 -- ; still a comment"));
+    assert!(validator_complete(gql, "RETURN 1; -- trailing"));
+    assert!(validator_complete(gql, "RETURN 1 /* a /* b */ ;"));
+    assert!(validator_complete(gql, "RETURN 'it''s;';"));
+    assert!(validator_complete(
+        DialectConfig::CYPHER_NEO4J,
+        "RETURN 1 // no CR\rRETURN 2;"
+    ));
+    assert!(!validator_complete(
+        DialectConfig::CYPHER_FALKORDB,
+        "RETURN 1 // no CR\rRETURN 2;"
+    ));
+    for sql in [
+        DialectConfig::SQL_POSTGRES,
+        DialectConfig::SQL_DUCKDB,
+        DialectConfig::sql_postgres_age(true),
+    ] {
+        assert!(
+            !validator_complete(sql, "SELECT 1 -- ; still a comment"),
+            "{sql:?}"
+        );
+        assert!(
+            !validator_complete(sql, "SELECT 1 /* a /* b */ ;"),
+            "{sql:?}"
+        );
+    }
+    assert!(validator_complete(
+        DialectConfig::SQL_POSTGRES,
+        "SELECT 1 /* a /* b */ */;"
+    ));
+    assert!(!validator_complete(
+        DialectConfig::SQL_POSTGRES,
+        r"SELECT 'a\';';"
+    ));
+    assert!(validator_complete(
+        DialectConfig::SQL_POSTGRES_SCS_OFF,
+        r"SELECT 'a\';';"
+    ));
+    let age = DialectConfig::sql_postgres_age(true);
+    assert!(validator_complete(
+        age,
+        "SELECT * FROM cypher('g', $$ RETURN 1; $$) AS (x agtype);"
+    ));
+    assert!(!validator_complete(
+        age,
+        "SELECT * FROM cypher('g', $$ RETURN 1; $$) AS (x agtype)"
+    ));
+    assert!(!validator_complete(DialectConfig::SQL_DUCKDB, "SELECT 1"));
+}
+
+#[test]
+fn terminal_protocols_are_disabled_for_dumb_and_unset_term() {
+    use std::ffi::OsStr;
+    assert!(!terminal_protocols_supported(None));
+    assert!(!terminal_protocols_supported(Some(OsStr::new(""))));
+    assert!(!terminal_protocols_supported(Some(OsStr::new("dumb"))));
+    assert!(!terminal_protocols_supported(Some(OsStr::new("DUMB"))));
+    assert!(terminal_protocols_supported(Some(OsStr::new(
+        "xterm-256color"
+    ))));
+    assert!(terminal_protocols_supported(Some(OsStr::new("vt100"))));
+}
+
+#[test]
+fn shell_prompt_multiline_indicator_aligns_under_the_primary_indicator() {
+    let prompt = ShellPrompt {
+        label: "voyager[default:bolt]".to_string(),
+    };
+    let indicator = prompt.render_prompt_multiline_indicator();
+    assert!(indicator.ends_with("... "), "{indicator:?}");
+    assert_eq!(
+        indicator.find("..."),
+        Some("voyager[default:bolt]".len()),
+        "{indicator:?}"
+    );
+}
+
 #[test]
 fn crlf_line_endings_follow_the_dialect_comment_rules() {
     let sql = DialectConfig::SQL_POSTGRES;
@@ -763,6 +917,28 @@ fn every_meta_command_is_parsed() {
         Some(ShellCommand::Unknown(":nope".into()))
     );
     assert_eq!(parse_command("RETURN 1;"), None);
+}
+
+#[test]
+fn filtered_history_keeps_multiline_statements_as_one_entry_and_drops_credentials() {
+    let mut history = FilteredHistory {
+        inner: FileBackedHistory::new(10).expect("in-memory history"),
+    };
+    let safe = "MATCH (n)\nRETURN n.name;";
+    let credential_line = "MATCH (n)\nWHERE n.password = 'hunter2'\nRETURN n;";
+    let credential_params = ":params {\"token\": \"x\"}\nRETURN 1;";
+    let credential_uri = "MATCH (n)\n// bolt://neo4j:secret@host:7687\nRETURN n;";
+    for entry in [safe, credential_line, credential_params, credential_uri] {
+        history
+            .save(HistoryItem::from_command_line(entry))
+            .expect("save history item");
+    }
+    let entries = history
+        .search(SearchQuery::everything(SearchDirection::Forward, None))
+        .expect("search history");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].command_line, safe);
+    assert_eq!(entries[0].command_line.lines().count(), 2);
 }
 
 #[test]

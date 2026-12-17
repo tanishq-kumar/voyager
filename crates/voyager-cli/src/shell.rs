@@ -16,9 +16,10 @@ use clap::ValueEnum as _;
 use nu_ansi_term::{Color, Style};
 use reedline::{
     ColumnarMenu, Completer, DefaultHinter, Emacs, FileBackedHistory, Highlighter, History,
-    HistoryItem, HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, MenuBuilder, Prompt,
-    PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent, ReedlineMenu, SearchQuery,
-    Signal, Span, StyledText, Suggestion, default_emacs_keybindings,
+    HistoryItem, HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, MenuBuilder,
+    MouseClickMode, Prompt, PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent,
+    ReedlineMenu, SearchQuery, Signal, Span, StyledText, Suggestion, ValidationResult, Validator,
+    default_emacs_keybindings,
 };
 use serde_json::{Map, Value};
 use voyager_drivers::introspect::{GraphSchema, IntrospectOptions};
@@ -84,8 +85,17 @@ Meta-commands:
   :quit                   leave the shell (rolls back an open transaction)
 
 A statement is submitted when a line ends with `;` outside strings and comments;
-otherwise lines accumulate. Ctrl-C cancels a running query or clears the current
-line, and Ctrl-D exits.";
+otherwise the editor keeps it open as one multiline buffer with a `...`
+continuation prompt, and earlier lines stay editable (Up/Down move between its
+lines and recall history only from its first or last line). On terminals that support
+bracketed paste (TERM set and not `dumb`), multiline paste is inserted as text
+and only runs when you submit it; otherwise a pasted newline is submitted as
+Enter. Copy and paste use the terminal's own shortcuts. Ctrl-C cancels a running
+query or clears the whole current input. Ctrl-D exits on an empty prompt and
+deletes the character under the cursor when text remains; because an unfinished
+statement stays in the editor, press Ctrl-C to discard it, then Ctrl-D. Bracketed
+paste and click-to-cursor markers are emitted only when TERM is set and not
+`dumb`.";
 
 #[cfg(test)]
 #[path = "shell_tests.rs"]
@@ -198,6 +208,37 @@ impl StatementBuffer {
             None
         } else {
             Some(statement)
+        }
+    }
+}
+
+/// Decides whether the editor buffer is a complete submission.
+///
+/// Empty input and meta-commands submit immediately; statements submit once
+/// the shared dialect lexer sees a terminator outside strings and comments.
+pub(crate) struct StatementValidator {
+    dialect: Arc<RwLock<DialectConfig>>,
+}
+
+impl StatementValidator {
+    fn new(dialect: Arc<RwLock<DialectConfig>>) -> Self {
+        Self { dialect }
+    }
+}
+
+impl Validator for StatementValidator {
+    fn validate(&self, line: &str) -> ValidationResult {
+        if line.trim().is_empty() || parse_command(line).is_some() {
+            return ValidationResult::Complete;
+        }
+        let dialect = *self
+            .dialect
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if statement_terminated(line, dialect) {
+            ValidationResult::Complete
+        } else {
+            ValidationResult::Incomplete
         }
     }
 }
@@ -785,7 +826,8 @@ impl Prompt for ShellPrompt {
     }
 
     fn render_prompt_multiline_indicator(&self) -> std::borrow::Cow<'_, str> {
-        std::borrow::Cow::Borrowed("... ")
+        let padding = unicode_width::UnicodeWidthStr::width(self.label.as_str());
+        std::borrow::Cow::Owned(format!("{}... ", " ".repeat(padding)))
     }
 
     fn render_prompt_history_search_indicator(
@@ -1185,6 +1227,7 @@ impl ShellSession {
     }
 
     async fn run_repl(&mut self) -> Result<(), Failure> {
+        let terminal_protocols = terminal_protocols_supported(std::env::var_os("TERM").as_deref());
         let mut keybindings = default_emacs_keybindings();
         keybindings.add_binding(
             KeyModifiers::NONE,
@@ -1192,6 +1235,19 @@ impl ShellSession {
             ReedlineEvent::UntilFound(vec![
                 ReedlineEvent::Menu("completion_menu".to_string()),
                 ReedlineEvent::MenuNext,
+            ]),
+        );
+        keybindings.add_binding(
+            KeyModifiers::NONE,
+            KeyCode::Left,
+            ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Left]),
+        );
+        keybindings.add_binding(
+            KeyModifiers::NONE,
+            KeyCode::Right,
+            ReedlineEvent::UntilFound(vec![
+                ReedlineEvent::HistoryHintComplete,
+                ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Right]),
             ]),
         );
         let completion_menu = Box::new(ColumnarMenu::default().with_name("completion_menu"));
@@ -1210,7 +1266,20 @@ impl ShellSession {
                 ),
                 self.shared_dialect.clone(),
             )))
-            .with_hinter(Box::new(DefaultHinter::default().with_min_chars(2)))
+            .with_hinter(Box::new(
+                DefaultHinter::default()
+                    .with_min_chars(2)
+                    .with_style(Style::new().dimmed()),
+            ))
+            .with_validator(Box::new(StatementValidator::new(
+                self.shared_dialect.clone(),
+            )))
+            .use_bracketed_paste(terminal_protocols)
+            .with_mouse_click(if terminal_protocols {
+                MouseClickMode::EnabledWithOsc133
+            } else {
+                MouseClickMode::Disabled
+            })
             .with_ansi_colors(ansi_enabled(&self.out));
         let history_path = shell_data_dir().map(|base| {
             history_path(
@@ -1850,6 +1919,15 @@ impl ShellSession {
 
 fn ansi_enabled(out: &OutputWriter) -> bool {
     out.settings().stdout_color
+}
+
+/// TERM `dumb` and an unset TERM do not understand bracketed paste or OSC 133
+/// click markers, so the editor leaves both disabled there.
+fn terminal_protocols_supported(term: Option<&std::ffi::OsStr>) -> bool {
+    term.is_some_and(|term| {
+        let term = term.to_string_lossy();
+        !term.is_empty() && !term.eq_ignore_ascii_case("dumb")
+    })
 }
 
 fn list_lines<I>(items: I) -> String
