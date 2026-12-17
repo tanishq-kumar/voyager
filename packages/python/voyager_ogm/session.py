@@ -2543,7 +2543,12 @@ class _SessionBase:
             key_field: Unique primary key property name, given by attribute or
                 database property name. Defaults to the model's declared
                 `Field(primary_key=True)`, falling back to 'id'.
-            is_clean: Whether to clear dirty fields before registering.
+            is_clean: Whether to clear dirty fields on the instance being
+                registered before registering it. When the identity map already
+                holds a different instance with the same key, that instance is
+                returned: with ``is_clean=False`` the incoming instance's
+                pending edits are copied onto it; with ``is_clean=True`` it is
+                returned unchanged and its own pending edits are kept.
 
         Returns:
             The registered instance, or an existing tracked instance with the
@@ -2571,11 +2576,9 @@ class _SessionBase:
         if self._enable_identity_map:
             existing = self._identity_map.get(map_key)
             if existing is not None and existing is not node_obj:
-                if hasattr(node_obj, "dirty_fields"):
+                if not is_clean and hasattr(node_obj, "dirty_fields"):
                     for k, v in node_obj.dirty_fields.items():
                         setattr(existing, k, v)
-                if is_clean and hasattr(existing, "clear_dirty"):
-                    existing.clear_dirty()
                 if hasattr(existing, "_attach_session"):
                     existing._attach_session(self)
                 return cast(_ModelT, existing)

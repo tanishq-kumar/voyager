@@ -658,7 +658,8 @@ class _RelationshipManagerBase(Generic[_T]):
 
         Every row must be a mapping with one column per projected attribute. A
         non-mapping row, a missing alias, or a row with no primary key raises a
-        clear error instead of silently dropping the row.
+        clear error instead of silently dropping the row. A target already in the
+        identity map is returned unchanged with its pending edits intact.
 
         Args:
             records: Executed result rows.

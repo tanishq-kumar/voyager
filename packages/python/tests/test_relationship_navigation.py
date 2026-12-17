@@ -276,6 +276,66 @@ def test_filter_by_expression_and_keyword() -> None:
     assert "name: $__v1" in bridge.executed_queries[-1][0]
 
 
+@pytest.mark.parametrize("navigation", ["all", "filter"])
+def test_navigation_keeps_pending_edits_and_flush_writes_them(navigation: str) -> None:
+    session, bridge = _session([{"id": "bob", "name": "Bob", "age": 18}])
+    alice, bob, _ = _people()
+    for person in (alice, bob):
+        session.register(person, is_clean=True)
+    bob.name = "Bob Edited"
+
+    if navigation == "all":
+        result = alice.friends.all()
+    else:
+        result = alice.friends.filter(Feat121Person.id == "bob")
+
+    assert result == [bob]
+    assert result[0] is bob
+    assert bob.name == "Bob Edited"
+    assert bob.dirty_fields == {"name": "Bob Edited"}
+
+    session.flush()
+    statement, parameters = bridge.executed_queries[-1]
+    assert "ON MATCH SET" in statement
+    assert ".name = row.name" in statement
+    batch = parameters["batch"]
+    assert len(batch) == 1
+    assert batch[0]["id"] == "bob"
+    assert batch[0]["name"] == "Bob Edited"
+    assert bob.dirty_fields == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("navigation", ["all", "filter"])
+async def test_async_navigation_keeps_pending_edits_and_flush_writes_them(navigation: str) -> None:
+    bridge = AsyncMockBridge(RecordingMockBridge([{"id": "bob", "name": "Bob", "age": 18}]))
+    session = AsyncSession(bridge=bridge, enable_identity_map=True)
+    alice, bob, _ = _people()
+    for person in (alice, bob):
+        session.register(person, is_clean=True)
+    bob.name = "Bob Edited"
+
+    if navigation == "all":
+        result = await alice.friends.all()
+    else:
+        result = await alice.friends.filter(Feat121Person.id == "bob")
+
+    assert result == [bob]
+    assert result[0] is bob
+    assert bob.name == "Bob Edited"
+    assert bob.dirty_fields == {"name": "Bob Edited"}
+
+    await session.flush()
+    statement, parameters = bridge.executed_queries[-1]
+    assert "ON MATCH SET" in statement
+    assert ".name = row.name" in statement
+    batch = parameters["batch"]
+    assert len(batch) == 1
+    assert batch[0]["id"] == "bob"
+    assert batch[0]["name"] == "Bob Edited"
+    assert bob.dirty_fields == {}
+
+
 def test_incoming_direction_navigates_from_the_declared_side() -> None:
     session, bridge = _session([{"id": "carol", "name": "Carol", "age": 16}])
     alice, _, _ = _people()
