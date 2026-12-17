@@ -445,7 +445,7 @@ pub struct SchemaDocument {
     pub constraints: Vec<ConstraintEntry>,
     /// Authoritative index catalog across nodes and relationships.
     pub indexes: Vec<IndexEntry>,
-    /// Optional SQL/PGQ physical element mapping block (PostgreSQL 19+).
+    /// Optional SQL/PGQ physical element mapping block (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical: Option<PgqPhysicalSchema>,
 }

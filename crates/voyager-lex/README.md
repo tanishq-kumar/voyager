@@ -8,7 +8,7 @@
 
 Zero-copy, `#![no_std]`, dependency-free SQL and Cypher lexer for Voyager OGM (`#![forbid(unsafe_code)]`).
 
-`voyager-lex` tokenizes queries across PostgreSQL (with `standard_conforming_strings` on or off, plus PostgreSQL 19 SQL/PGQ), DuckDB/DuckPGQ, openCypher (Neo4j 5, Cypher 25, Memgraph, FalkorDB), Apache AGE `cypher()` bodies, and ISO GQL using one streaming byte scanner parameterized by [`DialectConfig`].
+`voyager-lex` tokenizes queries across PostgreSQL (with `standard_conforming_strings` on or off, plus PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)), DuckDB/DuckPGQ, openCypher (Neo4j 5, Cypher 25, Memgraph, FalkorDB), Apache AGE `cypher()` bodies, and ISO GQL using one streaming byte scanner parameterized by [`DialectConfig`].
 
 ## Install
 
@@ -55,7 +55,7 @@ assert_eq!(byte_offset_to_line_col(sql, second_stmt.span.start as usize), (2, 2)
 ## Dialect Presets
 
 - `DialectConfig::SQL_POSTGRES` / `DialectConfig::SQL_POSTGRES_SCS_OFF` / `DialectConfig::sql_postgres(scs)`
-- `DialectConfig::SQL_POSTGRES_PGQ` (PostgreSQL 19 SQL/PGQ)
+- `DialectConfig::SQL_POSTGRES_PGQ` (PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build))
 - `DialectConfig::sql_postgres_age(scs)` (outer Apache AGE SQL with `%s` placeholder support)
 - `DialectConfig::SQL_DUCKDB` / `DialectConfig::SQL_DUCKPGQ`
 - `DialectConfig::CYPHER_NEO4J` / `DialectConfig::CYPHER_NEO4J_5` / `DialectConfig::CYPHER_25`

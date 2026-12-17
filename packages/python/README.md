@@ -7,7 +7,7 @@
 [![CI](https://github.com/tanishq-kumar/voyager/actions/workflows/ci.yml/badge.svg)](https://github.com/tanishq-kumar/voyager/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/tanishq-kumar/voyager/blob/main/LICENSE)
 
-Voyager OGM lets you define graph models with Python type annotations and build a query once as an abstract syntax tree, then compile it to the dialect your database speaks: openCypher (Neo4j, Memgraph, FalkorDB), SQL:2023 PGQ `GRAPH_TABLE` (**DuckPGQ is the only generally available SQL/PGQ target today**; PostgreSQL SQL/PGQ works only on PostgreSQL 19 Beta 1-3 and 20 development builds, as 19 GA shipped without it), ISO GQL, or Apache AGE. Results stream into Polars DataFrames through the Apache Arrow C Data Interface, and optional extras add Bolt, PostgreSQL, embedded DuckDB and Relate, SQLAlchemy, NetworkX, and notebook integrations.
+Voyager OGM lets you define graph models with Python type annotations and build a query once as an abstract syntax tree, then compile it to the dialect your database speaks: openCypher (Neo4j, Memgraph, FalkorDB), SQL:2023 PGQ `GRAPH_TABLE` (DuckPGQ (the DuckDB extension) is the generally available SQL/PGQ target Voyager supports today; other databases such as Oracle Database 23ai ship SQL/PGQ (`GRAPH_TABLE`) but are not Voyager targets yet; PostgreSQL SQL/PGQ stays experimental and is tested against a PostgreSQL 19 Beta 1-3 build, and no released PostgreSQL version has SQL/PGQ), ISO GQL, or Apache AGE. Results stream into Polars DataFrames through the Apache Arrow C Data Interface, and optional extras add Bolt, PostgreSQL, embedded DuckDB and Relate, SQLAlchemy, NetworkX, and notebook integrations.
 
 ## Installation
 
@@ -47,7 +47,7 @@ Some integrations live behind extras so the base install stays small:
 | :--- | :--- | :--- | :--- |
 | `neo4j` | `neo4j` | Bolt bridge to Neo4j and Memgraph (`bolt://`, `neo4j://`) | `pip install "voyager-ogm[neo4j]"` |
 | `age` | `psycopg[binary]` | PostgreSQL and Apache AGE bridge (`postgresql://`, `age://`) | `pip install "voyager-ogm[age]"` |
-| `duckdb` | `duckdb` | Embedded DuckDB / DuckPGQ bridge (`duckdb://`; only generally available SQL/PGQ target today) | `pip install "voyager-ogm[duckdb]"` |
+| `duckdb` | `duckdb` | Embedded DuckDB / DuckPGQ bridge (`duckdb://`; generally available SQL/PGQ target Voyager supports today) | `pip install "voyager-ogm[duckdb]"` |
 | `relate` | `relate-db` | Embedded Relate bridge (`relate://`, `relatedb://`) | `pip install "voyager-ogm[relate]"` |
 | `sqlalchemy` | `sqlalchemy` | SQLAlchemy interop and SQLAlchemy-backed query compilation (`HybridSession`) | `pip install "voyager-ogm[sqlalchemy]"` |
 | `analytics` | `networkx` | NetworkX graph export via `to_networkx()` | `pip install "voyager-ogm[analytics]"` |
@@ -132,7 +132,7 @@ print(cypher.statement)
 # RETURN p.name, p.age, c.name AS company_name
 # ORDER BY p.name ASC LIMIT 10
 
-# 2. Compile to SQL:2023 PGQ (DuckDB/DuckPGQ; PostgreSQL SQL/PGQ experimental on 19 Beta 1-3 / 20 dev)
+# 2. Compile to SQL:2023 PGQ (DuckDB/DuckPGQ; PostgreSQL SQL/PGQ experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)
 pgq = query.compile("sql_pgq", graph_name="corp_graph")
 print(pgq.statement)
 
@@ -204,7 +204,7 @@ list(path)  # iterates over path.relationships
 payload = json.dumps(node, default=json_default)
 ```
 
-In `execute_to_polars()` and `execute_to_arrow()`, entity columns contain the same `.to_dict()` shape serialized as JSON text (and native Arrow columns carry `voyager.encoding="json"` and, when homogeneous, `voyager.kind` metadata). SQL:2023 PGQ (PostgreSQL 19 and DuckPGQ) projects scalar columns only.
+In `execute_to_polars()` and `execute_to_arrow()`, entity columns contain the same `.to_dict()` shape serialized as JSON text (and native Arrow columns carry `voyager.encoding="json"` and, when homogeneous, `voyager.kind` metadata). SQL:2023 PGQ (PostgreSQL SQL/PGQ and DuckPGQ) projects scalar columns only.
 
 ## Read-only and protected sessions
 

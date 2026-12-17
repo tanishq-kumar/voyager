@@ -98,7 +98,7 @@ pub struct DialectConfig {
 }
 
 impl DialectConfig {
-    /// PostgreSQL (`standard_conforming_strings = on`), including PostgreSQL 19 SQL/PGQ.
+    /// PostgreSQL (`standard_conforming_strings = on`), including PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build).
     pub const SQL_POSTGRES: Self = Self {
         line_comment_dash_dash: true,
         line_comment_slash_slash: false,
@@ -124,7 +124,7 @@ impl DialectConfig {
         ..Self::SQL_POSTGRES
     };
 
-    /// PostgreSQL 19 SQL/PGQ (lexically identical to [`Self::SQL_POSTGRES`]).
+    /// PostgreSQL SQL/PGQ (experimental; lexically identical to [`Self::SQL_POSTGRES`]; tested against a PostgreSQL 19 Beta 1-3 build).
     pub const SQL_POSTGRES_PGQ: Self = Self::SQL_POSTGRES;
 
     /// DuckDB / DuckPGQ SQL dialect (`$` continues identifiers, DuckDB Unicode

@@ -441,8 +441,8 @@ voyager explain -p local --spec query.spec.json
 voyager explain -p local --analyze 'MATCH (p:Person) RETURN p.name'
 ```
 
-Neo4j and Memgraph use `EXPLAIN`, and `--analyze` uses `PROFILE`. PostgreSQL,
-Apache AGE and PostgreSQL 19 use `EXPLAIN (FORMAT JSON)`, and `--analyze` uses
+Neo4j and Memgraph use `EXPLAIN`, and `--analyze` uses `PROFILE`. PostgreSQL
+(including SQL/PGQ) and Apache AGE use `EXPLAIN (FORMAT JSON)`, and `--analyze` uses
 `EXPLAIN (ANALYZE, FORMAT JSON)`. Because `ANALYZE` executes the statement it is
 refused on a read-only profile unless the statement is read-only, and a
 protected profile refuses destructive statements. A raw statement (positional or
@@ -778,9 +778,13 @@ that do require authentication, keep the credentials in the URI or pass
 `--username` plus `--password-env`.
 
 DuckDB is embedded and has no network endpoint, so `doctor --uri duckdb://...`
-reports that it cannot be checked. **DuckPGQ is the only generally available
-SQL/PGQ target today**, while PostgreSQL SQL/PGQ works only on PostgreSQL 19
-Beta 1-3 and 20 development builds (19 GA shipped without it). For PostgreSQL
+reports that it cannot be checked. DuckPGQ (the DuckDB extension) is the
+generally available SQL/PGQ target Voyager supports today; other databases such
+as Oracle Database 23ai ship SQL/PGQ (`GRAPH_TABLE`) but are not Voyager
+targets yet. PostgreSQL SQL/PGQ stays experimental and is tested against a
+PostgreSQL 19 Beta 1-3 build: no released PostgreSQL version has SQL/PGQ (it was
+reverted before PostgreSQL 19 GA and removed from master, and the PostgreSQL 20
+development branch has no SQL/PGQ grammar). For PostgreSQL
 URIs, `doctor` reports `age` for `age://` URIs or PostgreSQL URIs carrying an
 AGE graph parameter; otherwise it probes `pg_catalog.pg_propgraph_element` to
 check SQL/PGQ support, reporting `sql_pgq` without warnings when supported or
@@ -832,7 +836,7 @@ How properties are filled in:
 | Neo4j 5.13+ | `db.labels()`, `db.relationshipTypes()`, `SHOW CONSTRAINTS`, `SHOW INDEXES`, `valueType()` |
 | Memgraph | `SHOW CONSTRAINT INFO`, `SHOW INDEX INFO`, `valueType()`; labels from `SHOW NODE_LABELS INFO` when schema metadata is enabled, else a label scan |
 | FalkorDB | `db.labels()`, `db.relationshipTypes()`, `db.indexes()`, `db.constraints()`, `typeOf()` (over Redis for the URI's graph; over the opt-in 4.x Bolt listener the same catalogs read the server's default graph) |
-| PostgreSQL SQL/PGQ (PostgreSQL 19 Beta 1-3 and 20 development builds only; 19 GA shipped without it) | `pg_propgraph_*` catalogs plus the element tables' keys, `NOT NULL`, unique constraints and indexes; needs `?graph=<name>` |
+| PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build) | `pg_propgraph_*` catalogs plus the element tables' keys, `NOT NULL`, unique constraints and indexes; needs `?graph=<name>` |
 | Apache AGE, DuckDB | not supported (exit `5`) |
 
 Neo4j Community Edition has no existence or key constraints, so every property

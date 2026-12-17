@@ -1336,7 +1336,7 @@ class SchemaManager:
         to choose explicitly.
 
         Args:
-            session: Active database session (DuckPGQ, or PostgreSQL SQL/PGQ (experimental: PostgreSQL 19 Beta 1-3 and 20 development builds)).
+            session: Active database session (DuckPGQ, or PostgreSQL SQL/PGQ (experimental; no released PostgreSQL version has SQL/PGQ; tested against a PostgreSQL 19 Beta 1-3 build)).
             graph_name: Identifier name for the property graph.
             *models: Model classes to register.
             dialect: Optional SQL/PGQ DDL dialect override (`"duckdb"` or

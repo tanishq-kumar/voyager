@@ -389,7 +389,7 @@ fn missing_object_code(lower: &str) -> Option<ErrorCode> {
         return None;
     }
     if lower.contains("property graph") {
-        // SQL/PGQ property graph (PostgreSQL 19) or a graph namespace.
+        // SQL/PGQ property graph (PostgreSQL SQL/PGQ, experimental) or a graph namespace.
         Some(ErrorCode::UnknownGraph)
     } else if lower.contains("column ")
         || lower.contains("property ")
