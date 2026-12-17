@@ -113,7 +113,7 @@ enum CompletionShell {
 enum OptimizationLevelArg {
     /// No optimization passes
     None,
-    /// Constant folding, anonymous `*1..1` unrolling, predicate pushdown and boolean simplification (default)
+    /// Constant folding, anonymous `*1..1` unrolling, predicate pushdown, pure pass-through `WITH` pushdown (typed comparison, literal-list IN and node-label atoms only, all-or-nothing, target MATCH has no remaining WHERE after predicate pushdown, refuses a CALL subquery or procedure CALL before the target) and boolean simplification (default)
     Standard,
     /// Standard passes plus dead-variable pruning
     Aggressive,

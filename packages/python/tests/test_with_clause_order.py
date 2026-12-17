@@ -305,7 +305,7 @@ def test_filter_after_with_where_combines_and_after_mutation_gets_a_with() -> No
     p = Person.alias("p")
     with_filter = Query.match(p).with_(p).where(p.age > 1).filter_(p.age < 5).return_(p.name)
     assert with_filter.compile("cypher").statement == (
-        "MATCH (p:Person) WITH p WHERE (p.age > $__v0) AND (p.age < $__v1) RETURN p.name"
+        "MATCH (p:Person) WHERE p.age > $__v0 WITH p WHERE (p.age < $__v1) RETURN p.name"
     )
 
     after_set = Query.match(p).set(p.age == 1).filter_(p.age < 5).return_(p.name)
