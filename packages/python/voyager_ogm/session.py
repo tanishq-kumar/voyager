@@ -2798,9 +2798,51 @@ class _SessionBase:
             if entity.dirty_fields and self._is_tracked_rel(entity):
                 self._dirty_rels.add(entity)
 
+    def _iter_tracked_nodes(self) -> Iterator[Node]:
+        seen: set[int] = set()
+        for source in (
+            self._node_identity_map.values(),
+            self._node_pk_index.values(),
+            self._dirty_nodes,
+            self._flush_registrations.values(),
+        ):
+            for entity in list(source):
+                if isinstance(entity, Node):
+                    obj_id = id(entity)
+                    if obj_id not in seen:
+                        seen.add(obj_id)
+                        yield entity
+
+    def _invalidate_loaded_references_to(self, entity: Node | Relationship) -> None:
+        for node_obj in self._iter_tracked_nodes():
+            cache = getattr(node_obj, "_loaded_relationships", None)
+            if not isinstance(cache, dict) or not cache:
+                continue
+            for attr, entry in list(cache.items()):
+                if isinstance(entity, Node):
+                    has_target = any(item is entity for item in entry.items)
+                    has_edge_target = entry.edges is not None and any(
+                        target is entity for target, _ in entry.edges
+                    )
+                    if has_target or has_edge_target:
+                        cache.pop(attr, None)
+                elif isinstance(entity, Relationship):
+                    if entry.edges is not None and any(edge is entity for _, edge in entry.edges):
+                        cache.pop(attr, None)
+
+    def _clear_loaded_relationships(self) -> None:
+        for node_obj in self._iter_tracked_nodes():
+            cache = getattr(node_obj, "_loaded_relationships", None)
+            if isinstance(cache, dict):
+                cache.clear()
+
     def evict(self, entity: Node | Relationship) -> None:
         """Removes a tracked Node or Relationship and its keys from the session identity maps."""
         if isinstance(entity, Node):
+            self._invalidate_loaded_references_to(entity)
+            cache = getattr(entity, "_loaded_relationships", None)
+            if isinstance(cache, dict):
+                cache.clear()
             self._dirty_nodes.discard(entity)
             for map_key in [k for k, v in list(self._node_identity_map.items()) if v is entity]:
                 self._node_identity_map.pop(map_key, None)
@@ -2809,6 +2851,7 @@ class _SessionBase:
             for reg_key in [k for k, v in list(self._flush_registrations.items()) if v is entity]:
                 self._flush_registrations.pop(reg_key, None)
         elif isinstance(entity, Relationship):
+            self._invalidate_loaded_references_to(entity)
             self._dirty_rels.discard(entity)
             for map_key in [k for k, v in list(self._rel_identity_map.items()) if v is entity]:
                 self._rel_identity_map.pop(map_key, None)
@@ -3326,6 +3369,7 @@ class _SessionBase:
 
     def clear(self) -> None:
         """Clears all tracked entities from the Identity Maps and flush registry."""
+        self._clear_loaded_relationships()
         self._node_identity_map.clear()
         self._node_pk_index.clear()
         self._rel_identity_map.clear()

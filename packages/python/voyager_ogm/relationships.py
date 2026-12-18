@@ -15,15 +15,17 @@ from __future__ import annotations
 import json
 import threading
 import typing
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Generic, Literal, TypeVar, cast
+from typing import Any, Generic, Literal, Self, TypeVar, cast, overload
 
 from voyager_ogm._voyager_rs import VoyagerError
 from voyager_ogm.types import serialize_param_value
 
 if typing.TYPE_CHECKING:
-    from voyager_ogm.session import AsyncSession, Session
+    from voyager_ogm.models import Node, Relationship
+    from voyager_ogm.query import Query
+    from voyager_ogm.session import AsyncSession, Session, _SessionBase
 
 __all__ = [
     "AsyncRelationshipManager",
@@ -35,6 +37,16 @@ __all__ = [
 
 _T = TypeVar("_T")
 _Direction = Literal["outgoing", "incoming", "undirected"]
+_Cardinality = Literal["many", "one"]
+
+
+@dataclass(frozen=True)
+class _LoadedRelationshipEntry:
+    """Cached eager-loaded target nodes and optional ``(target, edge)`` pairs."""
+
+    items: tuple[Node, ...]
+    edges: tuple[tuple[Node, Relationship], ...] | None = None
+
 
 _MODEL_REGISTRY: dict[str, type[Any]] = {}
 _MODEL_REGISTRY_LOCK = threading.RLock()
@@ -317,6 +329,7 @@ class RelationshipDescriptor(Generic[_T]):
         *,
         relationship_model: type[Any] | str | None = None,
         direction: _Direction | None = None,
+        cardinality: _Cardinality = "many",
     ) -> None:
         """Initializes a relationship navigation descriptor.
 
@@ -327,6 +340,8 @@ class RelationshipDescriptor(Generic[_T]):
             relationship_model: Alias for ``model``.
             direction: Optional direction override (defaults to the descriptor
                 subclass direction).
+            cardinality: Relationship cardinality metadata (``"many"`` or
+                ``"one"``). Defaults to ``"many"``.
         """
         if target is None:
             raise TypeError(f"{type(self).__name__} requires a 'target' model class or model name")
@@ -347,6 +362,9 @@ class RelationshipDescriptor(Generic[_T]):
             )
         if direction is not None:
             self.direction = direction
+        if cardinality not in ("many", "one"):
+            raise ValueError(f"cardinality must be 'many' or 'one', got {cardinality!r}")
+        self.cardinality: _Cardinality = cardinality
         self._attr_name: str | None = None
         self._owner: type[Any] | None = None
         self._resolved_target: type[Any] | None = None
@@ -374,9 +392,17 @@ class RelationshipDescriptor(Generic[_T]):
         if self._attr_name is None:
             self._attr_name = name
 
+    @overload
+    def __get__(self, instance: None, owner: type[object] | None = None) -> Self: ...
+
+    @overload
     def __get__(
-        self, instance: Any, owner: type[Any] | None = None
-    ) -> RelationshipDescriptor[_T] | RelationshipManager[_T] | AsyncRelationshipManager[_T]:
+        self, instance: object, owner: type[object] | None = None
+    ) -> RelationshipManager[_T] | AsyncRelationshipManager[_T]: ...
+
+    def __get__(
+        self, instance: object | None, owner: type[object] | None = None
+    ) -> Self | RelationshipManager[_T] | AsyncRelationshipManager[_T]:
         """Returns the descriptor on class access or a manager on instance access."""
         if instance is None:
             return self
@@ -425,13 +451,16 @@ class RelationshipDescriptor(Generic[_T]):
         relationship_model = (
             model.__name__ if isinstance(model, type) else (str(model) if model else None)
         )
-        return {
+        declaration: dict[str, Any] = {
             "name": self._attr_name or "",
             "rel_type": self.rel_type,
             "direction": self.direction,
             "target_model": target_model,
             "relationship_model": relationship_model,
         }
+        if self.cardinality != "many":
+            declaration["cardinality"] = self.cardinality
+        return declaration
 
     def __repr__(self) -> str:
         owner = self._owner.__name__ if self._owner is not None else ""
@@ -521,6 +550,31 @@ class _NavigationProjection:
     columns: tuple[tuple[str, str], ...]
 
 
+@dataclass(frozen=True)
+class _EdgeProjection:
+    """Projected relationship model columns and optional element ID alias."""
+
+    rel_model: type[Relationship]
+    columns: tuple[tuple[str, str, str], ...]
+    eid_alias: str | None
+
+
+_EXPLICIT_SQL_NULL_DIALECTS = frozenset(
+    {
+        "sql_pgq",
+        "pgq",
+        "sql",
+        "postgres",
+        "postgresql",
+        "postgres19",
+        "postgresql19",
+        "duckdb",
+        "duckpgq",
+        "duck_pgq",
+    }
+)
+
+
 class _RelationshipManagerBase(Generic[_T]):
     """Shared binding, query building, hydration and staging for managers."""
 
@@ -547,6 +601,56 @@ class _RelationshipManagerBase(Generic[_T]):
     def descriptor(self) -> RelationshipDescriptor[_T]:
         """The owning descriptor."""
         return self._descriptor
+
+    @property
+    def is_loaded(self) -> bool:
+        """Returns whether an eager-loaded cache entry exists for this attribute (0 I/O)."""
+        return self._get_loaded_entry() is not None
+
+    def _get_loaded_entry(self) -> _LoadedRelationshipEntry | None:
+        attr = self._descriptor._attr_name
+        if not attr:
+            return None
+        cache = getattr(self._instance, "_loaded_relationships", None)
+        if isinstance(cache, dict):
+            entry = cache.get(attr)
+            if isinstance(entry, _LoadedRelationshipEntry):
+                return entry
+        return None
+
+    def _set_loaded_entry(
+        self,
+        items: Sequence[_T],
+        edges: Sequence[tuple[_T, Relationship]] | None = None,
+    ) -> None:
+        attr = self._descriptor._attr_name
+        if not attr:
+            return
+        setter = getattr(self._instance, "_set_loaded", None)
+        if callable(setter):
+            setter(attr, items, edges=edges)
+
+    def _one_result(self, items: Sequence[_T]) -> _T | None:
+        if len(items) > 1:
+            attribute = self._descriptor._attr_name or ""
+            raise VoyagerError(
+                f"Expected at most one target for relationship '{attribute}', found {len(items)}.",
+                code="SCHEMA_ERROR",
+                context={"attribute": attribute, "count": len(items)},
+            )
+        return items[0] if items else None
+
+    def _require_edge_model(self) -> type[Relationship]:
+        rel_model = self._descriptor.resolved_model
+        if rel_model is None:
+            attribute = self._descriptor._attr_name or ""
+            raise VoyagerError(
+                f"Cannot call with_edges() on relationship '{attribute}': "
+                f"no relationship model was passed to {type(self._descriptor).__name__}.",
+                code="SCHEMA_ERROR",
+                context={"attribute": attribute},
+            )
+        return cast("type[Relationship]", rel_model)
 
     def _source_key(self) -> tuple[str, Any]:
         """Returns the source primary key property name and value."""
@@ -605,22 +709,17 @@ class _RelationshipManagerBase(Generic[_T]):
             )
         return target_model
 
-    def _build_query(
+    def _build_navigation_query_base(
         self, *, filters: tuple[Any, ...] = (), kwargs: Any = None
-    ) -> tuple[Any, _NavigationProjection]:
-        """Builds the navigation query and its target projection.
-
-        The target node is projected as one column per declared scalar field,
-        aliased by the model attribute. A named relationship variable is kept
-        in the MATCH pattern because SQL/PGQ engines (notably DuckPGQ) require
-        every pattern element to be bound to a variable.
-        """
+    ) -> tuple[Query, type[Node], str, str, tuple[tuple[str, str], ...]]:
+        """Builds the MATCH/WHERE prefix for relationship navigation."""
         from voyager_ogm.models import _get_next_alias
         from voyager_ogm.query import Query
 
-        target_model = self._descriptor.resolve()
+        target_model = cast("type[Node]", self._descriptor.resolve())
         source_key, source_value = self._source_key()
         target_alias = _get_next_alias(target_model.__name__)
+        rel_alias = _get_next_alias("rel")
         columns = _projection_columns(target_model)
 
         query = Query()
@@ -632,7 +731,7 @@ class _RelationshipManagerBase(Generic[_T]):
                 "source_key_value": serialize_param_value(source_value),
                 "rel_type": self._descriptor.rel_type,
                 "direction": self._descriptor.direction,
-                "rel_variable": _get_next_alias("rel"),
+                "rel_variable": rel_alias,
                 "target": target_alias,
                 "target_labels": _model_labels(target_model),
             }
@@ -648,10 +747,108 @@ class _RelationshipManagerBase(Generic[_T]):
                 for predicate in predicates
             ]
             query.where(*bound)
+        return query, target_model, target_alias, rel_alias, columns
+
+    def _build_query(
+        self, *, filters: tuple[Any, ...] = (), kwargs: Any = None
+    ) -> tuple[Any, _NavigationProjection]:
+        """Builds the navigation query and its target projection.
+
+        The target node is projected as one column per declared scalar field,
+        aliased by the model attribute. A named relationship variable is kept
+        in the MATCH pattern because SQL/PGQ engines (notably DuckPGQ) require
+        every pattern element to be bound to a variable.
+        """
+        query, _target_model, target_alias, _rel_alias, columns = self._build_navigation_query_base(
+            filters=filters, kwargs=kwargs
+        )
         query._native.return_()
         for attr, prop_name in columns:
             query._native.field(target_alias, prop_name, attr)
         return query, _NavigationProjection(target_alias, columns)
+
+    def _build_edge_query(self) -> tuple[Query, _NavigationProjection, _EdgeProjection]:
+        """Builds a navigation query projecting target fields, edge fields, and edge ID."""
+        from voyager_ogm.expressions import FunctionExpr, IdentExpr
+        from voyager_ogm.session import _metadata_id_fn_for_session
+
+        rel_model = self._require_edge_model()
+        query, _target_model, target_alias, rel_alias, target_columns = (
+            self._build_navigation_query_base()
+        )
+        query._native.return_()
+        for attr, prop_name in target_columns:
+            query._native.field(target_alias, prop_name, attr)
+
+        used_aliases = {attr for attr, _ in target_columns}
+        edge_cols: list[tuple[str, str, str]] = []
+        for attr, prop_name in _projection_columns(rel_model):
+            col_alias = f"__voyager_rel_{attr}"
+            idx = 0
+            while col_alias in used_aliases:
+                col_alias = f"__voyager_rel_{idx}_{attr}"
+                idx += 1
+            used_aliases.add(col_alias)
+            edge_cols.append((attr, prop_name, col_alias))
+            query._native.field(rel_alias, prop_name, col_alias)
+
+        eid_alias: str | None = None
+        meta_fn = _metadata_id_fn_for_session(self._session)
+        if meta_fn is not None:
+            candidate = "__voyager_rel_eid"
+            while candidate in used_aliases:
+                candidate = f"_{candidate}"
+            used_aliases.add(candidate)
+            eid_alias = candidate
+            query._native.select_expr(
+                FunctionExpr(meta_fn, [IdentExpr(rel_alias)]).to_spec(),
+                eid_alias,
+            )
+
+        return (
+            query,
+            _NavigationProjection(target_alias, target_columns),
+            _EdgeProjection(rel_model, tuple(edge_cols), eid_alias),
+        )
+
+    def _hydrate_target_record(
+        self,
+        record: Mapping[str, object],
+        projection: _NavigationProjection,
+        *,
+        target_model: type[Node],
+        key_attr: str | None,
+        session: _SessionBase,
+        decode: bool,
+        lowered: dict[str, str],
+    ) -> _T:
+        attribute = self._descriptor._attr_name or ""
+        props: dict[str, object] = {}
+        for attr, _prop_name in projection.columns:
+            column = attr if attr in record else lowered.get(attr.lower())
+            if column is None:
+                available = ", ".join(sorted(str(key) for key in record)) or "<none>"
+                raise VoyagerError(
+                    f"Cannot hydrate relationship '{attribute}': record for "
+                    f"target '{projection.target_alias}' has no '{attr}' column "
+                    f"(available columns: {available}).",
+                    code="SCHEMA_ERROR",
+                )
+            value = record[column]
+            props[attr] = _decode_age_scalar(value) if decode else value
+        if key_attr is not None and props.get(key_attr) is None:
+            raise VoyagerError(
+                f"Cannot hydrate relationship '{attribute}': target column "
+                f"'{key_attr}' is null, so the row has no {target_model.__name__} "
+                "identity.",
+                code="SCHEMA_ERROR",
+            )
+        instance = target_model(**props)
+        registered = session.register(instance, key_field=key_attr, is_clean=True)
+        attach = getattr(registered, "_attach_session", None)
+        if callable(attach):
+            attach(session)
+        return cast("_T", registered)
 
     def _hydrate(self, records: Any, projection: _NavigationProjection) -> list[_T]:
         """Hydrates target model instances through the session identity map.
@@ -670,8 +867,8 @@ class _RelationshipManagerBase(Generic[_T]):
         """
         from voyager_ogm.models import get_primary_key_field
 
-        target_model = self._descriptor.resolve()
-        session = self._session
+        target_model = cast("type[Node]", self._descriptor.resolve())
+        session = cast("_SessionBase", self._session)
         attribute = self._descriptor._attr_name or ""
         decode = _is_age_dialect(session.dialect)
         primary_key = get_primary_key_field(target_model)
@@ -685,33 +882,108 @@ class _RelationshipManagerBase(Generic[_T]):
                     code="SCHEMA_ERROR",
                 )
             lowered = {str(key).lower(): key for key in record if isinstance(key, str)}
-            props: dict[str, Any] = {}
-            for attr, _prop_name in projection.columns:
-                column = attr if attr in record else lowered.get(attr.lower())
+            hydrated.append(
+                self._hydrate_target_record(
+                    record,
+                    projection,
+                    target_model=target_model,
+                    key_attr=key_attr,
+                    session=session,
+                    decode=decode,
+                    lowered=lowered,
+                )
+            )
+        return hydrated
+
+    def _hydrate_with_edges(
+        self,
+        records: Sequence[object],
+        target_projection: _NavigationProjection,
+        edge_projection: _EdgeProjection,
+    ) -> list[tuple[_T, Relationship]]:
+        """Hydrates ``(target, edge)`` pairs through node and relationship identity maps."""
+        from voyager_ogm.entities import GraphRelationship
+        from voyager_ogm.models import get_primary_key_field
+        from voyager_ogm.session import _decode_metadata_eid
+
+        target_model = cast("type[Node]", self._descriptor.resolve())
+        session = cast("_SessionBase", self._session)
+        attribute = self._descriptor._attr_name or ""
+        dialect = str(getattr(session, "dialect", "") or "").strip().lower()
+        decode = _is_age_dialect(dialect)
+        explicit_sql_nulls = dialect in _EXPLICIT_SQL_NULL_DIALECTS
+        is_falkordb = bool(
+            callable(getattr(session, "_targets_falkordb", None)) and session._targets_falkordb()
+        ) or dialect in {"falkordb", "falkor"}
+        primary_key = get_primary_key_field(target_model)
+        key_attr = _property_attr(target_model, primary_key) if primary_key is not None else None
+        rel_type = (
+            getattr(edge_projection.rel_model, "__type__", "")
+            or edge_projection.rel_model.__name__.upper()
+        )
+
+        pairs: list[tuple[_T, Relationship]] = []
+        for record in records:
+            if not isinstance(record, Mapping):
+                raise VoyagerError(
+                    f"Cannot hydrate relationship '{attribute}': expected each row "
+                    f"to be a mapping, got {type(record).__name__}.",
+                    code="SCHEMA_ERROR",
+                )
+            lowered = {str(key).lower(): key for key in record if isinstance(key, str)}
+            target_obj = self._hydrate_target_record(
+                record,
+                target_projection,
+                target_model=target_model,
+                key_attr=key_attr,
+                session=session,
+                decode=decode,
+                lowered=lowered,
+            )
+            raw_edge: dict[str, object] = {}
+            for attr, _prop_name, col_alias in edge_projection.columns:
+                column = col_alias if col_alias in record else lowered.get(col_alias.lower())
                 if column is None:
                     available = ", ".join(sorted(str(key) for key in record)) or "<none>"
                     raise VoyagerError(
-                        f"Cannot hydrate relationship '{attribute}': record for "
-                        f"target '{projection.target_alias}' has no '{attr}' column "
-                        f"(available columns: {available}).",
+                        f"Cannot hydrate relationship '{attribute}': record has no "
+                        f"'{col_alias}' column (available columns: {available}).",
                         code="SCHEMA_ERROR",
                     )
-                value = record[column]
-                props[attr] = _decode_age_scalar(value) if decode else value
-            if key_attr is not None and props.get(key_attr) is None:
-                raise VoyagerError(
-                    f"Cannot hydrate relationship '{attribute}': target column "
-                    f"'{key_attr}' is null, so the row has no {target_model.__name__} "
-                    "identity.",
-                    code="SCHEMA_ERROR",
+                val = record[column]
+                raw_edge[attr] = _decode_age_scalar(val) if decode else val
+            if explicit_sql_nulls:
+                edge_props = raw_edge
+            else:
+                edge_props = {attr: val for attr, val in raw_edge.items() if val is not None}
+
+            element_id: str | None = None
+            raw_id: int | str | None = None
+            if edge_projection.eid_alias is not None:
+                eid_col = (
+                    edge_projection.eid_alias
+                    if edge_projection.eid_alias in record
+                    else lowered.get(edge_projection.eid_alias.lower())
                 )
-            instance = target_model(**props)
-            registered = session.register(instance, key_field=key_attr, is_clean=True)
-            attach = getattr(registered, "_attach_session", None)
-            if callable(attach):
-                attach(session)
-            hydrated.append(registered)
-        return hydrated
+                if eid_col is not None:
+                    element_id, raw_id = _decode_metadata_eid(
+                        record[eid_col],
+                        is_falkordb=is_falkordb,
+                        is_age=decode,
+                    )
+
+            graph_rel = GraphRelationship(
+                id=raw_id,
+                element_id=element_id,
+                type=rel_type,
+                properties=edge_props,
+            )
+            hydrated_rel = session._hydrate_graph_relationship(
+                graph_rel,
+                explicit_model=edge_projection.rel_model,
+            )
+            pairs.append((target_obj, cast("Relationship", hydrated_rel)))
+        return pairs
 
     def connect(self, target: Any, properties: dict[str, Any] | None = None) -> None:
         """Stages a connect operation, written on ``session.flush()``."""
@@ -753,15 +1025,79 @@ class _RelationshipManagerBase(Generic[_T]):
 class RelationshipManager(_RelationshipManagerBase[_T]):
     """Synchronous manager for a relationship attribute on one node instance.
 
-    ``.all()`` and ``.filter(...)`` execute explicitly and hydrate target nodes
-    through the session identity map. ``.connect(...)`` and ``.disconnect(...)``
-    stage operations written by ``session.flush()``.
+    ``.all()``, ``.first()``, ``.one()``, ``.with_edges()``, and ``.filter(...)``
+    execute explicitly and hydrate target nodes through the session identity map.
+    When an eager-load cache entry is present, ``.all()``, ``.first()``, ``.one()``,
+    and ``.with_edges()`` return it without I/O unless ``refresh=True``.
+    ``.connect(...)`` and ``.disconnect(...)`` stage operations written by
+    ``session.flush()``.
+
+    Automatic cache invalidation covers flushing staged ``connect(...)`` /
+    ``disconnect(...)`` operations, ``session.clear()``, ``session.evict(...)``,
+    and transaction or unit-of-work ``rollback()``. Bulk ingestion
+    (``session.run_bulk(...)``, ``session.bulk_create_relationships(...)``),
+    ``Query.create(...)`` / ``Query.merge(...)`` / ``Query.delete(...)``, and raw
+    ``session.execute(...)`` writes do not invalidate the cache; use
+    ``.all(refresh=True)`` (or ``.with_edges(refresh=True)``) or
+    ``session.clear()`` after such writes.
     """
 
-    def all(self) -> list[_T]:
-        """Executes the navigation query and returns hydrated target instances."""
+    def all(self, *, refresh: bool = False) -> list[_T]:
+        """Executes the navigation query and returns hydrated target instances.
+
+        Returns the cached eager-loaded targets without I/O when present unless
+        ``refresh=True``. Automatic invalidation runs on ``session.flush()`` of
+        staged ``connect``/``disconnect``, ``session.clear()``, ``session.evict()``,
+        and rollback, but not after bulk ingestion, ``Query.create`` /
+        ``Query.merge`` / ``Query.delete``, or raw ``session.execute(...)``; use
+        ``.all(refresh=True)`` or ``session.clear()`` after such writes.
+        """
+        entry = self._get_loaded_entry()
+        if not refresh and entry is not None:
+            return list(cast("tuple[_T, ...]", entry.items))
         query, projection = self._build_query()
-        return self._hydrate(self._session.execute(query), projection)
+        items = self._hydrate(self._session.execute(query), projection)
+        if entry is not None:
+            self._set_loaded_entry(items)
+        return items
+
+    def first(self, *, refresh: bool = False) -> _T | None:
+        """Returns the first target instance or None."""
+        items = self.all(refresh=refresh)
+        return items[0] if items else None
+
+    def one(self, *, refresh: bool = False) -> _T | None:
+        """Returns the single target instance or None; raises SCHEMA_ERROR if >1."""
+        return self._one_result(self.all(refresh=refresh))
+
+    def with_edges(self, *, refresh: bool = False) -> list[tuple[_T, Relationship]]:
+        """Returns ``(target, edge)`` pairs hydrated through the session identity maps.
+
+        Returns the cached eager-loaded pairs without I/O when present unless
+        ``refresh=True``. Automatic invalidation runs on ``session.flush()`` of
+        staged ``connect``/``disconnect``, ``session.clear()``, ``session.evict()``,
+        and rollback, but not after bulk ingestion, ``Query.create`` /
+        ``Query.merge`` / ``Query.delete``, or raw ``session.execute(...)``; use
+        ``.all(refresh=True)``, ``.with_edges(refresh=True)``, or
+        ``session.clear()`` after such writes.
+        """
+        from voyager_ogm.session import _needs_product_probe_for_metadata
+
+        self._require_edge_model()
+        entry = self._get_loaded_entry()
+        if not refresh and entry is not None:
+            if entry.edges is not None:
+                return list(cast("tuple[tuple[_T, Relationship], ...]", entry.edges))
+            if not entry.items:
+                return []
+        if _needs_product_probe_for_metadata(self._session):
+            self._session._probe_server_product_sync()
+        query, target_proj, edge_proj = self._build_edge_query()
+        records = self._session.execute(query)
+        pairs = self._hydrate_with_edges(records, target_proj, edge_proj)
+        if entry is not None:
+            self._set_loaded_entry([target for target, _ in pairs], edges=pairs)
+        return pairs
 
     def filter(self, *predicates: Any, **kwargs: Any) -> list[_T]:
         """Executes a filtered navigation query and returns hydrated targets.
@@ -780,20 +1116,83 @@ class RelationshipManager(_RelationshipManagerBase[_T]):
 class AsyncRelationshipManager(_RelationshipManagerBase[_T]):
     """Manager for a relationship attribute bound to an ``AsyncSession``.
 
-    ``.all()`` and ``.filter(...)`` are awaitable; staging of connect and
-    disconnect is identical to the synchronous manager and is written by
-    ``await session.flush()``.
+    ``.all()``, ``.first()``, ``.one()``, ``.with_edges()``, and ``.filter(...)``
+    are awaitable; staging of connect and disconnect is identical to the
+    synchronous manager and is written by ``await session.flush()``.
+
+    Automatic cache invalidation covers flushing staged ``connect(...)`` /
+    ``disconnect(...)`` operations, ``session.clear()``, ``session.evict(...)``,
+    and transaction or unit-of-work ``rollback()``. Bulk ingestion
+    (``session.run_bulk(...)``, ``session.bulk_create_relationships(...)``),
+    ``Query.create(...)`` / ``Query.merge(...)`` / ``Query.delete(...)``, and raw
+    ``session.execute(...)`` writes do not invalidate the cache; use
+    ``await ...all(refresh=True)`` (or ``await ...with_edges(refresh=True)``) or
+    ``session.clear()`` after such writes.
     """
 
     @property
     def _async_session(self) -> AsyncSession:
         return cast("AsyncSession", self._session)
 
-    async def all(self) -> list[_T]:
-        """Asynchronously executes the navigation query and hydrates targets."""
+    async def all(self, *, refresh: bool = False) -> list[_T]:
+        """Asynchronously executes the navigation query and hydrates targets.
+
+        Returns the cached eager-loaded targets without I/O when present unless
+        ``refresh=True``. Automatic invalidation runs on ``await session.flush()``
+        of staged ``connect``/``disconnect``, ``session.clear()``,
+        ``session.evict()``, and rollback, but not after bulk ingestion,
+        ``Query.create`` / ``Query.merge`` / ``Query.delete``, or raw
+        ``session.execute(...)``; use ``await ...all(refresh=True)`` or
+        ``session.clear()`` after such writes.
+        """
+        entry = self._get_loaded_entry()
+        if not refresh and entry is not None:
+            return list(cast("tuple[_T, ...]", entry.items))
         query, projection = self._build_query()
         records = await self._async_session.execute(query)
-        return self._hydrate(records, projection)
+        items = self._hydrate(records, projection)
+        if entry is not None:
+            self._set_loaded_entry(items)
+        return items
+
+    async def first(self, *, refresh: bool = False) -> _T | None:
+        """Asynchronously returns the first target instance or None."""
+        items = await self.all(refresh=refresh)
+        return items[0] if items else None
+
+    async def one(self, *, refresh: bool = False) -> _T | None:
+        """Asynchronously returns the single target instance or None; raises if >1."""
+        return self._one_result(await self.all(refresh=refresh))
+
+    async def with_edges(self, *, refresh: bool = False) -> list[tuple[_T, Relationship]]:
+        """Asynchronously returns ``(target, edge)`` pairs hydrated through identity maps.
+
+        Returns the cached eager-loaded pairs without I/O when present unless
+        ``refresh=True``. Automatic invalidation runs on ``await session.flush()``
+        of staged ``connect``/``disconnect``, ``session.clear()``,
+        ``session.evict()``, and rollback, but not after bulk ingestion,
+        ``Query.create`` / ``Query.merge`` / ``Query.delete``, or raw
+        ``session.execute(...)``; use ``await ...all(refresh=True)``,
+        ``await ...with_edges(refresh=True)``, or ``session.clear()`` after such
+        writes.
+        """
+        from voyager_ogm.session import _needs_product_probe_for_metadata
+
+        self._require_edge_model()
+        entry = self._get_loaded_entry()
+        if not refresh and entry is not None:
+            if entry.edges is not None:
+                return list(cast("tuple[tuple[_T, Relationship], ...]", entry.edges))
+            if not entry.items:
+                return []
+        if _needs_product_probe_for_metadata(self._async_session):
+            await self._async_session._probe_server_product_async()
+        query, target_proj, edge_proj = self._build_edge_query()
+        records = await self._async_session.execute(query)
+        pairs = self._hydrate_with_edges(records, target_proj, edge_proj)
+        if entry is not None:
+            self._set_loaded_entry([target for target, _ in pairs], edges=pairs)
+        return pairs
 
     async def filter(self, *predicates: Any, **kwargs: Any) -> list[_T]:
         """Asynchronously executes a filtered navigation query."""
@@ -911,6 +1310,89 @@ def _group_operations(
     return groups
 
 
+def _directions_overlap(source_dir: str, candidate_dir: str, *, same_side: bool) -> bool:
+    if source_dir == "undirected" or candidate_dir == "undirected":
+        return True
+    if same_side:
+        return source_dir == candidate_dir
+    return (source_dir == "outgoing" and candidate_dir == "incoming") or (
+        source_dir == "incoming" and candidate_dir == "outgoing"
+    )
+
+
+def _invalidate_matching_cache(
+    entity: object,
+    *,
+    rel_type: str,
+    direction: str,
+    same_side: bool,
+    exact_attr: str | None = None,
+) -> None:
+    cache = getattr(entity, "_loaded_relationships", None)
+    if not isinstance(cache, dict) or not cache:
+        return
+    if exact_attr:
+        cache.pop(exact_attr, None)
+    descriptors = getattr(type(entity), "_schema_relationships", None)
+    if not isinstance(descriptors, dict):
+        return
+    for attr_name, desc in descriptors.items():
+        if desc.rel_type == rel_type and _directions_overlap(
+            direction, desc.direction, same_side=same_side
+        ):
+            cache.pop(attr_name, None)
+
+
+def _identity_mapped_matches(session: object, entity: object) -> list[object]:
+    if session is None or not getattr(session, "_enable_identity_map", False):
+        return []
+    node_map_keys = getattr(session, "_node_map_keys", None)
+    if not callable(node_map_keys):
+        return []
+    from voyager_ogm.models import Node
+
+    if not isinstance(entity, Node):
+        return []
+    typed_session = cast("_SessionBase", session)
+    primary_key, pk_index_key = typed_session._node_map_keys(entity)
+    matches: list[object] = []
+    seen_ids = {id(entity)}
+    candidates: list[object | None] = []
+    if primary_key is not None:
+        candidates.append(typed_session._node_identity_map.get(primary_key))
+    if pk_index_key is not None:
+        candidates.append(typed_session._node_pk_index.get(pk_index_key))
+        candidates.append(typed_session._node_identity_map.get(("pk", *pk_index_key)))
+    for candidate in candidates:
+        if candidate is not None and id(candidate) not in seen_ids:
+            seen_ids.add(id(candidate))
+            matches.append(candidate)
+    return matches
+
+
+def _invalidate_caches_for_group(
+    group: Sequence[_PendingRelationship], *, session: object = None
+) -> None:
+    for op in group:
+        descriptor = cast("RelationshipDescriptor[object]", op.descriptor)
+        attr = descriptor._attr_name
+        for source_obj in (op.source, *_identity_mapped_matches(session, op.source)):
+            _invalidate_matching_cache(
+                source_obj,
+                rel_type=descriptor.rel_type,
+                direction=descriptor.direction,
+                same_side=True,
+                exact_attr=attr,
+            )
+        for target_obj in (op.target, *_identity_mapped_matches(session, op.target)):
+            _invalidate_matching_cache(
+                target_obj,
+                rel_type=descriptor.rel_type,
+                direction=descriptor.direction,
+                same_side=False,
+            )
+
+
 def flush_pending_relationships(session: Any, operations: list[_PendingRelationship]) -> list[Any]:
     """Executes staged relationship operations and returns execution results.
 
@@ -927,6 +1409,7 @@ def flush_pending_relationships(session: Any, operations: list[_PendingRelations
         else:
             query = _relationship_query_for_operation(group[0], use_batch=False)
             results.append(session.execute(query))
+        _invalidate_caches_for_group(group, session=session)
     return results
 
 
@@ -944,4 +1427,5 @@ async def async_flush_pending_relationships(
         else:
             query = _relationship_query_for_operation(group[0], use_batch=False)
             results.append(await session.execute(query))
+        _invalidate_caches_for_group(group, session=session)
     return results

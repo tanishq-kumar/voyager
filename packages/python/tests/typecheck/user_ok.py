@@ -15,6 +15,7 @@ from voyager_ogm import (
     ANY_LABEL,
     STAR,
     AstExpr,
+    AsyncRelationshipManager,
     AsyncSession,
     BoundField,
     Duration,
@@ -26,6 +27,10 @@ from voyager_ogm import (
     Node,
     Query,
     Relationship,
+    RelationshipDescriptor,
+    RelationshipFrom,
+    RelationshipManager,
+    RelationshipTo,
     Session,
     VectorProperty,
     alias,
@@ -391,3 +396,56 @@ hydrated_any_node: Node | GraphNode = session.hydrate(gnode_val)
 hydrated_rel: WorksAt = session.hydrate(grel_val, model=WorksAt)
 hydrated_any_rel: Relationship | GraphRelationship = session.hydrate(grel_val)
 overridden_rows: list[Employee] = session.query(Person, model=Employee).all()
+
+
+# Relationship descriptor overloads, cardinality, and manager helpers.
+class SocialKnows(Relationship, type_name="SOCIAL_KNOWS"):
+    since: Mapped[int] = Field(default=2020)
+
+
+class SocialPerson(Node):
+    id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str]
+    friends: RelationshipTo[SocialPerson] = RelationshipTo(
+        target="SocialPerson", rel_type="SOCIAL_KNOWS", model=SocialKnows
+    )
+    followers: RelationshipFrom[SocialPerson] = RelationshipFrom(
+        target="SocialPerson", rel_type="SOCIAL_FOLLOWS"
+    )
+    mentor: RelationshipTo[SocialPerson] = RelationshipTo(
+        target="SocialPerson", rel_type="MENTORED_BY", cardinality="one"
+    )
+
+
+friends_desc: RelationshipDescriptor[SocialPerson] = SocialPerson.friends
+friends_to_desc: RelationshipTo[SocialPerson] = SocialPerson.friends
+followers_from_desc: RelationshipFrom[SocialPerson] = SocialPerson.followers
+mentor_desc: RelationshipDescriptor[SocialPerson] = SocialPerson.mentor
+
+social_person = SocialPerson(id="sp1", name="Ada")
+social_mgr: RelationshipManager[SocialPerson] | AsyncRelationshipManager[SocialPerson] = (
+    social_person.friends
+)
+if TYPE_CHECKING:
+    reveal_type(SocialPerson.friends)
+    reveal_type(social_person.friends)
+
+if isinstance(social_mgr, RelationshipManager):
+    mgr_loaded: bool = social_mgr.is_loaded
+    mgr_all: list[SocialPerson] = social_mgr.all(refresh=True)
+    mgr_first: SocialPerson | None = social_mgr.first()
+    mgr_one: SocialPerson | None = social_mgr.one()
+    mgr_edges: list[tuple[SocialPerson, Relationship]] = social_mgr.with_edges()
+elif isinstance(social_mgr, AsyncRelationshipManager):
+    async_mgr_loaded: bool = social_mgr.is_loaded
+
+
+async def _async_rel_manager_types(mgr: AsyncRelationshipManager[SocialPerson]) -> None:
+    a_all: list[SocialPerson] = await mgr.all(refresh=True)
+    a_first: SocialPerson | None = await mgr.first()
+    a_one: SocialPerson | None = await mgr.one()
+    a_edges: list[tuple[SocialPerson, Relationship]] = await mgr.with_edges()
+    assert a_all is not None
+    assert a_first is None or isinstance(a_first, SocialPerson)
+    assert a_one is None or isinstance(a_one, SocialPerson)
+    assert a_edges is not None

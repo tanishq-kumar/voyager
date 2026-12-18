@@ -57,6 +57,7 @@ from voyager_ogm.relationships import (
     RelationshipDescriptor,
     RelationshipFrom,  # noqa: F401 - re-exported from voyager_ogm.models
     RelationshipTo,  # noqa: F401 - re-exported from voyager_ogm.models
+    _LoadedRelationshipEntry,
     collect_relationship_descriptors,
     register_model_class,
 )
@@ -2691,10 +2692,27 @@ class Node:
         self._element_id: str | None = None
         self._raw_id: int | str | None = None
         self._loaded_labels: frozenset[str] | None = None
+        self._loaded_relationships: dict[str, _LoadedRelationshipEntry] = {}
         self._values: dict[str, Any] = hydrated_values
         self._dirty_fields: dict[str, Any] = dict(hydrated_values)
         if session is not None and getattr(session, "identity_map_enabled", False):
             session.register(self)
+
+    def _set_loaded(
+        self,
+        attr: str,
+        items: Sequence[Node],
+        edges: Sequence[tuple[Node, Relationship]] | None = None,
+    ) -> None:
+        """Populates the relationship cache for ``attr`` (used by eager loading)."""
+        cache = getattr(self, "_loaded_relationships", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            object.__setattr__(self, "_loaded_relationships", cache)
+        cache[attr] = _LoadedRelationshipEntry(
+            items=tuple(items),
+            edges=tuple(edges) if edges is not None else None,
+        )
 
     def _attach_session(self, session: Any) -> None:
         """[Experimental] Attaches a session via weak reference for Active Record `.save()` ergonomics."""

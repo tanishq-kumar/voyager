@@ -10,10 +10,14 @@ from typing import TYPE_CHECKING
 
 from voyager_ogm import (
     STAR,
+    AsyncRelationshipManager,
     Field,
     Mapped,
     Node,
     Query,
+    RelationshipDescriptor,
+    RelationshipManager,
+    RelationshipTo,
     Session,
     VectorProperty,
     compile_query_from_spec,
@@ -113,3 +117,21 @@ bad_keys: _SelectInLoadSpec = {**ok_spec, "keys_param": 123}  # expect-error
 bad_extra: _SelectInLoadSpec = {**ok_spec, "unknown_extra": True}  # expect-error
 bad_node_labels_list: list[str] = ok.labels  # expect-error
 bad_class_labels_list: list[str] = Person.class_labels  # expect-error
+
+
+class SocialPersonNeg(Node):
+    id: Mapped[str] = Field(primary_key=True)
+    friends: RelationshipTo[SocialPersonNeg] = RelationshipTo(
+        target="SocialPersonNeg", rel_type="SOCIAL_KNOWS"
+    )
+
+
+spn = SocialPersonNeg(id="spn1")
+bad_cls_mgr: RelationshipManager[SocialPersonNeg] = SocialPersonNeg.friends  # expect-error
+bad_cls_async: AsyncRelationshipManager[SocialPersonNeg] = SocialPersonNeg.friends  # expect-error
+bad_inst_desc: RelationshipDescriptor[SocialPersonNeg] = spn.friends  # expect-error
+bad_card = RelationshipTo(SocialPersonNeg, "K", cardinality="two")  # expect-error
+if isinstance(spn.friends, RelationshipManager):
+    bad_rel_first: SocialPersonNeg = spn.friends.first()  # expect-error
+    bad_rel_one: SocialPersonNeg = spn.friends.one()  # expect-error
+    bad_rel_edges: list[SocialPersonNeg] = spn.friends.with_edges()  # expect-error

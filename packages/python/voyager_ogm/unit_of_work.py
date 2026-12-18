@@ -42,6 +42,7 @@ class _EntitySnapshot:
     element_id: Any = _UNSET
     raw_id: Any = _UNSET
     loaded_labels: Any = _UNSET
+    loaded_relationships: object = _UNSET
 
 
 _Snapshot = dict[int, _EntitySnapshot]
@@ -282,15 +283,24 @@ class UnitOfWork:
         if self._session is None:
             return
         if self._initial_snapshot is not None and id(entity) not in self._initial_snapshot:
-            self._initial_snapshot[id(entity)] = self._capture_entity(entity)
+            self._initial_snapshot[id(entity)] = self._capture_entity(
+                entity, include_loaded_relationships=False
+            )
         for snapshot in self._snapshots.values():
             if id(entity) not in snapshot:
-                snapshot[id(entity)] = self._capture_entity(entity)
+                snapshot[id(entity)] = self._capture_entity(
+                    entity, include_loaded_relationships=False
+                )
 
-    def _capture_entity(self, entity: Any) -> _EntitySnapshot:
+    def _capture_entity(
+        self, entity: Any, *, include_loaded_relationships: bool = True
+    ) -> _EntitySnapshot:
         """Captures one entity's current property values, dirty fields and lookups."""
         values = getattr(entity, "_values", None)
         dirty_fields = getattr(entity, "_dirty_fields", None)
+        loaded_relationships = (
+            getattr(entity, "_loaded_relationships", None) if include_loaded_relationships else None
+        )
         return _EntitySnapshot(
             entity=entity,
             values=_copy_mapping(values) if isinstance(values, dict) else None,
@@ -302,6 +312,9 @@ class UnitOfWork:
             element_id=getattr(entity, "_element_id", _UNSET),
             raw_id=getattr(entity, "_raw_id", _UNSET),
             loaded_labels=getattr(entity, "_loaded_labels", _UNSET),
+            loaded_relationships=(
+                dict(loaded_relationships) if isinstance(loaded_relationships, dict) else _UNSET
+            ),
         )
 
     def _capture_snapshot(self) -> _Snapshot:
@@ -322,6 +335,17 @@ class UnitOfWork:
         node_map = self._session._node_identity_map
         pk_index = self._session._node_pk_index
         rel_map = self._session._rel_identity_map
+        for source_map in (
+            node_map.values(),
+            pk_index.values(),
+            self._session._dirty_nodes,
+            self._session._flush_registrations.values(),
+        ):
+            for tracked in list(source_map):
+                if id(tracked) not in snapshot:
+                    cache = getattr(tracked, "_loaded_relationships", None)
+                    if isinstance(cache, dict):
+                        cache.clear()
         restored_nodes: dict[tuple[object, ...], Any] = {}
         restored_pk_index: dict[tuple[object, ...], Any] = {}
         restored_rels: dict[tuple[object, ...], Any] = {}
@@ -341,6 +365,12 @@ class UnitOfWork:
                 entity._raw_id = entity_snapshot.raw_id
             if entity_snapshot.loaded_labels is not _UNSET:
                 entity._loaded_labels = entity_snapshot.loaded_labels
+            if isinstance(entity_snapshot.loaded_relationships, dict):
+                entity._loaded_relationships = dict(entity_snapshot.loaded_relationships)
+            else:
+                cache = getattr(entity, "_loaded_relationships", None)
+                if isinstance(cache, dict):
+                    cache.clear()
             if entity_snapshot.node_identity_key is not None:
                 restored_nodes[entity_snapshot.node_identity_key] = entity
             if entity_snapshot.pk_index_key is not None:
