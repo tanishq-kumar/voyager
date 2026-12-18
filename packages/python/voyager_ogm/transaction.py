@@ -16,8 +16,13 @@ import time
 from collections.abc import Callable, Coroutine, Sequence
 from typing import TYPE_CHECKING, Any
 
+from voyager_ogm._arrow_builder import records_to_arrow
 from voyager_ogm.bridge import BulkExecutionResult
-from voyager_ogm.bridges.base import call_with_supported_options, validate_call_options
+from voyager_ogm.bridges.base import (
+    call_with_supported_options,
+    resolve_own_bridge_method,
+    validate_call_options,
+)
 from voyager_ogm.errors import (
     _mark_coroutine_function,
     _transaction_error,
@@ -40,6 +45,20 @@ if TYPE_CHECKING:
 __all__ = ["AsyncSavepointContext", "AsyncTransaction", "Transaction", "TransactionSavepoint"]
 
 _ABORTED_MESSAGE = "transaction is aborted; roll back before executing more statements"
+
+
+def _tx_records_to_arrow(result: Any, columns: tuple[str, ...] | None) -> Any:
+    """Converts raw driver transaction records to an Arrow Table, keeping zero-row columns."""
+    if result is None:
+        result = []
+    resolved_cols = getattr(result, "columns", None)
+    if not resolved_cols and not result and columns:
+        resolved_cols = columns
+    return records_to_arrow(
+        result,
+        columns=resolved_cols,
+        column_hints=getattr(result, "column_hints", None),
+    )
 
 
 def _resolve_begin_options(
@@ -649,6 +668,8 @@ class Transaction:
         timeout: float | None = None,
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: tuple[str, ...] | None = None,
+        columns: tuple[str, ...] | None = None,
+        hidden_columns: frozenset[str] = frozenset(),
     ) -> Any:
         """Executes a statement and returns a Polars DataFrame."""
         with self._lock:
@@ -673,12 +694,48 @@ class Transaction:
                         else self._driver_tx.execute_sync(statement, parameters)
                     )
                 return _stream_to_polars(result.stream)
-            return self._call_bridge_tx(
+            from voyager_ogm.session import _arrow_table_to_polars
+
+            engine = _bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx))
+            polars_execute = resolve_own_bridge_method(self._driver_tx, "execute_to_polars")
+            if polars_execute is not None:
+                return self._call_bridge_tx(
+                    lambda: call_with_supported_options(
+                        polars_execute,
+                        statement,
+                        parameters,
+                        engine=engine,
+                        database=database,
+                        timeout=timeout,
+                        tx_metadata=tx_metadata,
+                        bookmarks=bookmarks,
+                        in_transaction=True,
+                    ),
+                    statement=statement,
+                )
+            arrow_execute = resolve_own_bridge_method(self._driver_tx, "execute_to_arrow")
+            if arrow_execute is not None:
+                table = self._call_bridge_tx(
+                    lambda: call_with_supported_options(
+                        arrow_execute,
+                        statement,
+                        parameters,
+                        engine=engine,
+                        database=database,
+                        timeout=timeout,
+                        tx_metadata=tx_metadata,
+                        bookmarks=bookmarks,
+                        in_transaction=True,
+                    ),
+                    statement=statement,
+                )
+                return _arrow_table_to_polars(table, hidden_columns)
+            result = self._call_bridge_tx(
                 lambda: call_with_supported_options(
-                    self._driver_tx.execute_to_polars,
+                    self._driver_tx.execute,
                     statement,
                     parameters,
-                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                    engine=engine,
                     database=database,
                     timeout=timeout,
                     tx_metadata=tx_metadata,
@@ -687,6 +744,7 @@ class Transaction:
                 ),
                 statement=statement,
             )
+            return _arrow_table_to_polars(_tx_records_to_arrow(result, columns), hidden_columns)
 
     def _execute_to_arrow_sync(
         self,
@@ -697,6 +755,7 @@ class Transaction:
         timeout: float | None = None,
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: tuple[str, ...] | None = None,
+        columns: tuple[str, ...] | None = None,
     ) -> Any:
         """Executes a statement and returns an Arrow Table."""
         with self._lock:
@@ -721,16 +780,15 @@ class Transaction:
                         else self._driver_tx.execute_sync(statement, parameters)
                     )
                 return _stream_to_arrow(result.stream)
-            arrow_execute = getattr(self._driver_tx, "execute_to_arrow", None)
-            if callable(arrow_execute):
+            engine = _bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx))
+            arrow_execute = resolve_own_bridge_method(self._driver_tx, "execute_to_arrow")
+            if arrow_execute is not None:
                 return self._call_bridge_tx(
                     lambda: call_with_supported_options(
                         arrow_execute,
                         statement,
                         parameters,
-                        engine=_bridge_engine_name(
-                            getattr(self._session, "_bridge", self._driver_tx)
-                        ),
+                        engine=engine,
                         database=database,
                         timeout=timeout,
                         tx_metadata=tx_metadata,
@@ -739,14 +797,12 @@ class Transaction:
                     ),
                     statement=statement,
                 )
-            from voyager_ogm._arrow_builder import records_to_arrow
-
             result = self._call_bridge_tx(
                 lambda: call_with_supported_options(
                     self._driver_tx.execute,
                     statement,
                     parameters,
-                    engine=_bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx)),
+                    engine=engine,
                     database=database,
                     timeout=timeout,
                     tx_metadata=tx_metadata,
@@ -755,11 +811,7 @@ class Transaction:
                 ),
                 statement=statement,
             )
-            return records_to_arrow(
-                result,
-                columns=getattr(result, "columns", None),
-                column_hints=getattr(result, "column_hints", None),
-            )
+            return _tx_records_to_arrow(result, columns)
 
     def _execute_bulk_sync(self, plan: Any) -> BulkExecutionResult:
         """Executes every batch of a bulk plan through the transaction."""
@@ -1549,6 +1601,8 @@ class AsyncTransaction:
         timeout: float | None = None,
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: tuple[str, ...] | None = None,
+        columns: tuple[str, ...] | None = None,
+        hidden_columns: frozenset[str] = frozenset(),
     ) -> Any:
         """Executes a statement and returns a Polars DataFrame."""
         async with self._lock:
@@ -1574,14 +1628,46 @@ class AsyncTransaction:
                             else self._driver_tx.execute(statement, parameters)
                         )
                     return _stream_to_polars(result.stream)
-                return await self._acall_bridge_tx(
+                from voyager_ogm.session import _arrow_table_to_polars
+
+                engine = _bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx))
+                polars_execute = resolve_own_bridge_method(self._driver_tx, "execute_to_polars")
+                if polars_execute is not None:
+                    return await self._acall_bridge_tx(
+                        lambda: call_with_supported_options(
+                            polars_execute,
+                            statement,
+                            parameters,
+                            engine=engine,
+                            database=database,
+                            timeout=timeout,
+                            tx_metadata=tx_metadata,
+                            bookmarks=bookmarks,
+                            in_transaction=True,
+                        )
+                    )
+                arrow_execute = resolve_own_bridge_method(self._driver_tx, "execute_to_arrow")
+                if arrow_execute is not None:
+                    table = await self._acall_bridge_tx(
+                        lambda: call_with_supported_options(
+                            arrow_execute,
+                            statement,
+                            parameters,
+                            engine=engine,
+                            database=database,
+                            timeout=timeout,
+                            tx_metadata=tx_metadata,
+                            bookmarks=bookmarks,
+                            in_transaction=True,
+                        )
+                    )
+                    return _arrow_table_to_polars(table, hidden_columns)
+                result = await self._acall_bridge_tx(
                     lambda: call_with_supported_options(
-                        self._driver_tx.execute_to_polars,
+                        self._driver_tx.execute,
                         statement,
                         parameters,
-                        engine=_bridge_engine_name(
-                            getattr(self._session, "_bridge", self._driver_tx)
-                        ),
+                        engine=engine,
                         database=database,
                         timeout=timeout,
                         tx_metadata=tx_metadata,
@@ -1589,6 +1675,7 @@ class AsyncTransaction:
                         in_transaction=True,
                     )
                 )
+                return _arrow_table_to_polars(_tx_records_to_arrow(result, columns), hidden_columns)
             except asyncio.CancelledError:
                 self._release()
                 raise
@@ -1602,6 +1689,7 @@ class AsyncTransaction:
         timeout: float | None = None,
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: tuple[str, ...] | None = None,
+        columns: tuple[str, ...] | None = None,
     ) -> Any:
         """Executes a statement and returns an Arrow Table."""
         async with self._lock:
@@ -1627,16 +1715,15 @@ class AsyncTransaction:
                             else self._driver_tx.execute(statement, parameters)
                         )
                     return _stream_to_arrow(result.stream)
-                arrow_execute = getattr(self._driver_tx, "execute_to_arrow", None)
-                if callable(arrow_execute):
+                engine = _bridge_engine_name(getattr(self._session, "_bridge", self._driver_tx))
+                arrow_execute = resolve_own_bridge_method(self._driver_tx, "execute_to_arrow")
+                if arrow_execute is not None:
                     return await self._acall_bridge_tx(
                         lambda: call_with_supported_options(
                             arrow_execute,
                             statement,
                             parameters,
-                            engine=_bridge_engine_name(
-                                getattr(self._session, "_bridge", self._driver_tx)
-                            ),
+                            engine=engine,
                             database=database,
                             timeout=timeout,
                             tx_metadata=tx_metadata,
@@ -1644,16 +1731,12 @@ class AsyncTransaction:
                             in_transaction=True,
                         )
                     )
-                from voyager_ogm._arrow_builder import records_to_arrow
-
                 result = await self._acall_bridge_tx(
                     lambda: call_with_supported_options(
                         self._driver_tx.execute,
                         statement,
                         parameters,
-                        engine=_bridge_engine_name(
-                            getattr(self._session, "_bridge", self._driver_tx)
-                        ),
+                        engine=engine,
                         database=database,
                         timeout=timeout,
                         tx_metadata=tx_metadata,
@@ -1661,11 +1744,7 @@ class AsyncTransaction:
                         in_transaction=True,
                     )
                 )
-                return records_to_arrow(
-                    result,
-                    columns=getattr(result, "columns", None),
-                    column_hints=getattr(result, "column_hints", None),
-                )
+                return _tx_records_to_arrow(result, columns)
             except asyncio.CancelledError:
                 self._release()
                 raise

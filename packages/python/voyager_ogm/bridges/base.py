@@ -1012,6 +1012,29 @@ class AsyncDatabaseBridge(Protocol):
         ...
 
 
+_BRIDGE_PROTOCOL_STUBS: tuple[object, ...] = tuple(
+    fn
+    for fn in (
+        getattr(DatabaseBridge, "execute_to_polars", None),
+        getattr(DatabaseBridge, "execute_to_arrow", None),
+        getattr(AsyncDatabaseBridge, "execute_to_polars", None),
+        getattr(AsyncDatabaseBridge, "execute_to_arrow", None),
+    )
+    if fn is not None
+)
+
+
+def resolve_own_bridge_method(bridge: object, method_name: str) -> Callable[..., object] | None:
+    """Returns ``bridge.<method_name>`` only when callable and not a Protocol stub."""
+    method = getattr(bridge, method_name, None)
+    if not callable(method):
+        return None
+    underlying = getattr(method, "__func__", method)
+    if any(underlying is stub for stub in _BRIDGE_PROTOCOL_STUBS):
+        return None
+    return method
+
+
 def _validate_savepoint_name(name: str) -> str:
     """Validates an unquoted savepoint identifier before interpolating SQL.
 
