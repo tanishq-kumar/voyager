@@ -82,6 +82,12 @@ from voyager_ogm.ingestion import (
     create_parquet_ingest_plan,
     create_parquet_rel_ingest_plan,
 )
+from voyager_ogm.loading import (
+    LoadOption,
+    build_load_tree,
+    execute_selectin_async,
+    execute_selectin_sync,
+)
 from voyager_ogm.models import (
     AliasProxy,
     Node,
@@ -3919,6 +3925,7 @@ class _SessionBase:
         enforce_governance: bool = True,
         read_only: bool | None = None,
         dry_run: bool = False,
+        dialect_override: str | None = None,
     ) -> tuple[str, dict[str, Any], Query | CompiledQuery | None, tuple[str, ...] | None]:
         if enforce_governance:
             self._check_query_governance(query_or_statement, read_only=read_only)
@@ -3946,7 +3953,7 @@ class _SessionBase:
                 if query_or_statement._optimization_level is not None
                 else self._optimization_level
             )
-            target_dialect = self._dialect
+            target_dialect = dialect_override or self._dialect
             if isinstance(self._bridge, (DuckDbBridge, AsyncDuckDbBridge)) and target_dialect in (
                 "sql_pgq",
                 "pgq",
@@ -3968,7 +3975,7 @@ class _SessionBase:
         else:
             stmt = str(query_or_statement)
 
-        validation_dialect = self._dialect or "cypher"
+        validation_dialect = dialect_override or self._dialect or "cypher"
         if isinstance(q_obj, CompiledQuery) and q_obj.dialect:
             validation_dialect = q_obj.dialect
         validate_pagination_parameters(stmt, params, dialect=validation_dialect)
@@ -4496,6 +4503,10 @@ def _hydrate_bound_model_rows(
     return hydrated
 
 
+_OptOwnerT = TypeVar("_OptOwnerT", bound=Node)
+_OptTargetT = TypeVar("_OptTargetT", bound=Node)
+
+
 class _BoundQueryBase(Generic[_T_Session, _RowT]):
     """Base query builder bound to an active database session for chaining."""
 
@@ -4513,6 +4524,7 @@ class _BoundQueryBase(Generic[_T_Session, _RowT]):
         self._model_columns: tuple[tuple[str, str, str], ...] = ()
         self._model_column_map: dict[type[Node], tuple[tuple[str, str, str], ...]] = {}
         self._root_alias: str | None = None
+        self._load_options: tuple[LoadOption[Node, Node], ...] = ()
         from voyager_ogm.query import Query
 
         if model is not None:
@@ -4625,6 +4637,7 @@ class _BoundQueryBase(Generic[_T_Session, _RowT]):
         spawned._model_columns = self._model_columns
         spawned._model_column_map = self._model_column_map
         spawned._root_alias = self._root_alias
+        spawned._load_options = self._load_options
         return spawned
 
     def _bind_model_item(self, item: object) -> object:
@@ -4679,6 +4692,29 @@ class _BoundQueryBase(Generic[_T_Session, _RowT]):
         new_q = self._query.order_by(self._bind_model_item(field), ascending)
         return self._spawn(new_q)
 
+    def options(self, *options: LoadOption[_OptOwnerT, _OptTargetT]) -> Self:
+        """Attaches eager-loading options (for example ``selectinload(...)``) to a model query.
+
+        Raises:
+            VoyagerError: With ``INVALID_CLAUSE`` when called on a raw ``Query`` or
+                ``.return_(...)`` query, ``INVALID_INPUT`` for non-``LoadOption`` inputs,
+                or ``SCHEMA_ERROR`` when a relationship path is invalid for the model.
+        """
+        if self._model_cls is None:
+            raise VoyagerError(
+                "options() is only supported on model queries (session.query(Model)); "
+                "raw Query and .return_(...) queries cannot use eager-loading options.",
+                code="INVALID_CLAUSE",
+            )
+        if not options:
+            return self._spawn(self._query)
+        effective_root = self._model_override or self._model_cls
+        combined = self._load_options + cast(tuple[LoadOption[Node, Node], ...], tuple(options))
+        build_load_tree(effective_root, combined)
+        spawned = self._spawn(self._query)
+        spawned._load_options = combined
+        return spawned
+
 
 def _apply_return_items(
     query: Query,
@@ -4715,6 +4751,11 @@ class BoundQuery(_BoundQueryBase["Session", _RowT]):
         projections keep each dialect's native column names. ``distinct`` matches
         ``Query.return_(..., distinct=True)``.
         """
+        if self._load_options:
+            raise VoyagerError(
+                "Cannot call return_() on a query with eager-loading options().",
+                code="INVALID_CLAUSE",
+            )
         new_q = _apply_return_items(self._query, items, aliased_fields, distinct=distinct)
         return BoundQuery(self._session, new_q)
 
@@ -4745,7 +4786,16 @@ class BoundQuery(_BoundQueryBase["Session", _RowT]):
         res = self._session._execute_for_hydration_sync(
             self._materialize_query(include_identity_metadata=True)
         )
-        return self._hydrate_records(res)
+        hydrated = self._hydrate_records(res)
+        if self._load_options and self._model_cls is not None and hydrated:
+            effective_root = self._model_override or self._model_cls
+            execute_selectin_sync(
+                self._session,
+                effective_root,
+                cast(Sequence[Node], hydrated),
+                self._load_options,
+            )
+        return hydrated
 
     def first(self) -> _RowT | None:
         """Executes the query and returns the first record or model instance, or None."""
@@ -4755,7 +4805,16 @@ class BoundQuery(_BoundQueryBase["Session", _RowT]):
         )
         if not res:
             return None
-        return self._hydrate_records([res[0]])[0]
+        hydrated = self._hydrate_records([res[0]])
+        if self._load_options and self._model_cls is not None:
+            effective_root = self._model_override or self._model_cls
+            execute_selectin_sync(
+                self._session,
+                effective_root,
+                cast(Sequence[Node], hydrated),
+                self._load_options,
+            )
+        return hydrated[0]
 
     def __iter__(self) -> Iterator[_RowT]:
         return iter(self.all())
@@ -4777,6 +4836,11 @@ class AsyncBoundQuery(_BoundQueryBase["AsyncSession", _RowT]):
         projections keep each dialect's native column names. ``distinct`` matches
         ``Query.return_(..., distinct=True)``.
         """
+        if self._load_options:
+            raise VoyagerError(
+                "Cannot call return_() on a query with eager-loading options().",
+                code="INVALID_CLAUSE",
+            )
         new_q = _apply_return_items(self._query, items, aliased_fields, distinct=distinct)
         return AsyncBoundQuery(self._session, new_q)
 
@@ -4810,7 +4874,16 @@ class AsyncBoundQuery(_BoundQueryBase["AsyncSession", _RowT]):
         res = await self._session._execute_for_hydration_async(
             self._materialize_query(include_identity_metadata=True)
         )
-        return self._hydrate_records(res)
+        hydrated = self._hydrate_records(res)
+        if self._load_options and self._model_cls is not None and hydrated:
+            effective_root = self._model_override or self._model_cls
+            await execute_selectin_async(
+                self._session,
+                effective_root,
+                cast(Sequence[Node], hydrated),
+                self._load_options,
+            )
+        return hydrated
 
     async def first(self) -> _RowT | None:
         """Executes the query and returns the first record or model instance, or None."""
@@ -4820,7 +4893,16 @@ class AsyncBoundQuery(_BoundQueryBase["AsyncSession", _RowT]):
         )
         if not res:
             return None
-        return self._hydrate_records([res[0]])[0]
+        hydrated = self._hydrate_records([res[0]])
+        if self._load_options and self._model_cls is not None:
+            effective_root = self._model_override or self._model_cls
+            await execute_selectin_async(
+                self._session,
+                effective_root,
+                cast(Sequence[Node], hydrated),
+                self._load_options,
+            )
+        return hydrated[0]
 
 
 class Session(_SessionBase):
@@ -5365,6 +5447,7 @@ class Session(_SessionBase):
         dry_run: bool = False,
         read_only: bool | None = None,
         keep_hidden_for_hydration: bool = False,
+        dialect_override: str | None = None,
     ) -> ExecutionResult:
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
             query_or_statement,
@@ -5372,6 +5455,7 @@ class Session(_SessionBase):
             enforce_governance=True,
             read_only=read_only,
             dry_run=dry_run,
+            dialect_override=dialect_override,
         )
         hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         result_hidden = frozenset() if keep_hidden_for_hydration else hidden_cols
@@ -7499,6 +7583,7 @@ class AsyncSession(_SessionBase):
         dry_run: bool = False,
         read_only: bool | None = None,
         keep_hidden_for_hydration: bool = False,
+        dialect_override: str | None = None,
     ) -> ExecutionResult:
         await self._ensure_compile_engine_probed(query_or_statement, dry_run=dry_run)
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
@@ -7507,6 +7592,7 @@ class AsyncSession(_SessionBase):
             enforce_governance=True,
             read_only=read_only,
             dry_run=dry_run,
+            dialect_override=dialect_override,
         )
         hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         result_hidden = frozenset() if keep_hidden_for_hydration else hidden_cols
