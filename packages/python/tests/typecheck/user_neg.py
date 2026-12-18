@@ -23,6 +23,7 @@ from voyager_ogm import (
     compile_query_from_spec,
     fn,
     label,
+    selectinload,
 )
 from voyager_ogm._voyager_rs import NativeQueryBuilder
 from voyager_ogm.expressions import AggregationExpr, Expression
@@ -135,3 +136,10 @@ if isinstance(spn.friends, RelationshipManager):
     bad_rel_first: SocialPersonNeg = spn.friends.first()  # expect-error
     bad_rel_one: SocialPersonNeg = spn.friends.one()  # expect-error
     bad_rel_edges: list[SocialPersonNeg] = spn.friends.with_edges()  # expect-error
+
+bad_selectin_int = selectinload(123)  # expect-error
+bad_selectin_field = selectinload(SocialPersonNeg.id)  # expect-error
+bad_selectin_batch = selectinload(SocialPersonNeg.friends, batch_size="10")  # expect-error
+bad_options_str = session.query(SocialPersonNeg).options("friends")  # expect-error
+bad_options_desc = session.query(SocialPersonNeg).options(SocialPersonNeg.friends)  # expect-error
+bad_chained_int = selectinload(SocialPersonNeg.friends).selectinload(123)  # expect-error

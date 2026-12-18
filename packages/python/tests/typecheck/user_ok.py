@@ -23,6 +23,7 @@ from voyager_ogm import (
     GraphNode,
     GraphRelationship,
     ListCompExpr,
+    LoadOption,
     Mapped,
     Node,
     Query,
@@ -41,9 +42,14 @@ from voyager_ogm import (
     map_,
     node,
     relationship,
+    selectinload,
 )
 from voyager_ogm._voyager_rs import NativeQueryBuilder
 from voyager_ogm.expressions import AggregationExpr, Expression, SubqueryExpr
+from voyager_ogm.loading import LoadOption as LoadingLoadOption
+from voyager_ogm.loading import selectinload as loading_selectinload
+from voyager_ogm.relationships import LoadOption as RelLoadOption
+from voyager_ogm.relationships import selectinload as rel_selectinload
 
 if TYPE_CHECKING:
     from typing import reveal_type
@@ -449,3 +455,34 @@ async def _async_rel_manager_types(mgr: AsyncRelationshipManager[SocialPerson]) 
     assert a_first is None or isinstance(a_first, SocialPerson)
     assert a_one is None or isinstance(a_one, SocialPerson)
     assert a_edges is not None
+
+
+# Eager loading (selectinload / LoadOption / BoundQuery.options).
+opt_desc: LoadOption[Node, SocialPerson] = selectinload(SocialPerson.friends, batch_size=500)
+opt_str: LoadOption[Node, Node] = selectinload("friends.followers")
+opt_chained: LoadOption[Node, SocialPerson] = opt_desc.selectinload(SocialPerson.followers)
+opt_chained_str: LoadOption[Node, Node] = opt_desc.selectinload("mentor", batch_size=10)
+opt_loading: LoadingLoadOption[Node, SocialPerson] = loading_selectinload(SocialPerson.friends)
+opt_rel: RelLoadOption[Node, SocialPerson] = rel_selectinload(SocialPerson.friends)
+eager_people: list[SocialPerson] = (
+    session.query(SocialPerson)
+    .options(opt_desc, opt_str, opt_chained, opt_chained_str, opt_loading, opt_rel)
+    .where(SocialPerson.name == "Ada")
+    .all()
+)
+eager_first: SocialPerson | None = (
+    session.query(SocialPerson).options(selectinload(SocialPerson.mentor)).first()
+)
+
+
+async def _async_eager_types() -> None:
+    async_eager_all: list[SocialPerson] = (
+        await async_session.query(SocialPerson)
+        .options(selectinload(SocialPerson.friends).selectinload("followers"))
+        .all()
+    )
+    async_eager_first: SocialPerson | None = (
+        await async_session.query(SocialPerson).options(selectinload(SocialPerson.mentor)).first()
+    )
+    assert async_eager_all is not None
+    assert async_eager_first is None or isinstance(async_eager_first, SocialPerson)

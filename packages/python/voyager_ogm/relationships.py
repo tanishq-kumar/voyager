@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Generic, Literal, Self, TypeVar, cast, overload
 
 from voyager_ogm._voyager_rs import VoyagerError
+from voyager_ogm.loading import LoadOption, selectinload
 from voyager_ogm.types import serialize_param_value
 
 if typing.TYPE_CHECKING:
@@ -29,10 +30,12 @@ if typing.TYPE_CHECKING:
 
 __all__ = [
     "AsyncRelationshipManager",
+    "LoadOption",
     "RelationshipDescriptor",
     "RelationshipFrom",
     "RelationshipManager",
     "RelationshipTo",
+    "selectinload",
 ]
 
 _T = TypeVar("_T")

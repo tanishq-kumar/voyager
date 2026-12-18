@@ -127,6 +127,7 @@ from voyager_ogm.ingestion import (
     ingest_parquet,
     ingest_parquet_relationships,
 )
+from voyager_ogm.loading import LoadOption, selectinload
 from voyager_ogm.migrations import (
     MigrationRunner,
     Migrator,
@@ -327,6 +328,7 @@ __all__ = [
     "ListCompExpr",
     "ListLiteralExpr",
     "LiteralExpr",
+    "LoadOption",
     "MapLiteralExpr",
     "MapProjectionExpr",
     "Mapped",
@@ -457,6 +459,7 @@ __all__ = [
     "reset_alias_counters",
     "reset_config",
     "resolve_fulltext_search",
+    "selectinload",
     "show",
     "to_arrow",
     "to_expression",
