@@ -111,10 +111,14 @@ pub(crate) fn rewrite_expression(
                 rewritten.push(new_argument);
             }
             let rebuilt = if changed {
-                arena.alloc(AstNode::FunctionCall {
+                let new_handle = arena.alloc(AstNode::FunctionCall {
                     name,
                     arguments: rewritten,
-                })
+                });
+                if let Some(kind) = arena.selectin_metadata_kind(handle) {
+                    arena.mark_selectin_metadata(new_handle, kind);
+                }
+                new_handle
             } else {
                 handle
             };

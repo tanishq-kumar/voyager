@@ -63,10 +63,391 @@ pub fn unsupported_query_dialect_message(dialect: &str) -> String {
 }
 
 use crate::ast::{
-    AstNode, LabelExpression, MapProjectionElement, NodeHandle, PaginationValue, QueryAstArena,
+    AstNode, LabelExpression, MapProjectionElement, NodeHandle, PaginationValue, ProjectionItem,
+    QueryAstArena,
 };
 use crate::error::{Error, Result};
 use std::collections::HashSet;
+
+/// Returns `true` when `projection` is a dialect-adaptive `selectin_relationship`
+/// metadata column (`elementId`/`id` or `labels`) that must be omitted on
+/// `iso_gql`, `sql_pgq`, and `duck_pgq`.
+pub(crate) fn is_selectin_metadata_projection(
+    arena: &QueryAstArena,
+    projection: &ProjectionItem,
+) -> bool {
+    projection.aggregation.is_none()
+        && !projection.is_wildcard
+        && arena
+            .selectin_metadata_kind(projection.expression)
+            .is_some()
+}
+
+/// Collects output aliases of any `selectin_relationship` metadata projections
+/// omitted by dialects such as `iso_gql`, `sql_pgq`, and `duck_pgq`.
+pub(crate) fn collect_dropped_selectin_aliases(
+    arena: &QueryAstArena,
+    projections: &[ProjectionItem],
+) -> HashSet<String> {
+    projections
+        .iter()
+        .filter(|proj| is_selectin_metadata_projection(arena, proj))
+        .filter_map(|proj| {
+            proj.alias
+                .clone()
+                .or_else(|| crate::scope::projection_output_name(arena, proj))
+        })
+        .collect()
+}
+
+/// Collects dropped `selectin_relationship` metadata aliases across all branches
+/// of a `UNION` query.
+pub(crate) fn collect_union_dropped_selectin_aliases(
+    arena: &QueryAstArena,
+    queries: &[NodeHandle],
+) -> Result<HashSet<String>> {
+    fn walk(
+        arena: &QueryAstArena,
+        queries: &[NodeHandle],
+        aliases: &mut HashSet<String>,
+    ) -> Result<()> {
+        for &branch in queries {
+            match arena.get(branch)? {
+                AstNode::UnionStatement { queries, .. } => walk(arena, queries, aliases)?,
+                AstNode::QueryStatement { .. } => {
+                    let Some(ret_handle) = arena.get(branch)?.query_return_clause() else {
+                        continue;
+                    };
+                    if let AstNode::ReturnClause { projections, .. } = arena.get(ret_handle)? {
+                        aliases.extend(collect_dropped_selectin_aliases(arena, projections));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    let mut aliases = HashSet::new();
+    walk(arena, queries, &mut aliases)?;
+    Ok(aliases)
+}
+
+/// Collects node, relationship, and path variable names bound in `MATCH` clauses
+/// of `root_node`.
+pub(crate) fn collect_match_pattern_variables(
+    arena: &QueryAstArena,
+    root_node: &AstNode,
+) -> Result<HashSet<String>> {
+    let mut vars = HashSet::new();
+    for match_handle in root_node.query_matches() {
+        let AstNode::MatchClause { paths, .. } = arena.get(match_handle)? else {
+            continue;
+        };
+        for &path_handle in paths {
+            match arena.get(path_handle)? {
+                AstNode::NodePattern {
+                    variable: Some(var),
+                    ..
+                } => {
+                    vars.insert(var.clone());
+                }
+                AstNode::PathChain {
+                    path_variable,
+                    start_node,
+                    edges,
+                    ..
+                } => {
+                    if let Some(var) = path_variable {
+                        vars.insert(var.clone());
+                    }
+                    if let AstNode::NodePattern {
+                        variable: Some(var),
+                        ..
+                    } = arena.get(*start_node)?
+                    {
+                        vars.insert(var.clone());
+                    }
+                    for &edge_handle in edges {
+                        if let AstNode::EdgePattern {
+                            variable,
+                            target_node,
+                            ..
+                        } = arena.get(edge_handle)?
+                        {
+                            if let Some(var) = variable {
+                                vars.insert(var.clone());
+                            }
+                            if let AstNode::NodePattern {
+                                variable: Some(var),
+                                ..
+                            } = arena.get(*target_node)?
+                            {
+                                vars.insert(var.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(vars)
+}
+
+/// Returns the first alias in `dropped_aliases` referenced by `handle` that is not
+/// shadowed by `visible_names` or used as the target of a `PropertyAccess` on a bound
+/// graph element variable in `pattern_vars`.
+pub(crate) fn find_dropped_selectin_alias_in_expr(
+    arena: &QueryAstArena,
+    handle: NodeHandle,
+    dropped_aliases: &HashSet<String>,
+    pattern_vars: &HashSet<String>,
+    visible_names: &HashSet<String>,
+) -> Result<Option<String>> {
+    fn walk(
+        arena: &QueryAstArena,
+        handle: NodeHandle,
+        dropped_aliases: &HashSet<String>,
+        pattern_vars: &HashSet<String>,
+        visible_names: &HashSet<String>,
+        depth: usize,
+    ) -> Result<Option<String>> {
+        if dropped_aliases.is_empty() || depth > 256 {
+            return Ok(None);
+        }
+        match arena.get(handle)? {
+            AstNode::Identifier(name) => {
+                let root = name.split('.').next().unwrap_or(name.as_str());
+                if name.contains('.') && pattern_vars.contains(root) {
+                    return Ok(None);
+                }
+                if dropped_aliases.contains(root) && !visible_names.contains(root) {
+                    return Ok(Some(root.to_string()));
+                }
+                Ok(None)
+            }
+            AstNode::PropertyAccess { target, .. } => {
+                if let AstNode::Identifier(var) = arena.get(*target)?
+                    && pattern_vars.contains(var)
+                {
+                    return Ok(None);
+                }
+                walk(
+                    arena,
+                    *target,
+                    dropped_aliases,
+                    pattern_vars,
+                    visible_names,
+                    depth + 1,
+                )
+            }
+            AstNode::BinaryExpression { left, right, .. } => {
+                if let Some(found) = walk(
+                    arena,
+                    *left,
+                    dropped_aliases,
+                    pattern_vars,
+                    visible_names,
+                    depth + 1,
+                )? {
+                    return Ok(Some(found));
+                }
+                walk(
+                    arena,
+                    *right,
+                    dropped_aliases,
+                    pattern_vars,
+                    visible_names,
+                    depth + 1,
+                )
+            }
+            AstNode::UnaryExpression { operand, .. } => walk(
+                arena,
+                *operand,
+                dropped_aliases,
+                pattern_vars,
+                visible_names,
+                depth + 1,
+            ),
+            AstNode::FunctionCall { arguments, .. } => {
+                for &arg in arguments {
+                    if let Some(found) = walk(
+                        arena,
+                        arg,
+                        dropped_aliases,
+                        pattern_vars,
+                        visible_names,
+                        depth + 1,
+                    )? {
+                        return Ok(Some(found));
+                    }
+                }
+                Ok(None)
+            }
+            AstNode::CaseExpression {
+                operand,
+                when_then_branches,
+                else_branch,
+            } => {
+                if let Some(op) = operand
+                    && let Some(found) = walk(
+                        arena,
+                        *op,
+                        dropped_aliases,
+                        pattern_vars,
+                        visible_names,
+                        depth + 1,
+                    )?
+                {
+                    return Ok(Some(found));
+                }
+                for &(when_expr, then_expr) in when_then_branches {
+                    if let Some(found) = walk(
+                        arena,
+                        when_expr,
+                        dropped_aliases,
+                        pattern_vars,
+                        visible_names,
+                        depth + 1,
+                    )? {
+                        return Ok(Some(found));
+                    }
+                    if let Some(found) = walk(
+                        arena,
+                        then_expr,
+                        dropped_aliases,
+                        pattern_vars,
+                        visible_names,
+                        depth + 1,
+                    )? {
+                        return Ok(Some(found));
+                    }
+                }
+                if let Some(else_expr) = else_branch {
+                    return walk(
+                        arena,
+                        *else_expr,
+                        dropped_aliases,
+                        pattern_vars,
+                        visible_names,
+                        depth + 1,
+                    );
+                }
+                Ok(None)
+            }
+            AstNode::ListLiteral(items) => {
+                for &item in items {
+                    if let Some(found) = walk(
+                        arena,
+                        item,
+                        dropped_aliases,
+                        pattern_vars,
+                        visible_names,
+                        depth + 1,
+                    )? {
+                        return Ok(Some(found));
+                    }
+                }
+                Ok(None)
+            }
+            AstNode::MapLiteral(entries) => {
+                for (_, value) in entries {
+                    if let Some(found) = walk(
+                        arena,
+                        *value,
+                        dropped_aliases,
+                        pattern_vars,
+                        visible_names,
+                        depth + 1,
+                    )? {
+                        return Ok(Some(found));
+                    }
+                }
+                Ok(None)
+            }
+            AstNode::MapProjection { target, elements } => {
+                if let Some(found) = walk(
+                    arena,
+                    *target,
+                    dropped_aliases,
+                    pattern_vars,
+                    visible_names,
+                    depth + 1,
+                )? {
+                    return Ok(Some(found));
+                }
+                for element in elements {
+                    if let MapProjectionElement::Entry { expression, .. } = element
+                        && let Some(found) = walk(
+                            arena,
+                            *expression,
+                            dropped_aliases,
+                            pattern_vars,
+                            visible_names,
+                            depth + 1,
+                        )?
+                    {
+                        return Ok(Some(found));
+                    }
+                }
+                Ok(None)
+            }
+            AstNode::ListComprehension {
+                variable,
+                list_expression,
+                where_filter,
+                map_expression,
+            } => {
+                if let Some(found) = walk(
+                    arena,
+                    *list_expression,
+                    dropped_aliases,
+                    pattern_vars,
+                    visible_names,
+                    depth + 1,
+                )? {
+                    return Ok(Some(found));
+                }
+                let mut inner_visible = visible_names.clone();
+                inner_visible.insert(variable.clone());
+                if let Some(filter) = where_filter
+                    && let Some(found) = walk(
+                        arena,
+                        *filter,
+                        dropped_aliases,
+                        pattern_vars,
+                        &inner_visible,
+                        depth + 1,
+                    )?
+                {
+                    return Ok(Some(found));
+                }
+                if let Some(map_expr) = map_expression {
+                    return walk(
+                        arena,
+                        *map_expr,
+                        dropped_aliases,
+                        pattern_vars,
+                        &inner_visible,
+                        depth + 1,
+                    );
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    walk(
+        arena,
+        handle,
+        dropped_aliases,
+        pattern_vars,
+        visible_names,
+        0,
+    )
+}
 
 /// Prefix of the parameter names the compiler generates for inline literals.
 ///

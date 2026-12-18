@@ -330,6 +330,11 @@ fn export_literal(value: &LiteralValue) -> SpecExportResult<SpecValue> {
 
 /// Serialises a finished query arena and root statement into a Query Spec value.
 pub fn spec_from_ast(arena: &QueryAstArena, root: NodeHandle) -> SpecExportResult<SpecValue> {
+    if arena.has_selectin_metadata() {
+        return Err(unsupported(
+            "dialect-adaptive selectin_relationship metadata projections",
+        ));
+    }
     let root_node = node(arena, root)?;
     match root_node {
         AstNode::QueryStatement {
@@ -1027,6 +1032,11 @@ fn export_projection_item(
     if item.is_wildcard {
         return Ok(SpecValue::Array(vec![text("wildcard")]));
     }
+    if arena.selectin_metadata_kind(item.expression).is_some() {
+        return Err(unsupported(
+            "dialect-adaptive selectin_relationship metadata projections",
+        ));
+    }
     let alias = optional_text(&item.alias);
     if let Some(func) = item.aggregation {
         let func = aggregation_name(func);
@@ -1415,6 +1425,11 @@ fn export_mutation(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportResul
 }
 
 fn export_expression(arena: &QueryAstArena, handle: NodeHandle) -> SpecExportResult<SpecValue> {
+    if arena.selectin_metadata_kind(handle).is_some() {
+        return Err(unsupported(
+            "dialect-adaptive selectin_relationship metadata projections",
+        ));
+    }
     match node(arena, handle)? {
         AstNode::BinaryExpression { left, op, right } => Ok(SpecValue::Array(vec![
             text("bin"),

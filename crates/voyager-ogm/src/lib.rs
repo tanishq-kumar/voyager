@@ -53,7 +53,7 @@ pub use ast::{
     MapProjectionElement, NodeHandle, PaginationValue, ProjectionItem, QueryAstArena, QueryClause,
 };
 pub use bridge::{DatabaseBridge, MockDatabaseBridge, QueryResult, QuerySummary};
-pub use builder::QueryBuilder;
+pub use builder::{QueryBuilder, SelectInLoadSpec};
 pub use cache::{CacheMetrics, CompiledQueryCache, global_query_cache};
 pub use compile::{
     CompileInput, CompileOptions, DEFAULT_PGQ_GRAPH, Dialect, compile, compile_with_report,

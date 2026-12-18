@@ -761,6 +761,10 @@ struct ScopeValidator<'a> {
     /// run; this second pass only adds the aggregate-in-WHERE and
     /// aggregate-in-ORDER-BY verdicts.
     aggregate_positions: bool,
+    /// Omits `selectin_relationship` metadata projections when resolving
+    /// output columns (`iso_gql`, `sql_pgq`, `duck_pgq`), keeping scope
+    /// validation aligned with those dialects' emitters.
+    omit_selectin_metadata: bool,
 }
 
 /// Resolves the name a `WITH`/`RETURN` projection introduces for later clauses.
@@ -1165,6 +1169,21 @@ pub(crate) fn validate_query_scope(arena: &QueryAstArena, root: NodeHandle) -> R
     ScopeValidator {
         arena,
         aggregate_positions: false,
+        omit_selectin_metadata: false,
+    }
+    .validate_statement(root, &Scope::new(), 0)
+}
+
+/// Re-validates scope for dialects (`iso_gql`, `sql_pgq`, `duck_pgq`) that omit
+/// `selectin_relationship` metadata projections from emitted `RETURN` lists.
+pub(crate) fn validate_selectin_dialect_scope(
+    arena: &QueryAstArena,
+    root: NodeHandle,
+) -> Result<()> {
+    ScopeValidator {
+        arena,
+        aggregate_positions: false,
+        omit_selectin_metadata: true,
     }
     .validate_statement(root, &Scope::new(), 0)
 }
@@ -1180,6 +1199,7 @@ pub(crate) fn validate_aggregate_positions(arena: &QueryAstArena, root: NodeHand
     ScopeValidator {
         arena,
         aggregate_positions: true,
+        omit_selectin_metadata: false,
     }
     .validate_statement(root, &Scope::new(), 0)
 }
@@ -1209,6 +1229,11 @@ impl ScopeValidator<'_> {
     /// unaliased aggregation introduces no referenceable name.
     fn projection_output(&self, item: &ProjectionItem) -> Option<String> {
         projection_output_name(self.arena, item)
+    }
+
+    fn projection_omitted(&self, item: &ProjectionItem) -> bool {
+        self.omit_selectin_metadata
+            && crate::emitters::is_selectin_metadata_projection(self.arena, item)
     }
 
     /// True when `expression` repeats a projection of a `DISTINCT` or
@@ -1763,6 +1788,9 @@ impl ScopeValidator<'_> {
                             last_with,
                             depth,
                         )?;
+                        if self.projection_omitted(item) {
+                            continue;
+                        }
                         if let Some(name) = projection_column_output_name(self.arena, item)
                             && let Some(seen) = emitted_outputs.as_mut()
                             && !seen.insert(name.clone())
@@ -2007,10 +2035,17 @@ impl ScopeValidator<'_> {
                 "UNION branch {branch_number} cannot use RETURN *: every branch must name the same output columns in the same order, and `*` depends on the variables each branch happens to bind. Project the variables explicitly, for example RETURN p.name AS name"
             )));
         }
-        projections
+        let columns: Vec<UnionOutputName> = projections
             .iter()
+            .filter(|projection| !self.projection_omitted(projection))
             .map(|projection| union_output_name(self.arena, projection))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        if columns.is_empty() && !projections.is_empty() {
+            return Err(Error::InvalidClause(format!(
+                "UNION branch {branch_number} has no output columns after omitting dialect-adaptive selectin metadata projections"
+            )));
+        }
+        Ok(columns)
     }
 
     /// Builds the scope a `CALL` subquery body sees: only its explicitly
@@ -2063,6 +2098,9 @@ impl ScopeValidator<'_> {
         };
         let mut names = Vec::with_capacity(projections.len());
         for (index, projection) in projections.iter().enumerate() {
+            if self.projection_omitted(projection) {
+                continue;
+            }
             if projection.is_wildcard {
                 return Err(Error::InvalidClause(format!(
                     "CALL subquery RETURN * is not supported (projection {index}): name every output column explicitly so the outer scope can bind it"
@@ -2102,7 +2140,11 @@ impl ScopeValidator<'_> {
                             .to_string(),
                     ));
                 }
-                Ok((0..projections.len())
+                let visible_count = projections
+                    .iter()
+                    .filter(|projection| !self.projection_omitted(projection))
+                    .count();
+                Ok((0..visible_count)
                     .map(|index| format!("column{index}"))
                     .collect())
             }
