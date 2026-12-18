@@ -200,6 +200,7 @@ fn sql_pgq_union_output_column_names(
     };
     let normalized = projections
         .iter()
+        .filter(|projection| !crate::emitters::is_selectin_metadata_projection(arena, projection))
         .map(|projection| normalize_function_form_aggregate(arena, projection))
         .collect::<Result<Vec<_>>>()?;
     let disambiguated = crate::emitters::disambiguate_projections(arena, &normalized)?;
@@ -2460,6 +2461,22 @@ impl AstVisitor for SqlPgqEmitter {
                         self.parameters.extend(compiled.parameters);
                         if index == 0 {
                             columns = compiled.columns;
+                        } else if arena.has_selectin_metadata()
+                            && (compiled.columns.len() != columns.len()
+                                || compiled
+                                    .columns
+                                    .iter()
+                                    .zip(columns.iter())
+                                    .any(|(actual, expected)| actual.name != expected.name))
+                        {
+                            emitted = Err(Error::InvalidClause(format!(
+                                "UNION branch {} returns {} column(s), expected {} to match branch 1 on {}",
+                                index + 1,
+                                compiled.columns.len(),
+                                columns.len(),
+                                self.dialect_name,
+                            )));
+                            break;
                         }
                     }
                     Err(error) => {
@@ -2471,6 +2488,9 @@ impl AstVisitor for SqlPgqEmitter {
             self.preserve_state = saved_preserve_state;
             self.ignore_execution_mode = saved_ignore_execution_mode;
             emitted?;
+            if !self.preserve_state && arena.has_selectin_metadata() {
+                crate::scope::validate_selectin_dialect_scope(arena, root)?;
+            }
 
             self.buffer.push_str(prefix);
             self.buffer
@@ -2478,10 +2498,27 @@ impl AstVisitor for SqlPgqEmitter {
 
             if !order_by.is_empty() {
                 let output_columns = sql_pgq_union_output_column_names(arena, root)?;
+                let dropped_aliases =
+                    crate::emitters::collect_union_dropped_selectin_aliases(arena, queries)?;
+                let output_names: std::collections::HashSet<String> =
+                    output_columns.iter().cloned().collect();
+                let empty_vars = std::collections::HashSet::new();
                 self.buffer.push_str(" ORDER BY ");
                 for (index, &(expression, ascending)) in order_by.iter().enumerate() {
                     if index > 0 {
                         self.buffer.push_str(", ");
+                    }
+                    if let Some(alias) = crate::emitters::find_dropped_selectin_alias_in_expr(
+                        arena,
+                        expression,
+                        &dropped_aliases,
+                        &empty_vars,
+                        &output_names,
+                    )? {
+                        return Err(Error::InvalidClause(format!(
+                            "UNION ORDER BY cannot read '{alias}': it is omitted on {} because {} omits element metadata columns",
+                            self.dialect_name, self.dialect_name
+                        )));
                     }
                     match arena.get(expression)? {
                         AstNode::Identifier(name) => {
@@ -2566,6 +2603,9 @@ impl AstVisitor for SqlPgqEmitter {
                         .to_string(),
                 });
             }
+            if !self.preserve_state && arena.has_selectin_metadata() {
+                crate::scope::validate_selectin_dialect_scope(arena, root)?;
+            }
 
             let mut order_by_clause = None;
             let mut limit_clause = None;
@@ -2573,6 +2613,7 @@ impl AstVisitor for SqlPgqEmitter {
             let mut distinct = false;
             let mut projections_list: Vec<ProjectionItem> = Vec::new();
 
+            let mut dropped_selectin_aliases = std::collections::HashSet::new();
             if let Some(ret_handle) = root_node.query_return_clause() {
                 let ret_node = arena.get(ret_handle)?;
                 if let AstNode::ReturnClause {
@@ -2590,7 +2631,15 @@ impl AstVisitor for SqlPgqEmitter {
                             feature: "Wildcard projections (RETURN *) - SQL:2023 PGQ GRAPH_TABLE COLUMNS requires an explicit list of scalar columns, so every returned variable or property must be projected by name".to_string(),
                         });
                     }
-                    projections_list = projections.clone();
+                    dropped_selectin_aliases =
+                        crate::emitters::collect_dropped_selectin_aliases(arena, projections);
+                    projections_list = projections
+                        .iter()
+                        .filter(|proj| {
+                            !crate::emitters::is_selectin_metadata_projection(arena, proj)
+                        })
+                        .cloned()
+                        .collect();
                     order_by_clause = Some(order_by);
                     limit_clause = limit.clone();
                     skip_clause = skip.clone();
@@ -2697,6 +2746,24 @@ impl AstVisitor for SqlPgqEmitter {
             {
                 let returned_names: std::collections::HashSet<String> =
                     disambiguated.iter().map(|d| d.name.clone()).collect();
+                if !dropped_selectin_aliases.is_empty() {
+                    let pattern_vars =
+                        crate::emitters::collect_match_pattern_variables(arena, root_node)?;
+                    for &(order_expr, _) in order_by {
+                        if let Some(alias) = crate::emitters::find_dropped_selectin_alias_in_expr(
+                            arena,
+                            order_expr,
+                            &dropped_selectin_aliases,
+                            &pattern_vars,
+                            &returned_names,
+                        )? {
+                            return Err(Error::InvalidClause(format!(
+                                "ORDER BY cannot reference selectin metadata alias '{alias}' on {}: {} omits element metadata columns",
+                                self.dialect_name, self.dialect_name
+                            )));
+                        }
+                    }
+                }
 
                 let mut alias_counter = 0;
                 for (order_expr, is_asc) in order_by {

@@ -4085,6 +4085,15 @@ impl AstNode {
     }
 }
 
+/// Internal metadata tag attached by `selectin_relationship` to dialect-adaptive
+/// element-identity and label projections stored in [`QueryAstArena`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub(crate) enum SelectInMetadataKind {
+    ElementId,
+    Labels,
+}
+
 /// Contiguous 32-bit memory arena allocator for AST nodes.
 #[derive(Debug, Default, Clone)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -4095,6 +4104,8 @@ pub struct QueryAstArena {
     // before the field was generalised still deserialize.
     #[cfg_attr(feature = "serde", serde(default, rename = "pushed_node_predicates"))]
     pushed_pattern_predicates: std::collections::HashSet<(NodeHandle, NodeHandle)>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    selectin_metadata: std::collections::HashMap<u32, SelectInMetadataKind>,
 }
 
 impl QueryAstArena {
@@ -4104,6 +4115,7 @@ impl QueryAstArena {
         Self {
             nodes: Vec::with_capacity(32),
             pushed_pattern_predicates: std::collections::HashSet::new(),
+            selectin_metadata: std::collections::HashMap::new(),
         }
     }
 
@@ -4113,6 +4125,7 @@ impl QueryAstArena {
         Self {
             nodes: Vec::with_capacity(capacity),
             pushed_pattern_predicates: std::collections::HashSet::new(),
+            selectin_metadata: std::collections::HashMap::new(),
         }
     }
 
@@ -4157,6 +4170,7 @@ impl QueryAstArena {
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.pushed_pattern_predicates.clear();
+        self.selectin_metadata.clear();
     }
 
     /// Captures the current allocation checkpoint position of the arena.
@@ -4172,6 +4186,8 @@ impl QueryAstArena {
             self.nodes.truncate(checkpoint);
             self.pushed_pattern_predicates
                 .retain(|(node, pred)| node.index() < checkpoint && pred.index() < checkpoint);
+            self.selectin_metadata
+                .retain(|&idx, _| (idx as usize) < checkpoint);
         }
     }
 
@@ -4197,6 +4213,57 @@ impl QueryAstArena {
     ) -> bool {
         self.pushed_pattern_predicates
             .contains(&(pattern_handle, pred_handle))
+    }
+
+    /// Drains all pushed pattern predicates from the arena (used when importing subarenas).
+    #[inline]
+    pub(crate) fn take_pushed_pattern_predicates(
+        &mut self,
+    ) -> std::collections::HashSet<(NodeHandle, NodeHandle)> {
+        std::mem::take(&mut self.pushed_pattern_predicates)
+    }
+
+    /// Marks `handle` as a dialect-adaptive `selectin_relationship` metadata projection.
+    #[inline]
+    pub(crate) fn mark_selectin_metadata(
+        &mut self,
+        handle: NodeHandle,
+        kind: SelectInMetadataKind,
+    ) {
+        self.selectin_metadata.insert(handle.0, kind);
+    }
+
+    /// Returns the `selectin_relationship` metadata kind for `handle`, if any.
+    #[inline]
+    pub(crate) fn selectin_metadata_kind(
+        &self,
+        handle: NodeHandle,
+    ) -> Option<SelectInMetadataKind> {
+        self.selectin_metadata.get(&handle.0).copied()
+    }
+
+    /// Returns `true` if any node in the arena carries `selectin_relationship` metadata.
+    #[inline]
+    pub(crate) fn has_selectin_metadata(&self) -> bool {
+        !self.selectin_metadata.is_empty()
+    }
+
+    /// Iterates over all `(handle, kind)` `selectin_relationship` metadata markers in the arena.
+    #[inline]
+    pub(crate) fn selectin_metadata_entries(
+        &self,
+    ) -> impl Iterator<Item = (NodeHandle, SelectInMetadataKind)> + '_ {
+        self.selectin_metadata
+            .iter()
+            .map(|(&idx, &kind)| (NodeHandle(idx), kind))
+    }
+
+    /// Drains all `selectin_relationship` metadata markers from the arena (used when importing subarenas).
+    #[inline]
+    pub(crate) fn take_selectin_metadata(
+        &mut self,
+    ) -> std::collections::HashMap<u32, SelectInMetadataKind> {
+        std::mem::take(&mut self.selectin_metadata)
     }
 
     /// Returns an immutable slice of all nodes currently stored in the arena.

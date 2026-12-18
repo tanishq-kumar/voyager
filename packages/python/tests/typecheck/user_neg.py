@@ -6,6 +6,8 @@ mypy and ty. ``scripts/check_types.py`` verifies each marker.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from voyager_ogm import (
     STAR,
     Field,
@@ -18,7 +20,11 @@ from voyager_ogm import (
     fn,
     label,
 )
+from voyager_ogm._voyager_rs import NativeQueryBuilder
 from voyager_ogm.expressions import AggregationExpr, Expression
+
+if TYPE_CHECKING:
+    from voyager_ogm._voyager_rs import _SelectInLoadSpec
 
 
 def takes_expression(expr: Expression) -> None: ...
@@ -86,3 +92,22 @@ bad_none_query_rows: list[Person] = session.query(None).all()  # expect-error
 bad_query_target_rows: list[Person] = session.query(q_ok).all()  # expect-error
 bad_alias_proxy_rows: list[Person] = session.query(p).all()  # expect-error
 bad_query_property_rows: list[dict[str, object]] = session.query(Person).query  # expect-error
+
+nb_selectin = NativeQueryBuilder()
+ok_spec: _SelectInLoadSpec = {
+    "source_variable": "src",
+    "source_labels": ["Person"],
+    "source_key": "id",
+    "source_key_alias": "__voyager_src_key",
+    "keys_param": "keys",
+    "rel_type": "KNOWS",
+    "direction": "outgoing",
+    "rel_variable": "rel",
+    "target_variable": "dst",
+    "target_labels": ["Person"],
+    "target_columns": [("id", "id")],
+}
+nb_selectin.selectin_relationship({"source_variable": "src"})  # expect-error
+bad_dir: _SelectInLoadSpec = {**ok_spec, "direction": "sideways"}  # expect-error
+bad_keys: _SelectInLoadSpec = {**ok_spec, "keys_param": 123}  # expect-error
+bad_extra: _SelectInLoadSpec = {**ok_spec, "unknown_extra": True}  # expect-error

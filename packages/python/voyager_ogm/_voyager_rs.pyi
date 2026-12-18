@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired, TypedDict
 
 QUERY_SPEC_VERSION: int
 QUERY_SPEC_REVISION: int
@@ -28,6 +28,36 @@ META_ENCODING_JSON: str
 META_KIND_NODE: str
 META_KIND_RELATIONSHIP: str
 META_KIND_PATH: str
+
+class _SelectInLoadSpec(TypedDict):
+    """Specification passed to ``NativeQueryBuilder.selectin_relationship``."""
+
+    source_variable: str
+    source_labels: Sequence[str]
+    source_key: str
+    source_key_alias: str
+    keys_param: str
+    rel_type: str
+    direction: Literal[
+        "outgoing",
+        "incoming",
+        "undirected",
+        "out",
+        "in",
+        "both",
+        "->",
+        "<-",
+        "-",
+        "--",
+    ]
+    rel_variable: str
+    target_variable: str
+    target_labels: Sequence[str]
+    target_columns: Sequence[tuple[str, str]]
+    edge_columns: NotRequired[Sequence[tuple[str, str]] | None]
+    target_element_id_alias: NotRequired[str | None]
+    target_labels_alias: NotRequired[str | None]
+    edge_element_id_alias: NotRequired[str | None]
 
 class NativeQueryBuilder:
     """Native Rust Query Builder arena wrapper."""
@@ -130,6 +160,7 @@ class NativeQueryBuilder:
     def connect_relationship(self, spec: dict[str, Any]) -> None: ...
     def disconnect_relationship(self, spec: dict[str, Any]) -> None: ...
     def relationship_batch(self, spec: dict[str, Any]) -> None: ...
+    def selectin_relationship(self, spec: _SelectInLoadSpec) -> None: ...
     def on_create_set(self, var: str, prop: str, val: Any) -> None: ...
     def on_match_set(self, var: str, prop: str, val: Any) -> None: ...
     def on_create_and_match_set(self, var: str, prop: str, val: Any) -> None: ...

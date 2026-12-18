@@ -35,10 +35,13 @@ from voyager_ogm import (
     node,
     relationship,
 )
+from voyager_ogm._voyager_rs import NativeQueryBuilder
 from voyager_ogm.expressions import AggregationExpr, Expression, SubqueryExpr
 
 if TYPE_CHECKING:
     from typing import reveal_type
+
+    from voyager_ogm._voyager_rs import _SelectInLoadSpec
 
 
 class Person(Node):
@@ -308,3 +311,60 @@ q_call_sub_tx = Query.call_subquery(
     in_transactions=True,
     batch_size=call_batch,
 )
+
+# Native selectin_relationship TypedDict contract.
+native_selectin_minimal = NativeQueryBuilder()
+native_selectin_minimal.selectin_relationship(
+    {
+        "source_variable": "src",
+        "source_labels": ["Person"],
+        "source_key": "id",
+        "source_key_alias": "__voyager_src_key",
+        "keys_param": "keys",
+        "rel_type": "KNOWS",
+        "direction": "outgoing",
+        "rel_variable": "rel",
+        "target_variable": "dst",
+        "target_labels": ["Person"],
+        "target_columns": [("id", "id"), ("name", "name")],
+    }
+)
+native_selectin_full = NativeQueryBuilder()
+native_selectin_full.selectin_relationship(
+    {
+        "source_variable": "src",
+        "source_labels": ("Person",),
+        "source_key": "id",
+        "source_key_alias": "__voyager_src_key",
+        "keys_param": "keys",
+        "rel_type": "KNOWS",
+        "direction": "undirected",
+        "rel_variable": "rel",
+        "target_variable": "dst",
+        "target_labels": ("Person", "Employee"),
+        "target_columns": [("id", "id"), ("movie_title", "title")],
+        "edge_columns": [("since", "__voyager_rel_since")],
+        "target_element_id_alias": "__voyager_dst_eid",
+        "target_labels_alias": "__voyager_dst_labels",
+        "edge_element_id_alias": "__voyager_rel_eid",
+    }
+)
+if TYPE_CHECKING:
+    typed_selectin_spec: _SelectInLoadSpec = {
+        "source_variable": "src",
+        "source_labels": ["Person"],
+        "source_key": "id",
+        "source_key_alias": "__voyager_src_key",
+        "keys_param": "keys",
+        "rel_type": "FOLLOWS",
+        "direction": "incoming",
+        "rel_variable": "rel",
+        "target_variable": "dst",
+        "target_labels": ["Person"],
+        "target_columns": [("id", "id")],
+        "edge_columns": None,
+        "target_element_id_alias": None,
+        "target_labels_alias": None,
+        "edge_element_id_alias": None,
+    }
+    native_selectin_minimal.selectin_relationship(typed_selectin_spec)

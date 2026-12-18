@@ -1182,12 +1182,43 @@ impl IsoGqlEmitter {
         skip: Option<PaginationValue>,
         limit: Option<PaginationValue>,
     ) -> Result<()> {
+        let visible_projections: Vec<&ProjectionItem> = projections
+            .iter()
+            .filter(|proj| !crate::emitters::is_selectin_metadata_projection(arena, proj))
+            .collect();
+        if visible_projections.is_empty() && !projections.is_empty() {
+            return Err(Error::EmissionError(
+                "ISO GQL RETURN requires at least one non-metadata projection".to_string(),
+            ));
+        }
+        let dropped_aliases = crate::emitters::collect_dropped_selectin_aliases(arena, projections);
+        if !dropped_aliases.is_empty() && !order_by.is_empty() {
+            let visible_names: HashSet<String> = visible_projections
+                .iter()
+                .filter_map(|proj| projection_output_name(arena, proj))
+                .collect();
+            let pattern_vars: HashSet<String> = self.in_scope.iter().cloned().collect();
+            for (order_expr, _) in order_by {
+                if let Some(alias) = crate::emitters::find_dropped_selectin_alias_in_expr(
+                    arena,
+                    *order_expr,
+                    &dropped_aliases,
+                    &pattern_vars,
+                    &visible_names,
+                )? {
+                    return Err(Error::InvalidClause(format!(
+                        "ORDER BY cannot reference selectin metadata alias '{alias}' on iso_gql: iso_gql omits element metadata columns"
+                    )));
+                }
+            }
+        }
+
         self.buffer.push_str(" RETURN ");
         if distinct {
             self.buffer.push_str("DISTINCT ");
         }
 
-        for (i, proj) in projections.iter().enumerate() {
+        for (i, proj) in visible_projections.iter().enumerate() {
             if i > 0 {
                 self.buffer.push_str(", ");
             }
@@ -1196,7 +1227,7 @@ impl IsoGqlEmitter {
 
         let previous_projection_scope = std::mem::replace(
             &mut self.projection_scope,
-            projections
+            visible_projections
                 .iter()
                 .filter_map(|proj| projection_output_name(arena, proj))
                 .collect(),
@@ -1480,6 +1511,9 @@ impl IsoGqlEmitter {
         };
         let names: Vec<String> = projections
             .iter()
+            .filter(|projection| {
+                !crate::emitters::is_selectin_metadata_projection(arena, projection)
+            })
             .filter_map(|projection| projection_output_name(arena, projection))
             .collect();
         self.bind_names(names);
@@ -1567,6 +1601,10 @@ impl AstVisitor for IsoGqlEmitter {
 
             self.emit_procedure_call(arena, root)?;
 
+            if !self.preserve_state && arena.has_selectin_metadata() {
+                crate::scope::validate_selectin_dialect_scope(arena, root)?;
+            }
+
             let final_mode = if self.ignore_execution_mode {
                 ExecutionMode::Normal
             } else {
@@ -1594,6 +1632,10 @@ impl AstVisitor for IsoGqlEmitter {
                     "UNION requires at least 2 branches".to_string(),
                 ));
             }
+            if !self.preserve_state && arena.has_selectin_metadata() {
+                crate::scope::validate_selectin_dialect_scope(arena, root)?;
+            }
+
             let final_mode = if self.ignore_execution_mode {
                 ExecutionMode::Normal
             } else {
@@ -1649,6 +1691,21 @@ impl AstVisitor for IsoGqlEmitter {
                     Ok(compiled) => {
                         if index == 0 {
                             columns = compiled.columns;
+                        } else if arena.has_selectin_metadata()
+                            && (compiled.columns.len() != columns.len()
+                                || compiled
+                                    .columns
+                                    .iter()
+                                    .zip(columns.iter())
+                                    .any(|(actual, expected)| actual.name != expected.name))
+                        {
+                            emitted = Err(Error::InvalidClause(format!(
+                                "UNION branch {} returns {} column(s), expected {} to match branch 1 on iso_gql",
+                                index + 1,
+                                compiled.columns.len(),
+                                columns.len(),
+                            )));
+                            break;
                         }
                         branch_statements.push(compiled.statement);
                         self.parameters.extend(compiled.parameters);
@@ -1667,6 +1724,30 @@ impl AstVisitor for IsoGqlEmitter {
 
             if !order_by.is_empty() || skip.is_some() || limit.is_some() {
                 crate::emitters::validate_union_next_return_aliases(arena, queries, "iso_gql")?;
+                if !order_by.is_empty() {
+                    let dropped_aliases =
+                        crate::emitters::collect_union_dropped_selectin_aliases(arena, queries)?;
+                    if !dropped_aliases.is_empty() {
+                        let output_names: HashSet<String> =
+                            columns.iter().map(|c| c.name.clone()).collect();
+                        let empty_vars = HashSet::new();
+                        for &(order_expr, _) in order_by {
+                            if let Some(alias) =
+                                crate::emitters::find_dropped_selectin_alias_in_expr(
+                                    arena,
+                                    order_expr,
+                                    &dropped_aliases,
+                                    &empty_vars,
+                                    &output_names,
+                                )?
+                            {
+                                return Err(Error::InvalidClause(format!(
+                                    "UNION ORDER BY cannot reference selectin metadata alias '{alias}' on iso_gql: iso_gql omits element metadata columns"
+                                )));
+                            }
+                        }
+                    }
+                }
                 self.buffer.push_str(" NEXT RETURN ");
                 for (index, column) in columns.iter().enumerate() {
                     if index > 0 {
@@ -1863,9 +1944,16 @@ impl AstVisitor for IsoGqlEmitter {
                                 skip.clone(),
                                 limit.clone(),
                             )?;
+                            let visible_projections: Vec<ProjectionItem> = projections
+                                .iter()
+                                .filter(|proj| {
+                                    !crate::emitters::is_selectin_metadata_projection(arena, proj)
+                                })
+                                .cloned()
+                                .collect();
                             columns = crate::emitters::projection_columns(
                                 arena,
-                                projections,
+                                &visible_projections,
                                 &self.in_scope,
                             );
                         }
@@ -1881,6 +1969,10 @@ impl AstVisitor for IsoGqlEmitter {
                     .into_iter()
                     .map(crate::visitor::ColumnMeta::new)
                     .collect();
+            }
+
+            if !self.preserve_state && arena.has_selectin_metadata() {
+                crate::scope::validate_selectin_dialect_scope(arena, root)?;
             }
 
             let final_mode = if self.ignore_execution_mode {

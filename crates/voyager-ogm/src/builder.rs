@@ -163,6 +163,118 @@ pub struct RelationshipBatchSpec {
     pub row_alias: String,
 }
 
+/// Batched relationship eager-loading specification (`WHERE src.<key> IN $<keys_param>`).
+///
+/// Builds a portable single-hop traversal pattern with a batched membership filter on
+/// `source_key`, projecting the source join key, target scalar columns, optional edge
+/// property columns, and optional dialect-adaptive element metadata columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectInLoadSpec {
+    /// Source node pattern variable (e.g. `"src"`).
+    pub source_variable: String,
+    /// Source node labels (e.g. `vec!["Person".to_string()]`).
+    pub source_labels: Vec<String>,
+    /// Source node primary key property name (e.g. `"id"`).
+    pub source_key: String,
+    /// Output projection alias for `src.<source_key>` (e.g. `"__voyager_src_key"`).
+    pub source_key_alias: String,
+    /// Parameter name holding the batch of source keys (without `$`, e.g. `"keys"`).
+    pub keys_param: String,
+    /// Graph relationship type (e.g. `"KNOWS"`).
+    pub rel_type: String,
+    /// Traversal direction from source to target.
+    pub direction: Direction,
+    /// Relationship pattern variable (e.g. `"rel"`).
+    pub rel_variable: String,
+    /// Target node pattern variable (e.g. `"dst"`).
+    pub target_variable: String,
+    /// Target node labels (e.g. `vec!["Person".to_string()]`).
+    pub target_labels: Vec<String>,
+    /// `(db_property_name, output_alias)` pairs for target scalar fields.
+    pub target_columns: Vec<(String, String)>,
+    /// Optional `(db_property_name, output_alias)` pairs for relationship model fields.
+    pub edge_columns: Vec<(String, String)>,
+    /// Optional output alias for target element identity (`elementId(dst)` / `id(dst)`).
+    pub target_element_id_alias: Option<String>,
+    /// Optional output alias for target labels (`labels(dst)`).
+    pub target_labels_alias: Option<String>,
+    /// Optional output alias for relationship element identity (`elementId(rel)` / `id(rel)`).
+    pub edge_element_id_alias: Option<String>,
+}
+
+fn validate_selectin_spec(spec: &SelectInLoadSpec) -> Result<()> {
+    crate::emitters::validate_identifier("source_variable", &spec.source_variable)?;
+    crate::emitters::validate_identifier("source_key", &spec.source_key)?;
+    crate::emitters::validate_identifier("source_key_alias", &spec.source_key_alias)?;
+    crate::emitters::validate_parameter_name(&spec.keys_param)?;
+    crate::emitters::validate_identifier("rel_type", &spec.rel_type)?;
+    crate::emitters::validate_identifier("rel_variable", &spec.rel_variable)?;
+    crate::emitters::validate_identifier("target_variable", &spec.target_variable)?;
+
+    if spec.source_variable == spec.rel_variable
+        || spec.source_variable == spec.target_variable
+        || spec.rel_variable == spec.target_variable
+    {
+        return Err(Error::InvalidClause(format!(
+            "SelectInLoadSpec requires distinct variables for source ('{}'), relationship ('{}'), and target ('{}')",
+            spec.source_variable, spec.rel_variable, spec.target_variable
+        )));
+    }
+
+    for label in &spec.source_labels {
+        crate::emitters::validate_identifier("source_labels item", label)?;
+    }
+    for label in &spec.target_labels {
+        crate::emitters::validate_identifier("target_labels item", label)?;
+    }
+
+    if spec.target_columns.is_empty() {
+        return Err(Error::InvalidClause(
+            "SelectInLoadSpec requires at least one column in 'target_columns'".to_string(),
+        ));
+    }
+
+    let mut seen_aliases: HashSet<&str> = HashSet::new();
+    seen_aliases.insert(spec.source_key_alias.as_str());
+
+    for (prop, alias) in &spec.target_columns {
+        crate::emitters::validate_identifier("target_columns property", prop)?;
+        crate::emitters::validate_identifier("target_columns alias", alias)?;
+        if !seen_aliases.insert(alias.as_str()) {
+            return Err(Error::InvalidClause(format!(
+                "Duplicate output column alias '{alias}' in SelectInLoadSpec"
+            )));
+        }
+    }
+
+    for (prop, alias) in &spec.edge_columns {
+        crate::emitters::validate_identifier("edge_columns property", prop)?;
+        crate::emitters::validate_identifier("edge_columns alias", alias)?;
+        if !seen_aliases.insert(alias.as_str()) {
+            return Err(Error::InvalidClause(format!(
+                "Duplicate output column alias '{alias}' in SelectInLoadSpec"
+            )));
+        }
+    }
+
+    for (field_name, alias_opt) in [
+        ("target_element_id_alias", &spec.target_element_id_alias),
+        ("target_labels_alias", &spec.target_labels_alias),
+        ("edge_element_id_alias", &spec.edge_element_id_alias),
+    ] {
+        if let Some(alias) = alias_opt {
+            crate::emitters::validate_identifier(field_name, alias)?;
+            if !seen_aliases.insert(alias.as_str()) {
+                return Err(Error::InvalidClause(format!(
+                    "Duplicate output column alias '{alias}' in SelectInLoadSpec"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Cypher `CREATE`/`MERGE` patterns require a direction, so an undirected
 /// relationship is materialized left-to-right as outgoing.
 fn direction_for_creation(direction: Direction) -> Direction {
@@ -1349,6 +1461,92 @@ impl QueryBuilder {
                 spec.properties.clone(),
             )
         }
+    }
+
+    /// Builds a batched relationship eager-loading query:
+    /// `MATCH (src:Source)<dir rel:TYPE>(dst:Target) WHERE src.<key> IN $<keys_param> RETURN ...`.
+    ///
+    /// Projects `src.<source_key> AS <source_key_alias>`, every `(prop, alias)` pair in
+    /// `target_columns` and `edge_columns`, and any requested element metadata columns
+    /// (`elementId`/`labels` on `cypher`/`cypher_25`, `id`/`labels` on `falkordb`/`age`,
+    /// omitted on `iso_gql`/`sql_pgq`/`duck_pgq`).
+    pub fn selectin_relationship(&mut self, spec: &SelectInLoadSpec) -> Result<&mut Self> {
+        if let Some(err_msg) = self.build_error.take() {
+            return Err(Error::InvalidClause(err_msg));
+        }
+        if self.has_return {
+            return Err(Error::InvalidClause(
+                "Cannot call selectin_relationship after RETURN".to_string(),
+            ));
+        }
+        if self.union_started {
+            return Err(Error::InvalidClause(
+                "Cannot call selectin_relationship after UNION".to_string(),
+            ));
+        }
+        validate_selectin_spec(spec)?;
+
+        self.r#match();
+        self.node(
+            Some(spec.source_variable.clone()),
+            spec.source_labels.clone(),
+        );
+        self.apply_edge_direction(
+            spec.direction,
+            spec.rel_type.clone(),
+            Some(spec.rel_variable.clone()),
+        );
+        self.node(
+            Some(spec.target_variable.clone()),
+            spec.target_labels.clone(),
+        );
+
+        let left = self.prop(spec.source_variable.clone(), spec.source_key.clone());
+        let right = self.param(spec.keys_param.clone());
+        let pred = self.binary_expr(left, BinaryOp::In, right);
+        self.where_expr(pred);
+
+        self.r#return();
+        self.field(
+            spec.source_variable.clone(),
+            spec.source_key.clone(),
+            Some(spec.source_key_alias.clone()),
+        );
+        for (prop, alias) in &spec.target_columns {
+            self.field(
+                spec.target_variable.clone(),
+                prop.clone(),
+                Some(alias.clone()),
+            );
+        }
+        for (prop, alias) in &spec.edge_columns {
+            self.field(spec.rel_variable.clone(), prop.clone(), Some(alias.clone()));
+        }
+        if let Some(alias) = &spec.target_element_id_alias {
+            let target_ident = self.ident(spec.target_variable.clone());
+            let expr = self.function("elementId", vec![target_ident]);
+            self.arena
+                .mark_selectin_metadata(expr, crate::ast::SelectInMetadataKind::ElementId);
+            self.select_expr(expr, Some(alias.clone()));
+        }
+        if let Some(alias) = &spec.target_labels_alias {
+            let target_ident = self.ident(spec.target_variable.clone());
+            let expr = self.function("labels", vec![target_ident]);
+            self.arena
+                .mark_selectin_metadata(expr, crate::ast::SelectInMetadataKind::Labels);
+            self.select_expr(expr, Some(alias.clone()));
+        }
+        if let Some(alias) = &spec.edge_element_id_alias {
+            let rel_ident = self.ident(spec.rel_variable.clone());
+            let expr = self.function("elementId", vec![rel_ident]);
+            self.arena
+                .mark_selectin_metadata(expr, crate::ast::SelectInMetadataKind::ElementId);
+            self.select_expr(expr, Some(alias.clone()));
+        }
+        if let Some(err_msg) = self.build_error.take() {
+            return Err(Error::InvalidClause(err_msg));
+        }
+        Ok(self)
     }
 
     fn apply_edge_direction(
@@ -3556,8 +3754,20 @@ impl QueryBuilder {
         for node in sub_arena.nodes_mut() {
             remap_ast_node(node, offset);
         }
+        let pushed_predicates = sub_arena.take_pushed_pattern_predicates();
+        let selectin_metadata = sub_arena.take_selectin_metadata();
         for node in sub_arena.into_nodes() {
             self.arena.alloc(node);
+        }
+        for (pattern, pred) in pushed_predicates {
+            self.arena.mark_pushed_pattern_predicate(
+                remap_handle(pattern, offset),
+                remap_handle(pred, offset),
+            );
+        }
+        for (handle_idx, kind) in selectin_metadata {
+            self.arena
+                .mark_selectin_metadata(remap_handle(NodeHandle(handle_idx), offset), kind);
         }
         remap_handle(sub_root, offset)
     }
@@ -3766,6 +3976,15 @@ impl QueryBuilder {
                     remap_ast_node(&mut cloned, offset);
                     self.arena.alloc(cloned);
                 }
+                if other.arena.has_selectin_metadata() {
+                    let reachable = collect_reachable_handles(&other.arena, pred);
+                    for (handle, kind) in other.arena.selectin_metadata_entries() {
+                        if reachable.contains(&handle) {
+                            self.arena
+                                .mark_selectin_metadata(remap_handle(handle, offset), kind);
+                        }
+                    }
+                }
                 let remapped_pred = remap_handle(pred, offset);
                 self.where_expr(remapped_pred);
             }
@@ -3809,29 +4028,34 @@ fn remap_handle(h: NodeHandle, offset: u32) -> NodeHandle {
     }
 }
 
-fn remap_query_clause(clause: QueryClause, offset: u32) -> QueryClause {
-    match clause {
-        QueryClause::LoadCsv(handle) => QueryClause::LoadCsv(remap_handle(handle, offset)),
-        QueryClause::Unwind(handle) => QueryClause::Unwind(remap_handle(handle, offset)),
-        QueryClause::Match(handle) => QueryClause::Match(remap_handle(handle, offset)),
-        QueryClause::Linear(handle) => QueryClause::Linear(remap_handle(handle, offset)),
-        QueryClause::With(handle) => QueryClause::With(remap_handle(handle, offset)),
-        QueryClause::Mutation(handle) => QueryClause::Mutation(remap_handle(handle, offset)),
-        QueryClause::ProcedureCall(handle) => {
-            QueryClause::ProcedureCall(remap_handle(handle, offset))
-        }
-        QueryClause::CallSubquery(handle) => {
-            QueryClause::CallSubquery(remap_handle(handle, offset))
-        }
-        QueryClause::Return(handle) => QueryClause::Return(remap_handle(handle, offset)),
-    }
+fn remap_ast_node(node: &mut AstNode, offset: u32) {
+    visit_ast_node_handles_mut(node, &mut |h| *h = remap_handle(*h, offset));
 }
 
-fn remap_ast_node(node: &mut AstNode, offset: u32) {
+fn collect_reachable_handles(arena: &QueryAstArena, root: NodeHandle) -> HashSet<NodeHandle> {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(handle) = stack.pop() {
+        if handle.is_null() || !visited.insert(handle) {
+            continue;
+        }
+        if let Ok(node) = arena.get(handle) {
+            let mut cloned = node.clone();
+            visit_ast_node_handles_mut(&mut cloned, &mut |child| {
+                if !child.is_null() && !visited.contains(child) {
+                    stack.push(*child);
+                }
+            });
+        }
+    }
+    visited
+}
+
+fn visit_ast_node_handles_mut(node: &mut AstNode, visit: &mut impl FnMut(&mut NodeHandle)) {
     match node {
         AstNode::NodePattern { predicates, .. } => {
             for p in predicates {
-                *p = remap_handle(*p, offset);
+                visit(p);
             }
         }
         AstNode::EdgePattern {
@@ -3840,28 +4064,28 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
             ..
         } => {
             for p in predicates {
-                *p = remap_handle(*p, offset);
+                visit(p);
             }
-            *target_node = remap_handle(*target_node, offset);
+            visit(target_node);
         }
         AstNode::PathChain {
             start_node, edges, ..
         } => {
-            *start_node = remap_handle(*start_node, offset);
+            visit(start_node);
             for e in edges {
-                *e = remap_handle(*e, offset);
+                visit(e);
             }
         }
         AstNode::BinaryExpression { left, right, .. } => {
-            *left = remap_handle(*left, offset);
-            *right = remap_handle(*right, offset);
+            visit(left);
+            visit(right);
         }
         AstNode::UnaryExpression { operand, .. } => {
-            *operand = remap_handle(*operand, offset);
+            visit(operand);
         }
         AstNode::FunctionCall { arguments, .. } => {
             for arg in arguments {
-                *arg = remap_handle(*arg, offset);
+                visit(arg);
             }
         }
         AstNode::CaseExpression {
@@ -3870,14 +4094,14 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
             else_branch,
         } => {
             if let Some(op) = operand {
-                *op = remap_handle(*op, offset);
+                visit(op);
             }
             for (w, t) in when_then_branches {
-                *w = remap_handle(*w, offset);
-                *t = remap_handle(*t, offset);
+                visit(w);
+                visit(t);
             }
             if let Some(el) = else_branch {
-                *el = remap_handle(*el, offset);
+                visit(el);
             }
         }
         AstNode::ListComprehension {
@@ -3886,12 +4110,12 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
             map_expression,
             ..
         } => {
-            *list_expression = remap_handle(*list_expression, offset);
+            visit(list_expression);
             if let Some(wh) = where_filter {
-                *wh = remap_handle(*wh, offset);
+                visit(wh);
             }
             if let Some(map) = map_expression {
-                *map = remap_handle(*map, offset);
+                visit(map);
             }
         }
         AstNode::PatternComprehension {
@@ -3899,47 +4123,47 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
             where_filter,
             projection,
         } => {
-            *path = remap_handle(*path, offset);
+            visit(path);
             if let Some(wh) = where_filter {
-                *wh = remap_handle(*wh, offset);
+                visit(wh);
             }
-            *projection = remap_handle(*projection, offset);
+            visit(projection);
         }
         AstNode::ExistsSubquery { subquery } | AstNode::CountSubquery { subquery } => {
-            *subquery = remap_handle(*subquery, offset);
+            visit(subquery);
         }
         AstNode::CollectSubquery { subquery } => {
-            *subquery = remap_handle(*subquery, offset);
+            visit(subquery);
         }
         AstNode::CallSubquery { subquery, .. } => {
-            *subquery = remap_handle(*subquery, offset);
+            visit(subquery);
         }
         AstNode::ListLiteral(items) => {
             for item in items {
-                *item = remap_handle(*item, offset);
+                visit(item);
             }
         }
         AstNode::MapLiteral(entries) => {
             for (_, value) in entries {
-                *value = remap_handle(*value, offset);
+                visit(value);
             }
         }
         AstNode::MapProjection { target, elements } => {
-            *target = remap_handle(*target, offset);
+            visit(target);
             for element in elements {
                 if let MapProjectionElement::Entry { expression, .. } = element {
-                    *expression = remap_handle(*expression, offset);
+                    visit(expression);
                 }
             }
         }
         AstNode::PropertyAccess { target, .. } => {
-            *target = remap_handle(*target, offset);
+            visit(target);
         }
         AstNode::UnwindClause { expression, .. } => {
-            *expression = remap_handle(*expression, offset);
+            visit(expression);
         }
         AstNode::WhereClause { root_predicate } => {
-            *root_predicate = remap_handle(*root_predicate, offset);
+            visit(root_predicate);
         }
         AstNode::MatchClause {
             paths,
@@ -3947,10 +4171,10 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
             ..
         } => {
             for p in paths {
-                *p = remap_handle(*p, offset);
+                visit(p);
             }
             if let Some(wh) = where_clause {
-                *wh = remap_handle(*wh, offset);
+                visit(wh);
             }
         }
         AstNode::ReturnClause {
@@ -3959,20 +4183,20 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
             ..
         } => {
             for proj in projections {
-                proj.expression = remap_handle(proj.expression, offset);
+                visit(&mut proj.expression);
             }
             for (expr, _) in order_by {
-                *expr = remap_handle(*expr, offset);
+                visit(expr);
             }
         }
         AstNode::ProcedureCall { arguments, .. } => {
             for arg in arguments {
-                *arg = remap_handle(*arg, offset);
+                visit(arg);
             }
         }
         AstNode::CreateClause { paths } => {
             for p in paths {
-                *p = remap_handle(*p, offset);
+                visit(p);
             }
         }
         AstNode::MergeClause {
@@ -3980,36 +4204,36 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
             on_create_set,
             on_match_set,
         } => {
-            *path = remap_handle(*path, offset);
+            visit(path);
             for item in on_create_set {
-                *item = remap_handle(*item, offset);
+                visit(item);
             }
             for item in on_match_set {
-                *item = remap_handle(*item, offset);
+                visit(item);
             }
         }
         AstNode::SetClause { items } => {
             for item in items {
-                *item = remap_handle(*item, offset);
+                visit(item);
             }
         }
         AstNode::SetItem { target, value, .. } => {
-            *target = remap_handle(*target, offset);
-            *value = remap_handle(*value, offset);
+            visit(target);
+            visit(value);
         }
         AstNode::SetLabels { .. } => {}
         AstNode::DeleteClause { targets, .. } => {
             for t in targets {
-                *t = remap_handle(*t, offset);
+                visit(t);
             }
         }
         AstNode::RemoveClause { items } => {
             for item in items {
-                *item = remap_handle(*item, offset);
+                visit(item);
             }
         }
         AstNode::LoadCsvClause { url, .. } => {
-            *url = remap_handle(*url, offset);
+            visit(url);
         }
         AstNode::WithClause {
             projections,
@@ -4018,34 +4242,44 @@ fn remap_ast_node(node: &mut AstNode, offset: u32) {
             ..
         } => {
             for proj in projections {
-                proj.expression = remap_handle(proj.expression, offset);
+                visit(&mut proj.expression);
             }
             for (expr, _) in order_by {
-                *expr = remap_handle(*expr, offset);
+                visit(expr);
             }
             if let Some(wh) = where_clause {
-                *wh = remap_handle(*wh, offset);
+                visit(wh);
             }
         }
         AstNode::LetClause { expression, .. } => {
-            *expression = remap_handle(*expression, offset);
+            visit(expression);
         }
         AstNode::FilterClause { predicate } => {
-            *predicate = remap_handle(*predicate, offset);
+            visit(predicate);
         }
         AstNode::QueryStatement { clauses, .. } => {
             for clause in clauses {
-                *clause = remap_query_clause(*clause, offset);
+                match clause {
+                    QueryClause::LoadCsv(h)
+                    | QueryClause::Unwind(h)
+                    | QueryClause::Match(h)
+                    | QueryClause::Linear(h)
+                    | QueryClause::With(h)
+                    | QueryClause::Mutation(h)
+                    | QueryClause::ProcedureCall(h)
+                    | QueryClause::CallSubquery(h)
+                    | QueryClause::Return(h) => visit(h),
+                }
             }
         }
         AstNode::UnionStatement {
             queries, order_by, ..
         } => {
             for query in queries {
-                *query = remap_handle(*query, offset);
+                visit(query);
             }
             for (expr, _) in order_by {
-                *expr = remap_handle(*expr, offset);
+                visit(expr);
             }
         }
         AstNode::Literal(_) | AstNode::Identifier(_) | AstNode::Parameter(_) => {}

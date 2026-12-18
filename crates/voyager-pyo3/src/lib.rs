@@ -264,7 +264,7 @@ use voyager_ogm::ast::{
 };
 use voyager_ogm::builder::{
     MergeRelationshipProperties, QueryBuilder, RelationshipBatchSpec, RelationshipConnectSpec,
-    RelationshipDisconnectSpec, RelationshipEndpoint, RelationshipNavigationSpec,
+    RelationshipDisconnectSpec, RelationshipEndpoint, RelationshipNavigationSpec, SelectInLoadSpec,
 };
 use voyager_ogm::compile::{CompileOptions, Dialect};
 use voyager_ogm::optimizer::OptimizationLevel;
@@ -2259,6 +2259,66 @@ fn relationship_spec_optional_string(
     }))
 }
 
+fn selectin_spec_string(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<String> {
+    dict.get_item(key)?
+        .ok_or_else(|| {
+            make_voyager_err(
+                voyager_ogm::ErrorCode::InvalidSpec,
+                format!("Missing required key '{key}'"),
+            )
+        })?
+        .extract()
+}
+
+fn selectin_spec_strings(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<String>> {
+    dict.get_item(key)?
+        .ok_or_else(|| {
+            make_voyager_err(
+                voyager_ogm::ErrorCode::InvalidSpec,
+                format!("Missing required key '{key}'"),
+            )
+        })?
+        .extract()
+}
+
+fn selectin_spec_optional_string(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<String>> {
+    match dict.get_item(key)? {
+        None => Ok(None),
+        Some(value) if value.is_none() => Ok(None),
+        Some(value) => Ok(Some(value.extract()?)),
+    }
+}
+
+fn selectin_spec_columns(
+    dict: &Bound<'_, PyDict>,
+    key: &str,
+    required: bool,
+) -> PyResult<Vec<(String, String)>> {
+    match dict.get_item(key)? {
+        None => {
+            if required {
+                Err(make_voyager_err(
+                    voyager_ogm::ErrorCode::InvalidSpec,
+                    format!("Missing required key '{key}'"),
+                ))
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        Some(value) if value.is_none() => {
+            if required {
+                Err(make_voyager_err(
+                    voyager_ogm::ErrorCode::InvalidSpec,
+                    format!("Required key '{key}' cannot be None"),
+                ))
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        Some(value) => value.extract(),
+    }
+}
+
 fn relationship_spec_endpoint(
     dict: &Bound<'_, PyDict>,
     prefix: &str,
@@ -3484,6 +3544,65 @@ impl PyQueryBuilder {
                 row_alias: relationship_spec_optional_string(spec, "row_alias")?
                     .unwrap_or_else(|| "target_key".to_string()),
             })
+            .map_err(errors::core_err_to_py)?;
+        Ok(())
+    }
+
+    fn selectin_relationship(&mut self, spec: &Bound<'_, PyDict>) -> PyResult<()> {
+        const ALLOWED_KEYS: &[&str] = &[
+            "source_variable",
+            "source_labels",
+            "source_key",
+            "source_key_alias",
+            "keys_param",
+            "rel_type",
+            "direction",
+            "rel_variable",
+            "target_variable",
+            "target_labels",
+            "target_columns",
+            "edge_columns",
+            "target_element_id_alias",
+            "target_labels_alias",
+            "edge_element_id_alias",
+        ];
+        for key in spec.keys() {
+            let key_str: String = key.extract().map_err(|_| {
+                make_voyager_err(
+                    voyager_ogm::ErrorCode::InvalidSpec,
+                    "SelectInLoadSpec keys must be strings",
+                )
+            })?;
+            if !ALLOWED_KEYS.contains(&key_str.as_str()) {
+                return Err(make_voyager_err(
+                    voyager_ogm::ErrorCode::InvalidSpec,
+                    format!("Unknown key '{key_str}' in SelectInLoadSpec"),
+                ));
+            }
+        }
+        let direction = parse_direction(&selectin_spec_string(spec, "direction")?)?;
+        let parsed = SelectInLoadSpec {
+            source_variable: selectin_spec_string(spec, "source_variable")?,
+            source_labels: selectin_spec_strings(spec, "source_labels")?,
+            source_key: selectin_spec_string(spec, "source_key")?,
+            source_key_alias: selectin_spec_string(spec, "source_key_alias")?,
+            keys_param: selectin_spec_string(spec, "keys_param")?,
+            rel_type: selectin_spec_string(spec, "rel_type")?,
+            direction,
+            rel_variable: selectin_spec_string(spec, "rel_variable")?,
+            target_variable: selectin_spec_string(spec, "target_variable")?,
+            target_labels: selectin_spec_strings(spec, "target_labels")?,
+            target_columns: selectin_spec_columns(spec, "target_columns", true)?,
+            edge_columns: selectin_spec_columns(spec, "edge_columns", false)?,
+            target_element_id_alias: selectin_spec_optional_string(
+                spec,
+                "target_element_id_alias",
+            )?,
+            target_labels_alias: selectin_spec_optional_string(spec, "target_labels_alias")?,
+            edge_element_id_alias: selectin_spec_optional_string(spec, "edge_element_id_alias")?,
+        };
+        self.inner
+            .selectin_relationship(&parsed)
             .map_err(errors::core_err_to_py)?;
         Ok(())
     }

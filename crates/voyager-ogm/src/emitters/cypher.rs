@@ -1579,6 +1579,25 @@ impl CypherEmitter {
                 }
             },
             AstNode::FunctionCall { name, arguments } => {
+                if let Some(kind) = arena.selectin_metadata_kind(handle)
+                    && arguments.len() == 1
+                {
+                    let fn_name = match kind {
+                        crate::ast::SelectInMetadataKind::ElementId => {
+                            if self.falkordb || self.dialect_name == "age" {
+                                "id"
+                            } else {
+                                "elementId"
+                            }
+                        }
+                        crate::ast::SelectInMetadataKind::Labels => "labels",
+                    };
+                    self.buffer.push_str(fn_name);
+                    self.buffer.push('(');
+                    self.emit_expression(arena, arguments[0], false)?;
+                    self.buffer.push(')');
+                    return Ok(());
+                }
                 // Cypher has no `power()` function; exponentiation is the infix `^`
                 // operator, which openCypher engines (Neo4j, Memgraph, FalkorDB) and
                 // Apache AGE all implement.
