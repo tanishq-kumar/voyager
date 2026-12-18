@@ -255,7 +255,7 @@ impl Default for DefaultsSection {
             limit: DEFAULT_CONFIG_LIMIT,
             optimize: true,
             optimization_level: "standard".to_string(),
-            enable_identity_map: false,
+            enable_identity_map: true,
             sample_size: DEFAULT_CONFIG_SAMPLE_SIZE,
         }
     }
@@ -1923,7 +1923,7 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
             .optimization_level
             .unwrap_or_else(|| "standard".to_string())
             .to_ascii_lowercase(),
-        enable_identity_map: raw_def.enable_identity_map.unwrap_or(false),
+        enable_identity_map: raw_def.enable_identity_map.unwrap_or(true),
         sample_size: raw_def.sample_size.unwrap_or(DEFAULT_CONFIG_SAMPLE_SIZE),
     };
     if !defaults.optimize && !has_explicit_opt_level {

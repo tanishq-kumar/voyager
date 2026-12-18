@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import datetime
 import functools
+import threading
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -211,6 +213,7 @@ class CompiledQuery:
     mutation_clause: str | None = None
     destructive_clause: str | None = None
     dialect: str | None = None
+    _hidden_columns: tuple[str, ...] = dc_field(default=(), repr=False, compare=False)
 
     def for_psycopg(
         self,
@@ -512,6 +515,9 @@ class Query:
         q._native = self._native.clone_builder()
         q._optimize = self._optimize
         q._optimization_level = self._optimization_level
+        hidden = _get_query_hidden_columns(self)
+        if hidden:
+            _set_query_hidden_columns(q, hidden)
         return q
 
     def __copy__(self) -> Query:
@@ -1472,7 +1478,7 @@ class Query:
             self._native.node(alias, lbls)
         elif isinstance(node_or_var, Node):
             raw_lbls = getattr(node_or_var, "_cached_labels", None)
-            lbls = list(raw_lbls) if raw_lbls is not None else node_or_var.labels
+            lbls = list(raw_lbls) if raw_lbls is not None else list(node_or_var.class_labels)
             alias = variable or node_or_var._alias
             if mode == "create":
                 if self._native.is_variable_declared(alias):
@@ -2406,6 +2412,7 @@ class Query:
             >>> query.return_(fn.to_lower(p.name).as_("lower_name"), p.age + 5)
         """
         self._native.return_()
+        _set_query_hidden_columns(self, ())
         if distinct:
             self._native.distinct()
 
@@ -2562,6 +2569,7 @@ class Query:
         if not isinstance(other, Query):
             raise TypeError(f"union() expects a Query, got {type(other).__name__}")
         self._native.union(other._native)
+        _merge_union_hidden_columns(self, other)
         return self
 
     def union_all(self, other: Query) -> Query:
@@ -2581,6 +2589,7 @@ class Query:
         if not isinstance(other, Query):
             raise TypeError(f"union_all() expects a Query, got {type(other).__name__}")
         self._native.union_all(other._native)
+        _merge_union_hidden_columns(self, other)
         return self
 
     def optimize(self, level: str = "standard") -> Query:
@@ -2709,7 +2718,13 @@ class Query:
             engine_version=engine_version,
         )
         raw_cols = res.get("columns", [])
-        cols = [ColumnMeta(name=c["name"], alias=c.get("alias")) for c in raw_cols]
+        hidden_tuple = _get_query_hidden_columns(self)
+        hidden = set(hidden_tuple)
+        cols = [
+            ColumnMeta(name=c["name"], alias=c.get("alias"))
+            for c in raw_cols
+            if (c.get("alias") or c["name"]) not in hidden
+        ]
         return CompiledQuery(
             statement=res["statement"],
             parameters=res["parameters"],
@@ -2720,6 +2735,7 @@ class Query:
             mutation_clause=res.get("mutation_clause"),
             destructive_clause=res.get("destructive_clause"),
             dialect=dialect,
+            _hidden_columns=hidden_tuple,
         )
 
     def extract_topology(self) -> dict[str, Any]:
@@ -2887,6 +2903,50 @@ def validate_query(
         errors=raw.get("errors", []),
         warnings=raw.get("warnings", []),
     )
+
+
+_QUERY_HIDDEN_COLUMNS: weakref.WeakKeyDictionary[Query, tuple[str, ...]] = (
+    weakref.WeakKeyDictionary()
+)
+_QUERY_HIDDEN_LOCK = threading.RLock()
+
+
+def _get_query_hidden_columns(query: object) -> tuple[str, ...]:
+    with _QUERY_HIDDEN_LOCK:
+        try:
+            return _QUERY_HIDDEN_COLUMNS.get(cast(Query, query), ())
+        except TypeError:
+            return ()
+
+
+def _set_query_hidden_columns(query: Query, columns: tuple[str, ...]) -> None:
+    with _QUERY_HIDDEN_LOCK:
+        if columns:
+            _QUERY_HIDDEN_COLUMNS[query] = columns
+        else:
+            _QUERY_HIDDEN_COLUMNS.pop(query, None)
+
+
+def _hidden_columns_for(query_or_statement: object) -> frozenset[str]:
+    """Returns internal projection column names hidden from user surfaces."""
+    cols = getattr(query_or_statement, "_hidden_columns", None)
+    if cols:
+        return frozenset(str(c) for c in cols)
+    query_cols = _get_query_hidden_columns(query_or_statement)
+    if not query_cols:
+        return frozenset()
+    return frozenset(str(c) for c in query_cols)
+
+
+def _merge_union_hidden_columns(left: Query, right: Query) -> None:
+    """Preserves hidden metadata on UNION only when every branch carries the exact same set."""
+    left_hidden = _get_query_hidden_columns(left)
+    if not left_hidden:
+        return
+    right_hidden = _get_query_hidden_columns(right)
+    if frozenset(left_hidden) == frozenset(right_hidden):
+        return
+    _set_query_hidden_columns(left, ())
 
 
 __all__ = [

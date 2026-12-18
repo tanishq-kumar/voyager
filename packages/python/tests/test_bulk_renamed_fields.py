@@ -231,7 +231,7 @@ def test_constructor_rejects_both_names_for_one_field() -> None:
 
 def test_flush_creates_new_entity_with_database_names_without_identity_map() -> None:
     bridge = MockBridge()
-    session = Session(bridge=bridge, dialect="cypher")
+    session = Session(bridge=bridge, dialect="cypher", enable_identity_map=False)
     assert not session.identity_map_enabled
 
     movie = Movie(id="a", title="Alien", year=1979)
@@ -250,7 +250,7 @@ def test_flush_creates_new_entity_with_database_names_without_identity_map() -> 
 @pytest.mark.asyncio
 async def test_async_flush_creates_new_entity_with_database_names_without_identity_map() -> None:
     bridge = AsyncMockBridge()
-    session = AsyncSession(bridge=bridge, dialect="cypher")
+    session = AsyncSession(bridge=bridge, dialect="cypher", enable_identity_map=False)
     assert not session.identity_map_enabled
 
     movie = Movie(id="a", title="Alien", year=1979)

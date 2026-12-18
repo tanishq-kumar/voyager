@@ -423,13 +423,41 @@ def _chunk_to_polars(chunk: Any) -> Any:
     return pl.DataFrame(chunk)
 
 
-def _format_chunk(chunk: Any, as_format: StreamFormat) -> Any:
+def _strip_dicts_hidden(rows: list[dict[str, Any]], hidden: frozenset[str]) -> list[dict[str, Any]]:
+    if not hidden or not rows:
+        return rows
+    return [{k: v for k, v in row.items() if k not in hidden} for row in rows]
+
+
+def _drop_batch_hidden(batch: Any, hidden: frozenset[str]) -> Any:
+    if not hidden:
+        return batch
+    cols = getattr(batch, "columns", None)
+    if isinstance(cols, (list, tuple)) and hasattr(batch, "drop"):
+        to_drop = [c for c in cols if c in hidden]
+        if to_drop:
+            return batch.drop(to_drop)
+        return batch
+    names = getattr(getattr(batch, "schema", None), "names", None)
+    if isinstance(names, (list, tuple)):
+        keep = [idx for idx, name in enumerate(names) if name not in hidden]
+        if len(keep) < len(names):
+            return batch.select([names[i] for i in keep])
+        return batch
+    return batch
+
+
+def _format_chunk(
+    chunk: Any,
+    as_format: StreamFormat,
+    hidden_columns: frozenset[str] = frozenset(),
+) -> Any:
     """Converts one raw chunk to the configured batch format."""
     if as_format == "dicts":
-        return _chunk_to_dicts(chunk)
+        return _strip_dicts_hidden(_chunk_to_dicts(chunk), hidden_columns)
     if as_format == "arrow":
-        return _chunk_to_record_batch(chunk)
-    return _chunk_to_polars(chunk)
+        return _drop_batch_hidden(_chunk_to_record_batch(chunk), hidden_columns)
+    return _drop_batch_hidden(_chunk_to_polars(chunk), hidden_columns)
 
 
 class _StreamRelease:
@@ -485,6 +513,7 @@ class ResultStream:
         on_error: Callable[[Exception], None] | None = None,
         on_cancel: Callable[[], None] | None = None,
         on_finish: Callable[[int], None] | None = None,
+        hidden_columns: Sequence[str] | frozenset[str] | None = None,
     ) -> None:
         """Wraps an already-opened native or bridge stream source.
 
@@ -498,6 +527,8 @@ class ResultStream:
             on_cancel: Optional callback invoked when :meth:`cancel` triggers.
             on_finish: Called once with the yielded row count when the stream is
                 exhausted, closed, or dropped.
+            hidden_columns: Optional internal column names excluded from
+                ``columns`` and yielded rows/batches.
         """
         self._source = source
         self._statement = statement
@@ -507,6 +538,7 @@ class ResultStream:
         self._on_error = on_error
         self._on_cancel = on_cancel
         self._on_finish = on_finish
+        self._hidden_columns: frozenset[str] = frozenset(str(c) for c in (hidden_columns or ()))
         self._rows_yielded = 0
         self._finish_called = False
         self._cancelled = False
@@ -526,7 +558,9 @@ class ResultStream:
         """Projected column names, available before the first batch is pulled."""
         source = self._source
         columns = getattr(source, "columns", ()) if source is not None else ()
-        return tuple(str(column) for column in columns)
+        if not self._hidden_columns:
+            return tuple(str(column) for column in columns)
+        return tuple(str(column) for column in columns if str(column) not in self._hidden_columns)
 
     @property
     def statement(self) -> str:
@@ -644,7 +678,7 @@ class ResultStream:
         chunk = self._next_chunk()
         if chunk is None:
             raise StopIteration
-        return _format_chunk(chunk, self._as_format)
+        return _format_chunk(chunk, self._as_format, self._hidden_columns)
 
     def _log_summary_notifications(self) -> None:
         """Logs server notifications / notices from stream summary at most once."""
@@ -688,7 +722,7 @@ class ResultStream:
             self._release.release()
             return None
         self._rows_yielded += len(batch)
-        return batch
+        return _strip_dicts_hidden(batch, self._hidden_columns)
 
     def _next_chunk(self) -> Any:
         """Pulls one raw chunk and releases the lease when the wire is drained."""
@@ -737,7 +771,7 @@ class ResultStream:
             chunk = self._next_chunk()
             if chunk is None:
                 return
-            yield from _chunk_to_dicts(chunk)
+            yield from _strip_dicts_hidden(_chunk_to_dicts(chunk), self._hidden_columns)
 
     def iter_batches(self) -> Iterator[Any]:
         """Yields batches in the configured format (alias for plain iteration)."""
@@ -752,7 +786,7 @@ class ResultStream:
             chunk = self._next_chunk()
             if chunk is None:
                 return
-            yield _format_chunk(chunk, self._as_format)
+            yield _format_chunk(chunk, self._as_format, self._hidden_columns)
 
     def to_arrow_reader(self) -> Any:
         """Returns a schema-locked ``pyarrow.RecordBatchReader`` over the remaining rows.
@@ -784,10 +818,15 @@ class ResultStream:
 
             inner = pa.RecordBatchReader.from_stream(source)
             schema = inner.schema
+            hidden = self._hidden_columns
+            if hidden:
+                keep_fields = [f for f in schema if f.name not in hidden]
+                schema = pa.schema(keep_fields, metadata=schema.metadata)
 
             def native_batches() -> Iterator[Any]:
                 try:
-                    yield from inner
+                    for batch in inner:
+                        yield _drop_batch_hidden(batch, hidden)
                 finally:
                     try:
                         self.close()
@@ -804,7 +843,7 @@ class ResultStream:
             if first is None:
                 empty_schema = _empty_batch(self.columns, column_hints=column_hints).schema
                 return pa.RecordBatchReader.from_batches(empty_schema, [])
-            first_batch = _chunk_to_record_batch(first)
+            first_batch = _drop_batch_hidden(_chunk_to_record_batch(first), self._hidden_columns)
             fields = list(first_batch.schema)
             unresolved = {
                 idx
@@ -821,7 +860,7 @@ class ResultStream:
                 nxt = self._next_chunk()
                 if nxt is None:
                     break
-                nxt_batch = _chunk_to_record_batch(nxt)
+                nxt_batch = _drop_batch_hidden(_chunk_to_record_batch(nxt), self._hidden_columns)
                 buffered.append(nxt_batch)
                 total_rows += nxt_batch.num_rows
                 if list(nxt_batch.schema.names) != [f.name for f in fields]:
@@ -848,7 +887,10 @@ class ResultStream:
                     chunk = self._next_chunk()
                     if chunk is None:
                         return
-                    yield _reconcile_batch_to_schema(_chunk_to_record_batch(chunk), schema)
+                    yield _reconcile_batch_to_schema(
+                        _drop_batch_hidden(_chunk_to_record_batch(chunk), self._hidden_columns),
+                        schema,
+                    )
             finally:
                 try:
                     self.close()
@@ -941,6 +983,7 @@ class AsyncResultStream:
         on_error: Callable[[Exception], None] | None = None,
         on_cancel: Callable[[], None] | None = None,
         on_finish: Callable[[int], Any] | None = None,
+        hidden_columns: Sequence[str] | frozenset[str] | None = None,
     ) -> None:
         """Creates a lazy async stream that opens on first use.
 
@@ -955,6 +998,8 @@ class AsyncResultStream:
             on_cancel: Optional callback invoked when :meth:`cancel` triggers.
             on_finish: Called once with the yielded row count when the stream is
                 exhausted, closed, or dropped; may return an awaitable.
+            hidden_columns: Optional internal column names excluded from
+                ``columns`` and yielded rows/batches.
         """
         self._opener = opener
         self._statement = statement
@@ -965,6 +1010,7 @@ class AsyncResultStream:
         self._on_error = on_error
         self._on_cancel = on_cancel
         self._on_finish = on_finish
+        self._hidden_columns: frozenset[str] = frozenset(str(c) for c in (hidden_columns or ()))
         self._rows_yielded = 0
         self._finish_called = False
         self._cancelled = False
@@ -982,7 +1028,9 @@ class AsyncResultStream:
         """Projected column names, populated after :meth:`open`."""
         source = self._source
         columns = getattr(source, "columns", ()) if source is not None else ()
-        return tuple(str(column) for column in columns)
+        if not self._hidden_columns:
+            return tuple(str(column) for column in columns)
+        return tuple(str(column) for column in columns if str(column) not in self._hidden_columns)
 
     @property
     def statement(self) -> str:
@@ -1132,7 +1180,7 @@ class AsyncResultStream:
         chunk = await self._next_chunk()
         if chunk is None:
             raise StopAsyncIteration
-        return _format_chunk(chunk, self._as_format)
+        return _format_chunk(chunk, self._as_format, self._hidden_columns)
 
     def _log_summary_notifications(self) -> None:
         """Logs server notifications / notices from stream summary at most once."""
@@ -1178,7 +1226,7 @@ class AsyncResultStream:
             self._release.release()
             return None
         self._rows_yielded += len(batch)
-        return batch
+        return _strip_dicts_hidden(batch, self._hidden_columns)
 
     async def _next_chunk(self) -> Any:
         """Pulls one raw chunk and releases the lease when the wire is drained."""
@@ -1234,7 +1282,7 @@ class AsyncResultStream:
             chunk = await self._next_chunk()
             if chunk is None:
                 return
-            for row in _chunk_to_dicts(chunk):
+            for row in _strip_dicts_hidden(_chunk_to_dicts(chunk), self._hidden_columns):
                 yield row
 
     async def iter_batches(self) -> AsyncIterator[Any]:
@@ -1254,7 +1302,7 @@ class AsyncResultStream:
             chunk = await self._next_chunk()
             if chunk is None:
                 return
-            yield _format_chunk(chunk, self._as_format)
+            yield _format_chunk(chunk, self._as_format, self._hidden_columns)
 
     async def to_arrow_reader(self) -> Any:
         """Collects remaining batches asynchronously into a schema-locked ``pyarrow.RecordBatchReader``.
@@ -1283,7 +1331,7 @@ class AsyncResultStream:
                 chunk = await self._next_chunk()
                 if chunk is None:
                     break
-                batch = _chunk_to_record_batch(chunk)
+                batch = _drop_batch_hidden(_chunk_to_record_batch(chunk), self._hidden_columns)
                 if schema is None:
                     schema = batch.schema
                 elif batch.schema != schema:

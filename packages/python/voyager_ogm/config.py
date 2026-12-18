@@ -18,7 +18,7 @@ class VoyagerConfig:
     default_dialect: str = "cypher"
     optimize: bool = True
     optimization_level: str = "standard"
-    enable_identity_map: bool = False
+    enable_identity_map: bool = True
 
     @classmethod
     def from_env(cls) -> VoyagerConfig:
@@ -44,7 +44,9 @@ class VoyagerConfig:
 
         # VOYAGER_IDENTITY_MAP
         if env_id_map := os.getenv("VOYAGER_IDENTITY_MAP"):
-            cfg.enable_identity_map = env_id_map.strip().lower() in ("1", "true", "yes", "on")
+            stripped = env_id_map.strip().lower()
+            if stripped:
+                cfg.enable_identity_map = stripped in ("1", "true", "yes", "on")
 
         return cfg
 

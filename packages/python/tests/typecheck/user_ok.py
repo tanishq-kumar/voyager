@@ -19,6 +19,8 @@ from voyager_ogm import (
     BoundField,
     Duration,
     Field,
+    GraphNode,
+    GraphRelationship,
     ListCompExpr,
     Mapped,
     Node,
@@ -368,3 +370,24 @@ if TYPE_CHECKING:
         "edge_element_id_alias": None,
     }
     native_selectin_minimal.selectin_relationship(typed_selectin_spec)
+
+
+# Identity map, label-set binding, and relationship identity typing.
+class Employee(Person):
+    __labels__ = ["Person", "Employee"]
+    role: Mapped[str | None] = Field(default=None)
+
+
+emp = Employee(name="Ada")
+emp_labels: frozenset[str] = emp.labels
+emp_class_labels: tuple[str, ...] = Employee.class_labels
+emp_storage: str = Employee.storage_label
+gnode_val = GraphNode(
+    element_id="4:1:1", labels=frozenset({"Person", "Employee"}), properties={"name": "Ada"}
+)
+grel_val = GraphRelationship(element_id="5:1:1", type="WORKS_AT", properties={"since": 2024})
+hydrated_emp: Employee = session.hydrate(gnode_val, model=Employee)
+hydrated_any_node: Node | GraphNode = session.hydrate(gnode_val)
+hydrated_rel: WorksAt = session.hydrate(grel_val, model=WorksAt)
+hydrated_any_rel: Relationship | GraphRelationship = session.hydrate(grel_val)
+overridden_rows: list[Employee] = session.query(Person, model=Employee).all()

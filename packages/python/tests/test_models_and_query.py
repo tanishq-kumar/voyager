@@ -57,11 +57,14 @@ def test_decorator_auto_inherits_node_and_relationship():
     u = User()
 
     assert isinstance(p, Node)
-    assert p.labels == ["Person"]
+    assert p.labels == frozenset({"Person"})
+    assert p.class_labels == ("Person",)
+    assert p.storage_label == "Person"
     assert p.alias == "_person_0"
 
     assert isinstance(m, Node)
-    assert m.labels == ["Film"]
+    assert m.labels == frozenset({"Film"})
+    assert m.class_labels == ("Film",)
     assert m.alias == "_film_0"
 
     assert isinstance(rel, Relationship)
@@ -69,7 +72,8 @@ def test_decorator_auto_inherits_node_and_relationship():
     assert rel.alias == "_actedin_0"
 
     assert isinstance(u, Node)
-    assert u.labels == ["Customer"]
+    assert u.labels == frozenset({"Customer"})
+    assert u.class_labels == ("Customer",)
     assert u.alias == "_customer_0"
 
 

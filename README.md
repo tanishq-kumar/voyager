@@ -460,7 +460,7 @@ Voyager separates **database transactions** from the **in-memory unit of work**:
 - **Real Database Transactions**: `session.transaction()` (and `async with` on `AsyncSession`) begins a real database transaction on Neo4j/Memgraph (Bolt), Apache AGE/PostgreSQL, embedded DuckDB/DuckPGQ and embedded Relate. `execute`, `execute_to_polars`, `execute_to_arrow`, bulk plans and `flush()` are all routed through it; a clean exit commits, an exception rolls back and re-raises. Savepoints are real on Apache AGE/PostgreSQL and raise on Bolt, DuckDB and Relate. FalkorDB raises because Redis `MULTI`/`EXEC` cannot roll back, and FalkorDB over its 4.x Bolt listener raises `UNSUPPORTED_FEATURE` because Bolt `ROLLBACK` is not honoured; use auto-commit statements or the `redis://` URI semantics, which also have no rollback. On FalkorDB over Bolt the Python Bolt bridge never opens a Bolt transaction (even when configured with `memgraph://`, `engine="memgraph"` or `read_only=True`) and keeps auto-commit Bolt `RUN` frames on the empty-extra state: database, timeout, metadata, bookmarks and read mode are not forwarded. With `engine="memgraph"` or a `memgraph://` URI, Memgraph option validation still runs first, so per-call `bookmarks` and any `database` other than `memgraph` are rejected with `UNSUPPORTED_OPTION`; the accepted `timeout`, `tx_metadata` and read mode are then dropped. The async bridge enforces per-call `timeout` client-side (cancelling and discarding the vendor session and raising `TIMEOUT`), while the synchronous bridge emits `DRIVER_OPTION_IGNORED` for `timeout` and does not enforce it. Closing the Python Bolt bridge or session on a detected FalkorDB-over-Bolt server kills the vendor driver's pooled connections before the driver closes, so the 4.x listener receives no `GOODBYE` frame (the Rust driver skips `GOODBYE` on close in the same way).
 - **Active Record Ergonomics**: Work with graph nodes and relationships as natural Python objects—read, update, and modify fields directly in your application code.
 - **Data Mapper Cleanliness**: Instead of firing an immediate database query on every property modification, `session.unit_of_work()` tracks dirty fields in memory and flushes them in a single, minimal batched update.
-- **Identity Map Consistency**: If the same graph node is loaded across multiple queries or traversals within a transaction, Voyager returns the exact same in-memory object. Changes made in one place are immediately visible everywhere without stale reads or duplicate database lookups.
+- **Identity Map Consistency (on by default)**: `Session` and `AsyncSession` enable the hybrid identity map by default (`enable_identity_map=True`; pass `enable_identity_map=False` or set `VOYAGER_IDENTITY_MAP=false` for stateless bulk reads). Loading the same node or relationship across `session.query(Model)`, relationship navigation, `session.hydrate(...)`, or `session.register(...)` within the same session returns the exact same in-memory Python object, keeping pending edits intact. Nodes are keyed by native element ID on Neo4j, Memgraph, Apache AGE, and Relate, and by `(storage_label, primary_key)` on FalkorDB (for primary-key models), SQL/PGQ, and DuckPGQ, with a `(storage_label, primary_key)` index for `session.get(...)`. Clean objects are held weakly (`WeakValueDictionary`) while dirty entities stay strongly referenced until `flush()`, `save()`, or `clear()`. Call `session.evict(entity)` to remove deleted or stale entities immediately; on FalkorDB, PK-less node models key by raw integer `id(n)` (which the engine can reuse after deletion), so call `session.evict(node)` after deleting a PK-less node if another node with the same storage label may reuse its raw ID in the same session (different-label raw-ID reuse evicts automatically). Raw `session.execute("MATCH ...")` returns immutable `GraphNode` / `GraphRelationship` values (call `session.hydrate(...)` to bind them), and `session.get(Model, pk)` is a zero-I/O identity-map lookup (use `session.query(Model).where(Model.id == pk).first()` to query the database).
 
 **Example:** [Real transactions, unit of work & identity map](https://github.com/tanishq-kumar/voyager/blob/main/examples/python/18_transactions_and_identity_map.py).
 
@@ -477,15 +477,10 @@ except RuntimeError:
 
 # In-memory unit of work: tracks identity-mapped entities and batches writes.
 with session.unit_of_work():
-    # 1. Fetch a person through a query (session.get only reads the identity map).
-    person = Person.alias("person")
-    record = session.execute(
-        Query.match(person).where(person.id == "alice_42").return_(person=person)
-    ).first()
-    if record is None:
+    # 1. Fetch a person through session.query(Model) (hydrates into the identity map).
+    alice = session.query(Person).where(Person.id == "alice_42").first()
+    if alice is None:
         raise LookupError("Person alice_42 was not found")
-    alice = Person.from_graph_node(record["person"])
-    session.register(alice)
 
     # 2. Modify properties directly (Active Record style)
     alice.city = "Cambridge"
@@ -516,7 +511,7 @@ Explore the runnable interactive demos in the repository:
 
 ## Model Identity & Schema Registry
 
-Models are registered under a module-qualified identity (`package.module.Model`), so two classes with the same name in different modules get separate schema entries. When a bare class name, node label, or relationship type matches more than one registration, lookups return the most recently registered model.
+Models are registered under a module-qualified identity (`package.module.Model`), so two classes with the same name in different modules get separate schema entries. For node hydration, `Node.labels` returns the loaded `frozenset[str]` labels (with `Node.class_labels` returning the declared ordered `tuple[str, ...]` and `Node.storage_label` returning `class_labels[0]`). `SchemaRegistry.resolve_signature` binds a loaded label set to the model with the largest matching required signature and raises `AmbiguousModelError` on ties instead of relying on registration order (pass `model=...` to `session.hydrate(..., model=...)` or `session.query(..., model=...)` to override a tie). When looking up a bare class name or relationship type directly, `get_node` / `get_relationship` return the most recently registered match.
 
 `Field(description="...")` and a model-level `__description__` record documentation on schema entities. They are metadata only: generated DDL and compiled queries are unchanged, and `NativeSchemaRegistry.to_json()` snapshots include a `description` key only where one was set (fields and models without one have no `description` key). A subclass does not inherit its parent's `__description__` (field descriptions travel with the inherited `Field` objects). `examples/python/13_schema_ddl_and_indexes.py` prints a snapshot showing both cases.
 
