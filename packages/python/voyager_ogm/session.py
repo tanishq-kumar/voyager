@@ -45,6 +45,7 @@ from voyager_ogm.bridges.base import (
     ServerInfo,
     _log_query_notifications,
     call_with_supported_options,
+    resolve_own_bridge_method,
     validate_call_options,
 )
 from voyager_ogm.codecs import arrow_table_to_polars, ensure_unique_columns
@@ -325,6 +326,30 @@ def _drop_hidden_arrow(tbl: Any, hidden: frozenset[str]) -> Any:
         if to_drop:
             return tbl.drop(to_drop)
     return tbl
+
+
+def _arrow_table_to_polars(
+    table: object, hidden_columns: frozenset[str] = frozenset()
+) -> pl.DataFrame:
+    """Converts a PyArrow Table to Polars after dropping hidden columns and checking uniqueness."""
+    if hidden_columns:
+        table = _drop_hidden_arrow(table, hidden_columns)
+    cols = getattr(table, "column_names", None)
+    if cols is not None:
+        ensure_unique_columns(cols)
+    return arrow_table_to_polars(table)
+
+
+def _compiled_columns_for(
+    q_obj: Query | CompiledQuery | None,
+    compiled_cols: tuple[str, ...] | None = None,
+) -> tuple[str, ...] | None:
+    """Returns explicit compiled column aliases when available."""
+    if compiled_cols is not None:
+        return compiled_cols
+    if isinstance(q_obj, CompiledQuery) and q_obj.columns:
+        return tuple(c.alias or c.name for c in q_obj.columns)
+    return None
 
 
 def _stream_to_polars(stream: Any) -> pl.DataFrame:
@@ -2514,6 +2539,31 @@ class _SessionBase:
             stmt, hook_result, (time.perf_counter() - start_time) * 1000.0
         )
         return result
+
+    def _build_bridge_execution_result(
+        self,
+        raw_records: Any,
+        stmt: str,
+        params: dict[str, Any],
+        q_obj: Query | CompiledQuery | None,
+        compiled_cols: tuple[str, ...] | None,
+        *,
+        hidden_columns: frozenset[str] = frozenset(),
+    ) -> ExecutionResult:
+        """Builds an ExecutionResult from un-hooked bridge.execute() records."""
+        summary = getattr(raw_records, "summary", None)
+        _log_query_notifications(summary)
+        return ExecutionResult(
+            records=raw_records,
+            statement=stmt,
+            query=q_obj,
+            dialect=self._dialect,
+            columns=_bridge_fallback_columns(raw_records, compiled_cols),
+            summary=summary,
+            last_bookmark=getattr(raw_records, "last_bookmark", None),
+            parameters=params,
+            _hidden_columns=hidden_columns,
+        )
 
     def _hook_result_for_batch(
         self, statement: str, parameters: dict[str, Any], rows: int, *, dry_run: bool = False
@@ -5338,7 +5388,7 @@ class Session(_SessionBase):
         bookmarks: tuple[str, ...] | None = None,
     ) -> pl.DataFrame:
         """Executes a query directly on the given transaction and returns Polars."""
-        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj, compiled_cols = self._prepare_execution(query_or_statement, parameters)
         hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         if self._is_postgres_sql_pgq_query(query_or_statement):
             self._ensure_tx_pgq_support_sync(tx)
@@ -5351,6 +5401,8 @@ class Session(_SessionBase):
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            columns=compiled_cols,
+            hidden_columns=hidden_cols,
         )
         result = _drop_hidden_polars(result, hidden_cols)
         return self._finish_columnar_hooks_sync(stmt, params, result, start_time)
@@ -5367,7 +5419,7 @@ class Session(_SessionBase):
         bookmarks: tuple[str, ...] | None = None,
     ) -> pa.Table:
         """Executes a query directly on the given transaction and returns Arrow."""
-        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj, compiled_cols = self._prepare_execution(query_or_statement, parameters)
         hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         if self._is_postgres_sql_pgq_query(query_or_statement):
             self._ensure_tx_pgq_support_sync(tx)
@@ -5380,6 +5432,7 @@ class Session(_SessionBase):
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            columns=compiled_cols,
         )
         result = _drop_hidden_arrow(result, hidden_cols)
         return self._finish_columnar_hooks_sync(stmt, params, result, start_time)
@@ -5642,6 +5695,39 @@ class Session(_SessionBase):
             check = getattr(bridge, "ensure_pgq_support", None)
             if callable(check):
                 check()
+        result = self._execute_bridge_unhooked_sync(
+            bridge,
+            stmt,
+            params,
+            q_obj,
+            compiled_cols,
+            database=db,
+            timeout=to,
+            tx_metadata=meta,
+            bookmarks=bms,
+            hidden_columns=result_hidden,
+        )
+        hook_res = (
+            self._after_hook_result(result, hidden_cols) if keep_hidden_for_hydration else result
+        )
+        self._run_after_hooks_sync(stmt, hook_res, (time.perf_counter() - start_time) * 1000.0)
+        return result
+
+    def _execute_bridge_unhooked_sync(
+        self,
+        bridge: Any,
+        stmt: str,
+        params: dict[str, Any],
+        q_obj: Query | CompiledQuery | None,
+        compiled_cols: tuple[str, ...] | None,
+        *,
+        database: str | None,
+        timeout: float | None,
+        tx_metadata: dict[str, Any] | None,
+        bookmarks: tuple[str, ...] | None,
+        hidden_columns: frozenset[str] = frozenset(),
+    ) -> ExecutionResult:
+        """Executes ``bridge.execute`` without firing session hooks."""
         raw_records = self._call_wrapped_fallback(
             bridge,
             lambda: call_with_supported_options(
@@ -5649,31 +5735,21 @@ class Session(_SessionBase):
                 stmt,
                 params,
                 engine=_bridge_engine_name(bridge),
-                database=db,
-                timeout=to,
-                tx_metadata=meta,
-                bookmarks=bms,
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
             ),
             statement=stmt,
         )
-        summary = getattr(raw_records, "summary", None)
-        _log_query_notifications(summary)
-        result = ExecutionResult(
-            records=raw_records,
-            statement=stmt,
-            query=q_obj,
-            dialect=self._dialect,
-            columns=_bridge_fallback_columns(raw_records, compiled_cols),
-            summary=summary,
-            last_bookmark=getattr(raw_records, "last_bookmark", None),
-            parameters=params,
-            _hidden_columns=result_hidden,
+        return self._build_bridge_execution_result(
+            raw_records,
+            stmt,
+            params,
+            q_obj,
+            compiled_cols,
+            hidden_columns=hidden_columns,
         )
-        hook_res = (
-            self._after_hook_result(result, hidden_cols) if keep_hidden_for_hydration else result
-        )
-        self._run_after_hooks_sync(stmt, hook_res, (time.perf_counter() - start_time) * 1000.0)
-        return result
 
     def execute_to_polars(
         self,
@@ -5691,7 +5767,7 @@ class Session(_SessionBase):
         ``read_only=True`` can only tighten this call; it is rejected inside a
         read-write transaction and requires the native backend.
         """
-        stmt, params, q_obj, _ = self._prepare_execution(
+        stmt, params, q_obj, compiled_cols = self._prepare_execution(
             query_or_statement, parameters, read_only=read_only
         )
         start_time = time.perf_counter()
@@ -5705,6 +5781,7 @@ class Session(_SessionBase):
             bookmarks=bookmarks,
             read_only=read_only,
             _prepared=(stmt, params, q_obj),
+            _compiled_columns=compiled_cols,
         )
         hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         result = _drop_hidden_polars(result, hidden_cols)
@@ -5721,6 +5798,7 @@ class Session(_SessionBase):
         bookmarks: Sequence[str] | None = None,
         read_only: bool | None = None,
         _prepared: tuple[str, dict[str, Any], Query | CompiledQuery | None] | None = None,
+        _compiled_columns: tuple[str, ...] | None = None,
     ) -> pl.DataFrame:
         """Executes a query and streams results directly into a Polars DataFrame.
 
@@ -5740,11 +5818,13 @@ class Session(_SessionBase):
             Columnar Polars DataFrame containing the result records.
         """
         if _prepared is not None:
-            stmt, params, _ = _prepared
+            stmt, params, q_obj = _prepared
+            compiled_cols = _compiled_columns_for(q_obj, _compiled_columns)
         else:
-            stmt, params, _ = self._prepare_statement(
+            stmt, params, q_obj, compiled_cols = self._prepare_execution(
                 query_or_statement, parameters, read_only=read_only
             )
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
@@ -5778,6 +5858,8 @@ class Session(_SessionBase):
                 timeout=eff_to,
                 tx_metadata=meta,
                 bookmarks=bms,
+                columns=compiled_cols,
+                hidden_columns=hidden_cols,
             )
 
         db, to, meta, bms = self._resolve_call_options(
@@ -5857,20 +5939,52 @@ class Session(_SessionBase):
             check = getattr(bridge, "ensure_pgq_support", None)
             if callable(check):
                 check()
-        return self._call_wrapped_fallback(
+        polars_execute = resolve_own_bridge_method(bridge, "execute_to_polars")
+        if polars_execute is not None:
+            return self._call_wrapped_fallback(
+                bridge,
+                lambda: call_with_supported_options(
+                    polars_execute,
+                    stmt,
+                    params,
+                    engine=_bridge_engine_name(bridge),
+                    database=db,
+                    timeout=to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                ),
+                statement=stmt,
+            )
+        arrow_execute = resolve_own_bridge_method(bridge, "execute_to_arrow")
+        if arrow_execute is not None:
+            table = self._call_wrapped_fallback(
+                bridge,
+                lambda: call_with_supported_options(
+                    arrow_execute,
+                    stmt,
+                    params,
+                    engine=_bridge_engine_name(bridge),
+                    database=db,
+                    timeout=to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                ),
+                statement=stmt,
+            )
+            return _arrow_table_to_polars(table, hidden_cols)
+        res = self._execute_bridge_unhooked_sync(
             bridge,
-            lambda: call_with_supported_options(
-                bridge.execute_to_polars,
-                stmt,
-                params,
-                engine=_bridge_engine_name(bridge),
-                database=db,
-                timeout=to,
-                tx_metadata=meta,
-                bookmarks=bms,
-            ),
-            statement=stmt,
+            stmt,
+            params,
+            q_obj,
+            compiled_cols,
+            database=db,
+            timeout=to,
+            tx_metadata=meta,
+            bookmarks=bms,
+            hidden_columns=hidden_cols,
         )
+        return res.to_polars()
 
     def execute_to_arrow(
         self,
@@ -5888,7 +6002,7 @@ class Session(_SessionBase):
         ``read_only=True`` can only tighten this call; it is rejected inside a
         read-write transaction and requires the native backend.
         """
-        stmt, params, q_obj, _ = self._prepare_execution(
+        stmt, params, q_obj, compiled_cols = self._prepare_execution(
             query_or_statement, parameters, read_only=read_only
         )
         start_time = time.perf_counter()
@@ -5902,6 +6016,7 @@ class Session(_SessionBase):
             bookmarks=bookmarks,
             read_only=read_only,
             _prepared=(stmt, params, q_obj),
+            _compiled_columns=compiled_cols,
         )
         hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         result = _drop_hidden_arrow(result, hidden_cols)
@@ -5918,6 +6033,7 @@ class Session(_SessionBase):
         bookmarks: Sequence[str] | None = None,
         read_only: bool | None = None,
         _prepared: tuple[str, dict[str, Any], Query | CompiledQuery | None] | None = None,
+        _compiled_columns: tuple[str, ...] | None = None,
     ) -> pa.Table:
         """Executes a query and exports results directly into an Apache Arrow Table.
 
@@ -5938,10 +6054,12 @@ class Session(_SessionBase):
         """
         if _prepared is not None:
             stmt, params, q_obj = _prepared
+            compiled_cols = _compiled_columns_for(q_obj, _compiled_columns)
         else:
-            stmt, params, q_obj = self._prepare_statement(
+            stmt, params, q_obj, compiled_cols = self._prepare_execution(
                 query_or_statement, parameters, read_only=read_only
             )
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
@@ -5975,6 +6093,7 @@ class Session(_SessionBase):
                 timeout=eff_to,
                 tx_metadata=meta,
                 bookmarks=bms,
+                columns=compiled_cols,
             )
 
         db, to, meta, bms = self._resolve_call_options(
@@ -6054,8 +6173,8 @@ class Session(_SessionBase):
             check = getattr(bridge, "ensure_pgq_support", None)
             if callable(check):
                 check()
-        arrow_execute = getattr(bridge, "execute_to_arrow", None)
-        if callable(arrow_execute):
+        arrow_execute = resolve_own_bridge_method(bridge, "execute_to_arrow")
+        if arrow_execute is not None:
             return self._call_wrapped_fallback(
                 bridge,
                 lambda: call_with_supported_options(
@@ -6070,13 +6189,17 @@ class Session(_SessionBase):
                 ),
                 statement=stmt,
             )
-        res = self.execute(
-            query_or_statement,
-            parameters,
-            database=database,
-            timeout=timeout,
-            tx_metadata=tx_metadata,
-            bookmarks=bookmarks,
+        res = self._execute_bridge_unhooked_sync(
+            bridge,
+            stmt,
+            params,
+            q_obj,
+            compiled_cols,
+            database=db,
+            timeout=to,
+            tx_metadata=meta,
+            bookmarks=bms,
+            hidden_columns=hidden_cols,
         )
         return res.to_arrow()
 
@@ -7419,7 +7542,7 @@ class AsyncSession(_SessionBase):
     ) -> pl.DataFrame:
         """Executes a query directly on the given async transaction and returns Polars."""
         await self._ensure_compile_engine_probed(query_or_statement)
-        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj, compiled_cols = self._prepare_execution(query_or_statement, parameters)
         hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         if self._is_postgres_sql_pgq_query(query_or_statement):
             await self._ensure_tx_pgq_support(tx)
@@ -7432,6 +7555,8 @@ class AsyncSession(_SessionBase):
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            columns=compiled_cols,
+            hidden_columns=hidden_cols,
         )
         result = _drop_hidden_polars(result, hidden_cols)
         return await self._finish_columnar_hooks_async(stmt, params, result, start_time)
@@ -7449,7 +7574,7 @@ class AsyncSession(_SessionBase):
     ) -> pa.Table:
         """Executes a query directly on the given async transaction and returns Arrow."""
         await self._ensure_compile_engine_probed(query_or_statement)
-        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj, compiled_cols = self._prepare_execution(query_or_statement, parameters)
         hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         if self._is_postgres_sql_pgq_query(query_or_statement):
             await self._ensure_tx_pgq_support(tx)
@@ -7462,6 +7587,7 @@ class AsyncSession(_SessionBase):
             timeout=timeout,
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
+            columns=compiled_cols,
         )
         result = _drop_hidden_arrow(result, hidden_cols)
         return await self._finish_columnar_hooks_async(stmt, params, result, start_time)
@@ -7784,31 +7910,17 @@ class AsyncSession(_SessionBase):
             check = getattr(bridge, "ensure_pgq_support", None)
             if callable(check):
                 await check()
-        raw_records = await self._acall_wrapped_fallback(
+        result = await self._execute_bridge_unhooked_async(
             bridge,
-            lambda: call_with_supported_options(
-                bridge.execute,
-                stmt,
-                params,
-                engine=_bridge_engine_name(bridge),
-                database=db,
-                timeout=to,
-                tx_metadata=meta,
-                bookmarks=bms,
-            ),
-        )
-        summary = getattr(raw_records, "summary", None)
-        _log_query_notifications(summary)
-        result = ExecutionResult(
-            records=raw_records,
-            statement=stmt,
-            query=q_obj,
-            dialect=self._dialect,
-            columns=_bridge_fallback_columns(raw_records, compiled_cols),
-            summary=summary,
-            last_bookmark=getattr(raw_records, "last_bookmark", None),
-            parameters=params,
-            _hidden_columns=result_hidden,
+            stmt,
+            params,
+            q_obj,
+            compiled_cols,
+            database=db,
+            timeout=to,
+            tx_metadata=meta,
+            bookmarks=bms,
+            hidden_columns=result_hidden,
         )
         hook_res = (
             self._after_hook_result(result, hidden_cols) if keep_hidden_for_hydration else result
@@ -7817,6 +7929,43 @@ class AsyncSession(_SessionBase):
             stmt, hook_res, (time.perf_counter() - start_time) * 1000.0
         )
         return result
+
+    async def _execute_bridge_unhooked_async(
+        self,
+        bridge: Any,
+        stmt: str,
+        params: dict[str, Any],
+        q_obj: Query | CompiledQuery | None,
+        compiled_cols: tuple[str, ...] | None,
+        *,
+        database: str | None,
+        timeout: float | None,
+        tx_metadata: dict[str, Any] | None,
+        bookmarks: tuple[str, ...] | None,
+        hidden_columns: frozenset[str] = frozenset(),
+    ) -> ExecutionResult:
+        """Awaits ``bridge.execute`` without firing session hooks."""
+        raw_records = await self._acall_wrapped_fallback(
+            bridge,
+            lambda: call_with_supported_options(
+                bridge.execute,
+                stmt,
+                params,
+                engine=_bridge_engine_name(bridge),
+                database=database,
+                timeout=timeout,
+                tx_metadata=tx_metadata,
+                bookmarks=bookmarks,
+            ),
+        )
+        return self._build_bridge_execution_result(
+            raw_records,
+            stmt,
+            params,
+            q_obj,
+            compiled_cols,
+            hidden_columns=hidden_columns,
+        )
 
     @_mark_coroutine_function
     def execute_to_polars(
@@ -7840,7 +7989,7 @@ class AsyncSession(_SessionBase):
         async def _run() -> pl.DataFrame:
             with with_caller_location(caller):
                 await self._ensure_compile_engine_probed(query_or_statement)
-                stmt, params, q_obj, _ = self._prepare_execution(
+                stmt, params, q_obj, compiled_cols = self._prepare_execution(
                     query_or_statement, parameters, read_only=read_only
                 )
                 start_time = time.perf_counter()
@@ -7854,6 +8003,7 @@ class AsyncSession(_SessionBase):
                     bookmarks=bookmarks,
                     read_only=read_only,
                     _prepared=(stmt, params, q_obj),
+                    _compiled_columns=compiled_cols,
                 )
                 hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
                 result = _drop_hidden_polars(result, hidden_cols)
@@ -7873,6 +8023,7 @@ class AsyncSession(_SessionBase):
         bookmarks: Sequence[str] | None = None,
         read_only: bool | None = None,
         _prepared: tuple[str, dict[str, Any], Query | CompiledQuery | None] | None = None,
+        _compiled_columns: tuple[str, ...] | None = None,
     ) -> Coroutine[Any, Any, pl.DataFrame]:
         """Asynchronously executes a query and streams results into a Polars DataFrame.
 
@@ -7896,12 +8047,14 @@ class AsyncSession(_SessionBase):
         async def _run() -> pl.DataFrame:
             with with_caller_location(caller):
                 if _prepared is not None:
-                    stmt, params, _ = _prepared
+                    stmt, params, q_obj = _prepared
+                    compiled_cols = _compiled_columns_for(q_obj, _compiled_columns)
                 else:
                     await self._ensure_compile_engine_probed(query_or_statement)
-                    stmt, params, _ = self._prepare_statement(
+                    stmt, params, q_obj, compiled_cols = self._prepare_execution(
                         query_or_statement, parameters, read_only=read_only
                     )
+                hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
                 ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
                 per_call_read_only = read_only is True and not self._read_only
                 if per_call_read_only and self._native_client is None:
@@ -7935,6 +8088,8 @@ class AsyncSession(_SessionBase):
                         timeout=eff_to,
                         tx_metadata=meta,
                         bookmarks=bms,
+                        columns=compiled_cols,
+                        hidden_columns=hidden_cols,
                     )
 
                 db, to, meta, bms = self._resolve_call_options(
@@ -8014,19 +8169,50 @@ class AsyncSession(_SessionBase):
                     check = getattr(bridge, "ensure_pgq_support", None)
                     if callable(check):
                         await check()
-                return await self._acall_wrapped_fallback(
+                polars_execute = resolve_own_bridge_method(bridge, "execute_to_polars")
+                if polars_execute is not None:
+                    return await self._acall_wrapped_fallback(
+                        bridge,
+                        lambda: call_with_supported_options(
+                            polars_execute,
+                            stmt,
+                            params,
+                            engine=_bridge_engine_name(bridge),
+                            database=db,
+                            timeout=to,
+                            tx_metadata=meta,
+                            bookmarks=bms,
+                        ),
+                    )
+                arrow_execute = resolve_own_bridge_method(bridge, "execute_to_arrow")
+                if arrow_execute is not None:
+                    table = await self._acall_wrapped_fallback(
+                        bridge,
+                        lambda: call_with_supported_options(
+                            arrow_execute,
+                            stmt,
+                            params,
+                            engine=_bridge_engine_name(bridge),
+                            database=db,
+                            timeout=to,
+                            tx_metadata=meta,
+                            bookmarks=bms,
+                        ),
+                    )
+                    return _arrow_table_to_polars(table, hidden_cols)
+                res = await self._execute_bridge_unhooked_async(
                     bridge,
-                    lambda: call_with_supported_options(
-                        bridge.execute_to_polars,
-                        stmt,
-                        params,
-                        engine=_bridge_engine_name(bridge),
-                        database=db,
-                        timeout=to,
-                        tx_metadata=meta,
-                        bookmarks=bms,
-                    ),
+                    stmt,
+                    params,
+                    q_obj,
+                    compiled_cols,
+                    database=db,
+                    timeout=to,
+                    tx_metadata=meta,
+                    bookmarks=bms,
+                    hidden_columns=hidden_cols,
                 )
+                return res.to_polars()
 
         return _run()
 
@@ -8047,7 +8233,7 @@ class AsyncSession(_SessionBase):
         read-write transaction and requires the native backend.
         """
         await self._ensure_compile_engine_probed(query_or_statement)
-        stmt, params, q_obj, _ = self._prepare_execution(
+        stmt, params, q_obj, compiled_cols = self._prepare_execution(
             query_or_statement, parameters, read_only=read_only
         )
         start_time = time.perf_counter()
@@ -8061,6 +8247,7 @@ class AsyncSession(_SessionBase):
             bookmarks=bookmarks,
             read_only=read_only,
             _prepared=(stmt, params, q_obj),
+            _compiled_columns=compiled_cols,
         )
         hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         result = _drop_hidden_arrow(result, hidden_cols)
@@ -8077,6 +8264,7 @@ class AsyncSession(_SessionBase):
         bookmarks: Sequence[str] | None = None,
         read_only: bool | None = None,
         _prepared: tuple[str, dict[str, Any], Query | CompiledQuery | None] | None = None,
+        _compiled_columns: tuple[str, ...] | None = None,
     ) -> pa.Table:
         """Asynchronously executes a query and exports results directly into an Apache Arrow Table.
 
@@ -8097,11 +8285,13 @@ class AsyncSession(_SessionBase):
         """
         if _prepared is not None:
             stmt, params, q_obj = _prepared
+            compiled_cols = _compiled_columns_for(q_obj, _compiled_columns)
         else:
             await self._ensure_compile_engine_probed(query_or_statement)
-            stmt, params, q_obj = self._prepare_statement(
+            stmt, params, q_obj, compiled_cols = self._prepare_execution(
                 query_or_statement, parameters, read_only=read_only
             )
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
@@ -8135,6 +8325,7 @@ class AsyncSession(_SessionBase):
                 timeout=eff_to,
                 tx_metadata=meta,
                 bookmarks=bms,
+                columns=compiled_cols,
             )
 
         db, to, meta, bms = self._resolve_call_options(
@@ -8214,8 +8405,8 @@ class AsyncSession(_SessionBase):
             check = getattr(bridge, "ensure_pgq_support", None)
             if callable(check):
                 await check()
-        arrow_execute = getattr(bridge, "execute_to_arrow", None)
-        if callable(arrow_execute):
+        arrow_execute = resolve_own_bridge_method(bridge, "execute_to_arrow")
+        if arrow_execute is not None:
             return await self._acall_wrapped_fallback(
                 bridge,
                 lambda: call_with_supported_options(
@@ -8229,13 +8420,17 @@ class AsyncSession(_SessionBase):
                     bookmarks=bms,
                 ),
             )
-        res = await self.execute(
-            query_or_statement,
-            parameters,
-            database=database,
-            timeout=timeout,
-            tx_metadata=tx_metadata,
-            bookmarks=bookmarks,
+        res = await self._execute_bridge_unhooked_async(
+            bridge,
+            stmt,
+            params,
+            q_obj,
+            compiled_cols,
+            database=db,
+            timeout=to,
+            tx_metadata=meta,
+            bookmarks=bms,
+            hidden_columns=hidden_cols,
         )
         return res.to_arrow()
 
