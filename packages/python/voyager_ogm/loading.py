@@ -167,7 +167,8 @@ def selectinload(
     With ``enable_identity_map=False``, ``selectinload`` still populates each
     returned parent and hop instance's per-instance relationship cache and
     terminates at the configured path depth, without cross-instance deduplication
-    for shared targets or cycle back-edges.
+    for shared targets or cycle back-edges; its hydrated targets and edges are
+    attached to the session but not registered for flush.
 
     Args:
         relationship: A bound ``RelationshipDescriptor`` (for example ``Person.friends``)

@@ -81,7 +81,7 @@ pub struct RawDefaultsSection {
     pub optimize: Option<bool>,
     /// AST optimization level (`none`, `standard`, `aggressive`).
     pub optimization_level: Option<String>,
-    /// Default identity map toggle for opt-in SDK helpers.
+    /// Default identity map toggle for SDK helpers.
     pub enable_identity_map: Option<bool>,
     /// Default entity sample size for introspection/drift.
     pub sample_size: Option<usize>,

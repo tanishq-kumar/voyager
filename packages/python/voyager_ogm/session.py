@@ -2922,6 +2922,7 @@ class _SessionBase:
         is_clean: bool = False,
         has_loaded_labels: bool = False,
         allow_keyless_eid: bool = False,
+        register_for_flush: bool = True,
     ) -> Node:
         if hasattr(node_obj, "_validate_for_save"):
             node_obj._validate_for_save()
@@ -3038,7 +3039,7 @@ class _SessionBase:
                 self._node_pk_index[pk_index_key] = node_obj
             if not is_clean and getattr(node_obj, "dirty_fields", None):
                 self._dirty_nodes.add(node_obj)
-        else:
+        elif register_for_flush:
             reg_key = (type(node_obj), key_val if key_val is not None else primary_map_key)
             self._flush_registrations[reg_key] = node_obj
 
@@ -5013,11 +5014,25 @@ class Session(_SessionBase):
                 precompiled ``CompiledQuery`` objects are sent as written and are not AST-inspected.
                 A guarded literal whose server product is still unknown fails closed with
                 ``UNSUPPORTED_FEATURE`` asking for an explicit ``engine=`` instead of sending.
-            enable_identity_map: Enable the session identity map (defaults to True; pass
-                ``enable_identity_map=False`` or set ``VOYAGER_IDENTITY_MAP=false`` for stateless
-                reads). Entities registered or hydrated in this session are tracked by element
-                identity (with a ``(storage_label, primary_key)`` lookup index) for coalesced
-                single-batch UNWIND flushes and deduplicated object identity.
+            enable_identity_map: Enable the session-scoped identity map (defaults to True;
+                pass ``enable_identity_map=False`` or set ``VOYAGER_IDENTITY_MAP=false`` to
+                disable it). Loading the same node or relationship through model queries,
+                ``hydrate``, ``register``, relationship navigation, or ``selectinload``
+                returns the same Python object with pending edits intact; ``get(Model, pk)``
+                is a zero-I/O ``(storage_label, primary_key)`` lookup. Nodes key by native
+                element identity on Neo4j, Memgraph, Apache AGE, and Relate, by
+                ``(storage_label, primary_key)`` on FalkorDB models with a declared primary
+                key or an ``id`` field (only models with neither fall back to raw ``id(n)``)
+                and on SQL/PGQ, DuckPGQ, and ISO GQL; relationships use element identity
+                where available, otherwise a declared primary key. Clean objects are held
+                weakly and unflushed entities strongly until ``flush()``/``save()`` (nodes)
+                or ``clear()``/``evict()``/rollback. Raw ``execute``, streams, columnar
+                exports, bulk writes, and ``Query`` writes do not hydrate or refresh the map;
+                ``clear()`` clears it, ``evict()`` removes one entity, and rollback restores
+                the transaction/unit-of-work snapshot. With ``enable_identity_map=False``,
+                model queries, relationship navigation, and ``selectinload`` return attached
+                instances that are not registered for flush; explicit ``register()`` and
+                ``save()`` still write.
             optimize: Enable/disable AST query optimization, or specify level ('standard', 'aggressive', 'none', True, False).
                 If None, defaults to global config setting.
             optimization_level: Explicit optimization level ('standard', 'aggressive', 'none').
@@ -5264,11 +5279,15 @@ class Session(_SessionBase):
         by ``Node.from_graph_node`` (including over a nullable field default).
         With the identity map enabled, a keyed instance already in the map is
         returned unchanged with its pending edits preserved; otherwise the new
-        instance is registered clean. A model with no primary key and no
-        ``id`` property, or a row whose identity key is null, hydrates without
-        identity-map registration, and with
-        ``enable_identity_map=False`` read results are attached but not
-        registered. A model with no declared scalar fields still returns model
+        instance is registered clean. On ``sql_pgq``, ``duck_pgq`` and
+        ``iso_gql``, which return no element identity, a model with no primary
+        key and no ``id`` property, and rows with a null identity key (such as
+        a nullable ``id`` fallback), hydrate without identity-map
+        registration; on dialects that return element identity (``cypher``,
+        ``cypher_25``, ``memgraph``, ``falkordb``, ``age``) such nodes are
+        mapped by element identity. With ``enable_identity_map=False`` read
+        results are attached but not registered. A model with no declared
+        scalar fields still returns model
         instances, one per matched row, on dialects that accept whole-entity
         ``RETURN``; ``sql_pgq`` and ``duck_pgq`` raise the coded
         ``UNSUPPORTED_FEATURE`` projection error. Passing a ``Query``, model
@@ -7223,9 +7242,25 @@ class AsyncSession(_SessionBase):
                 precompiled ``CompiledQuery`` objects are sent as written and are not AST-inspected.
                 A guarded literal whose server product is still unknown fails closed with
                 ``UNSUPPORTED_FEATURE`` asking for an explicit ``engine=`` instead of sending.
-            enable_identity_map: Enable the session identity map (defaults to True; pass
-                ``enable_identity_map=False`` or set ``VOYAGER_IDENTITY_MAP=false`` for stateless
-                reads) with weak references and vectorized batch flushes.
+            enable_identity_map: Enable the session-scoped identity map (defaults to True;
+                pass ``enable_identity_map=False`` or set ``VOYAGER_IDENTITY_MAP=false`` to
+                disable it). Async sessions have the same guarantees as ``Session``: model
+                queries, ``hydrate``, ``register``, relationship navigation, and
+                ``selectinload`` return the same Python object with pending edits intact;
+                ``get(Model, pk)`` is a zero-I/O ``(storage_label, primary_key)`` lookup.
+                Nodes key by native element identity on Neo4j, Memgraph, Apache AGE, and
+                Relate, by ``(storage_label, primary_key)`` on FalkorDB models with a
+                declared primary key or an ``id`` field (only models with neither fall back
+                to raw ``id(n)``) and on SQL/PGQ, DuckPGQ, and ISO GQL; relationships use
+                element identity where available, otherwise a declared primary key. Clean
+                objects are held weakly and unflushed entities strongly until
+                ``flush()``/``save()`` (nodes) or ``clear()``/``evict()``/rollback. Raw
+                ``execute``, streams, columnar exports, bulk writes, and ``Query`` writes do
+                not hydrate or refresh the map; ``clear()`` clears it, ``evict()`` removes
+                one entity, and rollback restores the transaction/unit-of-work snapshot.
+                With ``enable_identity_map=False``, model queries, relationship navigation,
+                and ``selectinload`` return attached instances that are not registered for
+                flush; explicit ``register()`` and ``save()`` still write.
             optimize: Enable/disable AST query optimization, or specify level ('standard', 'aggressive', 'none', True, False).
                 If None, defaults to global config setting.
             optimization_level: Explicit optimization level ('standard', 'aggressive', 'none').
@@ -7415,11 +7450,15 @@ class AsyncSession(_SessionBase):
         ``Node.from_graph_node`` (including over a nullable field default).
         With the identity map enabled, a keyed instance already in the map is
         returned unchanged with its pending edits preserved; otherwise the new
-        instance is registered clean. A model with no primary key and no ``id``
-        property, or a row whose identity key is null, hydrates without
-        identity-map registration, and with
-        ``enable_identity_map=False`` read results are attached but not
-        registered. A model with no declared scalar fields still returns model
+        instance is registered clean. On ``sql_pgq``, ``duck_pgq`` and
+        ``iso_gql``, which return no element identity, a model with no primary
+        key and no ``id`` property, and rows with a null identity key (such as
+        a nullable ``id`` fallback), hydrate without identity-map
+        registration; on dialects that return element identity (``cypher``,
+        ``cypher_25``, ``memgraph``, ``falkordb``, ``age``) such nodes are
+        mapped by element identity. With ``enable_identity_map=False`` read
+        results are attached but not registered. A model with no declared
+        scalar fields still returns model
         instances, one per matched row, on dialects that accept whole-entity
         ``RETURN``; ``sql_pgq`` and ``duck_pgq`` raise the coded
         ``UNSUPPORTED_FEATURE`` projection error. Passing a ``Query``, model
