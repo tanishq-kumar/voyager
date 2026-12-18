@@ -849,6 +849,10 @@ class Transaction:
             finally:
                 if self._unit_of_work is not None:
                     self._unit_of_work.rollback()
+                elif self._session is not None:
+                    clear_loaded = getattr(self._session, "_clear_loaded_relationships", None)
+                    if callable(clear_loaded):
+                        clear_loaded()
                 self._release()
 
     def create_savepoint(self, name: str) -> None:
@@ -1750,6 +1754,10 @@ class AsyncTransaction:
                 finally:
                     if self._unit_of_work is not None:
                         self._unit_of_work.rollback()
+                    elif self._session is not None:
+                        clear_loaded = getattr(self._session, "_clear_loaded_relationships", None)
+                        if callable(clear_loaded):
+                            clear_loaded()
         finally:
             self._release()
 
