@@ -847,7 +847,16 @@ class _RelationshipManagerBase(Generic[_T]):
                 code="SCHEMA_ERROR",
             )
         instance = target_model(**props)
-        registered = session.register(instance, key_field=key_attr, is_clean=True)
+        if session.identity_map_enabled:
+            registered = session.register(instance, key_field=key_attr, is_clean=True)
+        else:
+            registered = session._register_node_internal(
+                instance,
+                key_field=key_attr,
+                is_clean=True,
+                has_loaded_labels=(getattr(instance, "_loaded_labels", None) is not None),
+                register_for_flush=False,
+            )
         attach = getattr(registered, "_attach_session", None)
         if callable(attach):
             attach(session)
@@ -1030,10 +1039,11 @@ class RelationshipManager(_RelationshipManagerBase[_T]):
 
     ``.all()``, ``.first()``, ``.one()``, ``.with_edges()``, and ``.filter(...)``
     execute explicitly and hydrate target nodes through the session identity map.
-    When an eager-load cache entry is present, ``.all()``, ``.first()``, ``.one()``,
-    and ``.with_edges()`` return it without I/O unless ``refresh=True``.
-    ``.connect(...)`` and ``.disconnect(...)`` stage operations written by
-    ``session.flush()``.
+    With ``enable_identity_map=False``, targets are attached to the session but
+    not registered for flush. When an eager-load cache entry is present,
+    ``.all()``, ``.first()``, ``.one()``, and ``.with_edges()`` return it without
+    I/O unless ``refresh=True``. ``.connect(...)`` and ``.disconnect(...)``
+    stage operations written by ``session.flush()``.
 
     Automatic cache invalidation covers flushing staged ``connect(...)`` /
     ``disconnect(...)`` operations, ``session.clear()``, ``session.evict(...)``,
@@ -1121,7 +1131,9 @@ class AsyncRelationshipManager(_RelationshipManagerBase[_T]):
 
     ``.all()``, ``.first()``, ``.one()``, ``.with_edges()``, and ``.filter(...)``
     are awaitable; staging of connect and disconnect is identical to the
-    synchronous manager and is written by ``await session.flush()``.
+    synchronous manager and is written by ``await session.flush()``. With
+    ``enable_identity_map=False``, targets are attached to the session but not
+    registered for flush.
 
     Automatic cache invalidation covers flushing staged ``connect(...)`` /
     ``disconnect(...)`` operations, ``session.clear()``, ``session.evict(...)``,

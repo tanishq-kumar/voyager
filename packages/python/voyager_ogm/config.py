@@ -13,7 +13,31 @@ _config_logger = logging.getLogger("voyager_ogm.config")
 
 @dataclass
 class VoyagerConfig:
-    """Global configuration settings for Voyager OGM."""
+    """Global configuration settings for Voyager OGM.
+
+    Attributes:
+        default_dialect: Default query dialect for sessions.
+        optimize: Whether AST optimization is enabled by default.
+        optimization_level: Default AST optimization level.
+        enable_identity_map: Default for the session-scoped identity map (True). Pass
+            ``enable_identity_map=False`` to ``Session``/``AsyncSession`` or set
+            ``VOYAGER_IDENTITY_MAP=false`` to disable it. With the map enabled, loading
+            the same node or relationship through model queries, ``session.hydrate``,
+            ``session.register``, relationship navigation, or ``selectinload`` returns
+            the same Python object with pending edits intact; ``session.get`` is a
+            zero-I/O lookup by ``(storage_label, primary_key)``. Nodes key by native
+            element identity on Neo4j, Memgraph, Apache AGE, and Relate, by
+            ``(storage_label, primary_key)`` on FalkorDB models with a declared primary
+            key or an ``id`` field (only models with neither fall back to raw ``id(n)``)
+            and on SQL/PGQ, DuckPGQ, and ISO GQL; relationships use element identity
+            where available, otherwise a declared primary key. Clean objects are held
+            weakly and unflushed nodes strongly until ``flush()``/``save()``; raw
+            ``execute``, streams, columnar exports, bulk writes, and ``Query`` writes do
+            not hydrate or refresh the map. With ``enable_identity_map=False``, model
+            queries, relationship navigation, and ``selectinload`` return attached
+            instances that are not registered for flush; explicit ``register()`` and
+            ``save()`` still write.
+    """
 
     default_dialect: str = "cypher"
     optimize: bool = True
@@ -72,7 +96,9 @@ def configure(
         default_dialect: Default dialect ('cypher', 'iso_gql', 'sql_pgq').
         optimize: Enable/disable AST optimization, or specify level ('standard', 'aggressive', 'none', True, False).
         optimization_level: Explicit optimization level ('standard', 'aggressive', 'none').
-        enable_identity_map: Enable/disable global Identity Map default.
+        enable_identity_map: Enable/disable the global identity-map default (True by
+            default). Per-session ``enable_identity_map`` overrides it; the map is scoped
+            to one session and can be disabled with ``VOYAGER_IDENTITY_MAP=false``.
 
     Returns:
         The updated VoyagerConfig instance.
