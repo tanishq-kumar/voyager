@@ -1757,6 +1757,60 @@ def _model_identity(model: type[Any]) -> str:
     return f"{module}.{qualname}" if module else qualname
 
 
+_MODEL_CLASSES_BY_ID: weakref.WeakValueDictionary[str, type[Any]] = weakref.WeakValueDictionary()
+_MODEL_CLASSES_LOCK = threading.RLock()
+
+
+def _register_model_by_identity(model: type[Any]) -> None:
+    """Records a Node or Relationship model class under its stable schema identity."""
+    with _MODEL_CLASSES_LOCK:
+        _MODEL_CLASSES_BY_ID[_model_identity(model)] = model
+
+
+def _resolve_model_by_identity(model_id: str | None, name: str | None = None) -> type[Any] | None:
+    """Resolves a registered Node or Relationship model class from a binding identity."""
+    with _MODEL_CLASSES_LOCK:
+        if model_id:
+            found = _MODEL_CLASSES_BY_ID.get(model_id)
+            if found is not None:
+                return found
+        if name:
+            matches = [cls for cls in _MODEL_CLASSES_BY_ID.values() if cls.__name__ == name]
+            if len(matches) == 1:
+                return matches[0]
+    return None
+
+
+def _canonical_element_id(element_id: str | None, raw_id: int | str | None) -> str | None:
+    """Normalizes native element IDs across Bolt, FalkorDB, and Apache AGE."""
+    if element_id is not None:
+        return element_id
+    if raw_id is not None:
+        return str(raw_id)
+    return None
+
+
+def _check_stale_model_binding(node: Node) -> None:
+    """Raises STALE_MODEL_BINDING when a hydrated node lost required model labels."""
+    loaded = getattr(node, "_loaded_labels", None)
+    if loaded is None:
+        return
+    required = set(type(node).class_labels)
+    if not required.issubset(loaded):
+        missing = sorted(required - loaded)
+        raise VoyagerError(
+            f"{type(node).__name__} has a stale model binding: loaded labels "
+            f"{sorted(loaded)} are missing required label(s) {missing}.",
+            code="STALE_MODEL_BINDING",
+            context={
+                "model": type(node).__name__,
+                "required_labels": sorted(required),
+                "loaded_labels": sorted(loaded),
+                "missing_labels": missing,
+            },
+        )
+
+
 _NATIVE_KEY_CACHE_MISS = object()
 _NATIVE_KEY_CACHE_ATTR = "_native_key_cache"
 
@@ -2250,6 +2304,36 @@ def _resolve_declared_type(cls: type) -> str | None:
     return declared_type
 
 
+class _ClassLabelsDescriptor:
+    """Read-only descriptor exposing a Node model's declared labels as a tuple."""
+
+    def __get__(self, instance: object, owner: type[Node] | None = None) -> tuple[str, ...]:
+        cls = owner if owner is not None else type(instance)
+        declared = getattr(cls, "__labels__", None)
+        if declared:
+            return tuple(str(lbl) for lbl in declared)
+        if cls is Node:
+            return ()
+        cached = getattr(cls, "_cached_labels", None)
+        if cached:
+            return tuple(str(lbl) for lbl in cached)
+        return (cls.__name__,)
+
+
+class _StorageLabelDescriptor:
+    """Read-only descriptor exposing a Node model's storage label (first declared label)."""
+
+    def __get__(self, instance: object, owner: type[Node] | None = None) -> str:
+        cls = owner if owner is not None else type(instance)
+        declared = getattr(cls, "__labels__", None)
+        if declared:
+            return str(declared[0])
+        cached = getattr(cls, "_cached_label", None)
+        if cached and cls is not Node:
+            return str(cached)
+        return cls.__name__
+
+
 @dataclass_transform(kw_only_default=True, field_specifiers=(Field, VectorProperty))
 class Node:
     """Base class for Voyager OGM Graph Node Entities.
@@ -2278,6 +2362,8 @@ class Node:
     _schema_relationships: ClassVar[dict[str, RelationshipDescriptor[Any]]] = {}
     _cached_labels: ClassVar[list[str]] = ["Node"]
     _cached_label: ClassVar[str] = "Node"
+    class_labels = _ClassLabelsDescriptor()
+    storage_label = _StorageLabelDescriptor()
 
     def __init_subclass__(
         cls,
@@ -2316,6 +2402,7 @@ class Node:
         _process_type_annotations(cls)
         collect_relationship_descriptors(cls)
         register_model_class(cls)
+        _register_model_by_identity(cls)
         cls.register_schema()
 
     @classmethod
@@ -2414,7 +2501,11 @@ class Node:
                 },
             )
         _validate_entity_required_fields(cls, node.properties)
-        return cls(**dict(node.properties))
+        instance = cls(**dict(node.properties))
+        instance._element_id = node.element_id
+        instance._raw_id = node.id
+        instance._loaded_labels = frozenset(node.labels)
+        return instance
 
     @classmethod
     def to_json_schema(cls) -> dict[str, Any]:
@@ -2597,6 +2688,9 @@ class Node:
             field_desc = schema.get(k)
             if field_desc is not None:
                 field_desc.validate_value(v, self.__class__)
+        self._element_id: str | None = None
+        self._raw_id: int | str | None = None
+        self._loaded_labels: frozenset[str] | None = None
         self._values: dict[str, Any] = hydrated_values
         self._dirty_fields: dict[str, Any] = dict(hydrated_values)
         if session is not None and getattr(session, "identity_map_enabled", False):
@@ -2652,6 +2746,7 @@ class Node:
 
         if not self._dirty_fields:
             return None
+        _check_stale_model_binding(self)
 
         resolved_key_field = key_field
         if resolved_key_field is None:
@@ -2680,6 +2775,9 @@ class Node:
             track(self)
         result = active_session.run_bulk(plan)
         self.clear_dirty()
+        dirty_nodes = getattr(active_session, "_dirty_nodes", None)
+        if isinstance(dirty_nodes, set):
+            dirty_nodes.discard(self)
         return result
 
     async def async_save(self, session: Any = None, key_field: str | None = None) -> Any:
@@ -2720,6 +2818,7 @@ class Node:
 
         if not self._dirty_fields:
             return None
+        _check_stale_model_binding(self)
 
         resolved_key_field = key_field
         if resolved_key_field is None:
@@ -2748,14 +2847,24 @@ class Node:
             track(self)
         result = await active_session.run_bulk(plan)
         self.clear_dirty()
+        dirty_nodes = getattr(active_session, "_dirty_nodes", None)
+        if isinstance(dirty_nodes, set):
+            dirty_nodes.discard(self)
         return result
 
     alias = _AliasDescriptor()
 
     @property
-    def labels(self) -> list[str]:
-        """Returns the list of graph labels associated with this node."""
-        return self.__labels__ if self.__labels__ else [self.__class__.__name__]
+    def element_id(self) -> str | None:
+        """Returns the engine-assigned element ID for a hydrated node, if known."""
+        return self._element_id
+
+    @property
+    def labels(self) -> frozenset[str]:
+        """Returns the loaded graph labels for this node, or declared labels if unsaved."""
+        if self._loaded_labels is not None:
+            return self._loaded_labels
+        return frozenset(self.class_labels)
 
     @property
     def dirty_fields(self) -> dict[str, Any]:
@@ -2787,6 +2896,13 @@ class Node:
             self._values[name] = value
             self._dirty_fields[name] = value
             self._defaulted_fields.discard(name)
+            session_ref = getattr(self, "_session_ref", None)
+            if session_ref is not None:
+                active_session = session_ref()
+                if active_session is not None:
+                    mark_dirty = getattr(active_session, "_mark_dirty", None)
+                    if callable(mark_dirty):
+                        mark_dirty(self)
 
     def count(self) -> AggregationExpr:
         """Returns a `COUNT(alias)` node aggregation expression."""
@@ -2921,6 +3037,7 @@ class Relationship:
         cls._cached_types = [cls.__type__]
         _process_type_annotations(cls)
         register_model_class(cls)
+        _register_model_by_identity(cls)
         cls.register_schema()
 
     @classmethod
@@ -3012,7 +3129,15 @@ class Relationship:
                 },
             )
         _validate_entity_required_fields(cls, relationship.properties)
-        return cls(**dict(relationship.properties))
+        instance = cls(**dict(relationship.properties))
+        instance._element_id = relationship.element_id
+        instance._raw_id = relationship.id
+        instance._start_id = relationship.start_id
+        instance._end_id = relationship.end_id
+        instance._start_element_id = relationship.start_element_id
+        instance._end_element_id = relationship.end_element_id
+        instance._is_hydrated = True
+        return instance
 
     @classmethod
     def to_json_schema(cls) -> dict[str, Any]:
@@ -3125,6 +3250,14 @@ class Relationship:
         auto_alias = alias_arg is None
         self._cached_alias = self._alias
         self._bound_fields: dict[str, BoundField[Any]] = {}
+        self._session_ref: weakref.ref[Any] | None = None
+        self._element_id: str | None = None
+        self._raw_id: int | str | None = None
+        self._start_id: int | str | None = None
+        self._end_id: int | str | None = None
+        self._start_element_id: str | None = None
+        self._end_element_id: str | None = None
+        self._is_hydrated: bool = False
         values = _normalise_entity_values(self.__class__, values)
         hydrated_values: dict[str, Any] = {}
         schema = getattr(self, "_schema_fields", {})
@@ -3136,6 +3269,7 @@ class Relationship:
             if field_desc is not None:
                 field_desc.validate_value(v, self.__class__)
         self._values = hydrated_values
+        self._dirty_fields: dict[str, Any] = dict(hydrated_values)
         if auto_alias:
             _auto_aliased_relationships.add(self)
 
@@ -3170,6 +3304,68 @@ class Relationship:
         """Builds a map projection over this relationship."""
         return MapProjectionExpr(self, props, all_properties, computed)
 
+    def _attach_session(self, session: Any) -> None:
+        """Attaches a session via weak reference for identity tracking."""
+        self._session_ref = weakref.ref(session)
+
+    @property
+    def element_id(self) -> str | None:
+        """Returns the engine-assigned element ID for a hydrated relationship, if known."""
+        return self._element_id
+
+    @property
+    def start_id(self) -> int | str | None:
+        """Returns the start node raw identifier for a hydrated relationship, if known."""
+        return self._start_id
+
+    @property
+    def end_id(self) -> int | str | None:
+        """Returns the end node raw identifier for a hydrated relationship, if known."""
+        return self._end_id
+
+    @property
+    def start_element_id(self) -> str | None:
+        """Returns the start node element ID for a hydrated relationship, if known."""
+        return self._start_element_id
+
+    @property
+    def end_element_id(self) -> str | None:
+        """Returns the end node element ID for a hydrated relationship, if known."""
+        return self._end_element_id
+
+    @property
+    def dirty_fields(self) -> dict[str, Any]:
+        """Returns a dictionary of modified relationship properties."""
+        return dict(self._dirty_fields)
+
+    def clear_dirty(self) -> None:
+        """Clears recorded dirty fields after a commit or flush."""
+        self._dirty_fields.clear()
+
+    def _canonical_element_id(self) -> str | None:
+        return _canonical_element_id(self._element_id, self._raw_id)
+
+    def _identity_token(self) -> tuple[object, ...]:
+        if self._element_id is not None:
+            return ("eid", type(self), self._element_id)
+        pk_field = get_primary_key_field(type(self))
+        if pk_field is not None:
+            pk_val = self.get(pk_field)
+            if pk_val is not None:
+                return ("pk", type(self), self.edge_type, pk_val)
+        if self._raw_id is not None:
+            return ("raw", type(self), str(self._raw_id))
+        return ("obj", id(self))
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        assert isinstance(other, Relationship)
+        return self._identity_token() == other._identity_token()
+
+    def __hash__(self) -> int:
+        return hash(self._identity_token())
+
     def get(self, name: str, default: Any = None) -> Any:
         """Retrieves an in-memory property value by attribute or database name."""
         return self._values.get(_attr_name_for_property(type(self), name), default)
@@ -3180,14 +3376,40 @@ class Relationship:
         else:
             if not hasattr(self, "_values"):
                 self._values = {}
+            if not hasattr(self, "_dirty_fields"):
+                self._dirty_fields = {}
             if not hasattr(self, "_defaulted_fields"):
                 self._defaulted_fields = set()
+            if getattr(self, "_is_hydrated", False):
+                has_eid = self._canonical_element_id() is not None
+                pk_field = get_primary_key_field(type(self))
+                has_pk = pk_field is not None and self.get(pk_field) is not None
+                if not has_eid and not has_pk:
+                    session_ref = getattr(self, "_session_ref", None)
+                    active = session_ref() if session_ref is not None else None
+                    dialect = getattr(active, "dialect", None) or "unknown"
+                    raise VoyagerError(
+                        f"Cannot mutate hydrated {type(self).__name__} on dialect '{dialect}': "
+                        "the relationship has neither a native element ID nor a declared "
+                        "Field(primary_key=True). Use a graph backend with element IDs or "
+                        "declare Field(primary_key=True) on the relationship model.",
+                        code="NO_ELEMENT_IDENTITY",
+                        context={"model": type(self).__name__, "dialect": str(dialect)},
+                    )
             if hasattr(self, "_schema_fields") and name in self._schema_fields:
                 field_desc = self._schema_fields[name]
                 value = _hydrate_field_value(field_desc, value)
                 field_desc.validate_value(value, self.__class__)
             self._values[name] = value
+            self._dirty_fields[name] = value
             self._defaulted_fields.discard(name)
+            session_ref = getattr(self, "_session_ref", None)
+            if session_ref is not None:
+                active_session = session_ref()
+                if active_session is not None:
+                    mark_dirty = getattr(active_session, "_mark_dirty", None)
+                    if callable(mark_dirty):
+                        mark_dirty(self)
 
     if not TYPE_CHECKING:
 
@@ -3317,6 +3539,7 @@ def node(target: type | str | list[str] | None = None, **kwargs: Any) -> Any:
             cls._cached_labels = list(cls_labels)  # type: ignore[attr-defined]
             cls._cached_label = cls_labels[0] if cls_labels else cls.__name__  # type: ignore[attr-defined]
             cls._schema_fields = fields_map  # type: ignore[attr-defined]
+            _register_model_by_identity(cls)
             cast(Any, cls).register_schema()
             return cls
 
@@ -3420,6 +3643,7 @@ def relationship(target: type | str | None = None, **kwargs: Any) -> Any:
             cls._cached_type = rel_type  # type: ignore[attr-defined]
             cls._cached_types = [rel_type]  # type: ignore[attr-defined]
             cls._schema_fields = fields_map  # type: ignore[attr-defined]
+            _register_model_by_identity(cls)
             cast(Any, cls).register_schema()
             return cls
 

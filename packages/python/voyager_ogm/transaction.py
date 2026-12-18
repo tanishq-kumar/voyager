@@ -24,6 +24,7 @@ from voyager_ogm.errors import (
     capture_caller_location,
     with_caller_location,
 )
+from voyager_ogm.query import _hidden_columns_for
 from voyager_ogm.stream import (
     DEFAULT_STREAM_FETCH_SIZE,
     AsyncResultStream,
@@ -501,7 +502,8 @@ class Transaction:
             database=database, timeout=timeout, tx_metadata=tx_metadata, bookmarks=bookmarks
         )
         effective_timeout = to if to is not None else self._effective_timeout
-        stmt, params, _ = self._session._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj = self._session._prepare_statement(query_or_statement, parameters)
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         if self._session._is_postgres_sql_pgq_query(query_or_statement):
             self._session._ensure_tx_pgq_support_sync(self)
         start_time = time.perf_counter()
@@ -515,6 +517,7 @@ class Transaction:
             timeout=effective_timeout,
             tx_metadata=meta,
             bookmarks=bms,
+            hidden_columns=hidden_cols,
         )
         if hasattr(stream_obj, "_on_finish"):
             stream_obj._on_finish = lambda rows: self._session._run_after_hooks_sync(
@@ -535,6 +538,7 @@ class Transaction:
         timeout: float | None = None,
         tx_metadata: dict[str, Any] | None = None,
         bookmarks: tuple[str, ...] | None = None,
+        hidden_columns: Sequence[str] | frozenset[str] | None = None,
     ) -> ResultStream:
         """Opens a stream for an already-prepared statement and parameters."""
         self._ensure_can_execute()
@@ -584,6 +588,7 @@ class Transaction:
                 and getattr(self._session, "_requested_backend", "auto") == "auto"
                 else None
             ),
+            hidden_columns=hidden_columns,
         )
         self._session._begin_stream()
         track = getattr(self._session, "_track_stream", None)
@@ -1310,8 +1315,10 @@ class AsyncTransaction:
         stmt: str = query_or_statement if isinstance(query_or_statement, str) else ""
         params: dict[str, object] = dict(parameters) if parameters else {}
         ensure_pgq = False
+        hidden_cols = _hidden_columns_for(query_or_statement)
         if not defer_engine_probe:
-            stmt, params, _ = session._prepare_statement(query_or_statement, parameters)
+            stmt, params, q_obj = session._prepare_statement(query_or_statement, parameters)
+            hidden_cols = _hidden_columns_for(q_obj) or hidden_cols
             ensure_pgq = session._is_postgres_sql_pgq_query(query_or_statement)
 
         async def _before() -> None:
@@ -1338,6 +1345,7 @@ class AsyncTransaction:
                 ensure_pgq=ensure_pgq,
                 before_hook=_before,
                 after_hook=_after,
+                hidden_columns=hidden_cols,
             )
 
         stream_holder: list[AsyncResultStream] = []
@@ -1345,11 +1353,14 @@ class AsyncTransaction:
         async def opener() -> object:
             nonlocal ensure_pgq, params, stmt
             await session._ensure_compile_engine_probed(query_or_statement)
-            stmt, params, _ = session._prepare_statement(query_or_statement, parameters)
+            stmt, params, q_obj = session._prepare_statement(query_or_statement, parameters)
             ensure_pgq = session._is_postgres_sql_pgq_query(query_or_statement)
             self._ensure_can_execute()
             if stream_holder:
                 stream_holder[0]._statement = stmt
+                resolved_hidden = _hidden_columns_for(q_obj) or hidden_cols
+                if resolved_hidden:
+                    stream_holder[0]._hidden_columns = resolved_hidden
             await _before()
             return await session._open_async_tx_stream_source(
                 self,
@@ -1377,6 +1388,7 @@ class AsyncTransaction:
                 else None
             ),
             on_finish=_after,
+            hidden_columns=hidden_cols,
         )
         stream_holder.append(stream)
         track = getattr(session, "_track_stream", None)
@@ -1398,6 +1410,7 @@ class AsyncTransaction:
         ensure_pgq: bool = False,
         before_hook: Callable[[], Any] | None = None,
         after_hook: Callable[[int], Any] | None = None,
+        hidden_columns: Sequence[str] | frozenset[str] | None = None,
     ) -> AsyncResultStream:
         """Builds a lazy stream for an already-prepared statement and parameters."""
         self._ensure_can_execute()
@@ -1457,6 +1470,7 @@ class AsyncTransaction:
                 else None
             ),
             on_finish=after_hook,
+            hidden_columns=hidden_columns,
         )
         track = getattr(self._session, "_track_stream", None)
         if callable(track):

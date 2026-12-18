@@ -13,7 +13,7 @@ import threading
 import time
 import weakref
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Hashable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypedDict, TypeVar, cast, overload
@@ -49,7 +49,9 @@ from voyager_ogm.bridges.base import (
 )
 from voyager_ogm.codecs import arrow_table_to_polars, ensure_unique_columns
 from voyager_ogm.config import get_config
+from voyager_ogm.entities import GraphNode, GraphRelationship
 from voyager_ogm.errors import (
+    AmbiguousModelError,
     ReadOnlyViolation,
     VoyagerError,
     VoyagerInputValueError,
@@ -69,7 +71,7 @@ from voyager_ogm.errors import (
     with_caller_location,
     wrap_driver_error,
 )
-from voyager_ogm.expressions import Expression, ParamExpr, WildcardExpr
+from voyager_ogm.expressions import Expression, FunctionExpr, IdentExpr, ParamExpr, WildcardExpr
 from voyager_ogm.ingestion import (
     BulkIngestionPlan,
     create_bulk_create_plan,
@@ -80,8 +82,24 @@ from voyager_ogm.ingestion import (
     create_parquet_ingest_plan,
     create_parquet_rel_ingest_plan,
 )
-from voyager_ogm.models import AliasProxy, Node, _require_write_key_field
-from voyager_ogm.query import CompiledQuery, Query
+from voyager_ogm.models import (
+    AliasProxy,
+    Node,
+    Relationship,
+    _canonical_element_id,
+    _check_stale_model_binding,
+    _model_identity,
+    _require_write_key_field,
+    _resolve_model_by_identity,
+    get_primary_key_field,
+)
+from voyager_ogm.query import (
+    CompiledQuery,
+    Query,
+    _hidden_columns_for,
+    _set_query_hidden_columns,
+)
+from voyager_ogm.schema import SchemaRegistry
 from voyager_ogm.stream import (
     DEFAULT_STREAM_FETCH_SIZE,
     AsyncResultStream,
@@ -113,6 +131,8 @@ _SUPPORTS_CANCEL_CACHE: dict[tuple[type[Any], str], bool] = {}
 
 _ModelT = TypeVar("_ModelT")
 _NodeT = TypeVar("_NodeT", bound=Node)
+_OverrideNodeT = TypeVar("_OverrideNodeT", bound=Node)
+_RelT = TypeVar("_RelT", bound=Relationship)
 _AliasT = TypeVar("_AliasT")
 _RowT = TypeVar("_RowT")
 _QueryProjectionItem = (
@@ -255,6 +275,50 @@ class SessionHealth(TypedDict):
     remaining_cooldown_ms: float | int
     dialect: str
     latency_ms: float
+
+
+def _bridge_fallback_columns(
+    raw_records: object,
+    compiled_cols: tuple[str, ...] | None,
+) -> tuple[str, ...] | None:
+    """Falls back to compiled columns only for zero-row bridge results lacking metadata."""
+    if not compiled_cols:
+        return None
+    if getattr(raw_records, "columns", None):
+        return None
+    if raw_records:
+        return None
+    return compiled_cols
+
+
+def _strip_hidden_records(
+    records: Sequence[dict[str, Any]], hidden: frozenset[str]
+) -> list[dict[str, Any]]:
+    if not hidden:
+        return list(records)
+    return [{k: v for k, v in rec.items() if k not in hidden} for rec in records]
+
+
+def _drop_hidden_polars(df: Any, hidden: frozenset[str]) -> Any:
+    if not hidden:
+        return df
+    cols = getattr(df, "columns", None)
+    if cols is not None and hasattr(df, "drop"):
+        to_drop = [c for c in cols if c in hidden]
+        if to_drop:
+            return df.drop(to_drop)
+    return df
+
+
+def _drop_hidden_arrow(tbl: Any, hidden: frozenset[str]) -> Any:
+    if not hidden:
+        return tbl
+    names = getattr(tbl, "column_names", None)
+    if names is not None and hasattr(tbl, "drop"):
+        to_drop = [c for c in names if c in hidden]
+        if to_drop:
+            return tbl.drop(to_drop)
+    return tbl
 
 
 def _stream_to_polars(stream: Any) -> pl.DataFrame:
@@ -436,7 +500,10 @@ class ExecutionResult(list[dict[str, Any]]):
         dry_run: bool = False,
         validated: bool = False,
         row_count: int | None = None,
+        _hidden_columns: Sequence[str] | frozenset[str] | None = None,
     ) -> None:
+        hidden_set = frozenset(str(c) for c in (_hidden_columns or ()))
+        self._hidden_columns: frozenset[str] = hidden_set
         self._stream = stream
         self._summary = summary
         self._statement = statement
@@ -456,26 +523,52 @@ class ExecutionResult(list[dict[str, Any]]):
         )
 
         if columns is not None:
-            self._columns: tuple[str, ...] = tuple(str(col) for col in columns)
+            raw_columns: tuple[str, ...] = tuple(str(col) for col in columns)
         elif records is not None:
             record_cols = getattr(records, "columns", None)
             if record_cols is not None:
-                self._columns = tuple(str(col) for col in record_cols)
+                raw_columns = tuple(str(col) for col in record_cols)
             else:
-                self._columns = _infer_record_columns(records)
+                raw_columns = _infer_record_columns(records)
         elif stream is not None and hasattr(stream, "columns"):
-            self._columns = tuple(str(col) for col in stream.columns)
+            raw_columns = tuple(str(col) for col in stream.columns)
         elif summary is not None and hasattr(summary, "columns"):
-            self._columns = tuple(str(col) for col in summary.columns)
+            raw_columns = tuple(str(col) for col in summary.columns)
         else:
-            self._columns = ()
+            raw_columns = ()
+        if hidden_set:
+            self._columns = tuple(col for col in raw_columns if col not in hidden_set)
+        else:
+            self._columns = raw_columns
 
         if records is not None:
-            self._records: list[dict[str, Any]] | None = list(records)
-            super().__init__(records)
+            clean_records = (
+                _strip_hidden_records(records, hidden_set) if hidden_set else list(records)
+            )
+            self._records: list[dict[str, Any]] | None = clean_records
+            super().__init__(clean_records)
         else:
             self._records = None
             super().__init__()
+
+    def _without_hidden_columns(self, hidden: frozenset[str]) -> ExecutionResult:
+        """Returns a user-visible view of this ExecutionResult excluding ``hidden``."""
+        if not hidden:
+            return self
+        recs = self._ensure_records()
+        return ExecutionResult(
+            records=_strip_hidden_records(recs, hidden),
+            statement=self._statement,
+            query=self._query,
+            dialect=self._dialect,
+            summary=self._summary,
+            columns=tuple(c for c in self._columns if c not in hidden),
+            column_hints=self._column_hints,
+            last_bookmark=self._last_bookmark,
+            parameters=self._parameters,
+            dry_run=self._dry_run,
+            validated=self._validated,
+        )
 
     def _ensure_records(self) -> list[dict[str, Any]]:
         """Lazily materializes Python dictionaries from stream or cached DataFrame if not yet loaded."""
@@ -494,7 +587,12 @@ class ExecutionResult(list[dict[str, Any]]):
                     else:
                         self._records = []
                 elif hasattr(self._stream, "to_dicts"):
-                    self._records = self._stream.to_dicts()
+                    raw_dicts = self._stream.to_dicts()
+                    self._records = (
+                        _strip_hidden_records(raw_dicts, self._hidden_columns)
+                        if self._hidden_columns
+                        else raw_dicts
+                    )
                 else:
                     self._records = []
             else:
@@ -672,7 +770,7 @@ class ExecutionResult(list[dict[str, Any]]):
 
         if self._stream is not None and not getattr(self._stream, "is_consumed", False):
             try:
-                df = _stream_to_polars(self._stream)
+                df = _drop_hidden_polars(_stream_to_polars(self._stream), self._hidden_columns)
                 self._cached_df = df
                 return df
             except Exception:
@@ -693,7 +791,7 @@ class ExecutionResult(list[dict[str, Any]]):
 
         if self._stream is not None and not getattr(self._stream, "is_consumed", False):
             try:
-                tbl = _stream_to_arrow(self._stream)
+                tbl = _drop_hidden_arrow(_stream_to_arrow(self._stream), self._hidden_columns)
                 self._cached_table = tbl
                 return tbl
             except Exception:
@@ -758,16 +856,23 @@ class ExecutionResult(list[dict[str, Any]]):
             stream_chunks = self._stream.iter_batches(chunk_size)
             for chunk in stream_chunks:
                 if as_format == "dicts":
-                    yield chunk.to_dicts()
+                    yield _strip_hidden_records(chunk.to_dicts(), self._hidden_columns)
                 elif as_format == "polars":
                     import polars as pl
 
-                    yield pl.DataFrame(chunk)
+                    yield _drop_hidden_polars(pl.DataFrame(chunk), self._hidden_columns)
                 elif as_format == "arrow":
                     import pyarrow as pa
 
                     reader = pa.RecordBatchReader.from_stream(chunk)
-                    yield reader.read_next_batch()
+                    batch = reader.read_next_batch()
+                    if self._hidden_columns:
+                        keep = [
+                            name for name in batch.schema.names if name not in self._hidden_columns
+                        ]
+                        if len(keep) < len(batch.schema.names):
+                            batch = batch.select(keep)
+                    yield batch
                 elif as_format == "stream":
                     yield chunk
                 else:
@@ -1337,15 +1442,23 @@ class _SessionBase:
                     context={"layer": "construction", "handle": "bridge"},
                 )
 
-        self._identity_map: weakref.WeakValueDictionary[tuple[type[Any], Any], Any] = (
+        self._node_identity_map: weakref.WeakValueDictionary[tuple[object, ...], Node] = (
             weakref.WeakValueDictionary()
         )
-        # Explicit register() calls stay flushable even when the opt-in identity
-        # map is disabled. This registry supports writes only and holds strong
-        # references until flush/close/clear, so a temporarily constructed
-        # entity that is not assigned by the caller still reaches the database.
+        self._node_pk_index: weakref.WeakValueDictionary[tuple[str, str, object], Node] = (
+            weakref.WeakValueDictionary()
+        )
+        self._rel_identity_map: weakref.WeakValueDictionary[tuple[object, ...], Relationship] = (
+            weakref.WeakValueDictionary()
+        )
+        self._dirty_nodes: set[Node] = set()
+        self._dirty_rels: set[Relationship] = set()
+        # Explicit register() calls stay flushable even when the identity map is
+        # disabled. This registry supports writes only and holds strong references
+        # until flush/close/clear, so a temporarily constructed entity that is not
+        # assigned by the caller still reaches the database.
         # Lookups and instance deduplication still require the identity map.
-        self._flush_registrations: dict[tuple[type[Any], Any], Any] = {}
+        self._flush_registrations: dict[tuple[object, ...], Any] = {}
         self._pending_relationships: list[Any] = []
         self._last_relationship_results: list[ExecutionResult] = []
         self._is_async = is_async
@@ -1446,10 +1559,19 @@ class _SessionBase:
         statement: str,
         query: Query | CompiledQuery | None,
         parameters: dict[str, Any] | None = None,
+        *,
+        columns: tuple[str, ...] | None = None,
+        _hidden_columns: frozenset[str] = frozenset(),
     ) -> ExecutionResult:
         """Wraps a raw transaction execution result into an ExecutionResult."""
         if tx.backend == "native":
-            return self._native_execution_result(tx_result, statement, query, parameters=parameters)
+            return self._native_execution_result(
+                tx_result,
+                statement,
+                query,
+                parameters=parameters,
+                _hidden_columns=_hidden_columns,
+            )
         summary = getattr(tx_result, "summary", None)
         _log_query_notifications(summary)
         return ExecutionResult(
@@ -1457,8 +1579,10 @@ class _SessionBase:
             statement=statement,
             query=query,
             dialect=self._dialect,
+            columns=_bridge_fallback_columns(tx_result, columns),
             summary=summary,
             parameters=parameters,
+            _hidden_columns=_hidden_columns,
         )
 
     @property
@@ -1523,6 +1647,7 @@ class _SessionBase:
         query: Query | CompiledQuery | None,
         *,
         parameters: dict[str, Any] | None = None,
+        _hidden_columns: frozenset[str] = frozenset(),
     ) -> ExecutionResult:
         """Builds an ExecutionResult from a native result, decoding AGE values."""
         stream = getattr(result, "stream", None)
@@ -1547,6 +1672,7 @@ class _SessionBase:
                 column_hints=age_hints,
                 last_bookmark=last_bookmark,
                 parameters=parameters,
+                _hidden_columns=_hidden_columns,
             )
         return ExecutionResult(
             records=None,
@@ -1558,6 +1684,7 @@ class _SessionBase:
             columns=columns,
             last_bookmark=last_bookmark,
             parameters=parameters,
+            _hidden_columns=_hidden_columns,
         )
 
     @property
@@ -2255,6 +2382,13 @@ class _SessionBase:
                 if inspect.isawaitable(maybe_awaitable):
                     await maybe_awaitable
 
+    def _after_hook_result(
+        self, result: ExecutionResult, hidden_cols: frozenset[str]
+    ) -> ExecutionResult:
+        if hidden_cols and any(entry.after_execute is not None for entry in self._hooks):
+            return result._without_hidden_columns(hidden_cols)
+        return result
+
     def _check_read_only_write(self, operation: str) -> None:
         if self._read_only:
             raise ReadOnlyViolation(
@@ -2537,43 +2671,403 @@ class _SessionBase:
         for entity in entities:
             unit_of_work.track_entity(entity)
 
+    def _graph_scope(self) -> str:
+        """Returns the session's active graph namespace for identity-map scoping."""
+        return self._graph_name or ""
+
+    @staticmethod
+    def _hashable_key(value: object) -> object | None:
+        if value is None:
+            return None
+        if not isinstance(value, Hashable):
+            return None
+        try:
+            hash(value)
+        except TypeError:
+            return None
+        return value
+
+    def _node_storage_and_pk(
+        self, node_obj: Node, key_field: str | None = None
+    ) -> tuple[str, str | None, object | None]:
+        cls = type(node_obj)
+        storage_label = getattr(cls, "storage_label", cls.__name__)
+        resolved_key = key_field if key_field is not None else _model_identity_key_field(cls)
+        raw_val = node_obj.get(resolved_key) if resolved_key is not None else None
+        return storage_label, resolved_key, self._hashable_key(raw_val)
+
+    def _node_map_keys(
+        self, node_obj: Node, key_field: str | None = None
+    ) -> tuple[tuple[object, ...] | None, tuple[str, str, object] | None]:
+        storage_label, _resolved_key, pk_val = self._node_storage_and_pk(
+            node_obj, key_field=key_field
+        )
+        graph = self._graph_scope()
+        pk_index_key = (graph, storage_label, pk_val) if pk_val is not None else None
+        eid = _canonical_element_id(
+            getattr(node_obj, "_element_id", None),
+            getattr(node_obj, "_raw_id", None),
+        )
+        if self._targets_falkordb():
+            if pk_index_key is not None:
+                return ("pk", graph, storage_label, pk_val), pk_index_key
+            if eid is not None:
+                return ("eid", graph, eid), None
+            return None, None
+        if eid is not None:
+            return ("eid", graph, eid), pk_index_key
+        if pk_index_key is not None:
+            return ("pk", graph, storage_label, pk_val), pk_index_key
+        return None, None
+
+    def _rel_map_key(
+        self, rel_obj: Relationship, key_field: str | None = None
+    ) -> tuple[object, ...] | None:
+        graph = self._graph_scope()
+        eid = _canonical_element_id(
+            getattr(rel_obj, "_element_id", None),
+            getattr(rel_obj, "_raw_id", None),
+        )
+        pk_field = key_field if key_field is not None else get_primary_key_field(type(rel_obj))
+        pk_val = self._hashable_key(rel_obj.get(pk_field)) if pk_field is not None else None
+        if self._targets_falkordb():
+            if pk_val is not None:
+                return ("pk", graph, rel_obj.edge_type, pk_val)
+            if eid is not None:
+                return ("eid", graph, eid)
+            return None
+        if eid is not None:
+            return ("eid", graph, eid)
+        if pk_val is not None:
+            return ("pk", graph, rel_obj.edge_type, pk_val)
+        return None
+
+    def _falkordb_node_hit_matches(
+        self,
+        cached: Node,
+        incoming_storage_label: str,
+        incoming_labels: frozenset[str] | None,
+        incoming_pk: object | None,
+    ) -> bool:
+        cached_cls = type(cached)
+        if getattr(cached_cls, "storage_label", cached_cls.__name__) != incoming_storage_label:
+            return False
+        if incoming_labels is not None and not set(cached_cls.class_labels).issubset(
+            incoming_labels
+        ):
+            return False
+        cached_pk_field = _model_identity_key_field(cached_cls)
+        cached_pk = (
+            self._hashable_key(cached.get(cached_pk_field)) if cached_pk_field is not None else None
+        )
+        if (cached_pk is not None or incoming_pk is not None) and cached_pk != incoming_pk:
+            return False
+        return True
+
+    def _falkordb_rel_hit_matches(self, cached: Relationship, incoming: Relationship) -> bool:
+        if cached.edge_type != incoming.edge_type:
+            return False
+        c_start = _canonical_element_id(cached._start_element_id, cached._start_id)
+        i_start = _canonical_element_id(incoming._start_element_id, incoming._start_id)
+        if c_start is not None and i_start is not None and c_start != i_start:
+            return False
+        c_end = _canonical_element_id(cached._end_element_id, cached._end_id)
+        i_end = _canonical_element_id(incoming._end_element_id, incoming._end_id)
+        if c_end is not None and i_end is not None and c_end != i_end:
+            return False
+        pk_field = get_primary_key_field(type(cached))
+        if pk_field is not None and cached.get(pk_field) != incoming.get(pk_field):
+            return False
+        return True
+
+    def _is_tracked_node(self, node_obj: Node) -> bool:
+        if any(candidate is node_obj for candidate in self._node_identity_map.values()):
+            return True
+        return any(candidate is node_obj for candidate in self._node_pk_index.values())
+
+    def _is_tracked_rel(self, rel_obj: Relationship) -> bool:
+        return any(candidate is rel_obj for candidate in self._rel_identity_map.values())
+
+    def _mark_dirty(self, entity: Node | Relationship) -> None:
+        if not self._enable_identity_map:
+            return
+        if isinstance(entity, Node):
+            if entity.dirty_fields and self._is_tracked_node(entity):
+                self._dirty_nodes.add(entity)
+        elif isinstance(entity, Relationship):
+            if entity.dirty_fields and self._is_tracked_rel(entity):
+                self._dirty_rels.add(entity)
+
+    def evict(self, entity: Node | Relationship) -> None:
+        """Removes a tracked Node or Relationship and its keys from the session identity maps."""
+        if isinstance(entity, Node):
+            self._dirty_nodes.discard(entity)
+            for map_key in [k for k, v in list(self._node_identity_map.items()) if v is entity]:
+                self._node_identity_map.pop(map_key, None)
+            for pk_key in [k for k, v in list(self._node_pk_index.items()) if v is entity]:
+                self._node_pk_index.pop(pk_key, None)
+            for reg_key in [k for k, v in list(self._flush_registrations.items()) if v is entity]:
+                self._flush_registrations.pop(reg_key, None)
+        elif isinstance(entity, Relationship):
+            self._dirty_rels.discard(entity)
+            for map_key in [k for k, v in list(self._rel_identity_map.items()) if v is entity]:
+                self._rel_identity_map.pop(map_key, None)
+            for reg_key in [k for k, v in list(self._flush_registrations.items()) if v is entity]:
+                self._flush_registrations.pop(reg_key, None)
+
+    def _register_node_internal(
+        self,
+        node_obj: Node,
+        *,
+        key_field: str | None = None,
+        is_clean: bool = False,
+        has_loaded_labels: bool = False,
+        allow_keyless_eid: bool = False,
+    ) -> Node:
+        if hasattr(node_obj, "_validate_for_save"):
+            node_obj._validate_for_save()
+        if is_clean and hasattr(node_obj, "clear_dirty"):
+            node_obj.clear_dirty()
+
+        if allow_keyless_eid:
+            resolved_key_field = (
+                key_field if key_field is not None else _model_identity_key_field(type(node_obj))
+            )
+        else:
+            resolved_key_field = self._resolve_key_field(
+                type(node_obj), key_field, layer="session.register"
+            )
+        storage_label, _, key_val = self._node_storage_and_pk(
+            node_obj, key_field=resolved_key_field
+        )
+        primary_map_key, pk_index_key = self._node_map_keys(node_obj, key_field=resolved_key_field)
+        if primary_map_key is None:
+            if hasattr(node_obj, "_attach_session"):
+                node_obj._attach_session(self)
+            return node_obj
+
+        if self._enable_identity_map:
+            existing: Node | None = self._node_identity_map.get(primary_map_key)
+            if existing is None and pk_index_key is not None:
+                pk_candidate = self._node_pk_index.get(pk_index_key)
+                if pk_candidate is not None and pk_candidate is not node_obj:
+                    candidate_eid = _canonical_element_id(
+                        getattr(pk_candidate, "_element_id", None),
+                        getattr(pk_candidate, "_raw_id", None),
+                    )
+                    incoming_eid = _canonical_element_id(
+                        getattr(node_obj, "_element_id", None),
+                        getattr(node_obj, "_raw_id", None),
+                    )
+                    # Promote only an unsaved PK-keyed node (candidate_eid is None), or
+                    # match an incoming unsaved registration (incoming_eid is None).
+                    # Distinct persisted nodes with different element IDs never collapse.
+                    if candidate_eid is None or incoming_eid is None:
+                        if not isinstance(pk_candidate, type(node_obj)):
+                            raise VoyagerError(
+                                f"Primary key {key_val!r} for storage label '{storage_label}' is "
+                                f"already bound to {type(pk_candidate).__name__}, which cannot "
+                                f"satisfy {type(node_obj).__name__}. Evict the cached instance "
+                                "with session.evict(...) or pass model=... to query the base class.",
+                                code="BINDING_CONFLICT",
+                                context={
+                                    "existing_model": type(pk_candidate).__name__,
+                                    "incoming_model": type(node_obj).__name__,
+                                    "storage_label": storage_label,
+                                },
+                            )
+                        existing = pk_candidate
+                        if (
+                            candidate_eid is None
+                            and incoming_eid is not None
+                            and not self._targets_falkordb()
+                        ):
+                            old_pk_map_key = (
+                                "pk",
+                                self._graph_scope(),
+                                getattr(type(existing), "storage_label", type(existing).__name__),
+                                key_val,
+                            )
+                            if self._node_identity_map.get(old_pk_map_key) is existing:
+                                self._node_identity_map.pop(old_pk_map_key, None)
+                            existing._element_id = getattr(node_obj, "_element_id", None)
+                            existing._raw_id = getattr(node_obj, "_raw_id", None)
+                            self._node_identity_map[("eid", self._graph_scope(), incoming_eid)] = (
+                                existing
+                            )
+
+            if existing is not None and existing is not node_obj:
+                if (
+                    self._targets_falkordb()
+                    and primary_map_key[0] == "eid"
+                    and not self._falkordb_node_hit_matches(
+                        existing,
+                        storage_label,
+                        getattr(node_obj, "_loaded_labels", None),
+                        key_val,
+                    )
+                ):
+                    self._node_identity_map.pop(primary_map_key, None)
+                    self._dirty_nodes.discard(existing)
+                    existing = None
+
+            if existing is not None and existing is not node_obj:
+                if not isinstance(existing, type(node_obj)):
+                    raise VoyagerError(
+                        f"Element identity {primary_map_key!r} is already bound to "
+                        f"{type(existing).__name__}, which cannot satisfy "
+                        f"{type(node_obj).__name__}. Evict the cached instance with "
+                        "session.evict(...) or pass model=... to query the base class.",
+                        code="BINDING_CONFLICT",
+                        context={
+                            "existing_model": type(existing).__name__,
+                            "incoming_model": type(node_obj).__name__,
+                        },
+                    )
+                if has_loaded_labels and getattr(node_obj, "_loaded_labels", None) is not None:
+                    existing._loaded_labels = node_obj._loaded_labels
+                if not is_clean and hasattr(node_obj, "dirty_fields"):
+                    for k, v in node_obj.dirty_fields.items():
+                        setattr(existing, k, v)
+                    if existing.dirty_fields:
+                        self._dirty_nodes.add(existing)
+                existing._attach_session(self)
+                return existing
+
+            self._node_identity_map[primary_map_key] = node_obj
+            if pk_index_key is not None:
+                self._node_pk_index[pk_index_key] = node_obj
+            if not is_clean and getattr(node_obj, "dirty_fields", None):
+                self._dirty_nodes.add(node_obj)
+        else:
+            reg_key = (type(node_obj), key_val if key_val is not None else primary_map_key)
+            self._flush_registrations[reg_key] = node_obj
+
+        if hasattr(node_obj, "_attach_session"):
+            node_obj._attach_session(self)
+        return node_obj
+
+    def _register_rel_internal(
+        self,
+        rel_obj: Relationship,
+        *,
+        key_field: str | None = None,
+        is_clean: bool = False,
+        raise_if_no_identity: bool = True,
+    ) -> Relationship:
+        if hasattr(rel_obj, "_validate_for_save"):
+            rel_obj._validate_for_save()
+        if is_clean:
+            rel_obj.clear_dirty()
+
+        rel_key = self._rel_map_key(rel_obj, key_field=key_field)
+        if rel_key is None:
+            if raise_if_no_identity:
+                raise VoyagerError(
+                    f"Cannot track {type(rel_obj).__name__} on dialect '{self._dialect}': "
+                    "the relationship has neither a native element ID nor a declared "
+                    "Field(primary_key=True). Use a graph backend with element IDs or "
+                    "declare Field(primary_key=True) on the relationship model.",
+                    code="NO_ELEMENT_IDENTITY",
+                    context={"model": type(rel_obj).__name__, "dialect": self._dialect},
+                )
+            rel_obj._attach_session(self)
+            return rel_obj
+
+        if self._enable_identity_map:
+            existing = self._rel_identity_map.get(rel_key)
+            if existing is not None and existing is not rel_obj:
+                if (
+                    self._targets_falkordb()
+                    and rel_key[0] == "eid"
+                    and not self._falkordb_rel_hit_matches(existing, rel_obj)
+                ):
+                    self._rel_identity_map.pop(rel_key, None)
+                    self._dirty_rels.discard(existing)
+                    existing = None
+            if existing is not None and existing is not rel_obj:
+                if not is_clean:
+                    for k, v in rel_obj.dirty_fields.items():
+                        setattr(existing, k, v)
+                    if existing.dirty_fields:
+                        self._dirty_rels.add(existing)
+                existing._attach_session(self)
+                return existing
+            self._rel_identity_map[rel_key] = rel_obj
+            if not is_clean and rel_obj.dirty_fields:
+                self._dirty_rels.add(rel_obj)
+
+        rel_obj._attach_session(self)
+        return rel_obj
+
     def register(
         self, node: _ModelT, key_field: str | None = None, is_clean: bool = False
     ) -> _ModelT:
-        """Registers a node instance so :meth:`flush` can write it.
+        """Registers a node or relationship instance for tracking.
 
-        Registration is an explicit request and is kept even when the opt-in
-        identity map is disabled: :meth:`flush` still writes a registered new or
-        modified entity with a database MERGE. Only lookups and instance
-        deduplication through :meth:`get` / :meth:`get_node` require
-        ``enable_identity_map=True``.
+        For :class:`Node` instances, registration is an explicit request and is
+        kept even when the identity map is disabled: :meth:`flush` still writes
+        a registered new or modified node with a database MERGE. Only lookups
+        and instance deduplication through :meth:`get` / :meth:`get_node`
+        require ``enable_identity_map=True``.
+
+        For :class:`Relationship` instances, tracking is in-memory only
+        (deduplication in the relationship identity map and ``dirty_fields``
+        inspection): :meth:`flush` does not write standalone relationship
+        property mutations. Use relationship navigation ``connect()`` /
+        ``disconnect()``, :class:`Query`, or :meth:`bulk_create_relationships`
+        to persist relationships.
 
         To create entities without registering first, use ``Query.create(...)``
         or :meth:`bulk_create` / :meth:`bulk_upsert`.
 
         Args:
-            node: Node instance to track.
+            node: Node or Relationship instance to track.
             key_field: Unique primary key property name, given by attribute or
                 database property name. Defaults to the model's declared
-                `Field(primary_key=True)`, falling back to 'id'.
+                `Field(primary_key=True)`, falling back to 'id' for nodes.
             is_clean: Whether to clear dirty fields on the instance being
                 registered before registering it. When the identity map already
-                holds a different instance with the same key, that instance is
-                returned: with ``is_clean=False`` the incoming instance's
+                holds a different instance with the same identity, that instance
+                is returned: with ``is_clean=False`` the incoming instance's
                 pending edits are copied onto it; with ``is_clean=True`` it is
                 returned unchanged and its own pending edits are kept.
 
         Returns:
             The registered instance, or an existing tracked instance with the
             same identity when the identity map is enabled.
+
+        Raises:
+            VoyagerError: With code ``NO_ELEMENT_IDENTITY`` if registering a
+                relationship that lacks both a native element ID and a declared
+                ``Field(primary_key=True)``.
         """
+        if isinstance(node, Relationship):
+            return cast(
+                _ModelT,
+                self._register_rel_internal(
+                    node,
+                    key_field=key_field,
+                    is_clean=is_clean,
+                    raise_if_no_identity=True,
+                ),
+            )
+        if isinstance(node, Node):
+            return cast(
+                _ModelT,
+                self._register_node_internal(
+                    node,
+                    key_field=key_field,
+                    is_clean=is_clean,
+                    has_loaded_labels=(getattr(node, "_loaded_labels", None) is not None),
+                    allow_keyless_eid=False,
+                ),
+            )
         node_obj: Any = node
         if hasattr(node_obj, "_validate_for_save"):
             node_obj._validate_for_save()
-
         if is_clean and hasattr(node_obj, "clear_dirty"):
             node_obj.clear_dirty()
-
         resolved_key_field = self._resolve_key_field(
             type(node_obj), key_field, layer="session.register"
         )
@@ -2584,24 +3078,198 @@ class _SessionBase:
         )
         if key_val is None:
             return node
-
-        map_key = (type(node_obj), key_val)
-        if self._enable_identity_map:
-            existing = self._identity_map.get(map_key)
-            if existing is not None and existing is not node_obj:
-                if not is_clean and hasattr(node_obj, "dirty_fields"):
-                    for k, v in node_obj.dirty_fields.items():
-                        setattr(existing, k, v)
-                if hasattr(existing, "_attach_session"):
-                    existing._attach_session(self)
-                return cast(_ModelT, existing)
-            self._identity_map[map_key] = node_obj
-        else:
-            self._flush_registrations[map_key] = node_obj
-
+        self._flush_registrations[(type(node_obj), key_val)] = node_obj
         if hasattr(node_obj, "_attach_session"):
             node_obj._attach_session(self)
         return node
+
+    @overload
+    def hydrate(self, entity: GraphNode, *, model: type[_NodeT]) -> _NodeT: ...
+
+    @overload
+    def hydrate(self, entity: GraphNode, *, model: None = None) -> Node | GraphNode: ...
+
+    @overload
+    def hydrate(self, entity: GraphRelationship, *, model: type[_RelT]) -> _RelT: ...
+
+    @overload
+    def hydrate(
+        self, entity: GraphRelationship, *, model: None = None
+    ) -> Relationship | GraphRelationship: ...
+
+    def hydrate(
+        self,
+        entity: GraphNode | GraphRelationship,
+        *,
+        model: type[Node] | type[Relationship] | None = None,
+    ) -> Node | GraphNode | Relationship | GraphRelationship:
+        """Hydrates a raw :class:`GraphNode` or :class:`GraphRelationship` via schema binding.
+
+        Uses ``SchemaRegistry.resolve_signature`` to bind node label sets to the
+        most specific registered :class:`Node` subclass. Ties raise
+        :class:`AmbiguousModelError` unless ``model=...`` is explicitly supplied
+        as a tie override. Unmapped entities are returned untouched when
+        ``model`` is ``None``.
+
+        Args:
+            entity: Raw graph node or relationship returned by query execution.
+            model: Optional explicit model class override (required to resolve
+                ambiguous multi-label ties when no combined subclass exists).
+
+        Returns:
+            A hydrated, identity-mapped model instance, or the untouched raw
+            entity when no registered model matches and ``model`` is ``None``.
+        """
+        if isinstance(entity, GraphNode):
+            return self._hydrate_graph_node(entity, explicit_model=cast(type[Node] | None, model))
+        if isinstance(entity, GraphRelationship):
+            return self._hydrate_graph_relationship(
+                entity, explicit_model=cast(type[Relationship] | None, model)
+            )
+        raise TypeError(f"Expected GraphNode or GraphRelationship, got {type(entity).__name__}")
+
+    @staticmethod
+    def _resolve_target_node_class(
+        labels: frozenset[str] | set[str],
+        *,
+        requested_model: type[Node] | None = None,
+        explicit_model: type[Node] | None = None,
+        has_loaded_labels: bool = True,
+    ) -> type[Node] | None:
+        if explicit_model is not None and (
+            not isinstance(explicit_model, type)
+            or not issubclass(explicit_model, Node)
+            or explicit_model is Node
+        ):
+            raise TypeError(f"model override must be a Node subclass, got {explicit_model!r}")
+        if explicit_model is not None:
+            return explicit_model
+        if not has_loaded_labels:
+            return requested_model
+        registry = SchemaRegistry.global_registry()
+        binding = registry.resolve_signature(list(labels))
+        if binding is None:
+            return requested_model
+        bound_cls = _resolve_model_by_identity(binding.model_id, binding.name)
+        if bound_cls is None or not issubclass(bound_cls, Node):
+            return requested_model
+        if requested_model is not None and not issubclass(bound_cls, requested_model):
+            raise VoyagerError(
+                f"Loaded labels {sorted(labels)} resolved to "
+                f"{bound_cls.__name__}, which is not a subclass of "
+                f"{requested_model.__name__}. Subclass "
+                f"{requested_model.__name__}, call "
+                f"session.query({bound_cls.__name__}), or use "
+                "session.hydrate(node, model=...).",
+                code="BINDING_CONFLICT",
+                context={
+                    "requested_model": requested_model.__name__,
+                    "resolved_model": bound_cls.__name__,
+                    "labels": sorted(labels),
+                },
+            )
+        return bound_cls
+
+    def _hydrate_resolved_graph_node(
+        self,
+        entity: GraphNode,
+        resolved_cls: type[Node],
+        *,
+        has_loaded_labels: bool = True,
+    ) -> Node:
+        instance = resolved_cls.from_graph_node(entity)
+        if not has_loaded_labels:
+            instance._loaded_labels = None
+        instance.clear_dirty()
+        if self._enable_identity_map:
+            return self._register_node_internal(
+                instance,
+                key_field=_model_identity_key_field(resolved_cls),
+                is_clean=True,
+                has_loaded_labels=has_loaded_labels,
+                allow_keyless_eid=True,
+            )
+        instance._attach_session(self)
+        return instance
+
+    def _hydrate_graph_node(
+        self,
+        entity: GraphNode,
+        *,
+        requested_model: type[Node] | None = None,
+        explicit_model: type[Node] | None = None,
+        has_loaded_labels: bool = True,
+    ) -> Node | GraphNode:
+        resolved_cls = self._resolve_target_node_class(
+            entity.labels,
+            requested_model=requested_model,
+            explicit_model=explicit_model,
+            has_loaded_labels=has_loaded_labels,
+        )
+        if resolved_cls is None:
+            return entity
+        return self._hydrate_resolved_graph_node(
+            entity,
+            resolved_cls,
+            has_loaded_labels=has_loaded_labels,
+        )
+
+    def _hydrate_graph_relationship(
+        self,
+        entity: GraphRelationship,
+        *,
+        explicit_model: type[Relationship] | None = None,
+    ) -> Relationship | GraphRelationship:
+        target_cls: type[Relationship] | None = explicit_model
+        if target_cls is not None:
+            if (
+                not isinstance(target_cls, type)
+                or not issubclass(target_cls, Relationship)
+                or target_cls is Relationship
+            ):
+                raise TypeError(
+                    f"model override must be a Relationship subclass, got {target_cls!r}"
+                )
+        else:
+            registry = SchemaRegistry.global_registry()
+            candidates: list[type[Relationship]] = []
+            seen: set[type[Relationship]] = set()
+            for rel_schema in registry.relationship_schemas():
+                if rel_schema.get("type_name") != entity.type:
+                    continue
+                resolved = _resolve_model_by_identity(
+                    rel_schema.get("model_id"), rel_schema.get("name")
+                )
+                if (
+                    resolved is not None
+                    and issubclass(resolved, Relationship)
+                    and resolved is not Relationship
+                    and resolved not in seen
+                ):
+                    seen.add(resolved)
+                    candidates.append(resolved)
+            if not candidates:
+                return entity
+            if len(candidates) > 1:
+                names = sorted(c.__name__ for c in candidates)
+                raise AmbiguousModelError(
+                    f"Relationship type '{entity.type}' matches multiple models: "
+                    f"{', '.join(names)}. Pass model=... to session.hydrate() to disambiguate.",
+                    code="AMBIGUOUS_MODEL",
+                    context={"type": entity.type, "candidates": names},
+                )
+            target_cls = candidates[0]
+
+        instance = target_cls.from_graph_relationship(entity)
+        instance.clear_dirty()
+        if self._enable_identity_map:
+            return self._register_rel_internal(
+                instance,
+                is_clean=True,
+                raise_if_no_identity=False,
+            )
+        instance._attach_session(self)
+        return instance
 
     def _stage_relationship(self, operation: Any) -> None:
         """Stages a relationship connect/disconnect operation for the next flush."""
@@ -2631,7 +3299,17 @@ class _SessionBase:
             return None
         if key is None and kwargs:
             key = kwargs.get("id") if "id" in kwargs else next(iter(kwargs.values()))
-        return self._identity_map.get((model, key))
+        hashable_key = self._hashable_key(key)
+        if hashable_key is None:
+            return None
+        storage_label = getattr(model, "storage_label", model.__name__)
+        graph = self._graph_scope()
+        candidate = self._node_pk_index.get((graph, storage_label, hashable_key))
+        if candidate is None:
+            candidate = self._node_identity_map.get(("pk", graph, storage_label, hashable_key))
+        if candidate is not None and isinstance(candidate, model):
+            return cast(_ModelT, candidate)
+        return None
 
     def get(self, model: type[_ModelT], key: Any = None, **kwargs: Any) -> _ModelT | None:
         """Retrieves a tracked node instance from the Identity Map by key or kwargs (e.g. `id="alice_42"`).
@@ -2647,8 +3325,12 @@ class _SessionBase:
         return self.get_node(model, key=key, **kwargs)
 
     def clear(self) -> None:
-        """Clears all tracked entities from the Identity Map and flush registry."""
-        self._identity_map.clear()
+        """Clears all tracked entities from the Identity Maps and flush registry."""
+        self._node_identity_map.clear()
+        self._node_pk_index.clear()
+        self._rel_identity_map.clear()
+        self._dirty_nodes.clear()
+        self._dirty_rels.clear()
         self._flush_registrations.clear()
 
     def unit_of_work(self) -> UnitOfWork:
@@ -2668,7 +3350,7 @@ class _SessionBase:
                 "session.unit_of_work() has no effect because the identity map is disabled",
                 category=VoyagerTxWarning,
                 cause="UnitOfWork only tracks entities stored in the session identity map",
-                fix="Create the session with enable_identity_map=True to track and restore entities",
+                fix="Keep enable_identity_map=True (default) to track and restore entities",
                 stacklevel=3,
             )
         return UnitOfWork(session=self)
@@ -2687,21 +3369,30 @@ class _SessionBase:
             key_field: Explicit key property name applied to every model, or None
                 to use each model's declared primary key (falling back to 'id').
         """
-        tracked: dict[tuple[type[Any], Any], Any] = {}
+        tracked_by_id: dict[int, Any] = {}
         if self._enable_identity_map:
-            tracked.update(self._identity_map)
-        tracked.update(self._flush_registrations)
-        if not tracked:
+            for entity in self._dirty_nodes:
+                tracked_by_id[id(entity)] = entity
+            for entity in list(self._node_identity_map.values()):
+                tracked_by_id.setdefault(id(entity), entity)
+            for entity in list(self._node_pk_index.values()):
+                tracked_by_id.setdefault(id(entity), entity)
+        for entity in list(self._flush_registrations.values()):
+            if not isinstance(entity, Relationship):
+                tracked_by_id.setdefault(id(entity), entity)
+        if not tracked_by_id:
             return []
 
         dirty_by_model: dict[type[Any], list[Any]] = defaultdict(list)
-        for node in tracked.values():
+        for node in tracked_by_id.values():
             if hasattr(node, "dirty_fields") and node.dirty_fields:
                 dirty_by_model[type(node)].append(node)
 
         plans: list[tuple[type[Any], list[Any], BulkIngestionPlan]] = []
         for model_cls, nodes in dirty_by_model.items():
             for n in nodes:
+                if isinstance(n, Node):
+                    _check_stale_model_binding(n)
                 if hasattr(n, "_validate_for_save"):
                     n._validate_for_save()
             resolved_key_field = self._resolve_key_field(
@@ -3450,6 +4141,109 @@ class _SessionBase:
         )
 
 
+def _iter_bindable_node_subclasses(model_cls: type[Node]) -> list[type[Node]]:
+    """Returns registered Node subclasses of ``model_cls`` that can bind via resolve_signature."""
+    base_labels = set(getattr(model_cls, "class_labels", ()))
+    if not base_labels:
+        return []
+    registry = SchemaRegistry.global_registry()
+    seen: set[type[Node]] = set()
+    bindable: list[type[Node]] = []
+    queue = list(model_cls.__subclasses__())
+    while queue:
+        sub = queue.pop(0)
+        if sub in seen:
+            continue
+        seen.add(sub)
+        queue.extend(sub.__subclasses__())
+        if not issubclass(sub, Node) or sub is Node:
+            continue
+        sub_labels = set(getattr(sub, "class_labels", ()))
+        if (
+            len(sub_labels) > len(base_labels)
+            and base_labels.issubset(sub_labels)
+            and registry.get_node(_model_identity(sub)) is not None
+        ):
+            bindable.append(sub)
+    return bindable
+
+
+def _polymorphic_projection_plan(
+    model_cls: type[Node],
+    *,
+    include_subclasses: bool,
+) -> tuple[
+    tuple[tuple[str, str, str], ...],
+    dict[type[Node], tuple[tuple[str, str, str], ...]],
+]:
+    """Builds deduplicated projection columns and per-model column mappings."""
+    from voyager_ogm.relationships import _projection_columns
+
+    projected: list[tuple[str, str, str]] = []
+    by_attr_prop: dict[tuple[str, str], str] = {}
+    used_aliases: set[str] = set()
+    model_column_map: dict[type[Node], tuple[tuple[str, str, str], ...]] = {}
+
+    def _add_model_columns(cls: type[Node]) -> None:
+        cls_entries: list[tuple[str, str, str]] = []
+        for attr, prop_name in _projection_columns(cls):
+            key = (attr, prop_name)
+            alias = by_attr_prop.get(key)
+            if alias is None:
+                alias = attr
+                if alias in used_aliases:
+                    idx = 0
+                    while f"__voyager_col_{idx}_{attr}" in used_aliases:
+                        idx += 1
+                    alias = f"__voyager_col_{idx}_{attr}"
+                used_aliases.add(alias)
+                by_attr_prop[key] = alias
+                projected.append((attr, prop_name, alias))
+            cls_entries.append((attr, prop_name, alias))
+        model_column_map[cls] = tuple(cls_entries)
+
+    _add_model_columns(model_cls)
+    if include_subclasses:
+        for sub in _iter_bindable_node_subclasses(model_cls):
+            _add_model_columns(sub)
+    return tuple(projected), model_column_map
+
+
+def _pick_metadata_aliases(projected: Sequence[tuple[str, str, str]]) -> tuple[str, str]:
+    """Chooses collision-free aliases for internal element-ID and labels columns."""
+    used = {alias for _, _, alias in projected} | {prop for _, prop, _ in projected}
+    eid_alias = "__voyager_eid"
+    while eid_alias in used:
+        eid_alias = f"_{eid_alias}"
+    used.add(eid_alias)
+    labels_alias = "__voyager_labels"
+    while labels_alias in used:
+        labels_alias = f"_{labels_alias}"
+    return eid_alias, labels_alias
+
+
+def _needs_product_probe_for_metadata(session: object) -> bool:
+    """Returns whether a Cypher-family session must probe server product before emitting elementId."""
+    if getattr(session, "_is_explicit_mock", True):
+        return False
+    if getattr(session, "_server_product_probed", False):
+        return False
+    targets_falkor = getattr(session, "_targets_falkordb", None)
+    if callable(targets_falkor) and targets_falkor():
+        return False
+    dialect = str(getattr(session, "dialect", "") or "").strip().lower()
+    if dialect not in {"cypher", "cypher_25", "opencypher", "neo4j", "memgraph"}:
+        return False
+    scheme = getattr(session, "_uri_scheme", None)
+    if scheme in ("bolt", "bolt+s", "bolt+ssc", "neo4j", "neo4j+s", "neo4j+ssc"):
+        return True
+    if not getattr(session, "_bridge_is_placeholder", True) and isinstance(
+        getattr(session, "_bridge", None), (Neo4jBoltBridge, AsyncNeo4jBoltBridge)
+    ):
+        return True
+    return getattr(session, "_native_client", None) is not None
+
+
 def _model_bound_query(
     model_cls: type[Node],
 ) -> tuple[Query, type[Node], tuple[tuple[str, str], ...]]:
@@ -3476,13 +4270,64 @@ def _model_identity_key_field(model_cls: type[Node]) -> str | None:
     return None
 
 
+def _metadata_id_fn_for_session(session: object) -> str | None:
+    """Returns the native element ID function name for ``session``, or ``None``."""
+    targets_falkor = getattr(session, "_targets_falkordb", None)
+    if callable(targets_falkor) and targets_falkor():
+        return "id"
+    dialect = str(getattr(session, "dialect", "") or "").strip().lower()
+    if dialect in {"cypher", "cypher_25", "opencypher", "neo4j", "memgraph"}:
+        return "elementId"
+    if dialect in {"falkordb", "falkor", "age", "apache_age", "postgres_age"}:
+        return "id"
+    return None
+
+
+def _decode_metadata_labels(raw_labels: object) -> frozenset[str] | None:
+    """Decodes projected ``labels(n)`` values (including AGE agtype JSON strings)."""
+    if raw_labels is None:
+        return None
+    if isinstance(raw_labels, str):
+        try:
+            decoded = json.loads(raw_labels)
+        except (json.JSONDecodeError, ValueError):
+            return frozenset({raw_labels}) if raw_labels else frozenset()
+        raw_labels = decoded
+    if isinstance(raw_labels, (list, tuple, set, frozenset)):
+        return frozenset(str(lbl) for lbl in raw_labels)
+    return None
+
+
+def _decode_metadata_eid(
+    raw_eid: object, *, is_falkordb: bool, is_age: bool
+) -> tuple[str | None, int | str | None]:
+    """Splits a projected ``__voyager_eid`` column into ``(element_id, raw_id)``."""
+    if raw_eid is None:
+        return None, None
+    if is_age and isinstance(raw_eid, str):
+        try:
+            raw_eid = json.loads(raw_eid)
+        except (json.JSONDecodeError, ValueError):
+            pass
+    if isinstance(raw_eid, str) and not is_falkordb and not is_age:
+        return raw_eid, None
+    if isinstance(raw_eid, (int, str)):
+        return None, raw_eid
+    return None, str(raw_eid)
+
+
 def _hydrate_bound_model_rows(
     session: _SessionBase,
     model_cls: type[Node],
-    columns: tuple[tuple[str, str], ...],
+    columns: tuple[tuple[str, str, str], ...],
     records: Sequence[object],
+    *,
+    root_alias: str | None = None,
+    model_override: type[Node] | None = None,
+    model_column_map: Mapping[type[Node], tuple[tuple[str, str, str], ...]] | None = None,
+    metadata_aliases: tuple[str, str] = ("__voyager_eid", "__voyager_labels"),
 ) -> list[Node]:
-    """Hydrates projected model rows through ``Node.from_graph_node``.
+    """Hydrates projected model rows through ``ModelBinding`` and ``Node.from_graph_node``.
 
     On Cypher-family dialects (Neo4j, Memgraph, FalkorDB, Apache AGE, Relate)
     a projected ``None`` means the graph node has no such property, so the
@@ -3490,16 +4335,10 @@ def _hydrate_bound_model_rows(
     On SQL/PGQ and DuckPGQ dialects a SQL ``NULL`` column is an explicit value
     and is passed as ``None`` to ``Node.from_graph_node``, which preserves an
     explicit ``None`` (including over a default on a nullable field). Projected
-    values are handed to ``Node.from_graph_node`` exactly as
-    ``Session.execute`` returned them. Required-field validation, including a
-    null declared primary key, is left to ``Node.from_graph_node``. An existing
-    identity-mapped instance with the same key is returned unchanged; otherwise
-    the new instance is registered clean when the identity map is enabled.
-    Models without a primary key or ``id`` property, rows with a ``None`` key
-    value (such as a nullable ``id`` fallback), and rows read with the identity
-    map disabled are attached without registration.
+    values are handed to ``Node.from_graph_node`` as returned, and loaded labels
+    resolve through ``SchemaRegistry.resolve_signature`` when projected.
     """
-    from voyager_ogm.entities import GraphNode
+    from voyager_ogm.relationships import _projection_columns
 
     dialect = str(getattr(session, "dialect", "") or "").strip().lower()
     explicit_sql_nulls = dialect in {
@@ -3514,10 +4353,14 @@ def _hydrate_bound_model_rows(
         "duckpgq",
         "duck_pgq",
     }
-    labels = set(getattr(model_cls, "__labels__", ()) or (model_cls.__name__,))
-    key_field = _model_identity_key_field(model_cls)
-    identity_enabled = bool(getattr(session, "identity_map_enabled", False))
-    identity_map = getattr(session, "_identity_map", None) if identity_enabled else None
+    is_falkordb = bool(
+        callable(getattr(session, "_targets_falkordb", None)) and session._targets_falkordb()
+    ) or dialect in {"falkordb", "falkor"}
+    is_age = dialect in {"age", "apache_age", "postgres_age"}
+    target_fallback_cls = model_override or model_cls
+    fallback_labels = frozenset(target_fallback_cls.class_labels)
+    required_base_attrs = {attr for attr, _ in _projection_columns(model_cls)}
+    eid_alias, labels_alias = metadata_aliases
     context = f"Cannot hydrate {model_cls.__name__} from session.query()"
     hydrated: list[Node] = []
     for record in records:
@@ -3526,63 +4369,152 @@ def _hydrate_bound_model_rows(
                 f"{context}: expected each row to be a mapping, got {type(record).__name__}.",
                 code="SCHEMA_ERROR",
             )
-        lowered = {str(key).lower(): key for key in record if isinstance(key, str)}
-        raw: dict[str, Any] = {}
-        for attr, _prop_name in columns:
-            column = attr if attr in record else lowered.get(attr.lower())
-            if column is None:
-                available = ", ".join(sorted(str(key) for key in record)) or "<none>"
-                raise VoyagerError(
-                    f"{context}: record has no '{attr}' column (available columns: {available}).",
-                    code="SCHEMA_ERROR",
+        if not columns:
+            whole_entity = record.get(root_alias) if root_alias else None
+            if isinstance(whole_entity, GraphNode):
+                node_obj = session._hydrate_graph_node(
+                    whole_entity,
+                    requested_model=model_cls,
+                    explicit_model=model_override,
+                    has_loaded_labels=True,
                 )
+            else:
+                node_obj = session._hydrate_graph_node(
+                    GraphNode(labels=fallback_labels, properties={}),
+                    requested_model=model_cls,
+                    explicit_model=model_override,
+                    has_loaded_labels=False,
+                )
+            assert isinstance(node_obj, Node)
+            hydrated.append(node_obj)
+            continue
+
+        lowered = {str(key).lower(): key for key in record if isinstance(key, str)}
+        eid_col = eid_alias if eid_alias in record else lowered.get(eid_alias.lower())
+        labels_col = labels_alias if labels_alias in record else lowered.get(labels_alias.lower())
+        element_id, raw_id = _decode_metadata_eid(
+            record[eid_col] if eid_col is not None else None,
+            is_falkordb=is_falkordb,
+            is_age=is_age,
+        )
+        decoded_labels = (
+            _decode_metadata_labels(record[labels_col]) if labels_col is not None else None
+        )
+        has_loaded_labels = decoded_labels is not None
+        loaded_labels = decoded_labels if decoded_labels is not None else fallback_labels
+
+        resolved_cls = session._resolve_target_node_class(
+            loaded_labels,
+            requested_model=model_cls,
+            explicit_model=model_override,
+            has_loaded_labels=has_loaded_labels,
+        )
+        assert resolved_cls is not None
+
+        if model_column_map is not None and resolved_cls in model_column_map:
+            target_cols = model_column_map[resolved_cls]
+        else:
+            target_cols = tuple(
+                (attr, prop, attr) for attr, prop in _projection_columns(resolved_cls)
+            )
+
+        raw: dict[str, Any] = {}
+        strict_cols = model_override is not None or resolved_cls is model_cls
+        for attr, _prop_name, alias in target_cols:
+            column = alias if alias in record else lowered.get(alias.lower())
+            if column is None:
+                if strict_cols or attr in required_base_attrs:
+                    available = ", ".join(sorted(str(key) for key in record)) or "<none>"
+                    raise VoyagerError(
+                        f"{context}: record has no '{alias}' column (available columns: {available}).",
+                        code="SCHEMA_ERROR",
+                    )
+                continue
             raw[attr] = record[column]
         if explicit_sql_nulls:
             properties = dict(raw)
         else:
             properties = {attr: value for attr, value in raw.items() if value is not None}
-        instance = model_cls.from_graph_node(GraphNode(labels=labels, properties=properties))
-        if hasattr(instance, "clear_dirty"):
-            instance.clear_dirty()
-        key_value = instance.get(key_field) if key_field is not None else None
-        if identity_enabled and identity_map is not None and key_value is not None:
-            existing = identity_map.get((model_cls, key_value))
-            if existing is not None:
-                attach = getattr(existing, "_attach_session", None)
-                if callable(attach):
-                    attach(session)
-                hydrated.append(existing)
-                continue
-            registered = session.register(instance, key_field=key_field, is_clean=True)
-            attach = getattr(registered, "_attach_session", None)
-            if callable(attach):
-                attach(session)
-            hydrated.append(registered)
-        else:
-            attach = getattr(instance, "_attach_session", None)
-            if callable(attach):
-                attach(session)
-            hydrated.append(instance)
+
+        graph_node = GraphNode(
+            id=raw_id,
+            element_id=element_id,
+            labels=loaded_labels,
+            properties=properties,
+        )
+        node_obj = session._hydrate_resolved_graph_node(
+            graph_node,
+            resolved_cls,
+            has_loaded_labels=has_loaded_labels,
+        )
+        assert isinstance(node_obj, Node)
+        hydrated.append(node_obj)
     return hydrated
 
 
 class _BoundQueryBase(Generic[_T_Session, _RowT]):
     """Base query builder bound to an active database session for chaining."""
 
-    def __init__(self, session: _T_Session, target_or_query: object) -> None:
+    def __init__(
+        self,
+        session: _T_Session,
+        target_or_query: object,
+        *,
+        model: type[Node] | None = None,
+    ) -> None:
         self._session = session
         self._model_cls: type[Node] | None = None
-        self._model_columns: tuple[tuple[str, str], ...] = ()
+        self._model_override: type[Node] | None = None
+        self._base_columns: tuple[tuple[str, str], ...] = ()
+        self._model_columns: tuple[tuple[str, str, str], ...] = ()
+        self._model_column_map: dict[type[Node], tuple[tuple[str, str, str], ...]] = {}
         self._root_alias: str | None = None
         from voyager_ogm.query import Query
+
+        if model is not None:
+            if (
+                not isinstance(target_or_query, type)
+                or not issubclass(target_or_query, Node)
+                or target_or_query is Node
+            ):
+                raise VoyagerError(
+                    "model= override is only supported when querying a Node model class",
+                    code="INVALID_INPUT",
+                )
+            if not isinstance(model, type) or not issubclass(model, Node) or model is Node:
+                raise TypeError(f"model override must be a Node subclass, got {model!r}")
+            if not issubclass(model, target_or_query):
+                raise VoyagerError(
+                    f"Model override {model.__name__} is not a subclass of "
+                    f"{target_or_query.__name__}. Pass {target_or_query.__name__} or one "
+                    "of its subclasses as model=.",
+                    code="BINDING_CONFLICT",
+                    context={
+                        "requested_model": target_or_query.__name__,
+                        "override_model": model.__name__,
+                    },
+                )
 
         if isinstance(target_or_query, Query):
             self._query = target_or_query
         elif isinstance(target_or_query, type) and issubclass(target_or_query, Node):
-            query, model_cls, columns = _model_bound_query(target_or_query)
+            query, model_cls, base_columns = _model_bound_query(target_or_query)
             self._query = query
             self._model_cls = model_cls
-            self._model_columns = columns
+            self._model_override = model
+            target_for_base = model if model is not None else model_cls
+            from voyager_ogm.relationships import _projection_columns
+
+            self._base_columns = (
+                _projection_columns(target_for_base) if model is not None else base_columns
+            )
+            supports_labels = _metadata_id_fn_for_session(session) is not None
+            poly_cols, col_map = _polymorphic_projection_plan(
+                target_for_base,
+                include_subclasses=(model is None and supports_labels),
+            )
+            self._model_columns = poly_cols
+            self._model_column_map = col_map
             self._root_alias = model_cls.__name__.lower()
         elif isinstance(target_or_query, type):
             var = target_or_query.__name__.lower()
@@ -3591,29 +4523,63 @@ class _BoundQueryBase(Generic[_T_Session, _RowT]):
         else:
             self._query = Query.match(cast(Node, target_or_query))
 
+    def _metadata_aliases(self) -> tuple[str, str]:
+        return _pick_metadata_aliases(self._model_columns)
+
     @property
     def query(self) -> Query:
         """The underlying Query builder instance with any model projection applied."""
-        return self._materialize_query()
+        return self._materialize_query(include_identity_metadata=True)
 
-    def _materialize_query(self) -> Query:
+    def _materialize_query(self, *, include_identity_metadata: bool = True) -> Query:
         if self._model_cls is None:
             return self._query
         assert self._root_alias is not None
+        adopt = getattr(self._session, "_adopt_known_server_product", None)
+        if callable(adopt):
+            adopt()
         projected = self._query.clone()
+        if not include_identity_metadata:
+            if not self._base_columns:
+                projected.return_(self._root_alias)
+                return projected
+            projected._native.return_()
+            for attr, prop_name in self._base_columns:
+                projected._native.field(self._root_alias, prop_name, attr)
+            _set_query_hidden_columns(projected, ())
+            return projected
+
         if not self._model_columns:
             projected.return_(self._root_alias)
             return projected
         projected._native.return_()
-        for attr, prop_name in self._model_columns:
-            projected._native.field(self._root_alias, prop_name, attr)
+        for _attr, prop_name, alias in self._model_columns:
+            projected._native.field(self._root_alias, prop_name, alias)
+        meta_fn = _metadata_id_fn_for_session(self._session)
+        if meta_fn is not None:
+            eid_alias, labels_alias = self._metadata_aliases()
+            root_ident = IdentExpr(self._root_alias)
+            projected._native.select_expr(
+                FunctionExpr(meta_fn, [root_ident]).to_spec(),
+                eid_alias,
+            )
+            projected._native.select_expr(
+                FunctionExpr("labels", [root_ident]).to_spec(),
+                labels_alias,
+            )
+            _set_query_hidden_columns(projected, (eid_alias, labels_alias))
+        else:
+            _set_query_hidden_columns(projected, ())
         return projected
 
     def _spawn(self, query: Query) -> Self:
         """Spawns a new bound query instance of the same type."""
         spawned = self.__class__(self._session, query)
         spawned._model_cls = self._model_cls
+        spawned._model_override = self._model_override
+        spawned._base_columns = self._base_columns
         spawned._model_columns = self._model_columns
+        spawned._model_column_map = self._model_column_map
         spawned._root_alias = self._root_alias
         return spawned
 
@@ -3634,6 +4600,10 @@ class _BoundQueryBase(Generic[_T_Session, _RowT]):
                 self._model_cls,
                 self._model_columns,
                 records,
+                root_alias=self._root_alias,
+                model_override=self._model_override,
+                model_column_map=self._model_column_map,
+                metadata_aliases=self._metadata_aliases(),
             ),
         )
 
@@ -3675,6 +4645,7 @@ def _apply_return_items(
 ) -> Query:
     """Replaces a query's RETURN projection with explicit fields and aliases."""
     query._native.return_()
+    _set_query_hidden_columns(query, ())
     if distinct:
         query._native.distinct()
     for item in items:
@@ -3703,9 +4674,14 @@ class BoundQuery(_BoundQueryBase["Session", _RowT]):
         new_q = _apply_return_items(self._query, items, aliased_fields, distinct=distinct)
         return BoundQuery(self._session, new_q)
 
+    def _ensure_metadata_probed(self) -> None:
+        if self._model_cls is not None and _needs_product_probe_for_metadata(self._session):
+            self._session._probe_server_product_sync()
+
     def execute(self) -> ExecutionResult:
         """Executes the query synchronously against the session."""
-        return self._session.execute(self._materialize_query())
+        self._ensure_metadata_probed()
+        return self._session.execute(self._materialize_query(include_identity_metadata=False))
 
     def to_networkx(self, **kwargs: Any) -> Any:
         """Executes the query and exports the graph directly into NetworkX."""
@@ -3721,14 +4697,21 @@ class BoundQuery(_BoundQueryBase["Session", _RowT]):
 
     def all(self) -> list[_RowT]:
         """Executes the query and returns all records, hydrated as models for a model query."""
-        return self._hydrate_records(self.execute().all())
+        self._ensure_metadata_probed()
+        res = self._session._execute_for_hydration_sync(
+            self._materialize_query(include_identity_metadata=True)
+        )
+        return self._hydrate_records(res)
 
     def first(self) -> _RowT | None:
         """Executes the query and returns the first record or model instance, or None."""
-        record = self.execute().first()
-        if record is None:
+        self._ensure_metadata_probed()
+        res = self._session._execute_for_hydration_sync(
+            self._materialize_query(include_identity_metadata=True)
+        )
+        if not res:
             return None
-        return self._hydrate_records([record])[0]
+        return self._hydrate_records([res[0]])[0]
 
     def __iter__(self) -> Iterator[_RowT]:
         return iter(self.all())
@@ -3753,9 +4736,14 @@ class AsyncBoundQuery(_BoundQueryBase["AsyncSession", _RowT]):
         new_q = _apply_return_items(self._query, items, aliased_fields, distinct=distinct)
         return AsyncBoundQuery(self._session, new_q)
 
+    async def _ensure_metadata_probed(self) -> None:
+        if self._model_cls is not None and _needs_product_probe_for_metadata(self._session):
+            await self._session._probe_server_product_async()
+
     async def execute(self) -> ExecutionResult:
         """Executes the query asynchronously against the session."""
-        return await self._session.execute(self._materialize_query())
+        await self._ensure_metadata_probed()
+        return await self._session.execute(self._materialize_query(include_identity_metadata=False))
 
     async def to_networkx(self, **kwargs: Any) -> Any:
         """Executes the query and exports the graph directly into NetworkX."""
@@ -3774,16 +4762,21 @@ class AsyncBoundQuery(_BoundQueryBase["AsyncSession", _RowT]):
 
     async def all(self) -> list[_RowT]:
         """Executes the query and returns all records, hydrated as models for a model query."""
-        res = await self.execute()
-        return self._hydrate_records(res.all())
+        await self._ensure_metadata_probed()
+        res = await self._session._execute_for_hydration_async(
+            self._materialize_query(include_identity_metadata=True)
+        )
+        return self._hydrate_records(res)
 
     async def first(self) -> _RowT | None:
         """Executes the query and returns the first record or model instance, or None."""
-        res = await self.execute()
-        record = res.first()
-        if record is None:
+        await self._ensure_metadata_probed()
+        res = await self._session._execute_for_hydration_async(
+            self._materialize_query(include_identity_metadata=True)
+        )
+        if not res:
             return None
-        return self._hydrate_records([record])[0]
+        return self._hydrate_records([res[0]])[0]
 
 
 class Session(_SessionBase):
@@ -3844,10 +4837,11 @@ class Session(_SessionBase):
                 precompiled ``CompiledQuery`` objects are sent as written and are not AST-inspected.
                 A guarded literal whose server product is still unknown fails closed with
                 ``UNSUPPORTED_FEATURE`` asking for an explicit ``engine=`` instead of sending.
-            enable_identity_map: [Experimental] Opt-in flag to enable the hybrid Active Record & Data Mapper
-                Identity Map. When True, entities registered in this session are tracked via
-                weak references, enabling coalesced single-batch UNWIND flushes (eliminating N+1
-                network queries) and active record `.save()` ergonomics without memory leaks.
+            enable_identity_map: Enable the session identity map (defaults to True; pass
+                ``enable_identity_map=False`` or set ``VOYAGER_IDENTITY_MAP=false`` for stateless
+                reads). Entities registered or hydrated in this session are tracked by element
+                identity (with a ``(storage_label, primary_key)`` lookup index) for coalesced
+                single-batch UNWIND flushes and deduplicated object identity.
             optimize: Enable/disable AST query optimization, or specify level ('standard', 'aggressive', 'none', True, False).
                 If None, defaults to global config setting.
             optimization_level: Explicit optimization level ('standard', 'aggressive', 'none').
@@ -4052,7 +5046,20 @@ class Session(_SessionBase):
         return self._require_bridge("session.bridge")
 
     @overload
-    def query(self, target_or_query: type[_NodeT]) -> BoundQuery[_NodeT]: ...
+    def query(
+        self,
+        target_or_query: type[_NodeT],
+        *,
+        model: type[_OverrideNodeT],
+    ) -> BoundQuery[_OverrideNodeT]: ...
+
+    @overload
+    def query(
+        self,
+        target_or_query: type[_NodeT],
+        *,
+        model: None = None,
+    ) -> BoundQuery[_NodeT]: ...
 
     @overload
     def query(
@@ -4066,7 +5073,9 @@ class Session(_SessionBase):
     def query(
         self,
         target_or_query: type[_NodeT] | Query | Node | AliasProxy[_AliasT] | str | None,
-    ) -> BoundQuery[_NodeT] | BoundQuery[dict[str, object]]:
+        *,
+        model: type[_OverrideNodeT] | None = None,
+    ) -> BoundQuery[_NodeT] | BoundQuery[_OverrideNodeT] | BoundQuery[dict[str, object]]:
         """Creates a fluent query bound to this session for direct execution and export.
 
         Passing a ``Node`` model class projects its declared scalar columns and
@@ -4095,11 +5104,12 @@ class Session(_SessionBase):
 
         Args:
             target_or_query: Model class, model instance, alias proxy, variable name, None, or Query builder.
+            model: Optional explicit Node subclass override for ambiguous polymorphic label-set ties.
 
         Returns:
             BoundQuery builder with .where(), .return_(), .to_networkx(), and .execute() methods.
         """
-        return BoundQuery(self, target_or_query)
+        return BoundQuery(self, target_or_query, model=model)
 
     def transaction(
         self,
@@ -4152,6 +5162,7 @@ class Session(_SessionBase):
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
             query_or_statement, parameters, enforce_governance=True, dry_run=dry_run
         )
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         if not dry_run and self._is_postgres_sql_pgq_query(query_or_statement):
             self._ensure_tx_pgq_support_sync(tx)
         start_time = time.perf_counter()
@@ -4166,6 +5177,7 @@ class Session(_SessionBase):
                 parameters=params,
                 dry_run=True,
                 validated=self._input_validated(query_or_statement),
+                _hidden_columns=hidden_cols,
             )
             self._run_after_hooks_sync(stmt, result, (time.perf_counter() - start_time) * 1000.0)
             return result
@@ -4182,6 +5194,8 @@ class Session(_SessionBase):
             stmt,
             q_obj,
             parameters=params,
+            columns=compiled_cols,
+            _hidden_columns=hidden_cols,
         )
         self._run_after_hooks_sync(stmt, result, (time.perf_counter() - start_time) * 1000.0)
         return result
@@ -4198,7 +5212,8 @@ class Session(_SessionBase):
         bookmarks: tuple[str, ...] | None = None,
     ) -> pl.DataFrame:
         """Executes a query directly on the given transaction and returns Polars."""
-        stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         if self._is_postgres_sql_pgq_query(query_or_statement):
             self._ensure_tx_pgq_support_sync(tx)
         start_time = time.perf_counter()
@@ -4211,6 +5226,7 @@ class Session(_SessionBase):
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
+        result = _drop_hidden_polars(result, hidden_cols)
         return self._finish_columnar_hooks_sync(stmt, params, result, start_time)
 
     def _execute_to_arrow_on_transaction_sync(
@@ -4225,7 +5241,8 @@ class Session(_SessionBase):
         bookmarks: tuple[str, ...] | None = None,
     ) -> pa.Table:
         """Executes a query directly on the given transaction and returns Arrow."""
-        stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         if self._is_postgres_sql_pgq_query(query_or_statement):
             self._ensure_tx_pgq_support_sync(tx)
         start_time = time.perf_counter()
@@ -4238,7 +5255,11 @@ class Session(_SessionBase):
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
+        result = _drop_hidden_arrow(result, hidden_cols)
         return self._finish_columnar_hooks_sync(stmt, params, result, start_time)
+
+    def _execute_for_hydration_sync(self, query: Query) -> list[dict[str, Any]]:
+        return self._execute_sync_internal(query, keep_hidden_for_hydration=True).all()
 
     def execute(
         self,
@@ -4276,6 +5297,31 @@ class Session(_SessionBase):
         Returns:
             ExecutionResult containing rows, SQLAlchemy mappings/scalars access, and graph entity extraction.
         """
+        return self._execute_sync_internal(
+            query_or_statement,
+            parameters,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+            dry_run=dry_run,
+            read_only=read_only,
+            keep_hidden_for_hydration=False,
+        )
+
+    def _execute_sync_internal(
+        self,
+        query_or_statement: Query | CompiledQuery | str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        dry_run: bool = False,
+        read_only: bool | None = None,
+        keep_hidden_for_hydration: bool = False,
+    ) -> ExecutionResult:
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
             query_or_statement,
             parameters,
@@ -4283,6 +5329,8 @@ class Session(_SessionBase):
             read_only=read_only,
             dry_run=dry_run,
         )
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
+        result_hidden = frozenset() if keep_hidden_for_hydration else hidden_cols
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
             raise VoyagerError(
@@ -4320,9 +5368,15 @@ class Session(_SessionBase):
                     parameters=params,
                     dry_run=True,
                     validated=self._input_validated(query_or_statement),
+                    _hidden_columns=result_hidden,
+                )
+                hook_res = (
+                    self._after_hook_result(result, hidden_cols)
+                    if keep_hidden_for_hydration
+                    else result
                 )
                 self._run_after_hooks_sync(
-                    stmt, result, (time.perf_counter() - start_time) * 1000.0
+                    stmt, hook_res, (time.perf_counter() - start_time) * 1000.0
                 )
                 return result
             eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
@@ -4339,8 +5393,15 @@ class Session(_SessionBase):
                 stmt,
                 q_obj,
                 parameters=params,
+                columns=compiled_cols,
+                _hidden_columns=result_hidden,
             )
-            self._run_after_hooks_sync(stmt, result, (time.perf_counter() - start_time) * 1000.0)
+            hook_res = (
+                self._after_hook_result(result, hidden_cols)
+                if keep_hidden_for_hydration
+                else result
+            )
+            self._run_after_hooks_sync(stmt, hook_res, (time.perf_counter() - start_time) * 1000.0)
             return result
 
         db, to, meta, bms = self._resolve_call_options(
@@ -4362,8 +5423,14 @@ class Session(_SessionBase):
                 parameters=params,
                 dry_run=True,
                 validated=self._input_validated(query_or_statement),
+                _hidden_columns=result_hidden,
             )
-            self._run_after_hooks_sync(stmt, result, (time.perf_counter() - start_time) * 1000.0)
+            hook_res = (
+                self._after_hook_result(result, hidden_cols)
+                if keep_hidden_for_hydration
+                else result
+            )
+            self._run_after_hooks_sync(stmt, hook_res, (time.perf_counter() - start_time) * 1000.0)
             return result
 
         should_try_native = (
@@ -4407,7 +5474,13 @@ class Session(_SessionBase):
                         else self._native_client.execute_sync(stmt, params)
                     )
                 self._record_native_success()
-                result = self._native_execution_result(native_res, stmt, q_obj, parameters=params)
+                result = self._native_execution_result(
+                    native_res,
+                    stmt,
+                    q_obj,
+                    parameters=params,
+                    _hidden_columns=result_hidden,
+                )
             except Exception as e:
                 deferred_err, should_reraise = self._handle_native_exception(
                     e, explicit_timeout=(to is not None)
@@ -4415,8 +5488,13 @@ class Session(_SessionBase):
                 if should_reraise:
                     raise
             else:
+                hook_res = (
+                    self._after_hook_result(result, hidden_cols)
+                    if keep_hidden_for_hydration
+                    else result
+                )
                 self._run_after_hooks_sync(
-                    stmt, result, (time.perf_counter() - start_time) * 1000.0
+                    stmt, hook_res, (time.perf_counter() - start_time) * 1000.0
                 )
                 return result
             finally:
@@ -4457,11 +5535,16 @@ class Session(_SessionBase):
             statement=stmt,
             query=q_obj,
             dialect=self._dialect,
+            columns=_bridge_fallback_columns(raw_records, compiled_cols),
             summary=summary,
             last_bookmark=getattr(raw_records, "last_bookmark", None),
             parameters=params,
+            _hidden_columns=result_hidden,
         )
-        self._run_after_hooks_sync(stmt, result, (time.perf_counter() - start_time) * 1000.0)
+        hook_res = (
+            self._after_hook_result(result, hidden_cols) if keep_hidden_for_hydration else result
+        )
+        self._run_after_hooks_sync(stmt, hook_res, (time.perf_counter() - start_time) * 1000.0)
         return result
 
     def execute_to_polars(
@@ -4495,6 +5578,8 @@ class Session(_SessionBase):
             read_only=read_only,
             _prepared=(stmt, params, q_obj),
         )
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
+        result = _drop_hidden_polars(result, hidden_cols)
         return self._finish_columnar_hooks_sync(stmt, params, result, start_time)
 
     def _execute_to_polars_impl(
@@ -4690,6 +5775,8 @@ class Session(_SessionBase):
             read_only=read_only,
             _prepared=(stmt, params, q_obj),
         )
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
+        result = _drop_hidden_arrow(result, hidden_cols)
         return self._finish_columnar_hooks_sync(stmt, params, result, start_time)
 
     def _execute_to_arrow_impl(
@@ -4921,9 +6008,10 @@ class Session(_SessionBase):
         if fetch_size < 1:
             raise ValueError("fetch_size must be at least 1")
         _validate_stream_format(as_format)
-        stmt, params, _ = self._prepare_statement(
+        stmt, params, q_obj = self._prepare_statement(
             query_or_statement, parameters, read_only=read_only
         )
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
@@ -4976,6 +6064,8 @@ class Session(_SessionBase):
             )
             if hasattr(active_stream, "_on_finish"):
                 active_stream._on_finish = _on_stream_finish
+            if hidden_cols and hasattr(active_stream, "_hidden_columns"):
+                active_stream._hidden_columns = hidden_cols
             return active_stream
 
         db, to, meta, bms = self._resolve_call_options(
@@ -5041,6 +6131,7 @@ class Session(_SessionBase):
                     on_release=self._end_stream,
                     on_error=(_on_sync_stream_error if self._requested_backend == "auto" else None),
                     on_finish=_on_stream_finish,
+                    hidden_columns=hidden_cols,
                 )
                 self._begin_stream()
                 return self._track_stream(stream)
@@ -5080,6 +6171,7 @@ class Session(_SessionBase):
             as_format=as_format,
             on_release=self._end_stream,
             on_finish=_on_stream_finish,
+            hidden_columns=hidden_cols,
         )
         self._begin_stream()
         return self._track_stream(stream)
@@ -5477,6 +6569,8 @@ class Session(_SessionBase):
             for n in nodes:
                 if hasattr(n, "clear_dirty"):
                     n.clear_dirty()
+                if isinstance(n, Node):
+                    self._dirty_nodes.discard(n)
         self._flush_registrations.clear()
         self._last_relationship_results = []
         if self._pending_relationships:
@@ -5878,8 +6972,9 @@ class AsyncSession(_SessionBase):
                 precompiled ``CompiledQuery`` objects are sent as written and are not AST-inspected.
                 A guarded literal whose server product is still unknown fails closed with
                 ``UNSUPPORTED_FEATURE`` asking for an explicit ``engine=`` instead of sending.
-            enable_identity_map: [Experimental] Opt-in flag to enable the hybrid Active Record & Data Mapper
-                Identity Map with weak references and vectorized batch flushes.
+            enable_identity_map: Enable the session identity map (defaults to True; pass
+                ``enable_identity_map=False`` or set ``VOYAGER_IDENTITY_MAP=false`` for stateless
+                reads) with weak references and vectorized batch flushes.
             optimize: Enable/disable AST query optimization, or specify level ('standard', 'aggressive', 'none', True, False).
                 If None, defaults to global config setting.
             optimization_level: Explicit optimization level ('standard', 'aggressive', 'none').
@@ -6023,7 +7118,20 @@ class AsyncSession(_SessionBase):
         return self._require_bridge("session.bridge")
 
     @overload
-    def query(self, target_or_query: type[_NodeT]) -> AsyncBoundQuery[_NodeT]: ...
+    def query(
+        self,
+        target_or_query: type[_NodeT],
+        *,
+        model: type[_OverrideNodeT],
+    ) -> AsyncBoundQuery[_OverrideNodeT]: ...
+
+    @overload
+    def query(
+        self,
+        target_or_query: type[_NodeT],
+        *,
+        model: None = None,
+    ) -> AsyncBoundQuery[_NodeT]: ...
 
     @overload
     def query(
@@ -6037,7 +7145,13 @@ class AsyncSession(_SessionBase):
     def query(
         self,
         target_or_query: type[_NodeT] | Query | Node | AliasProxy[_AliasT] | str | None,
-    ) -> AsyncBoundQuery[_NodeT] | AsyncBoundQuery[dict[str, object]]:
+        *,
+        model: type[_OverrideNodeT] | None = None,
+    ) -> (
+        AsyncBoundQuery[_NodeT]
+        | AsyncBoundQuery[_OverrideNodeT]
+        | AsyncBoundQuery[dict[str, object]]
+    ):
         """Creates a fluent async query bound to this session for direct execution and export.
 
         Passing a ``Node`` model class projects its declared scalar columns and
@@ -6066,11 +7180,12 @@ class AsyncSession(_SessionBase):
 
         Args:
             target_or_query: Model class, model instance, alias proxy, variable name, None, or Query builder.
+            model: Optional explicit Node subclass override for ambiguous polymorphic label-set ties.
 
         Returns:
             AsyncBoundQuery builder with .where(), .return_(), .to_networkx(), and .execute() methods.
         """
-        return AsyncBoundQuery(self, target_or_query)
+        return AsyncBoundQuery(self, target_or_query, model=model)
 
     def transaction(
         self,
@@ -6122,6 +7237,7 @@ class AsyncSession(_SessionBase):
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
             query_or_statement, parameters, enforce_governance=True, dry_run=dry_run
         )
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         if not dry_run and self._is_postgres_sql_pgq_query(query_or_statement):
             await self._ensure_tx_pgq_support(tx)
         start_time = time.perf_counter()
@@ -6136,6 +7252,7 @@ class AsyncSession(_SessionBase):
                 parameters=params,
                 dry_run=True,
                 validated=self._input_validated(query_or_statement),
+                _hidden_columns=hidden_cols,
             )
             await self._run_after_hooks_async(
                 stmt, result, (time.perf_counter() - start_time) * 1000.0
@@ -6149,7 +7266,15 @@ class AsyncSession(_SessionBase):
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
-        result = self._format_tx_result(tx, tx_result, stmt, q_obj, parameters=params)
+        result = self._format_tx_result(
+            tx,
+            tx_result,
+            stmt,
+            q_obj,
+            parameters=params,
+            columns=compiled_cols,
+            _hidden_columns=hidden_cols,
+        )
         await self._run_after_hooks_async(stmt, result, (time.perf_counter() - start_time) * 1000.0)
         return result
 
@@ -6166,7 +7291,8 @@ class AsyncSession(_SessionBase):
     ) -> pl.DataFrame:
         """Executes a query directly on the given async transaction and returns Polars."""
         await self._ensure_compile_engine_probed(query_or_statement)
-        stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         if self._is_postgres_sql_pgq_query(query_or_statement):
             await self._ensure_tx_pgq_support(tx)
         start_time = time.perf_counter()
@@ -6179,6 +7305,7 @@ class AsyncSession(_SessionBase):
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
+        result = _drop_hidden_polars(result, hidden_cols)
         return await self._finish_columnar_hooks_async(stmt, params, result, start_time)
 
     async def _execute_to_arrow_on_transaction(
@@ -6194,7 +7321,8 @@ class AsyncSession(_SessionBase):
     ) -> pa.Table:
         """Executes a query directly on the given async transaction and returns Arrow."""
         await self._ensure_compile_engine_probed(query_or_statement)
-        stmt, params, _ = self._prepare_statement(query_or_statement, parameters)
+        stmt, params, q_obj = self._prepare_statement(query_or_statement, parameters)
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
         if self._is_postgres_sql_pgq_query(query_or_statement):
             await self._ensure_tx_pgq_support(tx)
         start_time = time.perf_counter()
@@ -6207,6 +7335,7 @@ class AsyncSession(_SessionBase):
             tx_metadata=tx_metadata,
             bookmarks=bookmarks,
         )
+        result = _drop_hidden_arrow(result, hidden_cols)
         return await self._finish_columnar_hooks_async(stmt, params, result, start_time)
 
     async def _open_async_tx_stream_source(
@@ -6262,6 +7391,10 @@ class AsyncSession(_SessionBase):
             )
         )
 
+    async def _execute_for_hydration_async(self, query: Query) -> list[dict[str, Any]]:
+        res = await self._execute_async_internal(query, keep_hidden_for_hydration=True)
+        return res.all()
+
     async def execute(
         self,
         query_or_statement: Query | CompiledQuery | str,
@@ -6298,6 +7431,31 @@ class AsyncSession(_SessionBase):
         Returns:
             ExecutionResult containing rows, SQLAlchemy mappings/scalars access, and graph entity extraction.
         """
+        return await self._execute_async_internal(
+            query_or_statement,
+            parameters,
+            database=database,
+            timeout=timeout,
+            tx_metadata=tx_metadata,
+            bookmarks=bookmarks,
+            dry_run=dry_run,
+            read_only=read_only,
+            keep_hidden_for_hydration=False,
+        )
+
+    async def _execute_async_internal(
+        self,
+        query_or_statement: Query | CompiledQuery | str,
+        parameters: dict[str, Any] | None = None,
+        *,
+        database: str | None = None,
+        timeout: float | None = None,
+        tx_metadata: Mapping[str, Any] | None = None,
+        bookmarks: Sequence[str] | None = None,
+        dry_run: bool = False,
+        read_only: bool | None = None,
+        keep_hidden_for_hydration: bool = False,
+    ) -> ExecutionResult:
         await self._ensure_compile_engine_probed(query_or_statement, dry_run=dry_run)
         stmt, params, q_obj, compiled_cols = self._prepare_execution(
             query_or_statement,
@@ -6306,6 +7464,8 @@ class AsyncSession(_SessionBase):
             read_only=read_only,
             dry_run=dry_run,
         )
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
+        result_hidden = frozenset() if keep_hidden_for_hydration else hidden_cols
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
             raise VoyagerError(
@@ -6343,9 +7503,15 @@ class AsyncSession(_SessionBase):
                     parameters=params,
                     dry_run=True,
                     validated=self._input_validated(query_or_statement),
+                    _hidden_columns=result_hidden,
+                )
+                hook_res = (
+                    self._after_hook_result(result, hidden_cols)
+                    if keep_hidden_for_hydration
+                    else result
                 )
                 await self._run_after_hooks_async(
-                    stmt, result, (time.perf_counter() - start_time) * 1000.0
+                    stmt, hook_res, (time.perf_counter() - start_time) * 1000.0
                 )
                 return result
             eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
@@ -6357,9 +7523,22 @@ class AsyncSession(_SessionBase):
                 tx_metadata=meta,
                 bookmarks=bms,
             )
-            result = self._format_tx_result(active, tx_result, stmt, q_obj, parameters=params)
+            result = self._format_tx_result(
+                active,
+                tx_result,
+                stmt,
+                q_obj,
+                parameters=params,
+                columns=compiled_cols,
+                _hidden_columns=result_hidden,
+            )
+            hook_res = (
+                self._after_hook_result(result, hidden_cols)
+                if keep_hidden_for_hydration
+                else result
+            )
             await self._run_after_hooks_async(
-                stmt, result, (time.perf_counter() - start_time) * 1000.0
+                stmt, hook_res, (time.perf_counter() - start_time) * 1000.0
             )
             return result
 
@@ -6382,9 +7561,15 @@ class AsyncSession(_SessionBase):
                 parameters=params,
                 dry_run=True,
                 validated=self._input_validated(query_or_statement),
+                _hidden_columns=result_hidden,
+            )
+            hook_res = (
+                self._after_hook_result(result, hidden_cols)
+                if keep_hidden_for_hydration
+                else result
             )
             await self._run_after_hooks_async(
-                stmt, result, (time.perf_counter() - start_time) * 1000.0
+                stmt, hook_res, (time.perf_counter() - start_time) * 1000.0
             )
             return result
 
@@ -6429,7 +7614,13 @@ class AsyncSession(_SessionBase):
                         else self._native_client.execute(stmt, params)
                     )
                 self._record_native_success()
-                result = self._native_execution_result(native_res, stmt, q_obj, parameters=params)
+                result = self._native_execution_result(
+                    native_res,
+                    stmt,
+                    q_obj,
+                    parameters=params,
+                    _hidden_columns=result_hidden,
+                )
             except Exception as e:
                 deferred_err, should_reraise = self._handle_native_exception(
                     e, explicit_timeout=(to is not None)
@@ -6437,8 +7628,13 @@ class AsyncSession(_SessionBase):
                 if should_reraise:
                     raise
             else:
+                hook_res = (
+                    self._after_hook_result(result, hidden_cols)
+                    if keep_hidden_for_hydration
+                    else result
+                )
                 await self._run_after_hooks_async(
-                    stmt, result, (time.perf_counter() - start_time) * 1000.0
+                    stmt, hook_res, (time.perf_counter() - start_time) * 1000.0
                 )
                 return result
             finally:
@@ -6478,11 +7674,18 @@ class AsyncSession(_SessionBase):
             statement=stmt,
             query=q_obj,
             dialect=self._dialect,
+            columns=_bridge_fallback_columns(raw_records, compiled_cols),
             summary=summary,
             last_bookmark=getattr(raw_records, "last_bookmark", None),
             parameters=params,
+            _hidden_columns=result_hidden,
         )
-        await self._run_after_hooks_async(stmt, result, (time.perf_counter() - start_time) * 1000.0)
+        hook_res = (
+            self._after_hook_result(result, hidden_cols) if keep_hidden_for_hydration else result
+        )
+        await self._run_after_hooks_async(
+            stmt, hook_res, (time.perf_counter() - start_time) * 1000.0
+        )
         return result
 
     @_mark_coroutine_function
@@ -6522,6 +7725,8 @@ class AsyncSession(_SessionBase):
                     read_only=read_only,
                     _prepared=(stmt, params, q_obj),
                 )
+                hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
+                result = _drop_hidden_polars(result, hidden_cols)
                 return await self._finish_columnar_hooks_async(stmt, params, result, start_time)
 
         return _run()
@@ -6727,6 +7932,8 @@ class AsyncSession(_SessionBase):
             read_only=read_only,
             _prepared=(stmt, params, q_obj),
         )
+        hidden_cols = _hidden_columns_for(q_obj) or _hidden_columns_for(query_or_statement)
+        result = _drop_hidden_arrow(result, hidden_cols)
         return await self._finish_columnar_hooks_async(stmt, params, result, start_time)
 
     async def _execute_to_arrow_impl(
@@ -6959,14 +8166,16 @@ class AsyncSession(_SessionBase):
         _validate_stream_format(as_format)
         active = self._active_transaction
         defer_engine_probe = self._needs_async_engine_probe(query_or_statement)
+        hidden_cols = _hidden_columns_for(query_or_statement)
         if defer_engine_probe:
             stmt = query_or_statement if isinstance(query_or_statement, str) else ""
             params: dict[str, object] = dict(parameters) if parameters else {}
             ensure_pgq = False
         else:
-            stmt, params, _ = self._prepare_statement(
+            stmt, params, q_obj = self._prepare_statement(
                 query_or_statement, parameters, read_only=read_only
             )
+            hidden_cols = _hidden_columns_for(q_obj) or hidden_cols
             ensure_pgq = self._is_postgres_sql_pgq_query(query_or_statement)
         per_call_read_only = read_only is True and not self._read_only
         if per_call_read_only and self._native_client is None:
@@ -7010,7 +8219,7 @@ class AsyncSession(_SessionBase):
             )
             eff_to = to if to is not None else getattr(active, "_effective_timeout", None)
             if not defer_engine_probe:
-                return active._stream_prepared(
+                active_stream = active._stream_prepared(
                     stmt,
                     params,
                     fetch_size=fetch_size,
@@ -7023,6 +8232,9 @@ class AsyncSession(_SessionBase):
                     before_hook=_on_stream_before,
                     after_hook=_on_stream_finish,
                 )
+                if hidden_cols and hasattr(active_stream, "_hidden_columns"):
+                    active_stream._hidden_columns = hidden_cols
+                return active_stream
             active_stream_holder: list[AsyncResultStream] = []
 
             async def active_tx_opener() -> object:
@@ -7060,6 +8272,7 @@ class AsyncSession(_SessionBase):
                     else None
                 ),
                 on_finish=_on_stream_finish,
+                hidden_columns=hidden_cols,
             )
             active_stream_holder.append(stream)
             return self._track_stream(stream)
@@ -7189,6 +8402,7 @@ class AsyncSession(_SessionBase):
             on_error=(_on_native_stream_error if self._requested_backend == "auto" else None),
             on_cancel=_on_stream_cancel,
             on_finish=_on_stream_finish,
+            hidden_columns=hidden_cols,
         )
         stream_holder.append(stream)
         return self._track_stream(stream)
@@ -7602,6 +8816,8 @@ class AsyncSession(_SessionBase):
             for n in nodes:
                 if hasattr(n, "clear_dirty"):
                     n.clear_dirty()
+                if isinstance(n, Node):
+                    self._dirty_nodes.discard(n)
         self._flush_registrations.clear()
         self._last_relationship_results = []
         if self._pending_relationships:

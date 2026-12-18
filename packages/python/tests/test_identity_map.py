@@ -7,7 +7,7 @@ import gc
 import pytest
 from conftest import get_test_host
 from voyager_ogm.bridge import MockBridge
-from voyager_ogm.models import Field, Mapped, Node
+from voyager_ogm.models import Field, Mapped, Node, node
 from voyager_ogm.session import AsyncSession, Session
 
 
@@ -29,18 +29,34 @@ class Company(Node):
 
 
 class TestIdentityMapBasics:
-    """Verifies default disabled state, opt-in activation, and registration."""
+    """Verifies default enabled state, opt-out disabling, and registration."""
 
-    def test_default_disabled(self) -> None:
-        """By default, Identity Map is disabled to guarantee zero memory overhead."""
+    def test_default_enabled(self) -> None:
+        """By default, Identity Map is enabled on Session and AsyncSession."""
         session = Session()
+        assert session.identity_map_enabled
+        async_session = AsyncSession()
+        assert async_session.identity_map_enabled
+
+        p = Person(id="p1", name="Alice", age=30)
+        registered = session.register(p)
+        assert registered is p
+        assert session.get_node(Person, "p1") is p
+        results = session.flush()
+        assert len(results) == 1
+        assert results[0].total_records == 1
+        assert p.dirty_fields == {}
+
+    def test_opt_out_disabled(self) -> None:
+        """When enable_identity_map=False, lookups are disabled while register()+flush() still writes."""
+        session = Session(enable_identity_map=False)
         assert not session.identity_map_enabled
 
         p = Person(id="p1", name="Alice", age=30)
         registered = session.register(p)
         assert registered is p
         # Lookups need the identity map, but an explicit registration is still
-        # flushed as a write on the default session.
+        # flushed as a write when disabled.
         assert session.get_node(Person, "p1") is None
         results = session.flush()
         assert len(results) == 1
@@ -257,16 +273,24 @@ class TestActiveRecordErgonomics:
         assert p.save() is None
 
 
+@node(labels=["WeakLoopUser294b"])
+class _WeakLoopUser294b(Node):
+    id: Mapped[str] = Field(primary_key=True)
+    name: Mapped[str] = Field()
+    age: Mapped[int] = Field(default=0)
+    salary: Mapped[float] = Field(default=0.0)
+
+
 class TestWeakRefMemoryReclaim:
-    """Verifies that tracked entities are automatically freed by Python GC."""
+    """Verifies that clean entities are freed by GC while dirty entities stay retained until flush."""
 
     def test_weakref_garbage_collection(self) -> None:
-        """When user code drops entity references, identity map automatically purges them."""
+        """When user code drops clean entity references, identity map automatically purges them."""
         session = Session(enable_identity_map=True)
 
         def create_and_register() -> None:
             p = Person(id="temp_p1", name="Temp", age=20)
-            session.register(p)
+            session.register(p, is_clean=True)
             assert session.get_node(Person, "temp_p1") is not None
 
         create_and_register()
@@ -274,6 +298,54 @@ class TestWeakRefMemoryReclaim:
 
         # After out-of-scope and gc, weakref is automatically reclaimed
         assert session.get_node(Person, "temp_p1") is None
+
+    def test_dirty_entity_retained_until_flush_then_reclaimed(self) -> None:
+        """Dirty entities stay strongly retained until flush() clears them, then GC reclaims them."""
+        bridge = MockBridge()
+        session = Session(bridge=bridge, dialect="cypher", enable_identity_map=True)
+
+        def create_and_mutate() -> None:
+            p = Person(id="dirty_p1", name="Temp", age=20)
+            session.register(p)
+            assert session.get_node(Person, "dirty_p1") is p
+
+        create_and_mutate()
+        gc.collect()
+        # Strong _dirty_nodes ref prevents dropping unflushed edits
+        assert session.get_node(Person, "dirty_p1") is not None
+
+        results = session.flush()
+        assert len(results) == 1
+        assert results[0].total_records == 1
+        gc.collect()
+        assert session.get_node(Person, "dirty_p1") is None
+
+    def test_long_read_loop_has_no_memory_growth(self) -> None:
+        """Streaming many clean entities through the identity map allows GC reclamation."""
+        bridge = MockBridge()
+        session = Session(bridge=bridge, dialect="cypher", enable_identity_map=True)
+
+        for idx in range(500):
+            bridge.queue_result(
+                [
+                    {
+                        "id": f"loop_{idx}",
+                        "name": f"User {idx}",
+                        "age": idx,
+                        "salary": 0.0,
+                        "__voyager_eid": f"4:1:{idx}",
+                        "__voyager_labels": ["WeakLoopUser294b"],
+                    }
+                ]
+            )
+            rows = session.query(_WeakLoopUser294b).all()
+            assert len(rows) == 1
+            del rows
+
+        gc.collect()
+        assert len(session._node_identity_map) == 0
+        assert len(session._node_pk_index) == 0
+        assert len(session._dirty_nodes) == 0
 
 
 class TestAsyncSessionIdentityMap:

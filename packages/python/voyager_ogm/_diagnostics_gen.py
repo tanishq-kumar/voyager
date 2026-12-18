@@ -68,6 +68,9 @@ ERROR_CODES: frozenset[str] = frozenset(
         "NON_INTERACTIVE_PROMPT",
         "SCHEMA_VALIDATION_ERROR",
         "FIELD_CONSTRAINT_ERROR",
+        "NO_ELEMENT_IDENTITY",
+        "STALE_MODEL_BINDING",
+        "BINDING_CONFLICT",
         "DUCKDB_MULTISTATEMENT_PARAMS",
         "INVALID_INPUT",
     }

@@ -423,7 +423,12 @@ def _add_pgq_endpoint_nodes(nodes: list[Any], rels: list[Any]) -> None:
         for label in _relationship_endpoint_labels(rel):
             if not label or label in known:
                 continue
-            endpoint = registry.get_node_by_label(label) or registry.get_node(label)
+            binding = registry.resolve_signature([label])
+            endpoint = (
+                registry.get_node(binding.model_id or binding.name)
+                if binding is not None
+                else registry.get_node(label)
+            )
             if endpoint is not None:
                 nodes.append(endpoint)
                 known.add(label)

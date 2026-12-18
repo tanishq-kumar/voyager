@@ -253,7 +253,8 @@ def test_model_query_without_primary_key_or_id_hydrates_without_registration() -
     assert isinstance(rows[0], ModelQueryNoKey)
     assert rows[0].text == "note"
     assert rows[0].dirty_fields == {}
-    assert session._identity_map == {}
+    assert session._node_identity_map == {}
+    assert session._node_pk_index == {}
     assert session._flush_registrations == {}
     assert session.get(ModelQueryNoKey, "note") is None
 
@@ -385,7 +386,9 @@ def test_model_query_query_property_does_not_mutate_bound_builder() -> None:
     bound = session.query(ModelQueryPerson)
     compiled = bound.query.compile("cypher")
     assert compiled.statement.endswith(
-        "RETURN modelqueryperson.id AS id, modelqueryperson.name AS name, modelqueryperson.age AS age"
+        "RETURN modelqueryperson.id AS id, modelqueryperson.name AS name, "
+        "modelqueryperson.age AS age, elementId(modelqueryperson) AS __voyager_eid, "
+        "labels(modelqueryperson) AS __voyager_labels"
     )
 
     rows = bound.where(ModelQueryPerson.name == "Ada").all()
@@ -472,7 +475,8 @@ def test_model_query_nullable_id_fallback_hydrates_unregistered() -> None:
     assert rows[0].id is None
     assert rows[0].text == "hello"
     assert rows[0].dirty_fields == {}
-    assert session._identity_map == {}
+    assert session._node_identity_map == {}
+    assert session._node_pk_index == {}
     assert session._flush_registrations == {}
 
 

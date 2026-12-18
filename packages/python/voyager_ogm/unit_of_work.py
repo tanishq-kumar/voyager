@@ -19,29 +19,35 @@ if TYPE_CHECKING:
     from types import TracebackType
 
 _unit_of_work_counter = itertools.count(1)
+_UNSET = object()
 
 
 @dataclass
 class _EntitySnapshot:
     """Captured in-memory state of one entity tracked by a unit of work.
 
-    ``identity_key`` and ``registry_key`` record where the entity was tracked
-    before the snapshot was taken. Restoring a snapshot reinstates exactly those
-    lookups, so an entity registered inside a transaction is not left behind
-    after a rollback.
+    ``node_identity_key``, ``pk_index_key``, ``rel_identity_key``, and
+    ``registry_key`` record where the entity was tracked before the snapshot was
+    taken. Restoring a snapshot reinstates exactly those lookups, so an entity
+    registered inside a transaction is not left behind after a rollback.
     """
 
     entity: Any
     values: dict[str, Any] | None
     dirty_fields: dict[str, Any] | None
-    identity_key: tuple[type[Any], Any] | None = None
-    registry_key: tuple[type[Any], Any] | None = None
+    node_identity_key: tuple[object, ...] | None = None
+    pk_index_key: tuple[object, ...] | None = None
+    rel_identity_key: tuple[object, ...] | None = None
+    registry_key: tuple[object, ...] | None = None
+    element_id: Any = _UNSET
+    raw_id: Any = _UNSET
+    loaded_labels: Any = _UNSET
 
 
 _Snapshot = dict[int, _EntitySnapshot]
 
 
-def _key_for_value(mapping: Any, entity: Any) -> tuple[type[Any], Any] | None:
+def _key_for_value(mapping: Any, entity: Any) -> tuple[object, ...] | None:
     """Returns the mapping key that currently holds ``entity`` by identity."""
     for key, candidate in list(mapping.items()):
         if candidate is entity:
@@ -289,24 +295,39 @@ class UnitOfWork:
             entity=entity,
             values=_copy_mapping(values) if isinstance(values, dict) else None,
             dirty_fields=(_copy_mapping(dirty_fields) if isinstance(dirty_fields, dict) else None),
-            identity_key=_key_for_value(self._session._identity_map, entity),
+            node_identity_key=_key_for_value(self._session._node_identity_map, entity),
+            pk_index_key=_key_for_value(self._session._node_pk_index, entity),
+            rel_identity_key=_key_for_value(self._session._rel_identity_map, entity),
             registry_key=_key_for_value(self._session._flush_registrations, entity),
+            element_id=getattr(entity, "_element_id", _UNSET),
+            raw_id=getattr(entity, "_raw_id", _UNSET),
+            loaded_labels=getattr(entity, "_loaded_labels", _UNSET),
         )
 
     def _capture_snapshot(self) -> _Snapshot:
         """Captures session entities, their dirty fields and their lookups."""
         snapshot: _Snapshot = {}
-        for entity in list(self._session._identity_map.values()):
+        for entity in list(self._session._node_identity_map.values()):
             snapshot[id(entity)] = self._capture_entity(entity)
+        for entity in list(self._session._node_pk_index.values()):
+            snapshot.setdefault(id(entity), self._capture_entity(entity))
+        for entity in list(self._session._rel_identity_map.values()):
+            snapshot.setdefault(id(entity), self._capture_entity(entity))
         for entity in list(self._session._flush_registrations.values()):
             snapshot.setdefault(id(entity), self._capture_entity(entity))
         return snapshot
 
     def _restore_snapshot(self, snapshot: _Snapshot) -> None:
         """Restores session entities, flush registrations and staged relationships."""
-        identity_map = self._session._identity_map
-        restored_identity: dict[tuple[type[Any], Any], Any] = {}
-        restored_registrations: dict[tuple[type[Any], Any], Any] = {}
+        node_map = self._session._node_identity_map
+        pk_index = self._session._node_pk_index
+        rel_map = self._session._rel_identity_map
+        restored_nodes: dict[tuple[object, ...], Any] = {}
+        restored_pk_index: dict[tuple[object, ...], Any] = {}
+        restored_rels: dict[tuple[object, ...], Any] = {}
+        restored_registrations: dict[tuple[object, ...], Any] = {}
+        dirty_nodes: set[Any] = set()
+        dirty_rels: set[Any] = set()
 
         for entity_snapshot in snapshot.values():
             entity = entity_snapshot.entity
@@ -314,15 +335,41 @@ class UnitOfWork:
                 entity._values = _copy_mapping(entity_snapshot.values)
             if entity_snapshot.dirty_fields is not None:
                 entity._dirty_fields = _copy_mapping(entity_snapshot.dirty_fields)
-            if entity_snapshot.identity_key is not None:
-                restored_identity[entity_snapshot.identity_key] = entity
+            if entity_snapshot.element_id is not _UNSET:
+                entity._element_id = entity_snapshot.element_id
+            if entity_snapshot.raw_id is not _UNSET:
+                entity._raw_id = entity_snapshot.raw_id
+            if entity_snapshot.loaded_labels is not _UNSET:
+                entity._loaded_labels = entity_snapshot.loaded_labels
+            if entity_snapshot.node_identity_key is not None:
+                restored_nodes[entity_snapshot.node_identity_key] = entity
+            if entity_snapshot.pk_index_key is not None:
+                restored_pk_index[entity_snapshot.pk_index_key] = entity
+            if entity_snapshot.rel_identity_key is not None:
+                restored_rels[entity_snapshot.rel_identity_key] = entity
             if entity_snapshot.registry_key is not None:
                 restored_registrations[entity_snapshot.registry_key] = entity
+            if getattr(entity, "dirty_fields", None):
+                if (
+                    entity_snapshot.node_identity_key is not None
+                    or entity_snapshot.pk_index_key is not None
+                ):
+                    dirty_nodes.add(entity)
+                if entity_snapshot.rel_identity_key is not None:
+                    dirty_rels.add(entity)
             attach_session = getattr(entity, "_attach_session", None)
             if attach_session is not None:
                 attach_session(self._session)
 
-        identity_map.clear()
-        for key, entity in restored_identity.items():
-            identity_map[key] = entity
+        node_map.clear()
+        for key, entity in restored_nodes.items():
+            node_map[key] = entity
+        pk_index.clear()
+        for key, entity in restored_pk_index.items():
+            pk_index[key] = entity
+        rel_map.clear()
+        for key, entity in restored_rels.items():
+            rel_map[key] = entity
+        self._session._dirty_nodes = dirty_nodes
+        self._session._dirty_rels = dirty_rels
         self._session._flush_registrations = restored_registrations

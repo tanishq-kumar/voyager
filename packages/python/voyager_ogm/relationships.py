@@ -627,7 +627,7 @@ class _RelationshipManagerBase(Generic[_T]):
         query._native.navigate_relationship(
             {
                 "source": self._instance.alias,
-                "source_labels": list(self._instance.labels),
+                "source_labels": _model_labels(type(self._instance)),
                 "source_key": source_key,
                 "source_key_value": serialize_param_value(source_value),
                 "rel_type": self._descriptor.rel_type,
@@ -818,7 +818,7 @@ def _relationship_query_for_operation(operation: _PendingRelationship, use_batch
     target_key, target_value = _relationship_key(operation.target)
     spec: dict[str, Any] = {
         "source": source_alias,
-        "source_labels": list(operation.source.labels),
+        "source_labels": _model_labels(type(operation.source)),
         "source_key": source_key,
         "source_key_value": serialize_param_value(source_value),
         "target": target_alias,

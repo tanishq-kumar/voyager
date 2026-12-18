@@ -111,3 +111,5 @@ nb_selectin.selectin_relationship({"source_variable": "src"})  # expect-error
 bad_dir: _SelectInLoadSpec = {**ok_spec, "direction": "sideways"}  # expect-error
 bad_keys: _SelectInLoadSpec = {**ok_spec, "keys_param": 123}  # expect-error
 bad_extra: _SelectInLoadSpec = {**ok_spec, "unknown_extra": True}  # expect-error
+bad_node_labels_list: list[str] = ok.labels  # expect-error
+bad_class_labels_list: list[str] = Person.class_labels  # expect-error
