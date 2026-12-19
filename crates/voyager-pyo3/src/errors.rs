@@ -32,6 +32,8 @@ pub(crate) enum PyErrorKind {
     AmbiguousModel,
     /// `ReadOnlyViolation` (subclass of `VoyagerRuntimeError`) for `READ_ONLY_VIOLATION`.
     ReadOnlyViolation,
+    /// `VoyagerInputValueError` (subclass of `VoyagerError` and `ValueError`) for `INVALID_INPUT`.
+    InputValue,
     /// `NotImplementedError` used by schema DDL helpers for unsupported dialects/features.
     NotImplemented,
 }
@@ -262,7 +264,7 @@ pub(crate) fn prepare_core_err(err: &voyager_ogm::Error) -> ConvertedError {
 }
 
 pub(crate) fn prepare_ddl_err(err: &voyager_ogm::Error) -> ConvertedError {
-    prepare_err(
+    let mut converted = prepare_err(
         err.code(),
         err.to_string(),
         None,
@@ -270,7 +272,11 @@ pub(crate) fn prepare_ddl_err(err: &voyager_ogm::Error) -> ConvertedError {
         None,
         Vec::new(),
         true,
-    )
+    );
+    if err.code() == ErrorCode::InvalidInput {
+        converted.kind = PyErrorKind::InputValue;
+    }
+    converted
 }
 
 pub(crate) fn prepare_net_err_with_message(
@@ -379,6 +385,12 @@ pub(crate) fn build_py_err(converted: ConvertedError) -> PyErr {
             PyErrorKind::ReadOnlyViolation => py
                 .import("voyager_ogm.errors")
                 .and_then(|m| m.getattr("ReadOnlyViolation"))
+                .and_then(|cls| cls.call1((converted.message.as_str(),)))
+                .map(PyErr::from_value)
+                .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),
+            PyErrorKind::InputValue => py
+                .import("voyager_ogm.errors")
+                .and_then(|m| m.getattr("VoyagerInputValueError"))
                 .and_then(|cls| cls.call1((converted.message.as_str(),)))
                 .map(PyErr::from_value)
                 .unwrap_or_else(|_| VoyagerError::new_err(converted.message.clone())),

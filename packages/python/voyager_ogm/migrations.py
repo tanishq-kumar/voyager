@@ -42,9 +42,14 @@ def _emit_plan_step_warnings(plan: dict[str, Any]) -> None:
             seen: set[str] = set()
             for msg in step.get("warnings", []):
                 seen.add(msg)
+                warning_code = "MIGRATION_STEP_WARNING"
+                warning_text = msg
+                if msg.startswith("DUCKPGQ_DDL_NOT_TRANSACTIONAL: "):
+                    warning_code = "DUCKPGQ_DDL_NOT_TRANSACTIONAL"
+                    warning_text = msg.removeprefix("DUCKPGQ_DDL_NOT_TRANSACTIONAL: ")
                 emit_warning(
-                    "MIGRATION_STEP_WARNING",
-                    f"Revision {rev_id} step {step_idx}: {msg}",
+                    warning_code,
+                    f"Revision {rev_id} step {step_idx}: {warning_text}",
                     category=VoyagerMigrationWarning,
                     area="schema",
                     stacklevel=None,

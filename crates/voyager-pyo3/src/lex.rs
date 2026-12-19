@@ -316,6 +316,8 @@ pub struct PyDuckDbStatementInfo {
     #[pyo3(get)]
     needs_duckpgq: bool,
     #[pyo3(get)]
+    property_graph_ddl: bool,
+    #[pyo3(get)]
     has_graph_table: bool,
     #[pyo3(get)]
     needs_relation: bool,
@@ -496,6 +498,7 @@ fn analyze_duckdb_statement(statement: &str) -> Result<PyDuckDbStatementInfo, Pl
 
     let mut has_graph_table = false;
     let mut property_graph = false;
+    let mut property_graph_ddl = false;
     let mut relation_keyword = false;
     let mut dml_anywhere = false;
     let mut returning = false;
@@ -527,6 +530,17 @@ fn analyze_duckdb_statement(statement: &str) -> Result<PyDuckDbStatementInfo, Pl
         {
             property_graph = true;
             relation_keyword = true;
+            let starts_with_verb = index == 1
+                && ["CREATE", "ALTER", "DROP"]
+                    .iter()
+                    .any(|keyword| ident_is(tokens[0], statement, keyword));
+            let starts_with_create_or_replace = index == 3
+                && ident_is(tokens[0], statement, "CREATE")
+                && ident_is(tokens[1], statement, "OR")
+                && ident_is(tokens[2], statement, "REPLACE");
+            if starts_with_verb || starts_with_create_or_replace {
+                property_graph_ddl = true;
+            }
         } else if ["INTERVAL", "TIMETZ", "UNION", "JSON"]
             .iter()
             .any(|keyword| ident_is(*token, statement, keyword))
@@ -639,6 +653,9 @@ fn analyze_duckdb_statement(statement: &str) -> Result<PyDuckDbStatementInfo, Pl
         statement_count += 1;
     }
     let has_multiple_statements = statement_count > 1;
+    if has_multiple_statements {
+        property_graph_ddl = false;
+    }
 
     let mut cursor = CharCursor::new(statement);
     let param_spans = spans
@@ -667,6 +684,7 @@ fn analyze_duckdb_statement(statement: &str) -> Result<PyDuckDbStatementInfo, Pl
     Ok(PyDuckDbStatementInfo {
         has_multiple_statements,
         needs_duckpgq: has_graph_table || property_graph,
+        property_graph_ddl,
         has_graph_table,
         needs_relation,
         is_replayable_read: read_start && !dml_anywhere && !returning && !volatile_read,
@@ -1158,6 +1176,7 @@ mod tests {
             analyze_duckdb_statement("SELECT 'GRAPH_TABLE $x' AS s, $x AS v").expect("analysis");
         assert!(!literal_graph_table.has_graph_table);
         assert!(!literal_graph_table.needs_duckpgq);
+        assert!(!literal_graph_table.property_graph_ddl);
         assert!(!literal_graph_table.needs_relation);
         assert!(literal_graph_table.is_replayable_read);
 
@@ -1179,6 +1198,41 @@ mod tests {
             let info = analyze_duckdb_statement(statement).expect("analysis");
             assert!(!info.needs_duckpgq, "{statement}");
             assert!(!info.needs_relation, "{statement}");
+            assert!(!info.property_graph_ddl, "{statement}");
+        }
+    }
+
+    #[test]
+    fn duckdb_analysis_marks_property_graph_ddl() {
+        for statement in [
+            "CREATE PROPERTY GRAPH g VERTEX TABLES (t)",
+            "DROP PROPERTY GRAPH IF EXISTS g",
+            "ALTER PROPERTY GRAPH g ADD VERTEX TABLES (t)",
+            "CREATE OR REPLACE PROPERTY GRAPH g VERTEX TABLES (t)",
+            "create property graph g vertex tables (t)",
+            "CREATE PROPERTY GRAPH g VERTEX TABLES (t);",
+            "-- lead\nCREATE PROPERTY GRAPH g VERTEX TABLES (t) -- tail",
+            "CREATE /* comment */ PROPERTY GRAPH g VERTEX TABLES (t)",
+        ] {
+            let info = analyze_duckdb_statement(statement).expect("analysis");
+            assert!(info.property_graph_ddl, "{statement}");
+            assert!(info.needs_duckpgq, "{statement}");
+        }
+        for statement in [
+            "SELECT * FROM GRAPH_TABLE (g MATCH (n:p) COLUMNS (n.id))",
+            "CREATE TABLE t AS SELECT 'PROPERTY GRAPH' AS label",
+            "SELECT 'CREATE PROPERTY GRAPH' AS label",
+            "EXPLAIN CREATE PROPERTY GRAPH g VERTEX TABLES (t)",
+            "EXPLAIN DROP PROPERTY GRAPH IF EXISTS g",
+            "EXPLAIN ALTER PROPERTY GRAPH g ADD VERTEX TABLES (t)",
+            "PREPARE p AS CREATE PROPERTY GRAPH g VERTEX TABLES (t)",
+            "DROP PROPERTY GRAPH IF EXISTS g; SELECT 1",
+            "SELECT 1; DROP PROPERTY GRAPH IF EXISTS g",
+            "CREATE TABLE t AS SELECT property graph FROM zz_src",
+            "CREATE PROPERTY GRAPHX g VERTEX TABLES (t)",
+        ] {
+            let info = analyze_duckdb_statement(statement).expect("analysis");
+            assert!(!info.property_graph_ddl, "{statement}");
         }
     }
 

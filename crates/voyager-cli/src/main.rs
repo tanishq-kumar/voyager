@@ -154,7 +154,11 @@ enum Commands {
                       userinfo or pass --username, and read the password from an environment \
                       variable with --password-env. A password without a username is an error. \
                       JSON output reports the detected server product as `engine` and the wire \
-                      protocol as `protocol`, with the negotiated version in `protocol_detail`.",
+                      protocol as `protocol`, with the negotiated version in `protocol_detail`. \
+                      For an embedded DuckDB URI (`duckdb://...`), doctor does not open the database \
+                      and reports the embedded engine with the coded warning \
+                      `DUCKPGQ_DDL_NOT_TRANSACTIONAL` because DuckPGQ property-graph DDL is not \
+                      transactional.",
         after_help = EXIT_HELP
     )]
     Doctor {
@@ -1985,7 +1989,7 @@ struct ProbeReport {
     protocol_detail: String,
     server_version: Option<String>,
     module_version: Option<String>,
-    latency: Duration,
+    latency: Option<Duration>,
     pgq_supported: Option<bool>,
     /// Non-fatal findings printed as `warning:` lines; the connection itself is healthy.
     warnings: Vec<CodedWarning>,
@@ -2023,11 +2027,19 @@ async fn probe_connection(parsed: &ParsedUri) -> Result<ProbeReport, Failure> {
                 Err(missing_feature(parsed))
             }
         }
-        DatabaseProtocol::DuckDb => Err(Failure::new(
-            voyager_ogm::ErrorCode::UnsupportedFeature,
-            "DuckDB is embedded and does not use a network connection; doctor --uri cannot check it",
-        )
-        .with_command("doctor")),
+        DatabaseProtocol::DuckDb => Ok(ProbeReport {
+            engine: "duckdb".to_string(),
+            protocol: "duckdb",
+            protocol_detail: "DuckDB embedded (database not opened)".to_string(),
+            server_version: None,
+            module_version: None,
+            latency: None,
+            pgq_supported: None,
+            warnings: vec![CodedWarning::coded(
+                "DUCKPGQ_DDL_NOT_TRANSACTIONAL",
+                "DuckDB is embedded and was not opened by the CLI; DuckPGQ property-graph DDL (CREATE, ALTER and DROP PROPERTY GRAPH) is not transactional and ROLLBACK does not undo it. Voyager runs a single property-graph DDL statement with no bound parameters unprepared, does not guarantee unprepared execution for multi-statement strings, and refuses graph names containing quote characters.",
+            )],
+        }),
     }
 }
 
@@ -2148,7 +2160,7 @@ async fn build_generic_probe_report(
         protocol_detail,
         server_version,
         module_version,
-        latency,
+        latency: Some(latency),
         pgq_supported,
         warnings,
     })
@@ -2187,12 +2199,21 @@ fn print_connection_report(
         out.emit_warning(warning);
     }
     if format == OutputFormat::Json {
-        let latency_ms = (report.latency.as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+        let latency_ms = report
+            .latency
+            .map(|latency| (latency.as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0);
+        let endpoint = match parsed.protocol {
+            DatabaseProtocol::DuckDb => parsed
+                .database
+                .clone()
+                .unwrap_or_else(|| ":memory:".to_string()),
+            _ => parsed.socket_addr(),
+        };
         let mut payload = json!({
             "checked": true,
             "profile": target.cfg.active_profile,
             "uri_source": target.uri_source.as_str(),
-            "endpoint": parsed.socket_addr(),
+            "endpoint": endpoint,
             "database": parsed.database,
             "graph_name": graph_name,
             "engine": report.engine,
@@ -2217,7 +2238,14 @@ fn print_connection_report(
     if let Some(profile) = &target.cfg.active_profile {
         rows.push(("profile", profile.clone()));
     }
-    rows.push(("endpoint", parsed.socket_addr()));
+    let endpoint = match parsed.protocol {
+        DatabaseProtocol::DuckDb => parsed
+            .database
+            .clone()
+            .unwrap_or_else(|| ":memory:".to_string()),
+        _ => parsed.socket_addr(),
+    };
+    rows.push(("endpoint", endpoint));
     if let Some(database) = &parsed.database {
         rows.push(("database", database.clone()));
     }
@@ -2246,10 +2274,14 @@ fn print_connection_report(
             if pgq { "supported" } else { "unsupported" }.to_string(),
         ));
     }
-    rows.push((
-        "latency",
-        format!("{} (ping round trip)", format_latency(report.latency)),
-    ));
+    if let Some(latency) = report.latency {
+        rows.push((
+            "latency",
+            format!("{} (ping round trip)", format_latency(latency)),
+        ));
+    } else {
+        rows.push(("latency", "not measured (embedded DuckDB)".to_string()));
+    }
     rows.push(("status", "ok".to_string()));
     out.kv_block(&rows);
 }

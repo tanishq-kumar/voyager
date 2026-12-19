@@ -482,11 +482,60 @@ fn doctor_invalid_uri_exits_two() {
 }
 
 #[test]
-fn doctor_unsupported_duckdb_and_missing_credentials_carry_codes() {
+fn doctor_duckdb_warns_not_transactional_ddl_and_missing_credentials_carry_codes() {
     let duck = run(&["doctor", "--uri", "duckdb:///tmp/voyager-doctor.db"]);
-    assert_eq!(duck.status.code(), Some(5));
+    assert_eq!(duck.status.code(), Some(0), "{}", stderr(&duck));
+    assert!(stdout(&duck).contains("engine: duckdb"));
+    assert!(stdout(&duck).contains("status: ok"));
+    assert!(stdout(&duck).contains("endpoint: /tmp/voyager-doctor.db"));
+    assert!(!stdout(&duck).contains("endpoint: localhost"));
     let duck_err = stderr(&duck);
-    assert!(duck_err.contains("(UNSUPPORTED_FEATURE)"), "{duck_err}");
+    assert!(
+        duck_err.contains("DUCKPGQ_DDL_NOT_TRANSACTIONAL"),
+        "{duck_err}"
+    );
+    assert!(duck_err.contains("not transactional"), "{duck_err}");
+
+    let duck_json = run(&[
+        "doctor",
+        "--uri",
+        "duckdb:///tmp/voyager-doctor.db",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(duck_json.status.code(), Some(0), "{}", stderr(&duck_json));
+    assert!(stderr(&duck_json).is_empty(), "{}", stderr(&duck_json));
+    let payload: Value = serde_json::from_str(&stdout(&duck_json)).expect("doctor duckdb json");
+    assert_eq!(payload["status"], "ok");
+    assert_eq!(payload["engine"], "duckdb");
+    assert_eq!(payload["endpoint"], "/tmp/voyager-doctor.db");
+    assert_eq!(payload["database"], "/tmp/voyager-doctor.db");
+    assert!(payload["latency_ms"].is_null());
+    assert!(
+        payload["protocol_detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("database not opened")
+    );
+    let warnings = payload["warnings"].as_array().expect("warnings array");
+    assert!(
+        warnings.iter().any(|warning| {
+            warning["code"] == "DUCKPGQ_DDL_NOT_TRANSACTIONAL" && warning["severity"] == "warning"
+        }),
+        "{payload}"
+    );
+
+    let memory_json = run(&["doctor", "--uri", "duckdb://", "--format", "json"]);
+    assert_eq!(
+        memory_json.status.code(),
+        Some(0),
+        "{}",
+        stderr(&memory_json)
+    );
+    let memory_payload: Value =
+        serde_json::from_str(&stdout(&memory_json)).expect("doctor duckdb memory json");
+    assert_eq!(memory_payload["endpoint"], ":memory:");
+    assert!(memory_payload["database"].is_null());
 
     let pg = run(&["doctor", "--uri", "postgresql://127.0.0.1:5432/db"]);
     assert_eq!(pg.status.code(), Some(2));

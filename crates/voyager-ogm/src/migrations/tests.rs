@@ -2256,6 +2256,130 @@ fn pgq_graph_sync_never_changes_non_postgresql_plans() {
 }
 
 #[test]
+fn duckpgq_property_graph_ddl_steps_warn_not_transactional() {
+    let raw = |dialect: Option<&str>, statement: &str| MigrationStep::Raw {
+        dialect: dialect.map(str::to_string),
+        statement: Some(statement.to_string()),
+        statements: Vec::new(),
+        statements_by_dialect: BTreeMap::new(),
+        safety: None,
+    };
+    let chain = MigrationChain {
+        revisions: vec![pgq_test_loaded(
+            "0001_pgddl",
+            None,
+            vec![
+                raw(
+                    Some("duckpgq"),
+                    "CREATE PROPERTY GRAPH zz_g VERTEX TABLES (zz_t)",
+                ),
+                raw(Some("duckpgq"), "DROP PROPERTY GRAPH IF EXISTS zz_g"),
+                raw(Some("duckpgq"), "SELECT 1"),
+                raw(
+                    Some("duckpgq"),
+                    "ALTER PROPERTY GRAPH zz_g ADD VERTEX TABLES (zz_t)",
+                ),
+                raw(
+                    Some("duckpgq"),
+                    "CREATE OR REPLACE PROPERTY GRAPH zz_g2 VERTEX TABLES (zz_t)",
+                ),
+                raw(
+                    Some("duckpgq"),
+                    "CREATE TABLE zz_t AS SELECT property graph FROM zz_src",
+                ),
+                raw(Some("duckpgq"), "SELECT 'CREATE PROPERTY GRAPH' AS label"),
+                raw(
+                    Some("duckpgq"),
+                    "EXPLAIN CREATE PROPERTY GRAPH zz_g VERTEX TABLES (zz_t)",
+                ),
+                raw(
+                    Some("duckpgq"),
+                    "PREPARE p AS CREATE PROPERTY GRAPH zz_g VERTEX TABLES (zz_t)",
+                ),
+                raw(
+                    Some("duckpgq"),
+                    "DROP PROPERTY GRAPH IF EXISTS zz_g; SELECT 1",
+                ),
+                raw(
+                    Some("duckpgq"),
+                    "-- lead\nCREATE PROPERTY GRAPH zz_g2 VERTEX TABLES (zz_t); -- tail",
+                ),
+            ],
+            vec![],
+        )],
+    };
+    let plan = compile_plan(
+        &chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::DuckPgq,
+        &CompileMigrationOptions::default(),
+    )
+    .expect("duckpgq plan");
+    let steps = &plan.revisions[0].steps;
+    let warnings: Vec<&str> = steps
+        .iter()
+        .flat_map(|step| step.warnings.iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|warning| warning.starts_with("DUCKPGQ_DDL_NOT_TRANSACTIONAL: "))
+            .count(),
+        6,
+        "{warnings:?}"
+    );
+    for (index, warned) in [
+        (0, true),
+        (1, true),
+        (2, false),
+        (3, true),
+        (4, true),
+        (5, false),
+        (6, false),
+        (7, false),
+        (8, false),
+        (9, true),
+        (10, true),
+    ] {
+        assert_eq!(
+            steps[index]
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("DUCKPGQ")),
+            warned,
+            "step {index}: {warnings:?}"
+        );
+    }
+
+    let pg_chain = MigrationChain {
+        revisions: vec![pgq_test_loaded(
+            "0001_pgddl",
+            None,
+            vec![raw(None, "CREATE PROPERTY GRAPH zz_g VERTEX TABLES (zz_t)")],
+            vec![],
+        )],
+    };
+    let pg_plan = compile_plan(
+        &pg_chain,
+        MigrationDirection::Upgrade,
+        None,
+        None,
+        EngineTarget::Postgres19,
+        &CompileMigrationOptions::default(),
+    )
+    .expect("postgres plan");
+    assert!(
+        pg_plan
+            .revisions
+            .iter()
+            .flat_map(|rev| rev.steps.iter())
+            .all(|step| step.warnings.is_empty())
+    );
+}
+
+#[test]
 fn pgq_same_revision_drop_and_recreate_re_adds_graph_element() {
     let a = pgq_test_node("ZzInvRecreate", "id", &[]);
     let revision = pgq_test_loaded(

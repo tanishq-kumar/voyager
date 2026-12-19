@@ -2930,6 +2930,17 @@ fn compile_single_step(
         }
     }
 
+    if target == EngineTarget::DuckPgq
+        && statements
+            .iter()
+            .any(|stmt| is_property_graph_ddl_statement(stmt))
+    {
+        warnings.push(
+            "DUCKPGQ_DDL_NOT_TRANSACTIONAL: DuckPGQ property-graph DDL is not transactional: ROLLBACK does not undo CREATE, ALTER or DROP PROPERTY GRAPH; recreate or drop the graph explicitly after a rollback."
+                .to_string(),
+        );
+    }
+
     if opts.allow_unsupported && !unsupported.is_empty() {
         for msg in &unsupported {
             tracing::warn!(
@@ -2953,6 +2964,47 @@ fn compile_single_step(
             MigrationStep::Raw { .. } | MigrationStep::RawFile { .. }
         ),
     })
+}
+
+/// Returns whether `statement` is a single DuckDB property-graph DDL statement.
+fn is_property_graph_ddl_statement(statement: &str) -> bool {
+    let tokens: Vec<Token> = Lexer::new(statement, DialectConfig::SQL_DUCKDB)
+        .non_trivia()
+        .collect();
+    let is_word = |token: Token, word: &str| {
+        token.kind == TokenKind::Ident && token.text(statement).eq_ignore_ascii_case(word)
+    };
+    let starts_with_verb = tokens.len() >= 3
+        && ["CREATE", "ALTER", "DROP"]
+            .iter()
+            .any(|word| is_word(tokens[0], word))
+        && is_word(tokens[1], "PROPERTY")
+        && is_word(tokens[2], "GRAPH");
+    let starts_with_create_or_replace = tokens.len() >= 5
+        && is_word(tokens[0], "CREATE")
+        && is_word(tokens[1], "OR")
+        && is_word(tokens[2], "REPLACE")
+        && is_word(tokens[3], "PROPERTY")
+        && is_word(tokens[4], "GRAPH");
+    if !starts_with_verb && !starts_with_create_or_replace {
+        return false;
+    }
+    let mut statement_count = 0usize;
+    let mut current_has_code = false;
+    for token in &tokens {
+        if token.kind == TokenKind::Semicolon {
+            if current_has_code {
+                statement_count += 1;
+                current_has_code = false;
+            }
+        } else {
+            current_has_code = true;
+        }
+    }
+    if current_has_code {
+        statement_count += 1;
+    }
+    statement_count == 1
 }
 
 fn compile_revision_steps(

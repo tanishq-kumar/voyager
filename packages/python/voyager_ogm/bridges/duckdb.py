@@ -59,10 +59,12 @@ from voyager_ogm.codecs import (
 from voyager_ogm.entities import json_default
 from voyager_ogm.errors import (
     ReadOnlyViolation,
+    VoyagerTxWarning,
     _mark_coroutine_function,
     _transaction_error,
     capture_caller_location,
     defer_warnings_for_async,
+    emit_warning,
     flush_deferred_warnings,
 )
 from voyager_ogm.ingestion import BulkIngestionPlan
@@ -114,6 +116,27 @@ def _analyze_statement(statement: str) -> DuckDbStatementInfo:
         _ANALYSIS_CACHE.clear()
     _ANALYSIS_CACHE[statement] = analysis
     return analysis
+
+
+def _maybe_property_graph_ddl_analysis(statement: str) -> DuckDbStatementInfo | None:
+    """Returns the analysis for a single property-graph DDL statement.
+
+    Paths that did not lex every statement in the base implementation use this
+    before routing to the property-graph-DDL branch. Every other input, including
+    lexer errors, returns ``None`` so the base code path is unchanged.
+    """
+    if _CYPHER_BULK_STATEMENT_PATTERN.match(statement):
+        return None
+    if not (
+        re.search(r"\bPROPERTY\b", statement, re.IGNORECASE)
+        and re.search(r"\bGRAPH\b", statement, re.IGNORECASE)
+    ):
+        return None
+    try:
+        analysis = _analyze_statement(statement)
+    except Exception:
+        return None
+    return analysis if analysis.property_graph_ddl else None
 
 
 def _statement_needs_relation(statement: str, analysis: DuckDbStatementInfo | None = None) -> bool:
@@ -549,6 +572,32 @@ class DuckDbBridge:
         connection.execute("LOAD duckpgq;")
         self._enable_duckpgq_grammar(connection)
 
+    def _execute_property_graph_ddl(self, statement: str, connection: Any | None = None) -> Any:
+        """Runs DuckPGQ property-graph DDL unprepared, with no parameters argument."""
+        target = self.con if connection is None else connection
+        _duckdb_complete_pending(target)
+        return target.execute(statement)
+
+    def _warn_property_graph_ddl_in_transaction(
+        self,
+        statement: str,
+        analysis: DuckDbStatementInfo | None = None,
+        parameters: DuckDbParameters | None = None,
+    ) -> None:
+        if analysis is None:
+            analysis = _maybe_property_graph_ddl_analysis(statement)
+            if analysis is None:
+                return
+        if not analysis.property_graph_ddl or parameters:
+            return
+        emit_warning(
+            "DUCKPGQ_DDL_NOT_TRANSACTIONAL",
+            "DuckPGQ property-graph DDL is not transactional: ROLLBACK does not undo CREATE, ALTER or DROP PROPERTY GRAPH; recreate or drop the graph explicitly after a rollback.",
+            category=VoyagerTxWarning,
+            area="schema",
+            stacklevel=None,
+        )
+
     def _format_pgq_statement(
         self,
         statement: str,
@@ -626,7 +675,11 @@ class DuckDbBridge:
         return self._arrow_table(relation)
 
     def execute(
-        self, statement: str, parameters: DuckDbParameters | None = None
+        self,
+        statement: str,
+        parameters: DuckDbParameters | None = None,
+        *,
+        _in_transaction: bool = False,
     ) -> list[dict[str, Any]]:
         """Executes query on DuckDB.
 
@@ -651,6 +704,20 @@ class DuckDbBridge:
         self._ensure_duckpgq_for_statement(statement, analysis)
         stmt, params = self._format_pgq_statement(statement, parameters or {}, analysis=analysis)
         params = _adapt_duckdb_parameters(stmt, params)
+        if analysis.property_graph_ddl and not params:
+            if _in_transaction:
+                self._warn_property_graph_ddl_in_transaction(stmt, analysis)
+            rel = self._execute_property_graph_ddl(stmt)
+            ddl_description = tuple(rel.description) if rel.description else ()
+            if not ddl_description:
+                return BridgeResult([], columns=())
+            if _duckdb_description_has_interval(
+                ddl_description
+            ) or _duckdb_description_has_union_json(ddl_description):
+                arrow_table = self._arrow_table(rel)
+                if arrow_table is not None:
+                    return _records_from_duckdb_arrow(ddl_description, arrow_table)
+            return _records_from_duckdb_rows(ddl_description, rel.fetchall())
         if _statement_needs_relation(stmt, analysis):
             sql_res = self._execute_sql_relation(stmt, params)
             if sql_res is not None:
@@ -749,12 +816,28 @@ class DuckDbBridge:
         stream_con = self.con.cursor()
         try:
             self._ensure_duckpgq_on_connection(stream_con, stmt, analysis)
+            if analysis.property_graph_ddl and not params:
+                result = self._execute_property_graph_ddl(stmt, stream_con)
+                description = tuple(result.description) if result.description else ()
+                if not description:
+                    stream_con.close()
+                    return BufferedBridgeStream.from_records([], fetch_size)
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message="Arrow output on a DB-API result.*")
+                    reader = result.to_arrow_reader(batch_size=fetch_size)
+                return DuckDbArrowStream(reader, description, cursor=stream_con)
             return self._open_arrow_stream(stream_con, stmt, params, fetch_size, cursor=stream_con)
         except BaseException:
             stream_con.close()
             raise
 
-    def execute_to_arrow(self, statement: str, parameters: DuckDbParameters | None = None) -> Any:
+    def execute_to_arrow(
+        self,
+        statement: str,
+        parameters: DuckDbParameters | None = None,
+        *,
+        _in_transaction: bool = False,
+    ) -> Any:
         """Executes a query and returns an Arrow table with Voyager's export types.
 
         ``UUID`` columns use ``fixed_size_binary(16)`` (``arrow.uuid`` storage),
@@ -776,6 +859,19 @@ class DuckDbBridge:
         self._ensure_duckpgq_for_statement(statement, analysis)
         stmt, params = self._format_pgq_statement(statement, parameters or {}, analysis=analysis)
         params = _adapt_duckdb_parameters(stmt, params)
+        if analysis.property_graph_ddl and not params:
+            if _in_transaction:
+                self._warn_property_graph_ddl_in_transaction(stmt, analysis)
+            rel = self._execute_property_graph_ddl(stmt)
+            if not rel.description:
+                return pa.Table.from_pylist([])
+            ddl_description = tuple(rel.description)
+            if _duckdb_description_has_timetz(ddl_description):
+                return _duckdb_rows_to_arrow(ddl_description, rel.fetchall())
+            arrow_table = self._arrow_table(rel)
+            if arrow_table is None:
+                return _duckdb_rows_to_arrow(ddl_description, rel.fetchall())
+            return _duckdb_arrow_table_to_canonical(arrow_table, ddl_description)
         sql_res = self._execute_sql_relation(stmt, params)
         if sql_res is not None:
             relation, description = sql_res
@@ -798,7 +894,11 @@ class DuckDbBridge:
         return _duckdb_arrow_table_to_canonical(arrow_table, description)
 
     def execute_to_polars(
-        self, statement: str, parameters: DuckDbParameters | None = None
+        self,
+        statement: str,
+        parameters: DuckDbParameters | None = None,
+        *,
+        _in_transaction: bool = False,
     ) -> pl.DataFrame:
         """Executes query and streams to Polars DataFrame from the Arrow result.
 
@@ -831,6 +931,20 @@ class DuckDbBridge:
         self._ensure_duckpgq_for_statement(statement, analysis)
         stmt, params = self._format_pgq_statement(statement, parameters or {}, analysis=analysis)
         params = _adapt_duckdb_parameters(stmt, params)
+        if analysis.property_graph_ddl and not params:
+            if _in_transaction:
+                self._warn_property_graph_ddl_in_transaction(stmt, analysis)
+            rel = self._execute_property_graph_ddl(stmt)
+            if not rel.description:
+                return pl.DataFrame()
+            ddl_description = tuple(rel.description)
+            if _duckdb_description_has_timetz(ddl_description):
+                return arrow_table_to_polars(_duckdb_rows_to_arrow(ddl_description, rel.fetchall()))
+            arrow_table = self._arrow_table(rel)
+            if arrow_table is not None:
+                arrow_table = _duckdb_arrow_table_to_canonical(arrow_table, ddl_description)
+                return arrow_table_to_polars(arrow_table)
+            return records_to_polars(_records_from_duckdb_rows(ddl_description, rel.fetchall()))
         sql_res = self._execute_sql_relation(stmt, params)
         if sql_res is not None:
             relation, description = sql_res
@@ -859,6 +973,8 @@ class DuckDbBridge:
         self,
         plan_or_statement: BulkIngestionPlan | str,
         batches: Sequence[dict[str, Any]] | None = None,
+        *,
+        _in_transaction: bool = False,
     ) -> BulkExecutionResult:
         """Executes bulk ingestion plan in DuckDB.
 
@@ -889,6 +1005,13 @@ class DuckDbBridge:
                     self._fallback_bulk_ingest(statement, batch_data)
                     continue
                 try:
+                    analysis = _maybe_property_graph_ddl_analysis(statement)
+                    if analysis is not None and not b:
+                        self._ensure_duckpgq_for_statement(statement, analysis)
+                        if _in_transaction:
+                            self._warn_property_graph_ddl_in_transaction(statement, analysis)
+                        self._execute_property_graph_ddl(statement)
+                        continue
                     self.con.execute(statement, b)
                 except Exception:
                     self._fallback_bulk_ingest(statement, batch_data)
@@ -903,6 +1026,15 @@ class DuckDbBridge:
                     self._fallback_bulk_ingest(batch_item.statement, batch_data, column_types)
                     continue
                 try:
+                    analysis = _maybe_property_graph_ddl_analysis(batch_item.statement)
+                    if analysis is not None and not batch_item.parameters:
+                        self._ensure_duckpgq_for_statement(batch_item.statement, analysis)
+                        if _in_transaction:
+                            self._warn_property_graph_ddl_in_transaction(
+                                batch_item.statement, analysis
+                            )
+                        self._execute_property_graph_ddl(batch_item.statement)
+                        continue
                     self.con.execute(batch_item.statement, batch_item.parameters)
                 except Exception:
                     self._fallback_bulk_ingest(batch_item.statement, batch_data, column_types)
@@ -1152,9 +1284,28 @@ class DuckDbBridgeTransaction:
             )
             params = _adapt_duckdb_parameters(stmt, params)
             fetch_size = max(1, int(fetch_size))
-            stream = bridge._open_arrow_stream(
-                bridge.con, stmt, params, fetch_size, on_close=self._clear_open_stream
-            )
+            stream: BufferedBridgeStream | DuckDbArrowStream
+            if analysis.property_graph_ddl and not params:
+                bridge._warn_property_graph_ddl_in_transaction(statement, analysis)
+                result = bridge._execute_property_graph_ddl(stmt, bridge.con)
+                description = tuple(result.description) if result.description else ()
+                if not description:
+                    stream = BufferedBridgeStream.from_records(
+                        [], fetch_size, close_callback=self._clear_open_stream
+                    )
+                else:
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            "ignore", message="Arrow output on a DB-API result.*"
+                        )
+                        reader = result.to_arrow_reader(batch_size=fetch_size)
+                    stream = DuckDbArrowStream(
+                        reader, description, on_close=self._clear_open_stream
+                    )
+            else:
+                stream = bridge._open_arrow_stream(
+                    bridge.con, stmt, params, fetch_size, on_close=self._clear_open_stream
+                )
         except BaseException:
             self._mark_failed()
             raise
@@ -1169,7 +1320,7 @@ class DuckDbBridgeTransaction:
         self._ensure_executable()
         self._ensure_no_open_stream()
         try:
-            return self._bridge.execute(statement, parameters)
+            return self._bridge.execute(statement, parameters, _in_transaction=True)
         except BaseException:
             self._mark_failed()
             raise
@@ -1181,7 +1332,7 @@ class DuckDbBridgeTransaction:
         self._ensure_executable()
         self._ensure_no_open_stream()
         try:
-            return self._bridge.execute_to_polars(statement, parameters)
+            return self._bridge.execute_to_polars(statement, parameters, _in_transaction=True)
         except BaseException:
             self._mark_failed()
             raise
@@ -1191,7 +1342,7 @@ class DuckDbBridgeTransaction:
         self._ensure_executable()
         self._ensure_no_open_stream()
         try:
-            return self._bridge.execute_to_arrow(statement, parameters)
+            return self._bridge.execute_to_arrow(statement, parameters, _in_transaction=True)
         except BaseException:
             self._mark_failed()
             raise
@@ -1205,7 +1356,7 @@ class DuckDbBridgeTransaction:
         self._ensure_executable()
         self._ensure_no_open_stream()
         try:
-            return self._bridge.execute_bulk(plan_or_statement, batches)
+            return self._bridge.execute_bulk(plan_or_statement, batches, _in_transaction=True)
         except BaseException:
             self._mark_failed()
             raise

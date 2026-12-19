@@ -80,6 +80,7 @@ ERROR_CODES: frozenset[str] = frozenset(
 WARNING_CODES: frozenset[str] = frozenset(
     {
         "DUCKDB_UNION_POLARS_FALLBACK",
+        "DUCKPGQ_DDL_NOT_TRANSACTIONAL",
         "UNRESOLVED_TYPE_ANNOTATION",
         "UNIT_OF_WORK_IDENTITY_MAP_DISABLED",
         "RUNTIME_PARAM_KEY_COLLISION",

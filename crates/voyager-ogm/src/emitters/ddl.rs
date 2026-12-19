@@ -1389,6 +1389,20 @@ pub fn emit_pgq_property_graph_ddl(
     emit_pgq_property_graph_ddl_with_dialect(graph_name, nodes, relationships, "postgres")
 }
 
+/// Refuses DuckPGQ property-graph DDL graph names containing a quote character.
+///
+/// DuckPGQ does not persist a property graph whose name contains a single quote,
+/// double quote or backtick, so DuckPGQ DDL rejects those names before any I/O.
+/// The check is limited to DuckPGQ; PostgreSQL SQL/PGQ behaviour is unchanged.
+pub fn validate_duckpgq_graph_name(graph_name: &str) -> Result<()> {
+    if graph_name.contains('\'') || graph_name.contains('"') || graph_name.contains('`') {
+        return Err(Error::InvalidInput(format!(
+            "DuckPGQ property-graph DDL refuses graph name {graph_name:?}: graph names containing a quote character (' or \" or `) are not allowed because DuckPGQ does not persist a property graph whose name contains a quote; use a plain identifier such as my_graph"
+        )));
+    }
+    Ok(())
+}
+
 /// Emits a SQL:2023 PGQ / DuckPGQ `CREATE PROPERTY GRAPH` DDL statement with explicit dialect targeting.
 pub fn emit_pgq_property_graph_ddl_with_dialect(
     graph_name: &str,
@@ -1398,6 +1412,9 @@ pub fn emit_pgq_property_graph_ddl_with_dialect(
 ) -> Result<String> {
     let ddl_dialect = parse_table_ddl_dialect(dialect)?;
     let is_duckdb = matches!(ddl_dialect, DdlDialect::DuckDb);
+    if is_duckdb {
+        validate_duckpgq_graph_name(graph_name)?;
+    }
 
     for node in nodes {
         if node.primary_key.is_none() {
@@ -1698,6 +1715,18 @@ pub fn emit_pgq_schema_ddl(
 /// Emits a SQL:2023 PGQ / DuckPGQ `DROP PROPERTY GRAPH` DDL statement.
 pub fn emit_pgq_drop_property_graph_ddl(graph_name: &str) -> String {
     format!("DROP PROPERTY GRAPH IF EXISTS {graph_name};")
+}
+
+/// Emits a SQL:2023 PGQ / DuckPGQ `DROP PROPERTY GRAPH` DDL statement with explicit dialect targeting.
+pub fn emit_pgq_drop_property_graph_ddl_with_dialect(
+    graph_name: &str,
+    dialect: &str,
+) -> Result<String> {
+    let ddl_dialect = parse_table_ddl_dialect(dialect)?;
+    if matches!(ddl_dialect, DdlDialect::DuckDb) {
+        validate_duckpgq_graph_name(graph_name)?;
+    }
+    Ok(emit_pgq_drop_property_graph_ddl(graph_name))
 }
 
 // ---------------------------------------------------------------------------

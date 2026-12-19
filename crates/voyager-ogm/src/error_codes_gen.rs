@@ -269,6 +269,7 @@ pub const DIAGNOSTIC_CAUSE_KINDS: &[(&str, &str)] = &[
     ("DUCKDB_MULTISTATEMENT_PARAMS", "engine"),
     ("INVALID_INPUT", "user"),
     ("DUCKDB_UNION_POLARS_FALLBACK", "engine"),
+    ("DUCKPGQ_DDL_NOT_TRANSACTIONAL", "engine"),
     ("UNRESOLVED_TYPE_ANNOTATION", "user"),
     ("UNIT_OF_WORK_IDENTITY_MAP_DISABLED", "user"),
     ("UNDIRECTED_TRAVERSAL", "user"),

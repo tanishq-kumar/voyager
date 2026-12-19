@@ -2313,6 +2313,15 @@ impl SchemaRegistry {
         crate::emitters::ddl::emit_pgq_drop_property_graph_ddl(graph_name)
     }
 
+    /// Emits a SQL:2023 PGQ / DuckPGQ `DROP PROPERTY GRAPH` statement with dialect targeting.
+    pub fn generate_pgq_drop_ddl_with_dialect(
+        &self,
+        graph_name: &str,
+        dialect: &str,
+    ) -> Result<String> {
+        crate::emitters::ddl::emit_pgq_drop_property_graph_ddl_with_dialect(graph_name, dialect)
+    }
+
     /// Generates multi-dialect CREATE INDEX DDL statements for registered entities or specified models.
     pub fn generate_index_ddl(
         &self,
