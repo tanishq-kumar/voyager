@@ -739,8 +739,8 @@ build:
 
 ```text
 $ voyager doctor
-voyager: 0.6.0-alpha.0
-voyager-ogm: 0.6.0-alpha.0
+voyager: <version>
+voyager-ogm: <version>
 driver protocol features: bolt, postgres, redis
 TLS: enabled (rustls; bolt+s, rediss, PostgreSQL sslmode)
 supported dialects: cypher, cypher_25, falkordb, age, iso_gql, sql_pgq, duck_pgq
