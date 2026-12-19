@@ -194,6 +194,106 @@ fn resolve_cypher_function_name<'a>(
     }
 }
 
+/// Returns whether an Apache AGE `IN` list literal can be inlined safely.
+/// Inlining is limited to lists that contain `null` and whose non-null elements
+/// are strings, booleans, or integers within |value| < 2^53, with no floats,
+/// nested lists, maps, or other literal kinds.
+fn age_in_literal_list_needs_inline(items: &[LiteralValue]) -> bool {
+    fn safe_member(value: &LiteralValue) -> bool {
+        match value {
+            LiteralValue::Null | LiteralValue::String(_) | LiteralValue::Bool(_) => true,
+            LiteralValue::Int64(value) => value.unsigned_abs() < 9_007_199_254_740_992,
+            _ => false,
+        }
+    }
+    items.iter().any(|item| matches!(item, LiteralValue::Null)) && items.iter().all(safe_member)
+}
+
+/// Folds `replace(source, '', replacement)` to the result Neo4j returns.
+///
+/// Neo4j walks UTF-16 code units for the empty search: every BMP character is
+/// separated by `replacement`, and a non-BMP character arrives as two
+/// surrogate halves that the UTF-8 response renders as `?` each. An empty
+/// replacement leaves the source unchanged, including non-BMP characters.
+fn age_fold_replace_empty_search(source: &str, replacement: &str) -> String {
+    if replacement.is_empty() {
+        return source.to_string();
+    }
+    let mut folded = String::new();
+    folded.push_str(replacement);
+    for unit in source.encode_utf16() {
+        match char::from_u32(u32::from(unit)) {
+            Some(character) => folded.push(character),
+            None => folded.push('?'),
+        }
+        folded.push_str(replacement);
+    }
+    folded
+}
+
+/// Folds an Apache AGE string function call when every argument is a literal.
+///
+/// Only exact literal arguments fold: `char_length`/`character_length`/`size`
+/// accept one string literal (Unicode code point count) or `null`; `replace`
+/// accepts three literals (all string literals fold when the search string is
+/// empty, and any `null` argument folds to `null`). Returns `None` for every
+/// other shape so standard emission is kept.
+fn age_fold_constant_function_call(
+    arena: &QueryAstArena,
+    name: &str,
+    arguments: &[NodeHandle],
+) -> Result<Option<LiteralValue>> {
+    if arguments.len() == 1
+        && (name.eq_ignore_ascii_case("char_length")
+            || name.eq_ignore_ascii_case("character_length")
+            || name.eq_ignore_ascii_case("size"))
+        && let AstNode::Literal(literal) = arena.get(arguments[0])?
+    {
+        return Ok(match literal {
+            LiteralValue::String(text) => Some(LiteralValue::Int64(text.chars().count() as i64)),
+            LiteralValue::Null => Some(LiteralValue::Null),
+            _ => None,
+        });
+    }
+    if arguments.len() != 3 || !name.eq_ignore_ascii_case("replace") {
+        return Ok(None);
+    }
+    let mut literals = Vec::with_capacity(3);
+    for &argument in arguments {
+        match arena.get(argument)? {
+            AstNode::Literal(literal) => literals.push(literal),
+            _ => return Ok(None),
+        }
+    }
+    // Fold only when every non-null argument is a string, so a type error that
+    // Neo4j would raise (for example `replace(1, '', null)`) is left to the engine.
+    if !literals
+        .iter()
+        .all(|literal| matches!(literal, LiteralValue::Null | LiteralValue::String(_)))
+    {
+        return Ok(None);
+    }
+    if literals
+        .iter()
+        .any(|literal| matches!(literal, LiteralValue::Null))
+    {
+        return Ok(Some(LiteralValue::Null));
+    }
+    if let (
+        LiteralValue::String(source),
+        LiteralValue::String(search),
+        LiteralValue::String(replacement),
+    ) = (literals[0], literals[1], literals[2])
+        && search.is_empty()
+    {
+        return Ok(Some(LiteralValue::String(age_fold_replace_empty_search(
+            source,
+            replacement,
+        ))));
+    }
+    Ok(None)
+}
+
 /// Returns true when `word` is a reserved word in Apache AGE's Cypher parser.
 ///
 /// AGE accepts these identifiers when they are backtick-quoted, while Neo4j,
@@ -355,6 +455,14 @@ pub struct CypherEmitter {
     /// dialect guard; the real per-dialect emission does that with its own
     /// dialect name.
     name_only_render: bool,
+    /// Folded Apache AGE constants already bound to a parameter name, so
+    /// repeated folds of the same value share one literal parameter and stay
+    /// the same expression in `DISTINCT` projection and `ORDER BY`.
+    age_folded_parameters: Vec<(LiteralValue, String)>,
+    /// Apache AGE inlined `IN` literal lists already emitted, so a repeated
+    /// identical list reuses its literal parameters and stays the same
+    /// expression in `DISTINCT` projection and `ORDER BY`.
+    age_inlined_lists: Vec<(Vec<LiteralValue>, String)>,
 }
 
 /// How a `FILTER` that immediately follows a `WITH` is lowered.
@@ -404,6 +512,8 @@ impl CypherEmitter {
             inline_literal_names: false,
             saw_literal: false,
             name_only_render: false,
+            age_folded_parameters: Vec::new(),
+            age_inlined_lists: Vec::new(),
         }
     }
 
@@ -1047,6 +1157,30 @@ impl CypherEmitter {
         Ok(())
     }
 
+    /// Emits the right operand of an Apache AGE `IN` predicate, inlining a
+    /// literal list that contains null and safe scalar members so AGE evaluates
+    /// null three-valued logic like a literal list.
+    fn emit_age_in_operand(&mut self, arena: &QueryAstArena, right: NodeHandle) -> Result<bool> {
+        if let AstNode::Literal(LiteralValue::List(items)) = arena.get(right)?
+            && age_in_literal_list_needs_inline(items)
+        {
+            if let Some((_, rendered)) = self
+                .age_inlined_lists
+                .iter()
+                .find(|(value, _)| value == items)
+            {
+                self.buffer.push_str(rendered);
+                return Ok(true);
+            }
+            let start = self.buffer.len();
+            self.emit_inline_literal(&LiteralValue::List(items.clone()))?;
+            let rendered = self.buffer[start..].to_string();
+            self.age_inlined_lists.push((items.clone(), rendered));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Enables Apache AGE aggregate null parity (emits `coalesce(sum(...), 0)` for SUM).
     pub fn with_age_aggregates(mut self) -> Self {
         self.age_aggregates = true;
@@ -1407,6 +1541,75 @@ impl CypherEmitter {
         }
     }
 
+    /// Emits a literal using the emitter's standard parameter convention.
+    ///
+    /// `node_handle` is present for literal AST nodes so repeated use of the
+    /// same node reuses its parameter; folded constants have no AST node.
+    fn emit_literal_value(
+        &mut self,
+        lit: &LiteralValue,
+        node_handle: Option<NodeHandle>,
+    ) -> Result<()> {
+        if self.emit_typed_literal(lit)? {
+            self.saw_literal = true;
+            return Ok(());
+        }
+        if self.inline_literal_names {
+            self.saw_literal = true;
+            self.buffer.push_str(&lit.to_string());
+            return Ok(());
+        }
+        self.saw_literal = true;
+        if let LiteralValue::Float64(value) = lit
+            && !value.is_finite()
+        {
+            self.emit_non_finite_float(*value);
+            return Ok(());
+        }
+        if literal_contains_non_finite(lit) {
+            self.emit_inline_literal(lit)?;
+            return Ok(());
+        }
+        if let Some(handle) = node_handle
+            && let Some(param_name) = self.node_params.get(&handle)
+        {
+            self.buffer.push('$');
+            self.buffer.push_str(param_name);
+            return Ok(());
+        }
+        let param_name = crate::emitters::generated_param_name(self.param_counter);
+        self.param_counter += 1;
+        self.buffer.push('$');
+        self.buffer.push_str(&param_name);
+        self.parameters.insert(param_name.clone(), lit.clone());
+        if let Some(handle) = node_handle {
+            self.node_params.insert(handle, param_name);
+        }
+        Ok(())
+    }
+
+    /// Emits a folded Apache AGE constant, reusing the parameter bound for an
+    /// earlier folded constant of the same value in this statement.
+    fn emit_age_folded_literal(&mut self, lit: &LiteralValue) -> Result<()> {
+        if self.inline_literal_names {
+            return self.emit_literal_value(lit, None);
+        }
+        if let Some((_, param_name)) = self
+            .age_folded_parameters
+            .iter()
+            .find(|(value, _)| value == lit)
+        {
+            self.saw_literal = true;
+            self.buffer.push('$');
+            self.buffer.push_str(param_name);
+            return Ok(());
+        }
+        self.emit_literal_value(lit, None)?;
+        let param_name = crate::emitters::generated_param_name(self.param_counter - 1);
+        self.age_folded_parameters.push((lit.clone(), param_name));
+        Ok(())
+    }
+
     fn emit_expression(
         &mut self,
         arena: &QueryAstArena,
@@ -1489,41 +1692,29 @@ impl CypherEmitter {
                 }
                 Ok(())
             }
-            AstNode::Literal(lit) => {
-                if self.emit_typed_literal(lit)? {
-                    self.saw_literal = true;
-                    return Ok(());
-                }
-                if self.inline_literal_names {
-                    self.saw_literal = true;
-                    self.buffer.push_str(&lit.to_string());
-                    return Ok(());
-                }
-                self.saw_literal = true;
-                if let LiteralValue::Float64(value) = lit
-                    && !value.is_finite()
-                {
-                    self.emit_non_finite_float(*value);
-                    return Ok(());
-                }
-                if literal_contains_non_finite(lit) {
-                    self.emit_inline_literal(lit)?;
-                    return Ok(());
-                }
-                if let Some(param_name) = self.node_params.get(&handle) {
-                    self.buffer.push('$');
-                    self.buffer.push_str(param_name);
-                    return Ok(());
-                }
-                let param_name = crate::emitters::generated_param_name(self.param_counter);
-                self.param_counter += 1;
-                self.buffer.push('$');
-                self.buffer.push_str(&param_name);
-                self.parameters.insert(param_name.clone(), lit.clone());
-                self.node_params.insert(handle, param_name);
-                Ok(())
-            }
+            AstNode::Literal(lit) => self.emit_literal_value(lit, Some(handle)),
             AstNode::BinaryExpression { left, op, right } => {
+                if self.dialect_name == "age"
+                    && matches!(
+                        op,
+                        BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte
+                    )
+                    && let (
+                        AstNode::Literal(LiteralValue::String(left_text)),
+                        AstNode::Literal(LiteralValue::String(right_text)),
+                    ) = (arena.get(*left)?, arena.get(*right)?)
+                {
+                    let ordering = left_text.cmp(right_text);
+                    let result = match op {
+                        BinaryOp::Lt => ordering.is_lt(),
+                        BinaryOp::Lte => ordering.is_le(),
+                        BinaryOp::Gt => ordering.is_gt(),
+                        BinaryOp::Gte => ordering.is_ge(),
+                        _ => false,
+                    };
+                    self.buffer.push_str(if result { "true" } else { "false" });
+                    return Ok(());
+                }
                 if matches!(op, BinaryOp::NotIn) {
                     if nested {
                         self.buffer.push('(');
@@ -1531,7 +1722,9 @@ impl CypherEmitter {
                     self.buffer.push_str("NOT (");
                     self.emit_expression(arena, *left, true)?;
                     self.buffer.push_str(" IN ");
-                    self.emit_expression(arena, *right, true)?;
+                    if !(self.dialect_name == "age" && self.emit_age_in_operand(arena, *right)?) {
+                        self.emit_expression(arena, *right, true)?;
+                    }
                     self.buffer.push(')');
                     if nested {
                         self.buffer.push(')');
@@ -1550,7 +1743,13 @@ impl CypherEmitter {
                         self.buffer.push(' ');
                     }
                 }
-                self.emit_expression(arena, *right, true)?;
+                if *op == BinaryOp::In
+                    && self.dialect_name == "age"
+                    && self.emit_age_in_operand(arena, *right)?
+                {
+                } else {
+                    self.emit_expression(arena, *right, true)?;
+                }
                 if nested {
                     self.buffer.push(')');
                 }
@@ -1607,6 +1806,12 @@ impl CypherEmitter {
                     self.buffer.push_str(" ^ ");
                     self.emit_expression(arena, arguments[1], true)?;
                     self.buffer.push(')');
+                    return Ok(());
+                }
+                if self.dialect_name == "age"
+                    && let Some(folded) = age_fold_constant_function_call(arena, name, arguments)?
+                {
+                    self.emit_age_folded_literal(&folded)?;
                     return Ok(());
                 }
                 let cypher_func = resolve_cypher_function_name(
@@ -2924,6 +3129,8 @@ impl AstVisitor for CypherEmitter {
             self.parameters.clear();
             self.node_params.clear();
             self.param_counter = 0;
+            self.age_folded_parameters.clear();
+            self.age_inlined_lists.clear();
         }
 
         let root_node = arena.get(root)?;
