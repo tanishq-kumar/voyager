@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0-alpha.1] - 2026-12-20
+
 ### Security
 - **`serde_json` updated to 1.0.157**: picks up the upstream fixes for RUSTSEC-2026-0649 (`RawValue` deserialized from a map skipped JSON validation) and RUSTSEC-2026-0650 (deeply nested untrusted input could overflow the stack while parsing a `Value`).
 - **Migration files and checksum manifests stay inside the migrations directory**: raw migration files, standalone revision files and JSON revision files are resolved and required to be regular files inside the canonical migrations directory, and checksum manifest reads (`voyager.sum` and explicit `sum_file` paths) and `--write-sum` writes enforce the same canonical containment, non-symlink and regular-file checks. On Unix, migration, revision and checksum files with multiple hard links (`st_nlink > 1`) are refused with `MIGRATION_ERROR`, and malformed manifest errors report `invalid entry on line N` without echoing file tokens.
@@ -975,7 +977,9 @@ Breaking changes in the 0.4 line are marked **Breaking** in the sections below (
 
 
 
-[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0...HEAD
+
+[Unreleased]: https://github.com/tanishq-kumar/voyager/compare/v0.6.0-alpha.1...HEAD
+[0.6.0-alpha.1]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0...v0.6.0-alpha.1
 [0.5.0]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-rc.1...v0.5.0
 [0.5.0-rc.1]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.3...v0.5.0-rc.1
 [0.5.0-alpha.3]: https://github.com/tanishq-kumar/voyager/compare/v0.5.0-alpha.2...v0.5.0-alpha.3
