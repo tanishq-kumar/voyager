@@ -645,7 +645,14 @@ fn emit_step_warnings_stderr(res: &MigrationApplyResult, out: &OutputWriter) {
     for rev in &res.plan.revisions {
         for step in &rev.steps {
             for warn in &step.warnings {
-                out.warn(&format!("[{} step {}] {warn}", rev.id, step.step_index));
+                if let Some(detail) = warn.strip_prefix("DUCKPGQ_DDL_NOT_TRANSACTIONAL: ") {
+                    out.warn_coded(
+                        "DUCKPGQ_DDL_NOT_TRANSACTIONAL",
+                        &format!("[{} step {}] {detail}", rev.id, step.step_index),
+                    );
+                } else {
+                    out.warn(&format!("[{} step {}] {warn}", rev.id, step.step_index));
+                }
             }
             for unsup in &step.unsupported {
                 out.warn(&format!(

@@ -246,13 +246,6 @@ fn triggerable_failures_have_one_command_prefix_and_one_code() {
             true,
         ),
         (
-            vec!["doctor", "--uri", "duckdb://memory"],
-            vec![],
-            5,
-            "UNSUPPORTED_FEATURE",
-            true,
-        ),
-        (
             vec!["introspect", "--uri", "duckdb://memory"],
             vec![],
             5,

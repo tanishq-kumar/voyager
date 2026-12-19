@@ -768,6 +768,7 @@ voyager doctor -p local
 voyager doctor --uri age://postgres:secret@localhost:5455/voyager_graph --graph-name social
 voyager doctor --uri bolt://localhost:7688
 voyager doctor --uri redis://localhost:6379
+voyager doctor --uri duckdb:///path/to/local.duckdb
 voyager doctor --uri 'bolt+s://neo4j@db.example.com:7687' --password-env NEO4J_PASSWORD
 voyager doctor --uri 'rediss://cache.internal:6380?tls_ca_file=/etc/voyager/ca.pem'
 voyager doctor --uri 'postgresql://app@pg.internal/graph?sslmode=verify-full&sslrootcert=/etc/voyager/ca.pem' --password-env PGPASSWORD
@@ -780,13 +781,18 @@ URI parameters (`tls_ca_file` / `sslrootcert`, `tls_cert_file` / `sslcert`,
 `tls_key_file` / `sslkey`, `tls_server_name`). The reported protocol ends in
 `over TLS` when the connection is encrypted.
 
-With a connection target, `doctor` resolves the profile and flags exactly like
-`exec`/`introspect`, connects through `voyager-drivers`, sends a `ping` (a
-trivial round trip), and reports:
+With a network connection target, `doctor` resolves the profile and flags exactly
+like `exec`/`introspect`, connects through `voyager-drivers`, sends a `ping` (a
+trivial round trip), and reports (embedded DuckDB is described below and sends
+no ping):
 
 - the active profile, and in JSON output where the URI came from (`uri_source`:
   `flag`, `profile`, `env`, or `env_file`);
-- the endpoint, database and graph name;
+- the endpoint, database and graph name; for embedded DuckDB (`duckdb://...`)
+  `doctor` does not open the database or send a ping, and reports the endpoint as
+  the database path (or `:memory:`) with `latency: not measured (embedded DuckDB)`
+  / JSON `latency_ms: null` and `status: ok`; the coded warning
+  `DUCKPGQ_DDL_NOT_TRANSACTIONAL` is emitted instead of a ping result;
 - the engine product and the wire protocol, including the negotiated Bolt or
   RESP version (`protocol_detail` in JSON);
 - the server version when the driver exposes it (Bolt server agent,
@@ -797,7 +803,10 @@ trivial round trip), and reports:
   text row and `module_version` JSON key when the FalkorDB graph module version
   is available (for example `6.0.4`);
 - the resolved dialect (`cypher`, `falkordb`, `age`, `sql_pgq`, ...);
-- the ping round-trip latency in milliseconds.
+- the ping round-trip latency in milliseconds (network targets only; for
+  embedded DuckDB `doctor` does not open the database or ping it, so text output
+  says `latency: not measured (embedded DuckDB)` and JSON reports
+  `latency_ms: null`).
 
 ### Credentials
 
@@ -824,9 +833,24 @@ or with `--username`. A password without a username is an error. For servers
 that do require authentication, keep the credentials in the URI or pass
 `--username` plus `--password-env`.
 
-DuckDB is embedded and has no network endpoint, so `doctor --uri duckdb://...`
-reports that it cannot be checked. DuckPGQ (the DuckDB extension) is the
-generally available SQL/PGQ target Voyager supports today; other databases such
+DuckDB is embedded and is not opened over a URI, so `doctor --uri duckdb://...`
+reports the embedded engine without opening the database or sending a ping,
+reports the endpoint as the database path (or `:memory:`) instead of a network
+address, and emits the coded warning `DUCKPGQ_DDL_NOT_TRANSACTIONAL`: DuckPGQ
+property-graph `CREATE`, `ALTER` and `DROP PROPERTY GRAPH` are not transactional
+and `ROLLBACK` does not undo them.
+Voyager is tested against DuckDB 2.0.1 with the DuckPGQ community extension
+installed for that build (`INSTALL duckpgq FROM community;`); its
+`duckdb_extensions().extension_version` is an opaque build hash, not a semantic
+release. Voyager runs a single property-graph DDL statement with no bound
+parameters unprepared and refuses DuckPGQ graph names containing a single
+quote, double quote or backtick with `INVALID_INPUT` before any I/O;
+multi-statement strings containing property-graph DDL are executed as before
+(not guaranteed unprepared), so send property-graph DDL as its own statement.
+In `execute_bulk`, each executed batch whose parameters mapping is empty runs a
+single property-graph DDL statement unprepared; normal `BulkIngestionPlan`
+batches carry the `batch` key and so follow the previous path.
+DuckPGQ (the DuckDB extension) is the generally available SQL/PGQ target Voyager supports today; other databases such
 as Oracle Database 23ai ship SQL/PGQ (`GRAPH_TABLE`) but are not Voyager
 targets yet. PostgreSQL SQL/PGQ stays experimental and is tested against a
 PostgreSQL 19 Beta 1-3 build: no released PostgreSQL version has SQL/PGQ (it was

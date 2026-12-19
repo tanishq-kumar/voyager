@@ -9677,8 +9677,11 @@ impl PyNativeSchemaRegistry {
     }
 
     /// Emits a SQL:2023 PGQ / DuckPGQ `DROP PROPERTY GRAPH` DDL statement.
-    fn generate_pgq_drop_ddl(&self, graph_name: &str) -> PyResult<String> {
-        Ok(self.registry().generate_pgq_drop_ddl(graph_name))
+    #[pyo3(signature = (graph_name, dialect="postgres"))]
+    fn generate_pgq_drop_ddl(&self, graph_name: &str, dialect: &str) -> PyResult<String> {
+        self.registry()
+            .generate_pgq_drop_ddl_with_dialect(graph_name, dialect)
+            .map_err(to_py_schema_err)
     }
 
     /// Emits a Neo4j Cypher 25 `ALTER CURRENT GRAPH TYPE SET { ... }` DDL statement.
@@ -10011,8 +10014,10 @@ fn emit_pgq_schema_ddl(
 }
 
 #[pyfunction]
-fn emit_pgq_drop_property_graph_ddl(graph_name: &str) -> PyResult<String> {
-    Ok(voyager_ogm::emit_pgq_drop_property_graph_ddl(graph_name))
+#[pyo3(signature = (graph_name, dialect="postgres"))]
+fn emit_pgq_drop_property_graph_ddl(graph_name: &str, dialect: &str) -> PyResult<String> {
+    voyager_ogm::emit_pgq_drop_property_graph_ddl_with_dialect(graph_name, dialect)
+        .map_err(to_py_schema_err)
 }
 
 #[pyfunction]

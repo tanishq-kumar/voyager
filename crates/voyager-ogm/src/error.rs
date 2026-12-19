@@ -879,6 +879,10 @@ pub enum Error {
     #[error("Invalid query clause: {0}")]
     InvalidClause(String),
 
+    /// Invalid input rejected before any database I/O.
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
+
     /// Missing spatial coordinates for point construction.
     #[error("Missing coordinates: {0}")]
     MissingCoordinates(String),
@@ -968,6 +972,7 @@ impl Error {
             Self::AmbiguousModel { .. } => ErrorCode::AmbiguousModel,
             Self::InvalidSpec(_) => ErrorCode::InvalidSpec,
             Self::InvalidClause(_) => ErrorCode::InvalidClause,
+            Self::InvalidInput(_) => ErrorCode::InvalidInput,
             Self::MissingCoordinates(_) => ErrorCode::MissingCoordinates,
             Self::ClaimedSizeExceedsBuffer(_) => ErrorCode::ClaimedSizeExceedsBuffer,
             Self::UnknownNodeLabel(_) => ErrorCode::UnknownNodeLabel,

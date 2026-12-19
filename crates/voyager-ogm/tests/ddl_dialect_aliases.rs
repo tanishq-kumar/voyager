@@ -5,6 +5,7 @@
 //! silently falling back to openCypher, and must reject unknown dialects.
 
 use voyager_ogm::DdlDialect;
+use voyager_ogm::ErrorCode;
 use voyager_ogm::emitters::ddl::{DdlOp, ensure_ddl_supported, parse_table_ddl_dialect};
 use voyager_ogm::emitters::{emit_node_index_ddl, emit_pgq_property_graph_ddl_with_dialect};
 use voyager_ogm::schema::{FieldDescriptor, FieldType, NodeSchema, VectorSimilarity};
@@ -181,6 +182,35 @@ fn postgres_age_alias_emits_identical_age_ddl() {
     let alias_err = emit_node_index_ddl(&node, "postgres_age").unwrap_err();
     assert_eq!(alias_err.to_string(), age_err.to_string());
     assert!(age_err.to_string().contains("vector indexes"));
+}
+
+#[test]
+fn duckpgq_ddl_refuses_quoted_graph_names() {
+    let node = indexed_node();
+    let nodes = [&node];
+    for dialect in ["duckdb", "duckpgq", "duck_pgq"] {
+        for graph_name in ["zz'graph", "zz\"graph", "zz`graph"] {
+            let err = emit_pgq_property_graph_ddl_with_dialect(graph_name, &nodes, &[], dialect)
+                .expect_err("quoted DuckPGQ graph name must be refused");
+            assert_eq!(err.code(), ErrorCode::InvalidInput);
+            let message = err.to_string();
+            assert!(message.contains("DuckPGQ"), "{message}");
+            assert!(message.contains("quote"), "{message}");
+        }
+    }
+    assert!(emit_pgq_property_graph_ddl_with_dialect("zz'graph", &nodes, &[], "postgres").is_ok());
+    for dialect in ["duckdb", "duckpgq", "duck_pgq"] {
+        for graph_name in ["zz'graph", "zz\"graph", "zz`graph"] {
+            let err =
+                voyager_ogm::emit_pgq_drop_property_graph_ddl_with_dialect(graph_name, dialect)
+                    .expect_err("quoted DuckPGQ drop graph name must be refused");
+            assert_eq!(err.code(), ErrorCode::InvalidInput);
+            assert!(err.to_string().contains("quote"), "{err}");
+        }
+    }
+    assert!(
+        voyager_ogm::emit_pgq_drop_property_graph_ddl_with_dialect("zz'graph", "postgres").is_ok()
+    );
 }
 
 #[test]

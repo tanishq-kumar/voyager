@@ -121,6 +121,87 @@ class EdgeTableDef:
         self.properties = list(properties) if properties else None
 
 
+_DUCKPGQ_DIALECT_NAMES = frozenset({"duckdb", "duckpgq", "duck_pgq"})
+_DUCKPGQ_QUOTE_CHARACTERS = ("'", '"', "`")
+
+
+def _validate_property_graph_ddl_name(name: str, dialect: str) -> None:
+    if dialect.strip().lower() in _DUCKPGQ_DIALECT_NAMES:
+        from voyager_ogm.schema import _validate_duckpgq_graph_name
+
+        _validate_duckpgq_graph_name(name)
+
+
+def _graph_name_has_quote_character(name: object) -> bool:
+    return isinstance(name, str) and any(char in name for char in _DUCKPGQ_QUOTE_CHARACTERS)
+
+
+def _is_sqlalchemy_session(target: Any) -> bool:
+    if not HAS_SQLALCHEMY:
+        return False
+    try:
+        from sqlalchemy.orm import Session as SqlAlchemySession
+        from sqlalchemy.orm.scoping import scoped_session
+    except Exception:
+        return False
+
+    return isinstance(target, (SqlAlchemySession, scoped_session))
+
+
+def _is_sqlalchemy_engine_or_connection(target: Any) -> bool:
+    if not HAS_SQLALCHEMY:
+        return False
+    try:
+        from sqlalchemy.engine import Connection, Engine
+    except Exception:
+        return False
+
+    return isinstance(target, (Connection, Engine))
+
+
+def _is_raw_duckdb_connection(target: Any) -> bool:
+    try:
+        import duckdb
+    except Exception:
+        return False
+    connection_type = getattr(duckdb, "DuckDBPyConnection", None)
+    return isinstance(connection_type, type) and isinstance(target, connection_type)
+
+
+def _dialect_name_of(target: Any) -> str | None:
+    dialect = getattr(target, "dialect", None)
+    name = getattr(dialect, "name", None)
+    if isinstance(name, str):
+        return name.strip().lower()
+    return None
+
+
+def _is_duckdb_target(target: Any) -> bool:
+    """Returns whether target is a recognised DuckDB SQLAlchemy or raw driver target."""
+    if _is_sqlalchemy_session(target):
+        get_bind = getattr(target, "get_bind", None)
+        if callable(get_bind):
+            try:
+                bind = get_bind()
+            except Exception:
+                bind = None
+            if bind is not None and bind is not target:
+                return _is_duckdb_target(bind)
+        return False
+    if _is_sqlalchemy_engine_or_connection(target):
+        return _dialect_name_of(target) == "duckdb"
+    return _is_raw_duckdb_connection(target)
+
+
+def _property_graph_ddl_dialect(dialect: str, target: Any) -> str:
+    normalized = dialect.strip().lower()
+    if normalized in _DUCKPGQ_DIALECT_NAMES:
+        return "duckdb"
+    if normalized == "sql_pgq" and _is_duckdb_target(target):
+        return "duckdb"
+    return dialect
+
+
 class PropertyGraph:
     """Represents a Property Graph schema catalog spanning relational tables.
 
@@ -234,6 +315,7 @@ class PropertyGraph:
         Returns:
             SQL DDL query string.
         """
+        _validate_property_graph_ddl_name(self.name, dialect)
         v_clauses: list[str] = []
         key_columns = {v.table_name: v.key_column for v in self.vertex_tables}
         for v in self.vertex_tables:
@@ -267,22 +349,47 @@ class PropertyGraph:
         ddl += ";"
         return ddl
 
-    def generate_drop_ddl(self) -> str:
+    def generate_drop_ddl(self, dialect: str = "sql_pgq") -> str:
         """Generates `DROP PROPERTY GRAPH` DDL statement."""
+        _validate_property_graph_ddl_name(self.name, dialect)
         return f"DROP PROPERTY GRAPH IF EXISTS {self.name};"
 
-    def create_all(self, engine_or_conn: Any) -> None:
-        """Executes the `CREATE PROPERTY GRAPH` DDL against a live database engine or connection."""
-        ddl = self.generate_create_ddl()
+    def create_all(self, engine_or_conn: Any, dialect: str = "sql_pgq") -> None:
+        """Executes the `CREATE PROPERTY GRAPH` DDL against a live database engine or connection.
+
+        SQLAlchemy targets already execute property-graph DDL without bound
+        parameters through SQLAlchemy's own execute path, so execution is
+        unchanged from previous releases. A DuckDB dialect (or the default
+        dialect on a recognised DuckDB target) still applies the DuckPGQ graph
+        name quote refusal before any I/O.
+        """
+        effective_dialect = (
+            _property_graph_ddl_dialect(dialect, engine_or_conn)
+            if _graph_name_has_quote_character(self.name)
+            else dialect
+        )
+        ddl = self.generate_create_ddl(dialect=effective_dialect)
         if hasattr(engine_or_conn, "execute"):
             engine_or_conn.execute(text(ddl) if HAS_SQLALCHEMY else ddl)
         else:
             with engine_or_conn.connect() as conn:
                 conn.execute(text(ddl))
 
-    def drop_all(self, engine_or_conn: Any) -> None:
-        """Executes the `DROP PROPERTY GRAPH` DDL against a live database engine or connection."""
-        ddl = self.generate_drop_ddl()
+    def drop_all(self, engine_or_conn: Any, dialect: str = "sql_pgq") -> None:
+        """Executes the `DROP PROPERTY GRAPH` DDL against a live database engine or connection.
+
+        SQLAlchemy targets already execute property-graph DDL without bound
+        parameters through SQLAlchemy's own execute path, so execution is
+        unchanged from previous releases. A DuckDB dialect (or the default
+        dialect on a recognised DuckDB target) still applies the DuckPGQ graph
+        name quote refusal before any I/O.
+        """
+        effective_dialect = (
+            _property_graph_ddl_dialect(dialect, engine_or_conn)
+            if _graph_name_has_quote_character(self.name)
+            else dialect
+        )
+        ddl = self.generate_drop_ddl(dialect=effective_dialect)
         if hasattr(engine_or_conn, "execute"):
             engine_or_conn.execute(text(ddl) if HAS_SQLALCHEMY else ddl)
         else:
