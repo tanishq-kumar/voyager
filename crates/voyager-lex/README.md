@@ -233,12 +233,21 @@ Voyager's PostgreSQL and Apache AGE driver guards use these rules:
 
 ## Performance
 
-`benches/lexer_bench.rs` is a Criterion benchmark (`cargo bench -p voyager-lex`). Measured on a development laptop:
+`benches/lexer_bench.rs` is a Criterion benchmark (`cargo bench -p voyager-lex`). These results are Criterion's median estimates, measured on one development laptop:
 
-| Input | Speed |
-| :--- | :--- |
-| 90-byte SQL fixture | about 109-126 MiB/s (634-739 ns) |
-| Larger fixtures | about 135-263 MiB/s |
+- **CPU:** Intel Core i5-11300H (4 cores / 8 threads, 3.1 GHz base, 4.4 GHz boost)
+- **RAM:** 16 GB
+- **OS:** Fedora Linux (kernel 7.3), plugged in, `balanced` power profile, otherwise idle
+- **Toolchain:** rustc 1.100.0, `release` profile
+
+| Fixture | All tokens | Non-trivia only |
+| :--- | :--- | :--- |
+| 90-byte SQL query | 733 ns (109 MiB/s) | 643 ns (125 MiB/s) |
+| 500-byte Apache AGE query | 1.51 µs (247 MiB/s) | 1.39 µs (268 MiB/s) |
+| 1 KB Cypher 25 query | 6.95 µs (135 MiB/s) | 6.26 µs (150 MiB/s) |
+| 10 KB migration script | 58.8 µs (182 MiB/s) | 51.0 µs (210 MiB/s) |
+
+Splitting the 10 KB migration script into statements takes 42.3 µs (254 MiB/s). Your numbers will differ by machine; run the benchmark to compare.
 
 The design target is 500 MB/s and under 200 ns per short query. It is not met yet; that work is a tracked follow-up.
 
