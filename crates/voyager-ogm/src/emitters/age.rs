@@ -35,7 +35,10 @@ pub fn is_valid_age_graph_name(name: &str) -> bool {
 ///
 /// AGE does not enforce relationship uniqueness across comma-separated patterns in one
 /// clause, so such queries can return more rows than other engines, independent of
-/// these property maps.
+/// these property maps. Constant string arguments to `size()`, `char_length()`,
+/// `character_length()`, and empty-search `replace()` are folded at compile time
+/// in every clause because Apache AGE counts UTF-8 bytes and treats an empty
+/// `replace()` search as a no-op; non-literal arguments keep standard emission.
 #[derive(Debug)]
 pub struct AgeEmitter {
     graph_name: String,

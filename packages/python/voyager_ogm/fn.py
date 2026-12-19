@@ -81,7 +81,16 @@ def right(expr: Any, count_expr: Any) -> FunctionExpr:
 
 
 def replace(expr: Any, old: Any, new: Any) -> FunctionExpr:
-    """Emits `replace(expr, old, new)`."""
+    """Emits `replace(expr, old, new)`.
+
+    On Apache AGE, an all-literal call folds at compile time: a `null` literal
+    argument folds to `null`, and an all-string-literal call with an empty search
+    string folds to the Neo4j result (the replacement is inserted around each
+    character, with non-BMP characters rendered as `?` per Neo4j's UTF-16 code
+    units). Other calls keep the standard `replace(...)` emission, so AGE's
+    native `replace()` behaviour applies (an empty search leaves the source
+    unchanged).
+    """
     return FunctionExpr("replace", [to_expression(expr), to_expression(old), to_expression(new)])
 
 
@@ -96,7 +105,12 @@ def length(expr: Any) -> FunctionExpr:
 
 
 def char_length(expr: Any) -> FunctionExpr:
-    """Emits `char_length(expr)` (standard GQL/SQL string length)."""
+    """Emits `char_length(expr)` (standard GQL/SQL string length).
+
+    On Apache AGE, a string-literal or `null`-literal argument folds at compile
+    time to the Unicode code point count or `null`; non-literal arguments emit
+    the standard `size(...)`, which counts UTF-8 bytes on AGE.
+    """
     return FunctionExpr("char_length", [to_expression(expr)])
 
 
@@ -106,7 +120,13 @@ def coalesce(*args: Any) -> FunctionExpr:
 
 
 def size(expr: Any) -> FunctionExpr:
-    """Emits `size(expr)`."""
+    """Emits `size(expr)`.
+
+    On Apache AGE, a string-literal or `null`-literal argument folds at compile
+    time to the Unicode code point count or `null`; other arguments emit the
+    standard `size(...)`, which counts UTF-8 bytes for strings on AGE because a
+    property may also hold a list.
+    """
     return FunctionExpr("size", [to_expression(expr)])
 
 
