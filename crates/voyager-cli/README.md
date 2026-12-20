@@ -547,9 +547,12 @@ new buffer. Esc closes the menu until the next edit. On a meta line, Enter submi
 a complete meta-command (for example `:help`, `:quit`, `:format json` or
 `:auto-refresh on`). It also submits a command whose argument is still empty when
 that command is valid without an argument (for example `:help `, `:timing ` or
-`:auto-refresh ` plus Enter shows the current state) unless the argument-menu
+`auto-refresh ` plus Enter shows the current state) unless the argument-menu
 selection was moved with Tab or an arrow key, in which case Enter accepts the
-selected argument; a partial argument such as `:format j` still accepts the
+selected argument; an argument that exactly matches an available value (such as
+`:describe Person` or `:format json`) submits as typed instead of being replaced by a
+longer prefix match, and bare `:describe` or trailing `:describe ` submits and prints its
+usage error. A partial argument such as `:format j` still accepts the
 highlighted match. On a query line, Enter accepts the
 highlighted entry when the explicit Tab completion menu is open, and otherwise
 closes an automatic suggestion menu and submits or continues the statement; a
@@ -558,8 +561,10 @@ closes as soon as you type a character that cannot continue the current token
 (space, `)`, `}`, `,`, `;` and similar punctuation). Meta-command matching is
 case-sensitive like command parsing.
 Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, `csv`;
-`:timing `, `:auto-refresh ` and `:datatypes ` list `on`, `off`; `:help ` lists meta-command names),
-and nothing is suggested after a completed argument. Accepting a meta-command that
+`:timing `, `:auto-refresh ` and `:datatypes ` list `on`, `off`; `:describe ` lists labels and
+`:`-prefixed relationship types; `:help ` lists meta-command names). Exact matches are
+offered too (for example `:format json` lists `json` and `jsonl`), and nothing is
+suggested once the argument is followed by a space or another token. Accepting a meta-command that
 takes arguments by Tab or by Enter from the meta-command menu leaves the trailing
 space and opens those argument suggestions right away (for example `:ti<Tab>` shows
 `on`/`off` and `:fo<Tab>` shows the four formats); commands without arguments such
@@ -620,6 +625,7 @@ terminal.
 | `:labels` | List node labels |
 | `:rels` | List relationship types |
 | `:indexes` | List catalog indexes |
+| `:describe <label\|:REL_TYPE>` | Describe one label or relationship type from the cached schema |
 | `:profile` | Show the active profile, URI (credentials redacted), dialect and settings |
 | `:format [table\|json\|jsonl\|csv]` | Show or set the result format |
 | `:params [<json>\|clear]` | Show, set or clear query parameters |
@@ -643,6 +649,15 @@ when unknown); narrow terminals put each usage on its own line above its wrapped
 description. `:help <command>` accepts the name with or without the leading `:`
 and an unknown name is an error.
 
+`:describe <label>` and `:describe :<relationship-type>` print the facts present in the cached
+schema: properties with their types, the constraints and indexes that apply, relationship
+endpoints when the cached schema knows them, and entry counts; the command reads only the cached
+schema without querying the graph. Because shell schema introspection uses `sample_size = 0`,
+catalog-only facts are shown: property types without a type constraint or declared type show `?`,
+unindexed properties may be absent, and relationship endpoints may be empty. An unknown name is an
+error naming `:labels` or `:rels`; on engines without schema introspection the command says
+`:describe` is unavailable.
+
 `:limit` and `:format` share the row-cap and encoding rules of `exec`, including
 the `ROW_LIMIT_REACHED` warning when a result is truncated; buffered results are
 capped to the same limit, so `:limit 0` is the explicit way to keep every row.
@@ -657,8 +672,9 @@ passes the detected Memgraph or FalkorDB engine and the detected FalkorDB graph
 module version to the Query Spec compiler, so a guarded shape on an affected or
 unknown FalkorDB connection is refused before anything is sent. Schema
 autocomplete reads labels, relationship types and property keys with catalog
-introspection at `sample_size = 0`, on connect and on `:refresh`, so it never
-scans graph data.
+introspection at `sample_size = 0`, on connect and on `:refresh`, without property or endpoint
+sampling; on a Memgraph server without catalog label/edge-type metadata commands it falls back to
+scanning labels and relationship types during schema refresh.
 Automatic schema refresh is off by default. Enable it per session with
 `:auto-refresh on`, with `--auto-refresh`, or with `[shell] auto_refresh = true` in
 project configuration (`--no-auto-refresh` and `:auto-refresh off` override a
@@ -684,6 +700,15 @@ Interactive table cells are compact and fit the terminal: the first column is no
 longer bold, long cells end with `…` and a hint points at `:format json` or `:export`
 for the full values, `NULL` is dimmed and distinct from the string `"NULL"`, and nodes
 and relationships render as `(:Person {name: "Ada", …})` and `[:KNOWS {since: 2020}]`.
+Compact node cells prefer identifying properties (`name`, `title`, `id`, `key`, `email`)
+over property order when choosing the one property shown. Paths render as a directed chain
+such as `(:Person {name: "Ada", …})-[:KNOWS]->(:Person {…})`, folding the middle hops of
+paths longer than two hops into `…(+N hops)…` (or `hop` for one). Bytes render as
+`<0 bytes>` when empty and otherwise `<N bytes: deadbeef…>` with at most the first four
+bytes in hex, points as
+`point(x: 1.5, y: 2.0, srid: 4326)` (adding `z` for 3D), and lists and maps use spaced
+elements, unquoted plain-identifier map keys, and at most five entries followed by
+`… (+N)`.
 An empty result renders just the header and bottom border instead of a blank data
 row, followed by the usual `0 rows` footer.
 Interactive table results also show a dimmed datatype row under the column headers

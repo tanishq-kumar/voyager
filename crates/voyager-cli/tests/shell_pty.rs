@@ -1383,6 +1383,21 @@ fn slow_type_text(shell: &mut PtyShell, text: &str) {
     pump_until_quiet(shell);
 }
 
+fn type_slow_40ms(shell: &mut PtyShell, text: &str) {
+    for ch in text.chars() {
+        thread::sleep(Duration::from_millis(40));
+        let mark = shell.seen.len();
+        let expected = ch.to_string();
+        shell.write_input(expected.as_bytes());
+        assert!(
+            shell.wait_for_text_all_since(mark, &[expected.as_bytes()], EXPECT_TIMEOUT),
+            "typing {ch:?} did not appear; output: {}",
+            shell.output()
+        );
+    }
+    pump_until_quiet(shell);
+}
+
 fn pump_until_quiet(shell: &mut PtyShell) {
     while shell.pump(Duration::from_millis(80)) {}
 }
@@ -2712,4 +2727,200 @@ fn pty_ctrl_c_clears_open_menu_before_input_cleared() {
         String::from_utf8_lossy(&delta[..cleared_at])
     );
     shell.quit();
+}
+
+fn live_required() -> bool {
+    matches!(
+        std::env::var("VOYAGER_LIVE_REQUIRED")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+fn require_live_neo4j() -> bool {
+    let address: SocketAddr = "127.0.0.1:7687".parse().expect("neo4j address");
+    if TcpStream::connect_timeout(&address, Duration::from_millis(400)).is_ok() {
+        return true;
+    }
+    let message = format!("Neo4j is not reachable on {address}");
+    assert!(
+        !live_required(),
+        "VOYAGER_LIVE_REQUIRED is set, refusing to skip: {message}"
+    );
+    eprintln!("[SKIP] {message}");
+    false
+}
+
+fn neo4j_run(uri: &str, statements: &[&str]) -> Result<(), String> {
+    use std::collections::HashMap;
+    use voyager_drivers::{AsyncConnection as _, BoltConnection, ConnectionConfig};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("build runtime: {error}"))?;
+    runtime.block_on(async {
+        let mut connection = BoltConnection::connect(&ConnectionConfig::from_uri(uri))
+            .await
+            .map_err(|error| format!("connect {uri}: {error}"))?;
+        for statement in statements {
+            connection
+                .execute(statement, &HashMap::new())
+                .await
+                .map_err(|error| format!("{statement}: {error}"))?;
+        }
+        Ok(())
+    })
+}
+
+const NEO4J_DESCRIBE_URI: &str = "bolt://neo4j:voyagerpass123@127.0.0.1:7687";
+const NEO4J_DESCRIBE_CLEANUP: &str =
+    "MATCH (n) WHERE n:zz_fix704_P OR n:zz_fix704_PQ DETACH DELETE n";
+
+struct Neo4jDescribeFixture;
+
+impl Neo4jDescribeFixture {
+    fn create() -> Self {
+        neo4j_run(
+            NEO4J_DESCRIBE_URI,
+            &[
+                NEO4J_DESCRIBE_CLEANUP,
+                "CREATE (:zz_fix704_P)-[:ZZ_FIX704_REL]->(:zz_fix704_PQ)",
+                "CREATE (:zz_fix704_P)-[:ZZ_FIX704_REL2]->(:zz_fix704_PQ)",
+            ],
+        )
+        .expect("create Neo4j describe fixture");
+        Self
+    }
+}
+
+impl Drop for Neo4jDescribeFixture {
+    fn drop(&mut self) {
+        if let Err(error) = neo4j_run(NEO4J_DESCRIBE_URI, &[NEO4J_DESCRIBE_CLEANUP]) {
+            eprintln!("failed to clean up Neo4j describe fixture: {error}");
+        }
+    }
+}
+
+#[test]
+fn pty_describe_exact_prefix_matches_submit_live_neo4j() {
+    if !require_live_neo4j() {
+        return;
+    }
+    let started = Instant::now();
+    let fixture = Neo4jDescribeFixture::create();
+    let mut shell = PtyShell::spawn_uri(NEO4J_DESCRIBE_URI, "describe-exact-prefix", &[], &[]);
+
+    type_slow_40ms(&mut shell, ":describe zz_fix704_P");
+    let typed = plain_text(&shell.seen);
+    assert!(
+        typed.contains("zz_fix704_PQ"),
+        "menu did not offer the longer prefix-sharing label: {}",
+        shell.output()
+    );
+    let submitted = shell.submit(b"\r", b"label zz_fix704_P (");
+    let submitted_text = plain_text(&submitted);
+    assert!(
+        submitted_text.contains("label zz_fix704_P ("),
+        "Enter on an exact label did not submit :describe zz_fix704_P: {}",
+        shell.output()
+    );
+    assert!(
+        !submitted_text.contains("label zz_fix704_PQ ("),
+        "Enter replaced the exact label with the longer prefix match: {}",
+        shell.output()
+    );
+
+    type_slow_40ms(&mut shell, ":describe :ZZ_FIX704_REL");
+    let typed = plain_text(&shell.seen);
+    assert!(
+        typed.contains("ZZ_FIX704_REL2"),
+        "menu did not offer the longer prefix-sharing relationship type: {}",
+        shell.output()
+    );
+    let submitted = shell.submit(b"\r", b"relationship type ZZ_FIX704_REL (");
+    let submitted_text = plain_text(&submitted);
+    assert!(
+        submitted_text.contains("relationship type ZZ_FIX704_REL ("),
+        "Enter on an exact relationship type did not submit :describe :ZZ_FIX704_REL: {}",
+        shell.output()
+    );
+    assert!(
+        !submitted_text.contains("relationship type ZZ_FIX704_REL2 ("),
+        "Enter replaced the exact relationship type with the longer prefix match: {}",
+        shell.output()
+    );
+
+    let history = shell.quit().1;
+    assert!(
+        history.contains(":describe zz_fix704_P\n"),
+        "exact label describe was not submitted as typed: {history:?}"
+    );
+    assert!(
+        history.contains(":describe :ZZ_FIX704_REL\n"),
+        "exact relationship describe was not submitted as typed: {history:?}"
+    );
+    drop(fixture);
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live PTY describe exact-prefix completion in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "live PTY describe test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[test]
+fn pty_describe_without_argument_enter_prints_usage_error() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "describe-usage", &[], &[]);
+
+    type_slow_40ms(&mut shell, ":describe");
+    let bare = shell.submit(b"\r", b":describe expects a label or :REL_TYPE");
+    let bare_text = plain_text(&bare);
+    assert!(
+        bare_text.contains(":describe expects a label or :REL_TYPE"),
+        "bare :describe + Enter did not print its usage error: {}",
+        shell.output()
+    );
+    assert!(
+        bare_text.contains("INVALID_INPUT"),
+        "bare :describe + Enter did not use the coded usage error: {}",
+        shell.output()
+    );
+
+    type_slow_40ms(&mut shell, ":describe ");
+    let opened = plain_text(&shell.seen);
+    assert!(
+        opened.contains("Alice"),
+        ":describe argument menu was not open before Enter: {}",
+        shell.output()
+    );
+    let trailing = shell.submit(b"\r", b":describe expects a label or :REL_TYPE");
+    let trailing_text = plain_text(&trailing);
+    assert!(
+        trailing_text.contains(":describe expects a label or :REL_TYPE"),
+        ":describe with only a space + Enter did not print its usage error: {}",
+        shell.output()
+    );
+    assert!(
+        trailing_text.contains("INVALID_INPUT"),
+        ":describe with only a space + Enter did not use the coded usage error: {}",
+        shell.output()
+    );
+    let history = shell.quit().1;
+    assert!(
+        history.lines().any(|line| line == ":describe"),
+        "bare :describe was not submitted: {history:?}"
+    );
+    assert!(
+        history.lines().any(|line| line == ":describe "),
+        ":describe with trailing space was not submitted: {history:?}"
+    );
 }

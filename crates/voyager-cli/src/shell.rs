@@ -241,6 +241,14 @@ const META_COMMANDS: &[MetaCommand] = &[
         aliases: &[":q"],
         group: MetaGroup::Session,
     },
+    MetaCommand {
+        name: ":describe",
+        usage: ":describe <label|:REL_TYPE>",
+        description: "Describe one label or relationship type from the cached schema",
+        arguments: "A node label, or a relationship type prefixed with a colon. Reads only the cached schema without querying the graph; property types show `?` and relationship endpoints are empty when the cached schema does not know them.",
+        aliases: &[],
+        group: MetaGroup::Schema,
+    },
 ];
 
 fn meta_command(name: &str) -> Option<&'static MetaCommand> {
@@ -676,6 +684,7 @@ enum ShellCommand {
     Labels,
     Rels,
     Indexes,
+    Describe(String),
     Profile,
     Format(Option<String>),
     Params(Option<String>),
@@ -720,6 +729,7 @@ fn parse_command(line: &str) -> Option<ShellCommand> {
         Some(":labels") => no_argument(name, rest, ShellCommand::Labels),
         Some(":rels") => no_argument(name, rest, ShellCommand::Rels),
         Some(":indexes") => no_argument(name, rest, ShellCommand::Indexes),
+        Some(":describe") => ShellCommand::Describe(rest.to_string()),
         Some(":profile") => no_argument(name, rest, ShellCommand::Profile),
         Some(":format") => ShellCommand::Format(nonempty(rest)),
         Some(":params") => ShellCommand::Params(nonempty(rest)),
@@ -878,13 +888,13 @@ pub(super) fn is_meta_line(line: &str) -> bool {
     !line.contains('\n') && line.trim_start().starts_with(':')
 }
 
-fn meta_line_has_suggestions(line: &str) -> bool {
+fn meta_line_has_suggestions(line: &str, data: &CompletionData) -> bool {
     if !is_meta_line(line) {
         return false;
     }
     let trimmed = line.trim_start();
     if trimmed.contains(char::is_whitespace) {
-        meta_arg_has_suggestions(trimmed)
+        meta_arg_has_suggestions(trimmed, data)
     } else {
         meta_name_match_count(trimmed) > 0
     }
@@ -895,12 +905,28 @@ fn help_arg_matches(prefix: &str) -> impl Iterator<Item = &'static MetaCommand> 
     META_COMMANDS.iter().filter(move |command| {
         let raw = command.name.to_ascii_lowercase();
         let bare = raw.trim_start_matches(':');
-        (raw.starts_with(&prefix) && raw.len() > prefix.len())
-            || (bare.starts_with(&prefix) && bare.len() > prefix.len())
+        raw.starts_with(&prefix) || bare.starts_with(&prefix)
     })
 }
 
-fn meta_arg_has_suggestions(trimmed: &str) -> bool {
+/// Splits a single-token meta argument, returning the token and its byte offset.
+fn meta_arg_token(rest_trimmed: &str) -> Option<(&str, usize)> {
+    if rest_trimmed.is_empty()
+        || rest_trimmed
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+        || rest_trimmed.split_whitespace().count() > 1
+    {
+        return None;
+    }
+    Some(match rest_trimmed.rsplit_once(char::is_whitespace) {
+        Some((_, last)) => (last, rest_trimmed.len() - last.len()),
+        None => (rest_trimmed, 0),
+    })
+}
+
+fn meta_arg_has_suggestions(trimmed: &str, data: &CompletionData) -> bool {
     let Some((name, rest)) = trimmed.split_once(char::is_whitespace) else {
         return false;
     };
@@ -912,15 +938,19 @@ fn meta_arg_has_suggestions(trimmed: &str) -> bool {
         if rest_trimmed.is_empty() {
             return true;
         }
-        if rest_trimmed
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace)
-            || rest_trimmed.split_whitespace().count() > 1
-        {
+        let Some((token, _)) = meta_arg_token(rest_trimmed) else {
             return false;
+        };
+        return help_arg_matches(token).next().is_some();
+    }
+    if command.name == ":describe" {
+        if rest_trimmed.is_empty() {
+            return true;
         }
-        return help_arg_matches(rest_trimmed).next().is_some();
+        let Some((token, _)) = meta_arg_token(rest_trimmed) else {
+            return false;
+        };
+        return describe_arg_has_suggestions(token, data);
     }
     let options = meta_arg_options(command.name);
     if options.is_empty() {
@@ -929,22 +959,13 @@ fn meta_arg_has_suggestions(trimmed: &str) -> bool {
     if rest_trimmed.is_empty() {
         return true;
     }
-    if rest_trimmed
-        .chars()
-        .next_back()
-        .is_some_and(char::is_whitespace)
-        || rest_trimmed.split_whitespace().count() > 1
-    {
+    let Some((token, _)) = meta_arg_token(rest_trimmed) else {
         return false;
-    }
-    let (_, token) = match rest_trimmed.rsplit_once(char::is_whitespace) {
-        Some((before, last)) => (before, last),
-        None => ("", rest_trimmed),
     };
     let prefix = token.to_ascii_lowercase();
     options.iter().any(|option| {
         let lower = option.to_ascii_lowercase();
-        lower.starts_with(&prefix) && lower.len() > prefix.len()
+        lower.starts_with(&prefix)
     })
 }
 
@@ -1136,7 +1157,7 @@ impl ShellCompleter {
     }
 }
 
-fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
+fn complete_meta(before: &str, pos: usize, data: &CompletionData) -> Vec<Suggestion> {
     let trimmed = before.trim_start();
     let lead = before.len() - trimmed.len();
     if let Some((name, rest)) = trimmed.split_once(char::is_whitespace) {
@@ -1158,17 +1179,8 @@ fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
                     })
                     .collect();
             }
-            if rest_trimmed
-                .chars()
-                .next_back()
-                .is_some_and(char::is_whitespace)
-                || rest_trimmed.split_whitespace().count() > 1
-            {
+            let Some((token, token_offset)) = meta_arg_token(rest_trimmed) else {
                 return Vec::new();
-            }
-            let (token, token_offset) = match rest_trimmed.rsplit_once(char::is_whitespace) {
-                Some((_, last)) => (last, rest_trimmed.len() - last.len()),
-                None => (rest_trimmed, 0),
             };
             let start = lead + arg_offset + token_offset;
             return help_arg_matches(token)
@@ -1179,6 +1191,57 @@ fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
                     ..Suggestion::default()
                 })
                 .collect();
+        }
+        if command.name == ":describe" {
+            let matches_prefix = |candidate: &str, prefix: &str| {
+                let lower = candidate.to_ascii_lowercase();
+                lower.starts_with(prefix)
+            };
+            if rest_trimmed.is_empty() {
+                let start = lead + arg_offset;
+                let mut suggestions = Vec::new();
+                for label in &data.labels {
+                    suggestions.push(Suggestion {
+                        value: label.clone(),
+                        span: Span::new(start, pos),
+                        ..Suggestion::default()
+                    });
+                }
+                for rel_type in &data.relationship_types {
+                    suggestions.push(Suggestion {
+                        value: format!(":{rel_type}"),
+                        span: Span::new(start, pos),
+                        ..Suggestion::default()
+                    });
+                }
+                return suggestions;
+            }
+            let Some((token, token_offset)) = meta_arg_token(rest_trimmed) else {
+                return Vec::new();
+            };
+            let start = lead + arg_offset + token_offset;
+            let prefix = token.to_ascii_lowercase();
+            let mut suggestions = Vec::new();
+            for label in &data.labels {
+                if matches_prefix(label, &prefix) {
+                    suggestions.push(Suggestion {
+                        value: label.clone(),
+                        span: Span::new(start, pos),
+                        ..Suggestion::default()
+                    });
+                }
+            }
+            for rel_type in &data.relationship_types {
+                let value = format!(":{rel_type}");
+                if matches_prefix(&value, &prefix) {
+                    suggestions.push(Suggestion {
+                        value,
+                        span: Span::new(start, pos),
+                        ..Suggestion::default()
+                    });
+                }
+            }
+            return suggestions;
         }
         let options = meta_arg_options(command.name);
         if options.is_empty() {
@@ -1195,17 +1258,8 @@ fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
                 })
                 .collect();
         }
-        if rest_trimmed
-            .chars()
-            .next_back()
-            .is_some_and(char::is_whitespace)
-            || rest_trimmed.split_whitespace().count() > 1
-        {
+        let Some((token, token_offset)) = meta_arg_token(rest_trimmed) else {
             return Vec::new();
-        }
-        let (token, token_offset) = match rest_trimmed.rsplit_once(char::is_whitespace) {
-            Some((_, last)) => (last, rest_trimmed.len() - last.len()),
-            None => (rest_trimmed, 0),
         };
         let start = lead + arg_offset + token_offset;
         let prefix = token.to_ascii_lowercase();
@@ -1213,7 +1267,7 @@ fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
             .iter()
             .filter(|option| {
                 let lower = option.to_ascii_lowercase();
-                lower.starts_with(&prefix) && lower.len() > prefix.len()
+                lower.starts_with(&prefix)
             })
             .map(|option| Suggestion {
                 value: (*option).to_string(),
@@ -1246,7 +1300,7 @@ impl Completer for ShellCompleter {
         if !before.contains('\n') {
             let trimmed = before.trim_start();
             if trimmed.starts_with(':') {
-                return complete_meta(before, pos);
+                return complete_meta(before, pos, &data);
             }
         }
         let dialect = *self
@@ -1520,9 +1574,9 @@ fn command_valid_without_argument(command: &ShellCommand) -> bool {
         | ShellCommand::AutoRefresh(argument)
         | ShellCommand::Help(argument) => argument.is_none(),
         ShellCommand::Explain { analyze, query } => !analyze && query.is_empty(),
-        ShellCommand::Compile(argument) | ShellCommand::Export(argument) => {
-            !argument.trim().is_empty()
-        }
+        ShellCommand::Compile(argument)
+        | ShellCommand::Export(argument)
+        | ShellCommand::Describe(argument) => !argument.trim().is_empty(),
         ShellCommand::Usage(_) | ShellCommand::Unknown(_) => false,
     }
 }
@@ -1538,15 +1592,38 @@ fn meta_line_has_empty_argument(line: &str) -> bool {
     meta_command(name).is_some() && rest.trim().is_empty()
 }
 
-fn meta_line_submits_complete(line: &str, selection_moved: bool) -> bool {
-    if !is_meta_line(line) {
+fn describe_arg_is_exact(target: &str, data: &CompletionData) -> bool {
+    if let Some(rel_type) = target.strip_prefix(':') {
+        !rel_type.is_empty()
+            && data
+                .relationship_types
+                .iter()
+                .any(|candidate| candidate == rel_type)
+    } else {
+        data.labels.iter().any(|candidate| candidate == target)
+    }
+}
+
+fn describe_arg_has_suggestions(target: &str, data: &CompletionData) -> bool {
+    let prefix = target.to_ascii_lowercase();
+    data.labels
+        .iter()
+        .any(|candidate| candidate.to_ascii_lowercase().starts_with(&prefix))
+        || data.relationship_types.iter().any(|rel_type| {
+            format!(":{rel_type}")
+                .to_ascii_lowercase()
+                .starts_with(&prefix)
+        })
+}
+
+fn meta_line_submits_complete(line: &str, selection_moved: bool, data: &CompletionData) -> bool {
+    if !is_meta_line(line) || selection_moved {
         return false;
     }
     if meta_line_has_empty_argument(line) {
-        return !selection_moved
-            && parse_command(line)
-                .as_ref()
-                .is_some_and(command_valid_without_argument);
+        return parse_command(line).as_ref().is_some_and(|command| {
+            command_valid_without_argument(command) || matches!(command, ShellCommand::Describe(_))
+        });
     }
     if line.ends_with(char::is_whitespace) {
         return false;
@@ -1565,6 +1642,12 @@ fn meta_line_submits_complete(line: &str, selection_moved: bool) -> bool {
             };
             meta_command(&normalized).is_some()
         }
+        Some(ShellCommand::Describe(argument)) => {
+            let argument = argument.trim();
+            argument.is_empty()
+                || describe_arg_is_exact(argument, data)
+                || !describe_arg_has_suggestions(argument, data)
+        }
         Some(_) => true,
     }
 }
@@ -1572,6 +1655,7 @@ fn meta_line_submits_complete(line: &str, selection_moved: bool) -> bool {
 struct ShellEditMode {
     inner: Emacs,
     tracker: Arc<Mutex<LineTracker>>,
+    completion: Arc<RwLock<CompletionData>>,
 }
 
 impl EditMode for ShellEditMode {
@@ -1587,7 +1671,15 @@ impl EditMode for ShellEditMode {
             let meta = is_meta_line(&line_before);
             let menu_selection = tracker.active_menu.is_some();
             let selection_moved = menu_selection && tracker.menu_selection_moved;
-            let submit = meta && meta_line_submits_complete(&line_before, selection_moved);
+            let submit = if meta {
+                let data = self
+                    .completion
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                meta_line_submits_complete(&line_before, selection_moved, &data)
+            } else {
+                false
+            };
             tracker.pending = None;
             if submit {
                 return ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Submit]);
@@ -1662,11 +1754,13 @@ struct CompletionMenu {
     visible: bool,
     skip_quick_enter: Cell<bool>,
     tracker: Arc<Mutex<LineTracker>>,
+    completion: Arc<RwLock<CompletionData>>,
 }
 
 impl CompletionMenu {
     fn new(
         tracker: Arc<Mutex<LineTracker>>,
+        completion: Arc<RwLock<CompletionData>>,
         name: &'static str,
         soft: bool,
         auto_accept_on_activate: bool,
@@ -1679,6 +1773,7 @@ impl CompletionMenu {
             visible: false,
             skip_quick_enter: Cell::new(false),
             tracker,
+            completion,
         }
     }
 
@@ -1716,7 +1811,11 @@ impl Menu for CompletionMenu {
         }
         let line = self.current_line();
         if is_meta_line(&line) {
-            if meta_line_has_suggestions(&line) {
+            let data = self
+                .completion
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if meta_line_has_suggestions(&line, &data) {
                 "| "
             } else {
                 "> "
@@ -2645,6 +2744,7 @@ impl ShellSession {
         let edit_mode = ShellEditMode {
             inner: Emacs::new(keybindings),
             tracker: tracker.clone(),
+            completion: self.completion.clone(),
         };
         let mut editor = Reedline::create()
             .with_completer(Box::new(ShellCompleter::new(
@@ -2652,13 +2752,31 @@ impl ShellSession {
                 self.shared_dialect.clone(),
             )))
             .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-                CompletionMenu::new(tracker.clone(), COMPLETION_MENU, false, true),
+                CompletionMenu::new(
+                    tracker.clone(),
+                    self.completion.clone(),
+                    COMPLETION_MENU,
+                    false,
+                    true,
+                ),
             )))
             .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-                CompletionMenu::new(tracker.clone(), OFFER_MENU, false, false),
+                CompletionMenu::new(
+                    tracker.clone(),
+                    self.completion.clone(),
+                    OFFER_MENU,
+                    false,
+                    false,
+                ),
             )))
             .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-                CompletionMenu::new(tracker.clone(), SOFT_MENU, true, false),
+                CompletionMenu::new(
+                    tracker.clone(),
+                    self.completion.clone(),
+                    SOFT_MENU,
+                    true,
+                    false,
+                ),
             )))
             .with_edit_mode(Box::new(edit_mode))
             .with_quick_completions(true)
@@ -2817,6 +2935,7 @@ impl ShellSession {
                 }
                 Err(error) => ShellReply::error(&error),
             },
+            ShellCommand::Describe(target) => self.describe_command(&target).await,
             ShellCommand::Profile => ShellReply::default().stdout(self.profile_text()),
             ShellCommand::Format(format) => match format {
                 None => {
@@ -3473,6 +3592,55 @@ impl ShellSession {
 
     fn out(&self) -> &OutputWriter {
         &self.out
+    }
+
+    async fn describe_command(&mut self, target: &str) -> ShellReply {
+        let target = target.trim();
+        if target.is_empty() {
+            return ShellReply::error(&usage_error(":describe expects a label or :REL_TYPE"));
+        }
+        let (is_relationship, name) = match target.strip_prefix(':') {
+            Some(name) => (true, name.trim()),
+            None => (false, target),
+        };
+        if name.is_empty() {
+            return ShellReply::error(&usage_error(
+                ":describe expects a relationship type after `:`",
+            ));
+        }
+        let schema = match self.ensure_schema().await {
+            Ok(schema) => schema.clone(),
+            Err(error) => {
+                if self.schema_unavailable.is_some() {
+                    let code = self.schema_unavailable_code.unwrap_or(error.error_code);
+                    let message = if code == voyager_ogm::ErrorCode::UnsupportedFeature {
+                        ":describe is unavailable: schema introspection is not supported by this engine"
+                            .to_string()
+                    } else {
+                        format!(
+                            ":describe is unavailable: {}",
+                            self.schema_unavailable.as_deref().unwrap_or(&error.message)
+                        )
+                    };
+                    return ShellReply::error(&Failure::new(code, message).with_command("shell"));
+                }
+                return ShellReply::error(&error);
+            }
+        };
+        let rendered = if is_relationship {
+            render::describe_relationship(&schema, name)
+        } else {
+            render::describe_label(&schema, name)
+        };
+        match rendered {
+            Some(text) => ShellReply::default().stdout(text),
+            None if is_relationship => ShellReply::error(&usage_error(format!(
+                "unknown relationship type `:{name}`; type :rels to list relationship types"
+            ))),
+            None => ShellReply::error(&usage_error(format!(
+                "unknown label `{name}`; type :labels to list labels"
+            ))),
+        }
     }
 
     async fn ensure_schema(&mut self) -> Result<&GraphSchema, Failure> {

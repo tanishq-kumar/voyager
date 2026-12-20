@@ -908,6 +908,14 @@ fn every_meta_command_is_parsed() {
     assert_eq!(parse_command(":labels"), Some(ShellCommand::Labels));
     assert_eq!(parse_command(":rels"), Some(ShellCommand::Rels));
     assert_eq!(parse_command(":indexes"), Some(ShellCommand::Indexes));
+    assert_eq!(
+        parse_command(":describe Person"),
+        Some(ShellCommand::Describe("Person".into()))
+    );
+    assert_eq!(
+        parse_command(":describe :KNOWS"),
+        Some(ShellCommand::Describe(":KNOWS".into()))
+    );
     assert_eq!(parse_command(":profile"), Some(ShellCommand::Profile));
     assert_eq!(
         parse_command(":format json"),
@@ -1253,6 +1261,7 @@ fn suggestions_complete_meta_commands_with_descriptions() {
 
 #[test]
 fn complete_meta_lines_submit_without_accepting_a_suggestion() {
+    let data = completion_fixture();
     for line in [
         ":help",
         ":quit",
@@ -1269,9 +1278,14 @@ fn complete_meta_lines_submit_without_accepting_a_suggestion() {
         ":params ",
         ":limit ",
         ":explain ",
+        ":describe",
+        ":describe ",
+        ":describe Person",
+        ":describe :KNOWS",
+        ":describe Missing",
     ] {
         assert!(
-            meta_line_submits_complete(line, false),
+            meta_line_submits_complete(line, false, &data),
             "{line:?} should submit on Enter"
         );
     }
@@ -1283,16 +1297,24 @@ fn complete_meta_lines_submit_without_accepting_a_suggestion() {
         ":zz",
         ":compile ",
         ":export ",
+        ":describe Pe",
         "RETURN 1;",
     ] {
         assert!(
-            !meta_line_submits_complete(line, false),
+            !meta_line_submits_complete(line, false, &data),
             "{line:?} should accept the highlighted suggestion or submit normally"
         );
     }
-    for line in [":help ", ":timing ", ":format ", ":auto-refresh "] {
+    for line in [
+        ":help ",
+        ":timing ",
+        ":format ",
+        ":auto-refresh ",
+        ":format json",
+        ":describe Person",
+    ] {
         assert!(
-            !meta_line_submits_complete(line, true),
+            !meta_line_submits_complete(line, true, &data),
             "{line:?} should accept the selected argument after menu navigation"
         );
     }
@@ -1379,6 +1401,113 @@ fn suggestions_complete_meta_command_arguments() {
 }
 
 #[test]
+fn describe_completion_suggests_labels_and_relationship_types() {
+    let mut completer = fixture_completer(DialectConfig::CYPHER_NEO4J);
+    let all = completer.complete(":describe ", ":describe ".len());
+    assert_eq!(
+        all.iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Person", "Company", ":WORKS_AT", ":KNOWS"]
+    );
+    assert!(all.iter().all(|suggestion| suggestion.span.start == 10));
+    let labels = completer.complete(":describe Per", ":describe Per".len());
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0].value, "Person");
+    let relationships = completer.complete(":describe :K", ":describe :K".len());
+    assert_eq!(relationships.len(), 1);
+    assert_eq!(relationships[0].value, ":KNOWS");
+    assert!(
+        completer
+            .complete(":describe Person ", ":describe Person ".len())
+            .is_empty()
+    );
+    let exact_label = completer.complete(":describe Person", ":describe Person".len());
+    assert_eq!(exact_label.len(), 1);
+    assert_eq!(exact_label[0].value, "Person");
+    let exact_relationship = completer.complete(":describe :KNOWS", ":describe :KNOWS".len());
+    assert_eq!(exact_relationship.len(), 1);
+    assert_eq!(exact_relationship[0].value, ":KNOWS");
+    let data = completion_fixture();
+    assert!(meta_arg_has_suggestions(":describe ", &data));
+    assert!(meta_arg_has_suggestions(":describe Per", &data));
+    assert!(meta_arg_has_suggestions(":describe :K", &data));
+    assert!(!meta_arg_has_suggestions(":describe Missing", &data));
+    assert!(!meta_arg_has_suggestions(":describe Person ", &data));
+    assert!(!meta_arg_has_suggestions(":describe Person extra", &data));
+}
+
+#[test]
+fn meta_argument_completion_offers_and_submits_exact_matches() {
+    let mut data = completion_fixture();
+    data.labels = vec!["zz_fix704_P".into(), "zz_fix704_PQ".into()];
+    data.relationship_types = vec!["ZZ_FIX704_REL".into(), "ZZ_FIX704_REL2".into()];
+    let mut completer = ShellCompleter::new(
+        Arc::new(RwLock::new(data.clone())),
+        session_dialect(DialectConfig::CYPHER_NEO4J),
+    );
+    let labels = completer.complete(":describe zz_fix704_P", ":describe zz_fix704_P".len());
+    assert_eq!(
+        labels
+            .iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["zz_fix704_P", "zz_fix704_PQ"]
+    );
+    let rels = completer.complete(":describe :ZZ_FIX704_REL", ":describe :ZZ_FIX704_REL".len());
+    assert_eq!(
+        rels.iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect::<Vec<_>>(),
+        vec![":ZZ_FIX704_REL", ":ZZ_FIX704_REL2"]
+    );
+    assert!(meta_line_submits_complete(
+        ":describe zz_fix704_P",
+        false,
+        &data
+    ));
+    assert!(meta_line_submits_complete(
+        ":describe :ZZ_FIX704_REL",
+        false,
+        &data
+    ));
+    assert!(!meta_line_submits_complete(
+        ":describe zz_fix704_",
+        false,
+        &data
+    ));
+    assert!(!meta_line_submits_complete(
+        ":describe zz_fix704_P",
+        true,
+        &data
+    ));
+    assert!(!meta_line_submits_complete(
+        ":describe :ZZ_FIX704_REL",
+        true,
+        &data
+    ));
+
+    let fixture = completion_fixture();
+    let mut completer = fixture_completer(DialectConfig::CYPHER_NEO4J);
+    let help_colon = completer.complete(":help :format", ":help :format".len());
+    assert_eq!(help_colon.len(), 1);
+    assert_eq!(help_colon[0].value, ":format");
+    let help_bare = completer.complete(":help format", ":help format".len());
+    assert_eq!(help_bare.len(), 1);
+    assert_eq!(help_bare[0].value, ":format");
+    let format_exact = completer.complete(":format json", ":format json".len());
+    assert_eq!(
+        format_exact
+            .iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["json", "jsonl"]
+    );
+    assert!(meta_line_submits_complete(":format json", false, &fixture));
+    assert!(!meta_line_submits_complete(":format json", true, &fixture));
+}
+
+#[test]
 fn suggestions_complete_help_command_names() {
     let mut completer = fixture_completer(DialectConfig::CYPHER_NEO4J);
     let all = completer.complete(":help ", ":help ".len());
@@ -1405,10 +1534,11 @@ fn suggestions_complete_help_command_names() {
             .complete(":help zzz", ":help zzz".len())
             .is_empty()
     );
-    assert!(meta_arg_has_suggestions(":help "));
-    assert!(meta_arg_has_suggestions(":help fo"));
-    assert!(!meta_arg_has_suggestions(":help :format"));
-    assert!(!meta_arg_has_suggestions(":help :format "));
+    let data = completion_fixture();
+    assert!(meta_arg_has_suggestions(":help ", &data));
+    assert!(meta_arg_has_suggestions(":help fo", &data));
+    assert!(meta_arg_has_suggestions(":help :format", &data));
+    assert!(!meta_arg_has_suggestions(":help :format ", &data));
 }
 
 #[test]
@@ -2060,6 +2190,653 @@ fn interactive_table_renders_compact_nodes_and_relationships() {
         "{}",
         json.text
     );
+}
+
+#[test]
+fn compact_node_prefers_identifying_properties_over_map_order() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{ResultMap, ResultNode};
+    let node = |entries: Vec<(&str, ResultValue)>| ResultNode {
+        id: 1,
+        labels: vec![Arc::from("Person")],
+        properties: ResultMap::from_entries(
+            entries
+                .into_iter()
+                .map(|(key, value)| (Arc::from(key), value))
+                .collect(),
+        ),
+        element_id: None,
+    };
+    let cases: Vec<(Vec<(&str, ResultValue)>, &str)> = vec![
+        (
+            vec![
+                ("tag", ResultValue::Str("x".into())),
+                ("age", ResultValue::Int(30)),
+                ("name", ResultValue::Str("Ada".into())),
+            ],
+            "(:Person {name: \"Ada\", …})",
+        ),
+        (
+            vec![
+                ("tag", ResultValue::Str("x".into())),
+                ("email", ResultValue::Str("ada@example.com".into())),
+            ],
+            "(:Person {email: \"ada@example.com\", …})",
+        ),
+        (
+            vec![
+                ("other", ResultValue::Str("x".into())),
+                ("id", ResultValue::Int(7)),
+            ],
+            "(:Person {id: 7, …})",
+        ),
+        (
+            vec![
+                ("key", ResultValue::Str("k".into())),
+                ("title", ResultValue::Str("T".into())),
+            ],
+            "(:Person {title: \"T\", …})",
+        ),
+        (
+            vec![
+                ("email", ResultValue::Str("e".into())),
+                ("name", ResultValue::Str("N".into())),
+            ],
+            "(:Person {name: \"N\", …})",
+        ),
+        (
+            vec![("tag", ResultValue::Str("x".into()))],
+            "(:Person {tag: \"x\"})",
+        ),
+    ];
+    for (entries, expected) in cases {
+        assert_eq!(render::compact_node(&node(entries)), expected);
+    }
+}
+
+#[test]
+fn compact_path_cells_show_forward_reverse_and_folded_multi_hop_chains() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{ResultMap, ResultNode, ResultPath, ResultRelationship};
+    let node = |id: i64, label: &str, name: &str| ResultNode {
+        id,
+        labels: vec![Arc::from(label)],
+        properties: ResultMap::from_entries(vec![(
+            Arc::from("name"),
+            ResultValue::Str(name.into()),
+        )]),
+        element_id: None,
+    };
+    let rel = |id: i64, start: i64, end: i64, rel_type: &str| ResultRelationship {
+        id,
+        start_node_id: start,
+        end_node_id: end,
+        rel_type: Arc::from(rel_type),
+        properties: ResultMap::new(),
+        element_id: None,
+        start_element_id: None,
+        end_element_id: None,
+    };
+    let cell = |path: ResultPath| render::interactive_cell(&ResultValue::Path(Box::new(path))).text;
+
+    let forward = cell(ResultPath {
+        nodes: vec![node(1, "Person", "Ada"), node(2, "Person", "Grace")],
+        relationships: vec![rel(10, 1, 2, "KNOWS")],
+    });
+    assert_eq!(
+        forward,
+        "(:Person {name: \"Ada\"})-[:KNOWS]->(:Person {name: \"Grace\"})"
+    );
+
+    let reverse = cell(ResultPath {
+        nodes: vec![node(1, "Person", "Ada"), node(2, "Person", "Grace")],
+        relationships: vec![rel(10, 2, 1, "KNOWS")],
+    });
+    assert_eq!(
+        reverse,
+        "(:Person {name: \"Ada\"})<-[:KNOWS]-(:Person {name: \"Grace\"})"
+    );
+
+    let three_hops = cell(ResultPath {
+        nodes: vec![
+            node(1, "N", "N1"),
+            node(2, "N", "N2"),
+            node(3, "N", "N3"),
+            node(4, "N", "N4"),
+        ],
+        relationships: vec![
+            rel(10, 1, 2, "R1"),
+            rel(11, 2, 3, "R2"),
+            rel(12, 3, 4, "R3"),
+        ],
+    });
+    assert_eq!(
+        three_hops,
+        "(:N {name: \"N1\"})-[:R1]->…(+1 hop)…-[:R3]->(:N {name: \"N4\"})"
+    );
+
+    let four_hops = cell(ResultPath {
+        nodes: vec![
+            node(10, "N", "N10"),
+            node(11, "N", "N11"),
+            node(12, "N", "N12"),
+            node(13, "N", "N13"),
+            node(14, "N", "N14"),
+        ],
+        relationships: vec![
+            rel(20, 10, 11, "R1"),
+            rel(21, 11, 12, "R2"),
+            rel(22, 12, 13, "R3"),
+            rel(23, 14, 13, "R4"),
+        ],
+    });
+    assert_eq!(
+        four_hops,
+        "(:N {name: \"N10\"})-[:R1]->…(+2 hops)…<-[:R4]-(:N {name: \"N14\"})"
+    );
+}
+
+#[test]
+fn compact_cells_render_bytes_points_lists_and_maps() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{Point2D, Point3D, ResultMap, ResultNode};
+    let cell = |value: &ResultValue| render::interactive_cell(value).text;
+
+    assert_eq!(
+        cell(&ResultValue::Bytes(
+            vec![0xde, 0xad, 0xbe, 0xef, 0x01].into_boxed_slice()
+        )),
+        "<5 bytes: deadbeef…>"
+    );
+    assert_eq!(
+        cell(&ResultValue::Bytes(vec![0x01, 0x02].into_boxed_slice())),
+        "<2 bytes: 0102>"
+    );
+    assert_eq!(
+        cell(&ResultValue::Bytes(Vec::new().into_boxed_slice())),
+        "<0 bytes>"
+    );
+
+    assert_eq!(
+        cell(&ResultValue::Point2D(Box::new(Point2D {
+            srid: 4326,
+            x: 1.5,
+            y: 2.0,
+        }))),
+        "point(x: 1.5, y: 2.0, srid: 4326)"
+    );
+    assert_eq!(
+        cell(&ResultValue::Point3D(Box::new(Point3D {
+            srid: 4979,
+            x: 1.5,
+            y: 2.0,
+            z: 3.0,
+        }))),
+        "point(x: 1.5, y: 2.0, z: 3.0, srid: 4979)"
+    );
+
+    let seven_ints = ResultValue::List(
+        (1..=7)
+            .map(ResultValue::Int)
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    assert_eq!(cell(&seven_ints), "[1, 2, 3, 4, 5, … (+2)]");
+    assert_eq!(
+        cell(&ResultValue::List(
+            vec![ResultValue::Str("a".into()), ResultValue::Str("b".into())].into_boxed_slice()
+        )),
+        "[\"a\", \"b\"]"
+    );
+    assert_eq!(
+        cell(&ResultValue::List(Vec::new().into_boxed_slice())),
+        "[]"
+    );
+
+    let six_entries = ResultMap::from_entries(
+        (1..=6)
+            .map(|index| {
+                (
+                    Arc::from(format!("k{index}").as_str()),
+                    ResultValue::Int(index),
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        cell(&ResultValue::Map(six_entries)),
+        "{k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, … (+1)}"
+    );
+    let mixed_keys = ResultMap::from_entries(vec![
+        (Arc::from("first name"), ResultValue::Str("Ada".into())),
+        (Arc::from("count"), ResultValue::Int(2)),
+    ]);
+    assert_eq!(
+        cell(&ResultValue::Map(mixed_keys)),
+        "{\"first name\": \"Ada\", count: 2}"
+    );
+
+    let node = ResultNode {
+        id: 1,
+        labels: vec![Arc::from("N")],
+        properties: ResultMap::from_entries(vec![(Arc::from("items"), seven_ints.clone())]),
+        element_id: None,
+    };
+    assert_eq!(
+        cell(&ResultValue::Node(Box::new(node))),
+        "(:N {items: [1, 2, 3, 4, 5, … (+2)]})"
+    );
+}
+
+#[test]
+fn compact_cells_keep_datatype_labels_and_alignment() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{Point2D, ResultMap, ResultNode, ResultPath};
+    let out = interactive_out(true);
+    let columns = vec![
+        "p".to_string(),
+        "b".to_string(),
+        "pt".to_string(),
+        "list".to_string(),
+        "map".to_string(),
+    ];
+    let path = ResultValue::Path(Box::new(ResultPath {
+        nodes: vec![ResultNode {
+            id: 1,
+            labels: vec![Arc::from("N")],
+            properties: ResultMap::new(),
+            element_id: None,
+        }],
+        relationships: Vec::new(),
+    }));
+    let rows = vec![vec![
+        path,
+        ResultValue::Bytes(vec![1, 2].into_boxed_slice()),
+        ResultValue::Point2D(Box::new(Point2D {
+            srid: 4326,
+            x: 1.5,
+            y: 2.0,
+        })),
+        ResultValue::List(vec![ResultValue::Int(1)].into_boxed_slice()),
+        ResultValue::Map(ResultMap::new()),
+    ]];
+    let rendered = render_shell_table(&out, &columns, &rows, &[], true, None, 100);
+    let plain = strip_ansi(&rendered);
+    assert_type_cells(
+        &plain,
+        &["path", "bytes", "point", "list<int>", "map"],
+        "compact cell datatypes",
+    );
+    assert!(plain.contains("(:N)"), "{plain}");
+    assert!(plain.contains("<2 bytes: 0102>"), "{plain}");
+    assert!(
+        plain.contains("point(x: 1.5, y: 2.0, srid: 4326)"),
+        "{plain}"
+    );
+    assert!(plain.contains("[1]"), "{plain}");
+    assert!(plain.contains("{}"), "{plain}");
+}
+
+#[test]
+fn compact_cells_keep_non_interactive_output_values_full() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{Point2D, ResultMap, ResultNode, ResultPath};
+    let node = ResultNode {
+        id: 1,
+        labels: vec![Arc::from("Person")],
+        properties: ResultMap::from_entries(vec![(
+            Arc::from("name"),
+            ResultValue::Str("Ada".into()),
+        )]),
+        element_id: Some(Arc::from("el-1")),
+    };
+    let path = ResultValue::Path(Box::new(ResultPath {
+        nodes: vec![node],
+        relationships: Vec::new(),
+    }));
+    let bytes = ResultValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef, 0x01].into_boxed_slice());
+    let point = ResultValue::Point2D(Box::new(Point2D {
+        srid: 4326,
+        x: 1.5,
+        y: 2.0,
+    }));
+    let list = ResultValue::List(
+        (1..=7)
+            .map(ResultValue::Int)
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    let map = ResultValue::Map(ResultMap::from_entries(
+        (1..=6)
+            .map(|index| {
+                (
+                    Arc::from(format!("k{index}").as_str()),
+                    ResultValue::Int(index),
+                )
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let columns = vec![
+        "path".to_string(),
+        "bytes".to_string(),
+        "point".to_string(),
+        "list".to_string(),
+        "map".to_string(),
+    ];
+    let rows = vec![vec![path, bytes, point, list, map]];
+    let out = output_with(false, false);
+
+    let json = render_buffered_rows(&columns, &rows, QueryFormat::Json, None, &out);
+    let parsed: serde_json::Value = serde_json::from_str(&json.text).expect("json output");
+    let row = &parsed["rows"][0];
+    assert_eq!(row["path"]["kind"], "path");
+    assert_eq!(row["path"]["nodes"][0]["element_id"], "el-1");
+    assert_eq!(
+        row["bytes"],
+        serde_json::json!([222, 173, 190, 239, 1]),
+        "{}",
+        json.text
+    );
+    assert_eq!(
+        row["point"],
+        serde_json::json!({"srid": 4326, "x": 1.5, "y": 2.0}),
+        "{}",
+        json.text
+    );
+    assert_eq!(
+        row["list"],
+        serde_json::json!([1, 2, 3, 4, 5, 6, 7]),
+        "{}",
+        json.text
+    );
+    assert_eq!(row["map"]["k6"], 6, "{}", json.text);
+
+    let csv = render_buffered_rows(&columns, &rows, QueryFormat::Csv, None, &out);
+    assert!(csv.text.contains("222,173,190,239,1"), "{}", csv.text);
+    assert!(csv.text.contains("relationships"), "{}", csv.text);
+    assert!(csv.text.contains("k6"), "{}", csv.text);
+    let jsonl = render_buffered_rows(&columns, &rows, QueryFormat::Jsonl, None, &out);
+    assert!(jsonl.text.contains("\"kind\":\"path\""), "{}", jsonl.text);
+    assert!(jsonl.text.contains("[222,173,190,239,1]"), "{}", jsonl.text);
+    assert!(jsonl.text.contains("\"k6\":6"), "{}", jsonl.text);
+
+    for out in [output_with(false, true), output_with(true, false)] {
+        let table = render_buffered_rows(&columns, &rows, QueryFormat::Table, None, &out);
+        assert!(table.text.contains("\"kind\":\"path\""), "{}", table.text);
+        assert!(table.text.contains("[222,173,190,239,1]"), "{}", table.text);
+        assert!(table.text.contains("el-1"), "{}", table.text);
+        assert!(!table.text.contains("deadbeef"), "{}", table.text);
+        assert!(!table.text.contains("point(x:"), "{}", table.text);
+        assert!(!table.text.contains("… (+"), "{}", table.text);
+    }
+}
+
+#[tokio::test]
+async fn compact_cells_keep_export_output_values_full() {
+    use std::sync::Arc;
+    use voyager_drivers::value::{Point2D, ResultMap, ResultNode, ResultPath};
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect export session");
+    let columns = vec![
+        "path".to_string(),
+        "bytes".to_string(),
+        "point".to_string(),
+        "list".to_string(),
+        "map".to_string(),
+    ];
+    let rows = vec![vec![
+        ResultValue::Path(Box::new(ResultPath {
+            nodes: vec![ResultNode {
+                id: 1,
+                labels: vec![Arc::from("Person")],
+                properties: ResultMap::from_entries(vec![(
+                    Arc::from("name"),
+                    ResultValue::Str("Ada".into()),
+                )]),
+                element_id: None,
+            }],
+            relationships: Vec::new(),
+        })),
+        ResultValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef, 0x01].into_boxed_slice()),
+        ResultValue::Point2D(Box::new(Point2D {
+            srid: 4326,
+            x: 1.5,
+            y: 2.0,
+        })),
+        ResultValue::List(
+            (1..=7)
+                .map(ResultValue::Int)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+        ResultValue::Map(ResultMap::from_entries(
+            (1..=6)
+                .map(|index| {
+                    (
+                        Arc::from(format!("k{index}").as_str()),
+                        ResultValue::Int(index),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )),
+    ]];
+    session.last_result = Some(LastResult {
+        columns,
+        rows,
+        column_hints: Vec::new(),
+        statement: "RETURN path, bytes, point, list, map".to_string(),
+    });
+    let dir = std::env::temp_dir().join(unique("compact-export"));
+    fs::create_dir_all(&dir).expect("create export dir");
+    let path = dir.join("out.txt");
+    let reply = submit(&mut session, &format!(":export {}", path.display())).await;
+    assert_ok(&reply, ":export compact cells");
+    let exported = fs::read_to_string(&path).expect("read export");
+    assert!(exported.contains("\"kind\":\"path\""), "{exported}");
+    assert!(exported.contains("[222,173,190,239,1]"), "{exported}");
+    assert!(exported.contains("\"srid\":4326"), "{exported}");
+    assert!(exported.contains("k6"), "{exported}");
+    assert!(!exported.contains("deadbeef"), "{exported}");
+    assert!(!exported.contains("point(x:"), "{exported}");
+    session.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn describe_test_schema() -> voyager_drivers::introspect::GraphSchema {
+    use voyager_drivers::introspect::{
+        ConstraintEntry, ConstraintKind, EntityKind, IndexEntry, SchemaBuilder, SourceInfo,
+    };
+    let mut builder = SchemaBuilder::new();
+    builder.declare_property_type(EntityKind::Node, "Person", "name", "STRING");
+    builder.declare_property_type(EntityKind::Node, "Person", "age", "INTEGER");
+    builder.add_property_type(EntityKind::Node, "Person", "email", Some("STRING"));
+    builder.add_endpoint("KNOWS", Some("Person"), Some("Person"));
+    builder.declare_property_type(EntityKind::Relationship, "KNOWS", "since", "INTEGER");
+    builder.add_constraint(ConstraintEntry {
+        entity: EntityKind::Node,
+        label_or_type: "Person".to_string(),
+        properties: vec!["email".to_string()],
+        kind: ConstraintKind::Unique,
+        property_type: None,
+        name: Some("person_email".to_string()),
+        engine_type: "UNIQUENESS".to_string(),
+        confidence: None,
+    });
+    builder.add_constraint(ConstraintEntry {
+        entity: EntityKind::Node,
+        label_or_type: "Person".to_string(),
+        properties: vec!["age".to_string()],
+        kind: ConstraintKind::Type,
+        property_type: Some("INTEGER".to_string()),
+        name: Some("person_age_type".to_string()),
+        engine_type: "TYPE".to_string(),
+        confidence: None,
+    });
+    builder.add_index(IndexEntry {
+        entity: EntityKind::Node,
+        labels_or_types: vec!["Person".to_string()],
+        properties: vec!["name".to_string()],
+        index_type: "BTREE".to_string(),
+        name: Some("person_name".to_string()),
+        owning_constraint: None,
+        engine_type: "BTREE".to_string(),
+        options: None,
+        confidence: None,
+    });
+    builder.add_index(IndexEntry {
+        entity: EntityKind::Relationship,
+        labels_or_types: vec!["KNOWS".to_string()],
+        properties: vec!["since".to_string()],
+        index_type: "BTREE".to_string(),
+        name: Some("knows_since".to_string()),
+        owning_constraint: None,
+        engine_type: "BTREE".to_string(),
+        options: None,
+        confidence: None,
+    });
+    builder.finish(SourceInfo {
+        engine: "neo4j".to_string(),
+        server_version: Some("5.26.0".to_string()),
+        edition: None,
+        database: None,
+        sample_size: 0,
+    })
+}
+
+#[test]
+fn describe_renders_label_and_relationship_from_cached_schema() {
+    let schema = describe_test_schema();
+    let label = render::describe_label(&schema, "Person").expect("label description");
+    assert!(
+        label.starts_with("label Person (3 properties, 2 constraints, 1 index)\n"),
+        "{label}"
+    );
+    assert!(label.contains("properties (3):\n"), "{label}");
+    assert!(label.contains("  age: INTEGER\n"), "{label}");
+    assert!(label.contains("  email: STRING, unique\n"), "{label}");
+    assert!(label.contains("  name: STRING, indexed BTREE\n"), "{label}");
+    assert!(
+        label.contains("  unique node Person(email) [person_email]\n"),
+        "{label}"
+    );
+    assert!(
+        label.contains("  type node Person(age) :: INTEGER [person_age_type]\n"),
+        "{label}"
+    );
+    assert!(
+        label.contains("  BTREE node Person(name) [person_name]\n"),
+        "{label}"
+    );
+
+    let relationship =
+        render::describe_relationship(&schema, "KNOWS").expect("relationship description");
+    assert!(
+        relationship.starts_with("relationship type KNOWS (1 property, 0 constraints, 1 index)\n"),
+        "{relationship}"
+    );
+    assert!(
+        relationship.contains("endpoints: (:Person)-[:KNOWS]->(:Person)\n"),
+        "{relationship}"
+    );
+    assert!(
+        relationship.contains("  since: INTEGER, indexed BTREE\n"),
+        "{relationship}"
+    );
+    assert!(
+        relationship.contains("constraints (0):\n  none\n"),
+        "{relationship}"
+    );
+    assert!(
+        relationship.contains("  BTREE relationship KNOWS(since) [knows_since]\n"),
+        "{relationship}"
+    );
+    assert!(render::describe_label(&schema, "Missing").is_none());
+    assert!(render::describe_relationship(&schema, "MISSING").is_none());
+}
+
+#[tokio::test]
+async fn describe_meta_command_reports_errors_and_unavailable_engines() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect describe session");
+    session.schema = Some(describe_test_schema());
+
+    let label = submit(&mut session, ":describe Person").await;
+    assert_ok(&label, ":describe label");
+    assert!(
+        label
+            .stdout
+            .starts_with("label Person (3 properties, 2 constraints, 1 index)\n"),
+        "{label:?}"
+    );
+    let relationship = submit(&mut session, ":describe :KNOWS").await;
+    assert_ok(&relationship, ":describe relationship");
+    assert!(
+        relationship.stdout.contains("relationship type KNOWS"),
+        "{relationship:?}"
+    );
+
+    let unknown = submit(&mut session, ":describe Missing").await;
+    assert!(unknown.stdout.is_empty(), "{unknown:?}");
+    assert!(
+        unknown.stderr.contains("unknown label `Missing`"),
+        "{unknown:?}"
+    );
+    assert!(unknown.stderr.contains("INVALID_INPUT"), "{unknown:?}");
+    let unknown_rel = submit(&mut session, ":describe :MISSING").await;
+    assert!(unknown_rel.stdout.is_empty(), "{unknown_rel:?}");
+    assert!(
+        unknown_rel
+            .stderr
+            .contains("unknown relationship type `:MISSING`"),
+        "{unknown_rel:?}"
+    );
+    let no_arg = submit(&mut session, ":describe").await;
+    assert!(
+        no_arg
+            .stderr
+            .contains(":describe expects a label or :REL_TYPE"),
+        "{no_arg:?}"
+    );
+    let colon_only = submit(&mut session, ":describe :").await;
+    assert!(
+        colon_only
+            .stderr
+            .contains(":describe expects a relationship type after `:`"),
+        "{colon_only:?}"
+    );
+
+    session.schema = None;
+    session.schema_unavailable =
+        Some("cannot introspect schema: live schema introspection is not supported".to_string());
+    session.schema_unavailable_code = Some(voyager_ogm::ErrorCode::UnsupportedFeature);
+    session.schema_unavailable_hint = None;
+    let unavailable = submit(&mut session, ":describe Person").await;
+    assert!(unavailable.stdout.is_empty(), "{unavailable:?}");
+    assert!(
+        unavailable.stderr.contains(":describe is unavailable"),
+        "{unavailable:?}"
+    );
+    assert!(
+        unavailable
+            .stderr
+            .contains("schema introspection is not supported by this engine"),
+        "{unavailable:?}"
+    );
+    assert!(
+        unavailable.stderr.contains("UNSUPPORTED_FEATURE"),
+        "{unavailable:?}"
+    );
+    session.shutdown().await;
 }
 
 #[test]
@@ -5416,5 +6193,341 @@ async fn live_shell_postgres19_and_age_declared_datatypes_on_zero_rows() {
     assert!(
         elapsed >= std::time::Duration::from_millis(2),
         "PostgreSQL 19/AGE live datatype test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_shell_describe_on_neo4j_and_memgraph_and_compact_path_cells() {
+    let host = live_host();
+    let started = Instant::now();
+    let mut ran_any = false;
+
+    if require_live_shell(7687, "Neo4j") {
+        ran_any = true;
+        let label = format!("zz_feat704_{}", unique("n"));
+        let rel_type = format!("ZZ_FEAT704_REL_{}", unique("r").to_ascii_uppercase());
+        let constraint_name = format!("zz_feat704_c_{}", unique("c").to_ascii_lowercase());
+        let index_name = format!("zz_feat704_i_{}", unique("i").to_ascii_lowercase());
+        let rel_index_name = format!("zz_feat704_r_{}", unique("ri").to_ascii_lowercase());
+        let email_a = format!("zz_feat704_a_{}@example.test", unique("e"));
+        let email_b = format!("zz_feat704_b_{}@example.test", unique("e"));
+        let uri = format!("bolt://neo4j:voyagerpass123@{host}:7687");
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect Neo4j shell");
+
+        for statement in [
+            format!(
+                "CREATE CONSTRAINT {constraint_name} IF NOT EXISTS FOR (n:{label}) REQUIRE n.email IS UNIQUE;"
+            ),
+            format!("CREATE INDEX {index_name} IF NOT EXISTS FOR (n:{label}) ON (n.name);"),
+            format!(
+                "CREATE INDEX {rel_index_name} IF NOT EXISTS FOR ()-[r:{rel_type}]-() ON (r.since);"
+            ),
+        ] {
+            assert_ok(
+                &submit(&mut session, &statement).await,
+                "Neo4j describe fixture DDL",
+            );
+        }
+
+        let create_a = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.create().node_with_props(
+                Some("a"),
+                vec![label.clone()],
+                vec![
+                    ("email", LiteralValue::String(email_a.clone())),
+                    ("name", LiteralValue::String("Ada".to_string())),
+                    ("birth_year", LiteralValue::Int64(1815)),
+                ],
+            );
+        });
+        let create_b = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.create().node_with_props(
+                Some("b"),
+                vec![label.clone()],
+                vec![
+                    ("email", LiteralValue::String(email_b.clone())),
+                    ("name", LiteralValue::String("Grace".to_string())),
+                    ("birth_year", LiteralValue::Int64(1906)),
+                ],
+            );
+        });
+        let create_rel = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.r#match().node_with_props(
+                Some("a"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_a.clone()))],
+            );
+            b.r#match().node_with_props(
+                Some("b"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_b.clone()))],
+            );
+            b.create_relationship(
+                "a",
+                rel_type.clone(),
+                voyager_ogm::ast::Direction::Outgoing,
+                Some("r"),
+                "b",
+                vec![("since", LiteralValue::Int64(2020))],
+            )
+            .expect("Neo4j path fixture relationship compiles");
+        });
+        for (statement, what) in [
+            (&create_a, "Neo4j path fixture node a"),
+            (&create_b, "Neo4j path fixture node b"),
+            (&create_rel, "Neo4j path fixture relationship"),
+        ] {
+            assert_ok(&submit_compiled(&mut session, statement).await, what);
+        }
+
+        let path_query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.r#match();
+            b.path_variable("p");
+            b.node_with_props(
+                Some("a"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_a.clone()))],
+            )
+            .to(vec![rel_type.clone()], Some("r"))
+            .node_with_props(
+                Some("b"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_b.clone()))],
+            );
+            b.r#return();
+            let p = b.ident("p");
+            b.select_expr(p, Some("p"));
+        });
+        let path_reply = submit_compiled(&mut session, &path_query).await;
+        assert_ok(&path_reply, "Neo4j live path query");
+        let path_value = session
+            .last_result
+            .as_ref()
+            .and_then(|result| result.rows.first())
+            .and_then(|row| row.first())
+            .cloned()
+            .expect("Neo4j live path cell");
+        assert!(
+            matches!(path_value, ResultValue::Path(_)),
+            "Neo4j live path query did not return a path: {path_value:?}"
+        );
+        let path_cell = render::interactive_cell(&path_value).text;
+        assert_eq!(
+            path_cell,
+            format!(
+                "(:{label} {{name: \"Ada\", …}})-[:{rel_type} {{since: 2020}}]->(:{label} {{name: \"Grace\", …}})"
+            )
+        );
+        let path_plain = strip_ansi(&path_reply.stdout);
+        assert!(
+            path_plain.contains(&format!("(:{label} {{name: \"Ada\", …}})")),
+            "{path_plain}"
+        );
+        assert!(!path_plain.contains("\"kind\":\"path\""), "{path_plain}");
+
+        assert_ok(
+            &submit(&mut session, ":refresh").await,
+            "Neo4j describe refresh",
+        );
+        let label_reply = submit(&mut session, &format!(":describe {label}")).await;
+        assert_ok(&label_reply, "Neo4j :describe label");
+        let rel_reply = submit(&mut session, &format!(":describe :{rel_type}")).await;
+        assert_ok(&rel_reply, "Neo4j :describe relationship");
+
+        for statement in [
+            format!("MATCH (n:{label}) DETACH DELETE n;"),
+            format!("DROP INDEX {index_name} IF EXISTS;"),
+            format!("DROP INDEX {rel_index_name} IF EXISTS;"),
+            format!("DROP CONSTRAINT {constraint_name} IF EXISTS;"),
+        ] {
+            assert_ok(
+                &submit(&mut session, &statement).await,
+                "Neo4j describe cleanup",
+            );
+        }
+        session.shutdown().await;
+
+        let label_text = label_reply.stdout;
+        assert!(
+            label_text.contains(&format!("label {label} (2 properties, 1 constraint, ")),
+            "{label_text}"
+        );
+        assert!(label_text.contains("email: ?, unique"), "{label_text}");
+        assert!(
+            label_text.contains("name: ?, indexed BTREE"),
+            "{label_text}"
+        );
+        assert!(
+            label_text.contains(&format!("unique node {label}(email)")),
+            "{label_text}"
+        );
+        assert!(
+            label_text.contains(&format!("BTREE node {label}(name)")),
+            "{label_text}"
+        );
+        let rel_text = rel_reply.stdout;
+        assert!(
+            rel_text.contains(&format!(
+                "relationship type {rel_type} (1 property, 0 constraints, 1 index)"
+            )),
+            "{rel_text}"
+        );
+        assert!(
+            rel_text.contains(&format!("endpoints: ()-[:{rel_type}]->()")),
+            "{rel_text}"
+        );
+        assert!(rel_text.contains("since: ?, indexed BTREE"), "{rel_text}");
+        assert!(
+            rel_text.contains(&format!("BTREE relationship {rel_type}(since)")),
+            "{rel_text}"
+        );
+    }
+
+    if require_live_shell(7688, "Memgraph") {
+        ran_any = true;
+        let label = format!("zz_feat704_{}", unique("m"));
+        let rel_type = format!("ZZ_FEAT704_MR_{}", unique("mr").to_ascii_uppercase());
+        let email_a = format!("zz_feat704_a_{}@example.test", unique("e"));
+        let email_b = format!("zz_feat704_b_{}@example.test", unique("e"));
+        let uri = format!("bolt://{host}:7688");
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect Memgraph shell");
+
+        for statement in [
+            format!("CREATE CONSTRAINT ON (n:{label}) ASSERT n.email IS UNIQUE;"),
+            format!("CREATE CONSTRAINT ON (n:{label}) ASSERT n.birth_year IS TYPED INTEGER;"),
+            format!("CREATE INDEX ON :{label}(name);"),
+            format!("CREATE EDGE INDEX ON :{rel_type}(since);"),
+        ] {
+            assert_ok(
+                &submit(&mut session, &statement).await,
+                "Memgraph describe fixture DDL",
+            );
+        }
+        let create_a = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.create().node_with_props(
+                Some("a"),
+                vec![label.clone()],
+                vec![
+                    ("email", LiteralValue::String(email_a.clone())),
+                    ("name", LiteralValue::String("Ada".to_string())),
+                    ("birth_year", LiteralValue::Int64(1815)),
+                ],
+            );
+        });
+        let create_b = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.create().node_with_props(
+                Some("b"),
+                vec![label.clone()],
+                vec![
+                    ("email", LiteralValue::String(email_b.clone())),
+                    ("name", LiteralValue::String("Grace".to_string())),
+                    ("birth_year", LiteralValue::Int64(1906)),
+                ],
+            );
+        });
+        let create_rel = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            b.r#match().node_with_props(
+                Some("a"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_a.clone()))],
+            );
+            b.r#match().node_with_props(
+                Some("b"),
+                vec![label.clone()],
+                vec![("email", LiteralValue::String(email_b.clone()))],
+            );
+            b.create_relationship(
+                "a",
+                rel_type.clone(),
+                voyager_ogm::ast::Direction::Outgoing,
+                Some("r"),
+                "b",
+                vec![("since", LiteralValue::Int64(2020))],
+            )
+            .expect("Memgraph describe fixture relationship compiles");
+        });
+        for (statement, what) in [
+            (&create_a, "Memgraph describe fixture node a"),
+            (&create_b, "Memgraph describe fixture node b"),
+            (&create_rel, "Memgraph describe fixture relationship"),
+        ] {
+            assert_ok(&submit_compiled(&mut session, statement).await, what);
+        }
+
+        assert_ok(
+            &submit(&mut session, ":refresh").await,
+            "Memgraph describe refresh",
+        );
+        let label_reply = submit(&mut session, &format!(":describe {label}")).await;
+        assert_ok(&label_reply, "Memgraph :describe label");
+        let rel_reply = submit(&mut session, &format!(":describe :{rel_type}")).await;
+        assert_ok(&rel_reply, "Memgraph :describe relationship");
+
+        for statement in [
+            format!("MATCH (n:{label}) DETACH DELETE n;"),
+            format!("DROP CONSTRAINT ON (n:{label}) ASSERT n.email IS UNIQUE;"),
+            format!("DROP CONSTRAINT ON (n:{label}) ASSERT n.birth_year IS TYPED INTEGER;"),
+            format!("DROP INDEX ON :{label}(name);"),
+            format!("DROP EDGE INDEX ON :{rel_type}(since);"),
+        ] {
+            assert_ok(
+                &submit(&mut session, &statement).await,
+                "Memgraph describe cleanup",
+            );
+        }
+        session.shutdown().await;
+
+        let label_text = label_reply.stdout;
+        assert!(
+            label_text.contains(&format!("label {label} (3 properties, 2 constraints, ")),
+            "{label_text}"
+        );
+        assert!(label_text.contains("email: ?, unique"), "{label_text}");
+        assert!(label_text.contains("birth_year: INTEGER"), "{label_text}");
+        assert!(
+            label_text.contains("name: ?, indexed BTREE"),
+            "{label_text}"
+        );
+        assert!(
+            label_text.contains(&format!("unique node {label}(email)")),
+            "{label_text}"
+        );
+        assert!(
+            label_text.contains(&format!("type node {label}(birth_year) :: INTEGER")),
+            "{label_text}"
+        );
+        let rel_text = rel_reply.stdout;
+        assert!(
+            rel_text.contains(&format!(
+                "relationship type {rel_type} (1 property, 0 constraints, 1 index)"
+            )),
+            "{rel_text}"
+        );
+        assert!(rel_text.contains("since: ?, indexed BTREE"), "{rel_text}");
+        assert!(
+            rel_text.contains(&format!("BTREE relationship {rel_type}(since)")),
+            "{rel_text}"
+        );
+    }
+
+    if !ran_any {
+        return;
+    }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live shell describe on Neo4j/Memgraph and compact path in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "live describe/path test returned suspiciously fast: {elapsed:?}"
     );
 }

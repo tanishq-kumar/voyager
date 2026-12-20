@@ -8,10 +8,16 @@ use std::fmt::Write as _;
 
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use voyager_drivers::ResultValue;
-use voyager_drivers::value::{ResultMap, ResultNode, ResultRelationship};
+use voyager_drivers::introspect::{
+    ConstraintEntry, EntityKind, GraphSchema, IndexEntry, PropertyEntry,
+};
+use voyager_drivers::value::{
+    Point2D, Point3D, ResultMap, ResultNode, ResultPath, ResultRelationship,
+};
 
 use crate::exec_cmd::cell_text;
 use crate::output::{OutputWriter, StyleRole, sanitize_terminal_text};
+use crate::schema_format;
 
 use voyager_drivers::value::ColumnHint;
 use voyager_drivers::value::arrow::EmptyColumnKind;
@@ -343,9 +349,19 @@ pub(super) fn interactive_cell(value: &ResultValue) -> TableCell {
         ResultValue::Relationship(relationship) => {
             TableCell::plain(compact_relationship(relationship))
         }
+        ResultValue::Path(path) => TableCell::plain(compact_path(path)),
+        ResultValue::Bytes(bytes) => TableCell::plain(compact_bytes(bytes)),
+        ResultValue::Point2D(point) => TableCell::plain(compact_point2d(point)),
+        ResultValue::Point3D(point) => TableCell::plain(compact_point3d(point)),
+        ResultValue::List(items) => TableCell::plain(compact_list(items)),
+        ResultValue::Map(map) => TableCell::plain(compact_map(map)),
         other => TableCell::plain(cell_text(other, "NULL")),
     }
 }
+
+const MAX_COMPACT_ENTRIES: usize = 5;
+const COMPACT_BYTES_SHOWN: usize = 4;
+const IDENTIFYING_PROPERTY_KEYS: [&str; 5] = ["name", "title", "id", "key", "email"];
 
 /// Formats a node compactly for a table cell.
 pub(super) fn compact_node(node: &ResultNode) -> String {
@@ -358,7 +374,7 @@ pub(super) fn compact_node(node: &ResultNode) -> String {
             out.push_str(label);
         }
     }
-    out.push_str(&compact_properties(&node.properties));
+    out.push_str(&compact_properties(&node.properties, true));
     out.push(')');
     out
 }
@@ -367,51 +383,339 @@ pub(super) fn compact_node(node: &ResultNode) -> String {
 pub(super) fn compact_relationship(relationship: &ResultRelationship) -> String {
     let mut out = String::from("[:");
     out.push_str(&relationship.rel_type);
-    out.push_str(&compact_properties(&relationship.properties));
+    out.push_str(&compact_properties(&relationship.properties, false));
     out.push(']');
     out
 }
 
-fn compact_properties(properties: &ResultMap) -> String {
+fn compact_properties(properties: &ResultMap, prefer_identifying: bool) -> String {
     if properties.is_empty() {
         return String::new();
     }
-    let mut parts = Vec::new();
-    for (index, (key, value)) in properties.iter().enumerate() {
-        if index == 1 {
-            parts.push("…".to_string());
-            break;
-        }
-        parts.push(format!("{key}: {}", compact_property_value(value)));
-    }
-    format!(" {{{}}}", parts.join(", "))
+    let selected = if prefer_identifying {
+        IDENTIFYING_PROPERTY_KEYS
+            .iter()
+            .find_map(|preferred| {
+                properties
+                    .iter()
+                    .find(|entry| entry.0.eq_ignore_ascii_case(preferred))
+            })
+            .or_else(|| properties.iter().next())
+    } else {
+        properties.iter().next()
+    };
+    let Some((key, value)) = selected else {
+        return String::new();
+    };
+    let suffix = if properties.len() > 1 { ", …" } else { "" };
+    format!(
+        " {{{}: {}{suffix}}}",
+        compact_map_key(key.as_ref()),
+        compact_value(value)
+    )
 }
 
-fn compact_property_value(value: &ResultValue) -> String {
+fn compact_map_key(key: &str) -> String {
+    if is_plain_identifier(key) {
+        key.to_string()
+    } else {
+        json_quoted_string(key)
+    }
+}
+
+fn is_plain_identifier(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_alphabetic()) && chars.all(|ch| ch == '_' || ch.is_alphanumeric())
+}
+
+fn json_quoted_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| format!("\"{text}\""))
+}
+
+fn compact_value(value: &ResultValue) -> String {
     match value {
         ResultValue::Null => "null".to_string(),
-        ResultValue::Str(text) => {
-            serde_json::to_string(text.as_ref()).unwrap_or_else(|_| format!("\"{text}\""))
-        }
+        ResultValue::Str(text) => json_quoted_string(text),
         ResultValue::Node(node) => compact_node(node),
         ResultValue::Relationship(relationship) => compact_relationship(relationship),
-        ResultValue::List(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(compact_property_value)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        ResultValue::Map(map) => format!(
-            "{{{}}}",
-            map.iter()
-                .map(|(key, value)| format!("{key}: {}", compact_property_value(value)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        ResultValue::Path(path) => compact_path(path),
+        ResultValue::Bytes(bytes) => compact_bytes(bytes),
+        ResultValue::Point2D(point) => compact_point2d(point),
+        ResultValue::Point3D(point) => compact_point3d(point),
+        ResultValue::List(items) => compact_list(items),
+        ResultValue::Map(map) => compact_map(map),
         ResultValue::Json(raw) => raw.to_string(),
         other => cell_text(other, "null"),
+    }
+}
+
+fn compact_list(items: &[ResultValue]) -> String {
+    let shown = items.len().min(MAX_COMPACT_ENTRIES);
+    let mut parts = items
+        .iter()
+        .take(shown)
+        .map(compact_value)
+        .collect::<Vec<_>>();
+    if items.len() > shown {
+        parts.push(format!("… (+{})", items.len() - shown));
+    }
+    format!("[{}]", parts.join(", "))
+}
+
+fn compact_map(map: &ResultMap) -> String {
+    let shown = map.len().min(MAX_COMPACT_ENTRIES);
+    let mut parts = Vec::with_capacity(shown + 1);
+    for (key, value) in map.iter().take(shown) {
+        parts.push(format!(
+            "{}: {}",
+            compact_map_key(key.as_ref()),
+            compact_value(value)
+        ));
+    }
+    if map.len() > shown {
+        parts.push(format!("… (+{})", map.len() - shown));
+    }
+    format!("{{{}}}", parts.join(", "))
+}
+
+fn compact_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "<0 bytes>".to_string();
+    }
+    let shown = bytes.len().min(COMPACT_BYTES_SHOWN);
+    let mut out = format!("<{} bytes: ", bytes.len());
+    for byte in &bytes[..shown] {
+        let _ = write!(out, "{byte:02x}");
+    }
+    if bytes.len() > shown {
+        out.push('…');
+    }
+    out.push('>');
+    out
+}
+
+fn compact_float(number: f64) -> String {
+    cell_text(&ResultValue::Float(number), "null")
+}
+
+fn compact_point2d(point: &Point2D) -> String {
+    format!(
+        "point(x: {}, y: {}, srid: {})",
+        compact_float(point.x),
+        compact_float(point.y),
+        point.srid
+    )
+}
+
+fn compact_point3d(point: &Point3D) -> String {
+    format!(
+        "point(x: {}, y: {}, z: {}, srid: {})",
+        compact_float(point.x),
+        compact_float(point.y),
+        compact_float(point.z),
+        point.srid
+    )
+}
+
+fn compact_path(path: &ResultPath) -> String {
+    if path.nodes.is_empty() {
+        if path.relationships.is_empty() {
+            return "()".to_string();
+        }
+        return cell_text(&ResultValue::Path(Box::new(path.clone())), "NULL");
+    }
+    if path.nodes.len() == 1 && path.relationships.is_empty() {
+        return compact_node(&path.nodes[0]);
+    }
+    if path.relationships.len() + 1 != path.nodes.len() {
+        return cell_text(&ResultValue::Path(Box::new(path.clone())), "NULL");
+    }
+    let rel_count = path.relationships.len();
+    let mut out = String::from(&compact_node(&path.nodes[0]));
+    if rel_count <= 2 {
+        for (index, relationship) in path.relationships.iter().enumerate() {
+            out.push_str(&path_connector(
+                relationship,
+                &path.nodes[index],
+                &path.nodes[index + 1],
+            ));
+            out.push_str(&compact_node(&path.nodes[index + 1]));
+        }
+        return out;
+    }
+    let first = &path.relationships[0];
+    let last = &path.relationships[rel_count - 1];
+    out.push_str(&path_connector(first, &path.nodes[0], &path.nodes[1]));
+    let omitted = rel_count - 2;
+    let hop_label = if omitted == 1 { "hop" } else { "hops" };
+    let _ = write!(out, "…(+{omitted} {hop_label})…");
+    out.push_str(&path_connector(
+        last,
+        &path.nodes[rel_count - 1],
+        &path.nodes[rel_count],
+    ));
+    out.push_str(&compact_node(&path.nodes[rel_count]));
+    out
+}
+
+fn path_connector(
+    relationship: &ResultRelationship,
+    left: &ResultNode,
+    right: &ResultNode,
+) -> String {
+    let bracket = compact_relationship(relationship);
+    if relationship.start_node_id == left.id && relationship.end_node_id == right.id {
+        format!("-{bracket}->")
+    } else if relationship.end_node_id == left.id && relationship.start_node_id == right.id {
+        format!("<-{bracket}-")
+    } else {
+        format!("-{bracket}-")
+    }
+}
+
+/// Describes one node label from the cached schema.
+pub(super) fn describe_label(schema: &GraphSchema, name: &str) -> Option<String> {
+    let node = schema
+        .nodes
+        .iter()
+        .find(|node| node.name == name || node.labels.iter().any(|label| label == name))?;
+    let owner = if node.name == name {
+        node.name.as_str()
+    } else {
+        name
+    };
+    let properties = node.properties.values().collect::<Vec<_>>();
+    let constraints = schema
+        .constraints
+        .iter()
+        .filter(|constraint| {
+            constraint.entity == EntityKind::Node && constraint.label_or_type == owner
+        })
+        .collect::<Vec<_>>();
+    let indexes = schema
+        .indexes
+        .iter()
+        .filter(|index| {
+            index.entity == EntityKind::Node
+                && index.labels_or_types.iter().any(|label| label == owner)
+        })
+        .collect::<Vec<_>>();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "label {owner} ({}, {}, {})",
+        describe_count(properties.len(), "property", "properties"),
+        describe_count(constraints.len(), "constraint", "constraints"),
+        describe_count(indexes.len(), "index", "indexes")
+    );
+    push_property_section(&mut out, &properties);
+    push_constraint_section(&mut out, &constraints);
+    push_index_section(&mut out, &indexes);
+    Some(out)
+}
+
+/// Describes one relationship type from the cached schema.
+pub(super) fn describe_relationship(schema: &GraphSchema, rel_type: &str) -> Option<String> {
+    let relationship = schema
+        .relationships
+        .iter()
+        .find(|relationship| relationship.type_name == rel_type || relationship.name == rel_type)?;
+    let owner = if relationship.type_name == rel_type {
+        relationship.type_name.as_str()
+    } else {
+        relationship.name.as_str()
+    };
+    let properties = relationship.properties.values().collect::<Vec<_>>();
+    let constraints = schema
+        .constraints
+        .iter()
+        .filter(|constraint| {
+            constraint.entity == EntityKind::Relationship && constraint.label_or_type == owner
+        })
+        .collect::<Vec<_>>();
+    let indexes = schema
+        .indexes
+        .iter()
+        .filter(|index| {
+            index.entity == EntityKind::Relationship
+                && index.labels_or_types.iter().any(|label| label == owner)
+        })
+        .collect::<Vec<_>>();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "relationship type {owner} ({}, {}, {})",
+        describe_count(properties.len(), "property", "properties"),
+        describe_count(constraints.len(), "constraint", "constraints"),
+        describe_count(indexes.len(), "index", "indexes")
+    );
+    let side = |labels: &[String]| {
+        if labels.is_empty() {
+            "()".to_string()
+        } else {
+            format!("(:{})", labels.join("|"))
+        }
+    };
+    if relationship.directed {
+        let _ = writeln!(
+            out,
+            "endpoints: {}-[:{}]->{}",
+            side(&relationship.source_labels),
+            owner,
+            side(&relationship.target_labels)
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "endpoints: {}-[:{}]-{}",
+            side(&relationship.source_labels),
+            owner,
+            side(&relationship.target_labels)
+        );
+    }
+    push_property_section(&mut out, &properties);
+    push_constraint_section(&mut out, &constraints);
+    push_index_section(&mut out, &indexes);
+    Some(out)
+}
+
+fn describe_count(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+fn push_property_section(out: &mut String, properties: &[&PropertyEntry]) {
+    let _ = writeln!(out, "properties ({}):", properties.len());
+    if properties.is_empty() {
+        out.push_str("  none\n");
+        return;
+    }
+    for property in properties {
+        let _ = writeln!(out, "{}", schema_format::property_line(property, "  "));
+    }
+}
+
+fn push_constraint_section(out: &mut String, constraints: &[&ConstraintEntry]) {
+    let _ = writeln!(out, "constraints ({}):", constraints.len());
+    if constraints.is_empty() {
+        out.push_str("  none\n");
+        return;
+    }
+    for constraint in constraints {
+        let _ = writeln!(out, "{}", schema_format::constraint_line(constraint));
+    }
+}
+
+fn push_index_section(out: &mut String, indexes: &[&IndexEntry]) {
+    let _ = writeln!(out, "indexes ({}):", indexes.len());
+    if indexes.is_empty() {
+        out.push_str("  none\n");
+        return;
+    }
+    for index in indexes {
+        let _ = writeln!(out, "{}", schema_format::index_line(index));
     }
 }
 
