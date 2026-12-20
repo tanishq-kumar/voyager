@@ -48,13 +48,13 @@ use voyager_ogm::spec::{SpecCompileOptions, build_query, compile, compile_with_r
 
 const EXIT_HELP: &str = "\
 Exit codes:
-  0  success
-  1  invalid Query Spec document, schema, or compilation rejection; failed fmt/migration check; internal compiler error
-  2  usage or configuration error (bad arguments, unknown dialect name, missing URI/profile/config, missing credentials)
-  3  database connection, authentication, timeout, execution, lock, or guardrail failure (read_only, protected)
-  4  input/output or path error (missing --env-file, unreadable input, unwritable output)
-  5  unsupported dialect, engine, or feature (including introspect/doctor targets and builds without driver support)
-  130 cancelled by Ctrl-C";
+  0    Success
+  1    Invalid spec or schema, or a failed check
+  2    Usage or configuration error
+  3    Database, timeout or guardrail failure
+  4    File or path error
+  5    Unsupported dialect, engine or feature
+  130  Cancelled by Ctrl-C";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -66,8 +66,7 @@ Exit codes:
                   Compiles Query Spec v1 JSON documents to openCypher, Apache AGE, ISO GQL, SQL/PGQ or \
                   DuckPGQ, validates them without emitting a statement, checks database connections \
                   (including TLS), and prints a live database's graph schema. Spec vector envelopes \
-                  ({\"spec\": ...}) are accepted alongside bare specs. Release archives and the \
-                  Python wheel also install the short alias `voy`, which runs this program.",
+                  ({\"spec\": ...}) are accepted alongside bare specs.",
     after_help = EXIT_HELP
 )]
 struct Cli {
@@ -322,8 +321,44 @@ enum Commands {
                       one entry, and statements that look like they contain credentials are not \
                       recorded.\n\n\
                       Meta-commands: :schema :labels :rels :indexes :profile :format :params \
-                      :begin :commit :rollback :compile :explain :timing :limit :export :refresh \
-                      :help :quit. Run :help inside the shell for usage. :compile applies the \
+                      :begin :commit :rollback :compile :explain :timing :limit :auto-refresh \
+                      :export :refresh :help :quit. Run :help inside the shell for grouped, \
+                      width-aware usage or :help <command> for one command. Typing `:` or `$` \
+                      offers context-aware suggestions (meta-commands with descriptions, labels \
+                      after `(n:`, relationship types after `-[r:`, properties after `n.`, valid \
+                      :params names after `$`, keywords elsewhere; :help lists command names) \
+                      without auto-inserting a sole match; only Tab accepts one. A query-context \
+                      menu closes when you type a character that cannot continue the token (space, \
+                      `)`, `}`, `,`, `;` and similar punctuation). On a query line Tab switches an \
+                      automatic menu to the explicit completion menu; Enter accepts a selection from \
+                      that Tab menu and otherwise closes an automatic menu and submits or continues \
+                      the statement. The meta-command menu shows every matching command including a single match with \
+                      its description, stays open and re-filters on Backspace/Delete while the line \
+                      remains a meta-command or argument prefix, and closes on Esc until the next \
+                      edit. On a meta line Enter submits a complete meta-command (such as :help, \
+                      :quit, :format json or :auto-refresh on) or a command whose argument is still \
+                      empty when the command is valid without one (such as :help or :timing, showing \
+                      its state) unless the argument-menu selection was moved with Tab or an arrow \
+                      key, in which case Enter accepts the selected argument; a partial argument like \
+                      :format j accepts the highlighted match. Accepting a meta-command that takes \
+                      arguments by Enter or Tab opens its argument suggestions right away (for \
+                      example :ti<Tab> shows on/off once :timing is accepted). Right/End accept the inline hint, Tab opens \
+                      or cycles the menu anywhere, nothing is offered after a completed meta \
+                      argument or on positional placeholders, and suggestions stay out of strings \
+                      and comments. Ctrl-C clears \
+                      an open menu before printing `input cleared`. The prompt shows the detected \
+                      engine (including `bolt` for an unrecognised Bolt product) plus `[*]` for an \
+                      open transaction and `[ro]` for read-only sessions, and a two-line startup \
+                      banner on stderr (suppressed by -q) reports the version, engine, server \
+                      version (for FalkorDB the graph module version plus the server version) and \
+                      singular-aware schema counts (or `schema: n/a`, with a `?graph=<name>` / \
+                      `--graph-name` hint when PostgreSQL introspection lacks a graph); table \
+                      output also prints a compact footer (suppressed by -q). \
+                      --auto-refresh (or [shell] auto_refresh, or :auto-refresh on) \
+                      refreshes schema autocomplete after schema-changing statements, deferred to \
+                      :commit and dropped on :rollback inside a transaction; :timing and \
+                      :auto-refresh arguments are case-insensitive and unsupported introspection \
+                      keeps auto-refresh off with one warning. :compile applies the \
                       connected engine guards (detected Memgraph/FalkorDB product and FalkorDB \
                       graph module version) like exec --spec. Schema autocomplete uses catalog \
                       introspection with sample_size = 0 on connect and on :refresh, so it never \
@@ -815,17 +850,24 @@ async fn run_main() -> ExitCode {
         output_format == OutputFormat::Json,
     );
 
-    if let Err(failure) = validate_env_file(cli.env_file.as_ref()) {
-        let failure = failure.with_default_command(cli.command.label());
+    let command = cli.command.label();
+    let is_shell = matches!(&cli.command, Commands::Shell(_));
+    if let Err(mut failure) = validate_env_file(cli.env_file.as_ref()) {
+        failure = failure.with_default_command(command.as_str());
+        if is_shell {
+            failure.command = None;
+        }
         out.emit_failure(&failure);
         return ExitCode::from(failure.exit_code());
     }
 
-    let command = cli.command.label();
     match Box::pin(run(cli, &out)).await {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
-        Err(failure) => {
-            let failure = failure.with_default_command(command);
+        Err(mut failure) => {
+            failure = failure.with_default_command(command);
+            if is_shell {
+                failure.command = None;
+            }
             out.emit_failure(&failure);
             ExitCode::from(failure.exit_code())
         }

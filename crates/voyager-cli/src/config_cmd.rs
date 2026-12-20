@@ -574,6 +574,9 @@ fn render_config_text(cfg: &ResolvedVoyagerConfig, stale_reason: Option<&str>) -
     let _ = writeln!(out, "  color = {}", cfg.ui.color);
     let _ = writeln!(out, "  format = {:?}", cfg.ui.format);
 
+    let _ = writeln!(out, "\n[shell]");
+    let _ = writeln!(out, "  auto_refresh = {}", cfg.shell.auto_refresh);
+
     if cfg.codegen.output_dir.is_some()
         || cfg.codegen.language.is_some()
         || cfg.codegen.target.is_some()

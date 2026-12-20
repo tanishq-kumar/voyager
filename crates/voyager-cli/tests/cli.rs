@@ -560,11 +560,11 @@ fn help_documents_exit_codes_for_the_root_and_subcommands() {
         let text = stdout(&output);
         assert!(text.contains("Exit codes:"), "{args:?}: {text}");
         assert!(
-            text.contains("3  database connection, authentication"),
+            text.contains("3    Database, timeout or guardrail failure"),
             "{args:?}: {text}"
         );
         assert!(
-            text.contains("5  unsupported dialect, engine, or feature"),
+            text.contains("5    Unsupported dialect, engine or feature"),
             "{args:?}: {text}"
         );
     }

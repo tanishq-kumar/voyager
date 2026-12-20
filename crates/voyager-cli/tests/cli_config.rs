@@ -678,6 +678,27 @@ fn init_pyproject_force_preserves_other_sections_and_rejects_conflict() {
 }
 
 #[test]
+fn config_show_text_renders_the_shell_section() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("voyager.toml"), "[shell]\nauto_refresh = true\n").unwrap();
+
+    let output = base_cmd(&repo, &home)
+        .args(["config", "show", "-f", "text"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("[shell]\n  auto_refresh = true\n"),
+        "config show text omitted [shell]: {text}"
+    );
+}
+
+#[test]
 fn config_show_json_uses_the_shared_warning_object_shape() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");

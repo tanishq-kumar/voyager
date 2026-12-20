@@ -531,14 +531,75 @@ containing several statements is rejected with `EXECUTION_ERROR` instead of bein
 split or merged. Raw statements run the same protected and read-only governance
 as `exec` before execution, including inside transactions, and
 `:explain --analyze` keeps the fail-closed check described for `voyager explain`.
-Tab opens the completion menu; for example `:he<Tab>` on an empty prompt completes to
-`:help` (meta-command completion applies only when no statement is pending).
+Typing `:` at the start of a line opens the meta-command menu with a one-line
+description for each command; it filters as you type and stays open on Backspace
+or Delete while the line is still a meta-command or argument prefix (it closes
+when `:` is deleted, Esc is pressed, or nothing matches). The menu follows the current
+buffer: every matching command is shown, including a single match (prefix or
+complete command) with its description, and nothing is shown when there are no
+matches. A sole match is offered in the menu or inline and is never
+auto-inserted while you type; only Tab accepts it. After a deletion the dimmed
+inline hint stays suppressed until the line grows again, while the menu list
+itself remains. Right and End accept the dimmed inline hint (history hints stay
+visibly dimmed when no menu is shown; reedline draws the menu row instead of the
+inline hint while a meta-command suggestion is shown), and the menu follows the
+new buffer. Esc closes the menu until the next edit. On a meta line, Enter submits
+a complete meta-command (for example `:help`, `:quit`, `:format json` or
+`:auto-refresh on`). It also submits a command whose argument is still empty when
+that command is valid without an argument (for example `:help `, `:timing ` or
+`:auto-refresh ` plus Enter shows the current state) unless the argument-menu
+selection was moved with Tab or an arrow key, in which case Enter accepts the
+selected argument; a partial argument such as `:format j` still accepts the
+highlighted match. On a query line, Enter accepts the
+highlighted entry when the explicit Tab completion menu is open, and otherwise
+closes an automatic suggestion menu and submits or continues the statement; a
+query-context menu (labels, relationships, properties, parameters or keywords)
+closes as soon as you type a character that cannot continue the current token
+(space, `)`, `}`, `,`, `;` and similar punctuation). Meta-command matching is
+case-sensitive like command parsing.
+Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, `csv`;
+`:timing ` and `:auto-refresh ` list `on`, `off`; `:help ` lists meta-command names),
+and nothing is suggested after a completed argument. Accepting a meta-command that
+takes arguments by Tab or by Enter from the meta-command menu leaves the trailing
+space and opens those argument suggestions right away (for example `:ti<Tab>` shows
+`on`/`off` and `:fo<Tab>` shows the four formats); commands without arguments such
+as `:labels` show no argument menu. From that empty-argument menu, Enter submits
+the command and shows its state unless you moved the selection with Tab or an arrow
+key, in which case Enter accepts the selected argument.
+`:timing` and `:auto-refresh` accept `on`/`off` (and `true`/`false`/`1`/`0`) in
+any case. A line starting with `:` that has no meta-command hint falls back to
+history hints, still with deletion suppression.
+Query completion is context-aware: `(n:` offers node labels only, `-[r:` relationship
+types only, `n.` property keys, `$` the names set with `:params` that are valid bare
+identifiers, and keywords elsewhere; positional SQL/AGE placeholders are left alone.
+Typing `:` or `$` in a statement opens the matching query-context menu without
+auto-inserting a sole match, and the menu closes on punctuation that cannot continue
+the current token. Pressing Tab while that automatic menu is showing switches to
+the explicit Tab completion menu, so Tab, moving the selection and Enter inserts the
+chosen entry without submitting the statement.
+Suggestions never appear inside strings or comments, and Tab opens or cycles the
+completion menu anywhere and accepts a sole match; for example `:he<Tab>` on an empty
+prompt completes to `:help` (meta-command completion applies only when no statement
+is pending). The prompt shows the detected engine (`neo4j`, `memgraph`,
+`falkordb`, `postgres` or `age`, and `bolt` when a Bolt server reports an
+unrecognised product), `[*]` while a transaction is open, and `[ro]` for a
+read-only session. On startup a dim two-line banner on stderr reports the version,
+engine, server version (for FalkorDB the graph module version and the server
+version, for example `falkordb 6.0.4 (server 8.10.2)`), singular-aware schema
+counts and how to get help; `-q` suppresses that banner. When PostgreSQL SQL/PGQ
+introspection cannot run because the URI has no `?graph=<name>`, the banner reports
+`schema: n/a` with a one-line hint to pass `?graph=<name>` or `--graph-name`. After each statement
+in table format a compact footer reports the row count, mutation counters for writes
+and, with `:timing on`, the elapsed time; `-q` suppresses the footer too.
 Up/Down move between the lines of an unfinished statement and recall history
 only from its first or last line, and Ctrl-L redraws the whole statement.
-Left/Right close an open completion menu and move the cursor in the buffer.
+Left closes an open completion menu and moves the cursor in the buffer; Right
+accepts an inline hint when present, moves the cursor, and keeps the meta menu
+consistent with the resulting buffer.
 Copy and paste use the terminal's own copy/paste shortcuts. History hints are
 dimmed. Ctrl-C cancels a running query and returns to the prompt, and Ctrl-C at
-the prompt clears the whole current input. Ctrl-D exits on an empty prompt and
+the prompt clears the whole current input and any open completion menu before
+printing `input cleared`. Ctrl-D exits on an empty prompt and
 deletes the character under the cursor when text remains; because an unfinished
 statement stays in the editor, press Ctrl-C to discard it, then Ctrl-D. Bracketed
 paste and click-to-cursor markers are emitted only when `TERM` is set and not
@@ -555,24 +616,31 @@ terminal.
 
 | Meta-command | Purpose |
 | :--- | :--- |
-| `:schema` | print the cached live schema |
-| `:labels` | list node labels |
-| `:rels` | list relationship types |
-| `:indexes` | list catalog indexes |
-| `:profile` | show the active profile, URI (credentials redacted), dialect and settings |
-| `:format [table\|json\|jsonl\|csv]` | show or set the result format |
-| `:params [<json>\|clear]` | show, set or clear query parameters |
-| `:begin` | open an explicit transaction (coded error where the engine cannot) |
-| `:commit` | commit the open transaction |
-| `:rollback` | roll back the open transaction |
-| `:compile <file\|json>` | compile a Query Spec document to the current dialect using the connected engine guards (detected Memgraph/FalkorDB product and FalkorDB graph module version, like `exec --spec`) |
-| `:explain [--analyze] [query]` | explain a query or the last statement, with the same fail-closed `--analyze` governance as `explain` |
-| `:timing [on\|off]` | show or toggle per-query timing |
-| `:limit [<n>\|0]` | show or set the row cap (`0` disables it) |
-| `:export <file>` | write the last result (subject to `:limit`) to a file atomically |
-| `:refresh` | refresh schema autocomplete |
-| `:help` | list the commands in the shell |
-| `:quit` | leave the shell (an open transaction is rolled back after a warning) |
+| `:schema` | Print the cached live schema |
+| `:labels` | List node labels |
+| `:rels` | List relationship types |
+| `:indexes` | List catalog indexes |
+| `:profile` | Show the active profile, URI (credentials redacted), dialect and settings |
+| `:format [table\|json\|jsonl\|csv]` | Show or set the result format |
+| `:params [<json>\|clear]` | Show, set or clear query parameters |
+| `:begin` | Open an explicit transaction (coded error where the engine cannot) |
+| `:commit` | Commit the open transaction |
+| `:rollback` | Roll back the open transaction |
+| `:compile <file\|json>` | Compile a Query Spec document to the current dialect using the connected engine guards (detected Memgraph/FalkorDB product and FalkorDB graph module version, like `exec --spec`) |
+| `:explain [--analyze] [query]` | Explain a query or the last statement, with the same fail-closed `--analyze` governance as `explain` |
+| `:timing [on\|off]` | Show or toggle per-query timing |
+| `:limit [<n>\|0]` | Show or set the row cap (`0` disables it) |
+| `:auto-refresh [on\|off]` | Show or toggle automatic schema refresh |
+| `:export <file>` | Write the last result (subject to `:limit`) to a file atomically |
+| `:refresh` | Refresh schema autocomplete |
+| `:help [command]` | List the commands grouped by section, or show one command's usage, description and arguments |
+| `:quit` | Leave the shell (an open transaction is rolled back after a warning) |
+
+`:help` renders grouped sections (Schema, Query, Transactions, Output, Session)
+plus a compact Editing key list, wrapped to the current terminal width (80 columns
+when unknown); narrow terminals put each usage on its own line above its wrapped
+description. `:help <command>` accepts the name with or without the leading `:`
+and an unknown name is an error.
 
 `:limit` and `:format` share the row-cap and encoding rules of `exec`, including
 the `ROW_LIMIT_REACHED` warning when a result is truncated; buffered results are
@@ -590,6 +658,46 @@ unknown FalkorDB connection is refused before anything is sent. Schema
 autocomplete reads labels, relationship types and property keys with catalog
 introspection at `sample_size = 0`, on connect and on `:refresh`, so it never
 scans graph data.
+Automatic schema refresh is off by default. Enable it per session with
+`:auto-refresh on`, with `--auto-refresh`, or with `[shell] auto_refresh = true` in
+project configuration (`--no-auto-refresh` and `:auto-refresh off` override a
+configured value). It refreshes after a successful statement with `CREATE`, `MERGE`,
+`DROP` or `ALTER` in clause position outside strings and comments (including inside
+dollar-quoted Apache AGE `cypher()` bodies on PostgreSQL-protocol connections), or
+after result counters report labels, indexes, constraints, nodes or relationships
+created. Identifiers after `.`, aliases after `AS`, map keys before `:`, and quoted
+identifiers do not trigger a refresh; statements starting with `EXPLAIN` are
+skipped, while `PROFILE` still triggers because it executes. Inside an explicit
+transaction the refresh is deferred until `:commit` and dropped on `:rollback`; a
+short dim summary is printed when the schema counts change, and a failed refresh
+warns on stderr in every format. While automatic refresh is off, the first
+schema-changing statement prints a one-time hint pointing at `:refresh` and
+`:auto-refresh`; `-q` suppresses that hint, the schema summary and the auto-refresh
+warning while errors still print. When introspection is unsupported (detected from
+the error code, not the engine name), the schema is marked unavailable for the
+session: the banner reports `schema: n/a`, auto-refresh turns off with one
+explanatory warning (and `:auto-refresh on` warns once and stays off), and the
+off-state hint is not shown.
+
+Interactive table cells are compact and fit the terminal: the first column is no
+longer bold, long cells end with `…` and a hint points at `:format json` or `:export`
+for the full values, `NULL` is dimmed and distinct from the string `"NULL"`, and nodes
+and relationships render as `(:Person {name: "Ada", …})` and `[:KNOWS {since: 2020}]`.
+An empty result renders just the header and bottom border instead of a blank data
+row, followed by the usual `0 rows` footer.
+These rendering changes apply only to interactive table output on a colour terminal;
+`:export`, piped output, `voyager exec` and `NO_COLOR` output keep the shared
+renderer, and the JSON/JSONL/CSV formats keep full values and their previous `time:`
+stderr timing line. Narrow terminals down to 5 columns are honoured (columns are
+dropped from the right with a `… N more columns` note), and tabs in cells expand to
+spaces before width calculations. The startup banner and table footer are session
+chrome rather than table rendering: the banner is written to stderr (never stdout,
+so JSON stdout stays parseable), and the table footer appears in table format even
+under `NO_COLOR`; both are suppressed by `-q`. Shell errors (including startup,
+env-file and connect failures) omit the redundant `shell:` prefix, keep
+`context.command` as `shell` in JSON failures, and do not print a second caret block
+when the server message already has one.
+
 Cypher and SQL keywords are highlighted according to the profile dialect; no SGR
 colour sequences are emitted when color is disabled (`NO_COLOR`, `CI` or
 `--color never`).

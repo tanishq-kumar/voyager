@@ -21,6 +21,50 @@ fn stderr(output: &Output) -> String {
 }
 
 #[test]
+fn shell_env_file_failure_drops_the_shell_prefix_and_keeps_json_command() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("shell-env-file");
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    let missing = dir.join("missing.env");
+    let missing = missing.to_string_lossy().to_string();
+
+    let output = run_with_stdin(&[
+        "shell",
+        "--uri",
+        "bolt://127.0.0.1:1",
+        "--env-file",
+        &missing,
+    ]);
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    let error = stderr(&output);
+    assert!(error.contains("INVALID_PATH"), "{error}");
+    assert!(error.contains("cannot read env file"), "{error}");
+    assert!(
+        !error.contains("error: shell:"),
+        "shell env-file failure kept the shell: prefix: {error}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let output = run_with_stdin(&[
+        "shell",
+        "-f",
+        "json",
+        "--uri",
+        "bolt://127.0.0.1:1",
+        "--env-file",
+        &missing,
+    ]);
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    let error = stderr(&output);
+    let payload: serde_json::Value = serde_json::from_str(error.trim()).expect("json stderr");
+    assert_eq!(payload["code"], "INVALID_PATH", "{error}");
+    assert_eq!(payload["context"]["command"], "shell", "{error}");
+}
+
+#[test]
 fn shell_fails_fast_without_a_tty_and_points_at_exec() {
     let output = run_with_stdin(&["shell", "--uri", "bolt://127.0.0.1:1"]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
@@ -29,8 +73,51 @@ fn shell_fails_fast_without_a_tty_and_points_at_exec() {
     assert!(error.contains("voyager exec"), "{error}");
     assert!(error.contains("INVALID_INPUT"), "{error}");
     assert!(
+        !error.contains("error: shell:"),
+        "shell startup failure kept the shell: prefix: {error}"
+    );
+    assert!(
         output.stdout.is_empty(),
         "shell wrote to stdout before failing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_connect_failure_drops_the_shell_prefix() {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use std::io::Read as _;
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 20,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open pty");
+    let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("shell-connect-fail");
+    std::fs::create_dir_all(&home).expect("create home");
+    let mut command = CommandBuilder::new(bin());
+    command.arg("shell");
+    command.arg("--uri");
+    command.arg("bolt://127.0.0.1:1");
+    command.env("HOME", home.to_string_lossy().to_string());
+    command.env("XDG_DATA_HOME", home.to_string_lossy().to_string());
+    command.env("TERM", "xterm-256color");
+    let mut child = pair.slave.spawn_command(command).expect("spawn shell");
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().expect("pty reader");
+    let mut bytes = Vec::new();
+    let _ = reader.read_to_end(&mut bytes);
+    let status = child.wait().expect("wait for shell");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(!status.success(), "connect failure should fail: {text}");
+    assert!(text.contains("Failed to connect"), "missing error: {text}");
+    assert!(
+        !text.contains("shell:"),
+        "connect failure kept the shell: prefix: {text}"
     );
 }
 

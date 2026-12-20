@@ -82,12 +82,31 @@ pub(crate) struct ShellArgs {
     /// Per-query execution timeout (for example 500ms, 5s, 2m)
     #[arg(long, value_name = "DURATION")]
     pub(crate) timeout: Option<String>,
+
+    /// Enable automatic schema refresh after schema-changing statements
+    #[arg(long, overrides_with = "no_auto_refresh")]
+    pub(crate) auto_refresh: bool,
+
+    /// Disable automatic schema refresh (overrides `[shell] auto_refresh`)
+    #[arg(long, overrides_with = "auto_refresh")]
+    pub(crate) no_auto_refresh: bool,
 }
 
 impl ShellArgs {
     #[cfg(feature = "shell")]
     pub(crate) fn initial_format(&self) -> QueryFormat {
         self.format.unwrap_or(QueryFormat::Table)
+    }
+
+    #[cfg(feature = "shell")]
+    pub(crate) fn auto_refresh_override(&self) -> Option<bool> {
+        if self.auto_refresh {
+            Some(true)
+        } else if self.no_auto_refresh {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     /// Startup failures honour `-f json`; other shell result formats stay textual.
@@ -2195,16 +2214,6 @@ pub(crate) fn connect_database(connection: &ResolvedConnection) -> Option<String
             .or_else(|| connection.cfg.effective.database.clone())
     } else {
         connection.cfg.effective.database.clone()
-    }
-}
-
-#[cfg(feature = "shell")]
-pub(crate) fn engine_label(protocol: voyager_drivers::DatabaseProtocol) -> &'static str {
-    match protocol {
-        voyager_drivers::DatabaseProtocol::Bolt => "bolt",
-        voyager_drivers::DatabaseProtocol::Postgres => "postgres",
-        voyager_drivers::DatabaseProtocol::Redis => "falkordb",
-        voyager_drivers::DatabaseProtocol::DuckDb => "duckdb",
     }
 }
 
