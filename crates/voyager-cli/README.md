@@ -606,25 +606,25 @@ terminal.
 
 | Meta-command | Purpose |
 | :--- | :--- |
-| `:schema` | print the cached live schema |
-| `:labels` | list node labels |
-| `:rels` | list relationship types |
-| `:indexes` | list catalog indexes |
-| `:profile` | show the active profile, URI (credentials redacted), dialect and settings |
-| `:format [table\|json\|jsonl\|csv]` | show or set the result format |
-| `:params [<json>\|clear]` | show, set or clear query parameters |
-| `:begin` | open an explicit transaction (coded error where the engine cannot) |
-| `:commit` | commit the open transaction |
-| `:rollback` | roll back the open transaction |
-| `:compile <file\|json>` | compile a Query Spec document to the current dialect using the connected engine guards (detected Memgraph/FalkorDB product and FalkorDB graph module version, like `exec --spec`) |
-| `:explain [--analyze] [query]` | explain a query or the last statement, with the same fail-closed `--analyze` governance as `explain` |
-| `:timing [on\|off]` | show or toggle per-query timing |
-| `:limit [<n>\|0]` | show or set the row cap (`0` disables it) |
-| `:auto-refresh [on\|off]` | show or toggle automatic schema refresh |
-| `:export <file>` | write the last result (subject to `:limit`) to a file atomically |
-| `:refresh` | refresh schema autocomplete |
-| `:help [command]` | list the commands grouped by section, or show one command's usage, description and arguments |
-| `:quit` | leave the shell (an open transaction is rolled back after a warning) |
+| `:schema` | Print the cached live schema |
+| `:labels` | List node labels |
+| `:rels` | List relationship types |
+| `:indexes` | List catalog indexes |
+| `:profile` | Show the active profile, URI (credentials redacted), dialect and settings |
+| `:format [table\|json\|jsonl\|csv]` | Show or set the result format |
+| `:params [<json>\|clear]` | Show, set or clear query parameters |
+| `:begin` | Open an explicit transaction (coded error where the engine cannot) |
+| `:commit` | Commit the open transaction |
+| `:rollback` | Roll back the open transaction |
+| `:compile <file\|json>` | Compile a Query Spec document to the current dialect using the connected engine guards (detected Memgraph/FalkorDB product and FalkorDB graph module version, like `exec --spec`) |
+| `:explain [--analyze] [query]` | Explain a query or the last statement, with the same fail-closed `--analyze` governance as `explain` |
+| `:timing [on\|off]` | Show or toggle per-query timing |
+| `:limit [<n>\|0]` | Show or set the row cap (`0` disables it) |
+| `:auto-refresh [on\|off]` | Show or toggle automatic schema refresh |
+| `:export <file>` | Write the last result (subject to `:limit`) to a file atomically |
+| `:refresh` | Refresh schema autocomplete |
+| `:help [command]` | List the commands grouped by section, or show one command's usage, description and arguments |
+| `:quit` | Leave the shell (an open transaction is rolled back after a warning) |
 
 `:help` renders grouped sections (Schema, Query, Transactions, Output, Session)
 plus a compact Editing key list, wrapped to the current terminal width (80 columns

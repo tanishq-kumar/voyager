@@ -960,7 +960,7 @@ fn pty_help_for_one_command_and_unknown_name() {
         "{format_text}"
     );
     assert!(
-        format_text.contains("show or set the result format"),
+        format_text.contains("Show or set the result format"),
         "{format_text}"
     );
     assert!(format_text.contains("Arguments"), "{format_text}");
@@ -971,7 +971,7 @@ fn pty_help_for_one_command_and_unknown_name() {
         "{colon_text}"
     );
     assert!(
-        colon_text.contains("show or set the result format"),
+        colon_text.contains("Show or set the result format"),
         "{colon_text}"
     );
     let unknown = shell.submit(b":help bogus\r", b"unknown meta-command `:bogus`");
@@ -1117,14 +1117,14 @@ fn pty_meta_suggestions_open_on_colon_without_tab() {
     let shown = shell.send_expect(b":", b":schema", EXPECT_TIMEOUT);
     let shown_text = plain_text(&shown);
     assert!(
-        shown_text.contains("print the cached live schema"),
+        shown_text.contains("Print the cached live schema"),
         "the meta-command menu did not show descriptions on `:`: {}",
         shell.output()
     );
 
     let filtered = shell.send_expect(
         b"p",
-        b"show the active connection and settings",
+        b"Show the active connection and settings",
         EXPECT_TIMEOUT,
     );
     assert!(
@@ -1154,7 +1154,7 @@ fn pty_right_accepts_meta_inline_hint() {
 
     let hinted = shell.send_expect(
         b":he",
-        b"show this help or details for one command",
+        b"Show this help or details for one command",
         EXPECT_TIMEOUT,
     );
     assert!(
@@ -1164,7 +1164,7 @@ fn pty_right_accepts_meta_inline_hint() {
     );
     let accepted = shell.send_expect(
         b"\x1b[C",
-        b"show this help or details for one command",
+        b"Show this help or details for one command",
         EXPECT_TIMEOUT,
     );
     assert!(
@@ -1185,7 +1185,7 @@ fn pty_middle_delete_suppresses_meta_hint_until_growth() {
     let _ = send_expect_settled(&mut shell, b"\x1b[D", b":he");
     let after = send_expect_settled(&mut shell, b"\x1b[3~", b":h");
     assert!(
-        plain_text(&after).contains("show this help or details for one command"),
+        plain_text(&after).contains("Show this help or details for one command"),
         "the single meta match row was not kept after the delete: {}",
         shell.output()
     );
@@ -1205,7 +1205,7 @@ fn pty_middle_delete_suppresses_meta_hint_until_growth() {
     let _ = send_expect_settled(&mut shell, b"\x1b[3~", b":h");
     let regrown = shell.send_expect(b"e", b":he", EXPECT_TIMEOUT);
     assert!(
-        plain_text(&regrown).contains("show this help or details for one command"),
+        plain_text(&regrown).contains("Show this help or details for one command"),
         "typing after a middle-line deletion hid the single match row: {}",
         shell.output()
     );
@@ -1409,10 +1409,10 @@ impl Drop for FalkorGraph {
 fn pty_slow_typing_keeps_meta_menu_visible_for_every_keystroke() {
     let stub = StubRuntime::start();
     let mut shell = PtyShell::spawn(&stub, "slow-meta-typing", &[], &[]);
-    let refresh = "show or toggle automatic schema refresh";
-    let profile = "show the active connection and settings";
-    let format = "show or set the result format";
-    let help = "show this help or details for one command";
+    let refresh = "Show or toggle automatic schema refresh";
+    let profile = "Show the active connection and settings";
+    let format = "Show or set the result format";
+    let help = "Show this help or details for one command";
 
     for ch in [
         ":", "a", "u", "t", "o", "-", "r", "e", "f", "r", "e", "s", "h",
@@ -1503,8 +1503,8 @@ fn pty_slow_typing_keeps_meta_menu_visible_for_every_keystroke() {
 fn pty_slow_typing_non_match_esc_and_right_keep_menu_consistent() {
     let stub = StubRuntime::start();
     let mut shell = PtyShell::spawn(&stub, "slow-meta-menu-state", &[], &[]);
-    let refresh = "show or toggle automatic schema refresh";
-    let help = "show this help or details for one command";
+    let refresh = "Show or toggle automatic schema refresh";
+    let help = "Show this help or details for one command";
 
     slow_char(&mut shell, b":", refresh.as_bytes(), "typing colon");
     let first_z = slow_settled(&mut shell, b"z");
@@ -1546,7 +1546,7 @@ fn pty_slow_typing_non_match_esc_and_right_keep_menu_consistent() {
     );
     let accepted = shell.send_expect(
         b"\x1b[C",
-        b"show this help or details for one command",
+        b"Show this help or details for one command",
         EXPECT_TIMEOUT,
     );
     assert!(
@@ -1565,7 +1565,7 @@ fn pty_end_accepts_meta_inline_hint_and_keeps_menu() {
 
     shell.send_expect(
         b":auto-",
-        b"show or toggle automatic schema refresh",
+        b"Show or toggle automatic schema refresh",
         EXPECT_TIMEOUT,
     );
     let accepted = shell.send_expect(b"\x1b[F", b":auto-refresh", EXPECT_TIMEOUT);
@@ -1610,7 +1610,7 @@ fn pty_enter_submits_complete_meta_commands_and_quit_alias() {
     slow_char(
         &mut shell,
         b":auto-refresh",
-        b"show or toggle automatic schema refresh",
+        b"Show or toggle automatic schema refresh",
         "typing complete :auto-refresh",
     );
     let submitted = shell.submit(b"\r", b"auto-refresh: off");
@@ -1667,7 +1667,7 @@ fn pty_single_meta_match_after_backspace_keeps_menu_list() {
 
     let hinted = shell.send_expect(
         b":au",
-        b"show or toggle automatic schema refresh",
+        b"Show or toggle automatic schema refresh",
         EXPECT_TIMEOUT,
     );
     assert!(
@@ -1677,20 +1677,20 @@ fn pty_single_meta_match_after_backspace_keeps_menu_list() {
     );
     let after = shell.send_expect(
         b"\x7f",
-        b"show or toggle automatic schema refresh",
+        b"Show or toggle automatic schema refresh",
         EXPECT_TIMEOUT,
     );
     let after_text = plain_text(&after);
     assert!(
         after_text.contains(":auto-refresh")
-            && after_text.contains("show or toggle automatic schema refresh"),
+            && after_text.contains("Show or toggle automatic schema refresh"),
         "Backspace hid the single-match menu list: {}",
         shell.output()
     );
 
     let regrown = shell.send_expect(
         b"u",
-        b"show or toggle automatic schema refresh",
+        b"Show or toggle automatic schema refresh",
         EXPECT_TIMEOUT,
     );
     assert!(
@@ -1776,7 +1776,7 @@ fn pty_auto_refresh_hyphen_hint_right_accept_opens_arguments() {
 
     let hinted = shell.send_expect(
         b":auto-",
-        b"show or toggle automatic schema refresh",
+        b"Show or toggle automatic schema refresh",
         EXPECT_TIMEOUT,
     );
     assert!(

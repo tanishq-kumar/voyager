@@ -84,7 +84,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":schema",
         usage: ":schema",
-        description: "print the cached live schema",
+        description: "Print the cached live schema",
         arguments: "No arguments.",
         aliases: &[],
         group: MetaGroup::Schema,
@@ -92,7 +92,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":labels",
         usage: ":labels",
-        description: "list node labels",
+        description: "List node labels",
         arguments: "No arguments.",
         aliases: &[],
         group: MetaGroup::Schema,
@@ -100,7 +100,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":rels",
         usage: ":rels",
-        description: "list relationship types",
+        description: "List relationship types",
         arguments: "No arguments.",
         aliases: &[],
         group: MetaGroup::Schema,
@@ -108,7 +108,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":indexes",
         usage: ":indexes",
-        description: "list catalog indexes",
+        description: "List catalog indexes",
         arguments: "No arguments.",
         aliases: &[],
         group: MetaGroup::Schema,
@@ -116,7 +116,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":profile",
         usage: ":profile",
-        description: "show the active connection and settings",
+        description: "Show the active connection and settings",
         arguments: "No arguments.",
         aliases: &[],
         group: MetaGroup::Session,
@@ -124,7 +124,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":format",
         usage: ":format [table|json|jsonl|csv]",
-        description: "show or set the result format",
+        description: "Show or set the result format",
         arguments: "Optional: table, json, jsonl or csv (case-insensitive); omit to show the current format.",
         aliases: &[],
         group: MetaGroup::Output,
@@ -132,7 +132,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":params",
         usage: ":params [<json>|clear]",
-        description: "show, set or clear query parameters",
+        description: "Show, set or clear query parameters",
         arguments: "Optional: a JSON object to set parameters, or `clear` to clear them; omit to show the current parameters.",
         aliases: &[],
         group: MetaGroup::Query,
@@ -140,7 +140,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":begin",
         usage: ":begin",
-        description: "open an explicit transaction (FalkorDB over Bolt refuses)",
+        description: "Open an explicit transaction (FalkorDB over Bolt refuses)",
         arguments: "No arguments.",
         aliases: &[],
         group: MetaGroup::Transactions,
@@ -148,7 +148,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":commit",
         usage: ":commit",
-        description: "commit the open transaction",
+        description: "Commit the open transaction",
         arguments: "No arguments.",
         aliases: &[],
         group: MetaGroup::Transactions,
@@ -156,7 +156,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":rollback",
         usage: ":rollback",
-        description: "roll back the open transaction",
+        description: "Roll back the open transaction",
         arguments: "No arguments.",
         aliases: &[],
         group: MetaGroup::Transactions,
@@ -164,7 +164,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":compile",
         usage: ":compile <file|json>",
-        description: "compile a Query Spec document to the current dialect using detected engine guards",
+        description: "Compile a Query Spec document to the current dialect using detected engine guards",
         arguments: "A Query Spec JSON file path or inline Query Spec JSON.",
         aliases: &[],
         group: MetaGroup::Query,
@@ -172,7 +172,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":explain",
         usage: ":explain [--analyze] [query]",
-        description: "explain the query (the last statement by default)",
+        description: "Explain the query (the last statement by default)",
         arguments: "Optional `--analyze` runs PROFILE or EXPLAIN ANALYZE under the same governance as `explain`; the query defaults to the last statement.",
         aliases: &[],
         group: MetaGroup::Query,
@@ -180,7 +180,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":timing",
         usage: ":timing [on|off]",
-        description: "show or toggle per-query timing",
+        description: "Show or toggle per-query timing",
         arguments: "Optional on or off (also true/false/1/0, case-insensitive); omit to show the current setting.",
         aliases: &[],
         group: MetaGroup::Output,
@@ -188,7 +188,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":limit",
         usage: ":limit [<n>|0]",
-        description: "show or set the row cap (0 disables it)",
+        description: "Show or set the row cap (0 disables it)",
         arguments: "Optional non-negative row cap; 0 disables the cap; omit to show the current limit.",
         aliases: &[],
         group: MetaGroup::Query,
@@ -196,7 +196,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":auto-refresh",
         usage: ":auto-refresh [on|off]",
-        description: "show or toggle automatic schema refresh",
+        description: "Show or toggle automatic schema refresh",
         arguments: "Optional on or off (also true/false/1/0, case-insensitive); omit to show the current setting.",
         aliases: &[],
         group: MetaGroup::Schema,
@@ -204,7 +204,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":export",
         usage: ":export <file>",
-        description: "write the last result atomically to a file",
+        description: "Write the last result atomically to a file",
         arguments: "Destination file path; the last result is written atomically.",
         aliases: &[],
         group: MetaGroup::Output,
@@ -212,7 +212,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":refresh",
         usage: ":refresh",
-        description: "refresh schema autocomplete without scanning data",
+        description: "Refresh schema autocomplete without scanning data",
         arguments: "No arguments.",
         aliases: &[],
         group: MetaGroup::Schema,
@@ -220,7 +220,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":help",
         usage: ":help [command]",
-        description: "show this help or details for one command",
+        description: "Show this help or details for one command",
         arguments: "Optional meta-command name, with or without the leading `:`.",
         aliases: &[],
         group: MetaGroup::Session,
@@ -228,7 +228,7 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":quit",
         usage: ":quit",
-        description: "leave the shell (rolls back an open transaction)",
+        description: "Leave the shell (rolls back an open transaction)",
         arguments: "No arguments.",
         aliases: &[":q"],
         group: MetaGroup::Session,

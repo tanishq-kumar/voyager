@@ -1219,14 +1219,14 @@ fn suggestions_complete_meta_commands_with_descriptions() {
         .expect(":schema suggestion");
     assert_eq!(
         schema.description.as_deref(),
-        Some("print the cached live schema")
+        Some("Print the cached live schema")
     );
     let timing = completer.complete(":ti", 3);
     assert_eq!(timing.len(), 1);
     assert_eq!(timing[0].value, ":timing");
     assert_eq!(
         timing[0].description.as_deref(),
-        Some("show or toggle per-query timing")
+        Some("Show or toggle per-query timing")
     );
     assert!(completer.complete(":zzz", 4).is_empty());
 
@@ -1235,7 +1235,7 @@ fn suggestions_complete_meta_commands_with_descriptions() {
     assert_eq!(exact[0].value, ":help");
     assert_eq!(
         exact[0].description.as_deref(),
-        Some("show this help or details for one command")
+        Some("Show this help or details for one command")
     );
     assert!(!exact[0].append_whitespace);
     assert!(timing[0].append_whitespace);
@@ -1682,7 +1682,7 @@ fn help_for_one_command_shows_usage_description_and_arguments() {
         format.contains(":format [table|json|jsonl|csv]"),
         "{format}"
     );
-    assert!(format.contains("show or set the result format"), "{format}");
+    assert!(format.contains("Show or set the result format"), "{format}");
     assert!(format.contains("Arguments"), "{format}");
     assert!(format.contains("table, json, jsonl or csv"), "{format}");
     for line in format.lines() {
