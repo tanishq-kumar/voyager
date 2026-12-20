@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `voyager shell` no longer redraws deleted text as a history hint after Backspace or Delete.
+
 ## [0.6.0-alpha.1] - 2026-12-20
 
 ### Security

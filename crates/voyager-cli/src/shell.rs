@@ -15,11 +15,10 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum as _;
 use nu_ansi_term::{Color, Style};
 use reedline::{
-    ColumnarMenu, Completer, DefaultHinter, Emacs, FileBackedHistory, Highlighter, History,
-    HistoryItem, HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, MenuBuilder,
-    MouseClickMode, Prompt, PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent,
-    ReedlineMenu, SearchQuery, Signal, Span, StyledText, Suggestion, ValidationResult, Validator,
-    default_emacs_keybindings,
+    ColumnarMenu, Completer, Emacs, FileBackedHistory, Highlighter, History, HistoryItem,
+    HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, MenuBuilder, MouseClickMode, Prompt,
+    PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent, ReedlineMenu, SearchQuery,
+    Signal, Span, StyledText, Suggestion, ValidationResult, Validator, default_emacs_keybindings,
 };
 use serde_json::{Map, Value};
 use voyager_drivers::introspect::{GraphSchema, IntrospectOptions};
@@ -96,6 +95,8 @@ deletes the character under the cursor when text remains; because an unfinished
 statement stays in the editor, press Ctrl-C to discard it, then Ctrl-D. Bracketed
 paste and click-to-cursor markers are emitted only when TERM is set and not
 `dumb`.";
+
+mod hinter;
 
 #[cfg(test)]
 #[path = "shell_tests.rs"]
@@ -1272,11 +1273,7 @@ impl ShellSession {
                 ),
                 self.shared_dialect.clone(),
             )))
-            .with_hinter(Box::new(
-                DefaultHinter::default()
-                    .with_min_chars(2)
-                    .with_style(Style::new().dimmed()),
-            ))
+            .with_hinter(Box::new(hinter::HistoryHinter::new()))
             .with_validator(Box::new(StatementValidator::new(
                 self.shared_dialect.clone(),
             )))

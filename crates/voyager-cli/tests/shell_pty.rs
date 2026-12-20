@@ -412,6 +412,19 @@ fn has_sgr_hint_dim(bytes: &[u8]) -> bool {
     bytes.windows(4).any(|window| window == b"\x1b[2m")
 }
 
+fn send_expect_settled(shell: &mut PtyShell, data: &[u8], needle: &[u8]) -> Vec<u8> {
+    let mark = shell.seen.len();
+    shell.write_input(data);
+    assert!(
+        shell.wait_for_text_all_since(mark, &[needle], EXPECT_TIMEOUT),
+        "timed out waiting for {:?}; output: {}",
+        String::from_utf8_lossy(needle),
+        shell.output()
+    );
+    while shell.pump(Duration::from_millis(100)) {}
+    shell.seen[mark..].to_vec()
+}
+
 fn has_sgr_bright_white(bytes: &[u8]) -> bool {
     bytes.windows(5).any(|window| window == b"\x1b[97m")
 }
@@ -604,6 +617,76 @@ fn pty_history_hint_is_dim_and_not_bright_white() {
         "Ctrl-C did not clear the input: {}",
         shell.output()
     );
+    shell.quit();
+}
+
+#[test]
+fn pty_backspace_does_not_redraw_deleted_text_as_hint() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "backspace-hint", &[], &[]);
+    shell.submit(b"RETURN 12345;\r", b"12345");
+
+    let hinted = shell.send_expect(b"RETURN 12345", b"5;", EXPECT_TIMEOUT);
+    assert!(
+        has_sgr_hint_dim(&hinted),
+        "forward typing lost the dim history hint: {}",
+        shell.output()
+    );
+
+    let after = send_expect_settled(&mut shell, b"\x7f", b"RETURN 1234");
+    assert!(
+        !after
+            .windows(b"\x1b[2m5;".len())
+            .any(|window| window == b"\x1b[2m5;"),
+        "Backspace redrew deleted text as a history hint: {}",
+        shell.output()
+    );
+    assert!(
+        !plain_text(&after).contains("5;"),
+        "Backspace redrew deleted text as a history hint: {}",
+        shell.output()
+    );
+
+    let retyped = shell.send_expect(b"5", b"5;", EXPECT_TIMEOUT);
+    assert!(
+        has_sgr_hint_dim(&retyped),
+        "typing after a deletion lost the dim history hint: {}",
+        shell.output()
+    );
+
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_delete_after_left_does_not_redraw_deleted_text_as_hint() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "delete-hint", &[], &[]);
+    shell.submit(b"RETURN 12345;\r", b"12345");
+
+    let hinted = shell.send_expect(b"RETURN 12345", b"5;", EXPECT_TIMEOUT);
+    assert!(
+        has_sgr_hint_dim(&hinted),
+        "forward typing lost the dim history hint: {}",
+        shell.output()
+    );
+
+    let _ = send_expect_settled(&mut shell, b"\x1b[D", b"RETURN 12345");
+    let after = send_expect_settled(&mut shell, b"\x1b[3~", b"RETURN 1234");
+    assert!(
+        !after
+            .windows(b"\x1b[2m5;".len())
+            .any(|window| window == b"\x1b[2m5;"),
+        "Delete redrew deleted text as a history hint: {}",
+        shell.output()
+    );
+    assert!(
+        !plain_text(&after).contains("5;"),
+        "Delete redrew deleted text as a history hint: {}",
+        shell.output()
+    );
+
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
     shell.quit();
 }
 
