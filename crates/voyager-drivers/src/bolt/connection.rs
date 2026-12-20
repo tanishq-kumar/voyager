@@ -11,8 +11,8 @@ use tokio::time::timeout;
 use tracing::debug;
 
 use super::decode_result::{
-    BoltResultDecoder, PullSuccessMeta, decode_pull_success_metadata, decode_run_success_metadata,
-    peek_bolt_message_tag,
+    BoltResultDecoder, PullSuccessMeta, bolt_seconds_to_ms, decode_pull_success_metadata,
+    decode_run_success_metadata, peek_bolt_message_tag,
 };
 use super::messages::{
     BoltRequest, BoltResponse, BoltRunExtra, encode_begin_message, encode_discard_message,
@@ -108,7 +108,7 @@ impl BoltStreamCursor {
         self.cancelled_mid_read = false;
     }
 
-    fn apply_summary(&mut self, summary: &QuerySummary, has_t_last: bool) {
+    fn apply_summary(&mut self, summary: &QuerySummary, server_time_reported: bool) {
         self.summary.nodes_created += summary.nodes_created;
         self.summary.nodes_deleted += summary.nodes_deleted;
         self.summary.relationships_created += summary.relationships_created;
@@ -118,7 +118,9 @@ impl BoltStreamCursor {
         self.summary.labels_removed += summary.labels_removed;
         self.summary.indexes_added += summary.indexes_added;
         self.summary.constraints_added += summary.constraints_added;
-        if has_t_last || (self.summary.execution_time_ms == 0 && summary.execution_time_ms > 0) {
+        if server_time_reported
+            || (self.summary.execution_time_ms == 0 && summary.execution_time_ms > 0)
+        {
             self.summary.execution_time_ms = summary.execution_time_ms;
         }
         self.summary
@@ -127,12 +129,13 @@ impl BoltStreamCursor {
     }
 
     fn apply_pull_meta(&mut self, meta: &PullSuccessMeta) {
-        self.apply_summary(&meta.summary, meta.has_t_last);
+        self.apply_summary(&meta.summary, meta.server_time_reported);
     }
 
     fn apply_fallback_success_meta(&mut self, metadata: &HashMap<String, BoltValue>) {
-        let parsed = BoltConnection::<NetStream>::parse_summary_metrics(metadata);
-        self.apply_summary(&parsed, metadata.contains_key("t_last"));
+        let (parsed, server_time_reported) =
+            BoltConnection::<NetStream>::parse_summary_metrics(metadata);
+        self.apply_summary(&parsed, server_time_reported);
     }
 }
 
@@ -695,8 +698,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
     }
 
     /// Parses execution mutation metrics from a `SUCCESS` response metadata map.
-    fn parse_summary_metrics(metadata: &HashMap<String, BoltValue>) -> QuerySummary {
+    fn parse_summary_metrics(metadata: &HashMap<String, BoltValue>) -> (QuerySummary, bool) {
         let mut summary = QuerySummary::empty();
+        let mut server_time_reported = false;
 
         if let Some(BoltValue::Map(stats)) = metadata.get("stats") {
             if let Some(BoltValue::Integer(n)) = stats.get("nodes-created") {
@@ -731,7 +735,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         if let Some(BoltValue::Integer(time)) =
             metadata.get("t_last").or_else(|| metadata.get("t_first"))
         {
-            summary.execution_time_ms = *time as u64;
+            summary.execution_time_ms = (*time).max(0) as u64;
+            server_time_reported = true;
+        }
+        if !server_time_reported
+            && let Some(seconds) = metadata
+                .get("plan_execution_time")
+                .and_then(|value| match value {
+                    BoltValue::Float(seconds) => Some(*seconds),
+                    BoltValue::Integer(seconds) => Some(*seconds as f64),
+                    _ => None,
+                })
+        {
+            summary.execution_time_ms = bolt_seconds_to_ms(seconds);
+            server_time_reported = true;
         }
 
         if let Some(plan) = metadata.get("plan").or_else(|| metadata.get("profile")) {
@@ -759,7 +776,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
         }
 
-        summary
+        (summary, server_time_reported)
     }
 
     fn parse_bolt_position(map: &HashMap<String, BoltValue>) -> NotificationPosition {
@@ -1048,7 +1065,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     collected_metadata.extend(metadata.clone());
                     self.last_metadata = Some(collected_metadata);
                     self.is_valid = true;
-                    break Self::parse_summary_metrics(&metadata);
+                    let (summary, _) = Self::parse_summary_metrics(&metadata);
+                    break summary;
                 }
                 BoltResponse::Failure { metadata } => {
                     let code = metadata
@@ -1846,7 +1864,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         let mut query_bookmark: Option<String> = None;
         self.decoder.clear();
 
-        let mut summary = loop {
+        let (mut summary, server_time_reported) = loop {
             let frame = read_message_frame_borrowed(
                 &mut self.stream,
                 &mut self.read_buf,
@@ -1867,7 +1885,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                     query_bookmark = Some(bm);
                 }
                 self.is_valid = true;
-                break meta.summary;
+                break (meta.summary, meta.server_time_reported);
             }
 
             let mut owned_frame = bytes::Bytes::copy_from_slice(&frame);
@@ -1942,7 +1960,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             }
         };
         result.last_bookmark = query_bookmark.or_else(|| self.last_bookmark.clone());
-        Ok(result)
+        Ok(result.with_server_time_reported(server_time_reported))
     }
 
     async fn execute_with_timeout(

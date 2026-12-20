@@ -285,7 +285,15 @@ const META_COMMANDS: &[MetaCommand] = &[
         name: ":history",
         usage: ":history [text|N]",
         description: "List numbered history entries or matching entries",
-        arguments: "Optional text to match in history entries (case-insensitive), or a non-negative integer N for the last N entries; omit to list every entry. Read-only: it never changes the history and is not recorded.",
+        arguments: "Optional text to match in history entries (case-insensitive), or a non-negative integer N for the last N distinct entries; omit to list every entry. Each distinct statement is listed once at its latest position. Read-only: it never changes the history and is not recorded.",
+        aliases: &[],
+        group: MetaGroup::Session,
+    },
+    MetaCommand {
+        name: ":rerun",
+        usage: ":rerun <N>",
+        description: "Load a history entry into the prompt for editing",
+        arguments: "One history entry number shown by `:history`; loads the statement into the prompt without executing it, restoring multiline entries with their newlines. `:rerun` itself is not recorded.",
         aliases: &[],
         group: MetaGroup::Session,
     },
@@ -337,6 +345,7 @@ pub(crate) struct ShellReply {
     pub(crate) stderr: String,
     pub(crate) stderr_dim: String,
     pub(crate) quit: bool,
+    pub(crate) prefill: Option<String>,
 }
 
 impl ShellReply {
@@ -369,6 +378,11 @@ impl ShellReply {
 
     fn error(error: &Failure) -> Self {
         Self::default().stderr(format_shell_failure(error))
+    }
+
+    fn prefill(mut self, text: impl Into<String>) -> Self {
+        self.prefill = Some(text.into());
+        self
     }
 }
 
@@ -737,6 +751,7 @@ enum ShellCommand {
     Datatypes(Option<String>),
     Expanded(Option<String>),
     History(Option<String>),
+    Rerun(String),
     Limit(Option<String>),
     AutoRefresh(Option<String>),
     Export(String),
@@ -800,6 +815,7 @@ fn parse_command(line: &str) -> Option<ShellCommand> {
         Some(":datatypes") => ShellCommand::Datatypes(nonempty(rest)),
         Some(":expanded") => ShellCommand::Expanded(nonempty(rest)),
         Some(":history") => ShellCommand::History(nonempty(rest)),
+        Some(":rerun") => ShellCommand::Rerun(rest.to_string()),
         Some(":limit") => ShellCommand::Limit(nonempty(rest)),
         Some(":auto-refresh") => ShellCommand::AutoRefresh(nonempty(rest)),
         Some(":export") => ShellCommand::Export(rest.to_string()),
@@ -1900,7 +1916,8 @@ fn command_valid_without_argument(command: &ShellCommand) -> bool {
         ShellCommand::Explain { analyze, query } => !analyze && query.is_empty(),
         ShellCommand::Compile(argument)
         | ShellCommand::Export(argument)
-        | ShellCommand::Describe(argument) => !argument.trim().is_empty(),
+        | ShellCommand::Describe(argument)
+        | ShellCommand::Rerun(argument) => !argument.trim().is_empty(),
         ShellCommand::Usage(_) | ShellCommand::Unknown(_) => false,
     }
 }
@@ -2646,7 +2663,7 @@ pub(crate) fn should_record_history(line: &str) -> bool {
     }
     if matches!(
         line.split_whitespace().next().unwrap_or(""),
-        ":quit" | ":q" | ":exit" | ":history"
+        ":quit" | ":q" | ":exit" | ":history" | ":rerun"
     ) {
         return false;
     }
@@ -3316,6 +3333,12 @@ impl ShellSession {
                     let reply = self.submit_line(&line).await;
                     let quit = reply.quit;
                     self.emit(&reply);
+                    if let Some(text) = reply.prefill {
+                        editor.run_edit_commands(&[
+                            EditCommand::Clear,
+                            EditCommand::InsertString(text),
+                        ]);
+                    }
                     if quit {
                         break;
                     }
@@ -3492,6 +3515,7 @@ impl ShellSession {
                 ShellReply::default().stdout(format!("expanded: {}\n", self.expanded.name()))
             }
             ShellCommand::History(argument) => self.history_command(argument),
+            ShellCommand::Rerun(argument) => self.rerun_command(&argument),
             ShellCommand::AutoRefresh(value) => {
                 let desired = match value.as_deref() {
                     None => None,
@@ -3648,32 +3672,41 @@ impl ShellSession {
         text
     }
 
+    fn history_entries(&self) -> Result<Vec<String>, Failure> {
+        self.history.entries_chronological().map_err(|error| {
+            Failure::new(
+                voyager_ogm::ErrorCode::IoError,
+                format!("cannot read shell history: {error}"),
+            )
+            .with_command("shell")
+        })
+    }
+
     fn history_command(&self, argument: Option<String>) -> ShellReply {
-        let entries = match self.history.entries_chronological() {
+        let entries = match self.history_entries() {
             Ok(entries) => entries,
-            Err(error) => {
-                return ShellReply::error(
-                    &Failure::new(
-                        voyager_ogm::ErrorCode::IoError,
-                        format!("cannot read shell history: {error}"),
-                    )
-                    .with_command("shell"),
-                );
-            }
+            Err(error) => return ShellReply::error(&error),
         };
+        let mut latest: HashMap<&str, usize> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            latest.insert(entry.as_str(), index);
+        }
+        let mut distinct: Vec<(usize, &String)> = latest
+            .into_values()
+            .map(|index| (index, &entries[index]))
+            .collect();
+        distinct.sort_unstable_by_key(|(index, _)| *index);
         let selected: Vec<(usize, &String)> = match argument.as_deref() {
-            None => entries.iter().enumerate().collect(),
+            None => distinct,
             Some(selector) => match selector.parse::<usize>() {
-                Ok(limit) => entries
-                    .iter()
-                    .enumerate()
-                    .skip(entries.len().saturating_sub(limit))
-                    .collect(),
+                Ok(limit) => {
+                    let skip = distinct.len().saturating_sub(limit);
+                    distinct.into_iter().skip(skip).collect()
+                }
                 Err(_) => {
                     let needle = selector.to_lowercase();
-                    entries
-                        .iter()
-                        .enumerate()
+                    distinct
+                        .into_iter()
                         .filter(|(_, entry)| entry.to_lowercase().contains(&needle))
                         .collect()
                 }
@@ -3689,6 +3722,38 @@ impl ShellSession {
             );
         }
         ShellReply::default().stdout(out)
+    }
+
+    fn rerun_command(&self, argument: &str) -> ShellReply {
+        let argument = argument.trim();
+        if argument.is_empty() {
+            return ShellReply::error(&usage_error(
+                "rerun expects one history entry number; type :history for the numbers",
+            ));
+        }
+        let number = match argument.parse::<usize>() {
+            Ok(number) if number > 0 => number,
+            _ => {
+                return ShellReply::error(&usage_error(format!(
+                    "rerun expects a positive history entry number, not `{argument}`"
+                )));
+            }
+        };
+        let entries = match self.history_entries() {
+            Ok(entries) => entries,
+            Err(error) => return ShellReply::error(&error),
+        };
+        let Some(entry) = number.checked_sub(1).and_then(|index| entries.get(index)) else {
+            let available = if entries.is_empty() {
+                "history has no entries".to_string()
+            } else {
+                format!("1..={}", entries.len())
+            };
+            return ShellReply::error(&usage_error(format!(
+                "history entry {number} is out of range ({available}); type :history for the numbers"
+            )));
+        };
+        ShellReply::default().prefill(entry.clone())
     }
 
     fn params_command(&mut self, text: Option<String>) -> ShellReply {
@@ -4034,6 +4099,7 @@ impl ShellSession {
                 return reply;
             }
         };
+        let server_time_reported = result.server_time_reported();
         let summary = result.summary.clone();
         let column_hints = result.column_hints.clone();
         let columns = result.columns.clone();
@@ -4081,12 +4147,7 @@ impl ShellSession {
             let timing_ms = self
                 .timing
                 .then(|| started.elapsed().as_secs_f64() * 1000.0);
-            let footer = format_footer(
-                row_count,
-                &summary,
-                timing_ms,
-                protocol_reports_server_execution_time(self.resolved.parsed.protocol),
-            );
+            let footer = format_footer(row_count, &summary, timing_ms, server_time_reported);
             let styled = self.out.style_stdout(StyleRole::Dim, &footer);
             reply = reply.stdout(format!("{styled}\n"));
         } else if self.timing {
@@ -4376,22 +4437,11 @@ fn summary_changes_schema(summary: &voyager_drivers::QuerySummary) -> bool {
         || summary.relationships_created > 0
 }
 
-fn protocol_reports_server_execution_time(protocol: voyager_drivers::DatabaseProtocol) -> bool {
-    // Bolt `t_last`/`t_first` and Redis/FalkorDB statistics are server-reported;
-    // the PostgreSQL driver fills `execution_time_ms` from client `Instant::elapsed()`.
-    match protocol {
-        voyager_drivers::DatabaseProtocol::Bolt | voyager_drivers::DatabaseProtocol::Redis => true,
-        voyager_drivers::DatabaseProtocol::Postgres | voyager_drivers::DatabaseProtocol::DuckDb => {
-            false
-        }
-    }
-}
-
 fn format_footer(
     rows: usize,
     summary: &voyager_drivers::QuerySummary,
     timing_ms: Option<f64>,
-    server_execution_time: bool,
+    server_time_reported: bool,
 ) -> String {
     let mut parts = vec![if rows == 1 {
         "1 row".to_string()
@@ -4414,11 +4464,13 @@ fn format_footer(
         }
     }
     if let Some(timing) = timing_ms {
-        if server_execution_time && summary.execution_time_ms > 0 {
-            parts.push(format!(
-                "time: {timing:.3} ms (server: {} ms)",
-                summary.execution_time_ms
-            ));
+        if server_time_reported {
+            let server = if summary.execution_time_ms > 0 {
+                format!("{} ms", summary.execution_time_ms)
+            } else {
+                "<1 ms".to_string()
+            };
+            parts.push(format!("time: {timing:.3} ms (server: {server})"));
         } else {
             parts.push(format!("time: {timing:.3} ms"));
         }

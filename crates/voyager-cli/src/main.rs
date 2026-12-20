@@ -329,7 +329,7 @@ enum Commands {
                       recorded.\n\n\
                       Meta-commands: :schema :labels :rels :indexes :describe :profile :format :params \
                       :begin :commit :rollback :compile :explain :timing :datatypes :expanded :limit \
-                      :auto-refresh :export :refresh :help :history :quit. Run :help inside the shell \
+                      :auto-refresh :export :refresh :help :history :rerun :quit. Run :help inside the shell \
                       for grouped, \
                       width-aware usage or :help <command> for one command. Typing `:` or `$` \
                       offers context-aware suggestions (meta-commands with descriptions, labels \
@@ -397,13 +397,16 @@ enum Commands {
                       the table does not fit the terminal width, lines are clipped to the terminal width, \
                       a column label and type that do not fit put the value indented on the next line, \
                       and zero rows keep the normal header table; :export, non-interactive output, \
-                      NO_COLOR and JSON/JSONL/CSV keep the shared renderer. :history [text|N] lists numbered \
-                      history entries containing text (case-insensitive) or the last N entries without \
-                      changing the history, and :history itself is not recorded. When :timing is on and \
-                      the server reports an execution time (Bolt connections such as Neo4j and \
-                      Memgraph, and FalkorDB over Redis), the table footer shows \
-                      `time: <client> ms (server: <server> ms)`; otherwise, including PostgreSQL and \
-                      Apache AGE, it shows the client time only. \
+                      NO_COLOR and JSON/JSONL/CSV keep the shared renderer. :history [text|N] lists each distinct \
+                      numbered history entry once at its latest position (containing text case-insensitively \
+                      or the last N distinct entries) without changing the history, and :history itself is not \
+                      recorded; :rerun <N> loads entry N into the prompt for editing without executing it, \
+                      restoring multiline newlines and recording nothing. When :timing is on and the server \
+                      reports an execution time (Neo4j t_last/t_first, Memgraph plan_execution_time, \
+                      FalkorDB over Redis statistics, and other Bolt servers that send t_last/t_first), the \
+                      table footer shows `time: <client> ms (server: <server> ms)`, or `(server: <1 ms)` when \
+                      the reported value is below 1 ms; a server that reports nothing, including PostgreSQL \
+                      and Apache AGE, shows the client time only. \
                       :timing, :auto-refresh, :datatypes and :expanded arguments are case-insensitive and \
                       unsupported introspection keeps auto-refresh off with one warning. :compile \
                       applies the \

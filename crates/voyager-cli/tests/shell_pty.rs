@@ -767,24 +767,75 @@ fn pty_expanded_record_view_and_history_search() {
     let off = shell.submit(b":expanded off\r", b"expanded: off");
     assert!(plain_text(&off).contains("expanded: off"));
 
-    let all = shell.submit(b":history\r", b"1: RETURN 1 AS n;");
+    let all = shell.submit(b":history\r", b"2: :expanded on");
     let history_text = plain_text(&all);
-    assert!(history_text.contains("1: RETURN 1 AS n;"), "{history_text}");
     assert!(history_text.contains("2: :expanded on"), "{history_text}");
+    assert!(history_text.contains("3: RETURN 1 AS n;"), "{history_text}");
+    assert!(history_text.contains("4: :expanded off"), "{history_text}");
+    assert!(
+        !history_text.contains("1: RETURN 1 AS n;"),
+        "duplicate history entry was listed twice: {history_text}"
+    );
     let filtered = shell.submit(b":history RETURN 1\r", b"3: RETURN 1 AS n;");
     let filtered_text = plain_text(&filtered);
     assert!(
-        filtered_text.contains("1: RETURN 1 AS n;"),
+        filtered_text.contains("3: RETURN 1 AS n;"),
         "{filtered_text}"
     );
     assert!(
-        filtered_text.contains("3: RETURN 1 AS n;"),
+        !filtered_text.contains("1: RETURN 1 AS n;"),
         "{filtered_text}"
     );
     assert!(!filtered_text.contains(":expanded on"), "{filtered_text}");
 
     let (_, history) = shell.quit();
     assert!(history.contains("RETURN 1 AS n;"), "{history:?}");
+    assert!(!history.contains(":history"), "{history:?}");
+}
+
+#[test]
+fn pty_history_dedupes_and_rerun_loads_statement_for_editing() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "rerun-history", &[], &[]);
+    let runs = stub.run_count();
+
+    let _ = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    let _ = shell.submit(b":timing\r", b"timing: off");
+    let _ = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    assert_eq!(stub.run_count(), runs + 2);
+
+    let history = shell.submit(b":history\r", b"3: RETURN 1 AS n;");
+    let history_text = plain_text(&history);
+    assert!(history_text.contains("2: :timing"), "{history_text}");
+    assert!(history_text.contains("3: RETURN 1 AS n;"), "{history_text}");
+    assert!(
+        !history_text.contains("1: RETURN 1 AS n;"),
+        "{history_text}"
+    );
+
+    let loaded = shell.send_expect(b":rerun 3\r", b"RETURN 1 AS n;", EXPECT_TIMEOUT);
+    let loaded_text = plain_text(&loaded);
+    assert!(
+        loaded_text.contains("RETURN 1 AS n;"),
+        "rerun did not load the entry into the prompt: {loaded_text}"
+    );
+    assert_eq!(
+        stub.run_count(),
+        runs + 2,
+        ":rerun executed the statement immediately"
+    );
+
+    let ran = shell.submit(b"\r", b"Alice");
+    assert_eq!(
+        stub.run_count(),
+        runs + 3,
+        "Enter on the rerun buffer did not execute the statement"
+    );
+    assert!(plain_text(&ran).contains("Alice"), "{}", shell.output());
+
+    let (_, history) = shell.quit();
+    assert!(history.contains("RETURN 1 AS n;"), "{history:?}");
+    assert!(!history.contains(":rerun"), "{history:?}");
     assert!(!history.contains(":history"), "{history:?}");
 }
 

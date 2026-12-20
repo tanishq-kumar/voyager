@@ -277,6 +277,8 @@ pub struct QueryResult {
     pub last_bookmark: Option<String>,
     /// Non-fatal driver warnings emitted while honoring [`ExecuteOptions`].
     pub warnings: Vec<DriverWarning>,
+    /// Whether `summary.execution_time_ms` was reported by the server (even as 0).
+    server_time_reported: bool,
 }
 
 impl QueryResult {
@@ -292,6 +294,7 @@ impl QueryResult {
             column_hints: Vec::new(),
             last_bookmark: None,
             warnings: Vec::new(),
+            server_time_reported: false,
         }
     }
 
@@ -314,6 +317,7 @@ impl QueryResult {
             column_hints,
             last_bookmark: None,
             warnings: Vec::new(),
+            server_time_reported: false,
         }
     }
 
@@ -341,7 +345,23 @@ impl QueryResult {
             column_hints: Vec::new(),
             last_bookmark: None,
             warnings: Vec::new(),
+            server_time_reported: false,
         }
+    }
+
+    /// Returns whether the server reported an execution duration for this result.
+    ///
+    /// `true` even when the reported duration rounded down to `0` milliseconds, so callers
+    /// can distinguish a sub-millisecond server time from a server that reported nothing.
+    pub fn server_time_reported(&self) -> bool {
+        self.server_time_reported
+    }
+
+    /// Marks whether the server reported an execution duration for this result.
+    #[cfg(any(feature = "bolt", feature = "redis"))]
+    pub(crate) fn with_server_time_reported(mut self, reported: bool) -> Self {
+        self.server_time_reported = reported;
+        self
     }
 
     /// Returns total row count across batches or retained row buffers in the result.

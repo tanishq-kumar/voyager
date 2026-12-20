@@ -987,6 +987,14 @@ fn every_meta_command_is_parsed() {
         Some(ShellCommand::History(Some("RETURN".into())))
     );
     assert_eq!(
+        parse_command(":rerun"),
+        Some(ShellCommand::Rerun(String::new()))
+    );
+    assert_eq!(
+        parse_command(":rerun 2"),
+        Some(ShellCommand::Rerun("2".into()))
+    );
+    assert_eq!(
         parse_command(":limit 0"),
         Some(ShellCommand::Limit(Some("0".into())))
     );
@@ -1069,6 +1077,8 @@ fn history_filter_drops_credentials_but_keeps_queries() {
     assert!(!should_record_history(":exit"));
     assert!(!should_record_history(":history"));
     assert!(!should_record_history(":history RETURN"));
+    assert!(!should_record_history(":rerun"));
+    assert!(!should_record_history(":rerun 2"));
     assert!(!should_record_history("  "));
 }
 
@@ -1265,6 +1275,13 @@ fn suggestions_complete_meta_commands_with_descriptions() {
     assert_eq!(
         timing[0].description.as_deref(),
         Some("Show or toggle per-query timing")
+    );
+    let rerun = completer.complete(":rer", 4);
+    assert_eq!(rerun.len(), 1);
+    assert_eq!(rerun[0].value, ":rerun");
+    assert_eq!(
+        rerun[0].description.as_deref(),
+        Some("Load a history entry into the prompt for editing")
     );
     assert!(completer.complete(":zzz", 4).is_empty());
 
@@ -1546,6 +1563,8 @@ fn expanded_completion_offers_auto_on_off_and_history_has_no_argument_menu() {
             .complete(":history M", ":history M".len())
             .is_empty()
     );
+    assert!(completer.complete(":rerun ", ":rerun ".len()).is_empty());
+    assert!(!meta_arg_has_suggestions(":rerun ", &completion_fixture()));
 }
 
 #[test]
@@ -4203,6 +4222,148 @@ async fn history_command_lists_numbers_filters_and_limits_without_mutating() {
     session.shutdown().await;
 }
 
+#[tokio::test]
+async fn history_dedupes_exact_entries_and_counts_distinct_for_limit_and_filter() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect history session");
+    let mut inner = FileBackedHistory::new(10).expect("in-memory history");
+    for line in [
+        "MATCH (n:Person)\nRETURN n;",
+        "RETURN 1;",
+        "MATCH (a)-[:KNOWS]->(b) RETURN b;",
+        ":params {\"n\": 1}",
+        "RETURN 1;",
+        "MATCH (n:Person)\nRETURN n;",
+    ] {
+        inner
+            .save(HistoryItem::from_command_line(line))
+            .expect("seed history item");
+    }
+    session.history = SharedHistory::new(FilteredHistory { inner });
+    let before = session
+        .history
+        .entries_chronological()
+        .expect("history before");
+
+    let all = submit(&mut session, ":history").await;
+    assert_ok(&all, ":history");
+    assert_eq!(
+        all.stdout,
+        "3: MATCH (a)-[:KNOWS]->(b) RETURN b;\n4: :params {\"n\": 1}\n5: RETURN 1;\n6: MATCH (n:Person)\\nRETURN n;\n"
+    );
+    let filtered = submit(&mut session, ":history match").await;
+    assert_ok(&filtered, ":history match");
+    assert_eq!(
+        filtered.stdout,
+        "3: MATCH (a)-[:KNOWS]->(b) RETURN b;\n6: MATCH (n:Person)\\nRETURN n;\n"
+    );
+    let filtered_dup = submit(&mut session, ":history return 1").await;
+    assert_ok(&filtered_dup, ":history return 1");
+    assert_eq!(filtered_dup.stdout, "5: RETURN 1;\n");
+    let person = submit(&mut session, ":history person").await;
+    assert_ok(&person, ":history person");
+    assert_eq!(person.stdout, "6: MATCH (n:Person)\\nRETURN n;\n");
+    let last_two = submit(&mut session, ":history 2").await;
+    assert_ok(&last_two, ":history 2");
+    assert_eq!(
+        last_two.stdout,
+        "5: RETURN 1;\n6: MATCH (n:Person)\\nRETURN n;\n"
+    );
+    let last_one = submit(&mut session, ":history 1").await;
+    assert_ok(&last_one, ":history 1");
+    assert_eq!(last_one.stdout, "6: MATCH (n:Person)\\nRETURN n;\n");
+    let all_large = submit(&mut session, ":history 99").await;
+    assert_ok(&all_large, ":history 99");
+    assert_eq!(all_large.stdout, all.stdout);
+    assert!(submit(&mut session, ":history 0").await.stdout.is_empty());
+    let after = session
+        .history
+        .entries_chronological()
+        .expect("history after");
+    assert_eq!(before, after);
+    assert_eq!(after.len(), 6);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn rerun_loads_history_entry_for_editing_without_executing_or_recording() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect rerun session");
+    let mut inner = FileBackedHistory::new(10).expect("in-memory history");
+    for line in ["RETURN 1;", "MATCH (n)\nRETURN n;", "RETURN 1;"] {
+        inner
+            .save(HistoryItem::from_command_line(line))
+            .expect("seed history item");
+    }
+    session.history = SharedHistory::new(FilteredHistory { inner });
+    let before = session
+        .history
+        .entries_chronological()
+        .expect("history before");
+
+    let first = submit(&mut session, ":rerun 1").await;
+    assert_ok(&first, ":rerun 1");
+    assert!(first.stdout.is_empty());
+    assert_eq!(first.prefill.as_deref(), Some("RETURN 1;"));
+
+    let multiline = submit(&mut session, ":rerun 2").await;
+    assert_ok(&multiline, ":rerun 2");
+    assert_eq!(multiline.prefill.as_deref(), Some("MATCH (n)\nRETURN n;"));
+
+    let duplicate_position = submit(&mut session, ":rerun 3").await;
+    assert_ok(&duplicate_position, ":rerun 3");
+    assert_eq!(duplicate_position.prefill.as_deref(), Some("RETURN 1;"));
+
+    for (line, expected) in [
+        (
+            ":rerun",
+            "rerun expects one history entry number; type :history for the numbers",
+        ),
+        (
+            ":rerun 0",
+            "rerun expects a positive history entry number, not `0`",
+        ),
+        (
+            ":rerun -1",
+            "rerun expects a positive history entry number, not `-1`",
+        ),
+        (
+            ":rerun 1 extra",
+            "rerun expects a positive history entry number, not `1 extra`",
+        ),
+        (
+            ":rerun 4",
+            "history entry 4 is out of range (1..=3); type :history for the numbers",
+        ),
+    ] {
+        let reply = submit(&mut session, line).await;
+        assert!(reply.prefill.is_none(), "{line} should not load a buffer");
+        assert!(
+            reply.stderr.contains(expected),
+            "{line} error mismatch: {}",
+            reply.stderr
+        );
+    }
+
+    let after = session
+        .history
+        .entries_chronological()
+        .expect("history after");
+    assert_eq!(before, after);
+    assert_eq!(after.len(), 3);
+    session.shutdown().await;
+}
+
 #[test]
 fn golden_non_interactive_table_output_bytes() {
     let out = output_with(false, false);
@@ -4685,9 +4846,16 @@ fn banner_and_footer_formatting_cover_reads_writes_and_timing() {
         3,
         &voyager_drivers::QuerySummary::default(),
         Some(1.5),
-        true,
+        false,
     );
     assert_eq!(read_many, "3 rows | time: 1.500 ms");
+    let reported_zero = format_footer(
+        3,
+        &voyager_drivers::QuerySummary::default(),
+        Some(1.5),
+        true,
+    );
+    assert_eq!(reported_zero, "3 rows | time: 1.500 ms (server: <1 ms)");
     let server = voyager_drivers::QuerySummary {
         execution_time_ms: 12,
         ..voyager_drivers::QuerySummary::default()
@@ -4701,18 +4869,6 @@ fn banner_and_footer_formatting_cover_reads_writes_and_timing() {
         "2 rows | time: 1.500 ms"
     );
     assert_eq!(format_footer(2, &server, None, true), "2 rows");
-    assert!(protocol_reports_server_execution_time(
-        voyager_drivers::DatabaseProtocol::Bolt
-    ));
-    assert!(protocol_reports_server_execution_time(
-        voyager_drivers::DatabaseProtocol::Redis
-    ));
-    assert!(!protocol_reports_server_execution_time(
-        voyager_drivers::DatabaseProtocol::Postgres
-    ));
-    assert!(!protocol_reports_server_execution_time(
-        voyager_drivers::DatabaseProtocol::DuckDb
-    ));
     let write = voyager_drivers::QuerySummary {
         nodes_created: 2,
         relationships_created: 1,
@@ -7455,32 +7611,53 @@ fn footer_server_ms(footer: &str) -> Option<u64> {
     rest[..end].parse().ok()
 }
 
+fn footer_has_server_time(footer: &str) -> bool {
+    footer.contains("(server: <1 ms)") || footer_server_ms(footer).is_some_and(|server| server > 0)
+}
+
 #[tokio::test]
 async fn live_shell_server_timing_on_neo4j_and_postgres19() {
     let host = live_host();
     let started = Instant::now();
     let mut ran_any = false;
+    let small_query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#return();
+        let one = b.literal(LiteralValue::Int64(1));
+        b.select_expr(one, Some("n"));
+    });
+    let large_query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        let start = b.literal(LiteralValue::Int64(1));
+        let end = b.literal(LiteralValue::Int64(200_000));
+        let range = b.function("range", vec![start, end]);
+        b.unwind(range, "x");
+        b.r#return();
+        let x = b.ident("x");
+        let counted = b.function("count", vec![x]);
+        b.select_expr(counted, Some("c"));
+    });
 
     if require_live_shell(7687, "Neo4j") {
         ran_any = true;
         let uri = format!("bolt://neo4j:voyagerpass123@{host}:7687");
-        let query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
-            let start = b.literal(LiteralValue::Int64(1));
-            let end = b.literal(LiteralValue::Int64(200_000));
-            let range = b.function("range", vec![start, end]);
-            b.unwind(range, "x");
-            b.r#return();
-            let x = b.ident("x");
-            let counted = b.function("count", vec![x]);
-            b.select_expr(counted, Some("c"));
-        });
         let out = session_out(false, OutputFormat::Text, true, true);
         let _guard = lock_live_shell().await;
         let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
             .await
             .expect("connect Neo4j shell");
         assert_ok(&submit(&mut session, ":timing on").await, "Neo4j timing on");
-        let reply = submit_compiled(&mut session, &query).await;
+        let small = submit_compiled(&mut session, &small_query).await;
+        assert_ok(&small, "Neo4j RETURN 1 timing query");
+        let small_plain = strip_ansi(&small.stdout);
+        let small_footer = small_plain.lines().last().unwrap_or("");
+        assert!(
+            small_footer.contains("time: ") && small_footer.contains("(server: "),
+            "Neo4j RETURN 1 footer missing server time:\n{small_plain}"
+        );
+        assert!(
+            footer_has_server_time(small_footer),
+            "Neo4j RETURN 1 server time was absent or zero: {small_footer:?}"
+        );
+        let reply = submit_compiled(&mut session, &large_query).await;
         assert_ok(&reply, "Neo4j server timing query");
         session.shutdown().await;
         let plain = strip_ansi(&reply.stdout);
@@ -7492,6 +7669,45 @@ async fn live_shell_server_timing_on_neo4j_and_postgres19() {
         assert!(
             footer_server_ms(footer).is_some_and(|server| server > 0),
             "Neo4j server time was absent or zero: {footer:?}"
+        );
+    }
+
+    if require_live_shell(7688, "Memgraph") {
+        ran_any = true;
+        let uri = format!("bolt://{host}:7688");
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect Memgraph shell");
+        assert_ok(
+            &submit(&mut session, ":timing on").await,
+            "Memgraph timing on",
+        );
+        let small = submit_compiled(&mut session, &small_query).await;
+        assert_ok(&small, "Memgraph RETURN 1 timing query");
+        let small_plain = strip_ansi(&small.stdout);
+        let small_footer = small_plain.lines().last().unwrap_or("");
+        assert!(
+            small_footer.contains("time: ") && small_footer.contains("(server: "),
+            "Memgraph RETURN 1 footer missing server time:\n{small_plain}"
+        );
+        assert!(
+            footer_has_server_time(small_footer),
+            "Memgraph RETURN 1 server time was absent or zero: {small_footer:?}"
+        );
+        let reply = submit_compiled(&mut session, &large_query).await;
+        assert_ok(&reply, "Memgraph server timing query");
+        session.shutdown().await;
+        let plain = strip_ansi(&reply.stdout);
+        let footer = plain.lines().last().unwrap_or("");
+        assert!(
+            footer.contains("time: ") && footer.contains("(server: "),
+            "Memgraph footer missing server time:\n{plain}"
+        );
+        assert!(
+            footer_server_ms(footer).is_some_and(|server| server > 0),
+            "Memgraph server time was absent or zero: {footer:?}"
         );
     }
 
