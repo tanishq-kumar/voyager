@@ -48,13 +48,13 @@ use voyager_ogm::spec::{SpecCompileOptions, build_query, compile, compile_with_r
 
 const EXIT_HELP: &str = "\
 Exit codes:
-  0  success
-  1  invalid Query Spec document, schema, or compilation rejection; failed fmt/migration check; internal compiler error
-  2  usage or configuration error (bad arguments, unknown dialect name, missing URI/profile/config, missing credentials)
-  3  database connection, authentication, timeout, execution, lock, or guardrail failure (read_only, protected)
-  4  input/output or path error (missing --env-file, unreadable input, unwritable output)
-  5  unsupported dialect, engine, or feature (including introspect/doctor targets and builds without driver support)
-  130 cancelled by Ctrl-C";
+  0    Success
+  1    Invalid spec or schema, or a failed check
+  2    Usage or configuration error
+  3    Database, timeout or guardrail failure
+  4    File or path error
+  5    Unsupported dialect, engine or feature
+  130  Cancelled by Ctrl-C";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -66,8 +66,7 @@ Exit codes:
                   Compiles Query Spec v1 JSON documents to openCypher, Apache AGE, ISO GQL, SQL/PGQ or \
                   DuckPGQ, validates them without emitting a statement, checks database connections \
                   (including TLS), and prints a live database's graph schema. Spec vector envelopes \
-                  ({\"spec\": ...}) are accepted alongside bare specs. Release archives and the \
-                  Python wheel also install the short alias `voy`, which runs this program.",
+                  ({\"spec\": ...}) are accepted alongside bare specs.",
     after_help = EXIT_HELP
 )]
 struct Cli {
