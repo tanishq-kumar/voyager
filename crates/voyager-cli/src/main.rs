@@ -337,9 +337,12 @@ enum Commands {
                       remains a meta-command or argument prefix, and closes on Esc until the next \
                       edit. On a meta line Enter submits a complete meta-command (such as :help, \
                       :quit, :format json or :auto-refresh on) and otherwise accepts the highlighted \
-                      suggestion. Right/End accept the inline hint, Tab opens or cycles the menu \
-                      anywhere, nothing is offered after a completed meta argument or on positional \
-                      placeholders, and suggestions stay out of strings and comments. Ctrl-C clears \
+                      suggestion; accepting a meta-command that takes arguments by Enter or Tab \
+                      opens its argument suggestions right away (for example :ti<Tab> shows \
+                      on/off once :timing is accepted). Right/End accept the inline hint, Tab opens \
+                      or cycles the menu anywhere, nothing is offered after a completed meta \
+                      argument or on positional placeholders, and suggestions stay out of strings \
+                      and comments. Ctrl-C clears \
                       an open menu before printing `input cleared`. The prompt shows the detected \
                       engine (including `bolt` for an unrecognised Bolt product) plus `[*]` for an \
                       open transaction and `[ro]` for read-only sessions, and a two-line startup \

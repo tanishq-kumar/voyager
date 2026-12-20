@@ -190,6 +190,7 @@ fn tab_completes_a_meta_command_in_the_shell() {
     let start = std::time::Instant::now();
     let mut bytes = Vec::new();
     let mut prefix_at = None;
+    let mut escape_at = None;
     let mut enter_at = None;
     let mut quit_at = None;
     let mut sent_quit = false;
@@ -215,7 +216,14 @@ fn tab_completes_a_meta_command_in_the_shell() {
             writer.flush().expect("flush completion prefix");
             prefix_at = Some(std::time::Instant::now());
         }
-        if prefix_at.is_some_and(|at| at.elapsed().as_millis() >= 600) && enter_at.is_none() {
+        if prefix_at.is_some_and(|at| at.elapsed().as_millis() >= 600) && escape_at.is_none() {
+            // Tab completes :he to :help and opens its argument menu; close the
+            // menu so Enter submits the :help overview instead of accepting it.
+            writer.write_all(b"\x1b").expect("close argument menu");
+            writer.flush().expect("flush menu close");
+            escape_at = Some(std::time::Instant::now());
+        }
+        if escape_at.is_some_and(|at| at.elapsed().as_millis() >= 250) && enter_at.is_none() {
             writer.write_all(b"\r").expect("submit completion");
             writer.flush().expect("flush completion");
             enter_at = Some(std::time::Instant::now());

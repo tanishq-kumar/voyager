@@ -555,7 +555,11 @@ closes as soon as you type a character that cannot continue the current token
 case-sensitive like command parsing.
 Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, `csv`;
 `:timing ` and `:auto-refresh ` list `on`, `off`; `:help ` lists meta-command names),
-and nothing is suggested after a completed argument.
+and nothing is suggested after a completed argument. Accepting a meta-command that
+takes arguments by Tab or by Enter from the meta-command menu leaves the trailing
+space and opens those argument suggestions right away (for example `:ti<Tab>` shows
+`on`/`off` and `:fo<Tab>` shows the four formats); commands without arguments such
+as `:labels` show no argument menu.
 `:timing` and `:auto-refresh` accept `on`/`off` (and `true`/`false`/`1`/`0`) in
 any case. A line starting with `:` that has no meta-command hint falls back to
 history hints, still with deletion suppression.

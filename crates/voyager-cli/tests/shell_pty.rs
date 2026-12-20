@@ -1309,6 +1309,29 @@ fn slow_char(shell: &mut PtyShell, data: &[u8], needle: &[u8], context: &str) ->
     shell.seen[mark..].to_vec()
 }
 
+fn slow_expect_all(shell: &mut PtyShell, data: &[u8], needles: &[&[u8]], context: &str) -> Vec<u8> {
+    thread::sleep(Duration::from_millis(40));
+    let mark = shell.seen.len();
+    shell.write_input(data);
+    assert!(
+        shell.wait_for_text_all_since(mark, needles, EXPECT_TIMEOUT),
+        "expected output missing after {context}; output: {}",
+        shell.output()
+    );
+    shell.seen[mark..].to_vec()
+}
+
+fn slow_type_prefix(shell: &mut PtyShell, prefix: &str, description: &str) {
+    for ch in prefix.chars() {
+        slow_char(
+            shell,
+            ch.to_string().as_bytes(),
+            description.as_bytes(),
+            &format!("typing {ch} of {prefix}"),
+        );
+    }
+}
+
 fn slow_settled(shell: &mut PtyShell, data: &[u8]) -> Vec<u8> {
     thread::sleep(Duration::from_millis(40));
     let mark = shell.seen.len();
@@ -2190,6 +2213,214 @@ fn pty_slow_typing_format_json_enter_submits() {
     );
     let history = shell.quit().1;
     assert_eq!(history, ":format json\n", "unexpected history");
+}
+
+#[test]
+fn pty_meta_tab_accept_opens_timing_arguments_and_submits_selected() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-tab-timing-args", &[], &[]);
+
+    slow_type_prefix(&mut shell, ":ti", "Show or toggle per-query timing");
+    let opened = slow_expect_all(
+        &mut shell,
+        b"\t",
+        &[b":timing ", b"on", b"off"],
+        "Tab accepting :ti",
+    );
+    let opened_text = plain_text(&opened);
+    assert!(
+        opened_text.contains(":timing ") && opened_text.contains("on"),
+        "Tab on :ti did not show the timing arguments: {}",
+        shell.output()
+    );
+
+    let _ = slow_expect_all(&mut shell, b"\t", &[b"off"], "Tab moving timing selection");
+    let _ = slow_expect_all(&mut shell, b"\t", &[b"on"], "Tab moving back to on");
+    let accepted = slow_expect_all(&mut shell, b"\r", &[b":timing on"], "Enter accepting on");
+    assert!(
+        !plain_text(&accepted).contains("timing: on"),
+        "Enter submitted instead of accepting the on argument: {}",
+        shell.output()
+    );
+    let submitted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b"timing: on"],
+        "Enter running :timing on",
+    );
+    assert!(
+        plain_text(&submitted).contains("timing: on"),
+        "Enter did not run :timing on: {}",
+        shell.output()
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_meta_tab_accept_opens_arguments_for_format_auto_refresh_help_and_none_for_labels() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-tab-accept-args", &[], &[]);
+
+    slow_type_prefix(&mut shell, ":fo", "Show or set the result format");
+    let formats = slow_expect_all(
+        &mut shell,
+        b"\t",
+        &[b":format ", b"table", b"json", b"jsonl", b"csv"],
+        "Tab accepting :fo",
+    );
+    let formats_text = plain_text(&formats);
+    assert!(
+        formats_text.contains(":format ")
+            && formats_text.contains("table")
+            && formats_text.contains("json")
+            && formats_text.contains("jsonl")
+            && formats_text.contains("csv"),
+        "Tab on :fo did not show all formats: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+
+    slow_type_prefix(
+        &mut shell,
+        ":auto-r",
+        "Show or toggle automatic schema refresh",
+    );
+    let refresh = slow_expect_all(
+        &mut shell,
+        b"\t",
+        &[b":auto-refresh ", b"on", b"off"],
+        "Tab accepting :auto-r",
+    );
+    assert!(
+        plain_text(&refresh).contains(":auto-refresh "),
+        "Tab on :auto-r did not show on/off: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+
+    slow_type_prefix(
+        &mut shell,
+        ":he",
+        "Show this help or details for one command",
+    );
+    let help = slow_expect_all(
+        &mut shell,
+        b"\t",
+        &[b":help ", b":schema", b":format", b":timing"],
+        "Tab accepting :he",
+    );
+    let help_text = plain_text(&help);
+    assert!(
+        help_text.contains(":help ")
+            && help_text.contains(":schema")
+            && help_text.contains(":format")
+            && help_text.contains(":timing"),
+        "Tab on :he did not show meta-command names: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+
+    slow_type_prefix(&mut shell, ":la", "List node labels");
+    let labels = slow_expect_all(&mut shell, b"\t", &[b":labels "], "Tab accepting :la");
+    let labels_text = plain_text(&labels);
+    assert!(
+        labels_text.contains(":labels ")
+            && !labels_text.contains("on")
+            && !labels_text.contains("off")
+            && !labels_text.contains("table"),
+        "Tab on :la showed an argument menu: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_meta_menu_enter_accept_opens_timing_arguments() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-enter-timing-args", &[], &[]);
+
+    shell.send_expect(b":", b":schema", EXPECT_TIMEOUT);
+    for _ in 0..12 {
+        let _ = slow_expect_all(
+            &mut shell,
+            b"\t",
+            &[b":schema"],
+            "Tab moving through the meta menu",
+        );
+    }
+    let opened = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b":timing ", b"on", b"off"],
+        "Enter accepting :timing from the meta menu",
+    );
+    let opened_text = plain_text(&opened);
+    assert!(
+        opened_text.contains(":timing ") && !opened_text.contains("timing: "),
+        "Enter accepted :timing without opening its arguments: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_meta_right_and_end_hint_acceptance_open_arguments_after_space() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-hint-space-args", &[], &[]);
+
+    slow_type_prefix(&mut shell, ":ti", "Show or toggle per-query timing");
+    let accepted = slow_expect_all(
+        &mut shell,
+        b"\x1b[C",
+        &[b":timing"],
+        "Right accepting the :ti hint",
+    );
+    assert!(
+        !plain_text(&accepted).contains(":timing-"),
+        "Right duplicated the :timing hint: {}",
+        shell.output()
+    );
+    let opened = slow_expect_all(
+        &mut shell,
+        b" ",
+        &[b"on", b"off"],
+        "space after the Right-accepted :timing hint",
+    );
+    assert!(
+        plain_text(&opened).contains("off"),
+        "space after Right-accepted :timing did not show on/off: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+
+    slow_type_prefix(&mut shell, ":fo", "Show or set the result format");
+    let accepted = slow_expect_all(
+        &mut shell,
+        b"\x1b[F",
+        &[b":format"],
+        "End accepting the :fo hint",
+    );
+    let accepted_text = plain_text(&accepted);
+    assert!(
+        !accepted_text.contains(":format-") && !accepted_text.contains(":formatformat"),
+        "End duplicated the :format hint: {}",
+        shell.output()
+    );
+    let opened = slow_expect_all(
+        &mut shell,
+        b" ",
+        &[b"table", b"json", b"jsonl", b"csv"],
+        "space after the End-accepted :format hint",
+    );
+    assert!(
+        plain_text(&opened).contains("csv"),
+        "space after End-accepted :format did not show all formats: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
 }
 
 #[test]

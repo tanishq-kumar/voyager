@@ -1513,9 +1513,16 @@ impl EditMode for ShellEditMode {
         if matches!(parsed, ReedlineEvent::Enter) {
             let meta = is_meta_line(&line_before);
             let submit = meta && meta_line_submits_complete(&line_before);
+            let menu_selection = tracker.active_menu.is_some();
             tracker.pending = None;
             if submit {
                 return ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Submit]);
+            }
+            if meta && menu_selection {
+                return ReedlineEvent::Multiple(vec![
+                    parsed,
+                    ReedlineEvent::Menu(SOFT_MENU.to_string()),
+                ]);
             }
             if meta || query_line_accepts_menu_selection(tracker.active_menu) {
                 return parsed;
@@ -1532,6 +1539,13 @@ impl EditMode for ShellEditMode {
             return ReedlineEvent::Multiple(vec![
                 ReedlineEvent::Esc,
                 ReedlineEvent::Menu(COMPLETION_MENU.to_string()),
+            ]);
+        }
+        if meta_before && is_tab_menu_request(&parsed) {
+            tracker.pending = None;
+            return ReedlineEvent::Multiple(vec![
+                parsed,
+                ReedlineEvent::Menu(SOFT_MENU.to_string()),
             ]);
         }
         let mut sim = tracker.take_sim();
@@ -1691,6 +1705,15 @@ impl Menu for CompletionMenu {
 
     fn replace_in_buffer(&self, editor: &mut Editor) {
         self.inner.replace_in_buffer(editor);
+        let line = editor.get_buffer().to_string();
+        let cursor = editor.line_buffer().insertion_point();
+        let mut tracker = self
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.cursor = line[..clamp_boundary(&line, cursor)].chars().count();
+        tracker.line = line;
+        tracker.pending = None;
     }
 
     fn menu_required_lines(&self, terminal_columns: u16) -> u16 {
