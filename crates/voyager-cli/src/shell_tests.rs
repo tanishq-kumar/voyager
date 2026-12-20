@@ -970,7 +970,21 @@ fn every_meta_command_is_parsed() {
         Some(ShellCommand::Export("out.csv".into()))
     );
     assert_eq!(parse_command(":refresh"), Some(ShellCommand::Refresh));
-    assert_eq!(parse_command(":help"), Some(ShellCommand::Help));
+    assert_eq!(parse_command(":help"), Some(ShellCommand::Help(None)));
+    assert_eq!(
+        parse_command(":help format"),
+        Some(ShellCommand::Help(Some("format".into())))
+    );
+    assert_eq!(
+        parse_command(":help :format"),
+        Some(ShellCommand::Help(Some(":format".into())))
+    );
+    assert_eq!(
+        parse_command(":help format extra"),
+        Some(ShellCommand::Usage(
+            ":help expects at most one command name; got `format extra`".into()
+        ))
+    );
     assert_eq!(parse_command(":quit"), Some(ShellCommand::Quit));
     assert_eq!(
         parse_command(":nope"),
@@ -1269,6 +1283,39 @@ fn suggestions_complete_meta_command_arguments() {
 }
 
 #[test]
+fn suggestions_complete_help_command_names() {
+    let mut completer = fixture_completer(DialectConfig::CYPHER_NEO4J);
+    let all = completer.complete(":help ", ":help ".len());
+    assert_eq!(all.len(), META_COMMANDS.len());
+    assert!(
+        all.iter()
+            .all(|suggestion| suggestion.value.starts_with(':') && suggestion.description.is_some())
+    );
+    let colon = completer.complete(":help :f", ":help :f".len());
+    assert_eq!(colon.len(), 1);
+    assert_eq!(colon[0].value, ":format");
+    assert_eq!(colon[0].span, Span::new(6, 8));
+    let bare = completer.complete(":help fo", ":help fo".len());
+    assert_eq!(bare.len(), 1);
+    assert_eq!(bare[0].value, ":format");
+    assert_eq!(bare[0].span, Span::new(6, 8));
+    assert!(
+        completer
+            .complete(":help :format ", ":help :format ".len())
+            .is_empty()
+    );
+    assert!(
+        completer
+            .complete(":help zzz", ":help zzz".len())
+            .is_empty()
+    );
+    assert!(meta_arg_has_suggestions(":help "));
+    assert!(meta_arg_has_suggestions(":help fo"));
+    assert!(!meta_arg_has_suggestions(":help :format"));
+    assert!(!meta_arg_has_suggestions(":help :format "));
+}
+
+#[test]
 fn meta_completion_and_hint_are_case_sensitive_like_parsing() {
     let mut completer = fixture_completer(DialectConfig::CYPHER_NEO4J);
     assert!(completer.complete(":HE", 3).is_empty());
@@ -1416,9 +1463,11 @@ fn suggestions_are_aware_of_query_context() {
 
 #[test]
 fn meta_command_table_drives_help_completion_and_parsing() {
-    let help = help_text();
+    let out = test_out();
+    let help = help::render_help(&out, 120);
     for command in META_COMMANDS {
         assert!(!command.description.is_empty(), "{}", command.name);
+        assert!(!command.arguments.is_empty(), "{}", command.name);
         assert!(
             !matches!(parse_command(command.name), Some(ShellCommand::Unknown(_))),
             "{}",
@@ -1429,18 +1478,151 @@ fn meta_command_table_drives_help_completion_and_parsing() {
     }
     assert!(parse_command(":q").is_some());
     assert!(help.contains(":auto-refresh"));
+    assert!(help.contains("Editing"), "{help}");
+}
+
+#[test]
+fn help_rendering_fits_every_width_and_lists_each_command_once() {
+    use unicode_width::UnicodeWidthStr as _;
+    let out = interactive_out(true);
+    for width in [40, 60, 80, 120] {
+        let help = help::render_help(&out, width);
+        assert!(help.contains('\u{1b}'), "colour was not applied: {help}");
+        for line in help.lines() {
+            let plain = strip_ansi(line);
+            assert!(
+                plain.width() <= width,
+                "width {width} overflowed ({} > {width}): {plain:?}",
+                plain.width()
+            );
+        }
+        for command in META_COMMANDS {
+            assert_eq!(
+                help.matches(command.name).count(),
+                1,
+                "width {width}: {} should appear exactly once:\n{help}",
+                command.name
+            );
+        }
+    }
+}
+
+#[test]
+fn help_rendering_groups_commands_and_lists_editing_keys() {
+    let out = test_out();
+    let help = help::render_help(&out, 120);
+    let lines = help.lines().map(str::trim).collect::<Vec<_>>();
+    let mut headings = MetaGroup::ALL
+        .iter()
+        .map(|group| group.heading())
+        .collect::<Vec<_>>();
+    headings.push("Editing");
+    let mut positions = Vec::new();
+    for heading in &headings {
+        let position = lines
+            .iter()
+            .position(|line| line == heading)
+            .unwrap_or_else(|| panic!("missing heading {heading} in:\n{help}"));
+        positions.push(position);
+    }
     assert!(
-        help.contains(
-            "  :format [table|json|jsonl|csv]\n                          show or set the result format\n"
-        ),
-        "{help}"
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "headings out of order in:\n{help}"
     );
+    for (index, group) in MetaGroup::ALL.iter().enumerate() {
+        let start = positions[index];
+        let end = positions[index + 1];
+        for command in META_COMMANDS
+            .iter()
+            .filter(|command| command.group == *group)
+        {
+            let position = help
+                .lines()
+                .position(|line| line.trim_start().starts_with(command.usage))
+                .unwrap_or_else(|| panic!("missing {} in:\n{help}", command.name));
+            assert!(
+                position > start && position < end,
+                "{} is not under {}:\n{help}",
+                command.name,
+                group.heading()
+            );
+        }
+    }
+    let editing = &help[help.find("Editing").unwrap_or(0)..];
+    let editing_flat = editing.split_whitespace().collect::<Vec<_>>().join(" ");
+    for key in [
+        "Enter / ;",
+        "...",
+        "Up / Down",
+        "Tab",
+        "Right / End",
+        "Ctrl-R",
+        "Ctrl-C",
+        "Ctrl-D",
+        "Paste",
+    ] {
+        assert!(
+            editing_flat.contains(key),
+            "missing editing key {key} in:\n{help}"
+        );
+    }
+    for fact in [
+        "outside strings and comments",
+        "continuation prompt",
+        "first or last line",
+        "completion menu",
+        "inline hint",
+        "Search history",
+        "clear the whole current input",
+        "delete the character under the cursor",
+        "press Ctrl-C to discard it, then Ctrl-D",
+        "bracketed paste",
+        "TERM set and not dumb",
+        "pasted newline is submitted as Enter",
+        "terminal's own shortcuts",
+        "click-to-cursor markers",
+    ] {
+        assert!(
+            editing_flat.contains(fact),
+            "missing editing fact {fact:?} in:\n{help}"
+        );
+    }
+}
+
+#[test]
+fn help_rendering_has_no_ansi_when_color_is_disabled() {
+    let out = output_with(true, false);
+    let help = help::render_help(&out, 80);
+    assert!(!help.contains('\u{1b}'), "{help:?}");
+    assert!(help.contains("Meta-commands:"), "{help}");
+    assert!(help.contains("Editing"), "{help}");
+}
+
+#[test]
+fn help_for_one_command_shows_usage_description_and_arguments() {
+    use unicode_width::UnicodeWidthStr as _;
+    let out = test_out();
+    let format = help::render_command_help(&out, 80, "format").expect("format help");
+    let with_colon = help::render_command_help(&out, 80, ":format").expect(":format help");
+    assert_eq!(format, with_colon);
     assert!(
-        help.contains(
-            "  :explain [--analyze] [query]\n                          explain the query (the last statement by default)\n"
-        ),
-        "{help}"
+        format.contains(":format [table|json|jsonl|csv]"),
+        "{format}"
     );
+    assert!(format.contains("show or set the result format"), "{format}");
+    assert!(format.contains("Arguments"), "{format}");
+    assert!(format.contains("table, json, jsonl or csv"), "{format}");
+    for line in format.lines() {
+        assert!(strip_ansi(line).width() <= 80, "{line:?}");
+    }
+    let quit = help::render_command_help(&out, 80, "q").expect("alias help");
+    assert!(quit.contains(":quit"), "{quit}");
+    assert!(quit.contains("Alias"), "{quit}");
+    let error = help::render_command_help(&out, 80, "bogus").expect_err("unknown help target");
+    assert!(error.contains("unknown meta-command `:bogus`"), "{error}");
+    assert!(!error.contains("Schema"), "{error}");
+    let error = help::render_command_help(&out, 80, ":bogus").expect_err("unknown :bogus");
+    assert!(error.contains("unknown meta-command `:bogus`"), "{error}");
 }
 
 #[test]

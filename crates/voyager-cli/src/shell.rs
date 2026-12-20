@@ -42,11 +42,42 @@ use crate::exec_cmd::{
 use crate::output::{OutputWriter, StyleRole, sanitize_terminal_text, write_stderr_line};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetaGroup {
+    Schema,
+    Query,
+    Transactions,
+    Output,
+    Session,
+}
+
+impl MetaGroup {
+    const ALL: [Self; 5] = [
+        Self::Schema,
+        Self::Query,
+        Self::Transactions,
+        Self::Output,
+        Self::Session,
+    ];
+
+    const fn heading(self) -> &'static str {
+        match self {
+            Self::Schema => "Schema",
+            Self::Query => "Query",
+            Self::Transactions => "Transactions",
+            Self::Output => "Output",
+            Self::Session => "Session",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MetaCommand {
     name: &'static str,
     usage: &'static str,
     description: &'static str,
+    arguments: &'static str,
     aliases: &'static [&'static str],
+    group: MetaGroup,
 }
 
 const META_COMMANDS: &[MetaCommand] = &[
@@ -54,131 +85,155 @@ const META_COMMANDS: &[MetaCommand] = &[
         name: ":schema",
         usage: ":schema",
         description: "print the cached live schema",
+        arguments: "No arguments.",
         aliases: &[],
+        group: MetaGroup::Schema,
     },
     MetaCommand {
         name: ":labels",
         usage: ":labels",
         description: "list node labels",
+        arguments: "No arguments.",
         aliases: &[],
+        group: MetaGroup::Schema,
     },
     MetaCommand {
         name: ":rels",
         usage: ":rels",
         description: "list relationship types",
+        arguments: "No arguments.",
         aliases: &[],
+        group: MetaGroup::Schema,
     },
     MetaCommand {
         name: ":indexes",
         usage: ":indexes",
         description: "list catalog indexes",
+        arguments: "No arguments.",
         aliases: &[],
+        group: MetaGroup::Schema,
     },
     MetaCommand {
         name: ":profile",
         usage: ":profile",
         description: "show the active connection and settings",
+        arguments: "No arguments.",
         aliases: &[],
+        group: MetaGroup::Session,
     },
     MetaCommand {
         name: ":format",
         usage: ":format [table|json|jsonl|csv]",
         description: "show or set the result format",
+        arguments: "Optional: table, json, jsonl or csv (case-insensitive); omit to show the current format.",
         aliases: &[],
+        group: MetaGroup::Output,
     },
     MetaCommand {
         name: ":params",
         usage: ":params [<json>|clear]",
         description: "show, set or clear query parameters",
+        arguments: "Optional: a JSON object to set parameters, or `clear` to clear them; omit to show the current parameters.",
         aliases: &[],
+        group: MetaGroup::Query,
     },
     MetaCommand {
         name: ":begin",
         usage: ":begin",
         description: "open an explicit transaction (FalkorDB over Bolt refuses)",
+        arguments: "No arguments.",
         aliases: &[],
+        group: MetaGroup::Transactions,
     },
     MetaCommand {
         name: ":commit",
         usage: ":commit",
         description: "commit the open transaction",
+        arguments: "No arguments.",
         aliases: &[],
+        group: MetaGroup::Transactions,
     },
     MetaCommand {
         name: ":rollback",
         usage: ":rollback",
         description: "roll back the open transaction",
+        arguments: "No arguments.",
         aliases: &[],
+        group: MetaGroup::Transactions,
     },
     MetaCommand {
         name: ":compile",
         usage: ":compile <file|json>",
         description: "compile a Query Spec document to the current dialect using detected engine guards",
+        arguments: "A Query Spec JSON file path or inline Query Spec JSON.",
         aliases: &[],
+        group: MetaGroup::Query,
     },
     MetaCommand {
         name: ":explain",
         usage: ":explain [--analyze] [query]",
         description: "explain the query (the last statement by default)",
+        arguments: "Optional `--analyze` runs PROFILE or EXPLAIN ANALYZE under the same governance as `explain`; the query defaults to the last statement.",
         aliases: &[],
+        group: MetaGroup::Query,
     },
     MetaCommand {
         name: ":timing",
         usage: ":timing [on|off]",
         description: "show or toggle per-query timing",
+        arguments: "Optional on or off (also true/false/1/0, case-insensitive); omit to show the current setting.",
         aliases: &[],
+        group: MetaGroup::Output,
     },
     MetaCommand {
         name: ":limit",
         usage: ":limit [<n>|0]",
         description: "show or set the row cap (0 disables it)",
+        arguments: "Optional non-negative row cap; 0 disables the cap; omit to show the current limit.",
         aliases: &[],
+        group: MetaGroup::Query,
     },
     MetaCommand {
         name: ":auto-refresh",
         usage: ":auto-refresh [on|off]",
         description: "show or toggle automatic schema refresh",
+        arguments: "Optional on or off (also true/false/1/0, case-insensitive); omit to show the current setting.",
         aliases: &[],
+        group: MetaGroup::Schema,
     },
     MetaCommand {
         name: ":export",
         usage: ":export <file>",
         description: "write the last result atomically to a file",
+        arguments: "Destination file path; the last result is written atomically.",
         aliases: &[],
+        group: MetaGroup::Output,
     },
     MetaCommand {
         name: ":refresh",
         usage: ":refresh",
         description: "refresh schema autocomplete without scanning data",
+        arguments: "No arguments.",
         aliases: &[],
+        group: MetaGroup::Schema,
     },
     MetaCommand {
         name: ":help",
-        usage: ":help",
-        description: "show this help",
+        usage: ":help [command]",
+        description: "show this help or details for one command",
+        arguments: "Optional meta-command name, with or without the leading `:`.",
         aliases: &[],
+        group: MetaGroup::Session,
     },
     MetaCommand {
         name: ":quit",
         usage: ":quit",
         description: "leave the shell (rolls back an open transaction)",
+        arguments: "No arguments.",
         aliases: &[":q"],
+        group: MetaGroup::Session,
     },
 ];
-
-const HELP_TEXT_TRAILER: &str = "
-A statement is submitted when a line ends with `;` outside strings and comments;
-otherwise the editor keeps it open as one multiline buffer with a `...`
-continuation prompt, and earlier lines stay editable (Up/Down move between its
-lines and recall history only from its first or last line). On terminals that support
-bracketed paste (TERM set and not `dumb`), multiline paste is inserted as text
-and only runs when you submit it; otherwise a pasted newline is submitted as
-Enter. Copy and paste use the terminal's own shortcuts. Ctrl-C cancels a running
-query or clears the whole current input. Ctrl-D exits on an empty prompt and
-deletes the character under the cursor when text remains; because an unfinished
-statement stays in the editor, press Ctrl-C to discard it, then Ctrl-D. Bracketed
-paste and click-to-cursor markers are emitted only when TERM is set and not
-`dumb`.";
 
 fn meta_command(name: &str) -> Option<&'static MetaCommand> {
     META_COMMANDS
@@ -186,22 +241,7 @@ fn meta_command(name: &str) -> Option<&'static MetaCommand> {
         .find(|command| command.name == name || command.aliases.contains(&name))
 }
 
-fn help_text() -> String {
-    let mut text = String::from("Meta-commands:\n");
-    for command in META_COMMANDS {
-        if command.usage.chars().count() < 24 {
-            text.push_str(&format!("  {:<24}{}\n", command.usage, command.description));
-        } else {
-            text.push_str(&format!(
-                "  {}\n                          {}\n",
-                command.usage, command.description
-            ));
-        }
-    }
-    text.push_str(HELP_TEXT_TRAILER);
-    text
-}
-
+mod help;
 mod hinter;
 mod render;
 
@@ -640,7 +680,7 @@ enum ShellCommand {
     AutoRefresh(Option<String>),
     Export(String),
     Refresh,
-    Help,
+    Help(Option<String>),
     Quit,
     Usage(String),
     Unknown(String),
@@ -699,7 +739,16 @@ fn parse_command(line: &str) -> Option<ShellCommand> {
         Some(":auto-refresh") => ShellCommand::AutoRefresh(nonempty(rest)),
         Some(":export") => ShellCommand::Export(rest.to_string()),
         Some(":refresh") => no_argument(name, rest, ShellCommand::Refresh),
-        Some(":help") => no_argument(name, rest, ShellCommand::Help),
+        Some(":help") => {
+            let parts = rest.split_whitespace().collect::<Vec<_>>();
+            match parts.as_slice() {
+                [] => ShellCommand::Help(None),
+                [target] => ShellCommand::Help(Some((*target).to_string())),
+                _ => ShellCommand::Usage(format!(
+                    ":help expects at most one command name; got `{rest}`"
+                )),
+            }
+        }
         Some(":quit") => no_argument(name, rest, ShellCommand::Quit),
         _ => ShellCommand::Unknown(name.to_string()),
     };
@@ -822,6 +871,16 @@ pub(super) fn meta_prefix_has_more(line: &str) -> bool {
         && meta_prefix_match_count(trimmed) > 0
 }
 
+fn help_arg_matches(prefix: &str) -> impl Iterator<Item = &'static MetaCommand> {
+    let prefix = prefix.to_ascii_lowercase();
+    META_COMMANDS.iter().filter(move |command| {
+        let raw = command.name.to_ascii_lowercase();
+        let bare = raw.trim_start_matches(':');
+        (raw.starts_with(&prefix) && raw.len() > prefix.len())
+            || (bare.starts_with(&prefix) && bare.len() > prefix.len())
+    })
+}
+
 fn meta_arg_has_suggestions(trimmed: &str) -> bool {
     let Some((name, rest)) = trimmed.split_once(char::is_whitespace) else {
         return false;
@@ -829,11 +888,25 @@ fn meta_arg_has_suggestions(trimmed: &str) -> bool {
     let Some(command) = meta_command(name) else {
         return false;
     };
+    let rest_trimmed = rest.trim_start();
+    if command.name == ":help" {
+        if rest_trimmed.is_empty() {
+            return true;
+        }
+        if rest_trimmed
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+            || rest_trimmed.split_whitespace().count() > 1
+        {
+            return false;
+        }
+        return help_arg_matches(rest_trimmed).next().is_some();
+    }
     let options = meta_arg_options(command.name);
     if options.is_empty() {
         return false;
     }
-    let rest_trimmed = rest.trim_start();
     if rest_trimmed.is_empty() {
         return true;
     }
@@ -1051,13 +1124,47 @@ fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
         let Some(command) = meta_command(name) else {
             return Vec::new();
         };
+        let rest_offset = trimmed.len() - rest.len();
+        let rest_trimmed = rest.trim_start();
+        let arg_offset = rest_offset + (rest.len() - rest_trimmed.len());
+        if command.name == ":help" {
+            if rest_trimmed.is_empty() {
+                let start = lead + arg_offset;
+                return help_arg_matches("")
+                    .map(|command| Suggestion {
+                        value: command.name.to_string(),
+                        description: Some(command.description.to_string()),
+                        span: Span::new(start, pos),
+                        ..Suggestion::default()
+                    })
+                    .collect();
+            }
+            if rest_trimmed
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+                || rest_trimmed.split_whitespace().count() > 1
+            {
+                return Vec::new();
+            }
+            let (token, token_offset) = match rest_trimmed.rsplit_once(char::is_whitespace) {
+                Some((_, last)) => (last, rest_trimmed.len() - last.len()),
+                None => (rest_trimmed, 0),
+            };
+            let start = lead + arg_offset + token_offset;
+            return help_arg_matches(token)
+                .map(|command| Suggestion {
+                    value: command.name.to_string(),
+                    description: Some(command.description.to_string()),
+                    span: Span::new(start, pos),
+                    ..Suggestion::default()
+                })
+                .collect();
+        }
         let options = meta_arg_options(command.name);
         if options.is_empty() {
             return Vec::new();
         }
-        let rest_offset = trimmed.len() - rest.len();
-        let rest_trimmed = rest.trim_start();
-        let arg_offset = rest_offset + (rest.len() - rest_trimmed.len());
         if rest_trimmed.is_empty() {
             let start = lead + arg_offset;
             return options
@@ -2403,7 +2510,16 @@ impl ShellSession {
                 }
                 Err(error) => ShellReply::error(&error),
             },
-            ShellCommand::Help => ShellReply::default().stdout(format!("{}\n", help_text())),
+            ShellCommand::Help(target) => {
+                let width = render::terminal_width();
+                match target {
+                    None => ShellReply::default().stdout(help::render_help(&self.out, width)),
+                    Some(target) => match help::render_command_help(&self.out, width, &target) {
+                        Ok(text) => ShellReply::default().stdout(text),
+                        Err(message) => ShellReply::error(&usage_error(message)),
+                    },
+                }
+            }
             ShellCommand::Quit => self.quit_reply(),
             ShellCommand::Usage(message) => ShellReply::error(&usage_error(message)),
             ShellCommand::Unknown(name) => ShellReply::error(&usage_error(format!(

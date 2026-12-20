@@ -88,7 +88,25 @@ impl PtyShell {
         extra_args: &[&str],
         extra_env: &[(&str, &str)],
     ) -> Self {
-        Self::spawn_inner(stub, name, term, extra_args, extra_env, false)
+        Self::spawn_sized(stub, name, term, extra_args, extra_env, false, 120)
+    }
+
+    fn spawn_with_cols(
+        stub: &StubRuntime,
+        name: &str,
+        cols: u16,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Self {
+        Self::spawn_sized(
+            stub,
+            name,
+            Some("xterm-256color"),
+            extra_args,
+            extra_env,
+            false,
+            cols,
+        )
     }
 
     fn spawn_with_redirected_stderr(
@@ -97,23 +115,25 @@ impl PtyShell {
         extra_args: &[&str],
         extra_env: &[(&str, &str)],
     ) -> Self {
-        Self::spawn_inner(
+        Self::spawn_sized(
             stub,
             name,
             Some("xterm-256color"),
             extra_args,
             extra_env,
             true,
+            120,
         )
     }
 
-    fn spawn_inner(
+    fn spawn_sized(
         stub: &StubRuntime,
         name: &str,
         term: Option<&str>,
         extra_args: &[&str],
         extra_env: &[(&str, &str)],
         redirect_stderr: bool,
+        cols: u16,
     ) -> Self {
         let scratch = scratch_dir(name);
         let home = scratch.join("home");
@@ -124,7 +144,7 @@ impl PtyShell {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 40,
-                cols: 120,
+                cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -854,6 +874,12 @@ fn assert_color_disabled(name: &str, args: &[&str], env: &[(&str, &str)]) {
         shell.output()
     );
     shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.submit(b":help\r", b"Meta-commands:");
+    assert!(
+        !has_non_reset_sgr(&shell.seen),
+        "help emitted SGR colour with colour disabled: {}",
+        shell.output()
+    );
     shell.quit();
 }
 
@@ -861,6 +887,69 @@ fn assert_color_disabled(name: &str, args: &[&str], env: &[(&str, &str)]) {
 fn pty_color_never_and_no_color_each_emit_no_color_sgr() {
     assert_color_disabled("color-never", &["--color", "never"], &[]);
     assert_color_disabled("no-color", &[], &[("NO_COLOR", "1")]);
+}
+
+#[test]
+fn pty_help_fits_a_narrow_terminal() {
+    use unicode_width::UnicodeWidthStr as _;
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn_with_cols(&stub, "help-narrow", 50, &[], &[("COLUMNS", "50")]);
+    let output = shell.submit(b":help\r", b"Meta-commands:");
+    let text = plain_text(&output);
+    let start = text.find("Meta-commands:").expect("help heading");
+    let rest = &text[start..];
+    let end = rest.find("voyager[").unwrap_or(rest.len());
+    let help = &rest[..end];
+    assert!(help.contains("Schema"), "{help}");
+    assert!(help.contains("Editing"), "{help}");
+    let mut checked = 0usize;
+    for line in help.lines() {
+        let line = line.trim_end();
+        assert!(
+            line.width() <= 50,
+            "narrow help line exceeds 50 columns ({}): {line:?}",
+            line.width()
+        );
+        checked += 1;
+    }
+    assert!(checked > 10, "narrow help output was too short: {help:?}");
+    shell.quit();
+}
+
+#[test]
+fn pty_help_for_one_command_and_unknown_name() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "help-one-command", &[], &[]);
+    let format = shell.submit(b":help format\r", b"Arguments");
+    let format_text = plain_text(&format);
+    assert!(
+        format_text.contains(":format [table|json|jsonl|csv]"),
+        "{format_text}"
+    );
+    assert!(
+        format_text.contains("show or set the result format"),
+        "{format_text}"
+    );
+    assert!(format_text.contains("Arguments"), "{format_text}");
+    let colon = shell.submit(b":help :format\r", b"Arguments");
+    let colon_text = plain_text(&colon);
+    assert!(
+        colon_text.contains(":format [table|json|jsonl|csv]"),
+        "{colon_text}"
+    );
+    assert!(
+        colon_text.contains("show or set the result format"),
+        "{colon_text}"
+    );
+    let unknown = shell.submit(b":help bogus\r", b"unknown meta-command `:bogus`");
+    let unknown_text = plain_text(&unknown);
+    assert!(
+        unknown_text.contains("unknown meta-command `:bogus`"),
+        "{unknown_text}"
+    );
+    assert!(!unknown_text.contains("Schema"), "{unknown_text}");
+    assert!(!unknown_text.contains("Meta-commands:"), "{unknown_text}");
+    shell.quit();
 }
 
 fn assert_dumb_term(name: &str, term: Option<&str>) {

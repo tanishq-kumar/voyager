@@ -540,8 +540,8 @@ remains. When one command matches (and its inline hint is visible) the rest show
 as a dimmed inline hint that Right and End accept. Meta-command matching is
 case-sensitive like command parsing.
 Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, `csv`;
-`:timing ` and `:auto-refresh ` list `on`, `off`), and nothing is suggested after a
-completed argument.
+`:timing ` and `:auto-refresh ` list `on`, `off`; `:help ` lists meta-command names),
+and nothing is suggested after a completed argument.
 `:timing` and `:auto-refresh` accept `on`/`off` (and `true`/`false`/`1`/`0`) in
 any case. A line starting with `:` that has no meta-command hint falls back to
 history hints, still with deletion suppression.
@@ -597,8 +597,14 @@ terminal.
 | `:auto-refresh [on\|off]` | show or toggle automatic schema refresh |
 | `:export <file>` | write the last result (subject to `:limit`) to a file atomically |
 | `:refresh` | refresh schema autocomplete |
-| `:help` | list the commands in the shell |
+| `:help [command]` | list the commands grouped by section, or show one command's usage, description and arguments |
 | `:quit` | leave the shell (an open transaction is rolled back after a warning) |
+
+`:help` renders grouped sections (Schema, Query, Transactions, Output, Session)
+plus a compact Editing key list, wrapped to the current terminal width (80 columns
+when unknown); narrow terminals put each usage on its own line above its wrapped
+description. `:help <command>` accepts the name with or without the leading `:`
+and an unknown name is an error.
 
 `:limit` and `:format` share the row-cap and encoding rules of `exec`, including
 the `ROW_LIMIT_REACHED` warning when a result is truncated; buffered results are

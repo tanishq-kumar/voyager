@@ -323,10 +323,11 @@ enum Commands {
                       recorded.\n\n\
                       Meta-commands: :schema :labels :rels :indexes :profile :format :params \
                       :begin :commit :rollback :compile :explain :timing :limit :auto-refresh \
-                      :export :refresh :help :quit. Run :help inside the shell for usage. Typing \
-                      `:` or `$` offers context-aware suggestions (meta-commands with \
-                      descriptions, labels after `(n:`, relationship types after `-[r:`, \
-                      properties after `n.`, valid :params names after `$`, keywords elsewhere); \
+                      :export :refresh :help :quit. Run :help inside the shell for grouped, \
+                      width-aware usage or :help <command> for one command. Typing `:` or `$` \
+                      offers context-aware suggestions (meta-commands with descriptions, labels \
+                      after `(n:`, relationship types after `-[r:`, properties after `n.`, valid \
+                      :params names after `$`, keywords elsewhere; :help lists command names); \
                       Right/End accept the inline hint, Tab opens or cycles the menu anywhere, \
                       nothing is offered after a completed meta argument or on positional \
                       placeholders, and suggestions stay out of strings and comments. The prompt \
