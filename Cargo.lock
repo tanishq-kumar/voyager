@@ -2881,7 +2881,6 @@ version = "0.6.0-alpha.1"
 dependencies = [
  "clap",
  "clap_complete",
- "crossterm",
  "nu-ansi-term",
  "portable-pty",
  "reedline",
