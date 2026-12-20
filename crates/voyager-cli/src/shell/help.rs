@@ -14,7 +14,7 @@ const NARROW_WIDTH: usize = 60;
 const EDITING_KEYS: &[(&str, &str)] = &[
     (
         "Enter / ;",
-        "Submit a meta-command or a complete statement (a line ending with `;` outside strings and comments).",
+        "Submit a meta-command or a complete statement (a line ending with `;` outside strings and comments). While the meta-command menu is showing, Enter submits a complete meta-command and otherwise accepts the highlighted suggestion.",
     ),
     (
         "...",
@@ -25,7 +25,15 @@ const EDITING_KEYS: &[(&str, &str)] = &[
         "Move between the lines of an unfinished statement (earlier lines stay editable) and recall history only from its first or last line.",
     ),
     ("Tab", "Open or cycle the completion menu."),
-    ("Right / End", "Accept the dimmed inline hint."),
+    (
+        "Backspace / Delete",
+        "Keep the meta-command menu open and re-filter it while the line is still a meta-command or argument prefix; after a deletion the dimmed inline hint stays suppressed until the line grows again.",
+    ),
+    (
+        "Right / End",
+        "Accept the dimmed inline hint and move the cursor right; the meta-command menu follows the buffer.",
+    ),
+    ("Esc", "Close the completion menu until the next edit."),
     ("Ctrl-R", "Search history."),
     (
         "Ctrl-C",

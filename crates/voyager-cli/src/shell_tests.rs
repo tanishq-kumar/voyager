@@ -1229,6 +1229,56 @@ fn suggestions_complete_meta_commands_with_descriptions() {
         Some("show or toggle per-query timing")
     );
     assert!(completer.complete(":zzz", 4).is_empty());
+
+    let exact = completer.complete(":help", 5);
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].value, ":help");
+    assert_eq!(
+        exact[0].description.as_deref(),
+        Some("show this help or details for one command")
+    );
+    assert!(!exact[0].append_whitespace);
+    assert!(timing[0].append_whitespace);
+    let exact_refresh = completer.complete(":auto-refresh", 13);
+    assert_eq!(exact_refresh.len(), 1);
+    assert_eq!(exact_refresh[0].value, ":auto-refresh");
+    let quit_alias = completer.complete(":q", 2);
+    assert_eq!(quit_alias.len(), 1);
+    assert_eq!(quit_alias[0].value, ":quit");
+}
+
+#[test]
+fn complete_meta_lines_submit_without_accepting_a_suggestion() {
+    for line in [
+        ":help",
+        ":quit",
+        ":q",
+        ":auto-refresh",
+        ":auto-refresh on",
+        ":format json",
+        ":help format",
+        ":help :format",
+    ] {
+        assert!(
+            meta_line_submits_complete(line),
+            "{line:?} should submit on Enter"
+        );
+    }
+    for line in [
+        ":he",
+        ":auto-refresh ",
+        ":format ",
+        ":format j",
+        ":timing o",
+        ":help bogus",
+        ":zz",
+        "RETURN 1;",
+    ] {
+        assert!(
+            !meta_line_submits_complete(line),
+            "{line:?} should accept the highlighted suggestion or submit normally"
+        );
+    }
 }
 
 #[test]
@@ -1555,7 +1605,9 @@ fn help_rendering_groups_commands_and_lists_editing_keys() {
         "...",
         "Up / Down",
         "Tab",
+        "Backspace / Delete",
         "Right / End",
+        "Esc",
         "Ctrl-R",
         "Ctrl-C",
         "Ctrl-D",

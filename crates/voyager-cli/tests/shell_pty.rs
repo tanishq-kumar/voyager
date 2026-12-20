@@ -1119,13 +1119,27 @@ fn pty_right_accepts_meta_inline_hint() {
     let stub = StubRuntime::start();
     let mut shell = PtyShell::spawn(&stub, "meta-hint-right", &[], &[]);
 
-    let hinted = shell.send_expect(b":he", b":help", EXPECT_TIMEOUT);
+    let hinted = shell.send_expect(
+        b":he",
+        b"show this help or details for one command",
+        EXPECT_TIMEOUT,
+    );
     assert!(
-        has_sgr_hint_dim(&hinted),
-        "the meta-command inline hint was not dimmed: {}",
+        plain_text(&hinted).contains(":help"),
+        "the single meta match row was not shown: {}",
         shell.output()
     );
-    shell.submit(b"\x1b[C\r", b"Meta-commands:");
+    let accepted = shell.send_expect(
+        b"\x1b[C",
+        b"show this help or details for one command",
+        EXPECT_TIMEOUT,
+    );
+    assert!(
+        plain_text(&accepted).contains(":help"),
+        "Right did not accept the inline hint while keeping the menu row: {}",
+        shell.output()
+    );
+    shell.submit(b"\r", b"Meta-commands:");
     shell.quit();
 }
 
@@ -1137,18 +1151,32 @@ fn pty_middle_delete_suppresses_meta_hint_until_growth() {
     shell.send_expect(b":he", b":help", EXPECT_TIMEOUT);
     let _ = send_expect_settled(&mut shell, b"\x1b[D", b":he");
     let after = send_expect_settled(&mut shell, b"\x1b[3~", b":h");
-    let plain = plain_text(&after);
     assert!(
-        !plain.contains("elp"),
-        "middle-line delete redrew the meta hint: {plain:?}"
-    );
-    let regrown = shell.send_expect(b"e", b":help", EXPECT_TIMEOUT);
-    assert!(
-        has_sgr_hint_dim(&regrown),
-        "typing after a middle-line deletion lost the dim meta hint: {}",
+        plain_text(&after).contains("show this help or details for one command"),
+        "the single meta match row was not kept after the delete: {}",
         shell.output()
     );
-    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    // The inline hint is suppressed after the deletion, so Right must not
+    // complete `:h`; typing `x` proves the buffer is still `:h`.
+    let _ = send_expect_settled(&mut shell, b"\x1b[C", b":h");
+    shell.send_expect(b"x", b":hx", EXPECT_TIMEOUT);
+    let unknown = shell.submit(b"\r", b"unknown meta-command `:hx`");
+    assert!(
+        plain_text(&unknown).contains("unknown meta-command `:hx`"),
+        "Right completed a suppressed meta hint after a deletion: {}",
+        shell.output()
+    );
+
+    shell.send_expect(b":he", b"help", EXPECT_TIMEOUT);
+    let _ = send_expect_settled(&mut shell, b"\x1b[D", b":he");
+    let _ = send_expect_settled(&mut shell, b"\x1b[3~", b":h");
+    let regrown = shell.send_expect(b"e", b":he", EXPECT_TIMEOUT);
+    assert!(
+        plain_text(&regrown).contains("show this help or details for one command"),
+        "typing after a middle-line deletion hid the single match row: {}",
+        shell.output()
+    );
+    shell.submit(b"\x1b[C\r", b"Meta-commands:");
     shell.quit();
 }
 
@@ -1236,6 +1264,253 @@ fn type_meta_prefix(shell: &mut PtyShell, prefix: &str) {
     }
 }
 
+fn slow_char(shell: &mut PtyShell, data: &[u8], needle: &[u8], context: &str) -> Vec<u8> {
+    thread::sleep(Duration::from_millis(40));
+    let mark = shell.seen.len();
+    shell.write_input(data);
+    assert!(
+        shell.wait_for_text_all_since(mark, &[needle], EXPECT_TIMEOUT),
+        "menu row missing after {context}; output: {}",
+        shell.output()
+    );
+    shell.seen[mark..].to_vec()
+}
+
+fn slow_settled(shell: &mut PtyShell, data: &[u8]) -> Vec<u8> {
+    thread::sleep(Duration::from_millis(40));
+    let mark = shell.seen.len();
+    shell.write_input(data);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if shell.pump(Duration::from_millis(50)) {
+            break;
+        }
+    }
+    while shell.pump(Duration::from_millis(80)) {}
+    shell.seen[mark..].to_vec()
+}
+
+#[test]
+fn pty_slow_typing_keeps_meta_menu_visible_for_every_keystroke() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "slow-meta-typing", &[], &[]);
+    let refresh = "show or toggle automatic schema refresh";
+    let profile = "show the active connection and settings";
+    let format = "show or set the result format";
+    let help = "show this help or details for one command";
+
+    for ch in [
+        ":", "a", "u", "t", "o", "-", "r", "e", "f", "r", "e", "s", "h",
+    ] {
+        slow_char(
+            &mut shell,
+            ch.as_bytes(),
+            refresh.as_bytes(),
+            &format!("typing {ch} of :auto-refresh"),
+        );
+    }
+    slow_char(&mut shell, b" ", b"off", "space after :auto-refresh");
+    slow_char(&mut shell, b"o", b"off", "argument o after :auto-refresh ");
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+
+    for ch in [":", "p", "r"] {
+        slow_char(
+            &mut shell,
+            ch.as_bytes(),
+            profile.as_bytes(),
+            &format!("typing {ch} of :pr"),
+        );
+    }
+    for step in 0..2 {
+        slow_char(
+            &mut shell,
+            b"\x7f",
+            profile.as_bytes(),
+            &format!("Backspace {step} from :pr"),
+        );
+    }
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+
+    for ch in [":", "f", "o", "r", "m", "a", "t"] {
+        slow_char(
+            &mut shell,
+            ch.as_bytes(),
+            format.as_bytes(),
+            &format!("typing {ch} of :format"),
+        );
+    }
+    let opened = slow_char(&mut shell, b" ", b"table", "space after :format");
+    assert!(
+        plain_text(&opened).contains("json") && plain_text(&opened).contains("csv"),
+        "space after :format did not list all formats: {}",
+        shell.output()
+    );
+    let filtered = slow_char(&mut shell, b"j", b"jsonl", "filter j after :format ");
+    assert!(
+        !plain_text(&filtered).contains("table"),
+        "typing j did not filter out table: {}",
+        shell.output()
+    );
+    let back = slow_char(&mut shell, b"\x7f", b"table", "Backspace from :format j");
+    assert!(
+        plain_text(&back).contains("json") && plain_text(&back).contains("csv"),
+        "Backspace did not re-filter all formats: {}",
+        shell.output()
+    );
+    slow_char(&mut shell, b"j", b"jsonl", "typing j before Left/Delete");
+    let _ = send_expect_settled(&mut shell, b"\x1b[D", b":format j");
+    let deleted = slow_char(
+        &mut shell,
+        b"\x1b[3~",
+        b"table",
+        "Delete before the argument",
+    );
+    assert!(
+        plain_text(&deleted).contains("json") && plain_text(&deleted).contains("csv"),
+        "Delete did not re-filter all formats: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+
+    for ch in [":", "h", "e", "l", "p"] {
+        slow_char(
+            &mut shell,
+            ch.as_bytes(),
+            help.as_bytes(),
+            &format!("typing {ch} of :help"),
+        );
+    }
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_slow_typing_non_match_esc_and_right_keep_menu_consistent() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "slow-meta-menu-state", &[], &[]);
+    let refresh = "show or toggle automatic schema refresh";
+    let help = "show this help or details for one command";
+
+    slow_char(&mut shell, b":", refresh.as_bytes(), "typing colon");
+    let first_z = slow_settled(&mut shell, b"z");
+    assert!(
+        !plain_text(&first_z).contains(refresh),
+        "non-matching :z kept the menu visible: {}",
+        shell.output()
+    );
+    let second_z = slow_settled(&mut shell, b"z");
+    assert!(
+        !plain_text(&second_z).contains(refresh),
+        "non-matching :zz kept the menu visible: {}",
+        shell.output()
+    );
+    let back_to_z = slow_settled(&mut shell, b"\x7f");
+    assert!(
+        !plain_text(&back_to_z).contains(refresh),
+        ":z without any match kept the menu visible: {}",
+        shell.output()
+    );
+    slow_char(
+        &mut shell,
+        b"\x7f",
+        refresh.as_bytes(),
+        "Backspace to : from :z",
+    );
+
+    let closed = slow_settled(&mut shell, b"\x1b");
+    assert!(
+        !plain_text(&closed).contains(refresh),
+        "Esc did not close the menu: {}",
+        shell.output()
+    );
+    slow_char(
+        &mut shell,
+        b"h",
+        help.as_bytes(),
+        "edit after Esc reopens the menu",
+    );
+    let accepted = shell.send_expect(
+        b"\x1b[C",
+        b"show this help or details for one command",
+        EXPECT_TIMEOUT,
+    );
+    assert!(
+        plain_text(&accepted).contains(":help"),
+        "Right did not keep the meta menu consistent after accepting the hint: {}",
+        shell.output()
+    );
+    shell.submit(b"\r", b"Meta-commands:");
+    shell.quit();
+}
+
+#[test]
+fn pty_end_accepts_meta_inline_hint_and_keeps_menu() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-hint-end", &[], &[]);
+
+    shell.send_expect(
+        b":auto-",
+        b"show or toggle automatic schema refresh",
+        EXPECT_TIMEOUT,
+    );
+    let accepted = shell.send_expect(b"\x1b[F", b":auto-refresh", EXPECT_TIMEOUT);
+    assert!(
+        !plain_text(&accepted).contains(":auto-refresh-")
+            && !plain_text(&accepted).contains(":auto-auto"),
+        "End duplicated the hyphenated command text: {}",
+        shell.output()
+    );
+    let opened = shell.send_expect_all(b" ", &[b"on", b"off"], EXPECT_TIMEOUT);
+    assert!(
+        plain_text(&opened).contains("off"),
+        "space after End-accepted :auto-refresh did not offer on/off: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_backspace_on_query_line_does_not_open_the_menu() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "query-backspace-no-menu", &[], &[]);
+
+    shell.send_expect(b"RETURN 1", b"RETURN 1", EXPECT_TIMEOUT);
+    let after = send_expect_settled(&mut shell, b"\x7f", b"RETURN ");
+    let plain = plain_text(&after);
+    assert!(
+        !plain.contains("MATCH") && !plain.contains("NO RECORDS FOUND"),
+        "Backspace on a query line opened the completion menu: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_enter_submits_complete_meta_commands_and_quit_alias() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-enter-submits", &[], &[]);
+
+    slow_char(
+        &mut shell,
+        b":auto-refresh",
+        b"show or toggle automatic schema refresh",
+        "typing complete :auto-refresh",
+    );
+    let submitted = shell.submit(b"\r", b"auto-refresh: off");
+    assert!(
+        plain_text(&submitted).contains("auto-refresh: off"),
+        "Enter on a complete meta-command did not submit it: {}",
+        shell.output()
+    );
+    let (clean, text, _) = shell.finish(b":q\r", EXPECT_TIMEOUT);
+    assert!(
+        clean,
+        "Enter on the complete :q alias did not submit :quit: {text}"
+    );
+}
+
 #[test]
 fn pty_backspace_keeps_meta_menu_open_and_refilters() {
     let stub = StubRuntime::start();
@@ -1275,21 +1550,20 @@ fn pty_single_meta_match_after_backspace_keeps_menu_list() {
     let stub = StubRuntime::start();
     let mut shell = PtyShell::spawn(&stub, "meta-single-delete-menu", &[], &[]);
 
-    let hinted = shell.send_expect(b":au", b"to-refresh", EXPECT_TIMEOUT);
+    let hinted = shell.send_expect(
+        b":au",
+        b"show or toggle automatic schema refresh",
+        EXPECT_TIMEOUT,
+    );
     assert!(
-        has_sgr_hint_dim(&hinted),
-        "single-match meta hint was not dimmed: {}",
+        plain_text(&hinted).contains(":auto-refresh"),
+        "single-match meta row was not shown: {}",
         shell.output()
     );
     let after = shell.send_expect(
         b"\x7f",
         b"show or toggle automatic schema refresh",
         EXPECT_TIMEOUT,
-    );
-    assert!(
-        !has_sgr_hint_dim(&after),
-        "Backspace redrew the meta inline hint after a deletion: {}",
-        shell.output()
     );
     let after_text = plain_text(&after);
     assert!(
@@ -1299,10 +1573,14 @@ fn pty_single_meta_match_after_backspace_keeps_menu_list() {
         shell.output()
     );
 
-    let regrown = shell.send_expect(b"u", b":au", EXPECT_TIMEOUT);
+    let regrown = shell.send_expect(
+        b"u",
+        b"show or toggle automatic schema refresh",
+        EXPECT_TIMEOUT,
+    );
     assert!(
-        has_sgr_hint_dim(&regrown),
-        "typing after deletion did not restore the dim meta hint: {}",
+        plain_text(&regrown).contains(":auto-refresh"),
+        "typing after deletion hid the single-match menu row: {}",
         shell.output()
     );
     shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
@@ -1381,10 +1659,14 @@ fn pty_auto_refresh_hyphen_hint_right_accept_opens_arguments() {
     let stub = StubRuntime::start();
     let mut shell = PtyShell::spawn(&stub, "auto-refresh-hyphen-hint", &[], &[]);
 
-    let hinted = shell.send_expect(b":auto-", b"refresh", EXPECT_TIMEOUT);
+    let hinted = shell.send_expect(
+        b":auto-",
+        b"show or toggle automatic schema refresh",
+        EXPECT_TIMEOUT,
+    );
     assert!(
-        has_sgr_hint_dim(&hinted),
-        "the :auto- inline hint was not dimmed: {}",
+        plain_text(&hinted).contains(":auto-refresh"),
+        "the :auto- single meta match row was not shown: {}",
         shell.output()
     );
     let accepted = shell.send_expect(b"\x1b[C", b":auto-refresh", EXPECT_TIMEOUT);

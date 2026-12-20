@@ -533,12 +533,19 @@ as `exec` before execution, including inside transactions, and
 `:explain --analyze` keeps the fail-closed check described for `voyager explain`.
 Typing `:` at the start of a line opens the meta-command menu with a one-line
 description for each command; it filters as you type and stays open on Backspace
-while the line is still a meta-command or argument prefix (it closes when `:` is
-deleted, Esc is pressed, or nothing matches). After a deletion the dimmed inline
-hint stays suppressed until the line grows again, while the menu list itself
-remains. When one command matches (and its inline hint is visible) the rest shows
-as a dimmed inline hint that Right and End accept. Meta-command matching is
-case-sensitive like command parsing.
+or Delete while the line is still a meta-command or argument prefix (it closes
+when `:` is deleted, Esc is pressed, or nothing matches). The menu follows the current
+buffer: every matching command is shown, including a single match (prefix or
+complete command) with its description, and nothing is shown when there are no
+matches. After a deletion the dimmed inline hint stays suppressed until the line
+grows again, while the menu list itself remains. Right and End accept the
+dimmed inline hint (history hints stay visibly dimmed when no menu is shown;
+reedline draws the menu row instead of the inline hint while a meta-command
+suggestion is shown), and the menu follows the new buffer. Esc closes the menu
+until the next edit. While the meta-command menu is showing, Enter submits a
+complete meta-command (for example `:help`, `:quit` or `:auto-refresh on`) and
+otherwise accepts the highlighted suggestion (for example `:auto-refresh ` plus
+Enter selects `on`). Meta-command matching is case-sensitive like command parsing.
 Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, `csv`;
 `:timing ` and `:auto-refresh ` list `on`, `off`; `:help ` lists meta-command names),
 and nothing is suggested after a completed argument.
@@ -560,7 +567,9 @@ in table format a compact footer reports the row count, mutation counters for wr
 and, with `:timing on`, the elapsed time; `-q` suppresses the footer too.
 Up/Down move between the lines of an unfinished statement and recall history
 only from its first or last line, and Ctrl-L redraws the whole statement.
-Left/Right close an open completion menu and move the cursor in the buffer.
+Left closes an open completion menu and moves the cursor in the buffer; Right
+accepts an inline hint when present, moves the cursor, and keeps the meta menu
+consistent with the resulting buffer.
 Copy and paste use the terminal's own copy/paste shortcuts. History hints are
 dimmed. Ctrl-C cancels a running query and returns to the prompt, and Ctrl-C at
 the prompt clears the whole current input. Ctrl-D exits on an empty prompt and
