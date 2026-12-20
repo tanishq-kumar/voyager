@@ -974,6 +974,19 @@ fn every_meta_command_is_parsed() {
         Some(ShellCommand::Datatypes(Some("off".into())))
     );
     assert_eq!(
+        parse_command(":expanded"),
+        Some(ShellCommand::Expanded(None))
+    );
+    assert_eq!(
+        parse_command(":expanded auto"),
+        Some(ShellCommand::Expanded(Some("auto".into())))
+    );
+    assert_eq!(parse_command(":history"), Some(ShellCommand::History(None)));
+    assert_eq!(
+        parse_command(":history RETURN"),
+        Some(ShellCommand::History(Some("RETURN".into())))
+    );
+    assert_eq!(
         parse_command(":limit 0"),
         Some(ShellCommand::Limit(Some("0".into())))
     );
@@ -1019,6 +1032,9 @@ fn filtered_history_keeps_multiline_statements_as_one_entry_and_drops_credential
             .save(HistoryItem::from_command_line(entry))
             .expect("save history item");
     }
+    history
+        .save(HistoryItem::from_command_line(":history"))
+        .expect("save ignored history command");
     let entries = history
         .search(SearchQuery::everything(SearchDirection::Forward, None))
         .expect("search history");
@@ -1051,6 +1067,8 @@ fn history_filter_drops_credentials_but_keeps_queries() {
     assert!(!should_record_history(":params {\"key\": \"x\"}"));
     assert!(!should_record_history(":quit"));
     assert!(!should_record_history(":exit"));
+    assert!(!should_record_history(":history"));
+    assert!(!should_record_history(":history RETURN"));
     assert!(!should_record_history("  "));
 }
 
@@ -1283,6 +1301,13 @@ fn complete_meta_lines_submit_without_accepting_a_suggestion() {
         ":describe Person",
         ":describe :KNOWS",
         ":describe Missing",
+        ":expanded",
+        ":expanded on",
+        ":expanded auto",
+        ":expanded off",
+        ":history",
+        ":history 2",
+        ":history MATCH",
     ] {
         assert!(
             meta_line_submits_complete(line, false, &data),
@@ -1293,6 +1318,7 @@ fn complete_meta_lines_submit_without_accepting_a_suggestion() {
         ":he",
         ":format j",
         ":timing o",
+        ":expanded a",
         ":help bogus",
         ":zz",
         ":compile ",
@@ -1438,6 +1464,48 @@ fn describe_completion_suggests_labels_and_relationship_types() {
 }
 
 #[test]
+fn expanded_completion_offers_auto_on_off_and_history_has_no_argument_menu() {
+    let mut completer = fixture_completer(DialectConfig::CYPHER_NEO4J);
+    let all = completer.complete(":expanded ", ":expanded ".len());
+    assert_eq!(
+        all.iter()
+            .map(|suggestion| suggestion.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["auto", "on", "off"]
+    );
+    let auto = completer.complete(":expanded a", ":expanded a".len());
+    assert_eq!(auto.len(), 1);
+    assert_eq!(auto[0].value, "auto");
+    assert!(
+        completer
+            .complete(":expanded z", ":expanded z".len())
+            .is_empty()
+    );
+    assert!(meta_arg_has_suggestions(
+        ":expanded ",
+        &completion_fixture()
+    ));
+    assert!(meta_arg_has_suggestions(
+        ":expanded a",
+        &completion_fixture()
+    ));
+    assert!(!meta_arg_has_suggestions(
+        ":expanded z",
+        &completion_fixture()
+    ));
+    assert!(
+        completer
+            .complete(":history ", ":history ".len())
+            .is_empty()
+    );
+    assert!(
+        completer
+            .complete(":history M", ":history M".len())
+            .is_empty()
+    );
+}
+
+#[test]
 fn meta_argument_completion_offers_and_submits_exact_matches() {
     let mut data = completion_fixture();
     data.labels = vec!["zz_fix704_P".into(), "zz_fix704_PQ".into()];
@@ -1556,6 +1624,7 @@ fn meta_completion_and_hint_are_case_sensitive_like_parsing() {
     assert_eq!(meta_command_hint(":he").as_deref(), Some("lp"));
     assert_eq!(meta_command_hint(":HE"), None);
     assert_eq!(meta_command_hint(":p"), None);
+    assert_eq!(meta_command_hint(":h"), None);
     assert_eq!(meta_command_hint(":"), None);
 }
 
@@ -3544,6 +3613,459 @@ async fn datatypes_do_not_change_non_interactive_export_or_json_csv_output() {
 }
 
 #[test]
+fn expanded_records_show_values_types_compact_cells_and_clipping() {
+    use std::sync::Arc;
+    use unicode_width::UnicodeWidthStr as _;
+    use voyager_drivers::value::{ResultMap, ResultNode, ResultPath, ResultRelationship};
+    let node_a = ResultNode {
+        id: 1,
+        labels: vec![Arc::from("Person")],
+        properties: ResultMap::from_entries(vec![(
+            Arc::from("name"),
+            ResultValue::Str("Ada".into()),
+        )]),
+        element_id: None,
+    };
+    let node_b = ResultNode {
+        id: 3,
+        labels: vec![Arc::from("Person")],
+        properties: ResultMap::from_entries(vec![(
+            Arc::from("name"),
+            ResultValue::Str("Grace".into()),
+        )]),
+        element_id: None,
+    };
+    let relationship = ResultRelationship {
+        id: 2,
+        start_node_id: 1,
+        end_node_id: 3,
+        rel_type: Arc::from("KNOWS"),
+        properties: ResultMap::new(),
+        element_id: None,
+        start_element_id: None,
+        end_element_id: None,
+    };
+    let path = ResultPath {
+        nodes: vec![node_a.clone(), node_b],
+        relationships: vec![relationship],
+    };
+    let out = output_with(true, false);
+    let columns = vec![
+        "name".to_string(),
+        "age".to_string(),
+        "note".to_string(),
+        "node".to_string(),
+        "path".to_string(),
+    ];
+    let rows = vec![vec![
+        ResultValue::Str("Ada".into()),
+        ResultValue::Int(36),
+        ResultValue::Null,
+        ResultValue::Node(Box::new(node_a)),
+        ResultValue::Path(Box::new(path)),
+    ]];
+    let options = |datatypes| ShellTableOptions {
+        datatypes,
+        expanded: ExpandedMode::On,
+    };
+
+    let with_types =
+        render_shell_table_with_options(&out, &columns, &rows, &[], options(true), None, 100);
+    let plain = strip_ansi(&with_types);
+    assert_eq!(plain.lines().next().map(|line| line.width()), Some(100));
+    assert!(plain.contains("─[ RECORD 1 ]"), "{plain}");
+    for label in ["(str)", "(int)", "(unknown)", "(node)", "(path)"] {
+        assert!(plain.contains(label), "missing {label} in:\n{plain}");
+    }
+    assert!(plain.contains("NULL"), "{plain}");
+    assert!(plain.contains("(:Person {name: \"Ada\"})"), "{plain}");
+    assert!(
+        plain.contains("(:Person {name: \"Ada\"})-[:KNOWS]->(:Person {name: \"Grace\"})"),
+        "{plain}"
+    );
+
+    let without_types =
+        render_shell_table_with_options(&out, &columns, &rows, &[], options(false), None, 100);
+    for label in ["(str)", "(int)", "(unknown)", "(node)", "(path)"] {
+        assert!(!without_types.contains(label), "{without_types}");
+    }
+    assert!(without_types.contains("─[ RECORD 1 ]"), "{without_types}");
+    assert!(without_types.contains("Ada"), "{without_types}");
+
+    let narrow =
+        render_shell_table_with_options(&out, &columns, &rows, &[], options(true), None, 30);
+    for line in narrow.lines() {
+        assert!(
+            strip_ansi(line).width() <= 30,
+            "expanded line overflowed: {line:?}"
+        );
+    }
+    assert!(strip_ansi(&narrow).contains('…'), "{narrow}");
+
+    let evil_rows = vec![vec![ResultValue::TypedText(Box::new(
+        voyager_drivers::value::ResultTypedText {
+            meta_type: "\u{1b}[31m",
+            text: "x".into(),
+        },
+    ))]];
+    let evil = render_shell_table_with_options(
+        &out,
+        &["t".to_string()],
+        &evil_rows,
+        &[],
+        options(true),
+        None,
+        80,
+    );
+    assert!(!evil.contains('\u{1b}'), "{evil:?}");
+}
+
+#[test]
+fn expanded_auto_switches_only_when_the_table_does_not_fit() {
+    use unicode_width::UnicodeWidthStr as _;
+    let out = output_with(true, false);
+    let columns = vec!["name".to_string(), "bio".to_string()];
+    let rows = vec![vec![
+        ResultValue::Str("Ada".into()),
+        ResultValue::Str("a very long biography value that cannot fit in a narrow terminal".into()),
+    ]];
+    for datatypes in [false, true] {
+        let render = |expanded, width| {
+            render_shell_table_with_options(
+                &out,
+                &columns,
+                &rows,
+                &[],
+                ShellTableOptions {
+                    datatypes,
+                    expanded,
+                },
+                None,
+                width,
+            )
+        };
+        let off_wide = render(ExpandedMode::Off, 100);
+        assert!(off_wide.contains('┌'), "{off_wide}");
+        let auto_wide = render(ExpandedMode::Auto, 100);
+        assert_eq!(auto_wide, off_wide);
+        let on_wide = render(ExpandedMode::On, 100);
+        assert!(on_wide.contains("─[ RECORD 1 ]"), "{on_wide}");
+        assert!(!on_wide.contains('┌'), "{on_wide}");
+
+        let auto_narrow = render(ExpandedMode::Auto, 30);
+        assert!(auto_narrow.contains("─[ RECORD 1 ]"), "{auto_narrow}");
+        assert!(!auto_narrow.contains('┌'), "{auto_narrow}");
+        for line in auto_narrow.lines() {
+            assert!(strip_ansi(line).width() <= 30, "{line:?}");
+        }
+        let off_narrow = render(ExpandedMode::Off, 30);
+        assert!(off_narrow.contains('┌'), "{off_narrow}");
+        assert!(!off_narrow.contains("RECORD"), "{off_narrow}");
+    }
+}
+
+#[test]
+fn expanded_on_with_zero_rows_keeps_the_normal_header_table() {
+    use unicode_width::UnicodeWidthStr as _;
+    let out = output_with(true, true);
+    let columns = vec!["n".to_string(), "name".to_string()];
+    let rows: Vec<Vec<ResultValue>> = Vec::new();
+    for datatypes in [false, true] {
+        for width in [10, 20, 30, 40] {
+            let render = |expanded| {
+                render_shell_table_with_options(
+                    &out,
+                    &columns,
+                    &rows,
+                    &[],
+                    ShellTableOptions {
+                        datatypes,
+                        expanded,
+                    },
+                    None,
+                    width,
+                )
+            };
+            let off = strip_ansi(&render(ExpandedMode::Off));
+            let auto = strip_ansi(&render(ExpandedMode::Auto));
+            let on = strip_ansi(&render(ExpandedMode::On));
+            assert!(off.contains('┌'), "{off}");
+            assert_eq!(auto, off);
+            assert_eq!(on, off);
+            assert!(!on.contains("RECORD"), "{on}");
+            for line in on.lines() {
+                assert!(
+                    line.width() <= width,
+                    "zero-row line overflowed width {width}: {line:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn expanded_narrow_widths_keep_values_for_ascii_cjk_emoji_and_many_columns() {
+    use unicode_width::UnicodeWidthStr as _;
+    let out = output_with(true, true);
+    let check = |label: &str,
+                 columns: &[String],
+                 rows: &[Vec<ResultValue>],
+                 expected: &[String]| {
+        for datatypes in [false, true] {
+            for width in [10, 20, 30, 40] {
+                let rendered = render_shell_table_with_options(
+                    &out,
+                    columns,
+                    rows,
+                    &[],
+                    ShellTableOptions {
+                        datatypes,
+                        expanded: ExpandedMode::On,
+                    },
+                    None,
+                    width,
+                );
+                let plain = strip_ansi(&rendered);
+                assert!(
+                    plain.contains("─["),
+                    "{label}: missing record header at width {width}:\n{plain}"
+                );
+                for line in plain.lines() {
+                    assert!(
+                        line.width() <= width,
+                        "{label}: line overflowed width {width}: {line:?}"
+                    );
+                }
+                for needle in expected {
+                    assert!(
+                        plain.contains(needle.as_str()),
+                        "{label}: missing value {needle:?} at width {width}, datatypes={datatypes}:\n{plain}"
+                    );
+                }
+            }
+        }
+    };
+    let ascii_columns = vec!["name".to_string(), "note".to_string()];
+    let ascii_rows = vec![vec![
+        ResultValue::Str("Ada".into()),
+        ResultValue::Str("ok".into()),
+    ]];
+    check(
+        "ascii",
+        &ascii_columns,
+        &ascii_rows,
+        &["name".to_string(), "Ada".to_string(), "ok".to_string()],
+    );
+    let long_columns = vec!["very_long_column_name".to_string(), "x".to_string()];
+    let long_rows = vec![vec![
+        ResultValue::Str("Ada".into()),
+        ResultValue::Str("ok".into()),
+    ]];
+    check(
+        "long-header",
+        &long_columns,
+        &long_rows,
+        &["Ada".to_string(), "ok".to_string()],
+    );
+    let cjk_columns = vec!["名字".to_string(), "备注".to_string()];
+    let cjk_rows = vec![vec![
+        ResultValue::Str("你好".into()),
+        ResultValue::Str("世界".into()),
+    ]];
+    check(
+        "cjk",
+        &cjk_columns,
+        &cjk_rows,
+        &["名字".to_string(), "你好".to_string(), "世界".to_string()],
+    );
+    let emoji_columns = vec!["icon".to_string(), "face".to_string()];
+    let emoji_rows = vec![vec![
+        ResultValue::Str("😀😀".into()),
+        ResultValue::Str("🎉".into()),
+    ]];
+    check(
+        "emoji",
+        &emoji_columns,
+        &emoji_rows,
+        &["😀😀".to_string(), "🎉".to_string()],
+    );
+    let mut many_columns = Vec::new();
+    let mut many_row = Vec::new();
+    let mut many_expected = Vec::new();
+    for index in 0..35 {
+        many_columns.push(format!("column_{index:02}"));
+        let value = format!("value_{index:02}");
+        many_expected.push(value.clone());
+        many_row.push(ResultValue::Str(value.into()));
+    }
+    check("many-columns", &many_columns, &[many_row], &many_expected);
+}
+
+#[tokio::test]
+async fn expanded_meta_command_controls_the_record_view_and_rejects_invalid() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, true);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect interactive session");
+    let default = submit(&mut session, "RETURN 1 AS n;").await;
+    assert_ok(&default, "default table query");
+    assert!(default.stdout.contains('┌'), "{}", default.stdout);
+    assert!(!default.stdout.contains("RECORD"), "{}", default.stdout);
+
+    let state = submit(&mut session, ":expanded").await;
+    assert_ok(&state, ":expanded");
+    assert_eq!(state.stdout, "expanded: off\n");
+    let invalid = submit(&mut session, ":expanded wide").await;
+    assert!(
+        invalid
+            .stderr
+            .contains("expanded expects auto, on or off, not `wide`"),
+        "{invalid:?}"
+    );
+    let on = submit(&mut session, ":expanded ON").await;
+    assert_ok(&on, ":expanded ON");
+    assert_eq!(on.stdout, "expanded: on\n");
+    let shown = submit(&mut session, "RETURN 1 AS n;").await;
+    assert_ok(&shown, "expanded query");
+    let shown_plain = strip_ansi(&shown.stdout);
+    assert!(shown_plain.contains("─[ RECORD 1 ]"), "{shown_plain}");
+    assert!(shown_plain.contains("(str)"), "{shown_plain}");
+    assert!(shown_plain.contains("(int)"), "{shown_plain}");
+    assert!(!shown.stdout.contains('┌'), "{shown_plain}");
+
+    let auto = submit(&mut session, ":expanded auto").await;
+    assert_ok(&auto, ":expanded auto");
+    assert_eq!(auto.stdout, "expanded: auto\n");
+    let off = submit(&mut session, ":expanded off").await;
+    assert_ok(&off, ":expanded off");
+    assert_eq!(off.stdout, "expanded: off\n");
+    let table = submit(&mut session, "RETURN 1 AS n;").await;
+    assert_ok(&table, "table query after off");
+    assert!(table.stdout.contains('┌'), "{}", table.stdout);
+    assert!(!table.stdout.contains("RECORD"), "{}", table.stdout);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn expanded_does_not_change_non_interactive_export_or_json_csv_output() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    for (stdout_tty, color) in [(true, false), (false, false), (false, true)] {
+        let out = session_out(false, OutputFormat::Text, stdout_tty, color);
+        let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+            .await
+            .expect("connect non-interactive table session");
+        let before = submit(&mut session, "RETURN 1 AS n;").await;
+        assert_ok(&before, "query before expanded");
+        assert_ok(&submit(&mut session, ":expanded on").await, ":expanded on");
+        let after = submit(&mut session, "RETURN 1 AS n;").await;
+        assert_ok(&after, "query after expanded");
+        assert_eq!(before.stdout, after.stdout);
+        assert!(!after.stdout.contains("RECORD"), "{}", after.stdout);
+        session.shutdown().await;
+    }
+
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut table = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect export table session");
+    assert_ok(&submit(&mut table, "RETURN 1 AS n;").await, "export query");
+    let export_dir = std::env::temp_dir().join(unique("shellexpandexport"));
+    fs::create_dir_all(&export_dir).expect("create export dir");
+    let off_path = export_dir.join("off.txt");
+    let on_path = export_dir.join("on.txt");
+    assert_ok(
+        &submit(&mut table, &format!(":export {}", off_path.display())).await,
+        "export off",
+    );
+    assert_ok(&submit(&mut table, ":expanded on").await, ":expanded on");
+    assert_ok(
+        &submit(&mut table, &format!(":export {}", on_path.display())).await,
+        "export on",
+    );
+    assert_eq!(
+        fs::read(&off_path).expect("read off export"),
+        fs::read(&on_path).expect("read on export")
+    );
+    table.shutdown().await;
+    let _ = fs::remove_dir_all(&export_dir);
+
+    for format in [QueryFormat::Json, QueryFormat::Jsonl, QueryFormat::Csv] {
+        let out = session_out(false, OutputFormat::Text, true, false);
+        let mut session = try_session_with(&stub.uri(), None, format, &out)
+            .await
+            .unwrap_or_else(|error| panic!("connect {format:?} session: {error:?}"));
+        let before = submit(&mut session, "RETURN 1 AS n;").await;
+        assert_ok(&before, "structured query before expanded");
+        assert_ok(&submit(&mut session, ":expanded on").await, ":expanded on");
+        let after = submit(&mut session, "RETURN 1 AS n;").await;
+        assert_ok(&after, "structured query after expanded");
+        assert_eq!(before.stdout, after.stdout);
+        assert!(!after.stdout.contains("RECORD"), "{}", after.stdout);
+        session.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn history_command_lists_numbers_filters_and_limits_without_mutating() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Text, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Table, &out)
+        .await
+        .expect("connect history session");
+    let mut inner = FileBackedHistory::new(10).expect("in-memory history");
+    for line in [
+        "MATCH (n:Person)\nRETURN n;",
+        "RETURN 1;",
+        "MATCH (a)-[:KNOWS]->(b) RETURN b;",
+        ":params {\"n\": 1}",
+    ] {
+        inner
+            .save(HistoryItem::from_command_line(line))
+            .expect("seed history item");
+    }
+    session.history = SharedHistory::new(FilteredHistory { inner });
+    let before = session
+        .history
+        .entries_chronological()
+        .expect("history before");
+
+    let all = submit(&mut session, ":history").await;
+    assert_ok(&all, ":history");
+    assert_eq!(
+        all.stdout,
+        "1: MATCH (n:Person)\\nRETURN n;\n2: RETURN 1;\n3: MATCH (a)-[:KNOWS]->(b) RETURN b;\n4: :params {\"n\": 1}\n"
+    );
+    let filtered = submit(&mut session, ":history match").await;
+    assert_ok(&filtered, ":history match");
+    assert_eq!(
+        filtered.stdout,
+        "1: MATCH (n:Person)\\nRETURN n;\n3: MATCH (a)-[:KNOWS]->(b) RETURN b;\n"
+    );
+    let last_two = submit(&mut session, ":history 2").await;
+    assert_ok(&last_two, ":history 2");
+    assert_eq!(
+        last_two.stdout,
+        "3: MATCH (a)-[:KNOWS]->(b) RETURN b;\n4: :params {\"n\": 1}\n"
+    );
+    assert!(submit(&mut session, ":history 0").await.stdout.is_empty());
+    assert!(submit(&mut session, ":history zzz").await.stdout.is_empty());
+    let after = session
+        .history
+        .entries_chronological()
+        .expect("history after");
+    assert_eq!(before, after);
+    assert_eq!(after.len(), 4);
+    session.shutdown().await;
+}
+
+#[test]
 fn golden_non_interactive_table_output_bytes() {
     let out = output_with(false, false);
     let columns = vec!["name".to_string(), "age".to_string()];
@@ -4019,17 +4541,47 @@ fn banner_and_footer_formatting_cover_reads_writes_and_timing() {
     assert!(missing_graph.contains("--graph-name"), "{missing_graph}");
     assert_eq!(missing_graph.lines().count(), 2, "{missing_graph}");
 
-    let read = format_footer(1, &voyager_drivers::QuerySummary::default(), None);
+    let read = format_footer(1, &voyager_drivers::QuerySummary::default(), None, true);
     assert_eq!(read, "1 row");
-    let read_many = format_footer(3, &voyager_drivers::QuerySummary::default(), Some(1.5));
+    let read_many = format_footer(
+        3,
+        &voyager_drivers::QuerySummary::default(),
+        Some(1.5),
+        true,
+    );
     assert_eq!(read_many, "3 rows | time: 1.500 ms");
+    let server = voyager_drivers::QuerySummary {
+        execution_time_ms: 12,
+        ..voyager_drivers::QuerySummary::default()
+    };
+    assert_eq!(
+        format_footer(2, &server, Some(1.5), true),
+        "2 rows | time: 1.500 ms (server: 12 ms)"
+    );
+    assert_eq!(
+        format_footer(2, &server, Some(1.5), false),
+        "2 rows | time: 1.500 ms"
+    );
+    assert_eq!(format_footer(2, &server, None, true), "2 rows");
+    assert!(protocol_reports_server_execution_time(
+        voyager_drivers::DatabaseProtocol::Bolt
+    ));
+    assert!(protocol_reports_server_execution_time(
+        voyager_drivers::DatabaseProtocol::Redis
+    ));
+    assert!(!protocol_reports_server_execution_time(
+        voyager_drivers::DatabaseProtocol::Postgres
+    ));
+    assert!(!protocol_reports_server_execution_time(
+        voyager_drivers::DatabaseProtocol::DuckDb
+    ));
     let write = voyager_drivers::QuerySummary {
         nodes_created: 2,
         relationships_created: 1,
         properties_set: 4,
         ..voyager_drivers::QuerySummary::default()
     };
-    let write_footer = format_footer(0, &write, None);
+    let write_footer = format_footer(0, &write, None, true);
     assert_eq!(
         write_footer,
         "0 rows | nodes created: 2 | relationships created: 1 | properties set: 4"
@@ -6529,5 +7081,105 @@ async fn live_shell_describe_on_neo4j_and_memgraph_and_compact_path_cells() {
     assert!(
         elapsed >= std::time::Duration::from_millis(2),
         "live describe/path test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+fn footer_server_ms(footer: &str) -> Option<u64> {
+    let start = footer.find("(server: ")? + "(server: ".len();
+    let rest = &footer[start..];
+    let end = rest.find(" ms)")?;
+    rest[..end].parse().ok()
+}
+
+#[tokio::test]
+async fn live_shell_server_timing_on_neo4j_and_postgres19() {
+    let host = live_host();
+    let started = Instant::now();
+    let mut ran_any = false;
+
+    if require_live_shell(7687, "Neo4j") {
+        ran_any = true;
+        let uri = format!("bolt://neo4j:voyagerpass123@{host}:7687");
+        let query = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+            let start = b.literal(LiteralValue::Int64(1));
+            let end = b.literal(LiteralValue::Int64(200_000));
+            let range = b.function("range", vec![start, end]);
+            b.unwind(range, "x");
+            b.r#return();
+            let x = b.ident("x");
+            let counted = b.function("count", vec![x]);
+            b.select_expr(counted, Some("c"));
+        });
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect Neo4j shell");
+        assert_ok(&submit(&mut session, ":timing on").await, "Neo4j timing on");
+        let reply = submit_compiled(&mut session, &query).await;
+        assert_ok(&reply, "Neo4j server timing query");
+        session.shutdown().await;
+        let plain = strip_ansi(&reply.stdout);
+        let footer = plain.lines().last().unwrap_or("");
+        assert!(
+            footer.contains("time: ") && footer.contains("(server: "),
+            "Neo4j footer missing server time:\n{plain}"
+        );
+        assert!(
+            footer_server_ms(footer).is_some_and(|server| server > 0),
+            "Neo4j server time was absent or zero: {footer:?}"
+        );
+    }
+
+    if require_live_shell(5456, "PostgreSQL 19") {
+        ran_any = true;
+        let uri = format!("postgresql://postgres:voyagerpass123@{host}:5456/voyager_graph");
+        let query = compile_live_query(voyager_ogm::Dialect::SqlPgq, |b| {
+            b.r#return();
+            let delay = b.literal(LiteralValue::Float64(0.05));
+            let slept = b.function("pg_sleep", vec![delay]);
+            b.select_expr(slept, Some("s"));
+        });
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect PostgreSQL 19 shell");
+        assert_ok(
+            &submit(&mut session, ":timing on").await,
+            "PostgreSQL 19 timing on",
+        );
+        let reply = submit_compiled(&mut session, &query).await;
+        assert_ok(&reply, "PostgreSQL 19 server timing query");
+        session.shutdown().await;
+        let plain = strip_ansi(&reply.stdout);
+        let footer = plain.lines().last().unwrap_or("");
+        assert!(
+            footer.contains("time: "),
+            "PostgreSQL 19 footer missing client time:\n{plain}"
+        );
+        assert!(
+            !footer.contains("(server:") && footer_server_ms(footer).is_none(),
+            "PostgreSQL 19 must not report client elapsed time as server time: {footer:?}"
+        );
+        let client_ms = footer
+            .split("time: ")
+            .nth(1)
+            .and_then(|rest| rest.split(" ms").next())
+            .and_then(|value| value.trim().parse::<f64>().ok());
+        assert!(
+            client_ms.is_some_and(|ms| ms >= 40.0),
+            "PostgreSQL 19 client time did not include pg_sleep: {footer:?}"
+        );
+    }
+
+    if !ran_any {
+        return;
+    }
+    let elapsed = started.elapsed();
+    eprintln!("live shell server timing in {:.3}s", elapsed.as_secs_f64());
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "live server timing test returned suspiciously fast: {elapsed:?}"
     );
 }

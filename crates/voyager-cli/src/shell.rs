@@ -7,6 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -19,8 +20,9 @@ use reedline::{
     ColumnarMenu, Completer, EditCommand, EditMode, Editor, Emacs, FileBackedHistory, Highlighter,
     History, HistoryItem, HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, Menu,
     MenuBuilder, MenuEvent, MenuSettings, MouseClickMode, Painter, Prompt, PromptEditMode,
-    PromptHistorySearch, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent, SearchQuery,
-    Signal, Span, StyledText, Suggestion, ValidationResult, Validator, default_emacs_keybindings,
+    PromptHistorySearch, Reedline, ReedlineEvent, ReedlineMenu, ReedlineRawEvent, SearchDirection,
+    SearchQuery, Signal, Span, StyledText, Suggestion, ValidationResult, Validator,
+    default_emacs_keybindings,
 };
 use serde_json::{Map, Value};
 use voyager_drivers::introspect::{GraphSchema, IntrospectOptions};
@@ -66,6 +68,23 @@ impl MetaGroup {
             Self::Transactions => "Transactions",
             Self::Output => "Output",
             Self::Session => "Session",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExpandedMode {
+    Off,
+    On,
+    Auto,
+}
+
+impl ExpandedMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Auto => "auto",
         }
     }
 }
@@ -248,6 +267,22 @@ const META_COMMANDS: &[MetaCommand] = &[
         arguments: "A node label, or a relationship type prefixed with a colon. Reads only the cached schema without querying the graph; property types show `?` and relationship endpoints are empty when the cached schema does not know them.",
         aliases: &[],
         group: MetaGroup::Schema,
+    },
+    MetaCommand {
+        name: ":expanded",
+        usage: ":expanded [auto|on|off]",
+        description: "Show or toggle the expanded vertical record view",
+        arguments: "Optional auto, on or off (also true/false/1/0, case-insensitive); omit to show the current setting. The default is off; auto uses records only when the table does not fit the terminal width. Applies only to interactive colour table output; zero rows keep the normal header table, a label and type that do not fit put the value on the next line, and each record shows datatypes when they are on.",
+        aliases: &[],
+        group: MetaGroup::Output,
+    },
+    MetaCommand {
+        name: ":history",
+        usage: ":history [text|N]",
+        description: "List numbered history entries or matching entries",
+        arguments: "Optional text to match in history entries (case-insensitive), or a non-negative integer N for the last N entries; omit to list every entry. Read-only: it never changes the history and is not recorded.",
+        aliases: &[],
+        group: MetaGroup::Session,
     },
 ];
 
@@ -695,6 +730,8 @@ enum ShellCommand {
     Explain { analyze: bool, query: String },
     Timing(Option<String>),
     Datatypes(Option<String>),
+    Expanded(Option<String>),
+    History(Option<String>),
     Limit(Option<String>),
     AutoRefresh(Option<String>),
     Export(String),
@@ -756,6 +793,8 @@ fn parse_command(line: &str) -> Option<ShellCommand> {
         }
         Some(":timing") => ShellCommand::Timing(nonempty(rest)),
         Some(":datatypes") => ShellCommand::Datatypes(nonempty(rest)),
+        Some(":expanded") => ShellCommand::Expanded(nonempty(rest)),
+        Some(":history") => ShellCommand::History(nonempty(rest)),
         Some(":limit") => ShellCommand::Limit(nonempty(rest)),
         Some(":auto-refresh") => ShellCommand::AutoRefresh(nonempty(rest)),
         Some(":export") => ShellCommand::Export(rest.to_string()),
@@ -789,6 +828,15 @@ fn parse_toggle_arg(value: &str) -> Option<bool> {
     match value.to_ascii_lowercase().as_str() {
         "on" | "true" | "1" => Some(true),
         "off" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_expanded_arg(value: &str) -> Option<ExpandedMode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(ExpandedMode::Auto),
+        "on" | "true" | "1" => Some(ExpandedMode::On),
+        "off" | "false" | "0" => Some(ExpandedMode::Off),
         _ => None,
     }
 }
@@ -873,6 +921,7 @@ fn meta_arg_options(name: &str) -> &'static [&'static str] {
     match name {
         ":format" => &["table", "json", "jsonl", "csv"],
         ":timing" | ":auto-refresh" | ":datatypes" => &["on", "off"],
+        ":expanded" => &["auto", "on", "off"],
         _ => &[],
     }
 }
@@ -1570,6 +1619,8 @@ fn command_valid_without_argument(command: &ShellCommand) -> bool {
         | ShellCommand::Params(argument)
         | ShellCommand::Timing(argument)
         | ShellCommand::Datatypes(argument)
+        | ShellCommand::Expanded(argument)
+        | ShellCommand::History(argument)
         | ShellCommand::Limit(argument)
         | ShellCommand::AutoRefresh(argument)
         | ShellCommand::Help(argument) => argument.is_none(),
@@ -1634,6 +1685,7 @@ fn meta_line_submits_complete(line: &str, selection_moved: bool, data: &Completi
         Some(ShellCommand::Timing(Some(value)))
         | Some(ShellCommand::AutoRefresh(Some(value)))
         | Some(ShellCommand::Datatypes(Some(value))) => parse_toggle_arg(&value).is_some(),
+        Some(ShellCommand::Expanded(Some(value))) => parse_expanded_arg(&value).is_some(),
         Some(ShellCommand::Help(Some(target))) => {
             let normalized = if target.starts_with(':') {
                 target
@@ -2267,7 +2319,7 @@ pub(crate) fn should_record_history(line: &str) -> bool {
     }
     if matches!(
         line.split_whitespace().next().unwrap_or(""),
-        ":quit" | ":q" | ":exit"
+        ":quit" | ":q" | ":exit" | ":history"
     ) {
         return false;
     }
@@ -2347,6 +2399,107 @@ impl History for FilteredHistory {
 
     fn session(&self) -> Option<HistorySessionId> {
         self.inner.session()
+    }
+}
+
+/// Shared handle used by both the line editor and the `:history` command.
+#[derive(Clone)]
+struct SharedHistory {
+    inner: Arc<Mutex<FilteredHistory>>,
+}
+
+impl SharedHistory {
+    fn new(inner: FilteredHistory) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+        }
+    }
+
+    fn in_memory() -> Self {
+        Self::new(FilteredHistory {
+            inner: FileBackedHistory::new(1000).unwrap_or_else(|_| FileBackedHistory::default()),
+        })
+    }
+
+    fn entries_chronological(&self) -> reedline::Result<Vec<String>> {
+        let history = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(history
+            .search(SearchQuery::everything(SearchDirection::Forward, None))?
+            .into_iter()
+            .map(|item| item.command_line)
+            .collect())
+    }
+}
+
+impl History for SharedHistory {
+    fn save(&mut self, h: HistoryItem) -> reedline::Result<HistoryItem> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .save(h)
+    }
+
+    fn load(&self, id: HistoryItemId) -> reedline::Result<HistoryItem> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load(id)
+    }
+
+    fn count(&self, query: SearchQuery) -> reedline::Result<i64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .count(query)
+    }
+
+    fn search(&self, query: SearchQuery) -> reedline::Result<Vec<HistoryItem>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .search(query)
+    }
+
+    fn update(
+        &mut self,
+        id: HistoryItemId,
+        updater: &dyn Fn(HistoryItem) -> HistoryItem,
+    ) -> reedline::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .update(id, updater)
+    }
+
+    fn clear(&mut self) -> reedline::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear()
+    }
+
+    fn delete(&mut self, h: HistoryItemId) -> reedline::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .delete(h)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sync()
+    }
+
+    fn session(&self) -> Option<HistorySessionId> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .session()
     }
 }
 
@@ -2437,6 +2590,7 @@ pub(crate) struct ShellSession {
     timeout: Option<Duration>,
     timing: bool,
     datatypes: bool,
+    expanded: ExpandedMode,
     auto_refresh: bool,
     auto_refresh_hint_shown: bool,
     pending_auto_refresh: bool,
@@ -2447,6 +2601,7 @@ pub(crate) struct ShellSession {
     schema_unavailable_hint: Option<&'static str>,
     completion: Arc<RwLock<CompletionData>>,
     last_result: Option<LastResult>,
+    history: SharedHistory,
     buffer: StatementBuffer,
     dialect: DialectConfig,
     shared_dialect: Arc<RwLock<DialectConfig>>,
@@ -2528,6 +2683,7 @@ impl ShellSession {
             timeout,
             timing: false,
             datatypes,
+            expanded: ExpandedMode::Off,
             auto_refresh,
             auto_refresh_hint_shown: false,
             pending_auto_refresh: false,
@@ -2538,6 +2694,7 @@ impl ShellSession {
             schema_unavailable_hint: None,
             completion: Arc::new(RwLock::new(initial_completion)),
             last_result: None,
+            history: SharedHistory::in_memory(),
             buffer: StatementBuffer::new(dialect),
             dialect,
             shared_dialect,
@@ -2809,7 +2966,7 @@ impl ShellSession {
         if let Some(path) = &history_path {
             match create_history(path) {
                 Ok(history) => {
-                    editor = editor.with_history(Box::new(FilteredHistory { inner: history }));
+                    self.history = SharedHistory::new(FilteredHistory { inner: history });
                 }
                 Err(error) => {
                     self.out.warn(&format!(
@@ -2819,6 +2976,7 @@ impl ShellSession {
                 }
             }
         }
+        editor = editor.with_history(Box::new(self.history.clone()));
         loop {
             let prompt = ShellPrompt {
                 label: self.prompt_label(),
@@ -2992,6 +3150,21 @@ impl ShellSession {
                     if self.datatypes { "on" } else { "off" }
                 ))
             }
+            ShellCommand::Expanded(value) => {
+                match value.as_deref() {
+                    None => {}
+                    Some(value) => match parse_expanded_arg(value) {
+                        Some(desired) => self.expanded = desired,
+                        None => {
+                            return ShellReply::error(&usage_error(format!(
+                                "expanded expects auto, on or off, not `{value}`"
+                            )));
+                        }
+                    },
+                }
+                ShellReply::default().stdout(format!("expanded: {}\n", self.expanded.name()))
+            }
+            ShellCommand::History(argument) => self.history_command(argument),
             ShellCommand::AutoRefresh(value) => {
                 let desired = match value.as_deref() {
                     None => None,
@@ -3146,6 +3319,49 @@ impl ShellSession {
             if self.tx.is_some() { "open" } else { "none" }
         ));
         text
+    }
+
+    fn history_command(&self, argument: Option<String>) -> ShellReply {
+        let entries = match self.history.entries_chronological() {
+            Ok(entries) => entries,
+            Err(error) => {
+                return ShellReply::error(
+                    &Failure::new(
+                        voyager_ogm::ErrorCode::IoError,
+                        format!("cannot read shell history: {error}"),
+                    )
+                    .with_command("shell"),
+                );
+            }
+        };
+        let selected: Vec<(usize, &String)> = match argument.as_deref() {
+            None => entries.iter().enumerate().collect(),
+            Some(selector) => match selector.parse::<usize>() {
+                Ok(limit) => entries
+                    .iter()
+                    .enumerate()
+                    .skip(entries.len().saturating_sub(limit))
+                    .collect(),
+                Err(_) => {
+                    let needle = selector.to_lowercase();
+                    entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| entry.to_lowercase().contains(&needle))
+                        .collect()
+                }
+            },
+        };
+        let mut out = String::new();
+        for (index, entry) in selected {
+            let _ = writeln!(
+                out,
+                "{}: {}",
+                index + 1,
+                sanitize_terminal_text(entry, true)
+            );
+        }
+        ShellReply::default().stdout(out)
     }
 
     fn params_command(&mut self, text: Option<String>) -> ShellReply {
@@ -3507,12 +3723,15 @@ impl ShellSession {
         self.out.clear_warnings();
         let rendered =
             if self.format == QueryFormat::Table && render::interactive_table_enabled(self.out()) {
-                render_shell_table(
+                render_shell_table_with_options(
                     self.out(),
                     &last_result.columns,
                     &last_result.rows,
                     &last_result.column_hints,
-                    self.datatypes,
+                    ShellTableOptions {
+                        datatypes: self.datatypes,
+                        expanded: self.expanded,
+                    },
                     self.limit,
                     render::terminal_width(),
                 )
@@ -3535,7 +3754,12 @@ impl ShellSession {
             let timing_ms = self
                 .timing
                 .then(|| started.elapsed().as_secs_f64() * 1000.0);
-            let footer = format_footer(row_count, &summary, timing_ms);
+            let footer = format_footer(
+                row_count,
+                &summary,
+                timing_ms,
+                protocol_reports_server_execution_time(self.resolved.parsed.protocol),
+            );
             let styled = self.out.style_stdout(StyleRole::Dim, &footer);
             reply = reply.stdout(format!("{styled}\n"));
         } else if self.timing {
@@ -3823,10 +4047,22 @@ fn summary_changes_schema(summary: &voyager_drivers::QuerySummary) -> bool {
         || summary.relationships_created > 0
 }
 
+fn protocol_reports_server_execution_time(protocol: voyager_drivers::DatabaseProtocol) -> bool {
+    // Bolt `t_last`/`t_first` and Redis/FalkorDB statistics are server-reported;
+    // the PostgreSQL driver fills `execution_time_ms` from client `Instant::elapsed()`.
+    match protocol {
+        voyager_drivers::DatabaseProtocol::Bolt | voyager_drivers::DatabaseProtocol::Redis => true,
+        voyager_drivers::DatabaseProtocol::Postgres | voyager_drivers::DatabaseProtocol::DuckDb => {
+            false
+        }
+    }
+}
+
 fn format_footer(
     rows: usize,
     summary: &voyager_drivers::QuerySummary,
     timing_ms: Option<f64>,
+    server_execution_time: bool,
 ) -> String {
     let mut parts = vec![if rows == 1 {
         "1 row".to_string()
@@ -3849,7 +4085,14 @@ fn format_footer(
         }
     }
     if let Some(timing) = timing_ms {
-        parts.push(format!("time: {timing:.3} ms"));
+        if server_execution_time && summary.execution_time_ms > 0 {
+            parts.push(format!(
+                "time: {timing:.3} ms (server: {} ms)",
+                summary.execution_time_ms
+            ));
+        } else {
+            parts.push(format!("time: {timing:.3} ms"));
+        }
     }
     parts.join(" | ")
 }
@@ -3917,6 +4160,13 @@ fn format_from_name(name: &str) -> Option<QueryFormat> {
         })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ShellTableOptions {
+    datatypes: bool,
+    expanded: ExpandedMode,
+}
+
+#[cfg(test)]
 fn render_shell_table(
     out: &OutputWriter,
     columns: &[String],
@@ -3926,6 +4176,30 @@ fn render_shell_table(
     cap: Option<u64>,
     width: usize,
 ) -> String {
+    render_shell_table_with_options(
+        out,
+        columns,
+        rows,
+        column_hints,
+        ShellTableOptions {
+            datatypes,
+            expanded: ExpandedMode::Off,
+        },
+        cap,
+        width,
+    )
+}
+
+fn render_shell_table_with_options(
+    out: &OutputWriter,
+    columns: &[String],
+    rows: &[Vec<voyager_drivers::ResultValue>],
+    column_hints: &[voyager_drivers::value::ColumnHint],
+    options: ShellTableOptions,
+    cap: Option<u64>,
+    width: usize,
+) -> String {
+    let datatypes = options.datatypes;
     let mut seen = BTreeSet::new();
     let mut renamed = false;
     for column in columns {
@@ -3947,11 +4221,28 @@ fn render_shell_table(
         .iter()
         .map(|row| row.iter().map(render::interactive_cell).collect::<Vec<_>>())
         .collect::<Vec<_>>();
-    let rendered = if datatypes {
-        let types = render::derive_column_types(columns.len(), rows, column_hints);
-        render::render_interactive_table_with_types(out, &headers, &types, &cells, width)
-    } else {
-        render::render_interactive_table(out, &headers, &cells, width)
+    let types = datatypes.then(|| render::derive_column_types(columns.len(), rows, column_hints));
+    let render_normal = || {
+        if let Some(types) = &types {
+            render::render_interactive_table_with_types(out, &headers, types, &cells, width)
+        } else {
+            render::render_interactive_table(out, &headers, &cells, width)
+        }
+    };
+    let rendered = match options.expanded {
+        ExpandedMode::Off => render_normal().text,
+        ExpandedMode::On if !emitted.is_empty() => {
+            render::render_expanded_records(out, &headers, types.as_deref(), &cells, width)
+        }
+        ExpandedMode::On => render_normal().text,
+        ExpandedMode::Auto => {
+            let normal = render_normal();
+            if !emitted.is_empty() && normal.truncated {
+                render::render_expanded_records(out, &headers, types.as_deref(), &cells, width)
+            } else {
+                normal.text
+            }
+        }
     };
     if truncated_limit {
         out.warn_coded(
@@ -3962,5 +4253,5 @@ fn render_shell_table(
             ),
         );
     }
-    rendered.text
+    rendered
 }

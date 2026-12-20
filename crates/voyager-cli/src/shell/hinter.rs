@@ -289,12 +289,21 @@ mod tests {
         let history = history_with("RETURN 12345;");
         let mut hinter = HistoryHinter::new();
 
-        assert_eq!(handle(&mut hinter, ":h", 2, &history), "\x1b[2melp\x1b[0m");
-        assert_eq!(handle(&mut hinter, ":he", 3, &history), "\x1b[2mlp\x1b[0m");
-        assert_eq!(handle(&mut hinter, ":h", 2, &history), "");
+        assert_eq!(
+            handle(&mut hinter, ":ti", 3, &history),
+            "\x1b[2mming\x1b[0m"
+        );
+        assert_eq!(
+            handle(&mut hinter, ":tim", 4, &history),
+            "\x1b[2ming\x1b[0m"
+        );
+        assert_eq!(handle(&mut hinter, ":ti", 3, &history), "");
         assert_eq!(hinter.complete_hint(), "");
         assert_eq!(hinter.next_hint_token(), "");
-        assert_eq!(handle(&mut hinter, ":he", 3, &history), "\x1b[2mlp\x1b[0m");
-        assert_eq!(hinter.complete_hint(), "lp");
+        assert_eq!(
+            handle(&mut hinter, ":tim", 4, &history),
+            "\x1b[2ming\x1b[0m"
+        );
+        assert_eq!(hinter.complete_hint(), "ing");
     }
 }

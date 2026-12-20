@@ -1036,3 +1036,129 @@ fn render_interactive_table_impl(
 fn apply_dim(out: &OutputWriter, text: &str) -> String {
     out.style_stdout(StyleRole::Dim, text)
 }
+
+/// Minimum columns kept for the value when the column label stays on the same line.
+const MIN_INLINE_VALUE_WIDTH: usize = 4;
+
+/// Renders each row as a vertical record block clipped to `width` columns.
+pub(super) fn render_expanded_records(
+    out: &OutputWriter,
+    headers: &[&str],
+    types: Option<&[ColumnType]>,
+    rows: &[Vec<TableCell>],
+    width: usize,
+) -> String {
+    if headers.is_empty() || rows.is_empty() {
+        return String::new();
+    }
+    let width = width.max(1);
+    let headers = headers
+        .iter()
+        .map(|header| expand_tabs(&sanitize_terminal_text(header, true)))
+        .collect::<Vec<_>>();
+    let sanitized_rows = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| TableCell {
+                    text: expand_tabs(&sanitize_terminal_text(&cell.text, true)),
+                    null: cell.null,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let name_width = headers
+        .iter()
+        .map(|header| header.width())
+        .max()
+        .unwrap_or(0);
+    let type_labels = types.map(|types| {
+        (0..headers.len())
+            .map(|index| {
+                let label = types
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(ColumnType::Unknown)
+                    .label();
+                expand_tabs(&sanitize_terminal_text(&label, true))
+            })
+            .collect::<Vec<_>>()
+    });
+    let type_width = type_labels.as_ref().map_or(0, |labels| {
+        labels
+            .iter()
+            .map(|label| format!("({label})").width())
+            .max()
+            .unwrap_or(0)
+    });
+    let mut out_text = String::new();
+    for (row_index, row) in sanitized_rows.iter().enumerate() {
+        let title = format!("─[ RECORD {} ]", row_index + 1);
+        if title.width() < width {
+            out_text.push_str(&title);
+            out_text.push_str(&"─".repeat(width - title.width()));
+        } else {
+            out_text.push_str(&truncate_with_ellipsis(&title, width));
+        }
+        out_text.push('\n');
+        for (column, header) in headers.iter().enumerate() {
+            let empty = TableCell::plain(String::new());
+            let cell = row.get(column).unwrap_or(&empty);
+            let name_padded = pad_right(header, name_width);
+            if let Some(labels) = &type_labels {
+                let type_token = format!("({})", labels[column]);
+                let type_padded = pad_right(&type_token, type_width);
+                let prefix_width = name_width + 1 + type_width + 3;
+                if prefix_width + MIN_INLINE_VALUE_WIDTH > width {
+                    let plain_prefix = format!("{name_padded} {type_padded}");
+                    out_text.push_str(&truncate_with_ellipsis(plain_prefix.trim_end(), width));
+                    out_text.push('\n');
+                    push_stacked_expanded_value(out, &mut out_text, cell, width);
+                    continue;
+                }
+                out_text.push_str(&name_padded);
+                out_text.push(' ');
+                out_text.push_str(&out.style_stdout(StyleRole::Dim, &type_padded));
+                out_text.push_str(" │ ");
+                let available = width - prefix_width;
+                push_expanded_value(out, &mut out_text, cell, available);
+                out_text.push('\n');
+            } else {
+                let prefix_width = name_width + 3;
+                if prefix_width + MIN_INLINE_VALUE_WIDTH > width {
+                    out_text.push_str(&truncate_with_ellipsis(name_padded.trim_end(), width));
+                    out_text.push('\n');
+                    push_stacked_expanded_value(out, &mut out_text, cell, width);
+                    continue;
+                }
+                out_text.push_str(&name_padded);
+                out_text.push_str(" │ ");
+                let available = width - prefix_width;
+                push_expanded_value(out, &mut out_text, cell, available);
+                out_text.push('\n');
+            }
+        }
+    }
+    out_text
+}
+
+fn push_expanded_value(out: &OutputWriter, out_text: &mut String, cell: &TableCell, width: usize) {
+    let value = truncate_with_ellipsis(&cell.text, width);
+    if cell.null {
+        out_text.push_str(&apply_dim(out, &value));
+    } else {
+        out_text.push_str(&value);
+    }
+}
+
+fn push_stacked_expanded_value(
+    out: &OutputWriter,
+    out_text: &mut String,
+    cell: &TableCell,
+    width: usize,
+) {
+    let indent = if width > 2 { "  " } else { "" };
+    out_text.push_str(indent);
+    push_expanded_value(out, out_text, cell, width - indent.width());
+    out_text.push('\n');
+}

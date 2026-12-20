@@ -752,6 +752,43 @@ fn pty_datatype_row_shows_on_result_and_datatypes_off_removes_it() {
 }
 
 #[test]
+fn pty_expanded_record_view_and_history_search() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "expanded-history", &[], &[]);
+
+    let table = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    assert!(plain_text(&table).contains('┌'));
+    let on = shell.submit(b":expanded on\r", b"expanded: on");
+    assert!(plain_text(&on).contains("expanded: on"));
+    let records = shell.submit(b"RETURN 1 AS n;\r", b"RECORD 1");
+    let records_text = plain_text(&records);
+    assert!(records_text.contains("RECORD 1"), "{records_text}");
+    assert!(!records_text.contains('┌'), "{records_text}");
+    let off = shell.submit(b":expanded off\r", b"expanded: off");
+    assert!(plain_text(&off).contains("expanded: off"));
+
+    let all = shell.submit(b":history\r", b"1: RETURN 1 AS n;");
+    let history_text = plain_text(&all);
+    assert!(history_text.contains("1: RETURN 1 AS n;"), "{history_text}");
+    assert!(history_text.contains("2: :expanded on"), "{history_text}");
+    let filtered = shell.submit(b":history RETURN 1\r", b"3: RETURN 1 AS n;");
+    let filtered_text = plain_text(&filtered);
+    assert!(
+        filtered_text.contains("1: RETURN 1 AS n;"),
+        "{filtered_text}"
+    );
+    assert!(
+        filtered_text.contains("3: RETURN 1 AS n;"),
+        "{filtered_text}"
+    );
+    assert!(!filtered_text.contains(":expanded on"), "{filtered_text}");
+
+    let (_, history) = shell.quit();
+    assert!(history.contains("RETURN 1 AS n;"), "{history:?}");
+    assert!(!history.contains(":history"), "{history:?}");
+}
+
+#[test]
 fn pty_history_hint_is_dim_and_not_bright_white() {
     let stub = StubRuntime::start();
     let mut shell = PtyShell::spawn(&stub, "hint", &[], &[]);
@@ -1610,6 +1647,7 @@ fn pty_slow_typing_non_match_esc_and_right_keep_menu_consistent() {
         help.as_bytes(),
         "edit after Esc reopens the menu",
     );
+    slow_char(&mut shell, b"e", help.as_bytes(), "typing :he after Esc");
     let accepted = shell.send_expect(
         b"\x1b[C",
         b"Show this help or details for one command",

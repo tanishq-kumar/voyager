@@ -561,7 +561,8 @@ closes as soon as you type a character that cannot continue the current token
 (space, `)`, `}`, `,`, `;` and similar punctuation). Meta-command matching is
 case-sensitive like command parsing.
 Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, `csv`;
-`:timing `, `:auto-refresh ` and `:datatypes ` list `on`, `off`; `:describe ` lists labels and
+`:timing `, `:auto-refresh ` and `:datatypes ` list `on`, `off`; `:expanded ` lists `auto`, `on`,
+`off`; `:describe ` lists labels and
 `:`-prefixed relationship types; `:help ` lists meta-command names). Exact matches are
 offered too (for example `:format json` lists `json` and `jsonl`), and nothing is
 suggested once the argument is followed by a space or another token. Accepting a meta-command that
@@ -572,7 +573,7 @@ as `:labels` show no argument menu. From that empty-argument menu, Enter submits
 the command and shows its state unless you moved the selection with Tab or an arrow
 key, in which case Enter accepts the selected argument.
 `:timing`, `:auto-refresh` and `:datatypes` accept `on`/`off` (and `true`/`false`/`1`/`0`) in
-any case. A line starting with `:` that has no meta-command hint falls back to
+any case; `:expanded` accepts `auto`, `on` or `off` (and `true`/`false`/`1`/`0`) in any case. A line starting with `:` that has no meta-command hint falls back to
 history hints, still with deletion suppression.
 Query completion is context-aware: `(n:` offers node labels only, `-[r:` relationship
 types only, `n.` property keys, `$` the names set with `:params` that are valid bare
@@ -595,7 +596,11 @@ counts and how to get help; `-q` suppresses that banner. When PostgreSQL SQL/PGQ
 introspection cannot run because the URI has no `?graph=<name>`, the banner reports
 `schema: n/a` with a one-line hint to pass `?graph=<name>` or `--graph-name`. After each statement
 in table format a compact footer reports the row count, mutation counters for writes
-and, with `:timing on`, the elapsed time; `-q` suppresses the footer too.
+and, with `:timing on`, the elapsed time (`time: <client> ms (server: <server> ms)` when a
+Bolt server (Neo4j, Memgraph or another Bolt product) or Redis (FalkorDB) reports a
+non-zero execution time, or `time: <client> ms` otherwise, including PostgreSQL and
+Apache AGE, whose summaries carry only client-measured elapsed time); `-q` suppresses
+the footer too.
 Up/Down move between the lines of an unfinished statement and recall history
 only from its first or last line, and Ctrl-L redraws the whole statement.
 Left closes an open completion menu and moves the cursor in the buffer; Right
@@ -636,11 +641,13 @@ terminal.
 | `:explain [--analyze] [query]` | Explain a query or the last statement, with the same fail-closed `--analyze` governance as `explain` |
 | `:timing [on\|off]` | Show or toggle per-query timing |
 | `:datatypes [on\|off]` | Show or toggle the datatype row in interactive table output |
+| `:expanded [auto\|on\|off]` | Show or toggle the expanded vertical record view |
 | `:limit [<n>\|0]` | Show or set the row cap (`0` disables it) |
 | `:auto-refresh [on\|off]` | Show or toggle automatic schema refresh |
 | `:export <file>` | Write the last result (subject to `:limit`) to a file atomically |
 | `:refresh` | Refresh schema autocomplete |
 | `:help [command]` | List the commands grouped by section, or show one command's usage, description and arguments |
+| `:history [text\|N]` | List numbered history entries, matching entries or the last N entries without changing the history |
 | `:quit` | Leave the shell (an open transaction is rolled back after a warning) |
 
 `:help` renders grouped sections (Schema, Query, Transactions, Output, Session)
@@ -657,6 +664,22 @@ catalog-only facts are shown: property types without a type constraint or declar
 unindexed properties may be absent, and relationship endpoints may be empty. An unknown name is an
 error naming `:labels` or `:rels`; on engines without schema introspection the command says
 `:describe` is unavailable.
+
+`:expanded [auto|on|off]` shows each row as a vertical record block headed by
+`─[ RECORD N ]─`, with one `column │ value` line per column reusing all compact
+interactive cell formatting (nodes, relationships, paths, bytes, points, lists and
+maps), and the datatype in parentheses when `:datatypes` is on. It is off by default;
+`auto` switches to records only when the table does not fit the terminal width, and
+every line is clipped to the terminal width; when a column label and type do not fit
+on one line, the value is shown indented on the next line. A result with no rows
+keeps the normal header table in every mode. The record view applies only to
+interactive colour table output: `:export`, piped/non-TTY output, `NO_COLOR` sessions,
+`voyager exec` and JSON/JSONL/CSV output keep the shared renderer.
+
+`:history [text|N]` lists numbered history entries in chronological order: with no
+argument it lists every entry, with `text` it lists entries containing that text
+(case-insensitive), and with a non-negative integer `N` it lists the last N entries.
+It never changes the history, and the `:history` line itself is not recorded.
 
 `:limit` and `:format` share the row-cap and encoding rules of `exec`, including
 the `ROW_LIMIT_REACHED` warning when a result is truncated; buffered results are
@@ -749,7 +772,8 @@ History is stored per profile and project root under the platform data directory
 created with mode `0600`. Multiline statements are stored as one entry. Statements
 that look like they contain credentials are not recorded: a URI with userinfo, an
 assignment to a credential-looking key, or a `:params` document whose keys look
-secret. `:quit` and `:exit` are not recorded.
+secret. `:quit` and `:exit` are not recorded, and `:history` is not recorded so running it
+leaves the history unchanged.
 
 The REPL is built with the default-on `shell` Cargo feature (reedline). Build
 with `--no-default-features` for a minimal binary; the `shell` subcommand stays

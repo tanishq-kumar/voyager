@@ -322,8 +322,8 @@ enum Commands {
                       one entry, and statements that look like they contain credentials are not \
                       recorded.\n\n\
                       Meta-commands: :schema :labels :rels :indexes :describe :profile :format :params \
-                      :begin :commit :rollback :compile :explain :timing :datatypes :limit \
-                      :auto-refresh :export :refresh :help :quit. Run :help inside the shell \
+                      :begin :commit :rollback :compile :explain :timing :datatypes :expanded :limit \
+                      :auto-refresh :export :refresh :help :history :quit. Run :help inside the shell \
                       for grouped, \
                       width-aware usage or :help <command> for one command. Typing `:` or `$` \
                       offers context-aware suggestions (meta-commands with descriptions, labels \
@@ -348,7 +348,8 @@ enum Commands {
                       :describe or trailing :describe submits and prints its usage error; a partial \
                       argument like :format j accepts the highlighted match. Accepting a meta-command that takes \
                       arguments by Enter or Tab opens its argument suggestions right away (for \
-                      example :ti<Tab> shows on/off once :timing is accepted). Right/End accept the inline hint, Tab opens \
+                      example :ti<Tab> shows on/off once :timing is accepted and :expanded \
+                      shows auto/on/off). Right/End accept the inline hint, Tab opens \
                       or cycles the menu anywhere, exact matches are offered and nothing is offered \
                       after a completed meta argument followed by a space or another token or on \
                       positional placeholders, and suggestions stay out of strings \
@@ -378,7 +379,21 @@ enum Commands {
                       without querying the graph, and since schema introspection uses sample_size = 0 \
                       unindexed properties may be absent and endpoints may be empty; an unknown name is an error, and it reports that it is \
                       unavailable on engines without schema introspection. \
-                      :timing, :auto-refresh and :datatypes arguments are case-insensitive and \
+                      :expanded [auto|on|off] renders each row as a vertical record block headed by \
+                      `─[ RECORD N ]─` with one column per line reusing the compact cell formatting \
+                      (nodes, relationships, paths, bytes, points, lists and maps) and the datatype in \
+                      parentheses when :datatypes is on; the default is off, auto uses records only when \
+                      the table does not fit the terminal width, lines are clipped to the terminal width, \
+                      a column label and type that do not fit put the value indented on the next line, \
+                      and zero rows keep the normal header table; :export, non-interactive output, \
+                      NO_COLOR and JSON/JSONL/CSV keep the shared renderer. :history [text|N] lists numbered \
+                      history entries containing text (case-insensitive) or the last N entries without \
+                      changing the history, and :history itself is not recorded. When :timing is on and \
+                      the server reports an execution time (Bolt connections such as Neo4j and \
+                      Memgraph, and FalkorDB over Redis), the table footer shows \
+                      `time: <client> ms (server: <server> ms)`; otherwise, including PostgreSQL and \
+                      Apache AGE, it shows the client time only. \
+                      :timing, :auto-refresh, :datatypes and :expanded arguments are case-insensitive and \
                       unsupported introspection keeps auto-refresh off with one warning. :compile \
                       applies the \
                       connected engine guards (detected Memgraph/FalkorDB product and FalkorDB \
