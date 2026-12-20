@@ -531,8 +531,28 @@ containing several statements is rejected with `EXECUTION_ERROR` instead of bein
 split or merged. Raw statements run the same protected and read-only governance
 as `exec` before execution, including inside transactions, and
 `:explain --analyze` keeps the fail-closed check described for `voyager explain`.
-Tab opens the completion menu; for example `:he<Tab>` on an empty prompt completes to
-`:help` (meta-command completion applies only when no statement is pending).
+Typing `:` at the start of a line opens the meta-command menu with a one-line
+description for each command; it filters as you type, hides itself when nothing
+matches, and when one command matches shows the rest as a dimmed inline hint that
+Right and End accept. Meta-command matching is case-sensitive like command parsing.
+Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, `csv`;
+`:timing ` lists `on`, `off`), and nothing is suggested after a completed argument.
+`:timing` and `:auto-refresh` accept `on`/`off` (and `true`/`false`/`1`/`0`) in
+any case. A line starting with `:` that has no meta-command hint falls back to
+history hints, still with deletion suppression.
+Query completion is context-aware: `(n:` offers node labels only, `-[r:` relationship
+types only, `n.` property keys, `$` the names set with `:params` that are valid bare
+identifiers, and keywords elsewhere; positional SQL/AGE placeholders are left alone.
+Suggestions never appear inside strings or comments, and Tab opens or cycles the
+completion menu anywhere; for example `:he<Tab>` on an empty prompt completes to
+`:help` (meta-command completion applies only when no statement is pending). The
+prompt shows the detected engine (`neo4j`, `memgraph`, `falkordb`, `postgres` or
+`age`, and `bolt` when a Bolt server reports an unrecognised product), `[*]`
+while a transaction is open, and `[ro]` for a read-only session. On
+startup a dim two-line banner on stderr reports the version, engine, server
+version, schema counts and how to get help; `-q` suppresses that banner. After each statement
+in table format a compact footer reports the row count, mutation counters for writes
+and, with `:timing on`, the elapsed time; `-q` suppresses the footer too.
 Up/Down move between the lines of an unfinished statement and recall history
 only from its first or last line, and Ctrl-L redraws the whole statement.
 Left/Right close an open completion menu and move the cursor in the buffer.
@@ -569,6 +589,7 @@ terminal.
 | `:explain [--analyze] [query]` | explain a query or the last statement, with the same fail-closed `--analyze` governance as `explain` |
 | `:timing [on\|off]` | show or toggle per-query timing |
 | `:limit [<n>\|0]` | show or set the row cap (`0` disables it) |
+| `:auto-refresh [on\|off]` | show or toggle automatic schema refresh |
 | `:export <file>` | write the last result (subject to `:limit`) to a file atomically |
 | `:refresh` | refresh schema autocomplete |
 | `:help` | list the commands in the shell |
@@ -590,6 +611,44 @@ unknown FalkorDB connection is refused before anything is sent. Schema
 autocomplete reads labels, relationship types and property keys with catalog
 introspection at `sample_size = 0`, on connect and on `:refresh`, so it never
 scans graph data.
+Automatic schema refresh is off by default. Enable it per session with
+`:auto-refresh on`, with `--auto-refresh`, or with `[shell] auto_refresh = true` in
+project configuration (`--no-auto-refresh` and `:auto-refresh off` override a
+configured value). It refreshes after a successful statement with `CREATE`, `MERGE`,
+`DROP` or `ALTER` in clause position outside strings and comments (including inside
+dollar-quoted Apache AGE `cypher()` bodies on PostgreSQL-protocol connections), or
+after result counters report labels, indexes, constraints, nodes or relationships
+created. Identifiers after `.`, aliases after `AS`, map keys before `:`, and quoted
+identifiers do not trigger a refresh; statements starting with `EXPLAIN` are
+skipped, while `PROFILE` still triggers because it executes. Inside an explicit
+transaction the refresh is deferred until `:commit` and dropped on `:rollback`; a
+short dim summary is printed when the schema counts change, and a failed refresh
+warns on stderr in every format. While automatic refresh is off, the first
+schema-changing statement prints a one-time hint pointing at `:refresh` and
+`:auto-refresh`; `-q` suppresses that hint, the schema summary and the auto-refresh
+warning while errors still print. When introspection is unsupported (detected from
+the error code, not the engine name), the schema is marked unavailable for the
+session: the banner reports `schema: n/a`, auto-refresh turns off with one
+explanatory warning (and `:auto-refresh on` warns once and stays off), and the
+off-state hint is not shown.
+
+Interactive table cells are compact and fit the terminal: the first column is no
+longer bold, long cells end with `…` and a hint points at `:format json` or `:export`
+for the full values, `NULL` is dimmed and distinct from the string `"NULL"`, and nodes
+and relationships render as `(:Person {name: "Ada", …})` and `[:KNOWS {since: 2020}]`.
+These rendering changes apply only to interactive table output on a colour terminal;
+`:export`, piped output, `voyager exec` and `NO_COLOR` output keep the shared
+renderer, and the JSON/JSONL/CSV formats keep full values and their previous `time:`
+stderr timing line. Narrow terminals down to 5 columns are honoured (columns are
+dropped from the right with a `… N more columns` note), and tabs in cells expand to
+spaces before width calculations. The startup banner and table footer are session
+chrome rather than table rendering: the banner is written to stderr (never stdout,
+so JSON stdout stays parseable), and the table footer appears in table format even
+under `NO_COLOR`; both are suppressed by `-q`. Shell errors (including startup,
+env-file and connect failures) omit the redundant `shell:` prefix, keep
+`context.command` as `shell` in JSON failures, and do not print a second caret block
+when the server message already has one.
+
 Cypher and SQL keywords are highlighted according to the profile dialect; no SGR
 colour sequences are emitted when color is disabled (`NO_COLOR`, `CI` or
 `--color never`).

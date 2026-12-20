@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum as _;
 use nu_ansi_term::{Color, Style};
 use reedline::{
-    ColumnarMenu, Completer, Emacs, FileBackedHistory, Highlighter, History, HistoryItem,
-    HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, MenuBuilder, MouseClickMode, Prompt,
-    PromptEditMode, PromptHistorySearch, Reedline, ReedlineEvent, ReedlineMenu, SearchQuery,
-    Signal, Span, StyledText, Suggestion, ValidationResult, Validator, default_emacs_keybindings,
+    ColumnarMenu, Completer, Editor, Emacs, FileBackedHistory, Highlighter, History, HistoryItem,
+    HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, Menu, MenuBuilder, MenuEvent,
+    MenuSettings, MouseClickMode, Painter, Prompt, PromptEditMode, PromptHistorySearch, Reedline,
+    ReedlineEvent, ReedlineMenu, SearchQuery, Signal, Span, StyledText, Suggestion,
+    ValidationResult, Validator, default_emacs_keybindings,
 };
 use serde_json::{Map, Value};
 use voyager_drivers::introspect::{GraphSchema, IntrospectOptions};
@@ -33,56 +34,138 @@ use crate::Failure;
 use crate::exec_cmd::{
     ActiveCancelGuard, PostConnectServerInfo, QueryFormat, ResolvedConnection, ResolvedInput,
     RowSink, ShellArgs, cell_text, connect_database, connection_uses_age,
-    enforce_analyze_governance, enforce_raw_governance, engine_label, explain_plan, io_failure,
+    enforce_analyze_governance, enforce_raw_governance, engine_product, explain_plan, io_failure,
     net_failure, net_failure_with_statement, parse_duration, plan_rows, render_buffered_rows,
     resolve_connection, resolve_post_connect_spec_engine, usage_error, write_sink,
 };
-use crate::output::OutputWriter;
+use crate::output::{OutputWriter, StyleRole, sanitize_terminal_text, write_stderr_line};
 
-const META_COMMANDS: [&str; 18] = [
-    ":schema",
-    ":labels",
-    ":rels",
-    ":indexes",
-    ":profile",
-    ":format",
-    ":params",
-    ":begin",
-    ":commit",
-    ":rollback",
-    ":compile",
-    ":explain",
-    ":timing",
-    ":limit",
-    ":export",
-    ":refresh",
-    ":help",
-    ":quit",
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MetaCommand {
+    name: &'static str,
+    usage: &'static str,
+    description: &'static str,
+    aliases: &'static [&'static str],
+}
+
+const META_COMMANDS: &[MetaCommand] = &[
+    MetaCommand {
+        name: ":schema",
+        usage: ":schema",
+        description: "print the cached live schema",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":labels",
+        usage: ":labels",
+        description: "list node labels",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":rels",
+        usage: ":rels",
+        description: "list relationship types",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":indexes",
+        usage: ":indexes",
+        description: "list catalog indexes",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":profile",
+        usage: ":profile",
+        description: "show the active connection and settings",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":format",
+        usage: ":format [table|json|jsonl|csv]",
+        description: "show or set the result format",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":params",
+        usage: ":params [<json>|clear]",
+        description: "show, set or clear query parameters",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":begin",
+        usage: ":begin",
+        description: "open an explicit transaction (FalkorDB over Bolt refuses)",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":commit",
+        usage: ":commit",
+        description: "commit the open transaction",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":rollback",
+        usage: ":rollback",
+        description: "roll back the open transaction",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":compile",
+        usage: ":compile <file|json>",
+        description: "compile a Query Spec document to the current dialect using detected engine guards",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":explain",
+        usage: ":explain [--analyze] [query]",
+        description: "explain the query (the last statement by default)",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":timing",
+        usage: ":timing [on|off]",
+        description: "show or toggle per-query timing",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":limit",
+        usage: ":limit [<n>|0]",
+        description: "show or set the row cap (0 disables it)",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":auto-refresh",
+        usage: ":auto-refresh [on|off]",
+        description: "show or toggle automatic schema refresh",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":export",
+        usage: ":export <file>",
+        description: "write the last result atomically to a file",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":refresh",
+        usage: ":refresh",
+        description: "refresh schema autocomplete without scanning data",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":help",
+        usage: ":help",
+        description: "show this help",
+        aliases: &[],
+    },
+    MetaCommand {
+        name: ":quit",
+        usage: ":quit",
+        description: "leave the shell (rolls back an open transaction)",
+        aliases: &[":q"],
+    },
 ];
 
-const HELP_TEXT: &str = "\
-Meta-commands:
-  :schema                 print the cached live schema
-  :labels                 list node labels
-  :rels                   list relationship types
-  :indexes                list catalog indexes
-  :profile                show the active connection and settings
-  :format [table|json|jsonl|csv]
-                          show or set the result format
-  :params [<json>|clear]  show, set or clear query parameters
-  :begin                  open an explicit transaction (FalkorDB over Bolt refuses)
-  :commit                 commit the open transaction
-  :rollback               roll back the open transaction
-  :compile <file|json>    compile a Query Spec document to the current dialect using detected engine guards
-  :explain [--analyze] [query]
-                          explain the query (the last statement by default)
-  :timing [on|off]        show or toggle per-query timing
-  :limit [<n>|0]          show or set the row cap (0 disables it)
-  :export <file>          write the last result atomically to a file
-  :refresh                refresh schema autocomplete without scanning data
-  :help                   show this help
-  :quit                   leave the shell (rolls back an open transaction)
-
+const HELP_TEXT_TRAILER: &str = "
 A statement is submitted when a line ends with `;` outside strings and comments;
 otherwise the editor keeps it open as one multiline buffer with a `...`
 continuation prompt, and earlier lines stay editable (Up/Down move between its
@@ -96,7 +179,30 @@ statement stays in the editor, press Ctrl-C to discard it, then Ctrl-D. Brackete
 paste and click-to-cursor markers are emitted only when TERM is set and not
 `dumb`.";
 
+fn meta_command(name: &str) -> Option<&'static MetaCommand> {
+    META_COMMANDS
+        .iter()
+        .find(|command| command.name == name || command.aliases.contains(&name))
+}
+
+fn help_text() -> String {
+    let mut text = String::from("Meta-commands:\n");
+    for command in META_COMMANDS {
+        if command.usage.chars().count() < 24 {
+            text.push_str(&format!("  {:<24}{}\n", command.usage, command.description));
+        } else {
+            text.push_str(&format!(
+                "  {}\n                          {}\n",
+                command.usage, command.description
+            ));
+        }
+    }
+    text.push_str(HELP_TEXT_TRAILER);
+    text
+}
+
 mod hinter;
+mod render;
 
 #[cfg(test)]
 #[path = "shell_tests.rs"]
@@ -118,6 +224,8 @@ pub(crate) async fn run_shell(
     let mut session =
         crate::exec_cmd::run_with_cancel("shell", ShellSession::connect(resolved, &args, out))
             .await?;
+    let banner = session.banner_text();
+    emit_dim_stderr(out, &banner);
     crate::exec_cmd::set_shell_active(true);
     let result = session.run_repl().await;
     session.shutdown().await;
@@ -130,6 +238,7 @@ pub(crate) async fn run_shell(
 pub(crate) struct ShellReply {
     pub(crate) stdout: String,
     pub(crate) stderr: String,
+    pub(crate) stderr_dim: String,
     pub(crate) quit: bool,
 }
 
@@ -150,9 +259,66 @@ impl ShellReply {
         self
     }
 
-    fn error(error: &Failure) -> Self {
-        Self::default().stderr(error.format_text_with_default_command("shell"))
+    fn dim_line(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        if !text.is_empty() {
+            if !self.stderr_dim.is_empty() && !self.stderr_dim.ends_with('\n') {
+                self.stderr_dim.push('\n');
+            }
+            self.stderr_dim.push_str(&text);
+        }
+        self
     }
+
+    fn error(error: &Failure) -> Self {
+        Self::default().stderr(format_shell_failure(error))
+    }
+}
+
+fn message_has_caret_block(message: &str) -> bool {
+    message.lines().skip(1).any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty()
+            && trimmed.ends_with('^')
+            && trimmed
+                .chars()
+                .all(|ch| ch == '^' || ch == '|' || ch.is_ascii_digit() || ch.is_whitespace())
+    })
+}
+
+/// Formats a shell failure without the redundant `shell:` prefix and without
+/// a second caret block when the server message already carries one.
+fn format_shell_failure(error: &Failure) -> String {
+    let mut text = error.format_text_with_default_command("shell");
+    if let Some(rest) = text.strip_prefix("error: shell: ") {
+        text = format!("error: {rest}");
+    }
+    if message_has_caret_block(&error.message)
+        && let (Some(statement), Some(position)) = (&error.statement, &error.position)
+    {
+        let line = position
+            .get("line")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let column = position
+            .get("column")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let line_text = statement
+            .lines()
+            .nth(line.saturating_sub(1))
+            .unwrap_or(statement);
+        let block = format!(
+            "\n  {line} | {line_text}\n    | {}^",
+            " ".repeat(column.saturating_sub(1))
+        );
+        if let Some(index) = text.rfind(&block) {
+            text.replace_range(index..index + block.len(), "");
+        }
+    }
+    text
 }
 
 struct LastResult {
@@ -470,6 +636,7 @@ enum ShellCommand {
     Explain { analyze: bool, query: String },
     Timing(Option<String>),
     Limit(Option<String>),
+    AutoRefresh(Option<String>),
     Export(String),
     Refresh,
     Help,
@@ -496,19 +663,20 @@ fn parse_command(line: &str) -> Option<ShellCommand> {
         Some((name, rest)) => (name, rest.trim()),
         None => (line, ""),
     };
-    let command = match name {
-        ":schema" => no_argument(name, rest, ShellCommand::Schema),
-        ":labels" => no_argument(name, rest, ShellCommand::Labels),
-        ":rels" => no_argument(name, rest, ShellCommand::Rels),
-        ":indexes" => no_argument(name, rest, ShellCommand::Indexes),
-        ":profile" => no_argument(name, rest, ShellCommand::Profile),
-        ":format" => ShellCommand::Format(nonempty(rest)),
-        ":params" => ShellCommand::Params(nonempty(rest)),
-        ":begin" => no_argument(name, rest, ShellCommand::Begin),
-        ":commit" => no_argument(name, rest, ShellCommand::Commit),
-        ":rollback" => no_argument(name, rest, ShellCommand::Rollback),
-        ":compile" => ShellCommand::Compile(rest.to_string()),
-        ":explain" => {
+    let canonical = meta_command(name).map(|command| command.name);
+    let command = match canonical {
+        Some(":schema") => no_argument(name, rest, ShellCommand::Schema),
+        Some(":labels") => no_argument(name, rest, ShellCommand::Labels),
+        Some(":rels") => no_argument(name, rest, ShellCommand::Rels),
+        Some(":indexes") => no_argument(name, rest, ShellCommand::Indexes),
+        Some(":profile") => no_argument(name, rest, ShellCommand::Profile),
+        Some(":format") => ShellCommand::Format(nonempty(rest)),
+        Some(":params") => ShellCommand::Params(nonempty(rest)),
+        Some(":begin") => no_argument(name, rest, ShellCommand::Begin),
+        Some(":commit") => no_argument(name, rest, ShellCommand::Commit),
+        Some(":rollback") => no_argument(name, rest, ShellCommand::Rollback),
+        Some(":compile") => ShellCommand::Compile(rest.to_string()),
+        Some(":explain") => {
             let (first, remaining) = match rest.split_once(char::is_whitespace) {
                 Some((first, remaining)) => (first, remaining.trim()),
                 None => (rest, ""),
@@ -525,12 +693,13 @@ fn parse_command(line: &str) -> Option<ShellCommand> {
                 }
             }
         }
-        ":timing" => ShellCommand::Timing(nonempty(rest)),
-        ":limit" => ShellCommand::Limit(nonempty(rest)),
-        ":export" => ShellCommand::Export(rest.to_string()),
-        ":refresh" => no_argument(name, rest, ShellCommand::Refresh),
-        ":help" => no_argument(name, rest, ShellCommand::Help),
-        ":quit" | ":q" => no_argument(name, rest, ShellCommand::Quit),
+        Some(":timing") => ShellCommand::Timing(nonempty(rest)),
+        Some(":limit") => ShellCommand::Limit(nonempty(rest)),
+        Some(":auto-refresh") => ShellCommand::AutoRefresh(nonempty(rest)),
+        Some(":export") => ShellCommand::Export(rest.to_string()),
+        Some(":refresh") => no_argument(name, rest, ShellCommand::Refresh),
+        Some(":help") => no_argument(name, rest, ShellCommand::Help),
+        Some(":quit") => no_argument(name, rest, ShellCommand::Quit),
         _ => ShellCommand::Unknown(name.to_string()),
     };
     Some(command)
@@ -545,6 +714,14 @@ fn nonempty(text: &str) -> Option<String> {
     }
 }
 
+fn parse_toggle_arg(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Some(true),
+        "off" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// Completion candidates derived from catalog introspection (no data scan).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct CompletionData {
@@ -552,6 +729,8 @@ pub(crate) struct CompletionData {
     pub(crate) relationship_types: Vec<String>,
     pub(crate) properties: Vec<String>,
     pub(crate) meta_commands: Vec<String>,
+    pub(crate) params: Vec<String>,
+    pub(crate) keywords: Vec<String>,
 }
 
 impl CompletionData {
@@ -581,11 +760,14 @@ impl CompletionData {
             properties: properties.into_iter().collect(),
             meta_commands: META_COMMANDS
                 .iter()
-                .map(|command| (*command).to_string())
+                .map(|command| command.name.to_string())
                 .collect(),
+            params: Vec::new(),
+            keywords: Vec::new(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn meta_matches(&self, prefix: &str) -> Vec<String> {
         let prefix = prefix.to_ascii_lowercase();
         self.meta_commands
@@ -595,6 +777,7 @@ impl CompletionData {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn schema_matches(&self, prefix: &str) -> Vec<String> {
         if prefix.is_empty() {
             return Vec::new();
@@ -615,31 +798,185 @@ impl CompletionData {
     }
 }
 
-/// Returns the start of the identifier token under the cursor.
-///
-/// `None` means the cursor is inside (or at the end of) a token where query
-/// completions must not appear: a string, quoted identifier, dollar quote or
-/// comment. A cursor in whitespace or punctuation also has no word to complete.
-fn completion_word_start(line: &str, pos: usize, dialect: DialectConfig) -> Option<usize> {
-    let pos = pos.min(line.len());
-    for token in Lexer::new(line, dialect) {
-        let span = token.span.as_range();
-        if span.start >= pos {
-            return if span.start == pos && token.kind == TokenKind::Ident {
-                Some(span.start)
-            } else {
-                None
-            };
-        }
-        if span.end >= pos {
-            return if token.kind == TokenKind::Ident {
-                Some(span.start)
-            } else {
-                None
-            };
+fn meta_arg_options(name: &str) -> &'static [&'static str] {
+    match name {
+        ":format" => &["table", "json", "jsonl", "csv"],
+        ":timing" | ":auto-refresh" => &["on", "off"],
+        _ => &[],
+    }
+}
+
+/// Returns the dimmed inline hint remainder for the best meta-command match.
+pub(super) fn meta_command_hint(line: &str) -> Option<String> {
+    if line.contains('\n') {
+        return None;
+    }
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with(':') || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    META_COMMANDS
+        .iter()
+        .find(|command| command.name.starts_with(trimmed) && command.name.len() > trimmed.len())
+        .map(|command| command.name[trimmed.len()..].to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompletionKind {
+    Labels,
+    RelationshipTypes,
+    Properties,
+    Params,
+    Keywords,
+}
+
+struct CompletionContext {
+    start: usize,
+    prefix: String,
+    kind: CompletionKind,
+}
+
+fn clamp_boundary(line: &str, pos: usize) -> usize {
+    let mut pos = pos.min(line.len());
+    while pos > 0 && !line.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn is_non_code_token(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::StringLit
+            | TokenKind::EscapeStringLit
+            | TokenKind::UnicodeStringLit
+            | TokenKind::BitStringLit
+            | TokenKind::HexStringLit
+            | TokenKind::NationalStringLit
+            | TokenKind::DollarStringLit { .. }
+            | TokenKind::QuotedIdent
+            | TokenKind::LineComment
+            | TokenKind::BlockComment { .. }
+            | TokenKind::Error(_)
+    )
+}
+
+fn enclosing_bracket(tokens: &[Token]) -> Option<TokenKind> {
+    let mut stack = Vec::new();
+    for token in tokens {
+        match token.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => stack.push(token.kind),
+            TokenKind::RParen if stack.last() == Some(&TokenKind::LParen) => {
+                stack.pop();
+            }
+            TokenKind::RBracket if stack.last() == Some(&TokenKind::LBracket) => {
+                stack.pop();
+            }
+            TokenKind::RBrace if stack.last() == Some(&TokenKind::LBrace) => {
+                stack.pop();
+            }
+            _ => {}
         }
     }
-    None
+    stack.last().copied()
+}
+
+fn query_completion_context(
+    line: &str,
+    pos: usize,
+    dialect: DialectConfig,
+) -> Option<CompletionContext> {
+    let tokens = Lexer::new(line, dialect).collect::<Vec<_>>();
+    for token in &tokens {
+        let span = token.span.as_range();
+        if span.start < pos
+            && pos <= span.end
+            && (is_non_code_token(token.kind)
+                || matches!(
+                    token.kind,
+                    TokenKind::PositionalParam | TokenKind::AgeParamPlaceholder
+                ))
+        {
+            return None;
+        }
+    }
+
+    let word = tokens.iter().find_map(|token| {
+        let span = token.span.as_range();
+        match token.kind {
+            TokenKind::Ident if (span.start < pos && pos <= span.end) || span.start == pos => {
+                Some((span.start, CompletionKind::Keywords))
+            }
+            TokenKind::NamedParam | TokenKind::Dollar if span.start < pos && pos <= span.end => {
+                Some((span.start, CompletionKind::Params))
+            }
+            _ => None,
+        }
+    });
+    let boundary = word.map(|(start, _)| start).unwrap_or(pos);
+    let previous = tokens
+        .iter()
+        .copied()
+        .filter(|token| {
+            let span = token.span.as_range();
+            !token.is_trivia() && span.start < boundary && span.end <= boundary
+        })
+        .collect::<Vec<_>>();
+
+    let (start, kind) = if let Some((start, kind)) = word {
+        if kind == CompletionKind::Params {
+            (start, CompletionKind::Params)
+        } else if previous
+            .last()
+            .is_some_and(|token| token.kind == TokenKind::Colon)
+        {
+            let before_colon = &previous[..previous.len() - 1];
+            let kind = match enclosing_bracket(before_colon) {
+                Some(TokenKind::LParen) => CompletionKind::Labels,
+                Some(TokenKind::LBracket) => CompletionKind::RelationshipTypes,
+                _ => CompletionKind::Keywords,
+            };
+            (start, kind)
+        } else if previous
+            .last()
+            .is_some_and(|token| token.kind == TokenKind::Dot)
+        {
+            (start, CompletionKind::Properties)
+        } else {
+            (start, CompletionKind::Keywords)
+        }
+    } else if previous
+        .last()
+        .is_some_and(|token| token.kind == TokenKind::Colon)
+    {
+        let before_colon = &previous[..previous.len() - 1];
+        let kind = match enclosing_bracket(before_colon) {
+            Some(TokenKind::LParen) => CompletionKind::Labels,
+            Some(TokenKind::LBracket) => CompletionKind::RelationshipTypes,
+            _ => CompletionKind::Keywords,
+        };
+        (pos, kind)
+    } else if previous
+        .last()
+        .is_some_and(|token| token.kind == TokenKind::Dot)
+    {
+        (pos, CompletionKind::Properties)
+    } else {
+        (pos, CompletionKind::Keywords)
+    };
+    let prefix = if kind == CompletionKind::Params {
+        line[start..pos]
+            .strip_prefix('$')
+            .unwrap_or(&line[start..pos])
+            .to_string()
+    } else {
+        line[start..pos].to_string()
+    };
+    Some(CompletionContext {
+        start,
+        prefix,
+        kind,
+    })
 }
 
 struct ShellCompleter {
@@ -653,43 +990,240 @@ impl ShellCompleter {
     }
 }
 
+fn complete_meta(before: &str, pos: usize) -> Vec<Suggestion> {
+    let trimmed = before.trim_start();
+    let lead = before.len() - trimmed.len();
+    if let Some((name, rest)) = trimmed.split_once(char::is_whitespace) {
+        let Some(command) = meta_command(name) else {
+            return Vec::new();
+        };
+        let options = meta_arg_options(command.name);
+        if options.is_empty() {
+            return Vec::new();
+        }
+        let rest_offset = trimmed.len() - rest.len();
+        let rest_trimmed = rest.trim_start();
+        let arg_offset = rest_offset + (rest.len() - rest_trimmed.len());
+        if rest_trimmed.is_empty() {
+            let start = lead + arg_offset;
+            return options
+                .iter()
+                .map(|option| Suggestion {
+                    value: (*option).to_string(),
+                    span: Span::new(start, pos),
+                    ..Suggestion::default()
+                })
+                .collect();
+        }
+        if rest_trimmed
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+            || rest_trimmed.split_whitespace().count() > 1
+        {
+            return Vec::new();
+        }
+        let (token, token_offset) = match rest_trimmed.rsplit_once(char::is_whitespace) {
+            Some((_, last)) => (last, rest_trimmed.len() - last.len()),
+            None => (rest_trimmed, 0),
+        };
+        let start = lead + arg_offset + token_offset;
+        let prefix = token.to_ascii_lowercase();
+        return options
+            .iter()
+            .filter(|option| {
+                let lower = option.to_ascii_lowercase();
+                lower.starts_with(&prefix) && lower.len() > prefix.len()
+            })
+            .map(|option| Suggestion {
+                value: (*option).to_string(),
+                span: Span::new(start, pos),
+                ..Suggestion::default()
+            })
+            .collect();
+    }
+    META_COMMANDS
+        .iter()
+        .filter(|command| command.name.starts_with(trimmed) && command.name.len() > trimmed.len())
+        .map(|command| Suggestion {
+            value: command.name.to_string(),
+            description: Some(command.description.to_string()),
+            span: Span::new(lead, pos),
+            append_whitespace: true,
+            ..Suggestion::default()
+        })
+        .collect()
+}
+
 impl Completer for ShellCompleter {
     fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
-        let pos = pos.min(line.len());
+        let pos = clamp_boundary(line, pos);
         let data = self
             .data
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = &line[..pos];
-        let trimmed = before.trim_start();
-        let meta = trimmed.starts_with(':') && !trimmed.contains(char::is_whitespace);
-        let (start, candidates) = if meta {
-            (
-                before.len().saturating_sub(trimmed.len()),
-                data.meta_matches(trimmed),
-            )
-        } else {
-            let dialect = *self
-                .dialect
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(start) = completion_word_start(line, pos, dialect) else {
-                return Vec::new();
-            };
-            if start >= pos {
-                return Vec::new();
+        if !before.contains('\n') {
+            let trimmed = before.trim_start();
+            if trimmed.starts_with(':') {
+                return complete_meta(before, pos);
             }
-            (start, data.schema_matches(&line[start..pos]))
+        }
+        let dialect = *self
+            .dialect
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(context) = query_completion_context(line, pos, dialect) else {
+            return Vec::new();
         };
-        candidates
-            .into_iter()
-            .map(|candidate| Suggestion {
-                value: candidate,
-                span: Span::new(start, pos),
-                append_whitespace: meta,
+        let prefix = context.prefix.to_ascii_lowercase();
+        let starts = |candidate: &str| candidate.to_ascii_lowercase().starts_with(&prefix);
+        let mut suggestions = Vec::new();
+        let mut push = |value: String, description: Option<String>, append_whitespace: bool| {
+            suggestions.push(Suggestion {
+                value,
+                description,
+                span: Span::new(context.start, pos),
+                append_whitespace,
                 ..Suggestion::default()
-            })
-            .collect()
+            });
+        };
+        match context.kind {
+            CompletionKind::Labels => {
+                for candidate in data.labels.iter().filter(|c| starts(c)) {
+                    push(candidate.clone(), None, false);
+                }
+            }
+            CompletionKind::RelationshipTypes => {
+                for candidate in data.relationship_types.iter().filter(|c| starts(c)) {
+                    push(candidate.clone(), None, false);
+                }
+            }
+            CompletionKind::Properties => {
+                for candidate in data.properties.iter().filter(|c| starts(c)) {
+                    push(candidate.clone(), None, false);
+                }
+            }
+            CompletionKind::Params => {
+                for candidate in data.params.iter().filter(|candidate| {
+                    voyager_lex::pg_params::is_parameter_name(candidate) && starts(candidate)
+                }) {
+                    push(format!("${candidate}"), None, false);
+                }
+            }
+            CompletionKind::Keywords => {
+                for candidate in data.keywords.iter().filter(|c| starts(c)) {
+                    push(candidate.clone(), None, true);
+                }
+            }
+        }
+        suggestions
+    }
+}
+
+struct HidingColumnarMenu {
+    inner: ColumnarMenu,
+    explicit: bool,
+}
+
+impl HidingColumnarMenu {
+    fn new() -> Self {
+        Self {
+            inner: ColumnarMenu::default().with_name("completion_menu"),
+            explicit: false,
+        }
+    }
+}
+
+impl Menu for HidingColumnarMenu {
+    fn settings(&self) -> &MenuSettings {
+        self.inner.settings()
+    }
+
+    fn is_active(&self) -> bool {
+        if !self.inner.is_active() {
+            return false;
+        }
+        let values = self.inner.get_values();
+        if values.is_empty() {
+            return false;
+        }
+        // A single meta-command match is shown as the inline hint instead of
+        // keeping a one-item menu open, unless the menu was opened explicitly
+        // (Tab) so quick completion still replaces the buffer.
+        if values.len() == 1 && !self.explicit && values[0].value.starts_with(':') {
+            return false;
+        }
+        true
+    }
+
+    fn menu_event(&mut self, event: MenuEvent) {
+        match &event {
+            MenuEvent::Activate(_) => self.explicit = true,
+            MenuEvent::Edit(_) | MenuEvent::Deactivate => self.explicit = false,
+            _ => {}
+        }
+        self.inner.menu_event(event);
+    }
+
+    fn can_quick_complete(&self) -> bool {
+        self.inner.can_quick_complete()
+    }
+
+    fn can_partially_complete(
+        &mut self,
+        values_updated: bool,
+        editor: &mut Editor,
+        completer: &mut dyn Completer,
+    ) -> bool {
+        self.inner
+            .can_partially_complete(values_updated, editor, completer)
+    }
+
+    fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
+        self.inner.update_values(editor, completer);
+    }
+
+    fn update_working_details(
+        &mut self,
+        editor: &mut Editor,
+        completer: &mut dyn Completer,
+        painter: &Painter,
+    ) {
+        self.inner
+            .update_working_details(editor, completer, painter);
+    }
+
+    fn replace_in_buffer(&self, editor: &mut Editor) {
+        self.inner.replace_in_buffer(editor);
+    }
+
+    fn menu_required_lines(&self, terminal_columns: u16) -> u16 {
+        if self.inner.get_values().is_empty() {
+            0
+        } else {
+            self.inner.menu_required_lines(terminal_columns)
+        }
+    }
+
+    fn menu_string(&self, available_lines: u16, use_ansi_coloring: bool) -> String {
+        if self.inner.get_values().is_empty() {
+            String::new()
+        } else {
+            self.inner.menu_string(available_lines, use_ansi_coloring)
+        }
+    }
+
+    fn min_rows(&self) -> u16 {
+        self.inner.min_rows()
+    }
+
+    fn get_values(&self) -> &[Suggestion] {
+        self.inner.get_values()
+    }
+
+    fn set_cursor_pos(&mut self, pos: (u16, u16)) {
+        self.inner.set_cursor_pos(pos);
     }
 }
 
@@ -807,6 +1341,77 @@ impl Highlighter for KeywordHighlighter {
         }
         styled
     }
+}
+
+fn shell_engine_name(
+    protocol: voyager_drivers::DatabaseProtocol,
+    age: bool,
+    info: Option<&voyager_drivers::ServerInfo>,
+) -> &'static str {
+    if protocol == voyager_drivers::DatabaseProtocol::Bolt && !age {
+        if let Some(product) = info.and_then(|info| info.product.as_deref()) {
+            let product = product.to_ascii_lowercase();
+            if product.contains("neo4j") {
+                return "neo4j";
+            }
+            if product.contains("memgraph") {
+                return "memgraph";
+            }
+            if product.contains("falkor") {
+                return "falkordb";
+            }
+            if product.contains("age") {
+                return "age";
+            }
+            if product.contains("postgres") {
+                return "postgres";
+            }
+            if product.contains("duckdb") {
+                return "duckdb";
+            }
+        }
+        return "bolt";
+    }
+    match engine_product(protocol, age, info) {
+        "postgresql" => "postgres",
+        other => other,
+    }
+}
+
+fn format_prompt_label(profile: &str, engine: &str, tx_open: bool, read_only: bool) -> String {
+    let mut label = format!("voyager[{profile}:{engine}]");
+    if tx_open {
+        label.push_str("[*]");
+    }
+    if read_only {
+        label.push_str("[ro]");
+    }
+    label
+}
+
+const SCHEMA_UNAVAILABLE_WARNING: &str =
+    "schema introspection is not supported by this engine; automatic schema refresh is off";
+
+fn banner_text(
+    quiet: bool,
+    version: &str,
+    engine: &str,
+    server_version: Option<&str>,
+    schema: Option<(usize, usize, usize)>,
+) -> Option<String> {
+    if quiet {
+        return None;
+    }
+    let server = server_version.unwrap_or("unknown");
+    let schema_line = match schema {
+        Some((labels, relationship_types, properties)) => format!(
+            "voyager: {labels} labels, {relationship_types} relationship types, {properties} property keys | type :help for commands\n"
+        ),
+        None => "voyager: schema: n/a | type :help for commands\n".to_string(),
+    };
+    Some(format!(
+        "voyager {version} | {engine} | server {server}\n{schema_line}"
+    ))
 }
 
 struct ShellPrompt {
@@ -1071,8 +1676,12 @@ pub(crate) struct ShellSession {
     limit: Option<u64>,
     timeout: Option<Duration>,
     timing: bool,
+    auto_refresh: bool,
+    auto_refresh_hint_shown: bool,
+    pending_auto_refresh: bool,
     params: HashMap<String, ParamValue>,
     schema: Option<GraphSchema>,
+    schema_unavailable: Option<String>,
     completion: Arc<RwLock<CompletionData>>,
     last_result: Option<LastResult>,
     buffer: StatementBuffer,
@@ -1107,16 +1716,9 @@ impl ShellSession {
             .ping()
             .await
             .map_err(|error| net_failure("shell", error))?;
-        let (server_info, server_info_error) = if matches!(
-            resolved.parsed.protocol,
-            voyager_drivers::DatabaseProtocol::Bolt | voyager_drivers::DatabaseProtocol::Redis
-        ) {
-            match client.server_info().await {
-                Ok(info) => (Some(info), None),
-                Err(error) => (None, Some(error.to_string())),
-            }
-        } else {
-            (None, None)
+        let (server_info, server_info_error) = match client.server_info().await {
+            Ok(info) => (Some(info), None),
+            Err(error) => (None, Some(error.to_string())),
         };
         let server_product = server_info.as_ref().and_then(|info| info.product.clone());
         let standard_conforming_strings =
@@ -1139,6 +1741,18 @@ impl ShellSession {
             standard_conforming_strings,
         );
         let shared_dialect = Arc::new(RwLock::new(dialect));
+        let auto_refresh = args
+            .auto_refresh_override()
+            .unwrap_or(resolved.cfg.shell.auto_refresh);
+        let auto_refresh_requested = auto_refresh;
+        let initial_completion = CompletionData {
+            meta_commands: META_COMMANDS
+                .iter()
+                .map(|command| command.name.to_string())
+                .collect(),
+            keywords: keywords_for(&resolved.cfg.effective.dialect, resolved.parsed.protocol),
+            ..CompletionData::default()
+        };
         let mut session = Self {
             resolved,
             client,
@@ -1149,9 +1763,13 @@ impl ShellSession {
             limit,
             timeout,
             timing: false,
+            auto_refresh,
+            auto_refresh_hint_shown: false,
+            pending_auto_refresh: false,
             params: HashMap::new(),
             schema: None,
-            completion: Arc::new(RwLock::new(CompletionData::default())),
+            schema_unavailable: None,
+            completion: Arc::new(RwLock::new(initial_completion)),
             last_result: None,
             buffer: StatementBuffer::new(dialect),
             dialect,
@@ -1159,9 +1777,19 @@ impl ShellSession {
             out: out.clone(),
         };
         if let Err(error) = session.refresh_schema().await {
-            session.out.warn(&error.message);
+            session.warn_startup_refresh_failure(auto_refresh_requested, &error);
         }
         Ok(session)
+    }
+
+    fn warn_startup_refresh_failure(&self, auto_refresh_requested: bool, error: &Failure) {
+        if self.schema_unavailable.is_some() {
+            if auto_refresh_requested {
+                self.out.warn(SCHEMA_UNAVAILABLE_WARNING);
+            }
+        } else {
+            self.out.warn(&error.message);
+        }
     }
 
     fn dialect(&self) -> DialectConfig {
@@ -1218,6 +1846,14 @@ impl ShellSession {
         self.client.close().await;
     }
 
+    fn engine_name(&self) -> &'static str {
+        shell_engine_name(
+            self.resolved.parsed.protocol,
+            connection_uses_age(&self.resolved),
+            self.server_info.as_ref(),
+        )
+    }
+
     fn prompt_label(&self) -> String {
         let profile = self
             .resolved
@@ -1226,11 +1862,39 @@ impl ShellSession {
             .profile
             .as_deref()
             .unwrap_or("default");
-        format!(
-            "voyager[{}:{}]",
+        format_prompt_label(
             profile,
-            engine_label(self.resolved.parsed.protocol)
+            self.engine_name(),
+            self.tx.is_some(),
+            self.resolved.read_only,
         )
+    }
+
+    pub(crate) fn banner_text(&self) -> String {
+        let completion = self
+            .completion
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let server_version = self.server_info.as_ref().and_then(|info| {
+            info.version
+                .as_deref()
+                .or(info.agent.as_deref())
+                .filter(|version| !version.is_empty())
+        });
+        let schema = self.schema_unavailable.is_none().then_some((
+            completion.labels.len(),
+            completion.relationship_types.len(),
+            completion.properties.len(),
+        ));
+        banner_text(
+            self.out.settings().quiet,
+            env!("CARGO_PKG_VERSION"),
+            self.engine_name(),
+            server_version,
+            schema,
+        )
+        .unwrap_or_default()
     }
 
     async fn run_repl(&mut self) -> Result<(), Failure> {
@@ -1246,6 +1910,24 @@ impl ShellSession {
         );
         keybindings.add_binding(
             KeyModifiers::NONE,
+            KeyCode::Char(':'),
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![reedline::EditCommand::InsertChar(':')]),
+                ReedlineEvent::Menu("completion_menu".to_string()),
+            ]),
+        );
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+            keybindings.add_binding(
+                modifiers,
+                KeyCode::Char('$'),
+                ReedlineEvent::Multiple(vec![
+                    ReedlineEvent::Edit(vec![reedline::EditCommand::InsertChar('$')]),
+                    ReedlineEvent::Menu("completion_menu".to_string()),
+                ]),
+            );
+        }
+        keybindings.add_binding(
+            KeyModifiers::NONE,
             KeyCode::Left,
             ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Left]),
         );
@@ -1257,7 +1939,7 @@ impl ShellSession {
                 ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Right]),
             ]),
         );
-        let completion_menu = Box::new(ColumnarMenu::default().with_name("completion_menu"));
+        let completion_menu = Box::new(HidingColumnarMenu::new());
         let mut editor = Reedline::create()
             .with_completer(Box::new(ShellCompleter::new(
                 self.completion.clone(),
@@ -1307,10 +1989,10 @@ impl ShellSession {
                 }
             }
         }
-        let prompt = ShellPrompt {
-            label: self.prompt_label(),
-        };
         loop {
+            let prompt = ShellPrompt {
+                label: self.prompt_label(),
+            };
             match editor.read_line(&prompt) {
                 Ok(Signal::Success(line)) => {
                     if line.trim().is_empty() {
@@ -1351,6 +2033,9 @@ impl ShellSession {
         }
         for line in reply.stderr.lines() {
             self.out.err_line(line);
+        }
+        if !self.out.settings().quiet {
+            emit_dim_stderr(self.out(), &reply.stderr_dim);
         }
     }
 
@@ -1444,17 +2129,50 @@ impl ShellSession {
             ShellCommand::Timing(value) => {
                 match value.as_deref() {
                     None => {}
-                    Some("on") | Some("true") | Some("1") => self.timing = true,
-                    Some("off") | Some("false") | Some("0") => self.timing = false,
-                    Some(other) => {
-                        return ShellReply::error(&usage_error(format!(
-                            "timing expects on or off, not `{other}`"
-                        )));
-                    }
+                    Some(value) => match parse_toggle_arg(value) {
+                        Some(desired) => self.timing = desired,
+                        None => {
+                            return ShellReply::error(&usage_error(format!(
+                                "timing expects on or off, not `{value}`"
+                            )));
+                        }
+                    },
                 }
                 ShellReply::default().stdout(format!(
                     "timing: {}\n",
                     if self.timing { "on" } else { "off" }
+                ))
+            }
+            ShellCommand::AutoRefresh(value) => {
+                let desired = match value.as_deref() {
+                    None => None,
+                    Some(value) => match parse_toggle_arg(value) {
+                        Some(desired) => Some(desired),
+                        None => {
+                            return ShellReply::error(&usage_error(format!(
+                                "auto-refresh expects on or off, not `{value}`"
+                            )));
+                        }
+                    },
+                };
+                if desired == Some(true) && self.schema_unavailable.is_some() {
+                    self.auto_refresh = false;
+                    self.pending_auto_refresh = false;
+                    let mut reply = ShellReply::default().stdout("auto-refresh: off\n");
+                    if !self.out.settings().quiet {
+                        reply = reply.stderr(format!("warning: {SCHEMA_UNAVAILABLE_WARNING}"));
+                    }
+                    return reply;
+                }
+                if let Some(desired) = desired {
+                    self.auto_refresh = desired;
+                    if !desired {
+                        self.pending_auto_refresh = false;
+                    }
+                }
+                ShellReply::default().stdout(format!(
+                    "auto-refresh: {}\n",
+                    if self.auto_refresh { "on" } else { "off" }
                 ))
             }
             ShellCommand::Limit(value) => match value {
@@ -1495,7 +2213,7 @@ impl ShellSession {
                 }
                 Err(error) => ShellReply::error(&error),
             },
-            ShellCommand::Help => ShellReply::default().stdout(format!("{HELP_TEXT}\n")),
+            ShellCommand::Help => ShellReply::default().stdout(format!("{}\n", help_text())),
             ShellCommand::Quit => self.quit_reply(),
             ShellCommand::Usage(message) => ShellReply::error(&usage_error(message)),
             ShellCommand::Unknown(name) => ShellReply::error(&usage_error(format!(
@@ -1530,7 +2248,7 @@ impl ShellSession {
         ));
         text.push_str(&format!(
             "engine: {} ({} dialect)\n",
-            engine_label(self.resolved.parsed.protocol),
+            self.engine_name(),
             cfg.effective.dialect
         ));
         text.push_str(&format!("lexer: {}\n", lexer_label(self.dialect)));
@@ -1544,6 +2262,10 @@ impl ShellSession {
         text.push_str(&format!("read_only: {}\n", self.resolved.read_only));
         text.push_str(&format!("protected: {}\n", cfg.effective.protected));
         text.push_str(&format!("format: {}\n", format_name(self.format)));
+        text.push_str(&format!(
+            "auto-refresh: {}\n",
+            if self.auto_refresh { "on" } else { "off" }
+        ));
         text.push_str(&format!(
             "limit: {}\n",
             self.limit
@@ -1575,6 +2297,7 @@ impl ShellSession {
         };
         if text.eq_ignore_ascii_case("clear") || text == "{}" {
             self.params.clear();
+            self.sync_param_completion();
             return ShellReply::default().stdout("params: cleared\n");
         }
         let value: Value = match serde_json::from_str(&text) {
@@ -1592,7 +2315,21 @@ impl ShellSession {
             .into_iter()
             .map(|(name, value)| (name, ParamValue::Json(value)))
             .collect();
+        self.sync_param_completion();
         ShellReply::default().stdout(format!("params: {} key(s)\n", self.params.len()))
+    }
+
+    fn sync_param_completion(&self) {
+        let mut names = self
+            .params
+            .keys()
+            .filter(|name| voyager_lex::pg_params::is_parameter_name(name))
+            .cloned()
+            .collect::<Vec<_>>();
+        names.sort();
+        if let Ok(mut data) = self.completion.write() {
+            data.params = names;
+        }
     }
 
     async fn begin_transaction(&mut self) -> ShellReply {
@@ -1611,6 +2348,7 @@ impl ShellSession {
         match self.client.begin_transaction_with_options(&options).await {
             Ok(tx) => {
                 self.tx = Some(tx);
+                self.pending_auto_refresh = false;
                 self.reload_standard_conforming_strings().await;
                 ShellReply::default().stdout("transaction: open\n")
             }
@@ -1631,17 +2369,43 @@ impl ShellSession {
         };
         match tx.commit().await {
             Ok(summary) => {
-                self.tx = None;
-                self.reload_standard_conforming_strings().await;
-                ShellReply::default().stdout(format!(
+                let reply_text = format!(
                     "transaction: committed ({} nodes created, {} relationships created)\n",
                     summary.nodes_created, summary.relationships_created
-                ))
+                );
+                self.tx = None;
+                self.reload_standard_conforming_strings().await;
+                let pending = self.pending_auto_refresh;
+                self.pending_auto_refresh = false;
+                let mut reply = ShellReply::default().stdout(reply_text);
+                if pending && self.auto_refresh {
+                    let quiet = self.out.settings().quiet;
+                    let outcome = self.auto_refresh_after_change().await;
+                    reply = match outcome {
+                        AutoRefreshOutcome::Changed(line) => {
+                            if quiet {
+                                reply
+                            } else {
+                                reply.dim_line(line)
+                            }
+                        }
+                        AutoRefreshOutcome::Failed(message) => {
+                            if quiet {
+                                reply
+                            } else {
+                                reply.stderr(format!("warning: {message}"))
+                            }
+                        }
+                        AutoRefreshOutcome::Unchanged => reply,
+                    };
+                }
+                reply
             }
             Err(error) => {
                 let failure = net_failure("shell", error);
                 let rolled_back = tx.rollback().await.is_ok();
                 self.tx = None;
+                self.pending_auto_refresh = false;
                 self.reload_standard_conforming_strings().await;
                 ShellReply::error(&failure).stderr(if rolled_back {
                     "transaction: discarded and rolled back after the failed commit"
@@ -1656,6 +2420,7 @@ impl ShellSession {
         let Some(mut tx) = self.tx.take() else {
             return ShellReply::error(&usage_error("no open transaction"));
         };
+        self.pending_auto_refresh = false;
         match tx.rollback().await {
             Ok(()) => {
                 self.reload_standard_conforming_strings().await;
@@ -1665,6 +2430,40 @@ impl ShellSession {
                 let reply = ShellReply::error(&net_failure("shell", error));
                 self.reload_standard_conforming_strings().await;
                 reply
+            }
+        }
+    }
+
+    async fn auto_refresh_after_change(&mut self) -> AutoRefreshOutcome {
+        let before = self
+            .completion
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match self.refresh_schema().await {
+            Ok(()) => {
+                let after = self
+                    .completion
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                if before != after {
+                    AutoRefreshOutcome::Changed(format!(
+                        "schema refreshed: {} labels, {} relationship types, {} property keys",
+                        after.labels.len(),
+                        after.relationship_types.len(),
+                        after.properties.len()
+                    ))
+                } else {
+                    AutoRefreshOutcome::Unchanged
+                }
+            }
+            Err(error) => {
+                if self.schema_unavailable.is_some() {
+                    AutoRefreshOutcome::Failed(SCHEMA_UNAVAILABLE_WARNING.to_string())
+                } else {
+                    AutoRefreshOutcome::Failed(format!("auto-refresh failed: {}", error.message))
+                }
             }
         }
     }
@@ -1829,23 +2628,43 @@ impl ShellSession {
                 return reply;
             }
         };
+        let summary = result.summary.clone();
         let columns = result.columns.clone();
         let rows = result
             .result_rows
             .map(|rows| std::sync::Arc::try_unwrap(rows).unwrap_or_else(|rows| (*rows).clone()))
             .unwrap_or_default();
         self.out.clear_warnings();
-        let rendered = render_buffered_rows(&columns, &rows, self.format, self.limit, self.out());
-        let mut reply = ShellReply::default().stdout(rendered.text);
-        if self.timing {
+        let rendered =
+            if self.format == QueryFormat::Table && render::interactive_table_enabled(self.out()) {
+                render_shell_table(
+                    self.out(),
+                    &columns,
+                    &rows,
+                    self.limit,
+                    render::terminal_width(),
+                )
+            } else {
+                render_buffered_rows(&columns, &rows, self.format, self.limit, self.out()).text
+            };
+        let mut reply = ShellReply::default().stdout(rendered);
+        let mut stored_rows = rows;
+        if let Some(max_rows) = self.limit.and_then(|limit| usize::try_from(limit).ok()) {
+            stored_rows.truncate(max_rows);
+        }
+        let row_count = stored_rows.len();
+        if self.format == QueryFormat::Table && !self.out.settings().quiet {
+            let timing_ms = self
+                .timing
+                .then(|| started.elapsed().as_secs_f64() * 1000.0);
+            let footer = format_footer(row_count, &summary, timing_ms);
+            let styled = self.out.style_stdout(StyleRole::Dim, &footer);
+            reply = reply.stdout(format!("{styled}\n"));
+        } else if self.timing {
             reply = reply.stderr(format!(
                 "time: {:.3} ms",
                 started.elapsed().as_secs_f64() * 1000.0
             ));
-        }
-        let mut stored_rows = rows;
-        if let Some(max_rows) = self.limit.and_then(|limit| usize::try_from(limit).ok()) {
-            stored_rows.truncate(max_rows);
         }
         self.last_result = Some(LastResult {
             columns,
@@ -1854,6 +2673,45 @@ impl ShellSession {
         });
         if should_reload_standard_conforming_strings(statement, self.dialect()) {
             self.reload_standard_conforming_strings().await;
+        }
+        let schema_changed = statement_may_change_schema(
+            statement,
+            self.dialect(),
+            self.resolved.parsed.protocol == voyager_drivers::DatabaseProtocol::Postgres,
+        ) || summary_changes_schema(&summary);
+        if schema_changed {
+            if self.auto_refresh {
+                if self.tx.is_some() {
+                    self.pending_auto_refresh = true;
+                } else {
+                    let quiet = self.out.settings().quiet;
+                    let outcome = self.auto_refresh_after_change().await;
+                    reply = match outcome {
+                        AutoRefreshOutcome::Changed(line) => {
+                            if quiet {
+                                reply
+                            } else {
+                                reply.dim_line(line)
+                            }
+                        }
+                        AutoRefreshOutcome::Failed(message) => {
+                            if quiet {
+                                reply
+                            } else {
+                                reply.stderr(format!("warning: {message}"))
+                            }
+                        }
+                        AutoRefreshOutcome::Unchanged => reply,
+                    };
+                }
+            } else if !self.auto_refresh_hint_shown && self.schema_unavailable.is_none() {
+                self.auto_refresh_hint_shown = true;
+                if !self.out.settings().quiet {
+                    reply = reply.dim_line(
+                        "hint: schema may have changed; run :refresh or enable :auto-refresh (or pass --auto-refresh)",
+                    );
+                }
+            }
         }
         reply
     }
@@ -1871,23 +2729,49 @@ impl ShellSession {
             .ok_or_else(|| usage_error("schema is unavailable").with_command("shell"))
     }
 
+    fn note_schema_failure(&mut self, error: &Failure) {
+        if error.error_code == voyager_ogm::ErrorCode::UnsupportedFeature {
+            self.schema_unavailable = Some(error.message.clone());
+            self.auto_refresh = false;
+            self.pending_auto_refresh = false;
+        }
+    }
+
     async fn refresh_schema(&mut self) -> Result<(), Failure> {
-        let schema = voyager_drivers::introspect::introspect(
+        if let Some(message) = &self.schema_unavailable {
+            return Err(
+                Failure::new(voyager_ogm::ErrorCode::UnsupportedFeature, message.clone())
+                    .with_command("shell"),
+            );
+        }
+        let schema = match voyager_drivers::introspect::introspect(
             &self.resolved.parsed,
             &IntrospectOptions { sample_size: 0 },
         )
         .await
-        .map_err(|error| {
-            Failure::new(
-                error.code(),
-                format!(
-                    "cannot introspect schema: {}",
-                    voyager_drivers::introspect::describe_error(&error)
-                ),
-            )
-            .with_command("shell")
-        })?;
-        let data = CompletionData::from_schema(&schema);
+        {
+            Ok(schema) => schema,
+            Err(error) => {
+                let failure = Failure::new(
+                    error.code(),
+                    format!(
+                        "cannot introspect schema: {}",
+                        voyager_drivers::introspect::describe_error(&error)
+                    ),
+                )
+                .with_command("shell");
+                self.note_schema_failure(&failure);
+                return Err(failure);
+            }
+        };
+        let previous = self
+            .completion
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut data = CompletionData::from_schema(&schema);
+        data.keywords = previous.keywords;
+        data.params = previous.params;
         *self
             .completion
             .write()
@@ -1940,6 +2824,112 @@ impl ShellSession {
     }
 }
 
+enum AutoRefreshOutcome {
+    Unchanged,
+    Changed(String),
+    Failed(String),
+}
+
+fn tokens_may_change_schema(text: &str, dialect: DialectConfig) -> bool {
+    if first_statement_keyword(text, dialect).as_deref() == Some("EXPLAIN") {
+        return false;
+    }
+    let tokens = Lexer::new(text, dialect)
+        .filter(|token| !token.is_trivia())
+        .collect::<Vec<_>>();
+    tokens.iter().enumerate().any(|(index, token)| {
+        if token.kind != TokenKind::Ident {
+            return false;
+        }
+        if !matches!(
+            token.text(text).to_ascii_uppercase().as_str(),
+            "CREATE" | "MERGE" | "DROP" | "ALTER"
+        ) {
+            return false;
+        }
+        let previous = index.checked_sub(1).map(|previous| tokens[previous]);
+        let next = tokens.get(index + 1);
+        if previous.is_some_and(|previous| {
+            matches!(previous.kind, TokenKind::Dot | TokenKind::Colon)
+                || (previous.kind == TokenKind::Ident
+                    && previous.text(text).eq_ignore_ascii_case("AS"))
+        }) {
+            return false;
+        }
+        if next.is_some_and(|next| next.kind == TokenKind::Colon) {
+            return false;
+        }
+        true
+    })
+}
+
+fn statement_may_change_schema(text: &str, dialect: DialectConfig, postgres: bool) -> bool {
+    if first_statement_keyword(text, dialect).as_deref() == Some("EXPLAIN") {
+        return false;
+    }
+    if tokens_may_change_schema(text, dialect) {
+        return true;
+    }
+    if postgres {
+        let tokens = Lexer::new(text, dialect)
+            .filter(|token| !token.is_trivia())
+            .collect::<Vec<_>>();
+        for body in voyager_lex::pg_params::age_cypher_bodies(text, &tokens) {
+            if tokens_may_change_schema(body, DialectConfig::CYPHER_AGE_BODY) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn summary_changes_schema(summary: &voyager_drivers::QuerySummary) -> bool {
+    summary.labels_added > 0
+        || summary.indexes_added > 0
+        || summary.constraints_added > 0
+        || summary.nodes_created > 0
+        || summary.relationships_created > 0
+}
+
+fn format_footer(
+    rows: usize,
+    summary: &voyager_drivers::QuerySummary,
+    timing_ms: Option<f64>,
+) -> String {
+    let mut parts = vec![if rows == 1 {
+        "1 row".to_string()
+    } else {
+        format!("{rows} rows")
+    }];
+    for (label, count) in [
+        ("nodes created", summary.nodes_created),
+        ("relationships created", summary.relationships_created),
+        ("properties set", summary.properties_set),
+        ("labels added", summary.labels_added),
+        ("labels removed", summary.labels_removed),
+        ("nodes deleted", summary.nodes_deleted),
+        ("relationships deleted", summary.relationships_deleted),
+        ("indexes added", summary.indexes_added),
+        ("constraints added", summary.constraints_added),
+    ] {
+        if count > 0 {
+            parts.push(format!("{label}: {count}"));
+        }
+    }
+    if let Some(timing) = timing_ms {
+        parts.push(format!("time: {timing:.3} ms"));
+    }
+    parts.join(" | ")
+}
+
+fn emit_dim_stderr(out: &OutputWriter, text: &str) {
+    for line in text.lines() {
+        let safe = sanitize_terminal_text(line, false);
+        let styled = out.style_stderr(StyleRole::Dim, &safe);
+        write_stderr_line(out.settings().stderr_color, &styled);
+    }
+}
+
 fn ansi_enabled(out: &OutputWriter) -> bool {
     out.settings().stdout_color
 }
@@ -1987,4 +2977,45 @@ fn format_from_name(name: &str) -> Option<QueryFormat> {
             "csv" => Some(QueryFormat::Csv),
             _ => None,
         })
+}
+
+fn render_shell_table(
+    out: &OutputWriter,
+    columns: &[String],
+    rows: &[Vec<voyager_drivers::ResultValue>],
+    cap: Option<u64>,
+    width: usize,
+) -> String {
+    let mut seen = BTreeSet::new();
+    let mut renamed = false;
+    for column in columns {
+        if !seen.insert(column.as_str()) {
+            renamed = true;
+        }
+    }
+    if renamed {
+        out.warn("duplicate column names were disambiguated with numeric suffixes in JSON output");
+    }
+    let max_rows = cap.and_then(|cap| usize::try_from(cap).ok());
+    let truncated_limit = max_rows.is_some_and(|max| rows.len() > max);
+    let emitted = match max_rows {
+        Some(max) => rows.iter().take(max).collect::<Vec<_>>(),
+        None => rows.iter().collect::<Vec<_>>(),
+    };
+    let headers = columns.iter().map(String::as_str).collect::<Vec<_>>();
+    let cells = emitted
+        .iter()
+        .map(|row| row.iter().map(render::interactive_cell).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let rendered = render::render_interactive_table(out, &headers, &cells, width);
+    if truncated_limit {
+        out.warn_coded(
+            "ROW_LIMIT_REACHED",
+            &format!(
+                "output truncated at {} rows; use :limit 0 to read every row",
+                emitted.len()
+            ),
+        );
+    }
+    rendered.text
 }

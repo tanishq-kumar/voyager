@@ -97,6 +97,14 @@ pub struct RawUiSection {
     pub format: Option<String>,
 }
 
+/// Raw TOML layer for `[shell]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawShellSection {
+    /// Refresh schema autocomplete after schema-changing statements.
+    pub auto_refresh: Option<bool>,
+}
+
 /// Raw TOML layer for `[codegen]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +195,8 @@ pub struct RawVoyagerConfig {
     pub defaults: Option<RawDefaultsSection>,
     /// `[ui]` section.
     pub ui: Option<RawUiSection>,
+    /// `[shell]` section.
+    pub shell: Option<RawShellSection>,
     /// `[codegen]` section.
     pub codegen: Option<RawCodegenSection>,
     /// Named connection profiles `[profiles.<name>]`.
@@ -277,6 +287,13 @@ impl Default for UiSection {
             format: "text".to_string(),
         }
     }
+}
+
+/// Resolved `[shell]` settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellSection {
+    /// Refresh schema autocomplete after schema-changing statements.
+    pub auto_refresh: bool,
 }
 
 /// Resolved `[codegen]` settings.
@@ -436,6 +453,8 @@ pub struct ResolvedVoyagerConfig {
     pub defaults_dialect_explicit: bool,
     /// Resolved `[ui]` section.
     pub ui: UiSection,
+    /// Resolved `[shell]` section.
+    pub shell: ShellSection,
     /// Resolved `[codegen]` section.
     pub codegen: CodegenSection,
     /// All resolved named profiles.
@@ -1189,6 +1208,12 @@ fn merge_raw_config(base: &mut RawVoyagerConfig, higher: RawVoyagerConfig) {
         }
         if u.format.is_some() {
             dst.format = u.format;
+        }
+    }
+    if let Some(s) = higher.shell {
+        let dst = base.shell.get_or_insert_with(RawShellSection::default);
+        if s.auto_refresh.is_some() {
+            dst.auto_refresh = s.auto_refresh;
         }
     }
     if let Some(c) = higher.codegen {
@@ -1956,6 +1981,11 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
         )));
     }
 
+    let raw_shell = merged.shell.unwrap_or_default();
+    let shell = ShellSection {
+        auto_refresh: raw_shell.auto_refresh.unwrap_or(false),
+    };
+
     let raw_cg = merged.codegen.unwrap_or_default();
     let codegen = CodegenSection {
         output_dir: raw_cg
@@ -2207,6 +2237,7 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
         defaults,
         defaults_dialect_explicit,
         ui,
+        shell,
         codegen,
         profiles,
         warnings,

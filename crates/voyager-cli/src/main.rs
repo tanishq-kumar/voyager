@@ -322,8 +322,25 @@ enum Commands {
                       one entry, and statements that look like they contain credentials are not \
                       recorded.\n\n\
                       Meta-commands: :schema :labels :rels :indexes :profile :format :params \
-                      :begin :commit :rollback :compile :explain :timing :limit :export :refresh \
-                      :help :quit. Run :help inside the shell for usage. :compile applies the \
+                      :begin :commit :rollback :compile :explain :timing :limit :auto-refresh \
+                      :export :refresh :help :quit. Run :help inside the shell for usage. Typing \
+                      `:` or `$` offers context-aware suggestions (meta-commands with \
+                      descriptions, labels after `(n:`, relationship types after `-[r:`, \
+                      properties after `n.`, valid :params names after `$`, keywords elsewhere); \
+                      Right/End accept the inline hint, Tab opens or cycles the menu anywhere, \
+                      nothing is offered after a completed meta argument or on positional \
+                      placeholders, and suggestions stay out of strings and comments. The prompt \
+                      shows the detected engine (including `bolt` for an unrecognised Bolt \
+                      product) plus `[*]` for an open \
+                      transaction and `[ro]` for read-only sessions, and a two-line startup banner \
+                      on stderr (suppressed by -q) reports the version, engine, server version and \
+                      schema counts (or `schema: n/a` when introspection is unsupported); table \
+                      output also prints a compact footer (suppressed by -q). \
+                      --auto-refresh (or [shell] auto_refresh, or :auto-refresh on) \
+                      refreshes schema autocomplete after schema-changing statements, deferred to \
+                      :commit and dropped on :rollback inside a transaction; :timing and \
+                      :auto-refresh arguments are case-insensitive and unsupported introspection \
+                      keeps auto-refresh off with one warning. :compile applies the \
                       connected engine guards (detected Memgraph/FalkorDB product and FalkorDB \
                       graph module version) like exec --spec. Schema autocomplete uses catalog \
                       introspection with sample_size = 0 on connect and on :refresh, so it never \
@@ -815,17 +832,24 @@ async fn run_main() -> ExitCode {
         output_format == OutputFormat::Json,
     );
 
-    if let Err(failure) = validate_env_file(cli.env_file.as_ref()) {
-        let failure = failure.with_default_command(cli.command.label());
+    let command = cli.command.label();
+    let is_shell = matches!(&cli.command, Commands::Shell(_));
+    if let Err(mut failure) = validate_env_file(cli.env_file.as_ref()) {
+        failure = failure.with_default_command(command.as_str());
+        if is_shell {
+            failure.command = None;
+        }
         out.emit_failure(&failure);
         return ExitCode::from(failure.exit_code());
     }
 
-    let command = cli.command.label();
     match Box::pin(run(cli, &out)).await {
         Ok(()) => ExitCode::from(EXIT_SUCCESS),
-        Err(failure) => {
-            let failure = failure.with_default_command(command);
+        Err(mut failure) => {
+            failure = failure.with_default_command(command);
+            if is_shell {
+                failure.command = None;
+            }
             out.emit_failure(&failure);
             ExitCode::from(failure.exit_code())
         }

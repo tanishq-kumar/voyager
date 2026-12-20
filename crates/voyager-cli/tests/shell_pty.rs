@@ -68,6 +68,7 @@ struct PtyShell {
     dsr_answered: usize,
     data_dir: PathBuf,
     scratch: PathBuf,
+    stderr_path: Option<PathBuf>,
 }
 
 impl PtyShell {
@@ -87,6 +88,33 @@ impl PtyShell {
         extra_args: &[&str],
         extra_env: &[(&str, &str)],
     ) -> Self {
+        Self::spawn_inner(stub, name, term, extra_args, extra_env, false)
+    }
+
+    fn spawn_with_redirected_stderr(
+        stub: &StubRuntime,
+        name: &str,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Self {
+        Self::spawn_inner(
+            stub,
+            name,
+            Some("xterm-256color"),
+            extra_args,
+            extra_env,
+            true,
+        )
+    }
+
+    fn spawn_inner(
+        stub: &StubRuntime,
+        name: &str,
+        term: Option<&str>,
+        extra_args: &[&str],
+        extra_env: &[(&str, &str)],
+        redirect_stderr: bool,
+    ) -> Self {
         let scratch = scratch_dir(name);
         let home = scratch.join("home");
         let data = scratch.join("data");
@@ -101,13 +129,30 @@ impl PtyShell {
                 pixel_height: 0,
             })
             .expect("open pty");
-        let mut command = CommandBuilder::new(bin());
-        command.arg("shell");
-        command.arg("--uri");
-        command.arg(stub.uri());
-        for arg in extra_args {
-            command.arg(arg);
-        }
+        let stderr_path = redirect_stderr.then(|| scratch.join("stderr.txt"));
+        let mut command = if let Some(path) = &stderr_path {
+            let mut command = CommandBuilder::new("sh");
+            command.arg("-c");
+            command.arg(
+                "bin=\"$0\"; uri=\"$1\"; err=\"$2\"; shift 2; exec \"$bin\" shell --uri \"$uri\" \"$@\" 2>\"$err\"",
+            );
+            command.arg(bin());
+            command.arg(stub.uri());
+            command.arg(path);
+            for arg in extra_args {
+                command.arg(arg);
+            }
+            command
+        } else {
+            let mut command = CommandBuilder::new(bin());
+            command.arg("shell");
+            command.arg("--uri");
+            command.arg(stub.uri());
+            for arg in extra_args {
+                command.arg(arg);
+            }
+            command
+        };
         let home_text = home.to_string_lossy().to_string();
         let data_text = data.to_string_lossy().to_string();
         command.env("HOME", home_text.as_str());
@@ -162,17 +207,56 @@ impl PtyShell {
             dsr_answered: 0,
             data_dir: data,
             scratch,
+            stderr_path,
         };
-        assert!(
-            shell.wait_for_text_sequence_since(0, &[b"voyager[", b"> "], EXPECT_TIMEOUT),
-            "shell did not show a prompt: {}",
-            shell.output()
-        );
+        if shell.stderr_path.is_some() {
+            assert!(
+                shell.wait_for_stderr_file(&[b"voyager[", b"> "], EXPECT_TIMEOUT),
+                "shell did not show a prompt on stderr: {}",
+                shell.stderr_contents()
+            );
+        } else {
+            assert!(
+                shell.wait_for_text_sequence_since(0, &[b"voyager[", b"> "], EXPECT_TIMEOUT),
+                "shell did not show a prompt: {}",
+                shell.output()
+            );
+        }
         shell
+    }
+
+    fn wait_for_stderr_file(&mut self, needles: &[&[u8]], timeout: Duration) -> bool {
+        let Some(path) = self.stderr_path.clone() else {
+            return false;
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let plain = strip_escape_sequences(&bytes);
+            if needles
+                .iter()
+                .all(|needle| plain.windows(needle.len()).any(|window| window == *needle))
+            {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait = (deadline - now).min(Duration::from_millis(50));
+            let _ = self.pump(wait);
+        }
     }
 
     fn output(&self) -> String {
         String::from_utf8_lossy(&self.seen).into_owned()
+    }
+
+    fn stderr_contents(&self) -> String {
+        self.stderr_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default()
     }
 
     fn pump(&mut self, timeout: Duration) -> bool {
@@ -900,5 +984,157 @@ fn pty_ctrl_d_deletes_mid_line_char() {
     assert_eq!(
         history, "RETURN 12;\n",
         "edited statement was not saved exactly: {history:?}"
+    );
+}
+
+#[test]
+fn pty_meta_suggestions_open_on_colon_without_tab() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "colon-menu", &[], &[]);
+
+    let shown = shell.send_expect(b":", b":schema", EXPECT_TIMEOUT);
+    let shown_text = plain_text(&shown);
+    assert!(
+        shown_text.contains("print the cached live schema"),
+        "the meta-command menu did not show descriptions on `:`: {}",
+        shell.output()
+    );
+
+    let filtered = shell.send_expect(
+        b"p",
+        b"show the active connection and settings",
+        EXPECT_TIMEOUT,
+    );
+    assert!(
+        plain_text(&filtered).contains(":profile"),
+        "typing did not filter the meta-command menu: {}",
+        shell.output()
+    );
+
+    let mark = shell.seen.len();
+    shell.write_input(b"zz");
+    while shell.pump(Duration::from_millis(100)) {}
+    let after_empty = plain_text(&shell.seen[mark..]);
+    assert!(
+        !after_empty.contains("NO RECORDS FOUND"),
+        "the menu stayed visible with no matches: {}",
+        shell.output()
+    );
+
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_right_accepts_meta_inline_hint() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-hint-right", &[], &[]);
+
+    let hinted = shell.send_expect(b":he", b":help", EXPECT_TIMEOUT);
+    assert!(
+        has_sgr_hint_dim(&hinted),
+        "the meta-command inline hint was not dimmed: {}",
+        shell.output()
+    );
+    shell.submit(b"\x1b[C\r", b"Meta-commands:");
+    shell.quit();
+}
+
+#[test]
+fn pty_middle_delete_suppresses_meta_hint_until_growth() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-hint-middle-delete", &[], &[]);
+
+    shell.send_expect(b":he", b":help", EXPECT_TIMEOUT);
+    let _ = send_expect_settled(&mut shell, b"\x1b[D", b":he");
+    let after = send_expect_settled(&mut shell, b"\x1b[3~", b":h");
+    let plain = plain_text(&after);
+    assert!(
+        !plain.contains("elp"),
+        "middle-line delete redrew the meta hint: {plain:?}"
+    );
+    let regrown = shell.send_expect(b"e", b":help", EXPECT_TIMEOUT);
+    assert!(
+        has_sgr_hint_dim(&regrown),
+        "typing after a middle-line deletion lost the dim meta hint: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_banner_is_written_to_stderr_and_keeps_json_stdout_clean() {
+    let stub = StubRuntime::start();
+    let mut shell =
+        PtyShell::spawn_with_redirected_stderr(&stub, "banner-stderr", &["-f", "json"], &[]);
+
+    let stdout_before = plain_text(&shell.seen);
+    assert!(
+        !stdout_before.contains("type :help for commands"),
+        "banner was written to stdout: {stdout_before}"
+    );
+    assert!(
+        !stdout_before.contains("| server "),
+        "banner server line was written to stdout: {stdout_before}"
+    );
+    let stderr = shell.stderr_contents();
+    assert!(
+        stderr.contains("| neo4j | server ") && stderr.contains("type :help for commands"),
+        "banner was not written to stderr: {stderr:?}"
+    );
+
+    let result = shell.send_expect(b"RETURN 1 AS n;\r", b"\"columns\"", EXPECT_TIMEOUT);
+    let result_text = plain_text(&result);
+    assert!(
+        result_text.contains("{\"columns\":"),
+        "JSON result missing from stdout: {result_text}"
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_timeout_parse_failure_json_keeps_shell_command_context() {
+    let stub = StubRuntime::start();
+    let scratch = scratch_dir("timeout-json");
+    let home = scratch.join("home");
+    let data = scratch.join("data");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&data).expect("create data");
+    let stderr_path = scratch.join("stderr.json");
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 20,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open pty");
+    let mut command = CommandBuilder::new("sh");
+    command.arg("-c");
+    command.arg("exec \"$0\" shell --uri \"$1\" --timeout nope -f json 2>\"$2\"");
+    command.arg(bin());
+    command.arg(stub.uri());
+    command.arg(stderr_path.to_string_lossy().to_string());
+    command.env("HOME", home.to_string_lossy().to_string());
+    command.env("XDG_DATA_HOME", data.to_string_lossy().to_string());
+    command.env("TERM", "xterm-256color");
+    let mut child = pair.slave.spawn_command(command).expect("spawn shell");
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().expect("pty reader");
+    let mut bytes = Vec::new();
+    let _ = reader.read_to_end(&mut bytes);
+    let status = child.wait().expect("wait for shell");
+    let stderr = std::fs::read_to_string(&stderr_path).expect("read stderr");
+    assert_eq!(status.exit_code(), 2, "stderr: {stderr}");
+    let payload: serde_json::Value =
+        serde_json::from_str(stderr.trim()).expect("stderr is one JSON object");
+    assert_eq!(payload["code"], "INVALID_INPUT", "{stderr}");
+    assert_eq!(payload["context"]["command"], "shell", "{stderr}");
+    assert!(
+        payload["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--timeout")),
+        "{stderr}"
     );
 }
