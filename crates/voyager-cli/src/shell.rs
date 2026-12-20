@@ -5,11 +5,12 @@
 //! returned text. [`run_shell`] adds the reedline editor, history, completion
 //! and syntax highlighting on top of that processor.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use clap::ValueEnum as _;
@@ -806,6 +807,55 @@ fn meta_arg_options(name: &str) -> &'static [&'static str] {
     }
 }
 
+fn meta_prefix_match_count(trimmed: &str) -> usize {
+    META_COMMANDS
+        .iter()
+        .filter(|command| command.name.starts_with(trimmed) && command.name.len() > trimmed.len())
+        .count()
+}
+
+pub(super) fn meta_prefix_has_more(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with(':')
+        && !trimmed.contains(char::is_whitespace)
+        && !line.contains('\n')
+        && meta_prefix_match_count(trimmed) > 0
+}
+
+fn meta_arg_has_suggestions(trimmed: &str) -> bool {
+    let Some((name, rest)) = trimmed.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let Some(command) = meta_command(name) else {
+        return false;
+    };
+    let options = meta_arg_options(command.name);
+    if options.is_empty() {
+        return false;
+    }
+    let rest_trimmed = rest.trim_start();
+    if rest_trimmed.is_empty() {
+        return true;
+    }
+    if rest_trimmed
+        .chars()
+        .next_back()
+        .is_some_and(char::is_whitespace)
+        || rest_trimmed.split_whitespace().count() > 1
+    {
+        return false;
+    }
+    let (_, token) = match rest_trimmed.rsplit_once(char::is_whitespace) {
+        Some((before, last)) => (before, last),
+        None => ("", rest_trimmed),
+    };
+    let prefix = token.to_ascii_lowercase();
+    options.iter().any(|option| {
+        let lower = option.to_ascii_lowercase();
+        lower.starts_with(&prefix) && lower.len() > prefix.len()
+    })
+}
+
 /// Returns the dimmed inline hint remainder for the best meta-command match.
 pub(super) fn meta_command_hint(line: &str) -> Option<String> {
     if line.contains('\n') {
@@ -815,10 +865,14 @@ pub(super) fn meta_command_hint(line: &str) -> Option<String> {
     if !trimmed.starts_with(':') || trimmed.contains(char::is_whitespace) {
         return None;
     }
-    META_COMMANDS
+    let mut matches = META_COMMANDS
         .iter()
-        .find(|command| command.name.starts_with(trimmed) && command.name.len() > trimmed.len())
-        .map(|command| command.name[trimmed.len()..].to_string())
+        .filter(|command| command.name.starts_with(trimmed) && command.name.len() > trimmed.len());
+    let command = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(command.name[trimmed.len()..].to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1123,15 +1177,57 @@ impl Completer for ShellCompleter {
 
 struct HidingColumnarMenu {
     inner: ColumnarMenu,
-    explicit: bool,
+    explicit: Cell<bool>,
+    closed: Cell<bool>,
+    pending_deactivate: Cell<bool>,
+    hide_until_edit: Cell<bool>,
+    last_updated_line: RefCell<String>,
+    meta_state: Arc<Mutex<hinter::MetaHintState>>,
 }
 
 impl HidingColumnarMenu {
-    fn new() -> Self {
+    fn new(meta_state: Arc<Mutex<hinter::MetaHintState>>) -> Self {
         Self {
             inner: ColumnarMenu::default().with_name("completion_menu"),
-            explicit: false,
+            explicit: Cell::new(false),
+            closed: Cell::new(false),
+            pending_deactivate: Cell::new(false),
+            hide_until_edit: Cell::new(false),
+            last_updated_line: RefCell::new(String::new()),
+            meta_state,
         }
+    }
+
+    fn meta_suppressed(&self) -> bool {
+        self.meta_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .suppressed
+    }
+
+    fn flush_deactivate(&self, line: &str) -> bool {
+        if !self.pending_deactivate.get() {
+            return false;
+        }
+        self.pending_deactivate.set(false);
+        let line_changed = line != *self.last_updated_line.borrow();
+        let values = self.inner.get_values();
+        let meta_selection = line_changed
+            && line.trim_start().starts_with(':')
+            && line.trim_start().contains(char::is_whitespace)
+            && values
+                .iter()
+                .any(|suggestion| suggestion.value.starts_with(':'));
+        self.explicit.set(false);
+        if meta_selection {
+            // Selecting a meta-command leaves the menu hidden until the next
+            // edit, which then opens the argument suggestions.
+            self.hide_until_edit.set(true);
+            self.last_updated_line.replace(line.to_string());
+        } else {
+            self.closed.set(true);
+        }
+        true
     }
 }
 
@@ -1140,30 +1236,112 @@ impl Menu for HidingColumnarMenu {
         self.inner.settings()
     }
 
+    fn indicator(&self) -> &str {
+        if self.closed.get() || self.pending_deactivate.get() || self.hide_until_edit.get() {
+            return "> ";
+        }
+        let line = self
+            .meta_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .line
+            .clone();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with(':') && !line.contains('\n') {
+            if trimmed.contains(char::is_whitespace) {
+                return if meta_arg_has_suggestions(trimmed) {
+                    "| "
+                } else {
+                    "> "
+                };
+            }
+            let matches = meta_prefix_match_count(trimmed);
+            if matches == 0 {
+                return "> ";
+            }
+            if matches == 1 && !self.explicit.get() && !self.meta_suppressed() {
+                return "> ";
+            }
+            return "| ";
+        }
+        "| "
+    }
+
     fn is_active(&self) -> bool {
-        if !self.inner.is_active() {
+        if self.closed.get() || !self.inner.is_active() {
             return false;
         }
+        let line = self
+            .meta_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .line
+            .clone();
+        if self.flush_deactivate(&line) {
+            return false;
+        }
+        if self.hide_until_edit.get() {
+            if line == *self.last_updated_line.borrow() {
+                return false;
+            }
+            self.hide_until_edit.set(false);
+            if !line.trim_start().starts_with(':') {
+                self.closed.set(true);
+                return false;
+            }
+        }
+        let suppressed = self.meta_suppressed();
+        let meta_line = line.trim_start().starts_with(':') && !line.contains('\n');
         let values = self.inner.get_values();
+        if meta_line && line != *self.last_updated_line.borrow() {
+            if line.trim_start().contains(char::is_whitespace) {
+                return true;
+            }
+            if suppressed && meta_prefix_has_more(&line) {
+                return true;
+            }
+        }
         if values.is_empty() {
             return false;
         }
         // A single meta-command match is shown as the inline hint instead of
-        // keeping a one-item menu open, unless the menu was opened explicitly
-        // (Tab) so quick completion still replaces the buffer.
-        if values.len() == 1 && !self.explicit && values[0].value.starts_with(':') {
-            return false;
+        // keeping a one-item menu open, unless the hint is suppressed after a
+        // deletion (the menu list stays visible) or the menu was opened
+        // explicitly (Tab) so quick completion still replaces the buffer.
+        if values.len() == 1 && values[0].value.starts_with(':') && !self.explicit.get() {
+            return meta_line && suppressed && meta_prefix_has_more(&line);
         }
         true
     }
 
     fn menu_event(&mut self, event: MenuEvent) {
         match &event {
-            MenuEvent::Activate(_) => self.explicit = true,
-            MenuEvent::Edit(_) | MenuEvent::Deactivate => self.explicit = false,
-            _ => {}
+            MenuEvent::Activate(_) => {
+                self.closed.set(false);
+                self.pending_deactivate.set(false);
+                self.hide_until_edit.set(false);
+                self.explicit.set(true);
+                self.inner.menu_event(event);
+            }
+            MenuEvent::Deactivate => {
+                if !self.closed.get() {
+                    self.pending_deactivate.set(true);
+                }
+            }
+            MenuEvent::Edit(_) => {
+                self.explicit.set(false);
+                if self.pending_deactivate.get() {
+                    // Engine deactivates on Backspace before sending this edit;
+                    // keep the menu open and force values to be recomputed.
+                    self.pending_deactivate.set(false);
+                    self.hide_until_edit.set(false);
+                    self.inner.menu_event(MenuEvent::Edit(false));
+                } else {
+                    self.inner.menu_event(event);
+                }
+            }
+            _ => self.inner.menu_event(event),
         }
-        self.inner.menu_event(event);
     }
 
     fn can_quick_complete(&self) -> bool {
@@ -1182,6 +1360,8 @@ impl Menu for HidingColumnarMenu {
 
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
         self.inner.update_values(editor, completer);
+        self.last_updated_line
+            .replace(editor.get_buffer().to_string());
     }
 
     fn update_working_details(
@@ -1190,8 +1370,15 @@ impl Menu for HidingColumnarMenu {
         completer: &mut dyn Completer,
         painter: &Painter,
     ) {
+        let current = editor.get_buffer().to_string();
+        if current != *self.last_updated_line.borrow() {
+            self.inner.update_values(editor, completer);
+            self.last_updated_line.replace(current);
+        }
         self.inner
             .update_working_details(editor, completer, painter);
+        self.last_updated_line
+            .replace(editor.get_buffer().to_string());
     }
 
     fn replace_in_buffer(&self, editor: &mut Editor) {
@@ -1939,7 +2126,8 @@ impl ShellSession {
                 ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Right]),
             ]),
         );
-        let completion_menu = Box::new(HidingColumnarMenu::new());
+        let meta_state = Arc::new(Mutex::new(hinter::MetaHintState::default()));
+        let completion_menu = Box::new(HidingColumnarMenu::new(meta_state.clone()));
         let mut editor = Reedline::create()
             .with_completer(Box::new(ShellCompleter::new(
                 self.completion.clone(),
@@ -1955,7 +2143,9 @@ impl ShellSession {
                 ),
                 self.shared_dialect.clone(),
             )))
-            .with_hinter(Box::new(hinter::HistoryHinter::new()))
+            .with_hinter(Box::new(hinter::HistoryHinter::with_state(Some(
+                meta_state,
+            ))))
             .with_validator(Box::new(StatementValidator::new(
                 self.shared_dialect.clone(),
             )))

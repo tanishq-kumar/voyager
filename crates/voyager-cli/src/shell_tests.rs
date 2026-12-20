@@ -1282,6 +1282,8 @@ fn meta_completion_and_hint_are_case_sensitive_like_parsing() {
     ));
     assert_eq!(meta_command_hint(":he").as_deref(), Some("lp"));
     assert_eq!(meta_command_hint(":HE"), None);
+    assert_eq!(meta_command_hint(":p"), None);
+    assert_eq!(meta_command_hint(":"), None);
 }
 
 #[test]

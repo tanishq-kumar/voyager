@@ -1,7 +1,17 @@
 //! History hinter that suppresses hints after a deletion.
 
+use std::sync::{Arc, Mutex};
+
 use nu_ansi_term::Style;
 use reedline::{DefaultHinter, Hinter, History};
+
+/// State shared with the completion menu so it can tell whether the inline meta
+/// hint is currently visible or suppressed after a deletion.
+#[derive(Debug, Default)]
+pub(super) struct MetaHintState {
+    pub(super) line: String,
+    pub(super) suppressed: bool,
+}
 
 /// Wraps [`DefaultHinter`] so a history hint is not redrawn right after text
 /// is removed. Suppression lasts until the line grows again; moving the cursor
@@ -11,10 +21,16 @@ pub(super) struct HistoryHinter {
     previous_line: String,
     suppressed: bool,
     meta_hint: String,
+    state: Option<Arc<Mutex<MetaHintState>>>,
 }
 
 impl HistoryHinter {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::with_state(None)
+    }
+
+    pub(super) fn with_state(state: Option<Arc<Mutex<MetaHintState>>>) -> Self {
         Self {
             inner: DefaultHinter::default()
                 .with_min_chars(2)
@@ -22,6 +38,18 @@ impl HistoryHinter {
             previous_line: String::new(),
             suppressed: false,
             meta_hint: String::new(),
+            state,
+        }
+    }
+
+    fn publish(&self, line: &str) {
+        if let Some(state) = &self.state {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.line.clear();
+            state.line.push_str(line);
+            state.suppressed = self.suppressed;
         }
     }
 }
@@ -44,7 +72,7 @@ impl Hinter for HistoryHinter {
         }
         self.previous_line.clear();
         self.previous_line.push_str(line);
-        if line.trim_start().starts_with(':') {
+        let result = if line.trim_start().starts_with(':') {
             let meta_hint = if self.suppressed || pos < line.len() || line.contains('\n') {
                 String::new()
             } else {
@@ -53,28 +81,33 @@ impl Hinter for HistoryHinter {
             if !meta_hint.is_empty() {
                 let _ = self.inner.handle("", pos, history, use_ansi_coloring, cwd);
                 self.meta_hint = meta_hint;
-                return if use_ansi_coloring {
+                if use_ansi_coloring {
                     Style::new().dimmed().paint(&self.meta_hint).to_string()
                 } else {
                     self.meta_hint.clone()
-                };
+                }
+            } else {
+                self.meta_hint.clear();
+                if self.suppressed || pos < line.len() || line.contains('\n') {
+                    let _ = self.inner.handle("", pos, history, use_ansi_coloring, cwd);
+                    String::new()
+                } else {
+                    self.inner
+                        .handle(line, pos, history, use_ansi_coloring, cwd)
+                }
             }
+        } else {
             self.meta_hint.clear();
-            if self.suppressed || pos < line.len() || line.contains('\n') {
+            if self.suppressed {
                 let _ = self.inner.handle("", pos, history, use_ansi_coloring, cwd);
-                return String::new();
+                String::new()
+            } else {
+                self.inner
+                    .handle(line, pos, history, use_ansi_coloring, cwd)
             }
-            return self
-                .inner
-                .handle(line, pos, history, use_ansi_coloring, cwd);
-        }
-        self.meta_hint.clear();
-        if self.suppressed {
-            let _ = self.inner.handle("", pos, history, use_ansi_coloring, cwd);
-            return String::new();
-        }
-        self.inner
-            .handle(line, pos, history, use_ansi_coloring, cwd)
+        };
+        self.publish(line);
+        result
     }
 
     fn complete_hint(&self) -> String {

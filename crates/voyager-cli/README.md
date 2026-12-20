@@ -532,11 +532,16 @@ split or merged. Raw statements run the same protected and read-only governance
 as `exec` before execution, including inside transactions, and
 `:explain --analyze` keeps the fail-closed check described for `voyager explain`.
 Typing `:` at the start of a line opens the meta-command menu with a one-line
-description for each command; it filters as you type, hides itself when nothing
-matches, and when one command matches shows the rest as a dimmed inline hint that
-Right and End accept. Meta-command matching is case-sensitive like command parsing.
+description for each command; it filters as you type and stays open on Backspace
+while the line is still a meta-command or argument prefix (it closes when `:` is
+deleted, Esc is pressed, or nothing matches). After a deletion the dimmed inline
+hint stays suppressed until the line grows again, while the menu list itself
+remains. When one command matches (and its inline hint is visible) the rest shows
+as a dimmed inline hint that Right and End accept. Meta-command matching is
+case-sensitive like command parsing.
 Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, `csv`;
-`:timing ` lists `on`, `off`), and nothing is suggested after a completed argument.
+`:timing ` and `:auto-refresh ` list `on`, `off`), and nothing is suggested after a
+completed argument.
 `:timing` and `:auto-refresh` accept `on`/`off` (and `true`/`false`/`1`/`0`) in
 any case. A line starting with `:` that has no meta-command hint falls back to
 history hints, still with deletion suppression.

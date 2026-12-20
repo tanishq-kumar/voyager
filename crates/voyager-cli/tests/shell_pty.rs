@@ -1138,3 +1138,205 @@ fn pty_timeout_parse_failure_json_keeps_shell_command_context() {
         "{stderr}"
     );
 }
+
+fn type_meta_prefix(shell: &mut PtyShell, prefix: &str) {
+    let mut typed = String::new();
+    for ch in prefix.chars() {
+        typed.push(ch);
+        shell.send_expect(ch.to_string().as_bytes(), typed.as_bytes(), EXPECT_TIMEOUT);
+    }
+}
+
+#[test]
+fn pty_backspace_keeps_meta_menu_open_and_refilters() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-backspace-menu", &[], &[]);
+
+    shell.send_expect(b":", b":schema", EXPECT_TIMEOUT);
+    let filtered = shell.send_expect(b"p", b":params", EXPECT_TIMEOUT);
+    let filtered_text = plain_text(&filtered);
+    assert!(
+        filtered_text.contains(":profile") && filtered_text.contains(":params"),
+        "typing did not filter the meta menu: {}",
+        shell.output()
+    );
+
+    let back = shell.send_expect(b"\x7f", b":quit", EXPECT_TIMEOUT);
+    let back_text = plain_text(&back);
+    assert!(
+        back_text.contains(":schema")
+            && back_text.contains(":auto-refresh")
+            && back_text.contains(":quit"),
+        "Backspace closed the meta menu instead of re-filtering: {}",
+        shell.output()
+    );
+
+    let empty = send_expect_settled(&mut shell, b"\x7f", b"voyager[default:neo4j]> ");
+    assert!(
+        !plain_text(&empty).contains(":schema"),
+        "deleting the colon did not close the meta menu: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_single_meta_match_after_backspace_keeps_menu_list() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-single-delete-menu", &[], &[]);
+
+    let hinted = shell.send_expect(b":au", b"to-refresh", EXPECT_TIMEOUT);
+    assert!(
+        has_sgr_hint_dim(&hinted),
+        "single-match meta hint was not dimmed: {}",
+        shell.output()
+    );
+    let after = shell.send_expect(
+        b"\x7f",
+        b"show or toggle automatic schema refresh",
+        EXPECT_TIMEOUT,
+    );
+    assert!(
+        !has_sgr_hint_dim(&after),
+        "Backspace redrew the meta inline hint after a deletion: {}",
+        shell.output()
+    );
+    let after_text = plain_text(&after);
+    assert!(
+        after_text.contains(":auto-refresh")
+            && after_text.contains("show or toggle automatic schema refresh"),
+        "Backspace hid the single-match menu list: {}",
+        shell.output()
+    );
+
+    let regrown = shell.send_expect(b"u", b":au", EXPECT_TIMEOUT);
+    assert!(
+        has_sgr_hint_dim(&regrown),
+        "typing after deletion did not restore the dim meta hint: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_format_argument_menu_survives_slow_typing_and_backspace() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "format-args-menu", &[], &[]);
+
+    shell.send_expect(b":", b":schema", EXPECT_TIMEOUT);
+    type_meta_prefix(&mut shell, "format");
+    let opened =
+        shell.send_expect_all(b" ", &[b"table", b"json", b"jsonl", b"csv"], EXPECT_TIMEOUT);
+    assert!(
+        plain_text(&opened).contains("table"),
+        "typing a space after :format did not open argument suggestions: {}",
+        shell.output()
+    );
+
+    let filtered = shell.send_expect(b"j", b"jsonl", EXPECT_TIMEOUT);
+    let filtered_text = plain_text(&filtered);
+    assert!(
+        filtered_text.contains("json") && !filtered_text.contains("table"),
+        "typing j did not filter the argument menu: {}",
+        shell.output()
+    );
+
+    let back = shell.send_expect(b"\x7f", b"table", EXPECT_TIMEOUT);
+    let back_text = plain_text(&back);
+    assert!(
+        back_text.contains("table")
+            && back_text.contains("json")
+            && back_text.contains("jsonl")
+            && back_text.contains("csv"),
+        "Backspace did not re-filter the argument menu: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_auto_refresh_arguments_open_after_slow_typing_and_select() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "auto-refresh-args-menu", &[], &[]);
+
+    shell.send_expect(b":", b":schema", EXPECT_TIMEOUT);
+    type_meta_prefix(&mut shell, "auto-refresh");
+    let opened = shell.send_expect_all(b" ", &[b"on", b"off"], EXPECT_TIMEOUT);
+    let opened_text = plain_text(&opened);
+    assert!(
+        opened_text.contains("on") && opened_text.contains("off"),
+        "typing a space after :auto-refresh did not open on/off suggestions: {}",
+        shell.output()
+    );
+
+    let selected = shell.send_expect(b"\r", b":auto-refresh on", EXPECT_TIMEOUT);
+    assert!(
+        plain_text(&selected).contains(":auto-refresh on"),
+        "selecting an auto-refresh argument changed the command text: {}",
+        shell.output()
+    );
+    let submitted = shell.submit(b"\r", b"auto-refresh: on");
+    assert!(
+        plain_text(&submitted).contains("auto-refresh: on"),
+        "selected auto-refresh argument was not submitted: {}",
+        shell.output()
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_auto_refresh_hyphen_hint_right_accept_opens_arguments() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "auto-refresh-hyphen-hint", &[], &[]);
+
+    let hinted = shell.send_expect(b":auto-", b"refresh", EXPECT_TIMEOUT);
+    assert!(
+        has_sgr_hint_dim(&hinted),
+        "the :auto- inline hint was not dimmed: {}",
+        shell.output()
+    );
+    let accepted = shell.send_expect(b"\x1b[C", b":auto-refresh", EXPECT_TIMEOUT);
+    assert!(
+        !plain_text(&accepted).contains(":auto-refresh-")
+            && !plain_text(&accepted).contains(":auto-auto"),
+        "Right duplicated the hyphenated command text: {}",
+        shell.output()
+    );
+    let opened = shell.send_expect_all(b" ", &[b"on", b"off"], EXPECT_TIMEOUT);
+    assert!(
+        plain_text(&opened).contains("off"),
+        "space after an accepted :auto-refresh hint did not offer on/off: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_auto_refresh_selected_from_full_menu_inserts_command_once() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "auto-refresh-menu-select", &[], &[]);
+
+    shell.send_expect(b":", b":schema", EXPECT_TIMEOUT);
+    for _ in 0..14 {
+        send_expect_settled(&mut shell, b"\t", b":schema");
+    }
+    let selected = shell.send_expect(b"\r", b":auto-refresh ", EXPECT_TIMEOUT);
+    let selected_text = plain_text(&selected);
+    assert!(
+        selected_text.contains(":auto-refresh ") && !selected_text.contains(":auto-refresh-auto"),
+        "selecting :auto-refresh from the menu inserted wrong text: {}",
+        shell.output()
+    );
+    let filtered = shell.send_expect(b"o", b"off", EXPECT_TIMEOUT);
+    assert!(
+        plain_text(&filtered).contains("on"),
+        "editing after selecting :auto-refresh did not show its arguments: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
