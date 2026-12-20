@@ -8,6 +8,8 @@ use crate::error::Failure;
 use crate::output::OutputWriter;
 use voyager_ogm::diagnostics::{DIAGNOSTICS, DiagnosticEntry, REGISTRY_RETIRED, REGISTRY_VERSION};
 
+const ERRORS_TABLE_HINT: &str = "cells truncated; use --format json";
+
 #[derive(Args, Debug)]
 #[command(after_help = crate::EXIT_HELP)]
 pub(crate) struct ErrorsArgs {
@@ -62,7 +64,11 @@ pub(crate) fn run_errors(args: ErrorsArgs, out: &OutputWriter) -> Result<(), Fai
                         ]
                     })
                     .collect();
-                out.table(&["Code", "Severity", "Area", "Cause", "Summary"], &rows);
+                out.table_fitted(
+                    &["Code", "Severity", "Area", "Cause", "Summary"],
+                    &rows,
+                    ERRORS_TABLE_HINT,
+                );
             }
         }
         return Ok(());
@@ -101,7 +107,7 @@ pub(crate) fn run_errors(args: ErrorsArgs, out: &OutputWriter) -> Result<(), Fai
             if !trimmed_example.is_empty() {
                 rows.push(("example", trimmed_example.to_string()));
             }
-            out.kv_block(&rows);
+            out.kv_block_fitted(&rows, ERRORS_TABLE_HINT);
         }
     }
     Ok(())

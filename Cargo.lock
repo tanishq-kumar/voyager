@@ -2887,6 +2887,7 @@ dependencies = [
  "reedline",
  "serde",
  "serde_json",
+ "terminal_size",
  "tokio",
  "tracing",
  "unicode-width",

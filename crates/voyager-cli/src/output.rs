@@ -14,6 +14,10 @@ use clap::ValueEnum;
 use serde_json::{Value, json};
 
 use crate::error::{EXIT_CANCELLED, Failure};
+use crate::table_fit::{
+    display_width, expand_tabs, fit_table_columns, pad_right, terminal_width,
+    truncate_with_ellipsis,
+};
 use crate::{OutputFormat, render_json};
 
 /// Serializes writes that may clear or redraw the active spinner line.
@@ -116,6 +120,7 @@ pub(crate) struct OutputSettings {
     pub(crate) stdout_color: bool,
     pub(crate) stderr_color: bool,
     pub(crate) interactive: bool,
+    pub(crate) non_interactive: bool,
     pub(crate) yes: bool,
     pub(crate) quiet: bool,
     pub(crate) show_spinners: bool,
@@ -161,6 +166,7 @@ impl OutputSettings {
             stdout_color,
             stderr_color,
             interactive,
+            non_interactive,
             yes,
             quiet,
             show_spinners,
@@ -414,9 +420,39 @@ impl OutputWriter {
         self.stdout_str(&out);
     }
 
+    /// Renders a key/value block, fitted to the terminal width on a colour TTY.
+    pub(crate) fn kv_block_fitted(&self, rows: &[(&str, String)], hint: &str) {
+        if self.fit_tables_on_terminal() {
+            let string_rows: Vec<Vec<String>> = rows
+                .iter()
+                .map(|(k, v)| vec![(*k).to_string(), v.clone()])
+                .collect();
+            let rendered = render_unicode_table_fitted(
+                &["Field", "Value"],
+                &string_rows,
+                self.settings.stdout_color,
+                terminal_width(),
+                hint,
+            );
+            self.stdout_str(&rendered);
+            return;
+        }
+        self.kv_block(rows);
+    }
+
     pub(crate) fn table(&self, headers: &[&str], rows: &[Vec<String>]) {
         let rendered = self.render_table(headers, rows);
         self.stdout_str(&rendered);
+    }
+
+    /// Renders and writes a table, fitted to the terminal width on a colour TTY.
+    pub(crate) fn table_fitted(&self, headers: &[&str], rows: &[Vec<String>], hint: &str) {
+        let rendered = self.render_table_fitted(headers, rows, hint);
+        self.stdout_str(&rendered);
+    }
+
+    fn fit_tables_on_terminal(&self) -> bool {
+        self.settings.stdout_tty && self.settings.stdout_color && !self.settings.non_interactive
     }
 
     /// Renders a table using the active TTY and color rules without writing it.
@@ -425,6 +461,28 @@ impl OutputWriter {
             render_unicode_table(headers, rows, self.settings.stdout_color)
         } else {
             render_plain_table(headers, rows, self.settings.stdout_color)
+        }
+    }
+
+    /// Renders a table fitted to the terminal width on a colour TTY; piped,
+    /// `--non-interactive`, `NO_COLOR` and color-disabled output keeps the
+    /// shared renderer byte-for-byte.
+    pub(crate) fn render_table_fitted(
+        &self,
+        headers: &[&str],
+        rows: &[Vec<String>],
+        hint: &str,
+    ) -> String {
+        if self.fit_tables_on_terminal() {
+            render_unicode_table_fitted(
+                headers,
+                rows,
+                self.settings.stdout_color,
+                terminal_width(),
+                hint,
+            )
+        } else {
+            self.render_table(headers, rows)
         }
     }
 
@@ -535,19 +593,6 @@ fn sanitize_table_rows(headers: &[&str], rows: &[Vec<String>]) -> (Vec<String>, 
     (headers, rows)
 }
 
-fn display_width(text: &str) -> usize {
-    unicode_width::UnicodeWidthStr::width(text)
-}
-
-fn pad_right(text: &str, width: usize) -> String {
-    let w = display_width(text);
-    if w >= width {
-        text.to_string()
-    } else {
-        format!("{text}{}", " ".repeat(width - w))
-    }
-}
-
 fn cell_lines(cell: &str) -> Vec<&str> {
     cell.split('\n').collect()
 }
@@ -630,6 +675,103 @@ fn render_unicode_table(headers: &[&str], rows: &[Vec<String>], color: bool) -> 
         }
     }
     out.push_str(&border('└', '┴', '┘'));
+    out
+}
+
+fn render_unicode_table_fitted(
+    headers: &[&str],
+    rows: &[Vec<String>],
+    color: bool,
+    width: usize,
+    hint: &str,
+) -> String {
+    if headers.is_empty() {
+        return String::new();
+    }
+    let (headers, rows) = sanitize_table_rows(headers, rows);
+    let headers: Vec<String> = headers.iter().map(|header| expand_tabs(header)).collect();
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|cell| expand_tabs(cell)).collect())
+        .collect();
+    let width = width.max(1);
+    if width < 5 {
+        return format!("{}\n", truncate_with_ellipsis("…", width));
+    }
+    let total_columns = headers.len();
+    let natural = (0..total_columns)
+        .map(|index| {
+            let header_width = display_width(&headers[index]);
+            rows.iter()
+                .map(|row| row.get(index).map(|cell| display_width(cell)).unwrap_or(0))
+                .fold(header_width, usize::max)
+        })
+        .collect::<Vec<_>>();
+    let (widths, dropped_columns) = fit_table_columns(&natural, width);
+    let column_count = widths.len();
+    let mut truncated = dropped_columns > 0;
+    let mut out = String::new();
+
+    let border = |left: char, mid: char, right: char| -> String {
+        let mut line = String::new();
+        line.push(left);
+        for (index, column_width) in widths.iter().enumerate() {
+            if index > 0 {
+                line.push(mid);
+            }
+            for _ in 0..(*column_width + 2) {
+                line.push('─');
+            }
+        }
+        line.push(right);
+        line.push('\n');
+        line
+    };
+
+    out.push_str(&border('┌', '┬', '┐'));
+    out.push('│');
+    for (index, header) in headers[..column_count].iter().enumerate() {
+        let fitted = truncate_with_ellipsis(header, widths[index]);
+        if fitted != *header {
+            truncated = true;
+        }
+        let padded = pad_right(&fitted, widths[index]);
+        let styled = apply_style(color, StyleRole::Heading, &padded);
+        let _ = write!(out, " {styled} │");
+    }
+    out.push('\n');
+    out.push_str(&border('├', '┼', '┤'));
+
+    for row in &rows {
+        out.push('│');
+        for (index, column_width) in widths.iter().enumerate() {
+            let cell = row.get(index).map(String::as_str).unwrap_or("");
+            let fitted = truncate_with_ellipsis(cell, *column_width);
+            if fitted != cell {
+                truncated = true;
+            }
+            let padded = pad_right(&fitted, *column_width);
+            let styled = if index == 0 {
+                apply_style(color, StyleRole::Key, &padded)
+            } else {
+                padded
+            };
+            let _ = write!(out, " {styled} │");
+        }
+        out.push('\n');
+    }
+    out.push_str(&border('└', '┴', '┘'));
+    if dropped_columns > 0 {
+        let note = format!("… {dropped_columns} more columns");
+        let note = truncate_with_ellipsis(&note, width);
+        out.push_str(&apply_style(color, StyleRole::Dim, &note));
+        out.push('\n');
+    }
+    if truncated {
+        let hint = truncate_with_ellipsis(hint, width);
+        out.push_str(&apply_style(color, StyleRole::Dim, &hint));
+        out.push('\n');
+    }
     out
 }
 
@@ -751,5 +893,100 @@ impl Drop for SpinnerGuard {
             let _ = handle.join();
         }
         SPINNER_ACTIVE.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use unicode_width::UnicodeWidthStr as _;
+
+    use super::*;
+
+    const EXEC_HINT: &str = "cells truncated; use --format json or --output <file>";
+
+    fn settings(tty: bool, color: bool, non_interactive: bool) -> OutputSettings {
+        let mut settings = OutputSettings::resolve(
+            OutputFormat::Text,
+            ColorChoice::Never,
+            non_interactive,
+            false,
+            true,
+            Some(false),
+        );
+        settings.stdout_tty = tty;
+        settings.stdout_color = color;
+        settings.non_interactive = non_interactive;
+        settings
+    }
+
+    #[test]
+    fn fitted_unicode_table_truncates_cells_headers_and_hint_to_width() {
+        let headers = ["a_very_long_header", "age"];
+        let rows = vec![vec![
+            "a very long cell value that would wrap the terminal".to_string(),
+            "30".to_string(),
+        ]];
+        for width in [12, 20, 40, 60] {
+            let rendered = render_unicode_table_fitted(&headers, &rows, false, width, EXEC_HINT);
+            for line in rendered.lines() {
+                assert!(
+                    line.width() <= width,
+                    "width {width} overflowed ({}): {line:?}",
+                    line.width()
+                );
+            }
+            assert!(rendered.contains('…'), "width {width}: {rendered}");
+            assert!(
+                rendered.contains("cells truncated") || width < EXEC_HINT.width(),
+                "width {width}: missing hint in:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains(&rows[0][0]),
+                "width {width}: full cell leaked:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn fitted_unicode_table_drops_trailing_columns_when_too_narrow() {
+        let headers = ["first", "second", "third", "fourth", "fifth"];
+        let rows = vec![vec![
+            "one".to_string(),
+            "two".to_string(),
+            "three".to_string(),
+            "four".to_string(),
+            "five".to_string(),
+        ]];
+        let rendered = render_unicode_table_fitted(&headers, &rows, false, 18, EXEC_HINT);
+        for line in rendered.lines() {
+            assert!(line.width() <= 18, "overflow: {line:?}");
+        }
+        assert!(rendered.contains("more columns"), "{rendered}");
+        assert!(rendered.contains("cells truncated"), "{rendered}");
+        assert!(!rendered.contains("fifth"), "{rendered}");
+    }
+
+    #[test]
+    fn fitted_table_keeps_full_values_without_a_fitted_colour_tty() {
+        let headers = ["name"];
+        let long = "x".repeat(200);
+        let rows = vec![vec![long.clone()]];
+        for (tty, color, non_interactive) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, true),
+            (false, true, false),
+        ] {
+            let out = OutputWriter::new(settings(tty, color, non_interactive));
+            let rendered = out.render_table_fitted(&headers, &rows, EXEC_HINT);
+            assert_eq!(
+                rendered,
+                out.render_table(&headers, &rows),
+                "tty={tty} color={color} non_interactive={non_interactive}"
+            );
+            assert!(rendered.contains(&long), "full value was truncated");
+            assert!(!rendered.contains('…'), "piped output was truncated");
+            assert!(!rendered.contains("cells truncated"), "hint leaked");
+        }
     }
 }

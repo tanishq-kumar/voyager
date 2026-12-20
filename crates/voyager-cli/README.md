@@ -442,7 +442,12 @@ sets `"truncated": true`, while table, JSONL and CSV print one coded
 row. `--limit <N>` sets an explicit cap. The cap is separate from the wire fetch
 size: a large `--limit` reads further chunks at a clamped, engine-safe fetch size
 instead of asking the server for the whole cap at once, so any valid `--limit`
-works on every engine. `--output <file>` / `-o` writes the same
+works on every engine. On a colour TTY, table output is fitted to the terminal
+width: long headers and cells truncate with `…`, trailing columns are dropped
+with a `… N more columns` note when even one-cell columns do not fit, and a dim
+hint points at `--format json` or `--output <file>`. Piped output,
+`--non-interactive`, `NO_COLOR`/`--color never` output and JSON/JSONL/CSV keep
+full values byte for byte. `--output <file>` / `-o` writes the same
 format to a file atomically (sibling temporary file then rename), preserves the
 existing file's permissions, refuses a read-only target, writes a plain ASCII
 table, and is unlimited unless `--limit` is explicit. On an error or Ctrl-C the
@@ -578,6 +583,13 @@ history hints, still with deletion suppression.
 Query completion is context-aware: `(n:` offers node labels only, `-[r:` relationship
 types only, `n.` property keys, `$` the names set with `:params` that are valid bare
 identifiers, and keywords elsewhere; positional SQL/AGE placeholders are left alone.
+When the variable before the dot has positive labels in the same statement (for
+example `MATCH (n:Person) RETURN n.`, label expressions such as `(n:Person|Company)`
+and `n:(Person|Company)`, repeated bindings, or `WHERE n:Person OR n:Company`),
+`n.` completion offers the union of those labels' sampled properties; negated
+labels such as `WHERE NOT n:Company` or `n:!Company` are ignored, and an unlabeled
+or unknown variable, a `WITH ... AS n` rename, or an unrecognized label expression
+keeps the full property list.
 Typing `:` or `$` in a statement opens the matching query-context menu without
 auto-inserting a sole match, and the menu closes on punctuation that cannot continue
 the current token. Pressing Tab while that automatic menu is showing switches to
@@ -645,7 +657,7 @@ terminal.
 | `:limit [<n>\|0]` | Show or set the row cap (`0` disables it) |
 | `:auto-refresh [on\|off]` | Show or toggle automatic schema refresh |
 | `:export <file>` | Write the last result (subject to `:limit`) to a file atomically |
-| `:refresh` | Refresh schema autocomplete |
+| `:refresh` | Refresh schema autocomplete (bounded sample) |
 | `:help [command]` | List the commands grouped by section, or show one command's usage, description and arguments |
 | `:history [text\|N]` | List numbered history entries, matching entries or the last N entries without changing the history |
 | `:quit` | Leave the shell (an open transaction is rolled back after a warning) |
@@ -659,9 +671,11 @@ and an unknown name is an error.
 `:describe <label>` and `:describe :<relationship-type>` print the facts present in the cached
 schema: properties with their types, the constraints and indexes that apply, relationship
 endpoints when the cached schema knows them, and entry counts; the command reads only the cached
-schema without querying the graph. Because shell schema introspection uses `sample_size = 0`,
-catalog-only facts are shown: property types without a type constraint or declared type show `?`,
-unindexed properties may be absent, and relationship endpoints may be empty. An unknown name is an
+schema without querying the graph. The cached schema reads catalog facts and samples at most 100
+entities per label or relationship type: one sampling query per label and two per relationship
+type, each with `LIMIT 100`, run sequentially on connect and on `:refresh`, so a property type or
+endpoint the sample never observed shows `?` or empty; on a Memgraph server without catalog
+label/edge-type metadata commands it also scans labels and relationship types. An unknown name is an
 error naming `:labels` or `:rels`; on engines without schema introspection the command says
 `:describe` is unavailable.
 
@@ -673,8 +687,9 @@ maps), and the datatype in parentheses when `:datatypes` is on. It is off by def
 every line is clipped to the terminal width; when a column label and type do not fit
 on one line, the value is shown indented on the next line. A result with no rows
 keeps the normal header table in every mode. The record view applies only to
-interactive colour table output: `:export`, piped/non-TTY output, `NO_COLOR` sessions,
-`voyager exec` and JSON/JSONL/CSV output keep the shared renderer.
+interactive colour table output: `:export`, piped/non-TTY output, `NO_COLOR` sessions
+and JSON/JSONL/CSV output keep the shared renderer (`voyager exec` uses the shared
+renderer with TTY width fitting as described above).
 
 `:history [text|N]` lists numbered history entries in chronological order: with no
 argument it lists every entry, with `text` it lists entries containing that text
@@ -694,10 +709,12 @@ connected-engine guards as `exec --spec`: on a Bolt or Redis connection it
 passes the detected Memgraph or FalkorDB engine and the detected FalkorDB graph
 module version to the Query Spec compiler, so a guarded shape on an affected or
 unknown FalkorDB connection is refused before anything is sent. Schema
-autocomplete reads labels, relationship types and property keys with catalog
-introspection at `sample_size = 0`, on connect and on `:refresh`, without property or endpoint
-sampling; on a Memgraph server without catalog label/edge-type metadata commands it falls back to
-scanning labels and relationship types during schema refresh.
+autocomplete reads catalog labels, relationship types, constraints and indexes, then
+samples at most 100 entities per label or relationship type for property keys and
+endpoints: one sampling query per label and two per relationship type, each with
+`LIMIT 100`, run sequentially on connect and on `:refresh`; on a Memgraph server
+without catalog label/edge-type metadata commands it falls back to scanning labels and
+relationship types during schema refresh.
 Automatic schema refresh is off by default. Enable it per session with
 `:auto-refresh on`, with `--auto-refresh`, or with `[shell] auto_refresh = true` in
 project configuration (`--no-auto-refresh` and `:auto-refresh off` override a
@@ -750,8 +767,9 @@ narrow terminals (for example `local_datetime` to `local_dt`). `int`, `float` an
 and numbers are printed raw without thousands separators. The datatype row counts
 in the column width calculation and column dropping.
 These rendering changes apply only to interactive table output on a colour terminal;
-`:export`, piped output, `voyager exec` and `NO_COLOR` output keep the shared
-renderer, and the JSON/JSONL/CSV formats keep full values and their previous `time:`
+`:export`, piped output and `NO_COLOR` output keep the shared renderer, piped/non-TTY
+`voyager exec` keeps the shared renderer (colour-TTY `exec` fits the width as described
+above), and the JSON/JSONL/CSV formats keep full values and their previous `time:`
 stderr timing line. Narrow terminals down to 5 columns are honoured (columns are
 dropped from the right with a `… N more columns` note), and tabs in cells expand to
 spaces before width calculations. The startup banner and table footer are session
@@ -1114,7 +1132,9 @@ voyager errors --format json      # every entry with code, severity, cause, fix,
 
 The registry is generated from `spec/diagnostics/registry.toml` into the
 published `voyager-ogm` crate, so `errors` works offline and from an installed
-binary. Unknown codes exit `2` with `INVALID_INPUT`.
+binary. On a colour TTY, the listing and per-code tables fit the terminal width
+(see `voyager exec`); the truncation hint points at `--format json`. Unknown
+codes exit `2` with `INVALID_INPUT`.
 
 ## `voyager completions`
 
@@ -1148,7 +1168,10 @@ Global options apply to every subcommand:
 - `--verbose` / `-v`, `-vv`, and `RUST_LOG` control stderr logging.
 
 On a TTY, `doctor`, `errors`, `trust --list` and `exec` tables use bordered
-Unicode tables; `introspect`, `explain`, `migrate` and `config show` print plain
+Unicode tables. On a colour TTY, `errors` and `exec` tables are fitted to the
+terminal width with `…` truncation and a hint; piped output,
+`--non-interactive`, `NO_COLOR`/`--color never` output and JSON/JSONL/CSV keep
+full values byte for byte. `introspect`, `explain`, `migrate` and `config show` print plain
 text. Piped output keeps plain `key: value` and columnar lines. Spinners appear
 only on an interactive stderr and never in JSON mode, and the spinner line is
 cleared on errors, panics, and Ctrl-C (exit `130`).

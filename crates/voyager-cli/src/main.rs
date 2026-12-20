@@ -29,6 +29,7 @@ mod logging;
 mod migrate;
 mod output;
 mod schema_format;
+mod table_fit;
 
 use connection::{ConnectionArgs, resolve_optional_connection};
 use error::{EXIT_SUCCESS, Failure};
@@ -232,7 +233,12 @@ enum Commands {
                       table, jsonl and csv print one `ROW_LIMIT_REACHED` warning to stderr. \
                       --limit 0 or --all disables the cap, and a large --limit changes only the \
                       output cap, not the wire fetch size, which stays clamped to a safe engine \
-                      maximum. -o writes a plain ASCII output to a file atomically without a cap \
+                      maximum. On a colour TTY, table output fits the terminal width by \
+                      truncating long headers and cells with an ellipsis, dropping trailing columns \
+                      with a note when even one-cell columns do not fit, and printing a dim hint \
+                      pointing at --format json or --output <file>; piped output, --non-interactive, \
+                      NO_COLOR and color-disabled output, and JSON/JSONL/CSV keep full values byte \
+                      for byte. -o writes a plain ASCII output to a file atomically without a cap \
                       unless --limit is explicit. On error \
                       or Ctrl-C the -o target is not replaced and stdout JSON closes with \
                       `truncated: true` and `aborted: true`, while the single error object is \
@@ -376,8 +382,11 @@ enum Commands {
                       properties with their types (or `?` when the cached schema has no type for a \
                       property), the constraints and indexes that apply, relationship endpoints when \
                       the cached schema knows them, and entry counts; it reads only the cached schema \
-                      without querying the graph, and since schema introspection uses sample_size = 0 \
-                      unindexed properties may be absent and endpoints may be empty; an unknown name is an error, and it reports that it is \
+                      without querying the graph (the cached schema samples at most 100 entities per \
+                      label or relationship type: one sampling query per label and two per \
+                      relationship type, each with LIMIT 100, run sequentially on connect and on \
+                      :refresh, so property types or endpoints without an observation show `?` or \
+                      empty); an unknown name is an error, and it reports that it is \
                       unavailable on engines without schema introspection. \
                       :expanded [auto|on|off] renders each row as a vertical record block headed by \
                       `─[ RECORD N ]─` with one column per line reusing the compact cell formatting \
@@ -397,11 +406,17 @@ enum Commands {
                       unsupported introspection keeps auto-refresh off with one warning. :compile \
                       applies the \
                       connected engine guards (detected Memgraph/FalkorDB product and FalkorDB \
-                      graph module version) like exec --spec. Schema autocomplete uses catalog \
-                      introspection with sample_size = 0 on connect and on :refresh without \
-                      property or endpoint sampling; on a Memgraph server without catalog \
-                      label/edge-type metadata commands it falls back to scanning labels and \
-                      relationship types during schema refresh.\n\n\
+                      graph module version) like exec --spec. Schema autocomplete reads catalog \
+                      labels, relationship types, constraints and indexes, then samples at most 100 \
+                      entities per label or relationship type for property keys and endpoints: one \
+                      sampling query per label and two per relationship type, each with LIMIT 100, \
+                      run sequentially on connect and on :refresh. When the variable's positive \
+                      labels are known from node patterns or `n:Label` predicates in the current \
+                      statement, `n.` property completion offers the union of those labels' sampled \
+                      properties; negated labels are ignored and `WITH ... AS n` renames or \
+                      unrecognized label expressions fall back to all sampled properties. On a \
+                      Memgraph server without catalog label/edge-type metadata commands it falls \
+                      back to scanning labels and relationship types during schema refresh.\n\n\
                       Shell requires an interactive terminal; with piped stdin or stdout it fails \
                       immediately with a usage error pointing at `voyager exec`. A build without the \
                       shell Cargo feature keeps the subcommand but reports that support is missing.",

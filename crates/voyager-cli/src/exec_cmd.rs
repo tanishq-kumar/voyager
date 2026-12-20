@@ -32,6 +32,8 @@ pub(crate) use crate::connection::ConnectionArgs;
 use crate::error::Failure;
 use crate::output::OutputWriter;
 
+const EXEC_TABLE_HINT: &str = "cells truncated; use --format json or --output <file>";
+
 /// Query output format for `exec` and `explain`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum QueryFormat {
@@ -1664,7 +1666,7 @@ async fn write_rows_with_meta(
             }
             let headers = columns.iter().map(String::as_str).collect::<Vec<_>>();
             let rendered = if sink.is_stdout() {
-                out.render_table(&headers, &buffered)
+                out.render_table_fitted(&headers, &buffered, EXEC_TABLE_HINT)
             } else {
                 out.render_table_plain(&headers, &buffered)
             };

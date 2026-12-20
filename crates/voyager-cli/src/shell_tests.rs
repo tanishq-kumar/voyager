@@ -1114,6 +1114,7 @@ fn completion_candidates_include_schema_and_meta_commands() {
         labels: vec!["Person".into(), "Company".into()],
         relationship_types: vec!["WORKS_AT".into()],
         properties: vec!["name".into(), "age".into()],
+        label_properties: BTreeMap::new(),
         meta_commands: META_COMMANDS
             .iter()
             .map(|item| item.name.to_string())
@@ -1133,6 +1134,7 @@ fn completer_returns_a_suggestion_span_and_value() {
         labels: vec!["Person".into()],
         relationship_types: Vec::new(),
         properties: vec!["name".into()],
+        label_properties: BTreeMap::new(),
         meta_commands: META_COMMANDS
             .iter()
             .map(|item| item.name.to_string())
@@ -1159,6 +1161,7 @@ fn completer_suppresses_query_completions_inside_quoted_or_comment_tokens() {
         labels: vec!["Person".into()],
         relationship_types: Vec::new(),
         properties: vec!["name".into()],
+        label_properties: BTreeMap::new(),
         meta_commands: META_COMMANDS
             .iter()
             .map(|item| item.name.to_string())
@@ -1201,6 +1204,7 @@ fn completer_suppresses_query_completions_inside_quoted_or_comment_tokens() {
             labels: vec!["Person".into()],
             relationship_types: Vec::new(),
             properties: Vec::new(),
+            label_properties: BTreeMap::new(),
             meta_commands: META_COMMANDS
                 .iter()
                 .map(|item| item.name.to_string())
@@ -1218,6 +1222,10 @@ fn completion_fixture() -> CompletionData {
         labels: vec!["Person".into(), "Company".into()],
         relationship_types: vec!["WORKS_AT".into(), "KNOWS".into()],
         properties: vec!["name".into(), "age".into()],
+        label_properties: BTreeMap::from([
+            ("Person".to_string(), vec!["name".into(), "age".into()]),
+            ("Company".to_string(), vec!["name".into()]),
+        ]),
         meta_commands: META_COMMANDS
             .iter()
             .map(|command| command.name.to_string())
@@ -1668,6 +1676,7 @@ fn completion_skips_invalid_param_names_and_positional_placeholders() {
             labels: vec!["Person".into()],
             relationship_types: Vec::new(),
             properties: Vec::new(),
+            label_properties: BTreeMap::new(),
             meta_commands: META_COMMANDS
                 .iter()
                 .map(|item| item.name.to_string())
@@ -1753,6 +1762,97 @@ fn suggestions_are_aware_of_query_context() {
         completer
             .complete("RETURN 1 // MAT", "RETURN 1 // MAT".len())
             .is_empty()
+    );
+}
+
+#[test]
+fn property_completion_is_scoped_to_the_variable_label_when_known() {
+    let data = CompletionData {
+        labels: vec!["Person".into(), "Company".into()],
+        relationship_types: Vec::new(),
+        properties: vec!["name".into(), "age".into(), "industry".into()],
+        label_properties: BTreeMap::from([
+            ("Person".to_string(), vec!["name".into(), "age".into()]),
+            (
+                "Company".to_string(),
+                vec!["industry".into(), "name".into()],
+            ),
+        ]),
+        meta_commands: META_COMMANDS
+            .iter()
+            .map(|command| command.name.to_string())
+            .collect(),
+        params: Vec::new(),
+        keywords: Vec::new(),
+    };
+    let mut completer = ShellCompleter::new(
+        Arc::new(RwLock::new(data)),
+        session_dialect(DialectConfig::CYPHER_NEO4J),
+    );
+    let mut values = |line: &str| {
+        completer
+            .complete(line, line.len())
+            .into_iter()
+            .map(|suggestion| suggestion.value)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values("MATCH (n:Person) RETURN n."), vec!["age", "name"]);
+    assert_eq!(values("MATCH (n:Company) WHERE n.i"), vec!["industry"]);
+    assert_eq!(
+        values("MATCH (n:Person {name: 'Ada'}) RETURN n.na"),
+        vec!["name"]
+    );
+    assert_eq!(values("MATCH (n:Person)\nRETURN n."), vec!["age", "name"]);
+    assert_eq!(
+        values("MATCH (n) WHERE n:Person RETURN n."),
+        vec!["age", "name"]
+    );
+    assert_eq!(
+        values("MATCH (n:Person:Company) RETURN n."),
+        vec!["age", "industry", "name"]
+    );
+    // Label expressions and repeated bindings collect every positive label.
+    for line in [
+        "MATCH (n:Person|Company) RETURN n.",
+        "MATCH (n:(Person|Company)) RETURN n.",
+        "MATCH (n:Person&Company) RETURN n.",
+        "MATCH (n:Person) MATCH (n:Company) RETURN n.",
+        "MATCH (n:Person) OPTIONAL MATCH (n:Company) RETURN n.",
+        "MATCH (n:Person) WHERE n:Company RETURN n.",
+        "MATCH (n) WHERE n:Person OR n:Company RETURN n.",
+    ] {
+        assert_eq!(values(line), vec!["age", "industry", "name"], "{line}");
+    }
+    assert_eq!(
+        values("MATCH (n:Person) RETURN n; MATCH (m:Company) RETURN m."),
+        vec!["industry", "name"]
+    );
+    assert_eq!(values("MATCH (n:`Person`) RETURN n."), vec!["age", "name"]);
+    // Negated labels never contribute properties.
+    for line in [
+        "MATCH (n:Person) WHERE NOT n:Company RETURN n.",
+        "MATCH (n:Person) WHERE NOT (n:Company) RETURN n.",
+        "MATCH (n:Person:!Company) RETURN n.",
+    ] {
+        assert_eq!(values(line), vec!["age", "name"], "{line}");
+    }
+    for line in [
+        "MATCH (n:!Company) RETURN n.",
+        "MATCH (n) WHERE NOT n:Company RETURN n.",
+        "MATCH (p:Person) WITH p AS n RETURN n.",
+        "MATCH (n:Person) WHERE n:$label RETURN n.",
+    ] {
+        assert_eq!(values(line), vec!["name", "age", "industry"], "{line}");
+    }
+    // An unlabeled or differently named variable keeps the global property list.
+    assert_eq!(values("MATCH (n:Person) RETURN n. "), vec!["age", "name"]);
+    assert_eq!(
+        values("MATCH (n) RETURN n."),
+        vec!["name", "age", "industry"]
+    );
+    assert_eq!(
+        values("MATCH (n:Person) RETURN m."),
+        vec!["name", "age", "industry"]
     );
 }
 
@@ -2131,11 +2231,14 @@ fn interactive_table_truncates_wide_cells_and_points_at_full_formats() {
 
 #[test]
 fn terminal_width_keeps_narrow_columns_below_twenty() {
-    assert_eq!(render::resolve_terminal_width(Some(10), None), 10);
-    assert_eq!(render::resolve_terminal_width(Some(4), None), 5);
-    assert_eq!(render::resolve_terminal_width(Some(5), None), 5);
-    assert_eq!(render::resolve_terminal_width(None, Some("12")), 12);
-    assert_eq!(render::resolve_terminal_width(None, None), 80);
+    assert_eq!(crate::table_fit::resolve_terminal_width(Some(10), None), 10);
+    assert_eq!(crate::table_fit::resolve_terminal_width(Some(4), None), 5);
+    assert_eq!(crate::table_fit::resolve_terminal_width(Some(5), None), 5);
+    assert_eq!(
+        crate::table_fit::resolve_terminal_width(None, Some("12")),
+        12
+    );
+    assert_eq!(crate::table_fit::resolve_terminal_width(None, None), 80);
 }
 
 #[test]
@@ -5113,6 +5216,23 @@ fn assert_ok(reply: &ShellReply, what: &str) {
     );
 }
 
+fn completion_values(session: &ShellSession, line: &str) -> Vec<String> {
+    let data = session
+        .completion
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut completer = ShellCompleter::new(
+        Arc::new(RwLock::new(data)),
+        Arc::new(RwLock::new(session.dialect())),
+    );
+    completer
+        .complete(line, line.len())
+        .into_iter()
+        .map(|suggestion| suggestion.value)
+        .collect()
+}
+
 #[tokio::test]
 async fn live_shell_neo4j_query_explain_and_begin_rollback() {
     if !reachable(7687) {
@@ -6640,6 +6760,202 @@ async fn live_shell_memgraph_inferred_datatypes() {
 }
 
 #[tokio::test]
+async fn live_shell_property_completion_on_memgraph() {
+    let host = live_host();
+    if !require_live_shell(7688, "Memgraph") {
+        return;
+    }
+    let started = Instant::now();
+    let label = format!("zz_fix708_m_{}", unique("l"));
+    let other = format!("zz_fix708_m_{}", unique("o"));
+    let prop_a = "zz_fix708_alpha";
+    let prop_b = "zz_fix708_beta";
+    let prop_c = "zz_fix708_gamma";
+    let uri = format!("bolt://{host}:7688");
+    let out = session_out(false, OutputFormat::Text, true, true);
+    let _guard = lock_live_shell().await;
+    let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+        .await
+        .expect("connect Memgraph shell");
+
+    let create = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.create().node_with_props(
+            Some("n"),
+            vec![label.clone()],
+            vec![
+                (prop_a, LiteralValue::String("a".to_string())),
+                (prop_b, LiteralValue::Int64(7)),
+            ],
+        );
+    });
+    let create_other = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.create().node_with_props(
+            Some("n"),
+            vec![other.clone()],
+            vec![(prop_c, LiteralValue::String("c".to_string()))],
+        );
+    });
+    assert_ok(
+        &submit_compiled(&mut session, &create).await,
+        "Memgraph property fixture",
+    );
+    assert_ok(
+        &submit_compiled(&mut session, &create_other).await,
+        "Memgraph second property fixture",
+    );
+    assert_ok(
+        &submit(&mut session, ":refresh").await,
+        "Memgraph property completion refresh",
+    );
+
+    let global = session
+        .completion
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .properties
+        .clone();
+    for property in [prop_a, prop_b, prop_c] {
+        assert!(
+            global.iter().any(|key| key == property),
+            "Memgraph completion missing {property}: {global:?}"
+        );
+    }
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{label}) RETURN n.")),
+        vec![prop_a.to_string(), prop_b.to_string()]
+    );
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{label}) RETURN n.zz_fix708_b")),
+        vec![prop_b.to_string()]
+    );
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{other}) RETURN n.")),
+        vec![prop_c.to_string()]
+    );
+
+    let cleanup = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#match().node(Some("n"), vec![label.clone()]);
+        b.detach_delete(vec!["n"]);
+    });
+    let cleanup_other = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.r#match().node(Some("n"), vec![other.clone()]);
+        b.detach_delete(vec!["n"]);
+    });
+    assert_ok(
+        &submit_compiled(&mut session, &cleanup).await,
+        "Memgraph property cleanup",
+    );
+    assert_ok(
+        &submit_compiled(&mut session, &cleanup_other).await,
+        "Memgraph second property cleanup",
+    );
+    session.shutdown().await;
+
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live shell Memgraph property completion in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "Memgraph property completion test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_shell_property_completion_on_falkordb() {
+    let host = live_host();
+    if !require_live_shell(6379, "FalkorDB") {
+        return;
+    }
+    let started = Instant::now();
+    let graph = unique("zz_fix708_falk");
+    let label = format!("zz_fix708_f_{}", unique("l"));
+    let other = format!("zz_fix708_f_{}", unique("o"));
+    let prop_a = "zz_fix708_alpha";
+    let prop_b = "zz_fix708_beta";
+    let prop_c = "zz_fix708_gamma";
+    let uri = format!("falkordb://{host}:6379?graph={graph}");
+    let out = session_out(false, OutputFormat::Text, true, true);
+    let _guard = lock_live_shell().await;
+    let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+        .await
+        .expect("connect FalkorDB shell");
+
+    let create = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.create().node_with_props(
+            Some("n"),
+            vec![label.clone()],
+            vec![
+                (prop_a, LiteralValue::String("a".to_string())),
+                (prop_b, LiteralValue::Int64(7)),
+            ],
+        );
+    });
+    let create_other = compile_live_query(voyager_ogm::Dialect::Cypher, |b| {
+        b.create().node_with_props(
+            Some("n"),
+            vec![other.clone()],
+            vec![(prop_c, LiteralValue::String("c".to_string()))],
+        );
+    });
+    assert_ok(
+        &submit_compiled(&mut session, &create).await,
+        "FalkorDB property fixture",
+    );
+    assert_ok(
+        &submit_compiled(&mut session, &create_other).await,
+        "FalkorDB second property fixture",
+    );
+    assert_ok(
+        &submit(&mut session, ":refresh").await,
+        "FalkorDB property completion refresh",
+    );
+
+    let global = session
+        .completion
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .properties
+        .clone();
+    for property in [prop_a, prop_b, prop_c] {
+        assert!(
+            global.iter().any(|key| key == property),
+            "FalkorDB completion missing {property}: {global:?}"
+        );
+    }
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{label}) RETURN n.")),
+        vec![prop_a.to_string(), prop_b.to_string()]
+    );
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{label}) RETURN n.zz_fix708_b")),
+        vec![prop_b.to_string()]
+    );
+    assert_eq!(
+        completion_values(&session, &format!("MATCH (n:{other}) RETURN n.")),
+        vec![prop_c.to_string()]
+    );
+
+    session.shutdown().await;
+    let parsed = ParsedUri::parse(&uri).expect("parse FalkorDB property URI");
+    if let Ok(mut connection) = voyager_drivers::RedisConnection::connect(&parsed).await {
+        let _ = connection.graph_delete(&graph).await;
+        let _ = connection.close().await;
+    }
+
+    let elapsed = started.elapsed();
+    eprintln!(
+        "live shell FalkorDB property completion in {:.3}s",
+        elapsed.as_secs_f64()
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(2),
+        "FalkorDB property completion test returned suspiciously fast: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
 async fn live_shell_postgres19_and_age_declared_datatypes_on_zero_rows() {
     let host = live_host();
     let started = Instant::now();
@@ -6905,14 +7221,17 @@ async fn live_shell_describe_on_neo4j_and_memgraph_and_compact_path_cells() {
 
         let label_text = label_reply.stdout;
         assert!(
-            label_text.contains(&format!("label {label} (2 properties, 1 constraint, ")),
+            label_text.contains(&format!(
+                "label {label} (3 properties, 1 constraint, 2 indexes)"
+            )),
             "{label_text}"
         );
-        assert!(label_text.contains("email: ?, unique"), "{label_text}");
+        assert!(label_text.contains("email: STRING, unique"), "{label_text}");
         assert!(
-            label_text.contains("name: ?, indexed BTREE"),
+            label_text.contains("name: STRING, indexed BTREE"),
             "{label_text}"
         );
+        assert!(label_text.contains("birth_year: INTEGER"), "{label_text}");
         assert!(
             label_text.contains(&format!("unique node {label}(email)")),
             "{label_text}"
@@ -6929,10 +7248,13 @@ async fn live_shell_describe_on_neo4j_and_memgraph_and_compact_path_cells() {
             "{rel_text}"
         );
         assert!(
-            rel_text.contains(&format!("endpoints: ()-[:{rel_type}]->()")),
+            rel_text.contains(&format!("endpoints: (:{label})-[:{rel_type}]->(:{label})")),
             "{rel_text}"
         );
-        assert!(rel_text.contains("since: ?, indexed BTREE"), "{rel_text}");
+        assert!(
+            rel_text.contains("since: INTEGER, indexed BTREE"),
+            "{rel_text}"
+        );
         assert!(
             rel_text.contains(&format!("BTREE relationship {rel_type}(since)")),
             "{rel_text}"
@@ -7042,10 +7364,10 @@ async fn live_shell_describe_on_neo4j_and_memgraph_and_compact_path_cells() {
             label_text.contains(&format!("label {label} (3 properties, 2 constraints, ")),
             "{label_text}"
         );
-        assert!(label_text.contains("email: ?, unique"), "{label_text}");
+        assert!(label_text.contains("email: STRING, unique"), "{label_text}");
         assert!(label_text.contains("birth_year: INTEGER"), "{label_text}");
         assert!(
-            label_text.contains("name: ?, indexed BTREE"),
+            label_text.contains("name: STRING, indexed BTREE"),
             "{label_text}"
         );
         assert!(
@@ -7063,7 +7385,14 @@ async fn live_shell_describe_on_neo4j_and_memgraph_and_compact_path_cells() {
             )),
             "{rel_text}"
         );
-        assert!(rel_text.contains("since: ?, indexed BTREE"), "{rel_text}");
+        assert!(
+            rel_text.contains(&format!("endpoints: (:{label})-[:{rel_type}]->(:{label})")),
+            "{rel_text}"
+        );
+        assert!(
+            rel_text.contains("since: INTEGER, indexed BTREE"),
+            "{rel_text}"
+        );
         assert!(
             rel_text.contains(&format!("BTREE relationship {rel_type}(since)")),
             "{rel_text}"

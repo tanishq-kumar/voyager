@@ -1,12 +1,13 @@
 //! Interactive table rendering for the shell.
 //!
 //! These helpers are only used when the shell is attached to a colour-capable
-//! terminal. Non-TTY, `NO_COLOR`, `:export` and `voyager exec` keep the shared
-//! renderer from `output.rs`/`exec_cmd.rs` unchanged.
+//! terminal. Non-TTY, `NO_COLOR` and `:export` keep the shared renderer from
+//! `output.rs`/`exec_cmd.rs` unchanged; `voyager exec` reuses the shared
+//! width-fitting helpers from `table_fit.rs`.
 
 use std::fmt::Write as _;
 
-use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+use unicode_width::UnicodeWidthStr as _;
 use voyager_drivers::ResultValue;
 use voyager_drivers::introspect::{
     ConstraintEntry, EntityKind, GraphSchema, IndexEntry, PropertyEntry,
@@ -18,6 +19,8 @@ use voyager_drivers::value::{
 use crate::exec_cmd::cell_text;
 use crate::output::{OutputWriter, StyleRole, sanitize_terminal_text};
 use crate::schema_format;
+pub(super) use crate::table_fit::terminal_width;
+use crate::table_fit::{expand_tabs, fit_widths, pad_left, pad_right, truncate_with_ellipsis};
 
 use voyager_drivers::value::ColumnHint;
 use voyager_drivers::value::arrow::EmptyColumnKind;
@@ -25,27 +28,6 @@ use voyager_drivers::value::arrow::EmptyColumnKind;
 /// Whether the enhanced interactive table treatment applies.
 pub(super) fn interactive_table_enabled(out: &OutputWriter) -> bool {
     out.settings().stdout_tty && out.settings().stdout_color
-}
-
-/// Width of the attached terminal, falling back to `COLUMNS` and then 80.
-pub(super) fn terminal_width() -> usize {
-    let detected = crossterm::terminal::size()
-        .ok()
-        .map(|(columns, _)| usize::from(columns));
-    let columns_env = std::env::var("COLUMNS").ok();
-    resolve_terminal_width(detected, columns_env.as_deref())
-}
-
-pub(super) fn resolve_terminal_width(detected: Option<usize>, columns_env: Option<&str>) -> usize {
-    detected
-        .filter(|columns| *columns > 0)
-        .or_else(|| {
-            columns_env
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .filter(|columns| *columns > 0)
-        })
-        .unwrap_or(80)
-        .max(5)
 }
 
 /// Column datatype label shown in the interactive datatype row.
@@ -717,110 +699,6 @@ fn push_index_section(out: &mut String, indexes: &[&IndexEntry]) {
     for index in indexes {
         let _ = writeln!(out, "{}", schema_format::index_line(index));
     }
-}
-
-fn display_width(text: &str) -> usize {
-    text.width()
-}
-
-fn expand_tabs(text: &str) -> String {
-    const TAB_WIDTH: usize = 4;
-    let mut out = String::with_capacity(text.len());
-    let mut column = 0usize;
-    for ch in text.chars() {
-        if ch == '\t' {
-            let spaces = TAB_WIDTH - (column % TAB_WIDTH);
-            out.push_str(&" ".repeat(spaces));
-            column += spaces;
-        } else {
-            out.push(ch);
-            column += ch.width().unwrap_or(0);
-        }
-    }
-    out
-}
-
-fn pad_right(text: &str, width: usize) -> String {
-    let current = display_width(text);
-    if current >= width {
-        text.to_string()
-    } else {
-        format!("{text}{}", " ".repeat(width - current))
-    }
-}
-
-fn pad_left(text: &str, width: usize) -> String {
-    let current = display_width(text);
-    if current >= width {
-        text.to_string()
-    } else {
-        format!("{}{text}", " ".repeat(width - current))
-    }
-}
-
-fn truncate_with_ellipsis(text: &str, width: usize) -> String {
-    if display_width(text) <= width {
-        return text.to_string();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let target = width.saturating_sub(1);
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let char_width = ch.width().unwrap_or(0);
-        if used + char_width > target {
-            break;
-        }
-        out.push(ch);
-        used += char_width;
-    }
-    out.push('…');
-    out
-}
-
-fn fit_widths(natural: &[usize], available: usize) -> Vec<usize> {
-    let count = natural.len();
-    if count == 0 {
-        return Vec::new();
-    }
-    let minimum = 1usize;
-    if available <= count * minimum {
-        return vec![minimum; count];
-    }
-    let max_natural = natural
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(minimum)
-        .max(minimum);
-    let mut low = minimum;
-    let mut high = max_natural;
-    while low < high {
-        let mid = (low + high).div_ceil(2);
-        let total: usize = natural.iter().map(|width| (*width).min(mid)).sum();
-        if total <= available {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
-    let mut widths = natural
-        .iter()
-        .map(|width| (*width).min(low).max(minimum))
-        .collect::<Vec<_>>();
-    let mut remaining = available.saturating_sub(widths.iter().sum::<usize>());
-    for index in 0..count {
-        if remaining == 0 {
-            break;
-        }
-        if widths[index] < natural[index].max(minimum) {
-            widths[index] += 1;
-            remaining -= 1;
-        }
-    }
-    widths
 }
 
 /// Renders an interactive Unicode table clipped to `width` columns.

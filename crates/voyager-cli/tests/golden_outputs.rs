@@ -55,6 +55,10 @@ fn golden_exec_table_json_csv_bytes() {
             "json",
             "{\"engine\":\"neo4j\",\"protocol\":\"bolt\",\"columns\":[\"name\",\"age\"],\"rows\":[{\"name\":\"Alice\",\"age\":30},{\"name\":\"Bob\",\"age\":25}],\"row_count\":2,\"truncated\":false,\"warnings\":[]}\n",
         ),
+        (
+            "jsonl",
+            "{\"name\":\"Alice\",\"age\":30}\n{\"name\":\"Bob\",\"age\":25}\n",
+        ),
         ("csv", "name,age\nAlice,30\nBob,25\n"),
     ];
     for (format, expected) in cases {
@@ -71,6 +75,7 @@ fn golden_exec_table_json_csv_bytes() {
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_DATA_HOME", home.join("data"))
+            .env("COLUMNS", "12")
             .env_remove("VOYAGER_URI")
             .env_remove("VOYAGER_PROFILE")
             .env_remove("VOYAGER_DIALECT")

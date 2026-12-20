@@ -6,7 +6,7 @@
 //! and syntax highlighting on top of that processor.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
@@ -42,6 +42,11 @@ use crate::exec_cmd::{
     resolve_connection, resolve_post_connect_spec_engine, usage_error, write_sink,
 };
 use crate::output::{OutputWriter, StyleRole, sanitize_terminal_text, write_stderr_line};
+
+/// Entities sampled per label or relationship type when the shell loads its
+/// schema for completion. Small enough to stay fast on large graphs while
+/// still discovering unindexed property keys.
+const SHELL_SCHEMA_SAMPLE_SIZE: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MetaGroup {
@@ -239,8 +244,8 @@ const META_COMMANDS: &[MetaCommand] = &[
     MetaCommand {
         name: ":refresh",
         usage: ":refresh",
-        description: "Refresh schema autocomplete without scanning data",
-        arguments: "No arguments.",
+        description: "Refresh schema autocomplete with bounded sampling",
+        arguments: "No arguments. Reads catalog labels, constraints and indexes, then samples at most 100 entities per label or relationship type for property keys and endpoints: one sampling query per label and two per relationship type, each with LIMIT 100, run sequentially on connect and on :refresh.",
         aliases: &[],
         group: MetaGroup::Schema,
     },
@@ -264,7 +269,7 @@ const META_COMMANDS: &[MetaCommand] = &[
         name: ":describe",
         usage: ":describe <label|:REL_TYPE>",
         description: "Describe one label or relationship type from the cached schema",
-        arguments: "A node label, or a relationship type prefixed with a colon. Reads only the cached schema without querying the graph; property types show `?` and relationship endpoints are empty when the cached schema does not know them.",
+        arguments: "A node label, or a relationship type prefixed with a colon. Reads only the cached schema without querying the graph; the cached schema samples at most 100 entities per label or relationship type with one sampling query per label and two per relationship type, each with LIMIT 100, run sequentially on connect and on :refresh, and property types show `?` and relationship endpoints are empty when it has no observation for them.",
         aliases: &[],
         group: MetaGroup::Schema,
     },
@@ -841,12 +846,14 @@ fn parse_expanded_arg(value: &str) -> Option<ExpandedMode> {
     }
 }
 
-/// Completion candidates derived from catalog introspection (no data scan).
+/// Completion candidates derived from catalog introspection and its bounded
+/// property sample.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct CompletionData {
     pub(crate) labels: Vec<String>,
     pub(crate) relationship_types: Vec<String>,
     pub(crate) properties: Vec<String>,
+    pub(crate) label_properties: BTreeMap<String, Vec<String>>,
     pub(crate) meta_commands: Vec<String>,
     pub(crate) params: Vec<String>,
     pub(crate) keywords: Vec<String>,
@@ -857,10 +864,20 @@ impl CompletionData {
         let mut labels = BTreeSet::new();
         let mut relationships = BTreeSet::new();
         let mut properties = BTreeSet::new();
+        let mut label_properties: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for node in &schema.nodes {
             labels.extend(node.labels.iter().cloned());
             labels.insert(node.name.clone());
             properties.extend(node.properties.keys().cloned());
+            for label in node.labels.iter().chain(std::iter::once(&node.name)) {
+                if label.is_empty() {
+                    continue;
+                }
+                label_properties
+                    .entry(label.clone())
+                    .or_default()
+                    .extend(node.properties.keys().cloned());
+            }
         }
         for relationship in &schema.relationships {
             relationships.insert(relationship.type_name.clone());
@@ -877,6 +894,10 @@ impl CompletionData {
             labels: labels.into_iter().collect(),
             relationship_types: relationships.into_iter().collect(),
             properties: properties.into_iter().collect(),
+            label_properties: label_properties
+                .into_iter()
+                .map(|(label, properties)| (label, properties.into_iter().collect()))
+                .collect(),
             meta_commands: META_COMMANDS
                 .iter()
                 .map(|command| command.name.to_string())
@@ -1050,6 +1071,235 @@ struct CompletionContext {
     start: usize,
     prefix: String,
     kind: CompletionKind,
+    preferred_labels: Vec<String>,
+}
+
+fn token_ident_text(token: Token, line: &str) -> Option<String> {
+    match token.kind {
+        TokenKind::Ident => Some(token.text(line).to_string()),
+        TokenKind::QuotedIdent => {
+            let raw = token.text(line);
+            let (delim, inner) = if let Some(inner) = raw
+                .strip_prefix('`')
+                .and_then(|text| text.strip_suffix('`'))
+            {
+                ('`', inner)
+            } else {
+                let inner = raw
+                    .strip_prefix('"')
+                    .and_then(|text| text.strip_suffix('"'))?;
+                ('"', inner)
+            };
+            Some(inner.replace(&format!("{delim}{delim}"), &delim.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Finds the positive labels bound to the variable before the dot in the
+/// current statement, for example `n:Person` in `MATCH (n:Person) RETURN n.`.
+/// Label expressions (`n:A|B`, `n:(A|B)`, `n:A&B`, `n:A:B`) contribute their
+/// positive labels; negated labels are ignored and an alias or an expression
+/// this parser does not understand falls back to the global property list.
+fn property_scope_labels(line: &str, tokens: &[Token], boundary: usize) -> Vec<String> {
+    let mut statement = tokens
+        .iter()
+        .copied()
+        .filter(|token| !token.is_trivia() && token.span.as_range().end <= boundary)
+        .collect::<Vec<_>>();
+    if let Some(last_semicolon) = statement
+        .iter()
+        .rposition(|token| token.kind == TokenKind::Semicolon)
+    {
+        statement.drain(..=last_semicolon);
+    }
+    let Some(dot_index) = statement
+        .iter()
+        .rposition(|token| token.kind == TokenKind::Dot)
+    else {
+        return Vec::new();
+    };
+    if dot_index == 0 || dot_index + 1 != statement.len() {
+        return Vec::new();
+    }
+    let Some(variable) = token_ident_text(statement[dot_index - 1], line) else {
+        return Vec::new();
+    };
+    let before_dot = &statement[..dot_index - 1];
+    if has_variable_alias(line, before_dot, &variable) {
+        return Vec::new();
+    }
+    let mut enclosing = Vec::with_capacity(before_dot.len());
+    let mut stack: Vec<(TokenKind, usize)> = Vec::new();
+    for (index, token) in before_dot.iter().enumerate() {
+        enclosing.push(stack.last().copied());
+        match token.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                stack.push((token.kind, index));
+            }
+            TokenKind::RParen
+                if stack
+                    .last()
+                    .is_some_and(|(kind, _)| *kind == TokenKind::LParen) =>
+            {
+                stack.pop();
+            }
+            TokenKind::RBracket
+                if stack
+                    .last()
+                    .is_some_and(|(kind, _)| *kind == TokenKind::LBracket) =>
+            {
+                stack.pop();
+            }
+            TokenKind::RBrace
+                if stack
+                    .last()
+                    .is_some_and(|(kind, _)| *kind == TokenKind::LBrace) =>
+            {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    let mut labels = Vec::new();
+    let mut index = 0usize;
+    while index + 2 < before_dot.len() {
+        if token_ident_text(before_dot[index], line).as_deref() == Some(variable.as_str())
+            && before_dot[index + 1].kind == TokenKind::Colon
+        {
+            let inside_map = enclosing[index].is_some_and(|(kind, _)| kind == TokenKind::LBrace);
+            if inside_map {
+                index += 1;
+                continue;
+            }
+            let negated = is_keyword_at(line, before_dot, index as isize - 1, "NOT")
+                || enclosing[index].is_some_and(|(kind, open)| {
+                    kind == TokenKind::LParen
+                        && is_keyword_at(line, before_dot, open as isize - 1, "NOT")
+                });
+            let mut cursor = index + 2;
+            if parse_label_expression(line, before_dot, &mut cursor, negated, &mut labels).is_none()
+                || leaves_label_expression_operator(before_dot.get(cursor).copied())
+            {
+                return Vec::new();
+            }
+            index = cursor;
+            continue;
+        }
+        index += 1;
+    }
+    labels
+}
+
+fn is_keyword_at(line: &str, tokens: &[Token], index: isize, keyword: &str) -> bool {
+    if index < 0 {
+        return false;
+    }
+    tokens.get(index as usize).is_some_and(|token| {
+        token.kind == TokenKind::Ident && token.text(line).eq_ignore_ascii_case(keyword)
+    })
+}
+
+fn has_variable_alias(line: &str, tokens: &[Token], variable: &str) -> bool {
+    tokens.windows(2).any(|pair| {
+        pair[0].kind == TokenKind::Ident
+            && pair[0].text(line).eq_ignore_ascii_case("AS")
+            && token_ident_text(pair[1], line).as_deref() == Some(variable)
+    })
+}
+
+fn leaves_label_expression_operator(token: Option<Token>) -> bool {
+    token.is_some_and(|token| {
+        matches!(
+            token.kind,
+            TokenKind::Pipe
+                | TokenKind::PipePipe
+                | TokenKind::Amp
+                | TokenKind::AmpAmp
+                | TokenKind::Colon
+                | TokenKind::ColonColon
+                | TokenKind::Bang
+        )
+    })
+}
+
+fn parse_label_expression(
+    line: &str,
+    tokens: &[Token],
+    cursor: &mut usize,
+    negated: bool,
+    labels: &mut Vec<String>,
+) -> Option<()> {
+    parse_label_term(line, tokens, cursor, negated, labels)?;
+    while tokens
+        .get(*cursor)
+        .is_some_and(|token| token.kind == TokenKind::Pipe)
+    {
+        *cursor += 1;
+        if tokens
+            .get(*cursor)
+            .is_some_and(|token| token.kind == TokenKind::Colon)
+        {
+            *cursor += 1;
+        }
+        parse_label_term(line, tokens, cursor, negated, labels)?;
+    }
+    Some(())
+}
+
+fn parse_label_term(
+    line: &str,
+    tokens: &[Token],
+    cursor: &mut usize,
+    negated: bool,
+    labels: &mut Vec<String>,
+) -> Option<()> {
+    parse_label_factor(line, tokens, cursor, negated, labels)?;
+    while tokens
+        .get(*cursor)
+        .is_some_and(|token| matches!(token.kind, TokenKind::Amp | TokenKind::Colon))
+    {
+        *cursor += 1;
+        parse_label_factor(line, tokens, cursor, negated, labels)?;
+    }
+    Some(())
+}
+
+fn parse_label_factor(
+    line: &str,
+    tokens: &[Token],
+    cursor: &mut usize,
+    negated: bool,
+    labels: &mut Vec<String>,
+) -> Option<()> {
+    let token = *tokens.get(*cursor)?;
+    match token.kind {
+        TokenKind::Bang => {
+            *cursor += 1;
+            parse_label_factor(line, tokens, cursor, !negated, labels)
+        }
+        TokenKind::LParen => {
+            *cursor += 1;
+            parse_label_expression(line, tokens, cursor, negated, labels)?;
+            if tokens
+                .get(*cursor)
+                .is_some_and(|token| token.kind == TokenKind::RParen)
+            {
+                *cursor += 1;
+                Some(())
+            } else {
+                None
+            }
+        }
+        _ => {
+            let label = token_ident_text(token, line)?;
+            *cursor += 1;
+            if !negated {
+                labels.push(label);
+            }
+            Some(())
+        }
+    }
 }
 
 fn clamp_boundary(line: &str, pos: usize) -> usize {
@@ -1188,10 +1438,16 @@ fn query_completion_context(
     } else {
         line[start..pos].to_string()
     };
+    let preferred_labels = if kind == CompletionKind::Properties {
+        property_scope_labels(line, &tokens, boundary)
+    } else {
+        Vec::new()
+    };
     Some(CompletionContext {
         start,
         prefix,
         kind,
+        preferred_labels,
     })
 }
 
@@ -1383,8 +1639,25 @@ impl Completer for ShellCompleter {
                 }
             }
             CompletionKind::Properties => {
-                for candidate in data.properties.iter().filter(|c| starts(c)) {
-                    push(candidate.clone(), None, false);
+                let scoped = if context.preferred_labels.is_empty() {
+                    None
+                } else {
+                    let mut scoped = BTreeSet::new();
+                    for label in &context.preferred_labels {
+                        if let Some(properties) = data.label_properties.get(label) {
+                            scoped.extend(properties.iter().cloned());
+                        }
+                    }
+                    (!scoped.is_empty()).then(|| scoped.into_iter().collect::<Vec<_>>())
+                };
+                if let Some(scoped) = scoped {
+                    for candidate in scoped.iter().filter(|c| starts(c)) {
+                        push(candidate.clone(), None, false);
+                    }
+                } else {
+                    for candidate in data.properties.iter().filter(|c| starts(c)) {
+                        push(candidate.clone(), None, false);
+                    }
                 }
             }
             CompletionKind::Params => {
@@ -3902,7 +4175,9 @@ impl ShellSession {
         }
         let schema = match voyager_drivers::introspect::introspect(
             &self.resolved.parsed,
-            &IntrospectOptions { sample_size: 0 },
+            &IntrospectOptions {
+                sample_size: SHELL_SCHEMA_SAMPLE_SIZE,
+            },
         )
         .await
         {
