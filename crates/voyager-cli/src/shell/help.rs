@@ -14,7 +14,7 @@ const NARROW_WIDTH: usize = 60;
 const EDITING_KEYS: &[(&str, &str)] = &[
     (
         "Enter / ;",
-        "Submit a meta-command or a complete statement (a line ending with `;` outside strings and comments). On a query line Enter always submits or continues the statement, even while a completion menu is open; while the meta-command menu is showing, Enter submits a complete meta-command and otherwise accepts the highlighted suggestion.",
+        "Submit a meta-command or a complete statement (a line ending with `;` outside strings and comments). On a query line Enter accepts the highlighted entry when the explicit Tab completion menu is open and otherwise closes an automatic suggestion menu and submits or continues the statement; while the meta-command menu is showing, Enter submits a complete meta-command and otherwise accepts the highlighted suggestion.",
     ),
     (
         "...",
@@ -26,7 +26,7 @@ const EDITING_KEYS: &[(&str, &str)] = &[
     ),
     (
         "Tab",
-        "Open or cycle the completion menu and accept a sole match; typing never auto-inserts one. A query-context menu closes when a typed character cannot continue the current token.",
+        "Open or cycle the completion menu and accept a sole match; typing never auto-inserts one. On a query line with the automatic `:`/`$` suggestion menu showing, Tab switches to the explicit Tab completion menu. A query-context menu closes when a typed character cannot continue the current token.",
     ),
     (
         "Backspace / Delete",

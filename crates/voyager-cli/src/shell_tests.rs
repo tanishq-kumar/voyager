@@ -1282,6 +1282,27 @@ fn complete_meta_lines_submit_without_accepting_a_suggestion() {
 }
 
 #[test]
+fn query_line_enter_accepts_selection_only_from_the_tab_menu() {
+    assert!(!query_line_accepts_menu_selection(None));
+    assert!(query_line_accepts_menu_selection(Some(COMPLETION_MENU)));
+    assert!(!query_line_accepts_menu_selection(Some(OFFER_MENU)));
+    assert!(!query_line_accepts_menu_selection(Some(SOFT_MENU)));
+}
+
+#[test]
+fn line_tracker_tracks_the_active_menu_name() {
+    let mut tracker = LineTracker::default();
+    tracker.set_menu_active(OFFER_MENU, true);
+    assert_eq!(tracker.active_menu, Some(OFFER_MENU));
+    tracker.set_menu_active(COMPLETION_MENU, false);
+    assert_eq!(tracker.active_menu, Some(OFFER_MENU));
+    tracker.set_menu_active(OFFER_MENU, false);
+    assert_eq!(tracker.active_menu, None);
+    tracker.set_menu_active(COMPLETION_MENU, true);
+    assert_eq!(tracker.active_menu, Some(COMPLETION_MENU));
+}
+
+#[test]
 fn suggestions_complete_meta_command_arguments() {
     let mut completer = fixture_completer(DialectConfig::CYPHER_NEO4J);
     let formats = completer.complete(":format ", ":format ".len());

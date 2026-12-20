@@ -330,9 +330,10 @@ enum Commands {
                       :params names after `$`, keywords elsewhere; :help lists command names) \
                       without auto-inserting a sole match; only Tab accepts one. A query-context \
                       menu closes when you type a character that cannot continue the token (space, \
-                      `)`, `}`, `,`, `;` and similar punctuation), and Enter on a query line always \
-                      submits or continues the statement even while a menu is open. The \
-                      meta-command menu shows every matching command including a single match with \
+                      `)`, `}`, `,`, `;` and similar punctuation). On a query line Tab switches an \
+                      automatic menu to the explicit completion menu; Enter accepts a selection from \
+                      that Tab menu and otherwise closes an automatic menu and submits or continues \
+                      the statement. The meta-command menu shows every matching command including a single match with \
                       its description, stays open and re-filters on Backspace/Delete while the line \
                       remains a meta-command or argument prefix, and closes on Esc until the next \
                       edit. On a meta line Enter submits a complete meta-command (such as :help, \

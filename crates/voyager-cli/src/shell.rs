@@ -1388,6 +1388,7 @@ struct LineTracker {
     line: String,
     cursor: usize,
     pending: Option<SimLine>,
+    active_menu: Option<&'static str>,
 }
 
 impl LineTracker {
@@ -1403,6 +1404,29 @@ impl LineTracker {
             .take()
             .unwrap_or_else(|| SimLine::from_line(&self.line, self.cursor))
     }
+
+    fn set_menu_active(&mut self, name: &'static str, active: bool) {
+        if active {
+            self.active_menu = Some(name);
+        } else if self.active_menu == Some(name) {
+            self.active_menu = None;
+        }
+    }
+}
+
+fn query_line_accepts_menu_selection(active_menu: Option<&str>) -> bool {
+    active_menu == Some(COMPLETION_MENU)
+}
+
+fn is_tab_menu_request(event: &ReedlineEvent) -> bool {
+    matches!(
+        event,
+        ReedlineEvent::UntilFound(events)
+            if events.iter().any(|event| matches!(
+                event,
+                ReedlineEvent::Menu(name) if name == COMPLETION_MENU
+            ))
+    )
 }
 
 fn apply_event_to_line(sim: &mut SimLine, event: &ReedlineEvent) -> bool {
@@ -1493,10 +1517,22 @@ impl EditMode for ShellEditMode {
             if submit {
                 return ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Submit]);
             }
-            if meta {
+            if meta || query_line_accepts_menu_selection(tracker.active_menu) {
                 return parsed;
             }
             return ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Enter]);
+        }
+        if !meta_before
+            && is_tab_menu_request(&parsed)
+            && tracker
+                .active_menu
+                .is_some_and(|name| name != COMPLETION_MENU)
+        {
+            tracker.pending = None;
+            return ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Esc,
+                ReedlineEvent::Menu(COMPLETION_MENU.to_string()),
+            ]);
         }
         let mut sim = tracker.take_sim();
         let after_line = if apply_event_to_line(&mut sim, &parsed) {
@@ -1529,6 +1565,7 @@ impl EditMode for ShellEditMode {
 
 struct CompletionMenu {
     inner: ColumnarMenu,
+    name: &'static str,
     soft: bool,
     auto_accept_on_activate: bool,
     visible: bool,
@@ -1545,6 +1582,7 @@ impl CompletionMenu {
     ) -> Self {
         Self {
             inner: ColumnarMenu::default().with_name(name),
+            name,
             soft,
             auto_accept_on_activate,
             visible: false,
@@ -1553,9 +1591,18 @@ impl CompletionMenu {
         }
     }
 
+    fn sync_menu_state(&mut self) {
+        let active = self.visible && self.inner.is_active();
+        self.tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_menu_active(self.name, active);
+    }
+
     fn apply_visibility(&mut self, line: &str) {
         let has_values = !self.inner.get_values().is_empty();
         self.visible = has_values && (!self.soft || is_meta_line(line));
+        self.sync_menu_state();
     }
 
     fn current_line(&self) -> String {
@@ -1607,6 +1654,7 @@ impl Menu for CompletionMenu {
             }
             _ => self.inner.menu_event(event),
         }
+        self.sync_menu_state();
     }
 
     fn can_quick_complete(&self) -> bool {

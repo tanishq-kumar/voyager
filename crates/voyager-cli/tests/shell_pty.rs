@@ -1365,6 +1365,10 @@ struct FalkorGraph {
 
 impl FalkorGraph {
     fn create(label: &str) -> Option<Self> {
+        Self::create_with_labels(&[label])
+    }
+
+    fn create_with_labels(labels: &[&str]) -> Option<Self> {
         let address: SocketAddr = "127.0.0.1:6379".parse().expect("falkor address");
         TcpStream::connect_timeout(&address, Duration::from_millis(400)).ok()?;
         let nanos = std::time::SystemTime::now()
@@ -1375,7 +1379,13 @@ impl FalkorGraph {
         let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
             .expect("connect falkordb fixture");
         let _ = resp_command(&mut stream, &["GRAPH.DELETE", &name]);
-        let query = format!("CREATE (n:{label} {{name: 'Ada'}})");
+        let nodes = labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| format!("(n{index}:{label} {{name: 'Ada'}})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!("CREATE {nodes}");
         let reply = resp_command(&mut stream, &["GRAPH.QUERY", &name, &query])
             .expect("create falkordb fixture");
         assert!(
@@ -1995,9 +2005,9 @@ fn pty_query_menu_closes_on_punctuation_delimiters() {
 }
 
 #[test]
-fn pty_query_enter_submits_complete_statement_with_menu_open() {
+fn pty_query_tab_menu_enter_accepts_keyword_without_submitting() {
     let stub = StubRuntime::start();
-    let mut shell = PtyShell::spawn(&stub, "query-enter-submits", &[], &[]);
+    let mut shell = PtyShell::spawn(&stub, "query-tab-accept", &[], &[]);
 
     slow_type_text(&mut shell, "RETURN 1;");
     let menu = shell.send_expect(b"\t", b"OPTIONAL", EXPECT_TIMEOUT);
@@ -2006,41 +2016,162 @@ fn pty_query_enter_submits_complete_statement_with_menu_open() {
         "query keyword menu did not open: {}",
         shell.output()
     );
-    let submitted = shell.submit(b"\r", b"Alice");
-    let text = plain_text(&submitted);
+    thread::sleep(Duration::from_millis(40));
+    let accepted = shell.send_expect(b"\r", b"RETURN 1;MATCH", EXPECT_TIMEOUT);
+    let text = plain_text(&accepted);
     assert!(
-        text.contains("Alice"),
-        "Enter did not submit the statement: {}",
+        text.contains("RETURN 1;MATCH"),
+        "Enter did not accept the highlighted keyword: {}",
         shell.output()
     );
     assert!(
-        !text.contains("RETURN 1;MATCH"),
-        "Enter accepted a menu item instead of submitting: {}",
+        !text.contains("Alice") && !text.contains("columns"),
+        "Enter submitted the statement instead of accepting the keyword: {}",
         shell.output()
     );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
     shell.quit();
 }
 
 #[test]
-fn pty_query_enter_continues_unfinished_statement_with_menu_open() {
+fn pty_query_offer_menu_enter_closes_and_continues_statement() {
     let stub = StubRuntime::start();
-    let mut shell = PtyShell::spawn(&stub, "query-enter-continues", &[], &[]);
+    let mut shell = PtyShell::spawn(&stub, "query-offer-enter-continues", &[], &[]);
 
     slow_type_text(&mut shell, "RETURN 1");
-    let menu = shell.send_expect(b"\t", b"OPTIONAL", EXPECT_TIMEOUT);
+    let menu = slow_char(
+        &mut shell,
+        b":",
+        b"OPTIONAL",
+        "colon opening query offer menu",
+    );
     assert!(
         plain_text(&menu).contains("MATCH"),
-        "query keyword menu did not open: {}",
+        "query keyword offer menu did not open: {}",
         shell.output()
     );
+    pump_until_quiet(&mut shell);
+    thread::sleep(Duration::from_millis(40));
     let continued = shell.send_expect(b"\r", b"... ", EXPECT_TIMEOUT);
     let text = plain_text(&continued);
     assert!(
-        !text.contains("RETURN 1MATCH") && !text.contains("RETURN 1;MATCH"),
-        "Enter accepted a menu item instead of continuing the statement: {}",
+        !text.contains("RETURN 1:MATCH") && !text.contains("RETURN 1MATCH"),
+        "Enter accepted an offer menu item instead of continuing the statement: {}",
         shell.output()
     );
     shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    shell.quit();
+}
+
+#[test]
+fn pty_query_tab_menu_enter_accepts_selected_label_without_submitting() {
+    let Some(fixture) =
+        FalkorGraph::create_with_labels(&["zz_shell668_Company", "zz_shell668_Person"])
+    else {
+        eprintln!("[SKIP] FalkorDB is not reachable on 127.0.0.1:6379");
+        return;
+    };
+    let mut shell = PtyShell::spawn_uri(
+        "redis://127.0.0.1:6379",
+        "query-tab-label-accept",
+        &["--graph-name", &fixture.name],
+        &[],
+    );
+
+    slow_type_text(&mut shell, "MATCH (n");
+    let offered = slow_char(
+        &mut shell,
+        b":",
+        b"zz_shell668_Company",
+        "colon opening label offer menu",
+    );
+    let offered_text = plain_text(&offered);
+    assert!(
+        offered_text.contains("zz_shell668_Company") && offered_text.contains("zz_shell668_Person"),
+        "label offer menu was not shown: {}",
+        shell.output()
+    );
+    pump_until_quiet(&mut shell);
+    slow_char(
+        &mut shell,
+        b"\t",
+        b"zz_shell668_Company",
+        "Tab opening the explicit completion menu",
+    );
+    pump_until_quiet(&mut shell);
+    slow_char(
+        &mut shell,
+        b"\t",
+        b"zz_shell668_Person",
+        "Tab moving the completion menu selection",
+    );
+    pump_until_quiet(&mut shell);
+    thread::sleep(Duration::from_millis(40));
+    let accepted = shell.send_expect(b"\r", b"MATCH (n:zz_shell668_Person", EXPECT_TIMEOUT);
+    let accepted_text = plain_text(&accepted);
+    assert!(
+        accepted_text.contains("MATCH (n:zz_shell668_Person"),
+        "Enter did not insert the selected label: {}",
+        shell.output()
+    );
+    assert!(
+        !accepted_text.contains("zz_shell668_Company")
+            && !accepted_text.contains("zz_shell668_Personzz_shell668_Person"),
+        "Enter inserted the wrong or duplicated label: {}",
+        shell.output()
+    );
+    assert!(
+        !accepted_text.contains("... ") && !accepted_text.contains("Ada"),
+        "Enter submitted the statement instead of accepting the label: {}",
+        shell.output()
+    );
+    shell.send_expect_sequence(b"\x03", &[b"input cleared", b"voyager["], EXPECT_TIMEOUT);
+    let (_, history) = shell.quit();
+    assert!(
+        history.trim().is_empty(),
+        "accepted label was submitted unexpectedly: {history:?}"
+    );
+    drop(fixture);
+}
+
+#[test]
+fn pty_meta_tab_menu_enter_accepts_selected_argument() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-tab-accept", &[], &[]);
+
+    shell.send_expect(b":format ", b"table", EXPECT_TIMEOUT);
+    pump_until_quiet(&mut shell);
+    thread::sleep(Duration::from_millis(40));
+    shell.write_input(b"\x1b");
+    pump_until_quiet(&mut shell);
+    slow_char(
+        &mut shell,
+        b"\t",
+        b"table",
+        "Tab opening the meta completion menu",
+    );
+    pump_until_quiet(&mut shell);
+    slow_char(
+        &mut shell,
+        b"\t",
+        b"json",
+        "Tab moving the meta completion menu selection",
+    );
+    pump_until_quiet(&mut shell);
+    thread::sleep(Duration::from_millis(40));
+    let selected = shell.send_expect(b"\r", b":format json", EXPECT_TIMEOUT);
+    let selected_text = plain_text(&selected);
+    assert!(
+        selected_text.contains(":format json") && !selected_text.contains("format: json"),
+        "Enter did not accept the meta menu argument without submitting: {}",
+        shell.output()
+    );
+    let submitted = shell.submit(b"\r", b"format: json");
+    assert!(
+        plain_text(&submitted).contains("format: json"),
+        "accepted meta argument did not submit: {}",
+        shell.output()
+    );
     shell.quit();
 }
 

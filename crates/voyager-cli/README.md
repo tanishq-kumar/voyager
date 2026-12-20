@@ -546,11 +546,13 @@ inline hint while a meta-command suggestion is shown), and the menu follows the
 new buffer. Esc closes the menu until the next edit. On a meta line, Enter submits
 a complete meta-command (for example `:help`, `:quit`, `:format json` or
 `:auto-refresh on`) and otherwise accepts the highlighted suggestion (for example
-`:auto-refresh ` plus Enter selects `on`). On a query line, Enter always submits
-or continues the statement even while a menu is open, and a query-context menu
-(labels, relationships, properties, parameters or keywords) closes as soon as you
-type a character that cannot continue the current token (space, `)`, `}`, `,`, `;`
-and similar punctuation). Meta-command matching is case-sensitive like command parsing.
+`:auto-refresh ` plus Enter selects `on`). On a query line, Enter accepts the
+highlighted entry when the explicit Tab completion menu is open, and otherwise
+closes an automatic suggestion menu and submits or continues the statement; a
+query-context menu (labels, relationships, properties, parameters or keywords)
+closes as soon as you type a character that cannot continue the current token
+(space, `)`, `}`, `,`, `;` and similar punctuation). Meta-command matching is
+case-sensitive like command parsing.
 Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, `csv`;
 `:timing ` and `:auto-refresh ` list `on`, `off`; `:help ` lists meta-command names),
 and nothing is suggested after a completed argument.
@@ -562,7 +564,9 @@ types only, `n.` property keys, `$` the names set with `:params` that are valid 
 identifiers, and keywords elsewhere; positional SQL/AGE placeholders are left alone.
 Typing `:` or `$` in a statement opens the matching query-context menu without
 auto-inserting a sole match, and the menu closes on punctuation that cannot continue
-the current token.
+the current token. Pressing Tab while that automatic menu is showing switches to
+the explicit Tab completion menu, so Tab, moving the selection and Enter inserts the
+chosen entry without submitting the statement.
 Suggestions never appear inside strings or comments, and Tab opens or cycles the
 completion menu anywhere and accepts a sole match; for example `:he<Tab>` on an empty
 prompt completes to `:help` (meta-command completion applies only when no statement
