@@ -537,15 +537,20 @@ or Delete while the line is still a meta-command or argument prefix (it closes
 when `:` is deleted, Esc is pressed, or nothing matches). The menu follows the current
 buffer: every matching command is shown, including a single match (prefix or
 complete command) with its description, and nothing is shown when there are no
-matches. After a deletion the dimmed inline hint stays suppressed until the line
-grows again, while the menu list itself remains. Right and End accept the
-dimmed inline hint (history hints stay visibly dimmed when no menu is shown;
-reedline draws the menu row instead of the inline hint while a meta-command
-suggestion is shown), and the menu follows the new buffer. Esc closes the menu
-until the next edit. While the meta-command menu is showing, Enter submits a
-complete meta-command (for example `:help`, `:quit` or `:auto-refresh on`) and
-otherwise accepts the highlighted suggestion (for example `:auto-refresh ` plus
-Enter selects `on`). Meta-command matching is case-sensitive like command parsing.
+matches. A sole match is offered in the menu or inline and is never
+auto-inserted while you type; only Tab accepts it. After a deletion the dimmed
+inline hint stays suppressed until the line grows again, while the menu list
+itself remains. Right and End accept the dimmed inline hint (history hints stay
+visibly dimmed when no menu is shown; reedline draws the menu row instead of the
+inline hint while a meta-command suggestion is shown), and the menu follows the
+new buffer. Esc closes the menu until the next edit. On a meta line, Enter submits
+a complete meta-command (for example `:help`, `:quit`, `:format json` or
+`:auto-refresh on`) and otherwise accepts the highlighted suggestion (for example
+`:auto-refresh ` plus Enter selects `on`). On a query line, Enter always submits
+or continues the statement even while a menu is open, and a query-context menu
+(labels, relationships, properties, parameters or keywords) closes as soon as you
+type a character that cannot continue the current token (space, `)`, `}`, `,`, `;`
+and similar punctuation). Meta-command matching is case-sensitive like command parsing.
 Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, `csv`;
 `:timing ` and `:auto-refresh ` list `on`, `off`; `:help ` lists meta-command names),
 and nothing is suggested after a completed argument.
@@ -555,14 +560,21 @@ history hints, still with deletion suppression.
 Query completion is context-aware: `(n:` offers node labels only, `-[r:` relationship
 types only, `n.` property keys, `$` the names set with `:params` that are valid bare
 identifiers, and keywords elsewhere; positional SQL/AGE placeholders are left alone.
+Typing `:` or `$` in a statement opens the matching query-context menu without
+auto-inserting a sole match, and the menu closes on punctuation that cannot continue
+the current token.
 Suggestions never appear inside strings or comments, and Tab opens or cycles the
-completion menu anywhere; for example `:he<Tab>` on an empty prompt completes to
-`:help` (meta-command completion applies only when no statement is pending). The
-prompt shows the detected engine (`neo4j`, `memgraph`, `falkordb`, `postgres` or
-`age`, and `bolt` when a Bolt server reports an unrecognised product), `[*]`
-while a transaction is open, and `[ro]` for a read-only session. On
-startup a dim two-line banner on stderr reports the version, engine, server
-version, schema counts and how to get help; `-q` suppresses that banner. After each statement
+completion menu anywhere and accepts a sole match; for example `:he<Tab>` on an empty
+prompt completes to `:help` (meta-command completion applies only when no statement
+is pending). The prompt shows the detected engine (`neo4j`, `memgraph`,
+`falkordb`, `postgres` or `age`, and `bolt` when a Bolt server reports an
+unrecognised product), `[*]` while a transaction is open, and `[ro]` for a
+read-only session. On startup a dim two-line banner on stderr reports the version,
+engine, server version (for FalkorDB the graph module version and the server
+version, for example `falkordb 6.0.4 (server 8.10.2)`), singular-aware schema
+counts and how to get help; `-q` suppresses that banner. When PostgreSQL SQL/PGQ
+introspection cannot run because the URI has no `?graph=<name>`, the banner reports
+`schema: n/a` with a one-line hint to pass `?graph=<name>` or `--graph-name`. After each statement
 in table format a compact footer reports the row count, mutation counters for writes
 and, with `:timing on`, the elapsed time; `-q` suppresses the footer too.
 Up/Down move between the lines of an unfinished statement and recall history
@@ -572,7 +584,8 @@ accepts an inline hint when present, moves the cursor, and keeps the meta menu
 consistent with the resulting buffer.
 Copy and paste use the terminal's own copy/paste shortcuts. History hints are
 dimmed. Ctrl-C cancels a running query and returns to the prompt, and Ctrl-C at
-the prompt clears the whole current input. Ctrl-D exits on an empty prompt and
+the prompt clears the whole current input and any open completion menu before
+printing `input cleared`. Ctrl-D exits on an empty prompt and
 deletes the character under the cursor when text remains; because an unfinished
 statement stays in the editor, press Ctrl-C to discard it, then Ctrl-D. Bracketed
 paste and click-to-cursor markers are emitted only when `TERM` is set and not
@@ -656,6 +669,8 @@ Interactive table cells are compact and fit the terminal: the first column is no
 longer bold, long cells end with `…` and a hint points at `:format json` or `:export`
 for the full values, `NULL` is dimmed and distinct from the string `"NULL"`, and nodes
 and relationships render as `(:Person {name: "Ada", …})` and `[:KNOWS {since: 2020}]`.
+An empty result renders just the header and bottom border instead of a blank data
+row, followed by the usual `0 rows` footer.
 These rendering changes apply only to interactive table output on a colour terminal;
 `:export`, piped output, `voyager exec` and `NO_COLOR` output keep the shared
 renderer, and the JSON/JSONL/CSV formats keep full values and their previous `time:`

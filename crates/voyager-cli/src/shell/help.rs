@@ -14,7 +14,7 @@ const NARROW_WIDTH: usize = 60;
 const EDITING_KEYS: &[(&str, &str)] = &[
     (
         "Enter / ;",
-        "Submit a meta-command or a complete statement (a line ending with `;` outside strings and comments). While the meta-command menu is showing, Enter submits a complete meta-command and otherwise accepts the highlighted suggestion.",
+        "Submit a meta-command or a complete statement (a line ending with `;` outside strings and comments). On a query line Enter always submits or continues the statement, even while a completion menu is open; while the meta-command menu is showing, Enter submits a complete meta-command and otherwise accepts the highlighted suggestion.",
     ),
     (
         "...",
@@ -24,7 +24,10 @@ const EDITING_KEYS: &[(&str, &str)] = &[
         "Up / Down",
         "Move between the lines of an unfinished statement (earlier lines stay editable) and recall history only from its first or last line.",
     ),
-    ("Tab", "Open or cycle the completion menu."),
+    (
+        "Tab",
+        "Open or cycle the completion menu and accept a sole match; typing never auto-inserts one. A query-context menu closes when a typed character cannot continue the current token.",
+    ),
     (
         "Backspace / Delete",
         "Keep the meta-command menu open and re-filter it while the line is still a meta-command or argument prefix; after a deletion the dimmed inline hint stays suppressed until the line grows again.",
@@ -37,7 +40,7 @@ const EDITING_KEYS: &[(&str, &str)] = &[
     ("Ctrl-R", "Search history."),
     (
         "Ctrl-C",
-        "Cancel a running query, or clear the whole current input.",
+        "Cancel a running query, or clear the whole current input (closing and clearing any open completion menu first).",
     ),
     (
         "Ctrl-D",

@@ -327,20 +327,26 @@ enum Commands {
                       width-aware usage or :help <command> for one command. Typing `:` or `$` \
                       offers context-aware suggestions (meta-commands with descriptions, labels \
                       after `(n:`, relationship types after `-[r:`, properties after `n.`, valid \
-                      :params names after `$`, keywords elsewhere; :help lists command names). The \
+                      :params names after `$`, keywords elsewhere; :help lists command names) \
+                      without auto-inserting a sole match; only Tab accepts one. A query-context \
+                      menu closes when you type a character that cannot continue the token (space, \
+                      `)`, `}`, `,`, `;` and similar punctuation), and Enter on a query line always \
+                      submits or continues the statement even while a menu is open. The \
                       meta-command menu shows every matching command including a single match with \
                       its description, stays open and re-filters on Backspace/Delete while the line \
-                      remains a meta-command or argument prefix, closes on Esc until the next edit, \
-                      and Enter submits a complete meta-command (such as :help, :quit or \
-                      :auto-refresh on) or accepts the highlighted suggestion otherwise. Right/End \
-                      accept the inline hint, Tab opens or cycles the menu anywhere, nothing is \
-                      offered after a completed meta argument or on positional placeholders, and \
-                      suggestions stay out of strings and comments. The prompt \
-                      shows the detected engine (including `bolt` for an unrecognised Bolt \
-                      product) plus `[*]` for an open \
-                      transaction and `[ro]` for read-only sessions, and a two-line startup banner \
-                      on stderr (suppressed by -q) reports the version, engine, server version and \
-                      schema counts (or `schema: n/a` when introspection is unsupported); table \
+                      remains a meta-command or argument prefix, and closes on Esc until the next \
+                      edit. On a meta line Enter submits a complete meta-command (such as :help, \
+                      :quit, :format json or :auto-refresh on) and otherwise accepts the highlighted \
+                      suggestion. Right/End accept the inline hint, Tab opens or cycles the menu \
+                      anywhere, nothing is offered after a completed meta argument or on positional \
+                      placeholders, and suggestions stay out of strings and comments. Ctrl-C clears \
+                      an open menu before printing `input cleared`. The prompt shows the detected \
+                      engine (including `bolt` for an unrecognised Bolt product) plus `[*]` for an \
+                      open transaction and `[ro]` for read-only sessions, and a two-line startup \
+                      banner on stderr (suppressed by -q) reports the version, engine, server \
+                      version (for FalkorDB the graph module version plus the server version) and \
+                      singular-aware schema counts (or `schema: n/a`, with a `?graph=<name>` / \
+                      `--graph-name` hint when PostgreSQL introspection lacks a graph); table \
                       output also prints a compact footer (suppressed by -q). \
                       --auto-refresh (or [shell] auto_refresh, or :auto-refresh on) \
                       refreshes schema autocomplete after schema-changing statements, deferred to \

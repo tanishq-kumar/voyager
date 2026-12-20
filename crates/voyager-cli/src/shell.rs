@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, IsTerminal as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -1290,7 +1290,21 @@ impl Completer for ShellCompleter {
     }
 }
 
+const COMPLETION_MENU: &str = "completion_menu";
+const OFFER_MENU: &str = "offer_completion_menu";
 const SOFT_MENU: &str = "refresh_completion_menu";
+
+fn continues_completion_token(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn edit_inserts_non_token_char(commands: &[EditCommand]) -> bool {
+    commands.iter().any(|command| match command {
+        EditCommand::InsertChar(ch) => !continues_completion_token(*ch),
+        EditCommand::InsertString(text) => text.chars().any(|ch| !continues_completion_token(ch)),
+        _ => false,
+    })
+}
 
 #[derive(Debug, Default)]
 struct SimLine {
@@ -1473,12 +1487,16 @@ impl EditMode for ShellEditMode {
         let line_before = tracker.current_line();
         let meta_before = is_meta_line(&line_before);
         if matches!(parsed, ReedlineEvent::Enter) {
-            let submit = meta_line_submits_complete(&line_before);
+            let meta = is_meta_line(&line_before);
+            let submit = meta && meta_line_submits_complete(&line_before);
             tracker.pending = None;
             if submit {
                 return ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Submit]);
             }
-            return parsed;
+            if meta {
+                return parsed;
+            }
+            return ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Enter]);
         }
         let mut sim = tracker.take_sim();
         let after_line = if apply_event_to_line(&mut sim, &parsed) {
@@ -1490,7 +1508,12 @@ impl EditMode for ShellEditMode {
             line_before.clone()
         };
         let soft = meta_before || is_meta_line(&after_line);
+        let closes_query_menu = !soft
+            && matches!(&parsed, ReedlineEvent::Edit(commands) if edit_inserts_non_token_char(commands));
         match parsed {
+            ReedlineEvent::Edit(commands) if closes_query_menu => {
+                ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Edit(commands)])
+            }
             ReedlineEvent::Edit(commands) if soft => ReedlineEvent::Multiple(vec![
                 ReedlineEvent::Edit(commands),
                 ReedlineEvent::Menu(SOFT_MENU.to_string()),
@@ -1507,17 +1530,23 @@ impl EditMode for ShellEditMode {
 struct CompletionMenu {
     inner: ColumnarMenu,
     soft: bool,
+    auto_accept_on_activate: bool,
     visible: bool,
     skip_quick_enter: Cell<bool>,
     tracker: Arc<Mutex<LineTracker>>,
 }
 
 impl CompletionMenu {
-    fn new(tracker: Arc<Mutex<LineTracker>>, soft: bool) -> Self {
-        let name = if soft { SOFT_MENU } else { "completion_menu" };
+    fn new(
+        tracker: Arc<Mutex<LineTracker>>,
+        name: &'static str,
+        soft: bool,
+        auto_accept_on_activate: bool,
+    ) -> Self {
         Self {
             inner: ColumnarMenu::default().with_name(name),
             soft,
+            auto_accept_on_activate,
             visible: false,
             skip_quick_enter: Cell::new(false),
             tracker,
@@ -1567,7 +1596,7 @@ impl Menu for CompletionMenu {
 
     fn menu_event(&mut self, event: MenuEvent) {
         match &event {
-            MenuEvent::Activate(_) if self.soft => {
+            MenuEvent::Activate(_) if !self.auto_accept_on_activate => {
                 self.skip_quick_enter.set(true);
                 self.inner.menu_event(event);
             }
@@ -1834,27 +1863,49 @@ fn format_prompt_label(profile: &str, engine: &str, tx_open: bool, read_only: bo
 
 const SCHEMA_UNAVAILABLE_WARNING: &str =
     "schema introspection is not supported by this engine; automatic schema refresh is off";
+const SCHEMA_MISSING_GRAPH_HINT: &str = "pass ?graph=<name> or --graph-name";
+
+fn plural_count(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
+}
 
 fn banner_text(
     quiet: bool,
     version: &str,
     engine: &str,
     server_version: Option<&str>,
+    module_version: Option<&str>,
     schema: Option<(usize, usize, usize)>,
+    schema_hint: Option<&str>,
 ) -> Option<String> {
     if quiet {
         return None;
     }
     let server = server_version.unwrap_or("unknown");
+    let engine_part = match (engine, module_version.filter(|value| !value.is_empty())) {
+        ("falkordb", Some(module)) => match server_version.filter(|value| !value.is_empty()) {
+            Some(server) => format!("falkordb {module} (server {server})"),
+            None => format!("falkordb {module} | server unknown"),
+        },
+        _ => format!("{engine} | server {server}"),
+    };
     let schema_line = match schema {
         Some((labels, relationship_types, properties)) => format!(
-            "voyager: {labels} labels, {relationship_types} relationship types, {properties} property keys | type :help for commands\n"
+            "voyager: {}, {}, {} | type :help for commands\n",
+            plural_count(labels, "label", "labels"),
+            plural_count(
+                relationship_types,
+                "relationship type",
+                "relationship types"
+            ),
+            plural_count(properties, "property key", "property keys"),
         ),
-        None => "voyager: schema: n/a | type :help for commands\n".to_string(),
+        None => match schema_hint {
+            Some(hint) => format!("voyager: schema: n/a ({hint}) | type :help for commands\n"),
+            None => "voyager: schema: n/a | type :help for commands\n".to_string(),
+        },
     };
-    Some(format!(
-        "voyager {version} | {engine} | server {server}\n{schema_line}"
-    ))
+    Some(format!("voyager {version} | {engine_part}\n{schema_line}"))
 }
 
 struct ShellPrompt {
@@ -2125,6 +2176,8 @@ pub(crate) struct ShellSession {
     params: HashMap<String, ParamValue>,
     schema: Option<GraphSchema>,
     schema_unavailable: Option<String>,
+    schema_unavailable_code: Option<voyager_ogm::ErrorCode>,
+    schema_unavailable_hint: Option<&'static str>,
     completion: Arc<RwLock<CompletionData>>,
     last_result: Option<LastResult>,
     buffer: StatementBuffer,
@@ -2212,6 +2265,8 @@ impl ShellSession {
             params: HashMap::new(),
             schema: None,
             schema_unavailable: None,
+            schema_unavailable_code: None,
+            schema_unavailable_hint: None,
             completion: Arc::new(RwLock::new(initial_completion)),
             last_result: None,
             buffer: StatementBuffer::new(dialect),
@@ -2225,10 +2280,15 @@ impl ShellSession {
         Ok(session)
     }
 
+    fn schema_unavailable_warning(&self) -> &str {
+        self.schema_unavailable_hint
+            .unwrap_or(SCHEMA_UNAVAILABLE_WARNING)
+    }
+
     fn warn_startup_refresh_failure(&self, auto_refresh_requested: bool, error: &Failure) {
         if self.schema_unavailable.is_some() {
             if auto_refresh_requested {
-                self.out.warn(SCHEMA_UNAVAILABLE_WARNING);
+                self.out.warn(self.schema_unavailable_warning());
             }
         } else {
             self.out.warn(&error.message);
@@ -2319,10 +2379,16 @@ impl ShellSession {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let server_version = self.server_info.as_ref().and_then(|info| {
+        let server_info = self.server_info.as_ref();
+        let server_version = server_info.and_then(|info| {
             info.version
                 .as_deref()
                 .or(info.agent.as_deref())
+                .filter(|version| !version.is_empty())
+        });
+        let module_version = server_info.and_then(|info| {
+            info.module_version
+                .as_deref()
                 .filter(|version| !version.is_empty())
         });
         let schema = self.schema_unavailable.is_none().then_some((
@@ -2335,7 +2401,9 @@ impl ShellSession {
             env!("CARGO_PKG_VERSION"),
             self.engine_name(),
             server_version,
+            module_version,
             schema,
+            self.schema_unavailable_hint,
         )
         .unwrap_or_default()
     }
@@ -2347,7 +2415,7 @@ impl ShellSession {
             KeyModifiers::NONE,
             KeyCode::Tab,
             ReedlineEvent::UntilFound(vec![
-                ReedlineEvent::Menu("completion_menu".to_string()),
+                ReedlineEvent::Menu(COMPLETION_MENU.to_string()),
                 ReedlineEvent::MenuNext,
             ]),
         );
@@ -2356,7 +2424,7 @@ impl ShellSession {
             KeyCode::Char(':'),
             ReedlineEvent::Multiple(vec![
                 ReedlineEvent::Edit(vec![reedline::EditCommand::InsertChar(':')]),
-                ReedlineEvent::Menu("completion_menu".to_string()),
+                ReedlineEvent::Menu(OFFER_MENU.to_string()),
             ]),
         );
         for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
@@ -2365,7 +2433,7 @@ impl ShellSession {
                 KeyCode::Char('$'),
                 ReedlineEvent::Multiple(vec![
                     ReedlineEvent::Edit(vec![reedline::EditCommand::InsertChar('$')]),
-                    ReedlineEvent::Menu("completion_menu".to_string()),
+                    ReedlineEvent::Menu(OFFER_MENU.to_string()),
                 ]),
             );
         }
@@ -2414,10 +2482,13 @@ impl ShellSession {
                 self.shared_dialect.clone(),
             )))
             .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-                CompletionMenu::new(tracker.clone(), false),
+                CompletionMenu::new(tracker.clone(), COMPLETION_MENU, false, true),
             )))
             .with_menu(ReedlineMenu::EngineCompleter(Box::new(
-                CompletionMenu::new(tracker.clone(), true),
+                CompletionMenu::new(tracker.clone(), OFFER_MENU, false, false),
+            )))
+            .with_menu(ReedlineMenu::EngineCompleter(Box::new(
+                CompletionMenu::new(tracker.clone(), SOFT_MENU, true, false),
             )))
             .with_edit_mode(Box::new(edit_mode))
             .with_quick_completions(true)
@@ -2478,6 +2549,7 @@ impl ShellSession {
                 }
                 Ok(Signal::CtrlC) => {
                     self.buffer.clear();
+                    clear_terminal_below();
                     self.emit(&ShellReply::default().stderr("input cleared"));
                 }
                 Ok(Signal::CtrlD) => {
@@ -2629,9 +2701,10 @@ impl ShellSession {
                 if desired == Some(true) && self.schema_unavailable.is_some() {
                     self.auto_refresh = false;
                     self.pending_auto_refresh = false;
+                    let warning = self.schema_unavailable_warning().to_string();
                     let mut reply = ShellReply::default().stdout("auto-refresh: off\n");
                     if !self.out.settings().quiet {
-                        reply = reply.stderr(format!("warning: {SCHEMA_UNAVAILABLE_WARNING}"));
+                        reply = reply.stderr(format!("warning: {warning}"));
                     }
                     return reply;
                 }
@@ -2940,7 +3013,7 @@ impl ShellSession {
             }
             Err(error) => {
                 if self.schema_unavailable.is_some() {
-                    AutoRefreshOutcome::Failed(SCHEMA_UNAVAILABLE_WARNING.to_string())
+                    AutoRefreshOutcome::Failed(self.schema_unavailable_warning().to_string())
                 } else {
                     AutoRefreshOutcome::Failed(format!("auto-refresh failed: {}", error.message))
                 }
@@ -3210,8 +3283,17 @@ impl ShellSession {
     }
 
     fn note_schema_failure(&mut self, error: &Failure) {
-        if error.error_code == voyager_ogm::ErrorCode::UnsupportedFeature {
+        let hint = match error.error_code {
+            voyager_ogm::ErrorCode::UnsupportedFeature => Some(None),
+            voyager_ogm::ErrorCode::InvalidUri if error.message.contains("?graph=") => {
+                Some(Some(SCHEMA_MISSING_GRAPH_HINT))
+            }
+            _ => None,
+        };
+        if let Some(hint) = hint {
             self.schema_unavailable = Some(error.message.clone());
+            self.schema_unavailable_code = Some(error.error_code);
+            self.schema_unavailable_hint = hint;
             self.auto_refresh = false;
             self.pending_auto_refresh = false;
         }
@@ -3219,10 +3301,10 @@ impl ShellSession {
 
     async fn refresh_schema(&mut self) -> Result<(), Failure> {
         if let Some(message) = &self.schema_unavailable {
-            return Err(
-                Failure::new(voyager_ogm::ErrorCode::UnsupportedFeature, message.clone())
-                    .with_command("shell"),
-            );
+            let code = self
+                .schema_unavailable_code
+                .unwrap_or(voyager_ogm::ErrorCode::UnsupportedFeature);
+            return Err(Failure::new(code, message.clone()).with_command("shell"));
         }
         let schema = match voyager_drivers::introspect::introspect(
             &self.resolved.parsed,
@@ -3400,6 +3482,12 @@ fn format_footer(
         parts.push(format!("time: {timing:.3} ms"));
     }
     parts.join(" | ")
+}
+
+fn clear_terminal_below() {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(b"\x1b[J");
+    let _ = out.flush();
 }
 
 fn emit_dim_stderr(out: &OutputWriter, text: &str) {

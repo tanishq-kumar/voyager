@@ -1840,6 +1840,32 @@ fn strip_ansi(text: &str) -> String {
 }
 
 #[test]
+fn interactive_table_omits_the_empty_data_row_when_there_are_no_rows() {
+    let out = interactive_out(false);
+    let empty = render::render_interactive_table(&out, &["name", "age"], &[], 80);
+    assert_eq!(empty.text.lines().count(), 3, "{}", empty.text);
+    assert!(empty.text.starts_with('┌'), "{}", empty.text);
+    assert!(empty.text.contains("name"), "{}", empty.text);
+    assert!(!empty.text.contains('├'), "{}", empty.text);
+    assert!(empty.text.trim_end().ends_with('┘'), "{}", empty.text);
+
+    let rows = vec![vec![
+        render::TableCell {
+            text: "Alice".to_string(),
+            null: false,
+        },
+        render::TableCell {
+            text: "30".to_string(),
+            null: false,
+        },
+    ]];
+    let filled = render::render_interactive_table(&out, &["name", "age"], &rows, 80);
+    assert!(filled.text.contains('├'), "{}", filled.text);
+    assert!(filled.text.contains("Alice"), "{}", filled.text);
+    assert!(filled.text.lines().count() >= 5, "{}", filled.text);
+}
+
+#[test]
 fn interactive_table_truncates_wide_cells_and_points_at_full_formats() {
     use unicode_width::UnicodeWidthStr as _;
     let out = interactive_out(true);
@@ -2369,18 +2395,83 @@ fn prompt_shows_the_detected_engine_and_state_markers() {
 
 #[test]
 fn banner_and_footer_formatting_cover_reads_writes_and_timing() {
-    let banner =
-        banner_text(false, "0.6.0", "neo4j", Some("5.26.0"), Some((2, 3, 4))).expect("banner");
+    let banner = banner_text(
+        false,
+        "0.6.0",
+        "neo4j",
+        Some("5.26.0"),
+        None,
+        Some((2, 3, 4)),
+        None,
+    )
+    .expect("banner");
     assert_eq!(banner.lines().count(), 2, "{banner}");
     assert!(banner.contains("0.6.0"), "{banner}");
     assert!(banner.contains("neo4j"), "{banner}");
     assert!(banner.contains("5.26.0"), "{banner}");
     assert!(banner.contains("2 labels"), "{banner}");
     assert!(banner.contains(":help"), "{banner}");
-    assert!(banner_text(true, "0.6.0", "neo4j", Some("5.26.0"), Some((2, 3, 4))).is_none());
-    let unavailable = banner_text(false, "0.6.0", "age", Some("17.0"), None).expect("banner");
+    assert!(
+        banner_text(
+            true,
+            "0.6.0",
+            "neo4j",
+            Some("5.26.0"),
+            None,
+            Some((2, 3, 4)),
+            None,
+        )
+        .is_none()
+    );
+    let unavailable =
+        banner_text(false, "0.6.0", "age", Some("17.0"), None, None, None).expect("banner");
     assert!(unavailable.contains("schema: n/a"), "{unavailable}");
     assert!(!unavailable.contains("0 labels"), "{unavailable}");
+
+    let singletons = banner_text(
+        false,
+        "0.6.0",
+        "memgraph",
+        Some("3.14.0"),
+        None,
+        Some((1, 1, 1)),
+        None,
+    )
+    .expect("banner");
+    assert!(singletons.contains("1 label,"), "{singletons}");
+    assert!(singletons.contains("1 relationship type,"), "{singletons}");
+    assert!(singletons.contains("1 property key |"), "{singletons}");
+
+    let falkor = banner_text(
+        false,
+        "0.6.0",
+        "falkordb",
+        Some("8.10.2"),
+        Some("6.0.4"),
+        Some((2, 3, 0)),
+        None,
+    )
+    .expect("banner");
+    assert!(
+        falkor.contains("falkordb 6.0.4 (server 8.10.2)"),
+        "{falkor}"
+    );
+    assert!(!falkor.contains("falkordb | server 8.10.2"), "{falkor}");
+
+    let missing_graph = banner_text(
+        false,
+        "0.6.0",
+        "postgres",
+        Some("19beta3"),
+        None,
+        None,
+        Some(SCHEMA_MISSING_GRAPH_HINT),
+    )
+    .expect("banner");
+    assert!(missing_graph.contains("schema: n/a"), "{missing_graph}");
+    assert!(missing_graph.contains("?graph=<name>"), "{missing_graph}");
+    assert!(missing_graph.contains("--graph-name"), "{missing_graph}");
+    assert_eq!(missing_graph.lines().count(), 2, "{missing_graph}");
 
     let read = format_footer(1, &voyager_drivers::QuerySummary::default(), None);
     assert_eq!(read, "1 row");
@@ -2725,6 +2816,51 @@ async fn unsupported_introspection_disables_auto_refresh_and_marks_schema_unavai
     );
     assert!(quiet_auto.stderr.is_empty(), "{quiet_auto:?}");
     quiet.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_pgq_graph_uri_marks_schema_unavailable_with_hint() {
+    let stub = voyager_drivers::BoltStubServer::start()
+        .await
+        .expect("start Bolt stub");
+    let out = session_out(false, OutputFormat::Json, true, false);
+    let mut session = try_session_with(&stub.uri(), None, QueryFormat::Json, &out)
+        .await
+        .expect("connect session");
+    session.schema_unavailable = None;
+    session.schema_unavailable_code = None;
+    session.schema_unavailable_hint = None;
+    session.auto_refresh = true;
+    let failure = Failure::new(
+        voyager_ogm::ErrorCode::InvalidUri,
+        "cannot introspect schema: add ?graph=<name> to the URI",
+    );
+    session.note_schema_failure(&failure);
+    assert!(session.schema_unavailable.is_some());
+    assert!(!session.auto_refresh);
+    let banner = session.banner_text();
+    assert!(banner.contains("schema: n/a"), "{banner}");
+    assert!(banner.contains("?graph=<name>"), "{banner}");
+    assert!(banner.contains("--graph-name"), "{banner}");
+
+    let refresh = submit(&mut session, ":refresh").await;
+    assert!(
+        refresh.stderr.contains("INVALID_URI") || !refresh.stderr.is_empty(),
+        "{refresh:?}"
+    );
+    let err = session
+        .refresh_schema()
+        .await
+        .expect_err("unavailable schema");
+    assert_eq!(err.error_code, voyager_ogm::ErrorCode::InvalidUri);
+    let auto = submit(&mut session, ":auto-refresh on").await;
+    assert!(auto.stdout.contains("auto-refresh: off"), "{auto:?}");
+    assert!(auto.stderr.contains("?graph=<name>"), "{auto:?}");
+    assert!(
+        !auto.stderr.contains("not supported by this engine"),
+        "{auto:?}"
+    );
+    session.shutdown().await;
 }
 
 #[tokio::test]

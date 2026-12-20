@@ -326,28 +326,29 @@ pub(super) fn render_interactive_table(
         let _ = write!(out_text, " {styled} │");
     }
     out_text.push('\n');
-    out_text.push_str(&border('├', '┼', '┤'));
-
-    for row in &sanitized_rows {
-        out_text.push('│');
-        for (index, column_width) in widths.iter().enumerate() {
-            let (cell, is_null) = row
-                .get(index)
-                .map(|cell| (cell.text.as_str(), cell.null))
-                .unwrap_or(("", false));
-            let fitted = truncate_with_ellipsis(cell, *column_width);
-            if fitted != cell {
-                truncated = true;
+    if !sanitized_rows.is_empty() {
+        out_text.push_str(&border('├', '┼', '┤'));
+        for row in &sanitized_rows {
+            out_text.push('│');
+            for (index, column_width) in widths.iter().enumerate() {
+                let (cell, is_null) = row
+                    .get(index)
+                    .map(|cell| (cell.text.as_str(), cell.null))
+                    .unwrap_or(("", false));
+                let fitted = truncate_with_ellipsis(cell, *column_width);
+                if fitted != cell {
+                    truncated = true;
+                }
+                let padded = pad_right(&fitted, *column_width);
+                let styled = if is_null {
+                    apply_dim(out, &padded)
+                } else {
+                    padded
+                };
+                let _ = write!(out_text, " {styled} │");
             }
-            let padded = pad_right(&fitted, *column_width);
-            let styled = if is_null {
-                apply_dim(out, &padded)
-            } else {
-                padded
-            };
-            let _ = write!(out_text, " {styled} │");
+            out_text.push('\n');
         }
-        out_text.push('\n');
     }
     out_text.push_str(&border('└', '┴', '┘'));
     if dropped_columns > 0 {
