@@ -321,8 +321,9 @@ enum Commands {
                       one entry, and statements that look like they contain credentials are not \
                       recorded.\n\n\
                       Meta-commands: :schema :labels :rels :indexes :profile :format :params \
-                      :begin :commit :rollback :compile :explain :timing :limit :auto-refresh \
-                      :export :refresh :help :quit. Run :help inside the shell for grouped, \
+                      :begin :commit :rollback :compile :explain :timing :datatypes :limit \
+                      :auto-refresh :export :refresh :help :quit. Run :help inside the shell \
+                      for grouped, \
                       width-aware usage or :help <command> for one command. Typing `:` or `$` \
                       offers context-aware suggestions (meta-commands with descriptions, labels \
                       after `(n:`, relationship types after `-[r:`, properties after `n.`, valid \
@@ -356,9 +357,13 @@ enum Commands {
                       output also prints a compact footer (suppressed by -q). \
                       --auto-refresh (or [shell] auto_refresh, or :auto-refresh on) \
                       refreshes schema autocomplete after schema-changing statements, deferred to \
-                      :commit and dropped on :rollback inside a transaction; :timing and \
-                      :auto-refresh arguments are case-insensitive and unsupported introspection \
-                      keeps auto-refresh off with one warning. :compile applies the \
+                      :commit and dropped on :rollback inside a transaction. Interactive table \
+                      results show a dimmed datatype row and right-align numeric columns by \
+                      default; :datatypes [on|off] or [shell] datatypes controls it, and :export, \
+                      non-interactive output, JSON/JSONL/CSV and NO_COLOR keep the shared renderer. \
+                      :timing, :auto-refresh and :datatypes arguments are case-insensitive and \
+                      unsupported introspection keeps auto-refresh off with one warning. :compile \
+                      applies the \
                       connected engine guards (detected Memgraph/FalkorDB product and FalkorDB \
                       graph module version) like exec --spec. Schema autocomplete uses catalog \
                       introspection with sample_size = 0 on connect and on :refresh, so it never \

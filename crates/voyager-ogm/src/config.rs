@@ -103,6 +103,8 @@ pub struct RawUiSection {
 pub struct RawShellSection {
     /// Refresh schema autocomplete after schema-changing statements.
     pub auto_refresh: Option<bool>,
+    /// Show the datatype row in interactive shell tables.
+    pub datatypes: Option<bool>,
 }
 
 /// Raw TOML layer for `[codegen]`.
@@ -290,10 +292,21 @@ impl Default for UiSection {
 }
 
 /// Resolved `[shell]` settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellSection {
     /// Refresh schema autocomplete after schema-changing statements.
     pub auto_refresh: bool,
+    /// Show the datatype row in interactive shell tables.
+    pub datatypes: bool,
+}
+
+impl Default for ShellSection {
+    fn default() -> Self {
+        Self {
+            auto_refresh: false,
+            datatypes: true,
+        }
+    }
 }
 
 /// Resolved `[codegen]` settings.
@@ -1215,6 +1228,9 @@ fn merge_raw_config(base: &mut RawVoyagerConfig, higher: RawVoyagerConfig) {
         if s.auto_refresh.is_some() {
             dst.auto_refresh = s.auto_refresh;
         }
+        if s.datatypes.is_some() {
+            dst.datatypes = s.datatypes;
+        }
     }
     if let Some(c) = higher.codegen {
         let dst = base.codegen.get_or_insert_with(RawCodegenSection::default);
@@ -1984,6 +2000,7 @@ pub fn load_project_config(options: &ConfigLoadOptions) -> Result<ResolvedVoyage
     let raw_shell = merged.shell.unwrap_or_default();
     let shell = ShellSection {
         auto_refresh: raw_shell.auto_refresh.unwrap_or(false),
+        datatypes: raw_shell.datatypes.unwrap_or(true),
     };
 
     let raw_cg = merged.codegen.unwrap_or_default();

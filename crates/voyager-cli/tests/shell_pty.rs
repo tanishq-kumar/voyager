@@ -724,6 +724,34 @@ fn pty_bracketed_multiline_paste_runs_only_on_submit_and_keeps_all_lines() {
 }
 
 #[test]
+fn pty_datatype_row_shows_on_result_and_datatypes_off_removes_it() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "datatypes", &[], &[]);
+
+    let shown = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    let plain = plain_text(&shown);
+    assert!(plain.contains("│ name "), "{plain}");
+    assert!(plain.contains("│ str "), "{plain}");
+    assert!(plain.contains("│ int "), "{plain}");
+    assert!(plain.contains("│  30 │"), "{plain}");
+    assert!(
+        shown
+            .windows(b"\x1b[2mstr".len())
+            .any(|window| window == b"\x1b[2mstr"),
+        "datatype row was not dimmed: {plain}"
+    );
+
+    let off = shell.submit(b":datatypes off\r", b"datatypes: off");
+    assert!(plain_text(&off).contains("datatypes: off"));
+    let hidden = shell.submit(b"RETURN 1 AS n;\r", b"Alice");
+    let hidden_plain = plain_text(&hidden);
+    assert!(!hidden_plain.contains("│ str"), "{hidden_plain}");
+    assert!(!hidden_plain.contains("│ int"), "{hidden_plain}");
+    assert!(hidden_plain.contains('├'), "{hidden_plain}");
+    shell.quit();
+}
+
+#[test]
 fn pty_history_hint_is_dim_and_not_bright_white() {
     let stub = StubRuntime::start();
     let mut shell = PtyShell::spawn(&stub, "hint", &[], &[]);
@@ -1833,7 +1861,7 @@ fn pty_auto_refresh_selected_from_full_menu_inserts_command_once() {
     let mut shell = PtyShell::spawn(&stub, "auto-refresh-menu-select", &[], &[]);
 
     shell.send_expect(b":", b":schema", EXPECT_TIMEOUT);
-    for _ in 0..14 {
+    for _ in 0..15 {
         send_expect_settled(&mut shell, b"\t", b":schema");
     }
     let selected = shell.send_expect(b"\r", b":auto-refresh ", EXPECT_TIMEOUT);

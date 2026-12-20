@@ -558,7 +558,7 @@ closes as soon as you type a character that cannot continue the current token
 (space, `)`, `}`, `,`, `;` and similar punctuation). Meta-command matching is
 case-sensitive like command parsing.
 Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, `csv`;
-`:timing ` and `:auto-refresh ` list `on`, `off`; `:help ` lists meta-command names),
+`:timing `, `:auto-refresh ` and `:datatypes ` list `on`, `off`; `:help ` lists meta-command names),
 and nothing is suggested after a completed argument. Accepting a meta-command that
 takes arguments by Tab or by Enter from the meta-command menu leaves the trailing
 space and opens those argument suggestions right away (for example `:ti<Tab>` shows
@@ -566,7 +566,7 @@ space and opens those argument suggestions right away (for example `:ti<Tab>` sh
 as `:labels` show no argument menu. From that empty-argument menu, Enter submits
 the command and shows its state unless you moved the selection with Tab or an arrow
 key, in which case Enter accepts the selected argument.
-`:timing` and `:auto-refresh` accept `on`/`off` (and `true`/`false`/`1`/`0`) in
+`:timing`, `:auto-refresh` and `:datatypes` accept `on`/`off` (and `true`/`false`/`1`/`0`) in
 any case. A line starting with `:` that has no meta-command hint falls back to
 history hints, still with deletion suppression.
 Query completion is context-aware: `(n:` offers node labels only, `-[r:` relationship
@@ -629,6 +629,7 @@ terminal.
 | `:compile <file\|json>` | Compile a Query Spec document to the current dialect using the connected engine guards (detected Memgraph/FalkorDB product and FalkorDB graph module version, like `exec --spec`) |
 | `:explain [--analyze] [query]` | Explain a query or the last statement, with the same fail-closed `--analyze` governance as `explain` |
 | `:timing [on\|off]` | Show or toggle per-query timing |
+| `:datatypes [on\|off]` | Show or toggle the datatype row in interactive table output |
 | `:limit [<n>\|0]` | Show or set the row cap (`0` disables it) |
 | `:auto-refresh [on\|off]` | Show or toggle automatic schema refresh |
 | `:export <file>` | Write the last result (subject to `:limit`) to a file atomically |
@@ -685,6 +686,21 @@ for the full values, `NULL` is dimmed and distinct from the string `"NULL"`, and
 and relationships render as `(:Person {name: "Ada", …})` and `[:KNOWS {since: 2020}]`.
 An empty result renders just the header and bottom border instead of a blank data
 row, followed by the usual `0 rows` footer.
+Interactive table results also show a dimmed datatype row under the column headers
+when the terminal supports the interactive renderer. It is on by default;
+`:datatypes off` removes it (and restores the previous layout), and
+`[shell] datatypes = false` sets the startup default. Types come from the protocol
+column hints when PostgreSQL reports a declared type, so zero-row and all-`NULL`
+columns still show it; otherwise they are inferred from the non-null cell values.
+A column with two types shows `a|b`, three or more show `mixed`, and a column with
+no type information shows `unknown`; homogeneous lists show `list<T>`. Labels use
+`int`, `float`, `decimal`, `bool`, `str`, `date`, `time`, `local_time`, `datetime`,
+`local_datetime`, `duration`, `point`, `bytes`, `list`, `map`, `node`,
+`relationship`, `path` and the engine's own name for other values, shortened on
+narrow terminals (for example `local_datetime` to `local_dt`). `int`, `float` and
+`decimal` columns are right-aligned, with `NULL` following the column's alignment,
+and numbers are printed raw without thousands separators. The datatype row counts
+in the column width calculation and column dropping.
 These rendering changes apply only to interactive table output on a colour terminal;
 `:export`, piped output, `voyager exec` and `NO_COLOR` output keep the shared
 renderer, and the JSON/JSONL/CSV formats keep full values and their previous `time:`
@@ -748,8 +764,9 @@ voyager config show --dir services/api
 
 `config show` prints the merged project, local, user, environment and profile
 configuration with secrets redacted, including the effective connection and
-dialect. It never connects, so `engine` is `null` and `protocol` and the resolved
-dialect are still reported.
+dialect and the resolved `[shell]` settings (`auto_refresh` and `datatypes`). It
+never connects, so `engine` is `null` and `protocol` and the resolved dialect are
+still reported.
 
 ## `voyager migrate`
 

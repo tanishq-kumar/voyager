@@ -186,6 +186,14 @@ const META_COMMANDS: &[MetaCommand] = &[
         group: MetaGroup::Output,
     },
     MetaCommand {
+        name: ":datatypes",
+        usage: ":datatypes [on|off]",
+        description: "Show or toggle the datatype row in interactive tables",
+        arguments: "Optional on or off (also true/false/1/0, case-insensitive); omit to show the current setting.",
+        aliases: &[],
+        group: MetaGroup::Output,
+    },
+    MetaCommand {
         name: ":limit",
         usage: ":limit [<n>|0]",
         description: "Show or set the row cap (0 disables it)",
@@ -365,6 +373,7 @@ fn format_shell_failure(error: &Failure) -> String {
 struct LastResult {
     columns: Vec<String>,
     rows: Vec<Vec<voyager_drivers::ResultValue>>,
+    column_hints: Vec<voyager_drivers::value::ColumnHint>,
     statement: String,
 }
 
@@ -676,6 +685,7 @@ enum ShellCommand {
     Compile(String),
     Explain { analyze: bool, query: String },
     Timing(Option<String>),
+    Datatypes(Option<String>),
     Limit(Option<String>),
     AutoRefresh(Option<String>),
     Export(String),
@@ -735,6 +745,7 @@ fn parse_command(line: &str) -> Option<ShellCommand> {
             }
         }
         Some(":timing") => ShellCommand::Timing(nonempty(rest)),
+        Some(":datatypes") => ShellCommand::Datatypes(nonempty(rest)),
         Some(":limit") => ShellCommand::Limit(nonempty(rest)),
         Some(":auto-refresh") => ShellCommand::AutoRefresh(nonempty(rest)),
         Some(":export") => ShellCommand::Export(rest.to_string()),
@@ -851,7 +862,7 @@ impl CompletionData {
 fn meta_arg_options(name: &str) -> &'static [&'static str] {
     match name {
         ":format" => &["table", "json", "jsonl", "csv"],
-        ":timing" | ":auto-refresh" => &["on", "off"],
+        ":timing" | ":auto-refresh" | ":datatypes" => &["on", "off"],
         _ => &[],
     }
 }
@@ -1504,6 +1515,7 @@ fn command_valid_without_argument(command: &ShellCommand) -> bool {
         ShellCommand::Format(argument)
         | ShellCommand::Params(argument)
         | ShellCommand::Timing(argument)
+        | ShellCommand::Datatypes(argument)
         | ShellCommand::Limit(argument)
         | ShellCommand::AutoRefresh(argument)
         | ShellCommand::Help(argument) => argument.is_none(),
@@ -1542,9 +1554,9 @@ fn meta_line_submits_complete(line: &str, selection_moved: bool) -> bool {
     match parse_command(line) {
         None | Some(ShellCommand::Unknown(_)) | Some(ShellCommand::Usage(_)) => false,
         Some(ShellCommand::Format(Some(value))) => format_from_name(&value).is_some(),
-        Some(ShellCommand::Timing(Some(value))) | Some(ShellCommand::AutoRefresh(Some(value))) => {
-            parse_toggle_arg(&value).is_some()
-        }
+        Some(ShellCommand::Timing(Some(value)))
+        | Some(ShellCommand::AutoRefresh(Some(value)))
+        | Some(ShellCommand::Datatypes(Some(value))) => parse_toggle_arg(&value).is_some(),
         Some(ShellCommand::Help(Some(target))) => {
             let normalized = if target.starts_with(':') {
                 target
@@ -2325,6 +2337,7 @@ pub(crate) struct ShellSession {
     limit: Option<u64>,
     timeout: Option<Duration>,
     timing: bool,
+    datatypes: bool,
     auto_refresh: bool,
     auto_refresh_hint_shown: bool,
     pending_auto_refresh: bool,
@@ -2395,6 +2408,7 @@ impl ShellSession {
         let auto_refresh = args
             .auto_refresh_override()
             .unwrap_or(resolved.cfg.shell.auto_refresh);
+        let datatypes = resolved.cfg.shell.datatypes;
         let auto_refresh_requested = auto_refresh;
         let initial_completion = CompletionData {
             meta_commands: META_COMMANDS
@@ -2414,6 +2428,7 @@ impl ShellSession {
             limit,
             timeout,
             timing: false,
+            datatypes,
             auto_refresh,
             auto_refresh_hint_shown: false,
             pending_auto_refresh: false,
@@ -2841,6 +2856,23 @@ impl ShellSession {
                     if self.timing { "on" } else { "off" }
                 ))
             }
+            ShellCommand::Datatypes(value) => {
+                match value.as_deref() {
+                    None => {}
+                    Some(value) => match parse_toggle_arg(value) {
+                        Some(desired) => self.datatypes = desired,
+                        None => {
+                            return ShellReply::error(&usage_error(format!(
+                                "datatypes expects on or off, not `{value}`"
+                            )));
+                        }
+                    },
+                }
+                ShellReply::default().stdout(format!(
+                    "datatypes: {}\n",
+                    if self.datatypes { "on" } else { "off" }
+                ))
+            }
             ShellCommand::AutoRefresh(value) => {
                 let desired = match value.as_deref() {
                     None => None,
@@ -2973,6 +3005,10 @@ impl ShellSession {
         text.push_str(&format!(
             "auto-refresh: {}\n",
             if self.auto_refresh { "on" } else { "off" }
+        ));
+        text.push_str(&format!(
+            "datatypes: {}\n",
+            if self.datatypes { "on" } else { "off" }
         ));
         text.push_str(&format!(
             "limit: {}\n",
@@ -3337,30 +3373,45 @@ impl ShellSession {
             }
         };
         let summary = result.summary.clone();
+        let column_hints = result.column_hints.clone();
         let columns = result.columns.clone();
         let rows = result
             .result_rows
             .map(|rows| std::sync::Arc::try_unwrap(rows).unwrap_or_else(|rows| (*rows).clone()))
             .unwrap_or_default();
+        let mut last_result = LastResult {
+            columns,
+            rows,
+            column_hints,
+            statement: statement.to_string(),
+        };
         self.out.clear_warnings();
         let rendered =
             if self.format == QueryFormat::Table && render::interactive_table_enabled(self.out()) {
                 render_shell_table(
                     self.out(),
-                    &columns,
-                    &rows,
+                    &last_result.columns,
+                    &last_result.rows,
+                    &last_result.column_hints,
+                    self.datatypes,
                     self.limit,
                     render::terminal_width(),
                 )
             } else {
-                render_buffered_rows(&columns, &rows, self.format, self.limit, self.out()).text
+                render_buffered_rows(
+                    &last_result.columns,
+                    &last_result.rows,
+                    self.format,
+                    self.limit,
+                    self.out(),
+                )
+                .text
             };
         let mut reply = ShellReply::default().stdout(rendered);
-        let mut stored_rows = rows;
         if let Some(max_rows) = self.limit.and_then(|limit| usize::try_from(limit).ok()) {
-            stored_rows.truncate(max_rows);
+            last_result.rows.truncate(max_rows);
         }
-        let row_count = stored_rows.len();
+        let row_count = last_result.rows.len();
         if self.format == QueryFormat::Table && !self.out.settings().quiet {
             let timing_ms = self
                 .timing
@@ -3374,11 +3425,7 @@ impl ShellSession {
                 started.elapsed().as_secs_f64() * 1000.0
             ));
         }
-        self.last_result = Some(LastResult {
-            columns,
-            rows: stored_rows,
-            statement: statement.to_string(),
-        });
+        self.last_result = Some(last_result);
         if should_reload_standard_conforming_strings(statement, self.dialect()) {
             self.reload_standard_conforming_strings().await;
         }
@@ -3706,6 +3753,8 @@ fn render_shell_table(
     out: &OutputWriter,
     columns: &[String],
     rows: &[Vec<voyager_drivers::ResultValue>],
+    column_hints: &[voyager_drivers::value::ColumnHint],
+    datatypes: bool,
     cap: Option<u64>,
     width: usize,
 ) -> String {
@@ -3730,7 +3779,12 @@ fn render_shell_table(
         .iter()
         .map(|row| row.iter().map(render::interactive_cell).collect::<Vec<_>>())
         .collect::<Vec<_>>();
-    let rendered = render::render_interactive_table(out, &headers, &cells, width);
+    let rendered = if datatypes {
+        let types = render::derive_column_types(columns.len(), rows, column_hints);
+        render::render_interactive_table_with_types(out, &headers, &types, &cells, width)
+    } else {
+        render::render_interactive_table(out, &headers, &cells, width)
+    };
     if truncated_limit {
         out.warn_coded(
             "ROW_LIMIT_REACHED",

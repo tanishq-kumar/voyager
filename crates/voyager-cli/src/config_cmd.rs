@@ -576,6 +576,7 @@ fn render_config_text(cfg: &ResolvedVoyagerConfig, stale_reason: Option<&str>) -
 
     let _ = writeln!(out, "\n[shell]");
     let _ = writeln!(out, "  auto_refresh = {}", cfg.shell.auto_refresh);
+    let _ = writeln!(out, "  datatypes = {}", cfg.shell.datatypes);
 
     if cfg.codegen.output_dir.is_some()
         || cfg.codegen.language.is_some()

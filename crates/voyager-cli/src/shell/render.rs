@@ -13,6 +13,9 @@ use voyager_drivers::value::{ResultMap, ResultNode, ResultRelationship};
 use crate::exec_cmd::cell_text;
 use crate::output::{OutputWriter, StyleRole, sanitize_terminal_text};
 
+use voyager_drivers::value::ColumnHint;
+use voyager_drivers::value::arrow::EmptyColumnKind;
+
 /// Whether the enhanced interactive table treatment applies.
 pub(super) fn interactive_table_enabled(out: &OutputWriter) -> bool {
     out.settings().stdout_tty && out.settings().stdout_color
@@ -37,6 +40,272 @@ pub(super) fn resolve_terminal_width(detected: Option<usize>, columns_env: Optio
         })
         .unwrap_or(80)
         .max(5)
+}
+
+/// Column datatype label shown in the interactive datatype row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ColumnType {
+    Int,
+    Float,
+    Decimal,
+    Bool,
+    Str,
+    Date,
+    Time,
+    LocalTime,
+    DateTime,
+    LocalDateTime,
+    Duration,
+    Point,
+    Bytes,
+    List(Option<Box<ColumnType>>),
+    Map,
+    Node,
+    Relationship,
+    Path,
+    Uuid,
+    Json,
+    Other(String),
+    Mixed(Vec<ColumnType>),
+    Unknown,
+}
+
+impl ColumnType {
+    /// Derives the datatype of one non-null result value.
+    pub(super) fn from_value(value: &ResultValue) -> Option<Self> {
+        Some(match value {
+            ResultValue::Null => return None,
+            ResultValue::Bool(_) => Self::Bool,
+            ResultValue::Int(_) => Self::Int,
+            ResultValue::Float(_) => Self::Float,
+            ResultValue::Bytes(_) => Self::Bytes,
+            ResultValue::Str(_) => Self::Str,
+            ResultValue::Decimal(_) => Self::Decimal,
+            ResultValue::Uuid(_) => Self::Uuid,
+            ResultValue::Json(_) => Self::Json,
+            ResultValue::Date(_) => Self::Date,
+            ResultValue::LocalTime(_) => Self::LocalTime,
+            ResultValue::Time { .. } => Self::Time,
+            ResultValue::LocalDateTime { .. } => Self::LocalDateTime,
+            ResultValue::DateTime(_) => Self::DateTime,
+            ResultValue::Duration(_) => Self::Duration,
+            ResultValue::Point2D(_) | ResultValue::Point3D(_) => Self::Point,
+            ResultValue::List(items) => Self::List(Self::list_element_type(items)),
+            ResultValue::Map(_) => Self::Map,
+            ResultValue::Node(_) => Self::Node,
+            ResultValue::Relationship(_) => Self::Relationship,
+            ResultValue::Path(_) => Self::Path,
+            ResultValue::Structure(_) => Self::Other("struct".to_string()),
+            ResultValue::TypedText(text) => Self::from_meta_type(Some(text.meta_type))
+                .unwrap_or_else(|| Self::Other(text.meta_type.to_string())),
+        })
+    }
+
+    fn list_element_type(items: &[ResultValue]) -> Option<Box<ColumnType>> {
+        let mut element: Option<ColumnType> = None;
+        for item in items {
+            let Some(kind) = ColumnType::from_value(item) else {
+                continue;
+            };
+            match &element {
+                None => element = Some(kind),
+                Some(existing) if *existing == kind => {}
+                Some(_) => return None,
+            }
+        }
+        element.map(Box::new)
+    }
+
+    fn from_empty_kind(kind: EmptyColumnKind) -> Self {
+        match kind {
+            EmptyColumnKind::Bool => Self::Bool,
+            EmptyColumnKind::Int => Self::Int,
+            EmptyColumnKind::Float => Self::Float,
+            EmptyColumnKind::Bytes => Self::Bytes,
+            EmptyColumnKind::Str => Self::Str,
+            EmptyColumnKind::Uuid => Self::Uuid,
+            EmptyColumnKind::Date => Self::Date,
+            EmptyColumnKind::TimeUs => Self::LocalTime,
+            EmptyColumnKind::TimeTz => Self::Time,
+            EmptyColumnKind::TimestampUs => Self::LocalDateTime,
+            EmptyColumnKind::TimestampTzUtc => Self::DateTime,
+            EmptyColumnKind::DurationUs => Self::Duration,
+            EmptyColumnKind::Json => Self::Json,
+        }
+    }
+
+    fn from_meta_type(meta_type: Option<&str>) -> Option<Self> {
+        match meta_type {
+            Some("date") => Some(Self::Date),
+            Some("time") => Some(Self::LocalTime),
+            Some("time_tz") => Some(Self::Time),
+            Some("local_datetime") => Some(Self::LocalDateTime),
+            Some("datetime_tz") => Some(Self::DateTime),
+            Some("duration") => Some(Self::Duration),
+            Some("decimal") => Some(Self::Decimal),
+            Some("uuid") => Some(Self::Uuid),
+            Some("point") => Some(Self::Point),
+            Some("json") => Some(Self::Json),
+            Some(other) => Some(Self::Other(other.to_string())),
+            None => None,
+        }
+    }
+
+    /// Maps a protocol column hint to a declared type, or `None` when the value
+    /// cells must be inspected to infer the type.
+    fn declared(hint: &ColumnHint) -> Option<Self> {
+        match hint {
+            ColumnHint::Auto | ColumnHint::Age => None,
+            ColumnHint::PgDecimal { .. } | ColumnHint::PgDecimalText => Some(Self::Decimal),
+            ColumnHint::PgLocalTimeUs => Some(Self::LocalTime),
+            ColumnHint::PgEmptyTyped(kind) => Some(Self::from_empty_kind(*kind)),
+            ColumnHint::PgArray { depth, elem_hint } => {
+                let mut kind = match Self::declared(elem_hint) {
+                    Some(inner) => Self::List(Some(Box::new(inner))),
+                    None => Self::List(None),
+                };
+                for _ in 1..(*depth).max(1) {
+                    kind = Self::List(Some(Box::new(kind)));
+                }
+                Some(kind)
+            }
+            ColumnHint::JsonColumn { meta_type } => {
+                Some(Self::from_meta_type(*meta_type).unwrap_or(Self::Json))
+            }
+            ColumnHint::PgMixedArray { meta_type } => Some(match meta_type {
+                Some(meta_type) => match Self::from_meta_type(Some(meta_type)) {
+                    Some(inner) => Self::List(Some(Box::new(inner))),
+                    None => Self::List(None),
+                },
+                None => Self::List(None),
+            }),
+        }
+    }
+
+    /// Resolves one column's datatype from a protocol hint or its non-null cells.
+    pub(super) fn for_column(
+        hint: Option<&ColumnHint>,
+        rows: &[Vec<ResultValue>],
+        index: usize,
+    ) -> Self {
+        let inferred = Self::infer_column(rows, index);
+        let hint = hint.unwrap_or(&ColumnHint::Auto);
+        if let Some(declared) = Self::declared(hint) {
+            return declared;
+        }
+        if matches!(hint, ColumnHint::Age) && inferred == Self::Unknown {
+            return Self::Other("agtype".to_string());
+        }
+        inferred
+    }
+
+    fn infer_column(rows: &[Vec<ResultValue>], index: usize) -> Self {
+        let mut types: Vec<ColumnType> = Vec::new();
+        for row in rows {
+            let Some(value) = row.get(index) else {
+                continue;
+            };
+            let Some(kind) = ColumnType::from_value(value) else {
+                continue;
+            };
+            if !types.contains(&kind) {
+                types.push(kind);
+            }
+        }
+        match types.len() {
+            0 => Self::Unknown,
+            1 => types.remove(0),
+            _ => Self::Mixed(types),
+        }
+    }
+
+    /// Full display label for the datatype row.
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::Int => "int".to_string(),
+            Self::Float => "float".to_string(),
+            Self::Decimal => "decimal".to_string(),
+            Self::Bool => "bool".to_string(),
+            Self::Str => "str".to_string(),
+            Self::Date => "date".to_string(),
+            Self::Time => "time".to_string(),
+            Self::LocalTime => "local_time".to_string(),
+            Self::DateTime => "datetime".to_string(),
+            Self::LocalDateTime => "local_datetime".to_string(),
+            Self::Duration => "duration".to_string(),
+            Self::Point => "point".to_string(),
+            Self::Bytes => "bytes".to_string(),
+            Self::List(None) => "list".to_string(),
+            Self::List(Some(element)) => format!("list<{}>", element.label()),
+            Self::Map => "map".to_string(),
+            Self::Node => "node".to_string(),
+            Self::Relationship => "relationship".to_string(),
+            Self::Path => "path".to_string(),
+            Self::Uuid => "uuid".to_string(),
+            Self::Json => "json".to_string(),
+            Self::Other(name) => name.clone(),
+            Self::Mixed(types) if types.len() == 2 => {
+                format!("{}|{}", types[0].label(), types[1].label())
+            }
+            Self::Mixed(_) => "mixed".to_string(),
+            Self::Unknown => "unknown".to_string(),
+        }
+    }
+
+    /// Abbreviated display label used when a narrow terminal clips the full one.
+    pub(super) fn abbreviated(&self) -> String {
+        match self {
+            Self::LocalDateTime => "local_dt".to_string(),
+            Self::DateTime => "dt".to_string(),
+            Self::LocalTime => "local_t".to_string(),
+            Self::Duration => "dur".to_string(),
+            Self::Relationship => "rel".to_string(),
+            Self::Decimal => "dec".to_string(),
+            Self::Point => "pt".to_string(),
+            Self::List(Some(element)) => format!("list<{}>", element.abbreviated()),
+            Self::Mixed(types) if types.len() == 2 => {
+                format!("{}|{}", types[0].abbreviated(), types[1].abbreviated())
+            }
+            Self::Mixed(_) => "mixed".to_string(),
+            Self::Other(name) => match name.as_str() {
+                "local_datetime" => "local_dt".to_string(),
+                "datetime_tz" => "dt".to_string(),
+                "time_tz" => "time".to_string(),
+                "duration" => "dur".to_string(),
+                "relationship" => "rel".to_string(),
+                "decimal" => "dec".to_string(),
+                _ => name.clone(),
+            },
+            other => other.label(),
+        }
+    }
+
+    fn is_numeric(&self) -> bool {
+        match self {
+            Self::Int | Self::Float | Self::Decimal => true,
+            Self::Other(name) => matches!(name.as_str(), "int" | "float" | "decimal" | "hugeint"),
+            _ => false,
+        }
+    }
+
+    /// Whether a column with this datatype is right-aligned.
+    pub(super) fn is_right_aligned(&self) -> bool {
+        match self {
+            Self::Mixed(types) => !types.is_empty() && types.iter().all(Self::is_numeric),
+            other => other.is_numeric(),
+        }
+    }
+}
+
+/// Derives one column type per result column from hints and rows.
+pub(super) fn derive_column_types(
+    columns: usize,
+    rows: &[Vec<ResultValue>],
+    hints: &[ColumnHint],
+) -> Vec<ColumnType> {
+    (0..columns)
+        .map(|index| ColumnType::for_column(hints.get(index), rows, index))
+        .collect()
 }
 
 /// One rendered table cell before styling.
@@ -176,6 +445,15 @@ fn pad_right(text: &str, width: usize) -> String {
     }
 }
 
+fn pad_left(text: &str, width: usize) -> String {
+    let current = display_width(text);
+    if current >= width {
+        text.to_string()
+    } else {
+        format!("{}{text}", " ".repeat(width - current))
+    }
+}
+
 fn truncate_with_ellipsis(text: &str, width: usize) -> String {
     if display_width(text) <= width {
         return text.to_string();
@@ -248,6 +526,27 @@ pub(super) fn render_interactive_table(
     rows: &[Vec<TableCell>],
     width: usize,
 ) -> RenderedTable {
+    render_interactive_table_impl(out, headers, None, rows, width)
+}
+
+/// Renders an interactive Unicode table with a dimmed datatype row and numeric alignment.
+pub(super) fn render_interactive_table_with_types(
+    out: &OutputWriter,
+    headers: &[&str],
+    types: &[ColumnType],
+    rows: &[Vec<TableCell>],
+    width: usize,
+) -> RenderedTable {
+    render_interactive_table_impl(out, headers, Some(types), rows, width)
+}
+
+fn render_interactive_table_impl(
+    out: &OutputWriter,
+    headers: &[&str],
+    types: Option<&[ColumnType]>,
+    rows: &[Vec<TableCell>],
+    width: usize,
+) -> RenderedTable {
     if headers.is_empty() {
         return RenderedTable {
             text: String::new(),
@@ -276,7 +575,7 @@ pub(super) fn render_interactive_table(
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let natural = (0..headers.len())
+    let base_natural = (0..headers.len())
         .map(|index| {
             let header_width = headers[index].width();
             sanitized_rows
@@ -286,15 +585,57 @@ pub(super) fn render_interactive_table(
         })
         .collect::<Vec<_>>();
     let total_columns = headers.len();
+    let type_labels = types.map(|types| {
+        let mut full = Vec::with_capacity(total_columns);
+        let mut short = Vec::with_capacity(total_columns);
+        for index in 0..total_columns {
+            let kind = types.get(index).cloned().unwrap_or(ColumnType::Unknown);
+            full.push(expand_tabs(&sanitize_terminal_text(&kind.label(), true)));
+            short.push(expand_tabs(&sanitize_terminal_text(
+                &kind.abbreviated(),
+                true,
+            )));
+        }
+        (full, short)
+    });
     let mut column_count = total_columns;
-    while column_count > 1 && width < column_count * 4 + 1 {
+    while column_count > 1 {
+        let minimum_cells = match &type_labels {
+            Some((full, _)) => full[..column_count]
+                .iter()
+                .map(|label| label.width().max(1))
+                .sum(),
+            None => column_count,
+        };
+        if width > minimum_cells + column_count * 3 {
+            break;
+        }
         column_count -= 1;
     }
     let dropped_columns = total_columns - column_count;
     let headers = &headers[..column_count];
-    let natural = &natural[..column_count];
+    let base_natural = &base_natural[..column_count];
     let available = width.saturating_sub(column_count * 3 + 1);
-    let widths = fit_widths(natural, available);
+    let mut natural = base_natural.to_vec();
+    let mut labels: Vec<String> = Vec::new();
+    if let Some((full, short)) = type_labels {
+        let full = full[..column_count].to_vec();
+        let short = short[..column_count].to_vec();
+        for (index, label) in full.iter().enumerate() {
+            natural[index] = natural[index].max(label.width());
+        }
+        let initial_widths = fit_widths(&natural, available);
+        labels = full;
+        for index in 0..labels.len() {
+            if initial_widths[index] < labels[index].width()
+                && short[index].width() < labels[index].width()
+            {
+                labels[index] = short[index].clone();
+                natural[index] = base_natural[index].max(labels[index].width());
+            }
+        }
+    }
+    let widths = fit_widths(&natural, available);
     let mut truncated = dropped_columns > 0;
     let mut out_text = String::new();
 
@@ -326,6 +667,19 @@ pub(super) fn render_interactive_table(
         let _ = write!(out_text, " {styled} │");
     }
     out_text.push('\n');
+    if !labels.is_empty() {
+        out_text.push('│');
+        for (index, label) in labels.iter().enumerate() {
+            let fitted = truncate_with_ellipsis(label, widths[index]);
+            if fitted != *label {
+                truncated = true;
+            }
+            let padded = pad_right(&fitted, widths[index]);
+            let styled = apply_dim(out, &padded);
+            let _ = write!(out_text, " {styled} │");
+        }
+        out_text.push('\n');
+    }
     if !sanitized_rows.is_empty() {
         out_text.push_str(&border('├', '┼', '┤'));
         for row in &sanitized_rows {
@@ -339,7 +693,14 @@ pub(super) fn render_interactive_table(
                 if fitted != cell {
                     truncated = true;
                 }
-                let padded = pad_right(&fitted, *column_width);
+                let align_right = types
+                    .and_then(|types| types.get(index))
+                    .is_some_and(ColumnType::is_right_aligned);
+                let padded = if align_right {
+                    pad_left(&fitted, *column_width)
+                } else {
+                    pad_right(&fitted, *column_width)
+                };
                 let styled = if is_null {
                     apply_dim(out, &padded)
                 } else {
