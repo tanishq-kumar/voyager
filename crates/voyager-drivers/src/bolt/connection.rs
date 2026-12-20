@@ -1805,7 +1805,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         }
 
         // 2. Receive RUN response (Expect SUCCESS with column fields)
-        let (columns, run_plan): (Vec<String>, Option<String>) = {
+        let (columns, run_plan, run_time): (Vec<String>, Option<String>, Option<u64>) = {
             let run_frame = read_message_frame_borrowed(
                 &mut self.stream,
                 &mut self.read_buf,
@@ -1814,7 +1814,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
             .await?;
             wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
             if let Some(meta) = decode_run_success_metadata(&run_frame)? {
-                (meta.columns, meta.plan)
+                (meta.columns, meta.plan, meta.t_last.or(meta.t_first))
             } else {
                 let mut owned_frame = bytes::Bytes::copy_from_slice(&run_frame);
                 drop(run_frame);
@@ -1830,6 +1830,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                                     .collect::<Vec<String>>()
                             })
                             .unwrap_or_default();
+                        let t_last = metadata.get("t_last").and_then(|v| match v {
+                            BoltValue::Integer(n) => Some((*n).max(0) as u64),
+                            _ => None,
+                        });
+                        let t_first = metadata.get("t_first").and_then(|v| match v {
+                            BoltValue::Integer(n) => Some((*n).max(0) as u64),
+                            _ => None,
+                        });
                         let plan = metadata
                             .get("plan")
                             .or_else(|| metadata.get("profile"))
@@ -1839,7 +1847,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                                 ))
                                 .ok()
                             });
-                        (columns, plan)
+                        (columns, plan, t_last.or(t_first))
                     }
                     BoltResponse::Failure { metadata } => {
                         // Consume in-flight IGNORED response from pipelined PULL
@@ -1864,7 +1872,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         let mut query_bookmark: Option<String> = None;
         self.decoder.clear();
 
-        let (mut summary, server_time_reported) = loop {
+        let (mut summary, mut server_time_reported) = loop {
             let frame = read_message_frame_borrowed(
                 &mut self.stream,
                 &mut self.read_buf,
@@ -1923,6 +1931,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 }
             }
         };
+        if !server_time_reported && let Some(time) = run_time {
+            summary.execution_time_ms = time;
+            server_time_reported = true;
+        }
         if summary.plan.is_none() {
             summary.plan = run_plan;
         }
@@ -2202,8 +2214,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                 .await?;
         wire_state.pending_replies = wire_state.pending_replies.saturating_sub(1);
 
-        let (columns, qid, t_first) = if let Some(meta) = decode_run_success_metadata(&run_frame)? {
-            (meta.columns, meta.qid, meta.t_first)
+        let (columns, qid, run_time) = if let Some(meta) = decode_run_success_metadata(&run_frame)?
+        {
+            (meta.columns, meta.qid, meta.t_last.or(meta.t_first))
         } else {
             let mut owned_frame = bytes::Bytes::copy_from_slice(&run_frame);
             drop(run_frame);
@@ -2223,11 +2236,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
                         BoltValue::Integer(n) => Some(*n),
                         _ => None,
                     });
+                    let t_last = metadata.get("t_last").and_then(|v| match v {
+                        BoltValue::Integer(n) => Some((*n).max(0) as u64),
+                        _ => None,
+                    });
                     let t_first = metadata.get("t_first").and_then(|v| match v {
                         BoltValue::Integer(n) => Some((*n).max(0) as u64),
                         _ => None,
                     });
-                    (cols, qid, t_first)
+                    (cols, qid, t_last.or(t_first))
                 }
                 BoltResponse::Failure { metadata } => {
                     self.receive_response().await?;
@@ -2245,8 +2262,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> BoltConnection<S> {
         };
 
         let mut summary = QuerySummary::empty();
-        if let Some(tf) = t_first {
-            summary.execution_time_ms = tf;
+        if let Some(time) = run_time {
+            summary.execution_time_ms = time;
         }
 
         Ok(StreamCursor::Bolt(BoltStreamCursor {
@@ -3748,6 +3765,63 @@ mod tests {
                     "{agent}: FalkorDB over Bolt must not receive GOODBYE"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_success_timing_is_reported_when_pull_has_no_timing() {
+        use crate::bolt::stream::read_message_frame;
+
+        for (run_meta, expected_ms) in [
+            (
+                HashMap::from([
+                    (
+                        "fields".to_string(),
+                        BoltValue::List(vec![BoltValue::String("x".to_string())]),
+                    ),
+                    ("t_first".to_string(), BoltValue::Integer(37)),
+                ]),
+                37,
+            ),
+            (
+                HashMap::from([
+                    (
+                        "fields".to_string(),
+                        BoltValue::List(vec![BoltValue::String("x".to_string())]),
+                    ),
+                    ("t_first".to_string(), BoltValue::Integer(11)),
+                    ("t_last".to_string(), BoltValue::Integer(29)),
+                ]),
+                29,
+            ),
+        ] {
+            let (client_io, mut server_io) = tokio::io::duplex(65536);
+            let server = tokio::spawn(async move {
+                let _run = read_message_frame(&mut server_io).await.unwrap();
+                let _pull = read_message_frame(&mut server_io).await.unwrap();
+                let mut wire = success_frame(run_meta);
+                wire.extend_from_slice(&success_frame(HashMap::from([(
+                    "has_more".to_string(),
+                    BoltValue::Boolean(false),
+                )])));
+                server_io.write_all(&wire).await.unwrap();
+                server_io.flush().await.unwrap();
+            });
+            let mut conn =
+                BoltConnection::from_stream(client_io, BoltVersion { major: 5, minor: 4 });
+            conn.server_agent = Some("Neo4j/5.26.33".to_string());
+            let result = conn
+                .execute_with_options(
+                    "RETURN 1 AS x",
+                    &HashMap::new(),
+                    ResultMode::Rows,
+                    &ExecuteOptions::default(),
+                )
+                .await
+                .unwrap();
+            server.await.unwrap();
+            assert_eq!(result.summary.execution_time_ms, expected_ms);
+            assert!(result.server_time_reported());
         }
     }
 }

@@ -351,8 +351,9 @@ impl QueryResult {
 
     /// Returns whether the server reported an execution duration for this result.
     ///
-    /// `true` even when the reported duration rounded down to `0` milliseconds, so callers
-    /// can distinguish a sub-millisecond server time from a server that reported nothing.
+    /// `true` even when a reported sub-millisecond duration floors to `0` milliseconds, so
+    /// callers can distinguish a sub-millisecond server time from a server that reported
+    /// nothing.
     pub fn server_time_reported(&self) -> bool {
         self.server_time_reported
     }

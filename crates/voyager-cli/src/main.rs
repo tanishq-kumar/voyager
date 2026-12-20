@@ -220,11 +220,13 @@ enum Commands {
                       --params-file work with every input mode; with --spec and --compiled a caller \
                       value is merged over the compiler's literal parameters, and any key in the \
                       reserved `$__v<n>` namespace (any case) is refused. Text output defaults to a \
-                      table; --format json buffers up to the row cap and includes `columns` plus \
-                      parallel `column_types` (same labels as the shell datatype row: metadata for \
-                      PostgreSQL/AGE columns, otherwise inferred from every returned non-null value; \
-                      empty results use metadata when available and `unknown` otherwise, or `agtype` \
-                      for AGE). --format jsonl and csv stream rows as they arrive from Bolt and \
+                      table; --format json streams rows as they arrive and includes `columns` plus a \
+                      parallel `column_types` field emitted as the last key of the document, after \
+                      `rows`, `row_count`, `truncated` and `warnings` (same labels as the shell \
+                      datatype row: metadata for PostgreSQL/AGE columns, otherwise inferred \
+                      incrementally from every emitted non-null value; empty results use metadata \
+                      when available and `unknown` otherwise, or `agtype` for AGE). --format jsonl and \
+                      csv stream rows as they arrive from Bolt and \
                       PostgreSQL, while FalkorDB buffers the whole RESP reply in the driver. \
                       Non-finite floats print as NaN, Infinity and -Infinity in table and CSV, and \
                       as the Query Spec tag {\"$voyager_float\": \"NaN\"} in JSON and JSONL at every \
@@ -405,10 +407,12 @@ enum Commands {
                       NO_COLOR and JSON/JSONL/CSV keep the shared renderer. :history [text|N] lists each distinct \
                       numbered history entry once at its latest position (containing text case-insensitively \
                       or the last N distinct entries) without changing the history, and :history itself is not \
-                      recorded; :rerun <N> loads entry N into the prompt for editing without executing it, \
-                      restoring multiline newlines and recording nothing. When :timing is on and the server \
-                      reports an execution time (Neo4j t_last/t_first, Memgraph plan_execution_time, \
-                      FalkorDB over Redis statistics, and other Bolt servers that send t_last/t_first), the \
+                      recorded; :rerun <N> loads the entry at absolute history position N into the \
+                      prompt for editing without executing it (entries hidden by :history dedupe \
+                      also load), restoring multiline newlines and recording nothing. When :timing is on and the server \
+                      reports an execution time (Neo4j and other Bolt servers: PULL t_last, else \
+                      PULL or RUN SUCCESS t_first; Memgraph PULL plan_execution_time; \
+                      FalkorDB over Redis statistics), the \
                       table footer shows `time: <client> ms (server: <server> ms)`, or `(server: <1 ms)` when \
                       the reported value is below 1 ms; a server that reports nothing, including PostgreSQL \
                       and Apache AGE, shows the client time only. \

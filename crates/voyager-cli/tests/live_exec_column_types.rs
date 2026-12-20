@@ -3,9 +3,10 @@
 use std::io::Write as _;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use voyager_drivers::AsyncConnection as _;
 use voyager_ogm::ast::LiteralValue;
 use voyager_ogm::builder::QueryBuilder;
 use voyager_ogm::{CompileOptions, Dialect};
@@ -137,24 +138,55 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn assert_column_types_follow_columns(raw: &str) {
+fn assert_column_types_are_last_key(raw: &str) {
     let columns_at = raw.find("\"columns\":").expect("columns key");
-    let types_at = raw.find("\"column_types\":").expect("column_types key");
     let rows_at = raw.find("\"rows\":").expect("rows key");
+    let warnings_at = raw.find("\"warnings\":").expect("warnings key");
+    let types_at = raw.find("\"column_types\":").expect("column_types key");
     assert!(
-        columns_at < types_at && types_at < rows_at,
-        "column_types must follow columns and precede rows: {raw}"
+        columns_at < rows_at && rows_at < warnings_at && warnings_at < types_at,
+        "column_types must be the last key after rows and warnings: {raw}"
+    );
+    assert!(
+        raw[types_at..].ends_with("]}\n"),
+        "column_types must be the final field before the closing brace: {raw}"
     );
 }
 
-#[test]
-fn live_exec_json_column_types_neo4j() {
-    if !require_engine(7687, "Neo4j") {
-        return;
-    }
-    let started = Instant::now();
-    let uri = format!("bolt://neo4j:voyagerpass123@{}:7687", host());
-    let statement = compile_query(Dialect::Cypher, |b| {
+fn unique_fixture(tag: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or_default();
+    format!("zz_feat705_{tag}_{}x{nanos}", std::process::id())
+}
+
+fn run_exec_statement(uri: &str, statement: &str) -> Output {
+    Command::new(bin())
+        .args(["exec", "--uri", uri, statement])
+        .env_remove("VOYAGER_URI")
+        .env_remove("VOYAGER_PROFILE")
+        .env_remove("VOYAGER_DIALECT")
+        .output()
+        .expect("run voyager exec fixture statement")
+}
+
+fn delete_falkordb_graph(uri: &str, graph: &str) {
+    let parsed = voyager_drivers::ParsedUri::parse(uri).expect("parse FalkorDB URI");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build FalkorDB cleanup runtime");
+    runtime.block_on(async {
+        if let Ok(mut connection) = voyager_drivers::RedisConnection::connect(&parsed).await {
+            let _ = connection.execute_raw(&["GRAPH.DELETE", graph]).await;
+            let _ = connection.close().await;
+        }
+    });
+}
+
+fn scalar_cypher_query(dialect: Dialect) -> (String, String) {
+    compile_query(dialect, |b| {
         b.r#return();
         let i = b.literal(LiteralValue::Int64(42));
         b.select_expr(i, Some("i"));
@@ -181,7 +213,17 @@ fn live_exec_json_column_types_neo4j() {
         b.select_expr(map, Some("map"));
         let missing = b.literal(LiteralValue::Null);
         b.select_expr(missing, Some("missing"));
-    });
+    })
+}
+
+#[test]
+fn live_exec_json_column_types_neo4j() {
+    if !require_engine(7687, "Neo4j") {
+        return;
+    }
+    let started = Instant::now();
+    let uri = format!("bolt://neo4j:voyagerpass123@{}:7687", host());
+    let statement = scalar_cypher_query(Dialect::Cypher);
     let output = run_exec_json(&uri, &statement);
     assert!(
         output.status.success(),
@@ -189,7 +231,7 @@ fn live_exec_json_column_types_neo4j() {
         stderr(&output)
     );
     let raw = stdout(&output);
-    assert_column_types_follow_columns(&raw);
+    assert_column_types_are_last_key(&raw);
     let payload: Value = serde_json::from_str(&raw)
         .unwrap_or_else(|error| panic!("Neo4j exec JSON ({error}): {raw}"));
     assert_eq!(
@@ -249,7 +291,7 @@ fn live_exec_json_column_types_postgres19_uses_column_metadata() {
         stderr(&output)
     );
     let raw = stdout(&output);
-    assert_column_types_follow_columns(&raw);
+    assert_column_types_are_last_key(&raw);
     let payload: Value = serde_json::from_str(&raw)
         .unwrap_or_else(|error| panic!("PostgreSQL 19 exec JSON ({error}): {raw}"));
     assert_eq!(payload["row_count"], 0, "{payload}");
@@ -271,5 +313,166 @@ fn live_exec_json_column_types_postgres19_uses_column_metadata() {
     assert!(
         elapsed >= Duration::from_millis(2),
         "PostgreSQL 19 live column_types test returned in {elapsed:?}, too fast to have reached the database"
+    );
+}
+
+#[test]
+fn live_exec_json_column_types_memgraph() {
+    if !require_engine(7688, "Memgraph") {
+        return;
+    }
+    let started = Instant::now();
+    let uri = format!("bolt://{}:7688", host());
+    let statement = scalar_cypher_query(Dialect::Cypher);
+    let output = run_exec_json(&uri, &statement);
+    assert!(
+        output.status.success(),
+        "Memgraph exec JSON failed: {}",
+        stderr(&output)
+    );
+    let raw = stdout(&output);
+    assert_column_types_are_last_key(&raw);
+    let payload: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|error| panic!("Memgraph exec JSON ({error}): {raw}"));
+    assert_eq!(
+        payload["column_types"],
+        json!([
+            "int",
+            "float",
+            "str",
+            "bool",
+            "list<int>",
+            "list",
+            "map",
+            "unknown"
+        ]),
+        "{payload}"
+    );
+    let elapsed = started.elapsed();
+    eprintln!("[live] Memgraph exec JSON column_types took {elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_millis(2),
+        "Memgraph live column_types test returned in {elapsed:?}, too fast to have reached the database"
+    );
+}
+
+#[test]
+fn live_exec_json_column_types_falkordb() {
+    if !require_engine(6379, "FalkorDB") {
+        return;
+    }
+    let started = Instant::now();
+    let graph = unique_fixture("falk");
+    let uri = format!("falkordb://{}:6379?graph={graph}", host());
+    let statement = scalar_cypher_query(Dialect::FalkorDb);
+    let output = run_exec_json(&uri, &statement);
+    delete_falkordb_graph(&uri, &graph);
+    assert!(
+        output.status.success(),
+        "FalkorDB exec JSON failed: {}",
+        stderr(&output)
+    );
+    let raw = stdout(&output);
+    assert_column_types_are_last_key(&raw);
+    let payload: Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|error| panic!("FalkorDB exec JSON ({error}): {raw}"));
+    assert_eq!(
+        payload["column_types"],
+        json!([
+            "int",
+            "float",
+            "str",
+            "bool",
+            "list<int>",
+            "list",
+            "map",
+            "unknown"
+        ]),
+        "{payload}"
+    );
+    let elapsed = started.elapsed();
+    eprintln!("[live] FalkorDB exec JSON column_types took {elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_millis(2),
+        "FalkorDB live column_types test returned in {elapsed:?}, too fast to have reached the database"
+    );
+}
+
+#[test]
+fn live_exec_json_column_types_age_including_zero_row_agtype() {
+    if !require_engine(5455, "Apache AGE") {
+        return;
+    }
+    let started = Instant::now();
+    let graph = unique_fixture("age");
+    let uri = format!(
+        "age://postgres:voyagerpass123@{}:5455/voyager_graph",
+        host()
+    );
+    let setup = run_exec_statement(&uri, &format!("SELECT create_graph('{graph}')"));
+    assert!(
+        setup.status.success(),
+        "Apache AGE create_graph failed: {}",
+        stderr(&setup)
+    );
+    let rows_query = compile_query(Dialect::age(&graph), |b| {
+        b.r#return();
+        let id = b.literal(LiteralValue::Int64(1));
+        b.select_expr(id, Some("id"));
+        let name = b.literal(LiteralValue::String("ada".to_string()));
+        b.select_expr(name, Some("name"));
+    });
+    let rows_output = run_exec_json(&uri, &rows_query);
+    let zero_query = compile_query(Dialect::age(&graph), |b| {
+        b.r#return();
+        let id = b.literal(LiteralValue::Int64(1));
+        b.select_expr(id, Some("id"));
+        let name = b.literal(LiteralValue::String("ada".to_string()));
+        b.select_expr(name, Some("name"));
+        b.limit(0);
+    });
+    let zero_output = run_exec_json(&uri, &zero_query);
+    let cleanup = run_exec_statement(&uri, &format!("SELECT drop_graph('{graph}', true)"));
+    assert!(
+        cleanup.status.success(),
+        "Apache AGE drop_graph failed: {}",
+        stderr(&cleanup)
+    );
+    assert!(
+        rows_output.status.success(),
+        "Apache AGE exec JSON failed: {}",
+        stderr(&rows_output)
+    );
+    let rows_raw = stdout(&rows_output);
+    assert_column_types_are_last_key(&rows_raw);
+    let rows_payload: Value = serde_json::from_str(&rows_raw)
+        .unwrap_or_else(|error| panic!("Apache AGE exec JSON ({error}): {rows_raw}"));
+    assert_eq!(rows_payload["row_count"], 1, "{rows_payload}");
+    assert_eq!(
+        rows_payload["column_types"],
+        json!(["int", "str"]),
+        "{rows_payload}"
+    );
+
+    assert!(
+        zero_output.status.success(),
+        "Apache AGE zero-row exec JSON failed: {}",
+        stderr(&zero_output)
+    );
+    let zero_raw = stdout(&zero_output);
+    assert_column_types_are_last_key(&zero_raw);
+    let zero_payload: Value = serde_json::from_str(&zero_raw)
+        .unwrap_or_else(|error| panic!("Apache AGE zero-row exec JSON ({error}): {zero_raw}"));
+    assert_eq!(zero_payload["row_count"], 0, "{zero_payload}");
+    assert_eq!(
+        zero_payload["column_types"],
+        json!(["agtype", "agtype"]),
+        "{zero_payload}"
+    );
+    let elapsed = started.elapsed();
+    eprintln!("[live] Apache AGE exec JSON column_types took {elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_millis(2),
+        "Apache AGE live column_types test returned in {elapsed:?}, too fast to have reached the database"
     );
 }

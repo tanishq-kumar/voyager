@@ -145,40 +145,19 @@ impl ColumnType {
     }
 
     /// Resolves one column's datatype from a protocol hint or its non-null cells.
+    #[cfg(test)]
     pub(crate) fn for_column(
         hint: Option<&ColumnHint>,
         rows: &[Vec<ResultValue>],
         index: usize,
     ) -> Self {
-        let inferred = Self::infer_column(rows, index);
-        let hint = hint.unwrap_or(&ColumnHint::Auto);
-        if let Some(declared) = Self::declared(hint) {
-            return declared;
-        }
-        if matches!(hint, ColumnHint::Age) && inferred == Self::Unknown {
-            return Self::Other("agtype".to_string());
-        }
-        inferred
-    }
-
-    fn infer_column(rows: &[Vec<ResultValue>], index: usize) -> Self {
-        let mut types: Vec<ColumnType> = Vec::new();
+        let mut state = ColumnState::from_hint(hint);
         for row in rows {
-            let Some(value) = row.get(index) else {
-                continue;
-            };
-            let Some(kind) = ColumnType::from_value(value) else {
-                continue;
-            };
-            if !types.contains(&kind) {
-                types.push(kind);
+            if let Some(value) = row.get(index) {
+                state.observe(value);
             }
         }
-        match types.len() {
-            0 => Self::Unknown,
-            1 => types.remove(0),
-            _ => Self::Mixed(types),
-        }
+        state.resolve()
     }
 
     /// Full display label for the datatype row and `exec` JSON output.
@@ -262,13 +241,95 @@ impl ColumnType {
     }
 }
 
+/// Per-column datatype state accumulated one row at a time.
+#[derive(Debug, Clone)]
+enum ColumnState {
+    Declared(ColumnType),
+    Observed {
+        is_age: bool,
+        types: Vec<ColumnType>,
+    },
+}
+
+impl ColumnState {
+    fn from_hint(hint: Option<&ColumnHint>) -> Self {
+        let hint = hint.unwrap_or(&ColumnHint::Auto);
+        match ColumnType::declared(hint) {
+            Some(declared) => Self::Declared(declared),
+            None => Self::Observed {
+                is_age: matches!(hint, ColumnHint::Age),
+                types: Vec::new(),
+            },
+        }
+    }
+
+    fn observe(&mut self, value: &ResultValue) {
+        let Self::Observed { types, .. } = self else {
+            return;
+        };
+        let Some(kind) = ColumnType::from_value(value) else {
+            return;
+        };
+        if !types.contains(&kind) {
+            types.push(kind);
+        }
+    }
+
+    fn resolve(&self) -> ColumnType {
+        match self {
+            Self::Declared(declared) => declared.clone(),
+            Self::Observed { is_age, types } => match types.len() {
+                0 if *is_age => ColumnType::Other("agtype".to_string()),
+                0 => ColumnType::Unknown,
+                1 => types[0].clone(),
+                _ => ColumnType::Mixed(types.clone()),
+            },
+        }
+    }
+}
+
+/// Incremental datatype inference for streamed result rows, in column order.
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnTypeTracker {
+    states: Vec<ColumnState>,
+}
+
+impl ColumnTypeTracker {
+    pub(crate) fn new(columns: usize, hints: &[ColumnHint]) -> Self {
+        Self {
+            states: (0..columns)
+                .map(|index| ColumnState::from_hint(hints.get(index)))
+                .collect(),
+        }
+    }
+
+    /// Feeds one emitted row into the per-column state.
+    pub(crate) fn observe_row(&mut self, row: &[ResultValue]) {
+        for (index, state) in self.states.iter_mut().enumerate() {
+            if let Some(value) = row.get(index) {
+                state.observe(value);
+            }
+        }
+    }
+
+    pub(crate) fn labels(&self) -> Vec<String> {
+        self.states
+            .iter()
+            .map(|state| state.resolve().label())
+            .collect()
+    }
+}
+
 /// Derives one column type per result column from hints and rows.
+#[cfg(any(feature = "shell", test))]
 pub(crate) fn derive_column_types(
     columns: usize,
     rows: &[Vec<ResultValue>],
     hints: &[ColumnHint],
 ) -> Vec<ColumnType> {
-    (0..columns)
-        .map(|index| ColumnType::for_column(hints.get(index), rows, index))
-        .collect()
+    let mut tracker = ColumnTypeTracker::new(columns, hints);
+    for row in rows {
+        tracker.observe_row(row);
+    }
+    tracker.states.iter().map(ColumnState::resolve).collect()
 }

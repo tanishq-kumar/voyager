@@ -408,10 +408,12 @@ Output formats:
 
 - `--format table` (default) renders an aligned table after buffering up to the
   row cap.
-- `--format json` emits one object with `engine`, `protocol`, `columns`,
-  `column_types` (one datatype label per column, parallel to `columns`), `rows`
-  (objects keyed by column), `row_count`, `truncated`, and the shared top-level
-  `warnings` array. `column_types` uses the same labels as the shell datatype
+- `--format json` streams rows as they arrive and emits one object with `engine`,
+  `protocol`, `columns`, `rows` (objects keyed by column), `row_count`,
+  `truncated`, the shared top-level `warnings` array, and `column_types` as the
+  last key of the document (one datatype label per column, parallel to
+  `columns`, inferred incrementally from every emitted row). `column_types` uses
+  the same labels as the shell datatype
   row: `int`, `float`, `decimal`, `bool`, `str`, `date`, `time`, `local_time`,
   `datetime`, `local_datetime`, `duration`, `point`, `bytes`, `list<T>` (or
   `list` for an empty or mixed list), `map`, `node`, `relationship`, `path`,
@@ -444,8 +446,9 @@ a formula; numeric and temporal cells keep their sign by design and are not
 neutralised (for example `-5` and `-0001-01-01`).
 
 Rows stream as they arrive from Neo4j, Memgraph, PostgreSQL and Apache AGE;
-JSONL and CSV do not buffer the full result there. JSON buffers up to the row
-cap so `column_types` is computed over every row in the document. The FalkorDB
+JSON, JSONL and CSV do not buffer the full result there. JSON infers
+`column_types` incrementally as rows stream and appends it as the last key of
+the document, covering every emitted row up to the row cap. The FalkorDB
 driver parses a whole RESP reply before rows are written, so FalkorDB output is
 buffered in the driver and `--limit` bounds the output (and the rows encoded
 into it) rather than server memory. Stdout stops at `[defaults] limit` (100)
@@ -627,9 +630,11 @@ introspection cannot run because the URI has no `?graph=<name>`, the banner repo
 `schema: n/a` with a one-line hint to pass `?graph=<name>` or `--graph-name`. After each statement
 in table format a compact footer reports the row count, mutation counters for writes
 and, with `:timing on`, the elapsed time (`time: <client> ms (server: <server> ms)` when a
-server reports one: Neo4j (`t_last`/`t_first`), Memgraph (`plan_execution_time`), FalkorDB
-over Redis (`Query internal execution time`), and other Bolt servers that send
-`t_last`/`t_first`; a reported value below 1 ms prints `(server: <1 ms)`, while a server
+server reports one: Neo4j and other Bolt servers (`t_last` from PULL, else `t_first`
+from PULL or the RUN SUCCESS `t_first`), Memgraph (PULL `plan_execution_time`, converted to
+whole milliseconds by rounding down), FalkorDB
+over Redis (`Query internal execution time`); a reported value below 1 ms prints
+`(server: <1 ms)`, while a server
 that reports nothing, including PostgreSQL and Apache AGE whose summaries carry only
 client-measured elapsed time, prints `time: <client> ms`); `-q` suppresses the footer too.
 Up/Down move between the lines of an unfinished statement and recall history
@@ -679,7 +684,7 @@ terminal.
 | `:refresh` | Refresh schema autocomplete (bounded sample) |
 | `:help [command]` | List the commands grouped by section, or show one command's usage, description and arguments |
 | `:history [text\|N]` | List each distinct numbered history entry once at its latest position, matching entries or the last N distinct entries, without changing the history |
-| `:rerun <N>` | Load history entry N into the prompt for editing without executing it (multiline newlines restored) |
+| `:rerun <N>` | Load the history entry at absolute position N into the prompt for editing without executing it (multiline newlines restored; positions hidden by `:history` dedupe also load) |
 | `:quit` | Leave the shell (an open transaction is rolled back after a warning) |
 
 `:help` renders grouped sections (Schema, Query, Transactions, Output, Session)
@@ -718,7 +723,8 @@ integer `N` it lists the last N distinct entries. It never changes the history, 
 `:history` line itself is not recorded.
 
 `:rerun <N>` loads the history entry at absolute position N into the prompt for editing
-without executing it; multiline entries return with their newlines restored. Invalid or
+without executing it; entries hidden by `:history` dedupe also load, and multiline
+entries return with their newlines restored. Invalid or
 out-of-range numbers are usage errors, and `:rerun` itself is not recorded.
 
 `:limit` and `:format` share the row-cap and encoding rules of `exec`, including

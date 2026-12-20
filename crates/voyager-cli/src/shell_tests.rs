@@ -7616,7 +7616,7 @@ fn footer_has_server_time(footer: &str) -> bool {
 }
 
 #[tokio::test]
-async fn live_shell_server_timing_on_neo4j_and_postgres19() {
+async fn live_shell_server_timing_on_all_engines() {
     let host = live_host();
     let started = Instant::now();
     let mut ran_any = false;
@@ -7750,6 +7750,97 @@ async fn live_shell_server_timing_on_neo4j_and_postgres19() {
         assert!(
             client_ms.is_some_and(|ms| ms >= 40.0),
             "PostgreSQL 19 client time did not include pg_sleep: {footer:?}"
+        );
+    }
+
+    if require_live_shell(6379, "FalkorDB") {
+        ran_any = true;
+        let graph = unique("zz_feat705_falktiming");
+        let uri = format!("falkordb://{host}:6379?graph={graph}");
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect FalkorDB shell");
+        assert_ok(
+            &submit(&mut session, ":timing on").await,
+            "FalkorDB timing on",
+        );
+        let small = submit_compiled(&mut session, &small_query).await;
+        assert_ok(&small, "FalkorDB RETURN 1 timing query");
+        let small_plain = strip_ansi(&small.stdout);
+        let small_footer = small_plain.lines().last().unwrap_or("");
+        assert!(
+            small_footer.contains("time: ") && small_footer.contains("(server: "),
+            "FalkorDB RETURN 1 footer missing server time:\n{small_plain}"
+        );
+        assert!(
+            footer_has_server_time(small_footer),
+            "FalkorDB RETURN 1 server time was absent or zero: {small_footer:?}"
+        );
+        let reply = submit_compiled(&mut session, &large_query).await;
+        assert_ok(&reply, "FalkorDB server timing query");
+        session.shutdown().await;
+        if let Ok(parsed) = ParsedUri::parse(&uri)
+            && let Ok(mut connection) = voyager_drivers::RedisConnection::connect(&parsed).await
+        {
+            let _ = connection.execute_raw(&["GRAPH.DELETE", &graph]).await;
+            let _ = connection.close().await;
+        }
+        let plain = strip_ansi(&reply.stdout);
+        let footer = plain.lines().last().unwrap_or("");
+        assert!(
+            footer.contains("time: ") && footer.contains("(server: "),
+            "FalkorDB footer missing server time:\n{plain}"
+        );
+        assert!(
+            footer_server_ms(footer).is_some_and(|server| server > 0),
+            "FalkorDB server time was absent or zero: {footer:?}"
+        );
+    }
+
+    if require_live_shell(5455, "Apache AGE") {
+        ran_any = true;
+        let graph = unique("zz_feat705_agetiming");
+        let uri = format!("age://postgres:voyagerpass123@{host}:5455/voyager_graph");
+        let query = compile_live_query(voyager_ogm::Dialect::age(&graph), |b| {
+            b.r#return();
+            let one = b.literal(LiteralValue::Int64(1));
+            b.select_expr(one, Some("n"));
+        });
+        let out = session_out(false, OutputFormat::Text, true, true);
+        let _guard = lock_live_shell().await;
+        let mut session = try_session_with(&uri, None, QueryFormat::Table, &out)
+            .await
+            .expect("connect Apache AGE shell");
+        assert_ok(
+            &submit(&mut session, &format!("SELECT create_graph('{graph}');")).await,
+            "create Apache AGE timing graph",
+        );
+        assert_ok(
+            &submit(&mut session, ":timing on").await,
+            "Apache AGE timing on",
+        );
+        let reply = submit_compiled(&mut session, &query).await;
+        assert_ok(&reply, "Apache AGE server timing query");
+        assert_ok(
+            &submit(
+                &mut session,
+                &format!("SELECT drop_graph('{graph}', true);"),
+            )
+            .await,
+            "drop Apache AGE timing graph",
+        );
+        session.shutdown().await;
+        let plain = strip_ansi(&reply.stdout);
+        let footer = plain.lines().last().unwrap_or("");
+        assert!(
+            footer.contains("time: "),
+            "Apache AGE footer missing client time:\n{plain}"
+        );
+        assert!(
+            !footer.contains("(server:") && footer_server_ms(footer).is_none(),
+            "Apache AGE must not report client elapsed time as server time: {footer:?}"
         );
     }
 

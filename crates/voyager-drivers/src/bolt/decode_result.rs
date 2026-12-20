@@ -1227,6 +1227,7 @@ pub(crate) struct RunSuccessMeta {
     pub(crate) columns: Vec<String>,
     pub(crate) qid: Option<i64>,
     pub(crate) t_first: Option<u64>,
+    pub(crate) t_last: Option<u64>,
     pub(crate) plan: Option<String>,
 }
 
@@ -1240,11 +1241,12 @@ pub(crate) struct PullSuccessMeta {
     pub(crate) bookmark: Option<String>,
 }
 
-/// Converts a server-reported duration in seconds (Memgraph timing fields) to whole milliseconds.
+/// Converts a server-reported duration in seconds (Memgraph timing fields) to whole milliseconds,
+/// rounding down so sub-millisecond values report `0`.
 #[cfg(feature = "bolt")]
 pub(crate) fn bolt_seconds_to_ms(seconds: f64) -> u64 {
     if seconds.is_finite() && seconds > 0.0 {
-        (seconds * 1000.0).round().min(u64::MAX as f64) as u64
+        (seconds * 1000.0).floor().min(u64::MAX as f64) as u64
     } else {
         0
     }
@@ -1292,6 +1294,13 @@ pub(crate) fn decode_run_success_metadata(frame: &[u8]) -> Result<Option<RunSucc
             "t_first" => {
                 if let Some(n) = try_read_i64(&mut cursor, 2)? {
                     meta.t_first = Some(n.max(0) as u64);
+                } else {
+                    skip_packstream_value(&mut cursor, 2)?;
+                }
+            }
+            "t_last" => {
+                if let Some(n) = try_read_i64(&mut cursor, 2)? {
+                    meta.t_last = Some(n.max(0) as u64);
                 } else {
                     skip_packstream_value(&mut cursor, 2)?;
                 }
@@ -2572,7 +2581,10 @@ mod tests {
         assert_eq!(decoded_pull.bookmark.as_deref(), Some("bm:2"));
 
         // Memgraph PULL metadata reports plan_execution_time in seconds (including 0).
-        for (seconds, expected_ms, expected_reported) in [(0.0, 0, true), (0.017828379, 18, true)] {
+        // The conversion rounds down so values below 1 ms become 0 and stay reported.
+        for (seconds, expected_ms, expected_reported) in
+            [(0.0, 0, true), (0.0009, 0, true), (0.017828379, 17, true)]
+        {
             let memgraph_meta =
                 HashMap::from([("plan_execution_time".to_string(), BoltValue::Float(seconds))]);
             let mut memgraph_buf = BytesMut::new();
@@ -2588,6 +2600,22 @@ mod tests {
                 .unwrap();
             assert_eq!(decoded.summary.execution_time_ms, expected_ms);
             assert_eq!(decoded.server_time_reported, expected_reported);
+        }
+
+        // PULL timing uses t_last when present, else t_first, and either marks it reported.
+        for (key, value) in [("t_last", 19), ("t_first", 23)] {
+            let timing_meta = HashMap::from([(key.to_string(), BoltValue::Integer(value))]);
+            let mut timing_buf = BytesMut::new();
+            PackStream::encode(
+                &BoltValue::Structure {
+                    tag: 0x70,
+                    fields: vec![BoltValue::Map(timing_meta)],
+                },
+                &mut timing_buf,
+            );
+            let decoded = decode_pull_success_metadata(&timing_buf).unwrap().unwrap();
+            assert_eq!(decoded.summary.execution_time_ms, value as u64, "{key}");
+            assert!(decoded.server_time_reported, "{key}");
         }
     }
 

@@ -28,11 +28,10 @@ use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::spec::SpecCompileOptions;
 
 use crate::OutputFormat;
-use crate::column_types::derive_column_types;
+use crate::column_types::ColumnTypeTracker;
 pub(crate) use crate::connection::ConnectionArgs;
 use crate::error::Failure;
 use crate::output::OutputWriter;
-use voyager_drivers::value::ColumnHint;
 
 const EXEC_TABLE_HINT: &str = "cells truncated; use --format json or --output <file>";
 
@@ -1520,20 +1519,36 @@ async fn write_rows_with_meta(
     let mut row_count = 0usize;
     let mut truncated = false;
     let mut buffered = Vec::new();
-    let mut json_rows: Vec<Vec<voyager_drivers::ResultValue>> = Vec::new();
+    let mut json_types = (format == QueryFormat::Json)
+        .then(|| ColumnTypeTracker::new(json_columns.len(), &column_hints));
 
-    if format == QueryFormat::Csv {
-        let mut header = String::new();
-        for (index, column) in columns.iter().enumerate() {
-            if index > 0 {
-                header.push(',');
-            }
-            header.push_str(&csv_field(&neutralise_csv_formula(column)));
+    match format {
+        QueryFormat::Json => {
+            let columns_json = serde_json::to_string(&json_columns).unwrap_or_else(|_| "[]".into());
+            write_sink(
+                sink,
+                &format!(
+                    "{{\"engine\":{},\"protocol\":{},\"columns\":{columns_json},\"rows\":[",
+                    serde_json::to_string(meta.engine).unwrap_or_else(|_| "null".into()),
+                    serde_json::to_string(meta.protocol).unwrap_or_else(|_| "null".into()),
+                ),
+            )?;
         }
-        header.push('\n');
-        write_sink(sink, &header)?;
+        QueryFormat::Csv => {
+            let mut header = String::new();
+            for (index, column) in columns.iter().enumerate() {
+                if index > 0 {
+                    header.push(',');
+                }
+                header.push_str(&csv_field(&neutralise_csv_formula(column)));
+            }
+            header.push('\n');
+            write_sink(sink, &header)?;
+        }
+        QueryFormat::Jsonl | QueryFormat::Table => {}
     }
 
+    let mut first_json_row = true;
     loop {
         if max_rows.is_some_and(|max| row_count >= max) {
             break;
@@ -1543,18 +1558,9 @@ async fn write_rows_with_meta(
             Ok(None) => break,
             Err(error) => {
                 let failure = net_failure_with_statement("exec", error, statement);
-                let document = JsonDocument {
-                    engine: meta.engine,
-                    protocol: meta.protocol,
-                    columns: &json_columns,
-                    column_hints: &column_hints,
-                    rows: &json_rows,
-                    row_count,
-                    truncated: true,
-                    aborted: true,
-                    out,
-                };
-                close_json_after_error(sink, format, &document);
+                if let Some(types) = &json_types {
+                    close_json_after_error(sink, format, row_count, out, types);
+                }
                 return Err(failure);
             }
         };
@@ -1569,7 +1575,18 @@ async fn write_rows_with_meta(
             }
             match format {
                 QueryFormat::Json => {
-                    json_rows.push(row);
+                    if !first_json_row {
+                        write_sink(sink, ",")?;
+                    }
+                    first_json_row = false;
+                    if let Some(types) = json_types.as_mut() {
+                        types.observe_row(&row);
+                    }
+                    let object = row_object(&json_columns, &row);
+                    write_sink(
+                        sink,
+                        &serde_json::to_string(&object).unwrap_or_else(|_| "{}".into()),
+                    )?;
                 }
                 QueryFormat::Jsonl => {
                     let object = row_object(&json_columns, &row);
@@ -1621,18 +1638,9 @@ async fn write_rows_with_meta(
                 Ok(None) => break,
                 Err(error) => {
                     let failure = net_failure_with_statement("exec", error, statement);
-                    let document = JsonDocument {
-                        engine: meta.engine,
-                        protocol: meta.protocol,
-                        columns: &json_columns,
-                        column_hints: &column_hints,
-                        rows: &json_rows,
-                        row_count,
-                        truncated: true,
-                        aborted: true,
-                        out,
-                    };
-                    close_json_after_error(sink, format, &document);
+                    if let Some(types) = &json_types {
+                        close_json_after_error(sink, format, row_count, out, types);
+                    }
                     return Err(failure);
                 }
             }
@@ -1641,18 +1649,17 @@ async fn write_rows_with_meta(
 
     match format {
         QueryFormat::Json => {
-            let document = JsonDocument {
-                engine: meta.engine,
-                protocol: meta.protocol,
-                columns: &json_columns,
-                column_hints: &column_hints,
-                rows: &json_rows,
-                row_count,
-                truncated,
-                aborted: false,
-                out,
-            };
-            write_sink(sink, &document.render())?;
+            let types_json = json_types
+                .as_ref()
+                .map(json_column_types_json)
+                .unwrap_or_else(|| "[]".into());
+            write_sink(
+                sink,
+                &format!(
+                    "],\"row_count\":{row_count},\"truncated\":{truncated},\"warnings\":{},\"column_types\":{types_json}}}\n",
+                    crate::render_json(&Value::Array(out.warning_values()))
+                ),
+            )?;
         }
         QueryFormat::Csv | QueryFormat::Jsonl if truncated => {
             out.warn_coded(
@@ -1686,54 +1693,8 @@ async fn write_rows_with_meta(
     Ok(())
 }
 
-struct JsonDocument<'a> {
-    engine: &'a str,
-    protocol: &'a str,
-    columns: &'a [String],
-    column_hints: &'a [ColumnHint],
-    rows: &'a [Vec<voyager_drivers::ResultValue>],
-    row_count: usize,
-    truncated: bool,
-    aborted: bool,
-    out: &'a OutputWriter,
-}
-
-impl JsonDocument<'_> {
-    fn render(&self) -> String {
-        let columns = self.columns;
-        let columns_json = serde_json::to_string(columns).unwrap_or_else(|_| "[]".into());
-        let column_types: Vec<String> =
-            derive_column_types(columns.len(), self.rows, self.column_hints)
-                .into_iter()
-                .map(|kind| kind.label())
-                .collect();
-        let column_types_json =
-            serde_json::to_string(&column_types).unwrap_or_else(|_| "[]".into());
-        let mut text = format!(
-            "{{\"engine\":{},\"protocol\":{},\"columns\":{columns_json},\"column_types\":{column_types_json},\"rows\":[",
-            serde_json::to_string(self.engine).unwrap_or_else(|_| "null".into()),
-            serde_json::to_string(self.protocol).unwrap_or_else(|_| "null".into()),
-        );
-        for (index, row) in self.rows.iter().enumerate() {
-            if index > 0 {
-                text.push(',');
-            }
-            let object = row_object(columns, row);
-            text.push_str(&serde_json::to_string(&object).unwrap_or_else(|_| "{}".into()));
-        }
-        let aborted = if self.aborted {
-            ",\"aborted\":true"
-        } else {
-            ""
-        };
-        text.push_str(&format!(
-            "],\"row_count\":{},\"truncated\":{}{aborted},\"warnings\":{}}}\n",
-            self.row_count,
-            self.truncated,
-            crate::render_json(&Value::Array(self.out.warning_values()))
-        ));
-        text
-    }
+fn json_column_types_json(tracker: &ColumnTypeTracker) -> String {
+    serde_json::to_string(&tracker.labels()).unwrap_or_else(|_| "[]".into())
 }
 
 /// Rows rendered in memory with the same encoders and row-cap rules as `exec`.
@@ -1829,14 +1790,24 @@ pub(crate) fn render_buffered_rows(
     BufferedRows { text }
 }
 
-fn close_json_after_error(sink: &mut RowSink, format: QueryFormat, document: &JsonDocument<'_>) {
+fn close_json_after_error(
+    sink: &mut RowSink,
+    format: QueryFormat,
+    row_count: usize,
+    out: &OutputWriter,
+    column_types: &ColumnTypeTracker,
+) {
     if format != QueryFormat::Json || !sink.is_stdout() {
         return;
     }
-    // Standard output cannot be rolled back: write the buffered rows as a
-    // complete document marked aborted. The single error object is written to
-    // stderr by the command's failure path, never duplicated on stdout.
-    let suffix = document.render();
+    // Standard output cannot be rolled back: close the rows array and mark the
+    // document aborted. The single error object is written to stderr by the
+    // command's failure path, never duplicated on stdout.
+    let suffix = format!(
+        "],\"row_count\":{row_count},\"truncated\":true,\"aborted\":true,\"warnings\":{},\"column_types\":{}}}\n",
+        crate::render_json(&Value::Array(out.warning_values())),
+        json_column_types_json(column_types),
+    );
     let _ = sink.write_all(suffix.as_bytes());
     let _ = sink.flush();
 }
@@ -2858,6 +2829,7 @@ mod tests {
     use super::*;
     use crate::error::{EXIT_DATA_OR_CHECK, EXIT_USAGE};
     use std::fs;
+    use voyager_drivers::value::ColumnHint;
 
     #[test]
     fn duration_units_and_plain_seconds() {
@@ -3818,7 +3790,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn json_output_column_types_follow_columns_in_key_order() {
+    async fn json_output_column_types_are_last_key_after_rows() {
         use voyager_drivers::ResultValue;
         use voyager_drivers::value::ResultMap;
         let dir = test_temp_dir();
@@ -3880,11 +3852,16 @@ mod tests {
             "{text}"
         );
         let columns_at = text.find("\"columns\":").expect("columns key");
-        let types_at = text.find("\"column_types\":").expect("column_types key");
         let rows_at = text.find("\"rows\":").expect("rows key");
+        let warnings_at = text.find("\"warnings\":").expect("warnings key");
+        let types_at = text.find("\"column_types\":").expect("column_types key");
         assert!(
-            columns_at < types_at && types_at < rows_at,
-            "column_types must immediately follow columns: {text}"
+            columns_at < rows_at && rows_at < warnings_at && warnings_at < types_at,
+            "column_types must be the last key after rows and warnings: {text}"
+        );
+        assert!(
+            text[types_at..].ends_with("]}\n"),
+            "column_types must be the final field before the closing brace: {text}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

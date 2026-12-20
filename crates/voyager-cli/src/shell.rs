@@ -293,7 +293,7 @@ const META_COMMANDS: &[MetaCommand] = &[
         name: ":rerun",
         usage: ":rerun <N>",
         description: "Load a history entry into the prompt for editing",
-        arguments: "One history entry number shown by `:history`; loads the statement into the prompt without executing it, restoring multiline entries with their newlines. `:rerun` itself is not recorded.",
+        arguments: "One absolute history position N; loads the entry at that chronological position into the prompt without executing it, restoring multiline entries with their newlines. Positions hidden by `:history` dedupe also load, and `:rerun` itself is not recorded.",
         aliases: &[],
         group: MetaGroup::Session,
     },
