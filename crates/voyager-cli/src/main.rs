@@ -20,6 +20,7 @@ use clap::{CommandFactory as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use serde_json::{Map, Value, json};
 
+mod column_types;
 mod config_cmd;
 mod connection;
 mod error;
@@ -219,7 +220,11 @@ enum Commands {
                       --params-file work with every input mode; with --spec and --compiled a caller \
                       value is merged over the compiler's literal parameters, and any key in the \
                       reserved `$__v<n>` namespace (any case) is refused. Text output defaults to a \
-                      table; --format json, jsonl, and csv stream rows as they arrive from Bolt and \
+                      table; --format json buffers up to the row cap and includes `columns` plus \
+                      parallel `column_types` (same labels as the shell datatype row: metadata for \
+                      PostgreSQL/AGE columns, otherwise inferred from every returned non-null value; \
+                      empty results use metadata when available and `unknown` otherwise, or `agtype` \
+                      for AGE). --format jsonl and csv stream rows as they arrive from Bolt and \
                       PostgreSQL, while FalkorDB buffers the whole RESP reply in the driver. \
                       Non-finite floats print as NaN, Infinity and -Infinity in table and CSV, and \
                       as the Query Spec tag {\"$voyager_float\": \"NaN\"} in JSON and JSONL at every \

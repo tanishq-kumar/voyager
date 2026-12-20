@@ -408,9 +408,20 @@ Output formats:
 
 - `--format table` (default) renders an aligned table after buffering up to the
   row cap.
-- `--format json` emits one object with `engine`, `protocol`, `columns`, `rows`
+- `--format json` emits one object with `engine`, `protocol`, `columns`,
+  `column_types` (one datatype label per column, parallel to `columns`), `rows`
   (objects keyed by column), `row_count`, `truncated`, and the shared top-level
-  `warnings` array.
+  `warnings` array. `column_types` uses the same labels as the shell datatype
+  row: `int`, `float`, `decimal`, `bool`, `str`, `date`, `time`, `local_time`,
+  `datetime`, `local_datetime`, `duration`, `point`, `bytes`, `list<T>` (or
+  `list` for an empty or mixed list), `map`, `node`, `relationship`, `path`,
+  `uuid`, `json`, `struct` or another declared metadata name, `a|b` for exactly
+  two non-null types, `mixed` for more, and `unknown` when no type is available.
+  Types come from declared protocol column metadata when present (PostgreSQL and
+  Apache AGE, including zero-row results), otherwise from every non-null value
+  in the rows of the document; zero-row results without metadata report
+  `unknown` per column (Apache AGE reports `agtype`). JSONL, CSV, the shell JSON
+  format and `:export` do not include `column_types`.
 - `--format jsonl` writes one JSON object per row.
 - `--format csv` writes a header row followed by comma-separated values.
 
@@ -433,10 +444,12 @@ a formula; numeric and temporal cells keep their sign by design and are not
 neutralised (for example `-5` and `-0001-01-01`).
 
 Rows stream as they arrive from Neo4j, Memgraph, PostgreSQL and Apache AGE;
-JSONL and CSV do not buffer the full result there. The FalkorDB driver parses a
-whole RESP reply before rows are written, so FalkorDB output is buffered in the
-driver and `--limit` bounds the output (and the rows encoded into it) rather than
-server memory. Stdout stops at `[defaults] limit` (100) rows by default: JSON
+JSONL and CSV do not buffer the full result there. JSON buffers up to the row
+cap so `column_types` is computed over every row in the document. The FalkorDB
+driver parses a whole RESP reply before rows are written, so FalkorDB output is
+buffered in the driver and `--limit` bounds the output (and the rows encoded
+into it) rather than server memory. Stdout stops at `[defaults] limit` (100)
+rows by default: JSON
 sets `"truncated": true`, while table, JSONL and CSV print one coded
 `ROW_LIMIT_REACHED` warning to stderr. Use `--limit 0` or `--all` to read every
 row. `--limit <N>` sets an explicit cap. The cap is separate from the wire fetch

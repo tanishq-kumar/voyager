@@ -28,9 +28,11 @@ use voyager_ogm::schema_diff::EngineTarget;
 use voyager_ogm::spec::SpecCompileOptions;
 
 use crate::OutputFormat;
+use crate::column_types::derive_column_types;
 pub(crate) use crate::connection::ConnectionArgs;
 use crate::error::Failure;
 use crate::output::OutputWriter;
+use voyager_drivers::value::ColumnHint;
 
 const EXEC_TABLE_HINT: &str = "cells truncated; use --format json or --output <file>";
 
@@ -1509,6 +1511,7 @@ async fn write_rows_with_meta(
     meta: &ExecutionMeta<'_>,
 ) -> Result<(), Failure> {
     let columns = stream.columns().to_vec();
+    let column_hints = stream.column_hints().to_vec();
     let (json_columns, renamed_columns) = disambiguate_columns(&columns);
     if renamed_columns {
         out.warn("duplicate column names were disambiguated with numeric suffixes in JSON output");
@@ -1517,34 +1520,20 @@ async fn write_rows_with_meta(
     let mut row_count = 0usize;
     let mut truncated = false;
     let mut buffered = Vec::new();
+    let mut json_rows: Vec<Vec<voyager_drivers::ResultValue>> = Vec::new();
 
-    match format {
-        QueryFormat::Json => {
-            let columns_json = serde_json::to_string(&json_columns).unwrap_or_else(|_| "[]".into());
-            write_sink(
-                sink,
-                &format!(
-                    "{{\"engine\":{},\"protocol\":{},\"columns\":{columns_json},\"rows\":[",
-                    serde_json::to_string(meta.engine).unwrap_or_else(|_| "null".into()),
-                    serde_json::to_string(meta.protocol).unwrap_or_else(|_| "null".into()),
-                ),
-            )?;
-        }
-        QueryFormat::Csv => {
-            let mut header = String::new();
-            for (index, column) in columns.iter().enumerate() {
-                if index > 0 {
-                    header.push(',');
-                }
-                header.push_str(&csv_field(&neutralise_csv_formula(column)));
+    if format == QueryFormat::Csv {
+        let mut header = String::new();
+        for (index, column) in columns.iter().enumerate() {
+            if index > 0 {
+                header.push(',');
             }
-            header.push('\n');
-            write_sink(sink, &header)?;
+            header.push_str(&csv_field(&neutralise_csv_formula(column)));
         }
-        QueryFormat::Jsonl | QueryFormat::Table => {}
+        header.push('\n');
+        write_sink(sink, &header)?;
     }
 
-    let mut first_json_row = true;
     loop {
         if max_rows.is_some_and(|max| row_count >= max) {
             break;
@@ -1554,7 +1543,18 @@ async fn write_rows_with_meta(
             Ok(None) => break,
             Err(error) => {
                 let failure = net_failure_with_statement("exec", error, statement);
-                close_json_after_error(sink, format, row_count, out);
+                let document = JsonDocument {
+                    engine: meta.engine,
+                    protocol: meta.protocol,
+                    columns: &json_columns,
+                    column_hints: &column_hints,
+                    rows: &json_rows,
+                    row_count,
+                    truncated: true,
+                    aborted: true,
+                    out,
+                };
+                close_json_after_error(sink, format, &document);
                 return Err(failure);
             }
         };
@@ -1569,15 +1569,7 @@ async fn write_rows_with_meta(
             }
             match format {
                 QueryFormat::Json => {
-                    if !first_json_row {
-                        write_sink(sink, ",")?;
-                    }
-                    first_json_row = false;
-                    let object = row_object(&json_columns, &row);
-                    write_sink(
-                        sink,
-                        &serde_json::to_string(&object).unwrap_or_else(|_| "{}".into()),
-                    )?;
+                    json_rows.push(row);
                 }
                 QueryFormat::Jsonl => {
                     let object = row_object(&json_columns, &row);
@@ -1629,7 +1621,18 @@ async fn write_rows_with_meta(
                 Ok(None) => break,
                 Err(error) => {
                     let failure = net_failure_with_statement("exec", error, statement);
-                    close_json_after_error(sink, format, row_count, out);
+                    let document = JsonDocument {
+                        engine: meta.engine,
+                        protocol: meta.protocol,
+                        columns: &json_columns,
+                        column_hints: &column_hints,
+                        rows: &json_rows,
+                        row_count,
+                        truncated: true,
+                        aborted: true,
+                        out,
+                    };
+                    close_json_after_error(sink, format, &document);
                     return Err(failure);
                 }
             }
@@ -1638,14 +1641,18 @@ async fn write_rows_with_meta(
 
     match format {
         QueryFormat::Json => {
-            write_sink(
-                sink,
-                &format!(
-                    "],\"row_count\":{row_count},\"truncated\":{},\"warnings\":{}}}\n",
-                    truncated,
-                    crate::render_json(&Value::Array(out.warning_values()))
-                ),
-            )?;
+            let document = JsonDocument {
+                engine: meta.engine,
+                protocol: meta.protocol,
+                columns: &json_columns,
+                column_hints: &column_hints,
+                rows: &json_rows,
+                row_count,
+                truncated,
+                aborted: false,
+                out,
+            };
+            write_sink(sink, &document.render())?;
         }
         QueryFormat::Csv | QueryFormat::Jsonl if truncated => {
             out.warn_coded(
@@ -1677,6 +1684,56 @@ async fn write_rows_with_meta(
     sink.flush().map_err(|error| sink_error(sink, error))?;
     sink.commit().map_err(|error| sink_error(sink, error))?;
     Ok(())
+}
+
+struct JsonDocument<'a> {
+    engine: &'a str,
+    protocol: &'a str,
+    columns: &'a [String],
+    column_hints: &'a [ColumnHint],
+    rows: &'a [Vec<voyager_drivers::ResultValue>],
+    row_count: usize,
+    truncated: bool,
+    aborted: bool,
+    out: &'a OutputWriter,
+}
+
+impl JsonDocument<'_> {
+    fn render(&self) -> String {
+        let columns = self.columns;
+        let columns_json = serde_json::to_string(columns).unwrap_or_else(|_| "[]".into());
+        let column_types: Vec<String> =
+            derive_column_types(columns.len(), self.rows, self.column_hints)
+                .into_iter()
+                .map(|kind| kind.label())
+                .collect();
+        let column_types_json =
+            serde_json::to_string(&column_types).unwrap_or_else(|_| "[]".into());
+        let mut text = format!(
+            "{{\"engine\":{},\"protocol\":{},\"columns\":{columns_json},\"column_types\":{column_types_json},\"rows\":[",
+            serde_json::to_string(self.engine).unwrap_or_else(|_| "null".into()),
+            serde_json::to_string(self.protocol).unwrap_or_else(|_| "null".into()),
+        );
+        for (index, row) in self.rows.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            let object = row_object(columns, row);
+            text.push_str(&serde_json::to_string(&object).unwrap_or_else(|_| "{}".into()));
+        }
+        let aborted = if self.aborted {
+            ",\"aborted\":true"
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "],\"row_count\":{},\"truncated\":{}{aborted},\"warnings\":{}}}\n",
+            self.row_count,
+            self.truncated,
+            crate::render_json(&Value::Array(self.out.warning_values()))
+        ));
+        text
+    }
 }
 
 /// Rows rendered in memory with the same encoders and row-cap rules as `exec`.
@@ -1772,22 +1829,14 @@ pub(crate) fn render_buffered_rows(
     BufferedRows { text }
 }
 
-fn close_json_after_error(
-    sink: &mut RowSink,
-    format: QueryFormat,
-    row_count: usize,
-    out: &OutputWriter,
-) {
+fn close_json_after_error(sink: &mut RowSink, format: QueryFormat, document: &JsonDocument<'_>) {
     if format != QueryFormat::Json || !sink.is_stdout() {
         return;
     }
-    // Standard output cannot be rolled back: close the array and mark the
-    // document aborted. The single error object is written to stderr by the
-    // command's failure path, never duplicated on stdout.
-    let suffix = format!(
-        "],\"row_count\":{row_count},\"truncated\":true,\"aborted\":true,\"warnings\":{}}}\n",
-        crate::render_json(&Value::Array(out.warning_values())),
-    );
+    // Standard output cannot be rolled back: write the buffered rows as a
+    // complete document marked aborted. The single error object is written to
+    // stderr by the command's failure path, never duplicated on stdout.
+    let suffix = document.render();
     let _ = sink.write_all(suffix.as_bytes());
     let _ = sink.flush();
 }
@@ -3666,6 +3715,22 @@ mod tests {
         ))
     }
 
+    fn sample_stream_with_hints(
+        columns: Vec<&str>,
+        rows: Vec<Vec<voyager_drivers::ResultValue>>,
+        hints: Vec<ColumnHint>,
+    ) -> ResultStream<Box<dyn AsyncConnection>> {
+        let result = voyager_drivers::QueryResult::from_rows(
+            columns.into_iter().map(str::to_string).collect(),
+            rows,
+            hints,
+            voyager_drivers::QuerySummary::empty(),
+        );
+        ResultStream::from_buffered(voyager_drivers::BufferedStreamCursor::from_query_result(
+            result, 1,
+        ))
+    }
+
     #[tokio::test]
     async fn json_output_marks_truncated_and_closes_arrays() {
         let dir = test_temp_dir();
@@ -3750,6 +3815,182 @@ mod tests {
         let text = fs::read_to_string(&path).expect("read CSV");
         assert_eq!(text, "name,note\n\"a,b\",\"say \"\"hi\"\"\"\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn json_output_column_types_follow_columns_in_key_order() {
+        use voyager_drivers::ResultValue;
+        use voyager_drivers::value::ResultMap;
+        let dir = test_temp_dir();
+        let path = dir.join("out.json");
+        let out = test_output();
+        let mut stream = sample_stream(
+            vec![
+                "id", "score", "name", "active", "tags", "labels", "attrs", "missing",
+            ],
+            vec![
+                vec![
+                    ResultValue::Int(1),
+                    ResultValue::Float(1.5),
+                    ResultValue::Str("ada".into()),
+                    ResultValue::Bool(true),
+                    ResultValue::List(vec![ResultValue::Int(1), ResultValue::Int(2)].into()),
+                    ResultValue::List(
+                        vec![ResultValue::Str("a".into()), ResultValue::Int(1)].into(),
+                    ),
+                    ResultValue::Map(ResultMap::from_entries(vec![(
+                        "k".into(),
+                        ResultValue::Int(1),
+                    )])),
+                    ResultValue::Null,
+                ],
+                vec![
+                    ResultValue::Int(2),
+                    ResultValue::Float(2.5),
+                    ResultValue::Str("bob".into()),
+                    ResultValue::Bool(false),
+                    ResultValue::List(vec![ResultValue::Int(3)].into()),
+                    ResultValue::List(
+                        vec![ResultValue::Str("b".into()), ResultValue::Int(2)].into(),
+                    ),
+                    ResultValue::Map(ResultMap::new()),
+                    ResultValue::Null,
+                ],
+            ],
+        );
+        write_rows(&mut stream, QueryFormat::Json, None, "TEST", &out, &mut {
+            RowSink::new(Some(&path)).expect("sink")
+        })
+        .await
+        .expect("write JSON");
+        let text = fs::read_to_string(&path).expect("read JSON");
+        let payload: Value = serde_json::from_str(&text).expect("parse JSON");
+        assert_eq!(
+            payload["column_types"],
+            json!([
+                "int",
+                "float",
+                "str",
+                "bool",
+                "list<int>",
+                "list",
+                "map",
+                "unknown"
+            ]),
+            "{text}"
+        );
+        let columns_at = text.find("\"columns\":").expect("columns key");
+        let types_at = text.find("\"column_types\":").expect("column_types key");
+        let rows_at = text.find("\"rows\":").expect("rows key");
+        assert!(
+            columns_at < types_at && types_at < rows_at,
+            "column_types must immediately follow columns: {text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn json_column_types_cover_mixed_and_all_null_columns() {
+        use voyager_drivers::ResultValue;
+        let dir = test_temp_dir();
+        let path = dir.join("out.json");
+        let out = test_output();
+        let mut stream = sample_stream(
+            vec![
+                "mixed_two",
+                "mixed_many",
+                "nulls",
+                "list_int",
+                "list_hetero",
+            ],
+            vec![
+                vec![
+                    ResultValue::Int(1),
+                    ResultValue::Int(1),
+                    ResultValue::Null,
+                    ResultValue::List(vec![ResultValue::Int(1), ResultValue::Int(2)].into()),
+                    ResultValue::List(
+                        vec![ResultValue::Int(1), ResultValue::Str("x".into())].into(),
+                    ),
+                ],
+                vec![
+                    ResultValue::Str("x".into()),
+                    ResultValue::Str("x".into()),
+                    ResultValue::Null,
+                    ResultValue::List(vec![ResultValue::Int(3)].into()),
+                    ResultValue::List(
+                        vec![ResultValue::Str("y".into()), ResultValue::Int(2)].into(),
+                    ),
+                ],
+                vec![
+                    ResultValue::Int(2),
+                    ResultValue::Bool(true),
+                    ResultValue::Null,
+                    ResultValue::Null,
+                    ResultValue::Null,
+                ],
+            ],
+        );
+        write_rows(&mut stream, QueryFormat::Json, None, "TEST", &out, &mut {
+            RowSink::new(Some(&path)).expect("sink")
+        })
+        .await
+        .expect("write JSON");
+        let payload: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read JSON")).expect("parse");
+        assert_eq!(
+            payload["column_types"],
+            json!(["int|str", "mixed", "unknown", "list<int>", "list"])
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn json_column_types_use_metadata_hints_on_empty_results() {
+        use voyager_drivers::value::arrow::EmptyColumnKind;
+        let dir = test_temp_dir();
+        let path = dir.join("out.json");
+        let out = test_output();
+        let mut stream = sample_stream_with_hints(
+            vec!["id", "name", "tags", "auto", "age"],
+            Vec::new(),
+            vec![
+                ColumnHint::PgEmptyTyped(EmptyColumnKind::Int),
+                ColumnHint::PgEmptyTyped(EmptyColumnKind::Str),
+                ColumnHint::PgArray {
+                    depth: 1,
+                    elem_hint: Box::new(ColumnHint::PgEmptyTyped(EmptyColumnKind::Int)),
+                },
+                ColumnHint::Auto,
+                ColumnHint::Age,
+            ],
+        );
+        write_rows(&mut stream, QueryFormat::Json, None, "TEST", &out, &mut {
+            RowSink::new(Some(&path)).expect("sink")
+        })
+        .await
+        .expect("write JSON");
+        let payload: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("read JSON")).expect("parse");
+        assert_eq!(
+            payload["column_types"],
+            json!(["int", "str", "list<int>", "unknown", "agtype"])
+        );
+        assert_eq!(payload["row_count"], 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_json_output_stays_without_column_types() {
+        use voyager_drivers::ResultValue;
+        let out = test_output();
+        let columns = vec!["x".to_string()];
+        let rows = vec![vec![ResultValue::Int(1)]];
+        let rendered = render_buffered_rows(&columns, &rows, QueryFormat::Json, None, &out);
+        assert_eq!(
+            rendered.text,
+            "{\"columns\":[\"x\"],\"rows\":[{\"x\":1}],\"row_count\":1,\"truncated\":false,\"warnings\":[]}\n"
+        );
     }
 
     #[tokio::test]

@@ -53,7 +53,7 @@ fn golden_exec_table_json_csv_bytes() {
         ("table", "name   age\nAlice  30\nBob    25\n"),
         (
             "json",
-            "{\"engine\":\"neo4j\",\"protocol\":\"bolt\",\"columns\":[\"name\",\"age\"],\"rows\":[{\"name\":\"Alice\",\"age\":30},{\"name\":\"Bob\",\"age\":25}],\"row_count\":2,\"truncated\":false,\"warnings\":[]}\n",
+            "{\"engine\":\"neo4j\",\"protocol\":\"bolt\",\"columns\":[\"name\",\"age\"],\"column_types\":[\"str\",\"int\"],\"rows\":[{\"name\":\"Alice\",\"age\":30},{\"name\":\"Bob\",\"age\":25}],\"row_count\":2,\"truncated\":false,\"warnings\":[]}\n",
         ),
         (
             "jsonl",
