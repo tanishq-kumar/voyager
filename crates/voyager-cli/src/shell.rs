@@ -1916,6 +1916,15 @@ fn meta_line_has_empty_argument(line: &str) -> bool {
     meta_command(name).is_some() && rest.trim().is_empty()
 }
 
+fn meta_line_hides_menu_selection(line: &str) -> bool {
+    if !meta_line_has_empty_argument(line) {
+        return false;
+    }
+    parse_command(line)
+        .as_ref()
+        .is_some_and(command_valid_without_argument)
+}
+
 fn describe_arg_is_exact(target: &str, data: &CompletionData) -> bool {
     if let Some(rel_type) = target.strip_prefix(':') {
         !rel_type.is_empty()
@@ -1945,9 +1954,9 @@ fn meta_line_submits_complete(line: &str, selection_moved: bool, data: &Completi
         return false;
     }
     if meta_line_has_empty_argument(line) {
-        return parse_command(line).as_ref().is_some_and(|command| {
-            command_valid_without_argument(command) || matches!(command, ShellCommand::Describe(_))
-        });
+        return parse_command(line)
+            .as_ref()
+            .is_some_and(command_valid_without_argument);
     }
     if line.ends_with(char::is_whitespace) {
         return false;
@@ -2034,6 +2043,22 @@ impl EditMode for ShellEditMode {
         }
         if meta_before && is_tab_menu_request(&parsed) {
             tracker.pending = None;
+            let trimmed = line_before.trim_start();
+            let opens_arguments =
+                !trimmed.contains(char::is_whitespace) && meta_command(trimmed).is_some() && {
+                    let data = self
+                        .completion
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    meta_line_has_suggestions(&format!("{trimmed} "), &data)
+                };
+            if opens_arguments {
+                return ReedlineEvent::Multiple(vec![
+                    ReedlineEvent::Esc,
+                    ReedlineEvent::Edit(vec![EditCommand::InsertChar(' ')]),
+                    ReedlineEvent::Menu(SOFT_MENU.to_string()),
+                ]);
+            }
             return ReedlineEvent::Multiple(vec![
                 parsed,
                 ReedlineEvent::Menu(SOFT_MENU.to_string()),
@@ -2077,6 +2102,7 @@ struct CompletionMenu {
     soft: bool,
     auto_accept_on_activate: bool,
     visible: bool,
+    selection_style_hidden: bool,
     skip_quick_enter: Cell<bool>,
     tracker: Arc<Mutex<LineTracker>>,
     completion: Arc<RwLock<CompletionData>>,
@@ -2096,6 +2122,7 @@ impl CompletionMenu {
             soft,
             auto_accept_on_activate,
             visible: false,
+            selection_style_hidden: false,
             skip_quick_enter: Cell::new(false),
             tracker,
             completion,
@@ -2110,10 +2137,37 @@ impl CompletionMenu {
             .set_menu_active(self.name, active);
     }
 
+    fn set_selection_style_hidden(&mut self, hidden: bool) {
+        if self.selection_style_hidden == hidden {
+            return;
+        }
+        self.selection_style_hidden = hidden;
+        let menu = std::mem::take(&mut self.inner);
+        self.inner = if hidden {
+            menu.with_selected_text_style(Style::default())
+                .with_selected_match_text_style(Style::default().underline())
+        } else {
+            menu.with_selected_text_style(Color::Green.bold().reverse())
+                .with_selected_match_text_style(Color::Green.bold().reverse().underline())
+        };
+    }
+
+    fn sync_selection_style(&mut self, line: &str) {
+        let hidden = {
+            let tracker = self
+                .tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !tracker.menu_selection_moved && meta_line_hides_menu_selection(line)
+        };
+        self.set_selection_style_hidden(hidden);
+    }
+
     fn apply_visibility(&mut self, line: &str) {
         let has_values = !self.inner.get_values().is_empty();
         self.visible = has_values && (!self.soft || is_meta_line(line));
         self.sync_menu_state();
+        self.sync_selection_style(line);
     }
 
     fn current_line(&self) -> String {

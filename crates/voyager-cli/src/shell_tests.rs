@@ -1305,7 +1305,6 @@ fn complete_meta_lines_submit_without_accepting_a_suggestion() {
         ":limit ",
         ":explain ",
         ":describe",
-        ":describe ",
         ":describe Person",
         ":describe :KNOWS",
         ":describe Missing",
@@ -1331,6 +1330,7 @@ fn complete_meta_lines_submit_without_accepting_a_suggestion() {
         ":zz",
         ":compile ",
         ":export ",
+        ":describe ",
         ":describe Pe",
         "RETURN 1;",
     ] {
@@ -1350,6 +1350,41 @@ fn complete_meta_lines_submit_without_accepting_a_suggestion() {
         assert!(
             !meta_line_submits_complete(line, true, &data),
             "{line:?} should accept the selected argument after menu navigation"
+        );
+    }
+}
+
+#[test]
+fn meta_menu_hides_selection_only_for_optional_empty_arguments() {
+    for line in [
+        ":help ",
+        ":timing ",
+        ":format ",
+        ":auto-refresh ",
+        ":expanded ",
+        ":datatypes ",
+        ":history ",
+        ":explain ",
+        ":q ",
+    ] {
+        assert!(
+            meta_line_hides_menu_selection(line),
+            "{line:?} should draw no selection until the menu is navigated"
+        );
+    }
+    for line in [
+        ":help",
+        ":format j",
+        ":timing o",
+        ":describe ",
+        ":compile ",
+        ":export ",
+        ":describe Pe",
+        "RETURN 1;",
+    ] {
+        assert!(
+            !meta_line_hides_menu_selection(line),
+            "{line:?} should keep the highlighted first suggestion"
         );
     }
 }

@@ -548,17 +548,18 @@ inline hint stays suppressed until the line grows again, while the menu list
 itself remains. Right and End accept the dimmed inline hint (history hints stay
 visibly dimmed when no menu is shown; reedline draws the menu row instead of the
 inline hint while a meta-command suggestion is shown), and the menu follows the
-new buffer. Esc closes the menu until the next edit. On a meta line, Enter submits
-a complete meta-command (for example `:help`, `:quit`, `:format json` or
-`:auto-refresh on`). It also submits a command whose argument is still empty when
-that command is valid without an argument (for example `:help `, `:timing ` or
-`auto-refresh ` plus Enter shows the current state) unless the argument-menu
-selection was moved with Tab or an arrow key, in which case Enter accepts the
-selected argument; an argument that exactly matches an available value (such as
-`:describe Person` or `:format json`) submits as typed instead of being replaced by a
-longer prefix match, and bare `:describe` or trailing `:describe ` submits and prints its
-usage error. A partial argument such as `:format j` still accepts the
-highlighted match. On a query line, Enter accepts the
+new buffer. Esc closes the menu until the next edit. On a meta line the menu
+highlight always shows what Enter does. An argument menu for a command that is
+valid without an argument (for example `:help `, `:timing `, `:format ` or
+`:auto-refresh `) draws no selected item until Tab or an arrow key moves the
+highlight, so Enter with the argument still empty submits the command and shows
+its current state. A command that requires an argument (for example `:describe `,
+`:export` or `:compile`) highlights its first suggestion, and Enter accepts it
+(press Enter again to run the accepted command). An argument that exactly matches
+an available value (such as `:describe Person` or `:format json`) submits as typed
+instead of being replaced by a longer prefix match, and bare `:describe` submits
+and prints its usage error. A partial argument such as `:format j` still accepts
+the highlighted match. On a query line, Enter accepts the
 highlighted entry when the explicit Tab completion menu is open, and otherwise
 closes an automatic suggestion menu and submits or continues the statement; a
 query-context menu (labels, relationships, properties, parameters or keywords)
@@ -571,12 +572,16 @@ Meta-command arguments complete too (`:format ` lists `table`, `json`, `jsonl`, 
 `:`-prefixed relationship types; `:help ` lists meta-command names). Exact matches are
 offered too (for example `:format json` lists `json` and `jsonl`), and nothing is
 suggested once the argument is followed by a space or another token. Accepting a meta-command that
-takes arguments by Tab or by Enter from the meta-command menu leaves the trailing
-space and opens those argument suggestions right away (for example `:ti<Tab>` shows
-`on`/`off` and `:fo<Tab>` shows the four formats); commands without arguments such
-as `:labels` show no argument menu. From that empty-argument menu, Enter submits
-the command and shows its state unless you moved the selection with Tab or an arrow
-key, in which case Enter accepts the selected argument.
+takes arguments by Tab or by Enter from the meta-command menu, including Tab on an
+exact command name such as `:describe`, leaves the trailing space and opens those
+argument suggestions right away (for example `:ti<Tab>` shows `on`/`off` and
+`:fo<Tab>` shows the four formats); commands without arguments such as `:labels`
+show no argument menu. From an empty-argument menu for a command valid without an
+argument (`:help`, `:timing`, `:format`, `:auto-refresh` and the like), no item is
+drawn selected until you move the selection with Tab or an arrow key, and Enter
+submits the command and shows its state; a required-argument menu (`:describe`,
+`:export`, `:compile`) highlights its first suggestion and Enter accepts it, with a
+second Enter running the accepted command.
 `:timing`, `:auto-refresh` and `:datatypes` accept `on`/`off` (and `true`/`false`/`1`/`0`) in
 any case; `:expanded` accepts `auto`, `on` or `off` (and `true`/`false`/`1`/`0`) in any case. A line starting with `:` that has no meta-command hint falls back to
 history hints, still with deletion suppression.

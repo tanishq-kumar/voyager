@@ -344,18 +344,20 @@ enum Commands {
                       the statement. The meta-command menu shows every matching command including a single match with \
                       its description, stays open and re-filters on Backspace/Delete while the line \
                       remains a meta-command or argument prefix, and closes on Esc until the next \
-                      edit. On a meta line Enter submits a complete meta-command (such as :help, \
-                      :quit, :format json or :auto-refresh on) or a command whose argument is still \
-                      empty when the command is valid without one (such as :help or :timing, showing \
-                      its state) unless the argument-menu selection was moved with Tab or an arrow \
-                      key, in which case Enter accepts the selected argument; an argument that \
+                      edit. On a meta line the menu highlight always shows what Enter does. An \
+                      argument menu for a command valid without an argument (such as :help or \
+                      :timing) draws no selected item until Tab or an arrow key moves the highlight, \
+                      so Enter on the empty argument submits the command and shows its state; a \
+                      command that requires an argument (such as :describe) highlights its first \
+                      suggestion and Enter accepts it (press Enter again to run it). An argument that \
                       exactly matches an available value (such as :describe Person or :format json) \
                       submits as typed instead of being replaced by a longer prefix, and bare \
-                      :describe or trailing :describe submits and prints its usage error; a partial \
-                      argument like :format j accepts the highlighted match. Accepting a meta-command that takes \
-                      arguments by Enter or Tab opens its argument suggestions right away (for \
-                      example :ti<Tab> shows on/off once :timing is accepted and :expanded \
-                      shows auto/on/off). Right/End accept the inline hint, Tab opens \
+                      :describe submits and prints its usage error; a partial argument like \
+                      :format j accepts the highlighted match. Accepting a meta-command that takes \
+                      arguments by Enter or Tab, including Tab on an exact command name such as \
+                      :describe, opens its argument suggestions right away (for example :ti<Tab> \
+                      shows on/off once :timing is accepted and :expanded shows auto/on/off). \
+                      Right/End accept the inline hint, Tab opens \
                       or cycles the menu anywhere, exact matches are offered and nothing is offered \
                       after a completed meta argument followed by a space or another token or on \
                       positional placeholders, and suggestions stay out of strings \

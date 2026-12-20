@@ -14,7 +14,7 @@ const NARROW_WIDTH: usize = 60;
 const EDITING_KEYS: &[(&str, &str)] = &[
     (
         "Enter / ;",
-        "Submit a meta-command or a complete statement (a line ending with `;` outside strings and comments). On a query line Enter accepts the highlighted entry when the explicit Tab completion menu is open and otherwise closes an automatic suggestion menu and submits or continues the statement; on a meta line Enter submits a complete meta-command, and also submits a command whose argument is still empty when the command is valid without one unless the argument-menu selection was moved with Tab or an arrow key, in which case Enter accepts the selected argument; a partial argument accepts the highlighted match. Accepting a meta-command that takes arguments opens its argument suggestions immediately.",
+        "Submit a meta-command or a complete statement (a line ending with `;` outside strings and comments). On a query line Enter accepts the highlighted entry when the explicit Tab completion menu is open and otherwise closes an automatic suggestion menu and submits or continues the statement. On a meta line the menu highlight always shows what Enter does: an argument menu for a command valid without an argument draws no selected item until Tab or an arrow key moves the highlight, so Enter on the empty argument submits the command and shows its state, while a command that requires an argument highlights its first suggestion and Enter accepts it (press Enter again to run it); an exact argument match submits as typed, and a partial argument accepts the highlighted match. Accepting a meta-command that takes arguments opens its argument suggestions immediately.",
     ),
     (
         "...",
@@ -26,7 +26,7 @@ const EDITING_KEYS: &[(&str, &str)] = &[
     ),
     (
         "Tab",
-        "Open or cycle the completion menu and accept a sole match; typing never auto-inserts one. On a query line with the automatic `:`/`$` suggestion menu showing, Tab switches to the explicit Tab completion menu. Accepting a meta-command that takes arguments also opens its argument suggestions immediately. A query-context menu closes when a typed character cannot continue the current token.",
+        "Open or cycle the completion menu and accept a sole match; typing never auto-inserts one. On a query line with the automatic `:`/`$` suggestion menu showing, Tab switches to the explicit Tab completion menu. Accepting a meta-command that takes arguments, including Tab on its exact name, also opens its argument suggestions immediately. A query-context menu closes when a typed character cannot continue the current token.",
     ),
     (
         "Backspace / Delete",
