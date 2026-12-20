@@ -336,10 +336,13 @@ enum Commands {
                       its description, stays open and re-filters on Backspace/Delete while the line \
                       remains a meta-command or argument prefix, and closes on Esc until the next \
                       edit. On a meta line Enter submits a complete meta-command (such as :help, \
-                      :quit, :format json or :auto-refresh on) and otherwise accepts the highlighted \
-                      suggestion; accepting a meta-command that takes arguments by Enter or Tab \
-                      opens its argument suggestions right away (for example :ti<Tab> shows \
-                      on/off once :timing is accepted). Right/End accept the inline hint, Tab opens \
+                      :quit, :format json or :auto-refresh on) or a command whose argument is still \
+                      empty when the command is valid without one (such as :help or :timing, showing \
+                      its state) unless the argument-menu selection was moved with Tab or an arrow \
+                      key, in which case Enter accepts the selected argument; a partial argument like \
+                      :format j accepts the highlighted match. Accepting a meta-command that takes \
+                      arguments by Enter or Tab opens its argument suggestions right away (for \
+                      example :ti<Tab> shows on/off once :timing is accepted). Right/End accept the inline hint, Tab opens \
                       or cycles the menu anywhere, nothing is offered after a completed meta \
                       argument or on positional placeholders, and suggestions stay out of strings \
                       and comments. Ctrl-C clears \

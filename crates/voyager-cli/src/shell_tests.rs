@@ -1258,25 +1258,38 @@ fn complete_meta_lines_submit_without_accepting_a_suggestion() {
         ":format json",
         ":help format",
         ":help :format",
+        ":help ",
+        ":auto-refresh ",
+        ":format ",
+        ":timing ",
+        ":params ",
+        ":limit ",
+        ":explain ",
     ] {
         assert!(
-            meta_line_submits_complete(line),
+            meta_line_submits_complete(line, false),
             "{line:?} should submit on Enter"
         );
     }
     for line in [
         ":he",
-        ":auto-refresh ",
-        ":format ",
         ":format j",
         ":timing o",
         ":help bogus",
         ":zz",
+        ":compile ",
+        ":export ",
         "RETURN 1;",
     ] {
         assert!(
-            !meta_line_submits_complete(line),
+            !meta_line_submits_complete(line, false),
             "{line:?} should accept the highlighted suggestion or submit normally"
+        );
+    }
+    for line in [":help ", ":timing ", ":format ", ":auto-refresh "] {
+        assert!(
+            !meta_line_submits_complete(line, true),
+            "{line:?} should accept the selected argument after menu navigation"
         );
     }
 }

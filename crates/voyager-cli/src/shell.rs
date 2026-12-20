@@ -1389,6 +1389,7 @@ struct LineTracker {
     cursor: usize,
     pending: Option<SimLine>,
     active_menu: Option<&'static str>,
+    menu_selection_moved: bool,
 }
 
 impl LineTracker {
@@ -1405,11 +1406,25 @@ impl LineTracker {
             .unwrap_or_else(|| SimLine::from_line(&self.line, self.cursor))
     }
 
+    fn set_line(&mut self, line: &str, cursor: usize) {
+        if self.line != line {
+            self.line.clear();
+            self.line.push_str(line);
+            self.menu_selection_moved = false;
+        }
+        self.cursor = cursor;
+        self.pending = None;
+    }
+
     fn set_menu_active(&mut self, name: &'static str, active: bool) {
         if active {
+            if self.active_menu != Some(name) {
+                self.menu_selection_moved = false;
+            }
             self.active_menu = Some(name);
         } else if self.active_menu == Some(name) {
             self.active_menu = None;
+            self.menu_selection_moved = false;
         }
     }
 }
@@ -1474,8 +1489,54 @@ fn apply_event_to_line(sim: &mut SimLine, event: &ReedlineEvent) -> bool {
     }
 }
 
-fn meta_line_submits_complete(line: &str) -> bool {
-    if !is_meta_line(line) || line.ends_with(char::is_whitespace) {
+fn command_valid_without_argument(command: &ShellCommand) -> bool {
+    match command {
+        ShellCommand::Schema
+        | ShellCommand::Labels
+        | ShellCommand::Rels
+        | ShellCommand::Indexes
+        | ShellCommand::Profile
+        | ShellCommand::Begin
+        | ShellCommand::Commit
+        | ShellCommand::Rollback
+        | ShellCommand::Refresh
+        | ShellCommand::Quit => true,
+        ShellCommand::Format(argument)
+        | ShellCommand::Params(argument)
+        | ShellCommand::Timing(argument)
+        | ShellCommand::Limit(argument)
+        | ShellCommand::AutoRefresh(argument)
+        | ShellCommand::Help(argument) => argument.is_none(),
+        ShellCommand::Explain { analyze, query } => !analyze && query.is_empty(),
+        ShellCommand::Compile(argument) | ShellCommand::Export(argument) => {
+            !argument.trim().is_empty()
+        }
+        ShellCommand::Usage(_) | ShellCommand::Unknown(_) => false,
+    }
+}
+
+fn meta_line_has_empty_argument(line: &str) -> bool {
+    if !is_meta_line(line) {
+        return false;
+    }
+    let trimmed = line.trim_start();
+    let Some((name, rest)) = trimmed.split_once(char::is_whitespace) else {
+        return false;
+    };
+    meta_command(name).is_some() && rest.trim().is_empty()
+}
+
+fn meta_line_submits_complete(line: &str, selection_moved: bool) -> bool {
+    if !is_meta_line(line) {
+        return false;
+    }
+    if meta_line_has_empty_argument(line) {
+        return !selection_moved
+            && parse_command(line)
+                .as_ref()
+                .is_some_and(command_valid_without_argument);
+    }
+    if line.ends_with(char::is_whitespace) {
         return false;
     }
     match parse_command(line) {
@@ -1512,8 +1573,9 @@ impl EditMode for ShellEditMode {
         let meta_before = is_meta_line(&line_before);
         if matches!(parsed, ReedlineEvent::Enter) {
             let meta = is_meta_line(&line_before);
-            let submit = meta && meta_line_submits_complete(&line_before);
             let menu_selection = tracker.active_menu.is_some();
+            let selection_moved = menu_selection && tracker.menu_selection_moved;
+            let submit = meta && meta_line_submits_complete(&line_before, selection_moved);
             tracker.pending = None;
             if submit {
                 return ReedlineEvent::Multiple(vec![ReedlineEvent::Esc, ReedlineEvent::Submit]);
@@ -1551,6 +1613,9 @@ impl EditMode for ShellEditMode {
         let mut sim = tracker.take_sim();
         let after_line = if apply_event_to_line(&mut sim, &parsed) {
             let line = sim.text();
+            if line != line_before {
+                tracker.menu_selection_moved = false;
+            }
             tracker.pending = Some(sim);
             line
         } else {
@@ -1656,6 +1721,18 @@ impl Menu for CompletionMenu {
     }
 
     fn menu_event(&mut self, event: MenuEvent) {
+        let resets_selection = matches!(event, MenuEvent::Activate(_) | MenuEvent::Deactivate);
+        let moves_selection = matches!(
+            event,
+            MenuEvent::NextElement
+                | MenuEvent::PreviousElement
+                | MenuEvent::MoveUp
+                | MenuEvent::MoveDown
+                | MenuEvent::MoveLeft
+                | MenuEvent::MoveRight
+                | MenuEvent::NextPage
+                | MenuEvent::PreviousPage
+        );
         match &event {
             MenuEvent::Activate(_) if !self.auto_accept_on_activate => {
                 self.skip_quick_enter.set(true);
@@ -1668,7 +1745,17 @@ impl Menu for CompletionMenu {
             }
             _ => self.inner.menu_event(event),
         }
-        self.sync_menu_state();
+        let active = self.visible && self.inner.is_active();
+        let mut tracker = self
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if resets_selection {
+            tracker.menu_selection_moved = false;
+        } else if moves_selection && active {
+            tracker.menu_selection_moved = true;
+        }
+        tracker.set_menu_active(self.name, active);
     }
 
     fn can_quick_complete(&self) -> bool {
@@ -1707,13 +1794,12 @@ impl Menu for CompletionMenu {
         self.inner.replace_in_buffer(editor);
         let line = editor.get_buffer().to_string();
         let cursor = editor.line_buffer().insertion_point();
+        let chars = line[..clamp_boundary(&line, cursor)].chars().count();
         let mut tracker = self
             .tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracker.cursor = line[..clamp_boundary(&line, cursor)].chars().count();
-        tracker.line = line;
-        tracker.pending = None;
+        tracker.set_line(&line, chars);
     }
 
     fn menu_required_lines(&self, terminal_columns: u16) -> u16 {
@@ -1843,11 +1929,9 @@ impl Highlighter for KeywordHighlighter {
             let mut tracker = tracker
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tracker.line.clear();
-            tracker.line.push_str(line);
             let clamped = clamp_boundary(line, cursor);
-            tracker.cursor = line[..clamped].chars().count();
-            tracker.pending = None;
+            let chars = line[..clamped].chars().count();
+            tracker.set_line(line, chars);
         }
         let keyword = Style::new().bold().fg(Color::Cyan);
         let string = Style::new().fg(Color::Green);

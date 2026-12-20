@@ -1763,12 +1763,15 @@ fn pty_format_argument_menu_survives_slow_typing_and_backspace() {
 }
 
 #[test]
-fn pty_auto_refresh_arguments_open_after_slow_typing_and_select() {
+fn pty_auto_refresh_empty_argument_enter_shows_state() {
     let stub = StubRuntime::start();
     let mut shell = PtyShell::spawn(&stub, "auto-refresh-args-menu", &[], &[]);
 
-    shell.send_expect(b":", b":schema", EXPECT_TIMEOUT);
-    type_meta_prefix(&mut shell, "auto-refresh");
+    slow_type_prefix(
+        &mut shell,
+        ":auto-refresh",
+        "Show or toggle automatic schema refresh",
+    );
     let opened = shell.send_expect_all(b" ", &[b"on", b"off"], EXPECT_TIMEOUT);
     let opened_text = plain_text(&opened);
     assert!(
@@ -1777,16 +1780,16 @@ fn pty_auto_refresh_arguments_open_after_slow_typing_and_select() {
         shell.output()
     );
 
-    let selected = shell.send_expect(b"\r", b":auto-refresh on", EXPECT_TIMEOUT);
-    assert!(
-        plain_text(&selected).contains(":auto-refresh on"),
-        "selecting an auto-refresh argument changed the command text: {}",
-        shell.output()
+    let submitted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b"auto-refresh: off"],
+        "Enter running :auto-refresh with an empty argument",
     );
-    let submitted = shell.submit(b"\r", b"auto-refresh: on");
+    let submitted_text = plain_text(&submitted);
     assert!(
-        plain_text(&submitted).contains("auto-refresh: on"),
-        "selected auto-refresh argument was not submitted: {}",
+        !submitted_text.contains(":auto-refresh on"),
+        "Enter accepted an argument instead of showing the state: {}",
         shell.output()
     );
     shell.quit();
@@ -2213,6 +2216,235 @@ fn pty_slow_typing_format_json_enter_submits() {
     );
     let history = shell.quit().1;
     assert_eq!(history, ":format json\n", "unexpected history");
+}
+
+#[test]
+fn pty_meta_help_tab_enter_submits_help_overview() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-help-tab-enter", &[], &[]);
+
+    slow_type_prefix(
+        &mut shell,
+        ":he",
+        "Show this help or details for one command",
+    );
+    let opened = slow_expect_all(
+        &mut shell,
+        b"\t",
+        &[b":help ", b":schema"],
+        "Tab accepting :he",
+    );
+    assert!(
+        plain_text(&opened).contains(":help "),
+        "Tab on :he did not open the argument menu: {}",
+        shell.output()
+    );
+
+    let submitted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b"Meta-commands:", b"Editing"],
+        "Enter running :help after Tab",
+    );
+    let submitted_text = plain_text(&submitted);
+    assert!(
+        submitted_text.contains("Meta-commands:"),
+        "Enter on :help did not run the help overview: {}",
+        shell.output()
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_meta_timing_tab_enter_shows_timing_state() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-timing-tab-enter", &[], &[]);
+
+    slow_type_prefix(&mut shell, ":ti", "Show or toggle per-query timing");
+    let opened = slow_expect_all(
+        &mut shell,
+        b"\t",
+        &[b":timing ", b"on", b"off"],
+        "Tab accepting :ti",
+    );
+    assert!(
+        plain_text(&opened).contains(":timing "),
+        "Tab on :ti did not open on/off: {}",
+        shell.output()
+    );
+
+    let submitted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b"timing: off"],
+        "Enter running :timing with an empty argument",
+    );
+    assert!(
+        !plain_text(&submitted).contains(":timing on"),
+        "Enter on :timing accepted an argument instead of showing the state: {}",
+        shell.output()
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_meta_timing_tab_tab_enter_applies_selected_argument() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-timing-tab-tab-enter", &[], &[]);
+
+    slow_type_prefix(&mut shell, ":ti", "Show or toggle per-query timing");
+    let _ = slow_expect_all(
+        &mut shell,
+        b"\t",
+        &[b":timing ", b"on", b"off"],
+        "Tab accepting :ti",
+    );
+    let moved = slow_expect_all(
+        &mut shell,
+        b"\t",
+        &[b"off"],
+        "Tab moving the timing selection to off",
+    );
+    assert!(
+        plain_text(&moved).contains("off"),
+        "Tab did not move the timing selection: {}",
+        shell.output()
+    );
+
+    let accepted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b":timing off"],
+        "Enter accepting the selected off argument",
+    );
+    assert!(
+        !plain_text(&accepted).contains("timing: off"),
+        "Enter submitted instead of accepting the selected argument: {}",
+        shell.output()
+    );
+    let submitted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b"timing: off"],
+        "Enter running the accepted :timing off",
+    );
+    assert!(
+        plain_text(&submitted).contains("timing: off"),
+        "accepted :timing off did not run: {}",
+        shell.output()
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_meta_timing_down_enter_applies_selected_argument() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-timing-down-enter", &[], &[]);
+
+    slow_type_prefix(&mut shell, ":ti", "Show or toggle per-query timing");
+    let _ = slow_expect_all(
+        &mut shell,
+        b"\t",
+        &[b":timing ", b"on", b"off"],
+        "Tab accepting :ti",
+    );
+    let _ = slow_settled(&mut shell, b"\x1b[B");
+
+    let accepted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b":timing on"],
+        "Down then Enter accepting the highlighted on argument",
+    );
+    assert!(
+        !plain_text(&accepted).contains("timing: on"),
+        "Enter submitted instead of accepting after Down: {}",
+        shell.output()
+    );
+    let submitted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b"timing: on"],
+        "Enter running the accepted :timing on",
+    );
+    assert!(
+        plain_text(&submitted).contains("timing: on"),
+        "accepted :timing on did not run: {}",
+        shell.output()
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_meta_format_tab_enter_shows_current_format() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-format-tab-enter", &[], &[]);
+
+    slow_type_prefix(&mut shell, ":fo", "Show or set the result format");
+    let opened = slow_expect_all(
+        &mut shell,
+        b"\t",
+        &[b":format ", b"table", b"json", b"jsonl", b"csv"],
+        "Tab accepting :fo",
+    );
+    assert!(
+        plain_text(&opened).contains(":format "),
+        "Tab on :fo did not open the formats: {}",
+        shell.output()
+    );
+
+    let submitted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b"format: table"],
+        "Enter running :format with an empty argument",
+    );
+    assert!(
+        !plain_text(&submitted).contains(":format table"),
+        "Enter on :format accepted an argument instead of showing the format: {}",
+        shell.output()
+    );
+    shell.quit();
+}
+
+#[test]
+fn pty_meta_format_partial_argument_enter_accepts_json_then_runs() {
+    let stub = StubRuntime::start();
+    let mut shell = PtyShell::spawn(&stub, "meta-format-partial-enter", &[], &[]);
+
+    shell.send_expect(b":format ", b"table", EXPECT_TIMEOUT);
+    let filtered = slow_char(&mut shell, b"j", b"jsonl", "typing j after :format ");
+    let filtered_text = plain_text(&filtered);
+    assert!(
+        filtered_text.contains("json") && filtered_text.contains("jsonl"),
+        "typing j did not show the json formats: {}",
+        shell.output()
+    );
+
+    let accepted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b":format json"],
+        "Enter accepting the highlighted json argument",
+    );
+    let accepted_text = plain_text(&accepted);
+    assert!(
+        accepted_text.contains(":format json") && !accepted_text.contains("format: json"),
+        "Enter on a partial argument did not accept json without submitting: {}",
+        shell.output()
+    );
+    let submitted = slow_expect_all(
+        &mut shell,
+        b"\r",
+        &[b"format: json"],
+        "Enter running the accepted :format json",
+    );
+    assert!(
+        plain_text(&submitted).contains("format: json"),
+        "accepted :format json did not run: {}",
+        shell.output()
+    );
+    shell.quit();
 }
 
 #[test]

@@ -545,8 +545,12 @@ visibly dimmed when no menu is shown; reedline draws the menu row instead of the
 inline hint while a meta-command suggestion is shown), and the menu follows the
 new buffer. Esc closes the menu until the next edit. On a meta line, Enter submits
 a complete meta-command (for example `:help`, `:quit`, `:format json` or
-`:auto-refresh on`) and otherwise accepts the highlighted suggestion (for example
-`:auto-refresh ` plus Enter selects `on`). On a query line, Enter accepts the
+`:auto-refresh on`). It also submits a command whose argument is still empty when
+that command is valid without an argument (for example `:help `, `:timing ` or
+`:auto-refresh ` plus Enter shows the current state) unless the argument-menu
+selection was moved with Tab or an arrow key, in which case Enter accepts the
+selected argument; a partial argument such as `:format j` still accepts the
+highlighted match. On a query line, Enter accepts the
 highlighted entry when the explicit Tab completion menu is open, and otherwise
 closes an automatic suggestion menu and submits or continues the statement; a
 query-context menu (labels, relationships, properties, parameters or keywords)
@@ -559,7 +563,9 @@ and nothing is suggested after a completed argument. Accepting a meta-command th
 takes arguments by Tab or by Enter from the meta-command menu leaves the trailing
 space and opens those argument suggestions right away (for example `:ti<Tab>` shows
 `on`/`off` and `:fo<Tab>` shows the four formats); commands without arguments such
-as `:labels` show no argument menu.
+as `:labels` show no argument menu. From that empty-argument menu, Enter submits
+the command and shows its state unless you moved the selection with Tab or an arrow
+key, in which case Enter accepts the selected argument.
 `:timing` and `:auto-refresh` accept `on`/`off` (and `true`/`false`/`1`/`0`) in
 any case. A line starting with `:` that has no meta-command hint falls back to
 history hints, still with deletion suppression.
