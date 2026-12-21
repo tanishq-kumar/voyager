@@ -8,11 +8,11 @@
 
 `voyager` is the command-line interface for Voyager OGM. One binary runs queries and an interactive shell against Neo4j, Memgraph, FalkorDB, Apache AGE and PostgreSQL SQL/PGQ, compiles Query Spec documents to each engine's dialect, inspects live schemas and manages migrations.
 
-![Shell table with the datatype row and numeric alignment](https://raw.githubusercontent.com/tanishq-kumar/voyager/main/crates/voyager-cli/docs/gifs/shell-datatypes.gif)
+![Shell table with the datatype row and numeric alignment](docs/gifs/shell-datatypes.gif)
 
 ## Install
 
-- Prebuilt archives for Linux, macOS and Windows: [GitHub Releases](https://github.com/tanishq-kumar/voyager/releases), with `SHA256SUMS`, GitHub build provenance attestations and the `voy` alias; verification commands are in the [install reference](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/REFERENCE.md#install).
+- Prebuilt archives for Linux, macOS and Windows: [GitHub Releases](https://github.com/tanishq-kumar/voyager/releases), with `SHA256SUMS`, GitHub build provenance attestations and the `voy` alias; verification commands are in the [install reference](docs/REFERENCE.md#install).
 - cargo-binstall: `cargo binstall voyager-cli`
 - Cargo: `cargo install voyager-cli`
 - Python: `pip install "voyager-ogm[cli]"` or `pip install voyager-cli` (with `uv`, use `uv add` or `uv pip install`)
@@ -93,13 +93,13 @@ voyager[local:neo4j]> :rerun 4
 voyager[local:neo4j]> :quit
 ```
 
-![Shell :describe with the Tab completion menu](https://raw.githubusercontent.com/tanishq-kumar/voyager/main/crates/voyager-cli/docs/gifs/shell-describe.gif)
+![Shell :describe with the Tab completion menu](docs/gifs/shell-describe.gif)
 
-![Shell expanded record view on a narrow terminal](https://raw.githubusercontent.com/tanishq-kumar/voyager/main/crates/voyager-cli/docs/gifs/shell-expanded.gif)
+![Shell expanded record view on a narrow terminal](docs/gifs/shell-expanded.gif)
 
-![Shell history rerun](https://raw.githubusercontent.com/tanishq-kumar/voyager/main/crates/voyager-cli/docs/gifs/shell-history-rerun.gif)
+![Shell history rerun](docs/gifs/shell-history-rerun.gif)
 
-See the [GIF gallery](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/GALLERY.md) for every recording with captions and exact commands.
+See the [GIF gallery](docs/GALLERY.md) for every recording with captions and exact commands.
 
 ## Connecting basics
 
@@ -120,7 +120,7 @@ TLS uses the `+s`/`+ssc` URI schemes or PostgreSQL `sslmode`, with private CA, c
 
 ### Project configuration and `voyager trust`
 
-Settings are read from `.voyager.local.toml`, `voyager.toml` (or `[tool.voyager]` in `pyproject.toml`) and the user config, in that order. A committed profile may only name a standard password variable such as `NEO4J_PASSWORD` until `voyager trust` approves it. `voyager config show` prints the merged result with secrets redacted. Details: [connecting, profiles and trust](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/REFERENCE.md#connecting).
+Settings are read from `.voyager.local.toml`, `voyager.toml` (or `[tool.voyager]` in `pyproject.toml`) and the user config, in that order. A committed profile may only name a standard password variable such as `NEO4J_PASSWORD` until `voyager trust` approves it. `voyager config show` prints the merged result with secrets redacted. Details: [connecting, profiles and trust](docs/REFERENCE.md#connecting).
 
 ## Exit codes
 
@@ -136,15 +136,15 @@ Settings are read from `.voyager.local.toml`, `voyager.toml` (or `[tool.voyager]
 
 ## Links
 
-- Full reference: [REFERENCE.md](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/REFERENCE.md)
-  - [Install](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/REFERENCE.md#install)
-  - [Connecting](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/REFERENCE.md#connecting)
-  - [Commands](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/REFERENCE.md#commands)
-  - [`voyager shell`](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/REFERENCE.md#voyager-shell)
-  - [Output, colour and interactivity](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/REFERENCE.md#output-colour-and-interactivity)
-  - [Exit codes](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/REFERENCE.md#exit-codes)
-  - [MSRV](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/REFERENCE.md#msrv) and [License](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/REFERENCE.md#license)
-- [GIF gallery](https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/GALLERY.md)
+- Full reference: [REFERENCE.md](docs/REFERENCE.md)
+  - [Install](docs/REFERENCE.md#install)
+  - [Connecting](docs/REFERENCE.md#connecting)
+  - [Commands](docs/REFERENCE.md#commands)
+  - [`voyager shell`](docs/REFERENCE.md#voyager-shell)
+  - [Output, colour and interactivity](docs/REFERENCE.md#output-colour-and-interactivity)
+  - [Exit codes](docs/REFERENCE.md#exit-codes)
+  - [MSRV](docs/REFERENCE.md#msrv) and [License](docs/REFERENCE.md#license)
+- [GIF gallery](docs/GALLERY.md)
 - Per-command options and exit codes: run `voyager <command> --help`
   - Examples: `voyager compile --help`, `voyager exec --help`, `voyager shell --help`, `voyager migrate status --help`
 - Main repository: [github.com/tanishq-kumar/voyager](https://github.com/tanishq-kumar/voyager)

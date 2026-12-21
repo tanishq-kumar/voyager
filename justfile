@@ -534,7 +534,7 @@ gifs:
         vhs "$tape"
         gif="crates/voyager-cli/docs/gifs/$(basename "$tape" .tape).gif"
         if command -v gifsicle >/dev/null 2>&1; then
-            gifsicle -O3 --lossy=80 "$gif" -o "$TMPDIR/gifsicle.gif"
+            gifsicle -O3 "$gif" -o "$TMPDIR/gifsicle.gif"
             mv "$TMPDIR/gifsicle.gif" "$gif"
         fi
         count=$((count + 1))

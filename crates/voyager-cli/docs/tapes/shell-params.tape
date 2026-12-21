@@ -1,10 +1,10 @@
 Output crates/voyager-cli/docs/gifs/shell-params.gif
 Set Shell "bash"
 Set FontFamily "GeistMono Nerd Font Mono"
-Set FontSize 15
-Set Width 1200
-Set Height 600
-Set Padding 16
+Set FontSize 30
+Set Width 2400
+Set Height 1200
+Set Padding 32
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 30ms
 Set Framerate 20

@@ -1,10 +1,10 @@
 Output crates/voyager-cli/docs/gifs/exec-table-narrow.gif
 Set Shell "bash"
 Set FontFamily "GeistMono Nerd Font Mono"
-Set FontSize 15
-Set Width 760
-Set Height 620
-Set Padding 16
+Set FontSize 30
+Set Width 1520
+Set Height 1240
+Set Padding 32
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 20ms
 Set Framerate 20

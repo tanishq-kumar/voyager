@@ -8,7 +8,7 @@ Run `just gifs` from the repository root. The recipe:
 
 1. builds the CLI with `cargo build -p voyager-cli` and sets `VOYAGER_BIN` to `target/debug/voyager` (override `VOYAGER_BIN` to use another binary);
 2. seeds the demo fixtures on the live test engines with `python3 tapes/gallery_fixtures.py seed`;
-3. records every `tapes/*.tape` with `vhs` from `PATH` (and `ttyd` from `PATH`, which VHS uses as its terminal backend), optionally optimising each GIF with `gifsicle -O3 --lossy=80` when available;
+3. records every `tapes/*.tape` with `vhs` from `PATH` (and `ttyd` from `PATH`, which VHS uses as its terminal backend), optionally optimising each GIF losslessly with `gifsicle -O3` when available;
 4. removes the demo fixtures with `python3 tapes/gallery_fixtures.py cleanup`.
 
 `vhs` and `ttyd` are required. The recipe exits with install hints when either is missing. `python3` is used by the fixture seed/cleanup script, and `VOYAGER_PW` defaults to the documented test password `voyagerpass123`.
@@ -22,7 +22,7 @@ cargo build -p voyager-cli
 vhs crates/voyager-cli/docs/tapes/shell-datatypes.tape
 ```
 
-The tapes use `GeistMono Nerd Font Mono`, Catppuccin Mocha, 1200 px wide (narrow 760 px for the expanded and width-fitting demonstrations), 20 fps (lower frame rates for the long expanded, transactions and formats/export demonstrations), and heights fitted to their content.
+The tapes use `GeistMono Nerd Font Mono`, Catppuccin Mocha, recorded at 2x (font size 30, 2400 px wide, narrow 1520 px for the expanded and width-fitting demonstrations) so the GIFs stay crisp when GitHub scales them down, 20 fps (lower frame rates for the long expanded, transactions and formats/export demonstrations), and heights fitted to their content.
 
 ## Fixtures
 
@@ -42,4 +42,4 @@ The demo data uses plain names: Neo4j and Cypher labels `Person`, `Company`, `Pa
 
 ## Packaging and image paths
 
-The crate package excludes `docs/` (GIFs, tapes and this gallery) so the published `.crate` stays small; the files live in the repository only. Because `docs/` is not in the package, the README links pages with absolute `https://github.com/tanishq-kumar/voyager/blob/main/crates/voyager-cli/docs/...` URLs and embeds GIFs with absolute `https://raw.githubusercontent.com/tanishq-kumar/voyager/main/crates/voyager-cli/docs/gifs/...` URLs, so the same links and images resolve on GitHub, crates.io and PyPI. Pages under `docs/` use relative links to sibling pages and images, which resolve when viewed in the repository.
+The crate package excludes `docs/` (GIFs, tapes and this gallery) so the published `.crate` stays small; the files live in the repository only. The crate README links pages and embeds GIFs with relative `docs/...` paths, so they resolve on GitHub (including pull request previews before merge); crates.io rewrites relative links against the repository, and the release workflow rewrites them to absolute URLs pinned to the release tag before building the PyPI CLI wheel (PyPI cannot resolve relative links). Pages under `docs/` use relative links to sibling pages and images.
