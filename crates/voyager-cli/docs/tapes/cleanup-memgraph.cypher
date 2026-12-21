@@ -1,0 +1,5 @@
+// Removes only the exact Memgraph demo records created by the gallery fixtures.
+MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE labels(a) = ['Person'] AND labels(b) = ['Person'] AND (a.name = 'Ada Lovelace' AND a.email = 'ada@example.com' AND b.name = 'Grace Hopper' AND b.email = 'grace@example.com' AND r.since = 2020 OR a.name = 'Grace Hopper' AND a.email = 'grace@example.com' AND b.name = 'Linus Torvalds' AND b.email = 'linus@example.com' AND r.since = 2021) DELETE r
+MATCH (a:Person)-[r:WORKS_AT]->(c:Company) WHERE labels(a) = ['Person'] AND labels(c) = ['Company'] AND a.name = 'Ada Lovelace' AND a.email = 'ada@example.com' AND c.name = 'Compiler Works' AND c.industry = 'software' AND r.since = 2019 DELETE r
+MATCH (n:Person) WHERE labels(n) = ['Person'] AND (n.name = 'Ada Lovelace' AND n.email = 'ada@example.com' OR n.name = 'Grace Hopper' AND n.email = 'grace@example.com' OR n.name = 'Linus Torvalds' AND n.email = 'linus@example.com' OR n.name = 'Margaret Hamilton' AND n.email = 'margaret@example.com') DELETE n
+MATCH (n:Company) WHERE labels(n) = ['Company'] AND n.name = 'Compiler Works' AND n.industry = 'software' DELETE n

@@ -10,6 +10,7 @@ repository.workspace = true
 keywords = ["cli", "graph", "cypher", "database", "ogm"]
 categories = ["command-line-utilities", "database"]
 readme = "README.md"
+exclude = ["docs/"]
 default-run = "voyager"
 
 [[bin]]

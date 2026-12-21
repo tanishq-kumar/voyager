@@ -1,0 +1,29 @@
+{
+  "description": "Baseline MATCH plus a field projection.",
+  "spec": {
+    "spec_version": 1,
+    "matches": [
+      {
+        "paths": [
+          [
+            [
+              "node",
+              "p",
+              [
+                "Person"
+              ]
+            ]
+          ]
+        ]
+      }
+    ],
+    "projections": [
+      [
+        "field",
+        "p",
+        "name",
+        "user_name"
+      ]
+    ]
+  }
+}
